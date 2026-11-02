@@ -1110,6 +1110,44 @@ async def test_stream_into_exec_length_frames_stdin_payload() -> None:
     assert framed[4] == str(len(api.sock.sent))
 
 
+class _FakeNpipeSocket(_RecordingStreamSocket):
+    """docker-py's NpipeSocket.shutdown() closes the pipe, output side included."""
+
+    def shutdown(self, how: int) -> None:
+        super().shutdown(how)
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_stream_into_exec_keeps_windows_named_pipe_open_for_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(docker_sandbox, "_NpipeSocket", _FakeNpipeSocket)
+    api = _RecordingStreamAPI()
+    api.sock = _FakeNpipeSocket()
+    session = _make_streaming_session(api)
+    payload = b"x" * 1234
+
+    await session._stream_into_exec(
+        cmd=["sh", "-lc", 'cat > "$1"', "sh", "/workspace/f"],
+        stream=io.BytesIO(payload),
+        error_path=Path("/workspace/f"),
+    )
+
+    # Closing the pipe here made the drain end while ``cat`` was still writing, so
+    # write() copied a truncated staging file and never saw the exit status.
+    assert api.sock.shutdown_calls == []
+    assert bytes(api.sock.sent) == payload
+
+
+def test_half_close_exec_stdin_still_half_closes_real_sockets() -> None:
+    sock = _RecordingStreamSocket()
+
+    docker_sandbox._half_close_exec_stdin(sock)
+
+    assert sock.shutdown_calls == [socket.SHUT_WR]
+
+
 @pytest.mark.asyncio
 async def test_stream_into_exec_frames_non_seekable_stream() -> None:
     """A non-seekable stream is buffered so the byte count is still correct."""
@@ -3830,7 +3868,7 @@ def _assert_pty_exec_create_call(
     tty: bool,
 ) -> None:
     assert call["container_id"] == "container"
-    assert call["stdin"] is True
+    assert call["stdin"] is tty
     assert call["stdout"] is True
     assert call["stderr"] is True
     assert call["tty"] is tty
@@ -4982,7 +5020,10 @@ async def test_docker_pty_non_tty_rejects_stdin_and_stop_cleans_up(
     assert started.process_id is not None
     assert started.exit_code is None
     assert started.output == b"stdout\nstderr\n"
-    assert api.socket.shutdown_calls == [socket.SHUT_WR]
+    # stdin is left detached instead of half-closed: over Docker Desktop's Windows
+    # named pipe, shutdown() closes the pipe and the command's output with it.
+    assert api.exec_create_calls[0]["stdin"] is False
+    assert api.socket.shutdown_calls == []
 
     with pytest.raises(RuntimeError, match="stdin is not available for this process"):
         await session.pty_write_stdin(session_id=started.process_id, chars="hello")

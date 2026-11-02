@@ -27,6 +27,13 @@ from docker.api.container import DEFAULT_DATA_CHUNK_SIZE  # type: ignore[import-
 from docker.models.containers import Container  # type: ignore[import-untyped]
 from docker.types import DriverConfig, Mount as DockerSDKMount  # type: ignore[import-untyped]
 from docker.utils import parse_repository_tag
+
+try:  # Only importable on Windows, where it needs pywin32.
+    from docker.transport.npipesocket import (  # type: ignore[import-untyped]
+        NpipeSocket as _NpipeSocket,
+    )
+except ImportError:  # pragma: no cover - platform dependent
+    _NpipeSocket = None
 from pydantic import Field, model_validator
 from typing_extensions import Self
 
@@ -98,6 +105,20 @@ logger = logging.getLogger(__name__)
 # RAM and spill larger ones to a temp file so a big upload can't OOM the process.
 _STREAM_SPOOL_MAX_SIZE = 16 * 1024 * 1024
 _DEFERRED_CLEANUP_TIMEOUT_S = 30.0
+
+
+def _half_close_exec_stdin(raw_sock: Any) -> None:
+    """Send EOF on an exec's stdin while keeping its output readable.
+
+    Docker Desktop on Windows talks to the daemon over a named pipe, and docker-py's
+    ``NpipeSocket.shutdown()`` closes the whole pipe rather than half-closing it. That
+    cut off the command's output and exit status, so a length-framed write returned
+    while ``cat``/``tar`` was still running and its result was never checked. A named
+    pipe cannot half-close, so leave it open: the ``head -c`` framing ends the command.
+    """
+    if _NpipeSocket is not None and isinstance(raw_sock, _NpipeSocket):
+        return
+    raw_sock.shutdown(socket.SHUT_WR)
 
 
 def _measure_stream(stream: io.IOBase) -> tuple[int, io.IOBase, io.IOBase | None]:
@@ -822,7 +843,7 @@ class DockerSandboxSession(BaseSandboxSession):
 
                     try:
                         if hasattr(raw_sock, "shutdown"):
-                            raw_sock.shutdown(socket.SHUT_WR)
+                            _half_close_exec_stdin(raw_sock)
                         else:
                             cast(Any, sock).flush()
                     except Exception:
@@ -1080,7 +1101,10 @@ class DockerSandboxSession(BaseSandboxSession):
                     lambda: api.exec_create(
                         self._container.id,
                         wrapped_cmd,
-                        stdin=True,
+                        # Only TTY execs accept stdin writes. Leaving stdin detached gives
+                        # the others EOF without a half-close, which the Windows named
+                        # pipe transport cannot do (see _half_close_exec_stdin).
+                        stdin=tty,
                         stdout=True,
                         stderr=True,
                         tty=tty,
@@ -1099,11 +1123,6 @@ class DockerSandboxSession(BaseSandboxSession):
                 timeout=timeout,
             )
             raw_sock = exec_socket.raw_sock
-            if not tty:
-                try:
-                    cast(Any, raw_sock).shutdown(socket.SHUT_WR)
-                except Exception:
-                    pass
             entry = _DockerPtyProcessEntry(
                 exec_id=exec_id,
                 sock=exec_socket,
