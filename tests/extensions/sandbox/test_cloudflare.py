@@ -151,6 +151,18 @@ class _FakeHttp:
         self.closed = True
 
 
+class _SequencedFakeHttp(_FakeHttp):
+    """Fake session that scripts one response per POST, for retry tests."""
+
+    def __init__(self, responses: list[_FakeResponse]) -> None:
+        super().__init__()
+        self._scripted = list(responses)
+
+    def post(self, url: str, **kwargs: Any) -> _FakeResponse | _FakeSSEResponse:
+        self.calls.append({"method": "POST", "url": url, **kwargs})
+        return self._scripted.pop(0) if self._scripted else self.default_response
+
+
 class _FakeWebSocket:
     def __init__(self, frames: list[aiohttp.WSMessage] | None = None) -> None:
         self.frames = list(frames or [])
@@ -1111,6 +1123,22 @@ async def test_cloudflare_persist_and_hydrate_use_http_endpoints() -> None:
     assert "cache" in persist_calls[0]["params"]["excludes"]
     assert "generated/runtime" in persist_calls[0]["params"]["excludes"]
     assert "root" not in hydrate_calls[0].get("params", {})
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_hydrate_resends_same_archive_after_transient_503() -> None:
+    archive = _valid_tar_bytes()
+    fake_http = _SequencedFakeHttp(
+        [
+            _FakeResponse(status=503, json_body={"error": "container starting"}),
+            _FakeResponse(status=200, json_body={"ok": True}),
+        ]
+    )
+    sess = _make_session(fake_http=fake_http)
+
+    await sess.hydrate_workspace(io.BytesIO(archive))
+
+    assert [call["data"] for call in fake_http.calls] == [archive, archive]
 
 
 @pytest.mark.asyncio
