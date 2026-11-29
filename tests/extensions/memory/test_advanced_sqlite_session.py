@@ -3477,6 +3477,123 @@ async def test_pop_item_deletes_shared_copied_message_only_when_unreferenced():
         session.close()
 
 
+async def test_pop_item_cleans_up_only_the_claimed_message():
+    """Popping leaves unrelated legacy orphans for a full cleanup when a branch is deleted."""
+    session = AdvancedSQLiteSession(
+        session_id="pop_cleanup_scope", messages_table="custom_messages", create_tables=True
+    )
+    try:
+        first: TResponseInputItem = {"role": "user", "content": "first"}
+        last: TResponseInputItem = {"role": "user", "content": "last"}
+        orphan: TResponseInputItem = {"role": "user", "content": "unrelated"}
+        await session.add_items([first, last])
+        await session.create_branch_from_turn(2, "copy")
+        await session.switch_to_branch("main")
+
+        # Simulate a legacy message written without structure metadata.
+        with session._locked_connection() as conn:
+            session._insert_items(conn, [orphan])
+            conn.commit()
+
+        assert await session.pop_item() == last
+        with session._locked_connection() as conn:
+            rows = conn.execute("SELECT message_data FROM custom_messages ORDER BY id").fetchall()
+        assert [json.loads(row[0]) for row in rows] == [first, orphan]
+
+        await session.delete_branch("copy")
+        assert _count_rows(session, session.messages_table) == 1
+        assert await session.get_items() == [first]
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize(
+    ("sessions_table", "messages_table"),
+    [("IDX_STRUCTURE_MESSAGE", "messages"), ("sessions", "IDX_STRUCTURE_MESSAGE")],
+)
+async def test_pop_item_index_preserves_custom_table_names(
+    tmp_path: Path, sessions_table: str, messages_table: str
+):
+    """Installing the lookup index must leave an existing custom table usable on reopen."""
+    db_path = tmp_path / "custom.db"
+    item: TResponseInputItem = {"role": "user", "content": "retained"}
+    session = AdvancedSQLiteSession(
+        session_id="custom",
+        db_path=db_path,
+        create_tables=True,
+        sessions_table=sessions_table,
+        messages_table=messages_table,
+    )
+    try:
+        await session.add_items([item])
+    finally:
+        session.close()
+
+    reopened = AdvancedSQLiteSession(
+        session_id="custom",
+        db_path=db_path,
+        create_tables=True,
+        sessions_table=sessions_table,
+        messages_table=messages_table,
+    )
+    try:
+        assert await reopened.pop_item() == item
+        assert await reopened.get_items() == []
+    finally:
+        reopened.close()
+
+
+async def test_pop_item_on_legacy_schema_without_message_index(tmp_path: Path):
+    """Older databases support popping before and after opting into index creation."""
+    db_path = tmp_path / "legacy_schema.db"
+    first: TResponseInputItem = {"role": "user", "content": "first"}
+    last: TResponseInputItem = {"role": "assistant", "content": "last"}
+    setup = AdvancedSQLiteSession(session_id="legacy", db_path=db_path, create_tables=True)
+    try:
+        await setup.add_items([first, last])
+        with setup._locked_connection() as conn:
+            conn.execute("DROP INDEX IF EXISTS idx_structure_message")
+            conn.commit()
+    finally:
+        setup.close()
+
+    legacy = AdvancedSQLiteSession(session_id="legacy", db_path=db_path, create_tables=False)
+    try:
+        assert await legacy.pop_item() == last
+        assert await legacy.get_items() == [first]
+        # This existing index covers the explicit lookup but not the foreign-key check.
+        with legacy._locked_connection() as conn:
+            conn.execute(
+                "CREATE INDEX idx_structure_message ON message_structure(session_id, message_id)"
+            )
+            conn.commit()
+    finally:
+        legacy.close()
+
+    class ForeignKeySession(AdvancedSQLiteSession):
+        @staticmethod
+        def _configure_connection(conn: sqlite3.Connection) -> None:
+            AdvancedSQLiteSession._configure_connection(conn)
+            conn.execute("PRAGMA foreign_keys = ON")
+
+    for expected in (first, None):
+        upgraded = ForeignKeySession(session_id="legacy", db_path=db_path, create_tables=True)
+        try:
+            with upgraded._locked_connection() as conn:
+                indexes = conn.execute(
+                    """
+                    SELECT name FROM sqlite_master
+                    WHERE type = 'index' AND name GLOB 'idx_structure_message*'
+                    """
+                ).fetchall()
+                info = "SELECT name FROM pragma_index_info(?) ORDER BY seqno"
+                columns = [tuple(row[0] for row in conn.execute(info, index)) for index in indexes]
+            assert sorted(columns) == [("message_id", "session_id"), ("session_id", "message_id")]
+            assert await upgraded.pop_item() == expected
+        finally:
+            upgraded.close()
+
+
 @contextlib.contextmanager
 def _gate_worker(target_name: str):
     """Deterministically pause a session worker to control interleaving.
