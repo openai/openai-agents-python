@@ -143,6 +143,7 @@ from .run_internal.run_steps import (
     SingleStepResult,
 )
 from .run_internal.session_persistence import (
+    _is_plain_function_batch,
     _session_get_items,
     admit_pending_input,
     commit_server_pending_input,
@@ -2050,7 +2051,16 @@ class AgentRunner:
                                 )
                                 != "program_output"
                             }
-                            for item in generated_items:
+                            # With no earlier items, a shared view already contains every call.
+                            # Reading an earlier custom item can change the new batch.
+                            calls_to_check = generated_items
+                            if (
+                                not turn_result.pre_step_items
+                                and turn_result.session_step_items is None
+                                and _is_plain_function_batch(turn_session_items)
+                            ):
+                                calls_to_check = []
+                            for item in calls_to_check:
                                 if item.type != "tool_call_item":
                                     continue
                                 call_id = (

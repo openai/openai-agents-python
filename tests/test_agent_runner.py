@@ -1842,6 +1842,115 @@ def _find_reasoning_input_item(
 
 
 @pytest.mark.asyncio
+async def test_session_records_every_call_and_output_across_tool_batches() -> None:
+    @function_tool
+    async def echo(value: int) -> str:
+        return str(value)
+
+    model = ScriptedModel()
+    for batch in ((1, 2, 3, 4), (5, 6)):
+        model.enqueue(
+            [
+                get_function_tool_call("echo", json.dumps({"value": i}), call_id=f"call-{i}")
+                for i in batch
+            ]
+        )
+    model.enqueue([assistant_message("done")])
+    session = SimpleListSession()
+    result = await Runner.run(Agent(name="test", model=model, tools=[echo]), "go", session=session)
+
+    assert result.final_output == "done"
+    saved = await session.get_items()
+    assert [
+        (row["call_id"], row.get("output"))
+        for row in saved
+        if isinstance(row, dict) and "call_id" in row
+    ] == [
+        ("call-1", None),
+        ("call-2", None),
+        ("call-3", None),
+        ("call-4", None),
+        ("call-1", "1"),
+        ("call-2", "2"),
+        ("call-3", "3"),
+        ("call-4", "4"),
+        ("call-5", None),
+        ("call-6", None),
+        ("call-5", "5"),
+        ("call-6", "6"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_session_preserves_custom_tool_call_comparison_before_writing() -> None:
+    effects = 0
+
+    class CustomCall(ResponseFunctionToolCall):
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("custom comparison failed")
+
+    @function_tool
+    async def ping() -> str:
+        nonlocal effects
+        effects += 1
+        return "pong"
+
+    model = ScriptedModel()
+    model.enqueue(
+        [
+            CustomCall(type="function_call", name="ping", arguments="{}", call_id=call_id)
+            for call_id in ("first", "second", "third", "fourth")
+        ]
+    )
+    session = SimpleListSession()
+    with pytest.raises(RuntimeError, match="custom comparison failed"):
+        await Runner.run(Agent(name="test", model=model, tools=[ping]), "go", session=session)
+
+    assert effects == 4
+    assert await session.get_items() == [{"role": "user", "content": "go"}]
+
+
+@pytest.mark.asyncio
+async def test_session_keeps_late_comparison_errors_across_tool_batches() -> None:
+    calls: dict[int, ResponseFunctionToolCall] = {}
+
+    class CustomArguments(str):
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("changed during session save")
+
+    class EarlierCall(ResponseFunctionToolCall):
+        def __getattribute__(self, name: str) -> Any:
+            value = super().__getattribute__(name)
+            if name == "call_id" and len(calls) == 5:
+                calls[2].arguments = CustomArguments(calls[1].arguments)
+            return value
+
+    @function_tool
+    async def echo(ctx: ToolContext[None], value: int) -> str:
+        assert ctx.tool_call is not None
+        calls[value] = ctx.tool_call
+        return str(value)
+
+    model = ScriptedModel()
+    model.enqueue(
+        [EarlierCall(type="function_call", name="echo", arguments='{"value":0}', call_id="first")]
+    )
+    model.enqueue(
+        [
+            get_function_tool_call("echo", json.dumps({"value": i}), call_id=f"call-{i}")
+            for i in range(1, 5)
+        ]
+    )
+    model.enqueue([assistant_message("done")])
+    session = SimpleListSession()
+    with pytest.raises(RuntimeError, match="changed during session save"):
+        await Runner.run(Agent(name="test", model=model, tools=[echo]), "go", session=session)
+
+    assert set(calls) == {0, 1, 2, 3, 4}
+    assert len(await session.get_items()) == 3
+
+
+@pytest.mark.asyncio
 async def test_function_tool_queue_preserves_fifo_across_multiple_refills():
     started: list[int] = []
     completed: list[int] = []

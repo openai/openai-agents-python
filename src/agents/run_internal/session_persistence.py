@@ -11,8 +11,10 @@ import hashlib
 import inspect
 import json
 from collections import Counter, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
+
+from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 
 from .. import _debug
 from .._tool_identity import get_hosted_mcp_approval_request_identity
@@ -26,6 +28,7 @@ from ..items import (
     MCPApprovalResponseItem,
     ModelResponse,
     RunItem,
+    ToolCallItem,
     ToolCallOutputItem,
     TResponseInputItem,
 )
@@ -625,6 +628,53 @@ async def persist_session_items_for_guardrail_trip(
     return updated_session_input_items
 
 
+def _is_plain_function_batch(items: list[RunItem]) -> bool:
+    """Check whether session membership follows from distinct native call and output IDs.
+
+    Custom items can run user code during equality checks. For one agent's plain
+    function records, distinct IDs settle equality before any Python tool output.
+    """
+    # Avoid building two sets for fewer than four call/output pairs.
+    if type(items) is not list or len(items) < 8 or type(items[0]) is not ToolCallItem:
+        return False
+    agent = items[0].agent
+    if type(agent) is not Agent:
+        return False
+    calls: set[str] = set()
+    outputs: set[str] = set()
+    for item in items:
+        if type(item) is ToolCallItem:
+            call = item.raw_item
+            if (
+                type(call) is not ResponseFunctionToolCall
+                or getattr(call, "__pydantic_private__", None) is not None
+                or call.model_extra
+            ):
+                return False
+            fields: Mapping[str, object] = vars(call)
+            expected_type = "tool_call_item"
+            ids = calls
+        elif type(item) is ToolCallOutputItem and type(item.raw_item) is dict:
+            fields = item.raw_item
+            expected_type = "tool_call_output_item"
+            ids = outputs
+        else:
+            return False
+        if item.agent is not agent or type(item.type) is not str or item.type != expected_type:
+            return False
+        if any(
+            type(key) is not str
+            or (value is not None and type(value) is not str and type(value) is not bool)
+            for key, value in fields.items()
+        ):
+            return False
+        call_id = fields.get("call_id")
+        if type(call_id) is not str or not call_id or call_id in ids:
+            return False
+        ids.add(call_id)
+    return calls == outputs
+
+
 def session_items_for_turn(turn_result: SingleStepResult) -> list[RunItem]:
     """Return the items to persist for a turn, preferring session_step_items when set."""
     items = (
@@ -819,7 +869,14 @@ async def save_result_to_session(
         new_run_items = []
     else:
         new_run_items = new_items[already_persisted:]
-    if run_state is not None and new_items and new_run_items:
+    if (
+        run_state is not None
+        and new_items
+        and new_run_items
+        and (already_persisted or not _is_plain_function_batch(new_items))
+    ):
+        # With no persisted prefix, every member of a plain batch is already in the slice.
+        # Keep the original comparisons for custom items and partially persisted turns.
         missing_outputs = [
             item
             for item in new_items
