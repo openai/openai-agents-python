@@ -243,6 +243,71 @@ def test_canonical_function_identity_preserves_null_argument_values() -> None:
     assert tool_invocation_identity(call_with_null) != tool_invocation_identity(call_without_value)
 
 
+def test_identity_rechecks_arrays_and_sorts_every_record() -> None:
+    call = {"type": "function_call", "call_id": "call_0", "name": "lookup"}
+    args = {
+        "ids": [1, 2, 3],
+        "rows": [{"id": 1, "note": None}, {"note": None, "id": 2}, {"id": 3, "note": "new"}],
+        "mixed": [None, {"other": [3]}],
+    }
+    expected = tool_invocation_identity({**call, "arguments": args})
+    assert expected is not None
+    for sort_keys in (False, True):
+        encoded = json.dumps(args, sort_keys=sort_keys)
+        assert tool_invocation_identity({**call, "arguments": encoded}) == expected
+        changed = json.loads(encoded)
+        changed["rows"][1]["id"] = 4
+        assert tool_invocation_identity({**call, "arguments": json.dumps(changed)}) != expected
+        changed = json.loads(encoded)
+        changed["rows"][-1]["note"] = None
+        assert tool_invocation_identity({**call, "arguments": json.dumps(changed)}) != expected
+
+
+def test_identity_reads_later_rows_after_normalizing_the_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+
+    call = {"type": "function_call", "call_id": "call_0", "name": "lookup"}
+    expected = tool_invocation_identity({**call, "arguments": '[{"x":1},{"x":99},null]'})
+    rows = [{"x": 1}, {"x": 2}, None]
+
+    class ObservedMapping(Mapping[str, object]):
+        @classmethod
+        def __subclasshook__(cls, candidate: type) -> bool:
+            if candidate is int:
+                rows[1] = {"x": 99}
+            return candidate is dict
+
+    monkeypatch.setattr("agents._tool_invocation.Mapping", ObservedMapping)
+    monkeypatch.setattr(json, "loads", lambda *args, **kwargs: rows)
+    assert tool_invocation_identity({**call, "arguments": '[{"x":1},{"x":2},null]'}) == expected
+
+
+def test_identity_preserves_key_objects_from_each_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    keys = [value.decode() for value in (b"item id", b"item id")]
+    rows = [{key: index} for index, key in enumerate(keys)]
+    observed: list[str] = []
+    dumps = json.dumps
+
+    def encode(payload: dict[str, Any], **kwargs: Any) -> str:
+        if "arguments" in payload:
+            observed.extend(next(iter(row)) for row in payload["arguments"])
+        return dumps(payload, **kwargs)
+
+    call = {
+        "type": "function_call",
+        "call_id": "call_0",
+        "name": "lookup",
+        "arguments": dumps(rows),
+    }
+    monkeypatch.setattr(json, "loads", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(json, "dumps", encode)
+    assert tool_invocation_identity(call) is not None
+    assert observed[0] is keys[0]
+    assert observed[1] is keys[1]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_type", ["custom", "function"])
 async def test_completed_apply_patch_fallback_run_state_round_trip(fallback_type: str) -> None:
@@ -2568,6 +2633,38 @@ async def test_serialized_pending_approval_keeps_its_invocation_binding() -> Non
         await Runner.run(agent, restored, run_config=run_config)
 
     assert executed == ["safe"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["non_streamed", "streamed"])
+@pytest.mark.parametrize("approve", [False, True])
+async def test_restored_decision_checks_every_record(
+    mode: Literal["non_streamed", "streamed"], approve: bool
+) -> None:
+    executed: list[int] = []
+
+    @function_tool(needs_approval=True, strict_mode=False)
+    def record(rows: list[dict[str, int]]) -> str:
+        executed.extend(row["id"] for row in rows)
+        return "done"
+
+    model = ScriptedModel()
+    for last_id in (2, 3):
+        args = json.dumps({"rows": [{"id": 1}, {"id": last_id}]})
+        model.enqueue([get_function_tool_call("record", args, call_id="call_0")])
+    agent = Agent(name="agent", tools=[record], model="scripted-provider-model")
+    config = RunConfig(model_provider=_ScriptedProvider(model))
+    first = await _run(agent, "record", run_config=config, mode=mode)
+    state = first.to_state()
+    if approve:
+        state.approve(first.interruptions[0])
+    else:
+        state.reject(first.interruptions[0])
+    restored = await RunState.from_string(agent, state.to_string())
+
+    with pytest.raises(ModelBehaviorError, match="unique call ID"):
+        await _run(agent, restored, run_config=config, mode=mode)
+    assert executed == ([1, 2] if approve else [])
 
 
 @pytest.mark.asyncio

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection, Mapping, Sequence
+from abc import get_cache_token
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from itertools import chain
 from typing import Any, TypeGuard
 
 from pydantic import BaseModel
@@ -90,16 +92,73 @@ def _has_other_model_type(value: Any, types: Collection[str]) -> bool:
     )
 
 
-def _normalize_value(value: Any, *, exclude_none: bool = False) -> Any:
+def _is_json_scalar(value: Any) -> bool:
+    kind = type(value)
+    return value is None or kind is int or kind is str or kind is float or kind is bool
+
+
+def _copy_matching_entries(first: Any, result: list[Any], items: Iterator[Any]) -> Iterator[Any]:
+    """Copy rows matching the first normalized entry, then return the unprocessed tail."""
+    if _is_json_scalar(first) and result[0] is first:
+        kind = type(first)
+        for item in items:
+            if type(item) is not kind:
+                return chain((item,), items)
+            result.append(item)
+        return items
+    normalized = result[0]
+    if type(first) is not dict or type(normalized) is not dict or len(first) != len(normalized):
+        return items
+    fields = {}
+    # A decoder can retain and resize the original dictionary.
+    for key, value in first.copy().items():
+        if type(key) is not str or not _is_json_scalar(value):
+            return items
+        if key not in normalized or normalized[key] is not value:
+            return items
+        fields[key] = type(value)
+    for row in items:
+        if type(row) is not dict:
+            return chain((row,), items)
+        record = row.copy()
+        if len(record) != len(fields):
+            return chain((row,), items)
+        for key, value in record.items():
+            if type(key) is not str or type(value) is not fields.get(key):
+                return chain((row,), items)
+        result.append({key: record[key] for key in sorted(record)})
+    return items
+
+
+def _normalize_value(value: Any, *, exclude_none: bool = False, decoded: bool = False) -> Any:
     mapping = _as_mapping(value)
     if mapping is not None:
         return {
-            str(key): _normalize_value(item, exclude_none=exclude_none)
+            str(key): _normalize_value(item, exclude_none=exclude_none, decoded=decoded)
             for key, item in sorted(mapping.items(), key=lambda pair: str(pair[0]))
             if not (exclude_none and item is None)
         }
     if isinstance(value, Sequence) and not isinstance(value, _STRING_TYPES):
-        return [_normalize_value(item, exclude_none=exclude_none) for item in value]
+        # Normalize the first entry at the original depth before reading
+        # its peers. Collection checks can run application code.
+        if decoded and type(value) is list and len(value) > 1:
+            items: Iterator[Any] = iter(value)
+            try:
+                first = next(items)
+            except StopIteration:
+                # A decoder can clear its list after the length check.
+                return []
+            token = get_cache_token()
+            result = [_normalize_value(item, decoded=True) for item in (first,)]
+            if get_cache_token() == token:
+                items = _copy_matching_entries(first, result, items)
+            # A custom decoder can keep the list and release the first object later.
+            del first
+            result += [_normalize_value(item, decoded=True) for item in items]
+            return result
+        return [
+            _normalize_value(item, exclude_none=exclude_none, decoded=decoded) for item in value
+        ]
     if value is None or isinstance(value, _JSON_PRIMITIVES):
         return value
     return str(value)
@@ -117,7 +176,7 @@ def _normalize_arguments(value: Any) -> Any:
         )
     except (TypeError, ValueError, json.JSONDecodeError):
         return value
-    return _normalize_value(parsed)
+    return _normalize_value(parsed, decoded=type(value) is str)
 
 
 def _unwrap_hosted_mcp_approval(raw_item: Any) -> Mapping[str, Any] | None:
