@@ -102,6 +102,8 @@ class _NodeBudget:
     def __init__(self, limit: int, *, reject_open_objects: bool = False) -> None:
         self.remaining = limit
         self.reject_open_objects = reject_open_objects
+        self.retained_refs: set[str] = set()
+        self.has_recursive_ref = False
 
     def spend(self) -> None:
         self.remaining -= 1
@@ -121,46 +123,94 @@ def ensure_strict_json_schema(
     """Mutates the given JSON schema to ensure it conforms to the `strict` standard
     that the OpenAI API expects.
     """
+    normalized, root_error = _prepare_strict_json_schema(
+        schema, reject_open_objects=_reject_open_objects
+    )
+    if root_error is not None:
+        raise UserError(root_error)
+    return normalized
+
+
+def _prepare_strict_json_schema(
+    schema: dict[str, Any], *, reject_open_objects: bool = False
+) -> tuple[dict[str, Any], str | None]:
+    """Return the normalized schema and any restriction that only applies at the root."""
     _validate_json_schema_depth(schema)
     if schema == {}:
-        return copy.deepcopy(_EMPTY_SCHEMA)
-    budget = _NodeBudget(_MAX_SCHEMA_NODES, reject_open_objects=_reject_open_objects)
-    return _ensure_strict_root(
-        _ensure_strict_json_schema(
-            schema,
-            path=(),
-            root=schema,
-            budget=budget,
-        )
+        return copy.deepcopy(_EMPTY_SCHEMA), None
+    budget = _NodeBudget(_MAX_SCHEMA_NODES, reject_open_objects=reject_open_objects)
+    normalized = _ensure_strict_json_schema(
+        schema,
+        path=(),
+        root=schema,
+        budget=budget,
     )
+    if is_list(normalized.get("anyOf")):
+        return normalized, "The root of a strict JSON schema must not use `anyOf`."
 
-
-def _ensure_strict_root(schema: dict[str, Any]) -> dict[str, Any]:
-    if is_list(schema.get("anyOf")):
-        raise UserError("The root of a strict JSON schema must not use `anyOf`.")
-
-    typ = schema.get("type")
+    typ = normalized.get("type")
     if is_list(typ) and "object" in typ:
         if typ == ["object"]:
-            schema["type"] = "object"
+            normalized["type"] = "object"
         else:
-            raise UserError(
+            return normalized, (
                 "The root of a strict JSON schema must be a non-nullable object, but its type is "
                 f"{typ}. Make the root a plain object, or update the function or output tool to "
                 "not use a strict schema."
             )
-    return schema
+    return normalized, None
 
 
-# Adapted from https://github.com/openai/openai-python/blob/main/src/openai/lib/_pydantic.py
 def _ensure_strict_json_schema(
     json_schema: object,
     *,
     path: tuple[str, ...],
     root: dict[str, object],
-    budget: _NodeBudget | None = None,
+    budget: _NodeBudget,
+) -> dict[str, Any]:
+    result = _normalize_schema(json_schema, path=path, root=root, budget=budget)
+    if budget.has_recursive_ref:
+        # The added anyOf list and reference object must fit the same limit on the next copy.
+        _validate_json_schema_depth(result)
+        # Only keep pointers into schemas that the walk normalizes at a stable location.
+        for ref in budget.retained_refs:
+            _check_retained_ref(root, ref)
+    return result
+
+
+def _check_retained_ref(root: dict[str, object], ref: str) -> None:
+    """Allow only paths whose targets the normalizer visits without moving them."""
+    if ref == "#":
+        return
+    try:
+        keys = iter(_parse_ref_path(ref))
+        for key in keys:
+            if key in ("$defs", "definitions", "properties"):
+                next(keys)
+            elif key != "items":
+                break
+        else:
+            resolve_ref(root=root, ref=ref)
+            return
+    except (AssertionError, KeyError, StopIteration, ValueError):
+        pass
+    raise UserError(
+        "Strict conversion cannot verify a retained reference in this recursive schema. "
+        "Use a reference to a named definition or disable strict mode."
+    )
+
+
+# Adapted from https://github.com/openai/openai-python/blob/main/src/openai/lib/_pydantic.py
+def _normalize_schema(
+    json_schema: object,
+    *,
+    path: tuple[str, ...],
+    root: dict[str, object],
+    budget: _NodeBudget,
     depth: int = 1,
     inside_nested_resource: bool = False,
+    ancestors: frozenset[tuple[str, ...]] = frozenset(),
+    pending: frozenset[tuple[str, ...]] = frozenset(),
 ) -> dict[str, Any]:
     if depth > _MAX_SCHEMA_DEPTH:
         raise UserError(_SCHEMA_DEPTH_ERROR)
@@ -173,8 +223,6 @@ def _ensure_strict_json_schema(
 
     # Bound the total number of nodes we expand so a malicious `$ref` fan-out cannot expand
     # exponentially and exhaust CPU and memory.
-    if budget is None:
-        budget = _NodeBudget(_MAX_SCHEMA_NODES)
     budget.spend()
     next_depth = depth + 1
     inside_nested_resource = inside_nested_resource or (
@@ -197,28 +245,35 @@ def _ensure_strict_json_schema(
                 "without changing its accepted values."
             )
 
+    # A reference is productive only after descending into a child value. Aliases and union
+    # branches still describe the same value, so keep their paths pending until that descent.
+    pending = pending | {path}
     defs = json_schema.get("$defs")
     if is_dict(defs):
         for def_name, def_schema in defs.items():
-            _ensure_strict_json_schema(
+            _normalize_schema(
                 def_schema,
                 path=(*path, "$defs", def_name),
                 root=root,
                 budget=budget,
                 depth=next_depth,
                 inside_nested_resource=inside_nested_resource,
+                ancestors=ancestors,
+                pending=pending,
             )
 
     definitions = json_schema.get("definitions")
     if is_dict(definitions):
         for definition_name, definition_schema in definitions.items():
-            _ensure_strict_json_schema(
+            _normalize_schema(
                 definition_schema,
                 path=(*path, "definitions", definition_name),
                 root=root,
                 budget=budget,
                 depth=next_depth,
                 inside_nested_resource=inside_nested_resource,
+                ancestors=ancestors,
+                pending=pending,
             )
 
     typ = json_schema.get("type")
@@ -253,13 +308,14 @@ def _ensure_strict_json_schema(
     if is_dict(properties):
         json_schema["required"] = list(properties.keys())
         json_schema["properties"] = {
-            key: _ensure_strict_json_schema(
+            key: _normalize_schema(
                 prop_schema,
                 path=(*path, "properties", key),
                 root=root,
                 budget=budget,
                 depth=next_depth,
                 inside_nested_resource=inside_nested_resource,
+                ancestors=ancestors | pending,
             )
             for key, prop_schema in properties.items()
         }
@@ -268,26 +324,29 @@ def _ensure_strict_json_schema(
     # { 'type': 'array', 'items': {...} }
     items = json_schema.get("items")
     if is_dict(items):
-        json_schema["items"] = _ensure_strict_json_schema(
+        json_schema["items"] = _normalize_schema(
             items,
             path=(*path, "items"),
             root=root,
             budget=budget,
             depth=next_depth,
             inside_nested_resource=inside_nested_resource,
+            ancestors=ancestors | pending,
         )
 
     # unions
     any_of = json_schema.get("anyOf")
     if is_list(any_of):
         json_schema["anyOf"] = [
-            _ensure_strict_json_schema(
+            _normalize_schema(
                 variant,
                 path=(*path, "anyOf", str(i)),
                 root=root,
                 budget=budget,
                 depth=next_depth,
                 inside_nested_resource=inside_nested_resource,
+                ancestors=ancestors,
+                pending=pending,
             )
             for i, variant in enumerate(any_of)
         ]
@@ -301,13 +360,15 @@ def _ensure_strict_json_schema(
         if not is_list(existing_any_of):
             existing_any_of = []
         json_schema["anyOf"] = existing_any_of + [
-            _ensure_strict_json_schema(
+            _normalize_schema(
                 variant,
                 path=(*path, "oneOf", str(i)),
                 root=root,
                 budget=budget,
                 depth=next_depth,
                 inside_nested_resource=inside_nested_resource,
+                ancestors=ancestors,
+                pending=pending,
             )
             for i, variant in enumerate(one_of)
         ]
@@ -332,13 +393,15 @@ def _ensure_strict_json_schema(
                     budget=budget,
                 )
             else:
-                strict_entry = _ensure_strict_json_schema(
+                strict_entry = _normalize_schema(
                     entry,
                     path=(*path, "allOf", "0"),
                     root=root,
                     budget=budget,
                     depth=next_depth,
                     inside_nested_resource=inside_nested_resource,
+                    ancestors=ancestors,
+                    pending=pending,
                 )
             json_schema.pop("allOf")
             if not explicitly_closed:
@@ -347,23 +410,27 @@ def _ensure_strict_json_schema(
             merged = _merge_single_all_of(entry=strict_entry, parent=json_schema)
             json_schema.clear()
             json_schema.update(merged)
-            return _ensure_strict_json_schema(
+            return _normalize_schema(
                 json_schema,
                 path=path,
                 root=root,
                 budget=budget,
                 depth=next_depth,
                 inside_nested_resource=inside_nested_resource,
+                ancestors=ancestors,
+                pending=pending,
             )
         else:
             json_schema["allOf"] = [
-                _ensure_strict_json_schema(
+                _normalize_schema(
                     entry,
                     path=(*path, "allOf", str(i)),
                     root=root,
                     budget=budget,
                     depth=next_depth,
                     inside_nested_resource=inside_nested_resource,
+                    ancestors=ancestors,
+                    pending=pending,
                 )
                 for i, entry in enumerate(all_of)
             ]
@@ -389,38 +456,53 @@ def _ensure_strict_json_schema(
                 f"Expected `$ref: {ref}` to resolve to a dictionary but got {resolved}"
             )
 
-        # Pop the current `$ref` first so that if the resolved schema is itself a `$ref`
-        # (chained refs), we preserve it for the recursive expansion below instead of
-        # silently dropping it.
-        json_schema.pop("$ref")
-        # properties from the json schema take priority over the ones on the `$ref`
-        json_schema.update({**resolved, **json_schema})
-        # Since the schema expanded from `$ref` might not have `additionalProperties: false` applied
-        # we call `_ensure_strict_json_schema` again to fix the inlined schema and ensure it's valid
-        return _ensure_strict_json_schema(
+        ref_path = _parse_ref_path(ref)
+        recursive = ref_path in ancestors
+        if recursive:
+            # Inlining an enclosing schema would repeat forever. Keep the annotations and put
+            # the bare reference in a single-branch union, which accepts exactly the same values.
+            json_schema["anyOf"] = [{"$ref": json_schema.pop("$ref")}]
+            budget.has_recursive_ref = True
+        else:
+            # Pop the current `$ref` first so a chained reference survives the merge.
+            json_schema.pop("$ref")
+            json_schema.update({**resolved, **json_schema})
+
+        return _normalize_schema(
             json_schema,
-            path=path,
+            path=path if recursive else ref_path,
             root=root,
             budget=budget,
             depth=next_depth,
             inside_nested_resource=inside_nested_resource,
+            ancestors=ancestors,
+            pending=pending,
         )
 
     if budget.reject_open_objects and "$ref" in json_schema:
         raise UserError(_UNVALIDATED_REF_ERROR)
+    if isinstance(ref, str):
+        budget.retained_refs.add(ref)
 
     return json_schema
 
 
-def resolve_ref(*, root: dict[str, object], ref: str) -> object:
+def _parse_ref_path(ref: str) -> tuple[str, ...]:
+    """Split a `$ref` into the JSON Pointer keys it names, decoded and unescaped."""
     if not ref.startswith("#/"):
         raise ValueError(f"Unexpected $ref format {ref!r}; Does not start with #/")
 
     # Decode the URI fragment before interpreting JSON Pointer separators and escapes.
-    path = unquote(ref[2:], errors="strict").split("/")
+    return tuple(
+        raw_key.replace("~1", "/").replace("~0", "~")
+        for raw_key in unquote(ref[2:], errors="strict").split("/")
+    )
+
+
+def resolve_ref(*, root: dict[str, object], ref: str) -> object:
+    path = _parse_ref_path(ref)
     resolved = root
-    for raw_key in path:
-        key = raw_key.replace("~1", "/").replace("~0", "~")
+    for key in path:
         value = resolved[key]
         assert is_dict(value), (
             f"encountered non-dictionary entry while resolving {ref} - {resolved}"

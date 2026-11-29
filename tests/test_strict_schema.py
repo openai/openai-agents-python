@@ -1,10 +1,11 @@
 import copy
+import json
 from collections import OrderedDict
 
 import pytest
 
 from agents.exceptions import UserError
-from agents.strict_schema import ensure_strict_json_schema
+from agents.strict_schema import ensure_strict_json_schema, resolve_ref
 
 
 def _nested_object_schema(depth: int) -> dict[str, object]:
@@ -990,3 +991,273 @@ def test_ref_with_anchor_is_still_expanded():
         "$anchor": "value",
         "type": "string",
     }
+
+
+def test_annotated_recursive_ref_survives_output_and_function_schemas() -> None:
+    from typing import Annotated
+
+    from pydantic import BaseModel, Field
+
+    from agents import AgentOutputSchema
+    from agents.function_schema import function_schema
+
+    class Step(BaseModel):
+        name: str
+        next: Annotated["Step", Field(description="next step")] | None = None
+
+    def run_plan(step: Step) -> str:
+        return step.name
+
+    output = AgentOutputSchema(Step)
+    tool = function_schema(run_plan, strict_json_schema=True)
+    for schema in (output.json_schema(), tool.params_json_schema):
+        assert schema["type"] == "object"
+        step = schema["$defs"]["Step"]
+        assert step["additionalProperties"] is False
+        assert step["required"] == ["name", "next"]
+        assert step["properties"]["next"]["anyOf"] == [
+            {"description": "next step", "anyOf": [{"$ref": "#/$defs/Step"}]},
+            {"type": "null"},
+        ]
+        assert ensure_strict_json_schema(copy.deepcopy(schema)) == schema
+
+    value = Step(name="a", next=Step(name="b", next=None))
+    assert output.validate_json(value.model_dump_json()) == value
+    with pytest.raises(UserError, match="reference whose target was not validated"):
+        ensure_strict_json_schema(Step.model_json_schema(), _reject_open_objects=True)
+
+
+def test_mutually_recursive_annotated_refs_keep_independent_definitions() -> None:
+    schema = {
+        "definitions": {
+            "A/B": {
+                "type": "array",
+                "items": {"$ref": "#/definitions/Child", "description": "child"},
+            },
+            "Child": {
+                "type": "object",
+                "properties": {"parent": {"$ref": "#/definitions/A~1B", "title": "parent"}},
+            },
+        },
+        "type": "object",
+        "properties": {"root": {"$ref": "#/definitions/A~1B"}},
+    }
+
+    result = ensure_strict_json_schema(schema)
+    definitions = result["definitions"]
+    child = definitions["A/B"]["items"]
+    assert child["description"] == "child"
+    assert child["properties"]["parent"] == {
+        "title": "parent",
+        "anyOf": [{"$ref": "#/definitions/A~1B"}],
+    }
+    # The use-site description must stay off the shared definition.
+    assert "description" not in definitions["Child"]
+    assert definitions["Child"]["properties"]["parent"]["title"] == "parent"
+
+
+def test_recursive_ref_does_not_discard_nested_reference_targets() -> None:
+    schema = {
+        "$defs": {
+            "Node": {
+                "type": "object",
+                "properties": {
+                    "child": {"$ref": "#/$defs/Node", "$defs": {"Name": {"type": "string"}}},
+                    "name": {"$ref": "#/$defs/Node/properties/child/$defs/Name"},
+                },
+            }
+        },
+        "$ref": "#/$defs/Node",
+    }
+
+    with pytest.raises(UserError, match="reference whose target was not validated"):
+        ensure_strict_json_schema(copy.deepcopy(schema), _reject_open_objects=True)
+    result = ensure_strict_json_schema(schema)
+    child = result["$defs"]["Node"]["properties"]["child"]
+    assert child["anyOf"] == [{"$ref": "#/$defs/Node"}]
+    assert resolve_ref(root=result, ref="#/$defs/Node/properties/child/$defs/Name") == {
+        "type": "string"
+    }
+
+
+def test_annotated_recursive_ref_to_enclosing_union() -> None:
+    from typing import Annotated
+
+    from pydantic import BaseModel, Field
+    from typing_extensions import TypeAliasType
+
+    from agents import AgentOutputSchema
+
+    Tree = TypeAliasType("Tree", str | list[Annotated["Tree", Field(description="branch")]])
+
+    class Forest(BaseModel):
+        tree: Tree
+
+    output = AgentOutputSchema(Forest)
+    tree = output.json_schema()["$defs"]["Tree"]
+    assert tree["anyOf"][1]["items"] == {
+        "description": "branch",
+        "anyOf": [{"$ref": "#/$defs/Tree"}],
+    }
+    assert output.validate_json('{"tree":["leaf",["twig"]]}') == Forest(tree=["leaf", ["twig"]])
+
+
+def test_inlined_ref_keeps_other_pointers_to_its_children_strict() -> None:
+    ref = "#/components/schemas/Wrapper"
+    schema = {
+        "components": {
+            "schemas": {
+                "Wrapper": {
+                    "type": "object",
+                    "properties": {
+                        "child": {"type": "object", "properties": {"name": {"type": "string"}}}
+                    },
+                }
+            }
+        },
+        "type": "object",
+        "properties": {
+            "wrapper": {"$ref": ref, "description": "wrapper"},
+            "child": {"$ref": ref + "/properties/child"},
+        },
+    }
+
+    result = json.loads(json.dumps(ensure_strict_json_schema(schema)))
+    child = resolve_ref(root=result, ref=result["properties"]["child"]["$ref"])
+    assert child == {
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+        "additionalProperties": False,
+    }
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_recursive_ref_rejects_target_outside_normalized_schema(alias: bool) -> None:
+    ref = "#/components/Alias" if alias else "#/components/Node"
+    schema = {
+        "components": {
+            "Alias": {"$ref": "#/components/Node"},
+            "Node": {
+                "type": "object",
+                "properties": {
+                    "next": {"anyOf": [{"$ref": ref, "description": "next"}, {"type": "null"}]}
+                },
+            },
+        },
+        "type": "object",
+        "properties": {"head": {"$ref": ref, "title": "head"}},
+    }
+
+    with pytest.raises(UserError, match="cannot verify"):
+        ensure_strict_json_schema(schema)
+
+
+def test_recursive_annotated_alias_keeps_its_reference() -> None:
+    from typing import Annotated
+
+    from pydantic import BaseModel, Field
+    from typing_extensions import TypeAliasType
+
+    from agents import AgentOutputSchema
+
+    Alias = TypeAliasType("Alias", Annotated["Node", Field(title="alias")])
+
+    class Node(BaseModel):
+        next: Annotated[Alias, Field(description="next")] | None
+
+    class Doc(BaseModel):
+        head: Alias
+
+    Node.model_rebuild()
+    output = AgentOutputSchema(Doc)
+    assert output.validate_json('{"head":{"next":null}}') == Doc(head=Node(next=None))
+    alias = output.json_schema()["$defs"]["Alias"]
+    assert alias["title"] == "alias"
+    assert alias["properties"]["next"]["anyOf"][0] == {
+        "description": "next",
+        "anyOf": [{"$ref": "#/$defs/Alias"}],
+    }
+
+
+def test_acyclic_inlining_preserves_pointer_into_original_all_of() -> None:
+    from jsonschema import Draft202012Validator
+
+    ref = "#/components/schemas/Wrapper"
+    schema = {
+        "components": {"schemas": {"Wrapper": {"allOf": [{"type": "string"}]}}},
+        "type": "object",
+        "properties": {
+            "wrapper": {"$ref": ref, "description": "wrapper"},
+            "child": {"$ref": ref + "/allOf/0"},
+        },
+    }
+
+    result = json.loads(json.dumps(ensure_strict_json_schema(schema)))
+    Draft202012Validator(result).validate({"wrapper": "a", "child": "b"})
+
+
+def test_annotated_alias_cycle_without_a_concrete_target_is_rejected() -> None:
+    schema = {
+        "components": {"A": {"$ref": "#/components/B"}, "B": {"$ref": "#/components/A"}},
+        "type": "object",
+        "properties": {"item": {"$ref": "#/components/A", "description": "item"}},
+    }
+    with pytest.raises(UserError, match="too deeply nested"):
+        ensure_strict_json_schema(schema)
+
+
+def test_reference_to_enclosing_path_outside_the_walk_still_inlines() -> None:
+    schema = {
+        "components": {
+            "Root": {
+                "type": "string",
+                "contentSchema": {"$ref": "#/components/Root"},
+            }
+        },
+        "type": "object",
+        "properties": {"item": {"$ref": "#/components/Root/contentSchema", "description": "item"}},
+    }
+    result = ensure_strict_json_schema(schema, _reject_open_objects=True)
+    assert result["properties"]["item"]["type"] == "string"
+    assert result["properties"]["item"]["description"] == "item"
+
+
+@pytest.mark.parametrize("keyword", ["allOf", "oneOf"])
+def test_recursive_conversion_rejects_pointer_into_rewritten_union(keyword: str) -> None:
+    from jsonschema import Draft202012Validator
+
+    ref = "#/$defs/Node"
+    node = {
+        "type": "object",
+        "properties": {"next": {"anyOf": [{"$ref": ref, "description": "next"}, {"type": "null"}]}},
+        # Flattening the outer allOf can leave the same path naming a different schema.
+        "allOf": [{"description": "first"}, {"description": "second"}],
+    }
+    schema = {
+        "$defs": {"Node": {keyword: [node]}},
+        "type": "object",
+        "properties": {"head": {"$ref": ref}, "child": {"$ref": f"{ref}/{keyword}/0"}},
+    }
+    instance = {"head": {"next": None}, "child": 1}
+    assert not Draft202012Validator(schema).is_valid(instance)
+    with pytest.raises(UserError, match="cannot verify"):
+        ensure_strict_json_schema(schema)
+
+
+def test_annotated_recursive_schema_fits_the_copy_depth(monkeypatch: pytest.MonkeyPatch) -> None:
+    ref = "#/$defs/Tree"
+    schema = {
+        "$defs": {"Tree": {"type": "array", "items": {"$ref": ref, "description": "branch"}}},
+        "type": "object",
+        "properties": {"tree": {"$ref": ref}},
+    }
+
+    # The input is four containers deep. The output adds an anyOf list and a reference object.
+    monkeypatch.setattr("agents.strict_schema._MAX_SCHEMA_DEPTH", 6)
+    result = ensure_strict_json_schema(copy.deepcopy(schema))
+    assert ensure_strict_json_schema(copy.deepcopy(result)) == result
+
+    monkeypatch.setattr("agents.strict_schema._MAX_SCHEMA_DEPTH", 5)
+    with pytest.raises(UserError, match="too deeply nested"):
+        ensure_strict_json_schema(copy.deepcopy(schema))
