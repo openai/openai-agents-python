@@ -1,6 +1,11 @@
 import re
 from collections.abc import Callable
 
+# ASCII sentence endings require whitespace. CJK endings can run straight into the next sentence.
+_SENTENCE_BOUNDARY = re.compile(
+    r"""(?P<ending>[.!?]["'”’]?(?=\s)|[。！？][。！？」』”’"']*)(?P<space>\s*)"""
+)
+
 
 def get_sentence_based_splitter(
     min_sentence_length: int = 20,
@@ -26,17 +31,23 @@ def get_sentence_based_splitter(
         Returns:
             A tuple of the text to process and the remaining text buffer.
         """
-        sentences = re.split(r"(?<=[.!?])\s+", text_buffer.strip())
-        if len(sentences) >= 1:
-            combined_sentences = " ".join(sentences[:-1])
-            if len(combined_sentences) >= min_sentence_length:
-                # Carry any trailing whitespace over to the remainder. It separates the text
-                # held back from the next streamed delta, and stripping it concatenates the
-                # next word onto the last one, so "He " followed by "arrived" is spoken as
-                # "Hearrived".
-                trailing_whitespace = text_buffer[len(text_buffer.rstrip()) :]
-                remaining_text_buffer = sentences[-1] + trailing_whitespace
-                return combined_sentences, remaining_text_buffer
+        text = text_buffer.strip()
+        parts: list[str] = []
+        start = 0
+        for boundary in _SENTENCE_BOUNDARY.finditer(text):
+            # Wait for the next sentence. A closing mark may arrive in the next delta.
+            if boundary.end() == len(text):
+                break
+            parts.append(text[start : boundary.end("ending")])
+            if boundary["space"]:
+                parts.append(" ")
+            start = boundary.end()
+
+        combined_sentences = "".join(parts).rstrip()
+        if len(combined_sentences) >= min_sentence_length:
+            # Keep the whitespace separating the held text from the next streamed delta.
+            trailing_whitespace = text_buffer[len(text_buffer.rstrip()) :]
+            return combined_sentences, text[start:] + trailing_whitespace
         return "", text_buffer
 
     return sentence_based_text_splitter
