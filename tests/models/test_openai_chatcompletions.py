@@ -39,6 +39,7 @@ from openai.types.shared import Reasoning
 
 from agents import (
     Agent,
+    HandoffInputData,
     ModelResponse,
     ModelRetryAdviceRequest,
     ModelSettings,
@@ -46,13 +47,17 @@ from agents import (
     OpenAIChatCompletionsModel,
     OpenAIConversationsSession,
     OpenAIProvider,
+    OpenAIResponsesModel,
+    ReasoningItem,
     RunConfig,
     Runner,
     RunState,
+    SQLiteSession,
     TResponseInputItem,
     __version__,
     function_tool,
     generation_span,
+    handoff,
     trace,
 )
 from agents.decorators import tool
@@ -61,6 +66,8 @@ from agents.models._retry_runtime import provider_managed_retries_disabled
 from agents.models.chatcmpl_helpers import HEADERS_OVERRIDE, ChatCmplHelpers
 from agents.models.fake_id import FAKE_RESPONSES_ID
 from agents.tool import Tool
+from tests.model_test_helpers import get_response_obj
+from tests.test_responses import get_text_message
 from tests.testing_processor import fetch_ordered_spans
 
 
@@ -78,6 +85,100 @@ def _minimal_chat_completion(content: str = "ok") -> ChatCompletion:
             )
         ],
     )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_handoff_replays_redacted_reasoning_content() -> None:
+    requests: list[dict[str, Any]] = []
+
+    # Use the wire adapter to create a real plaintext reasoning item and inspect its replay.
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        payload = _minimal_chat_completion().model_dump()
+        if len(requests) == 1:
+            payload["choices"][0]["message"] = {
+                "role": "assistant",
+                "content": None,
+                "reasoning": "Private reasoning",
+                "tool_calls": [
+                    {
+                        "id": "call_handoff",
+                        "type": "function",
+                        "function": {"name": "transfer", "arguments": "{}"},
+                    }
+                ],
+            }
+            payload["choices"][0]["finish_reason"] = "tool_calls"
+        return httpx2.Response(200, json=payload)
+
+    def redact(data: HandoffInputData) -> HandoffInputData:
+        forwarded = []
+        for item in data.new_items:
+            if isinstance(item, ReasoningItem):
+                redacted = item.raw_item.model_copy()
+                redacted.content = None
+                item = ReasoningItem(agent=item.agent, raw_item=redacted)
+            forwarded.append(item)
+        return data.clone(input_items=tuple(forwarded))
+
+    async with AsyncOpenAI(
+        api_key="test-placeholder",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        model = OpenAIChatCompletionsModel(model="fake", openai_client=client)
+        receiver = Agent(name="receiver", model=model)
+        sender = Agent(
+            name="sender",
+            model=model,
+            handoffs=[handoff(receiver, tool_name_override="transfer", input_filter=redact)],
+        )
+        result = await Runner.run(sender, "hi")
+
+    assert result.final_output == "ok"
+    assistant = next(m for m in requests[1]["messages"] if m["role"] == "assistant")
+    assert "reasoning" not in assistant
+    assert assistant["tool_calls"][0]["id"] == "call_handoff"
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_chat_replays_null_provider_data_from_responses_session() -> None:
+    requests: list[dict[str, Any]] = []
+
+    # Keep the Responses wire parser, session serialization, and Chat Completions request real.
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/responses"):
+            payload = get_response_obj([get_text_message("First answer")]).model_dump()
+            payload["output"].insert(
+                0, {"id": "rs_1", "type": "reasoning", "summary": [], "provider_data": None}
+            )
+            return httpx2.Response(200, json=payload)
+        requests.append(json.loads(request.content))
+        return httpx2.Response(200, json=_minimal_chat_completion().model_dump())
+
+    session = SQLiteSession("reasoning")
+    try:
+        async with AsyncOpenAI(
+            api_key="test-placeholder",
+            base_url="https://provider.example/v1",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        ) as client:
+            source = Agent(name="source", model=OpenAIResponsesModel("fake", openai_client=client))
+            target = Agent(
+                name="target", model=OpenAIChatCompletionsModel("fake", openai_client=client)
+            )
+            await Runner.run(source, "hi", session=session)
+            result = await Runner.run(target, "next", session=session)
+    finally:
+        session.close()
+
+    assert result.final_output == "ok"
+    assert requests[0]["messages"] == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "First answer"},
+        {"role": "user", "content": "next"},
+    ]
 
 
 @pytest.mark.allow_call_model_methods
