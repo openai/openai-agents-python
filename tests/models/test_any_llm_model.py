@@ -565,6 +565,50 @@ async def test_any_llm_chat_nests_extra_body_instead_of_flattening(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider_name", ["mistral", " Mistral "])
+async def test_any_llm_mistral_chat_uses_http_headers(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, provider_name: str
+) -> None:
+    # Capture the provider-specific request arguments at the any-llm boundary.
+    provider = FakeAnyLLMProvider(
+        supports_responses=False,
+        chat_response=_ClosableStream([_chat_chunk("Hello")])
+        if stream
+        else _chat_completion("Hello"),
+    )
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    native_headers = {"X-Native": "existing", "X-Caller": "native"}
+    agent = Agent(
+        name="test",
+        model=module.AnyLLMModel(
+            model=f"{provider_name}/mistral-small-latest", api="chat_completions"
+        ),
+        model_settings=ModelSettings(
+            extra_headers={"X-Caller": "caller"},
+            extra_args={"http_headers": native_headers},
+        ),
+    )
+
+    if stream:
+        streamed = Runner.run_streamed(agent, "hi")
+        async for _ in streamed.stream_events():
+            pass
+        assert streamed.final_output == "Hello"
+    else:
+        result = await Runner.run(agent, "hi")
+        assert result.final_output == "Hello"
+
+    (call,) = provider.chat_calls
+    assert "extra_headers" not in call
+    assert call["http_headers"]["User-Agent"] == f"Agents/Python {__version__}"
+    assert call["http_headers"]["X-Caller"] == "caller"
+    assert call["http_headers"]["X-Native"] == "existing"
+    assert native_headers == {"X-Native": "existing", "X-Caller": "native"}
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provider_name", ["gemini", "vertexai"])
 @pytest.mark.parametrize("options_type", ["unset", "dictionary", "model"])
 async def test_any_llm_google_chat_headers_use_http_options(
