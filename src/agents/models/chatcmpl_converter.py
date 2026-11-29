@@ -16,8 +16,8 @@ from openai.types.chat import (
     ChatCompletionMessage,
     ChatCompletionMessageFunctionToolCallParam,
     ChatCompletionMessageParam,
+    ChatCompletionNamedToolChoiceParam,
     ChatCompletionSystemMessageParam,
-    ChatCompletionToolChoiceOptionParam,
     ChatCompletionToolMessageParam,
     ChatCompletionUserMessageParam,
 )
@@ -40,6 +40,7 @@ from openai.types.responses import (
     ResponseOutputText,
     ResponseReasoningItem,
     ResponseReasoningItemParam,
+    ToolChoiceFunction,
 )
 from openai.types.responses.response_input_param import FunctionCallOutput, ItemReference, Message
 from openai.types.responses.response_output_text import (
@@ -74,13 +75,14 @@ ResponseInputContentWithAudioParam = (
 )
 
 _OMITTED_TOOL_OUTPUT_PLACEHOLDER = "[tool output omitted]"
+_ChatToolChoice = Literal["auto", "required", "none"] | ChatCompletionNamedToolChoiceParam | Omit
 
 
 class Converter:
     @classmethod
     def convert_tool_choice(
         cls, tool_choice: Literal["auto", "required", "none"] | str | MCPToolChoice | None
-    ) -> ChatCompletionToolChoiceOptionParam | Omit:
+    ) -> _ChatToolChoice:
         if tool_choice is None:
             return omit
         elif isinstance(tool_choice, MCPToolChoice):
@@ -102,6 +104,17 @@ class Converter:
                     "name": tool_choice,
                 },
             }
+
+    @classmethod
+    def convert_tool_choice_for_response(
+        cls, tool_choice: _ChatToolChoice
+    ) -> Literal["auto", "required", "none"] | ToolChoiceFunction:
+        """Preserve the Chat Completions request's selector in the streamed Response."""
+        if isinstance(tool_choice, Omit):
+            return "auto"
+        if isinstance(tool_choice, str):
+            return tool_choice
+        return ToolChoiceFunction(type="function", name=tool_choice["function"]["name"])
 
     @classmethod
     def convert_response_format(

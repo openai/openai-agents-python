@@ -29,6 +29,7 @@ from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseOutputMessage,
     ResponseOutputRefusal,
+    ToolChoiceFunction,
 )
 from openai.types.responses.response import IncompleteDetails
 from openai.types.responses.response_created_event import ResponseCreatedEvent
@@ -1949,6 +1950,35 @@ def _chat_chunk(text: str) -> ChatCompletionChunk:
         object="chat.completion.chunk",
         choices=[ChunkChoice(index=0, delta=ChoiceDelta(content=text))],
     )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_any_llm_chat_stream_preserves_named_function_choice(monkeypatch) -> None:
+    # Mock only the provider so real Chat Completions conversion and stream cleanup run.
+    stream = _ClosableStream([_chat_chunk("done")])
+    provider = FakeAnyLLMProvider(supports_responses=False, chat_response=stream)
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    agent = Agent(
+        name="test",
+        model=module.AnyLLMModel(model="openrouter/openai/gpt-5.4-mini", api="chat_completions"),
+        tools=[function_tool(lambda: "ok", name_override="mcp")],
+        model_settings=ModelSettings(tool_choice="mcp"),
+    )
+    result = Runner.run_streamed(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+    choices = [
+        event.data.response.tool_choice
+        async for event in result.stream_events()
+        if event.type == "raw_response_event" and event.data.type == "response.created"
+    ]
+
+    assert provider.chat_calls[0]["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "mcp"},
+    }
+    assert choices == [ToolChoiceFunction(type="function", name="mcp")]
+    assert result.final_output == "done"
+    assert stream.aclose_calls == 1
 
 
 def _completed_event() -> ResponseCompletedEvent:

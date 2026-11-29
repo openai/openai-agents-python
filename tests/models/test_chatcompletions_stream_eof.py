@@ -6,6 +6,7 @@ from typing import Any
 import httpx2
 import pytest
 from openai import AsyncOpenAI
+from openai.types.responses import ToolChoiceFunction
 
 from agents import Agent, ModelSettings, RunConfig, Runner
 from agents.decorators import tool
@@ -46,6 +47,48 @@ def _sse_body(delta: dict[str, Any] | None, finish_reason: str | None) -> bytes:
         )
     body = "".join(f"data: {json.dumps(payload)}\n\n" for payload in payloads)
     return body.encode()
+
+
+@pytest.mark.parametrize("tool_name", ["web_search", "mcp", "file_search"])
+async def test_streamed_function_choice_named_like_a_hosted_tool(tool_name: str) -> None:
+    # Exercise the request, placeholder events, and transport cleanup through the real runner.
+    body = _sse_body({"content": "done"}, "stop") + b"data: [DONE]\n\n"
+    response = httpx2.Response(
+        200, stream=httpx2.ByteStream(body), headers={"content-type": "text/event-stream"}
+    )
+    requests = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return response
+
+    @tool(name_override=tool_name)
+    def lookup(query: str) -> str:
+        return query
+
+    async with AsyncOpenAI(
+        api_key="synthetic",
+        base_url="https://provider.example/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
+    ) as client:
+        agent = Agent(
+            name="Synthetic",
+            model=OpenAIChatCompletionsModel("provider-model", client),
+            tools=[lookup],
+            model_settings=ModelSettings(tool_choice=tool_name),
+        )
+        result = Runner.run_streamed(agent, "search", run_config=RunConfig(tracing_disabled=True))
+        choices = [
+            event.data.response.tool_choice
+            async for event in result.stream_events()
+            if event.type == "raw_response_event"
+            and event.data.type in ("response.created", "response.completed")
+        ]
+
+    assert requests[0]["tool_choice"] == {"type": "function", "function": {"name": tool_name}}
+    assert choices == [ToolChoiceFunction(type="function", name=tool_name)] * 2
+    assert result.final_output == "done"
+    assert response.is_closed
 
 
 @pytest.mark.parametrize("buffered", [False, True])

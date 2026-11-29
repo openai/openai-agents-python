@@ -46,7 +46,6 @@ from .chatcmpl_stream_handler import ChatCmplStreamHandler
 from .default_models import _omit_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
-from .openai_responses import Converter as OpenAIResponsesConverter
 from .reasoning_content_replay import ShouldReplayReasoningContent
 
 if TYPE_CHECKING:
@@ -774,26 +773,13 @@ class OpenAIChatCompletionsModel(Model):
         if isinstance(ret, ChatCompletion):
             return ret
 
-        responses_tool_choice = OpenAIResponsesConverter.convert_tool_choice(
-            model_settings.tool_choice
-        )
-        if responses_tool_choice is None or responses_tool_choice is omit:
-            # For Responses API data compatibility with Chat Completions patterns,
-            # we need to set "none" if tool_choice is absent.
-            # Without this fix, you'll get the following error:
-            # pydantic_core._pydantic_core.ValidationError: 4 validation errors for Response
-            # tool_choice.literal['none','auto','required']
-            #   Input should be 'none', 'auto' or 'required'
-            # see also: https://github.com/openai/openai-agents-python/issues/980
-            responses_tool_choice = "auto"
-
         response = Response(
             id=FAKE_RESPONSES_ID,
             created_at=time.time(),
             model=self.model,
             object="response",
             output=[],
-            tool_choice=responses_tool_choice,  # type: ignore[arg-type]
+            tool_choice=Converter.convert_tool_choice_for_response(tool_choice),
             top_p=model_settings.top_p,
             temperature=model_settings.temperature,
             tools=[],
