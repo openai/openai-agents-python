@@ -282,6 +282,97 @@ async def test_advanced_session_basic_functionality(agent: Agent):
     session.close()
 
 
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+@pytest.mark.parametrize(
+    "layout", ["fresh", "analyzed-upgrade", "conflicting-index", "partial-statistics"]
+)
+async def test_single_append_does_not_scan_branch_history(tmp_path: Path, layout: str) -> None:
+    db_path = ":memory:" if layout == "fresh" else tmp_path / "analyzed.db"
+    message: TResponseInputItem = {"role": "user", "content": "hello"}
+    history_size = 4096
+    steps = 0
+
+    def count_step() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    class CountingSession(AdvancedSQLiteSession):
+        @staticmethod
+        def _configure_connection(conn: sqlite3.Connection) -> None:
+            # File sessions open the append connection in the worker thread.
+            AdvancedSQLiteSession._configure_connection(conn)
+            conn.set_progress_handler(count_step, 1)
+
+    session = CountingSession(session_id="long_branch", db_path=db_path, create_tables=True)
+    try:
+        await session.add_items([message] * history_size)
+        if layout != "fresh":
+            session.close()
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                if layout == "partial-statistics":
+                    conn.execute("ANALYZE idx_structure_branch_turn")
+                else:
+                    # Recreate the previous index layout with statistics from before the upgrade.
+                    conn.execute("DROP INDEX IF EXISTS idx_structure_branch_turn")
+                    conn.execute("ANALYZE")
+                if layout == "conflicting-index":
+                    conn.execute(
+                        "CREATE INDEX idx_structure_branch_turn "
+                        "ON message_structure(branch_id, user_turn_number)"
+                    )
+            session = CountingSession(session_id="long_branch", db_path=db_path, create_tables=True)
+            if layout == "conflicting-index":
+                session.close()
+                session = CountingSession(
+                    session_id="long_branch", db_path=db_path, create_tables=True
+                )
+                with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                    assert [
+                        row[2]
+                        for row in conn.execute("PRAGMA index_info(idx_structure_branch_turn)")
+                    ] == ["branch_id", "user_turn_number"]
+                    assert conn.execute(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
+                        "AND name GLOB 'idx_structure_branch_turn*'"
+                    ).fetchone() == (2,)
+
+        steps = 0
+        await session.add_items([{"role": "user", "content": "latest"}])
+        # A full branch scan must execute at least one VM instruction per existing row.
+        assert 0 < steps < history_size
+        assert await session.get_items(limit=1) == [{"role": "user", "content": "latest"}]
+        if layout == "analyzed-upgrade":
+            # The quick start records usage after every run, using a separate turn lookup.
+            result = create_mock_run_result(Usage(requests=1))
+            steps = 0
+            await session.store_run_usage(result)
+            assert 0 < steps < history_size
+            usage = await session.get_turn_usage(user_turn_number=history_size + 1)
+            assert isinstance(usage, dict) and usage["requests"] == 1
+    finally:
+        session.close()
+
+
+async def test_branch_turn_index_preserves_case_equivalent_custom_table(tmp_path: Path) -> None:
+    db_path = tmp_path / "custom.db"
+    history: list[TResponseInputItem] = []
+    for text in ("first", "second"):
+        session = AdvancedSQLiteSession(
+            session_id="custom",
+            db_path=db_path,
+            sessions_table="IDX_STRUCTURE_BRANCH_TURN",
+            create_tables=True,
+        )
+        try:
+            message: TResponseInputItem = {"role": "user", "content": text}
+            history.append(message)
+            await session.add_items([message])
+            assert await session.get_items() == history
+        finally:
+            session.close()
+
+
 @pytest.mark.parametrize("redacted", [True, False])
 async def test_create_branch_logging_respects_model_data_policy(monkeypatch, redacted: bool):
     monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", redacted)
