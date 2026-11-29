@@ -106,10 +106,7 @@ from .run_internal.error_handlers import (
     build_run_error_data,
     resolve_run_error_handler_result,
 )
-from .run_internal.guardrails import (
-    input_guardrail_tool_gate_scope,
-    preserve_parallel_input_guardrail_dispatch,
-)
+from .run_internal.guardrails import input_guardrail_tool_gate_scope
 from .run_internal.items import (
     copy_input_items,
     ensure_nested_history_run_item_occurrence_key,
@@ -1061,8 +1058,6 @@ class AgentRunner:
                         g for g in all_input_guardrails if not g.run_in_parallel
                     ]
                     parallel_guardrails = [g for g in all_input_guardrails if g.run_in_parallel]
-                    if parallel_guardrails:
-                        preserve_parallel_input_guardrail_dispatch()
                     if sandbox_runtime.enabled and sequential_guardrails:
                         # Blocking first-turn guardrails must run before sandbox prep so a tripwire
                         # can prevent session creation, startup, or live-session mutation.

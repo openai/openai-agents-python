@@ -8,6 +8,21 @@ from agents.util._asyncio_tasks import gather_with_cancel, run_producer_consumer
 
 
 @pytest.mark.asyncio
+async def test_finished_group_still_yields_to_parent_cancellation() -> None:
+    loop = asyncio.get_running_loop()
+    result: asyncio.Future[int] = loop.create_future()
+    result.set_result(42)
+    failures: list[BaseException] = []
+
+    task = asyncio.create_task(gather_with_cancel(result, on_child_failure=failures.append))
+    loop.call_soon(task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert result.result() == 42
+    assert failures == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
 async def test_gather_with_cancel_reports_child_failure_before_cancelling_siblings(
     error_type: type[BaseException],

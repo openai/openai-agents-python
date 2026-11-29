@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from .capabilities.memory import Memory
     from .memory.manager import SandboxMemoryGenerationManager
     from .memory.rollouts import RolloutTerminalMetadata
-    from .runtime_session_manager import SandboxRuntimeSessionManager
     from .sandbox_agent import SandboxAgent
     from .session.base_sandbox_session import BaseSandboxSession
     from .types import User
