@@ -858,6 +858,8 @@ def main():
                         for future in futures:
                             future.result()
                         futures.clear()
+                for future in futures:
+                    future.result()
 
         print("Translation completed.")
 
