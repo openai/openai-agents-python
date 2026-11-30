@@ -751,8 +751,8 @@ def normalize_apply_patch_fallback_call(tool_call: Any) -> dict[str, Any] | None
         )
         pseudo_call = {
             "type": "apply_patch_call",
-            "call_id": call_id,
             **parsed_operation,
+            "call_id": call_id,
         }
     elif call_type == "function_call":
         parsed_operation = parse_apply_patch_function_args(
@@ -769,12 +769,17 @@ def normalize_apply_patch_fallback_call(tool_call: Any) -> dict[str, Any] | None
     return pseudo_call
 
 
+def _get_apply_patch_call_id(tool_call: Any) -> str | None:
+    value = get_mapping_or_attr(tool_call, "call_id")
+    return str(value) if value else None
+
+
 def extract_apply_patch_call_id(tool_call: Any) -> str:
     """Ensure apply_patch calls include a call_id for approvals and tracing."""
-    value = get_mapping_or_attr(tool_call, "call_id")
-    if not value:
+    call_id = _get_apply_patch_call_id(tool_call)
+    if call_id is None:
         raise ModelBehaviorError("Apply patch call is missing call_id.")
-    return str(value)
+    return call_id
 
 
 def coerce_apply_patch_operation(
@@ -795,10 +800,13 @@ def coerce_apply_patch_operations(
     context_wrapper: RunContextWrapper[Any],
 ) -> list[ApplyPatchOperation]:
     """Normalize apply_patch payloads into one or more editor operations."""
+    call_id = _get_apply_patch_call_id(tool_call)
     raw_operations = get_mapping_or_attr(tool_call, "operations")
     if isinstance(raw_operations, list):
         operations = [
-            _coerce_apply_patch_operation_payload(operation, context_wrapper=context_wrapper)
+            _coerce_apply_patch_operation_payload(
+                operation, context_wrapper=context_wrapper, call_id=call_id
+            )
             for operation in raw_operations
         ]
         if not operations:
@@ -808,14 +816,16 @@ def coerce_apply_patch_operations(
     raw_operation = get_mapping_or_attr(tool_call, "operation")
     if raw_operation is not None:
         return [
-            _coerce_apply_patch_operation_payload(raw_operation, context_wrapper=context_wrapper)
+            _coerce_apply_patch_operation_payload(
+                raw_operation, context_wrapper=context_wrapper, call_id=call_id
+            )
         ]
 
     raise ModelBehaviorError("Apply patch call is missing an operation payload.")
 
 
 def _coerce_apply_patch_operation_payload(
-    raw_operation: Any, *, context_wrapper: RunContextWrapper[Any]
+    raw_operation: Any, *, context_wrapper: RunContextWrapper[Any], call_id: str | None
 ) -> ApplyPatchOperation:
     """Normalize the tool payload into an ApplyPatchOperation the editor can consume."""
     if raw_operation is None:
@@ -846,6 +856,7 @@ def _coerce_apply_patch_operation_payload(
         diff=diff,
         ctx_wrapper=context_wrapper,
         move_to=_coerce_apply_patch_move_to(raw_operation),
+        call_id=call_id,
     )
 
 

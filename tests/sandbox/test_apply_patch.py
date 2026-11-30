@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import io
 from pathlib import Path, PurePosixPath
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agents.editor import ApplyPatchOperation
+from agents.editor import ApplyPatchOperation, ApplyPatchResult
 from agents.sandbox import Manifest
+from agents.sandbox.apply_patch import WorkspaceEditor
 from agents.sandbox.errors import (
     ApplyPatchDecodeError,
     ApplyPatchDiffError,
@@ -225,6 +226,25 @@ async def test_apply_patch_rejects_empty_path() -> None:
                 diff="+nope",
             )
         )
+
+
+@pytest.mark.asyncio
+async def test_workspace_editor_preserves_call_id_through_normalization() -> None:
+    class RecordingEditor(WorkspaceEditor):
+        async def apply_operation(
+            self, operation: ApplyPatchOperation, **kwargs: Any
+        ) -> ApplyPatchResult:
+            normalized = self.normalize_operation(operation)
+            assert normalized.path == "nested/new.txt"
+            assert normalized.call_id == "patch"
+            return await super().apply_operation(operation, **kwargs)
+
+    session = ApplyPatchSession()
+    editor = RecordingEditor(session)
+    await editor.apply_patch(
+        {"type": "create_file", "path": r"nested\new.txt", "diff": "+hi", "call_id": "patch"}
+    )
+    assert session.files[Path("/workspace/nested/new.txt")] == b"hi"
 
 
 @pytest.mark.asyncio
