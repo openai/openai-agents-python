@@ -14,6 +14,7 @@ SDK는 에이전트 워크플로, 샌드박스 세션, Realtime 세션, Voice �
 | --- | --- | --- |
 | 고정된 최종 답변 반환 | `ScriptedModel` 및 `assistant_message()` | [고정 응답 반환](#return-a-fixed-response) |
 | 여러 턴의 도구 루프 실행 | `function_call()` 다음에 어시스턴트 응답 | [도구 워크플로 테스트](#test-a-tool-workflow) |
+| 승인이 필요한 도구 테스트 | `RunState.approve()` 및 `RunState.reject()` | [도구 승인 및 거부 테스트](#test-tool-approval-and-rejection) |
 | 요청에서 응답 선택 | `ModelStep.respond()` 또는 `responder` 매핑 | [요청에서 응답 도출](#derive-a-response-from-the-request) |
 | 실행기가 모델에 보낸 내용 검증 | `calls`, `first_call` 또는 `last_call` | [모델 호출 검사](#inspect-model-calls) |
 | 스트리밍 실행 테스트 | 일반 응답 단계 또는 정확한 이벤트를 위한 `ModelStep.stream()` | [스트리밍 테스트](#test-streaming) |
@@ -111,6 +112,59 @@ async def test_tool_workflow() -> None:
 ```
 
 이 패턴은 도구 입력 검증, 실행, 결과 변환, 훅, 가드레일 및 다음 모델 턴을 다룹니다. Python 함수를 직접 호출하면 이러한 SDK 동작을 우회하게 됩니다.
+
+### 도구 승인 및 거부 테스트 {#test-tool-approval-and-rejection}
+
+`ScriptedModel`을 사용해 `needs_approval=True`로 표시된 도구에 환불을 요청하세요. 도구가 실제로 환불하는 대신 목록에 주문 ID를 기록하도록 하세요. 실행을 재개할 때까지 목록이 비어 있고, 승인한 호출만 환불을 기록하는지 확인하세요.
+
+```python
+import pytest
+
+from agents import Agent, RunConfig, Runner
+from agents.decorators import tool
+from agents.testing import ScriptedModel, assistant_message, function_call
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision, expected_refunds", [("approve", ["A1"]), ("reject", [])])
+async def test_tool_approval_decision(decision: str, expected_refunds: list[str]) -> None:
+    refunds: list[str] = []
+
+    @tool(needs_approval=True)
+    def issue_refund(order_id: str) -> str:
+        """Refund an order."""
+        refunds.append(order_id)
+        return f"Refunded {order_id}"
+
+    model = ScriptedModel(
+        [
+            [function_call("issue_refund", {"order_id": "A1"}, call_id="call_1")],
+            [assistant_message("Done.")],
+        ]
+    )
+    agent = Agent(name="Support", model=model, tools=[issue_refund])
+    config = RunConfig(tracing_disabled=True)
+
+    first = await Runner.run(agent, "Refund order A1", run_config=config)
+
+    assert len(first.interruptions) == 1
+    interruption = first.interruptions[0]
+    assert interruption.tool_name == "issue_refund"
+    assert refunds == []
+
+    state = first.to_state()
+    if decision == "approve":
+        state.approve(interruption)
+    else:
+        state.reject(interruption)
+
+    assert refunds == []
+    resumed = await Runner.run(agent, state, run_config=config)
+
+    assert refunds == expected_refunds
+    assert resumed.final_output == "Done."
+    model.assert_complete()
+```
 
 ### 요청에서 응답 도출 {#derive-a-response-from-the-request}
 

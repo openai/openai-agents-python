@@ -14,6 +14,7 @@ SDK 为智能体工作流、沙箱会话、实时会话和语音管线提供确�
 | --- | --- | --- |
 | 返回固定的最终答案 | 带有 `assistant_message()` 的 `ScriptedModel` | [返回固定响应](#return-a-fixed-response) |
 | 执行多轮工具循环 | `function_call()`，后接智能体响应 | [测试工具工作流](#test-a-tool-workflow) |
+| 测试需要批准的工具 | `RunState.approve()` 和 `RunState.reject()` | [测试工具调用的批准与拒绝](#test-tool-approval-and-rejection) |
 | 根据请求选择响应 | `ModelStep.respond()` 或 `responder` 映射 | [根据请求生成响应](#derive-a-response-from-the-request) |
 | 断言运行器发送给模型的内容 | `calls`、`first_call` 或 `last_call` | [检查模型调用](#inspect-model-calls) |
 | 测试流式运行 | 常规响应步骤，或用于精确事件的 `ModelStep.stream()` | [测试流式传输](#test-streaming) |
@@ -111,6 +112,59 @@ async def test_tool_workflow() -> None:
 ```
 
 此模式涵盖工具输入验证、执行、结果转换、钩子、安全防护措施以及下一轮模型交互。直接调用 Python 函数会绕过这些 SDK 行为。
+
+### 工具调用的批准与拒绝 {#test-tool-approval-and-rejection}
+
+使用 `ScriptedModel` 请求调用标有 `needs_approval=True` 的退款工具。让工具只在列表中记录订单 ID，不实际退款。验证在恢复运行之前列表始终为空，并确认只有获批的调用才会留下退款记录。
+
+```python
+import pytest
+
+from agents import Agent, RunConfig, Runner
+from agents.decorators import tool
+from agents.testing import ScriptedModel, assistant_message, function_call
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision, expected_refunds", [("approve", ["A1"]), ("reject", [])])
+async def test_tool_approval_decision(decision: str, expected_refunds: list[str]) -> None:
+    refunds: list[str] = []
+
+    @tool(needs_approval=True)
+    def issue_refund(order_id: str) -> str:
+        """Refund an order."""
+        refunds.append(order_id)
+        return f"Refunded {order_id}"
+
+    model = ScriptedModel(
+        [
+            [function_call("issue_refund", {"order_id": "A1"}, call_id="call_1")],
+            [assistant_message("Done.")],
+        ]
+    )
+    agent = Agent(name="Support", model=model, tools=[issue_refund])
+    config = RunConfig(tracing_disabled=True)
+
+    first = await Runner.run(agent, "Refund order A1", run_config=config)
+
+    assert len(first.interruptions) == 1
+    interruption = first.interruptions[0]
+    assert interruption.tool_name == "issue_refund"
+    assert refunds == []
+
+    state = first.to_state()
+    if decision == "approve":
+        state.approve(interruption)
+    else:
+        state.reject(interruption)
+
+    assert refunds == []
+    resumed = await Runner.run(agent, state, run_config=config)
+
+    assert refunds == expected_refunds
+    assert resumed.final_output == "Done."
+    model.assert_complete()
+```
 
 ### 基于请求的响应生成 {#derive-a-response-from-the-request}
 

@@ -72,6 +72,36 @@ if result.interruptions:
 -   如果流式运行因工具审批而停止，请勿将其视为新的轮次。请先完成流的消费，再检查 `result.interruptions`，然后从 `result.to_state()` 恢复。
 -   使用 [`RunConfig.session_input_callback`][agents.run.RunConfig.session_input_callback] 可以自定义如何在下一次模型调用前合并检索到的会话历史记录与新的用户输入。如果你在此处重写了新轮次的条目，则该轮次持久化保存的将是重写后的版本。
 
+### 事件消费者提前退出时的取消与清理 {#stop-when-your-event-consumer-exits-early}
+
+后台运行和事件消费者各有自己的生命周期。如果应用跳出遍历事件的 `async for` 循环、在处理事件时引发异常，或者在消费者处理事件期间取消该消费者，后台运行仍可能继续调用模型和工具。仅用 `aclose()` 关闭事件迭代器会等待运行结束，不会请求取消运行。如果消费者在等待下一个事件时被取消，SDK 则会请求取消运行。因此，不要依赖取消发生的时机来停止不需要的工作。
+
+如果只有一个消费者负责管理本次运行，请在提前退出时显式取消运行并等待清理。下面的示例中，`agent` 是你的智能体，`forward(event)` 是应用的异步事件处理函数。
+
+```python
+from agents import Runner
+
+result = Runner.run_streamed(agent, input="Please tell me 5 jokes.")
+events = result.stream_events()
+exhausted = False
+try:
+    async for event in events:
+        await forward(event)
+    else:
+        exhausted = True
+finally:
+    if not exhausted:
+        result.cancel()
+        await events.aclose()
+        # Use a fresh iterator in case cancellation already closed the original.
+        async for _event in result.stream_events():
+            pass
+```
+
+如果正常遍历完所有事件，结果会保持不变。如果通过 `break` 提前退出、事件处理函数引发异常或消费者被取消，则会进入清理代码块。`cancel()` 会请求取消运行，消费清理阶段的事件流会触发 SDK 的流清理逻辑。无论是 `result.is_complete` 还是清理阶段的事件流结束，都不能保证工具内部所有的异步清理操作已经完成。如果应用依赖这些操作，就必须单独跟踪并等待工具完成清理。
+
+此示例假定只有一个消费者，且异步工具会配合响应取消。在清理期间再次取消，可能会中断清理代码块。如果清理失败，新的异常可能会覆盖原始异常。需要处理这些情况的应用应使用受监督的清理任务，并制定明确的错误处理策略。取消无法撤销工具已经产生的影响。
+
 ## 运行条目事件与智能体事件 {#run-item-events-and-agent-events}
 
 [`RunItemStreamEvent`][agents.stream_events.RunItemStreamEvent] 是更高层级的事件。它们会在一个条目完全生成后通知你。这样一来，你便可以在“消息已生成”“工具已运行”等层级推送进度更新，而不是逐 token 推送。同样，[`AgentUpdatedStreamEvent`][agents.stream_events.AgentUpdatedStreamEvent] 会在当前智能体发生变化时向你提供更新（例如，由任务转移引起的变化）。
