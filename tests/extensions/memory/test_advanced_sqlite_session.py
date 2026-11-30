@@ -2223,6 +2223,67 @@ async def test_create_branch_from_content():
     session.close()
 
 
+@pytest.mark.parametrize("change", ["switch", "replace"])
+async def test_content_branch_cannot_copy_unmatched_history(monkeypatch, change):
+    session = AdvancedSQLiteSession(session_id="branch-switch", create_tables=True)
+    try:
+
+        async def add(*texts):
+            await session.add_items([{"role": "user", "content": text} for text in texts])
+
+        await add("main prefix", "unique main phrase")
+        await session.create_branch_from_turn(1, "other")
+        await add("other prefix", "unrelated turn")
+        await session.switch_to_branch("main")
+
+        ready, resume = asyncio.Event(), asyncio.Event()
+        copy_branch = session._copy_messages_to_new_branch
+
+        async def paused_copy(*args):
+            ready.set()
+            await resume.wait()
+            return await copy_branch(*args)
+
+        monkeypatch.setattr(session, "_copy_messages_to_new_branch", paused_copy)
+        task = asyncio.create_task(session.create_branch_from_content("unique main phrase", "copy"))
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=10)
+            if change == "switch":
+                await session.switch_to_branch("other")
+            else:
+                # A branch ID alone cannot detect history replaced at the same turn.
+                await session.pop_item()
+                await add("unrelated turn")
+            resume.set()
+            with pytest.raises(ValueError, match="No user turns found"):
+                await task
+        finally:
+            resume.set()
+            await asyncio.gather(task, return_exceptions=True)
+        assert "copy" not in {row["branch_id"] for row in await session.list_branches()}
+
+        # The failed attempt must leave the name available for a retry.
+        await session.switch_to_branch("main")
+        if change == "replace":
+            await session.pop_item()
+            await add("unique main phrase")
+        assert await session.create_branch_from_content("unique main phrase", "copy") == "copy"
+        assert await session.get_items() == [{"role": "user", "content": "main prefix"}]
+    finally:
+        session.close()
+
+
+async def test_invalid_content_does_not_reserve_branch():
+    session = AdvancedSQLiteSession(session_id="invalid-search", create_tables=True)
+    try:
+        await session.add_items([{"role": "user", "content": "first"}])
+        with pytest.raises(TypeError):
+            await session.create_branch_from_content(1, "copy")  # type: ignore[arg-type]
+        assert await session.create_branch_from_content("first", "copy") == "copy"
+    finally:
+        session.close()
+
+
 async def test_branch_specific_operations():
     """Test operations that work with specific branches."""
     session_id = "branch_specific_test"

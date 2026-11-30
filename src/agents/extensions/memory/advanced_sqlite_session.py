@@ -1093,10 +1093,15 @@ class AdvancedSQLiteSession(SQLiteSession):
             ValueError: If turn doesn't exist, doesn't contain a user message, or
                 `branch_name` is blank or has already been used in this session.
         """
+        return await self._create_branch(lambda conn, branch_id: turn_number, branch_name)
+
+    async def _create_branch(
+        self, resolve_turn: Callable[[sqlite3.Connection, str], int], branch_name: str | None
+    ) -> str:
         if branch_name is not None and not branch_name.strip():
             raise ValueError("Branch name cannot be empty")
 
-        async def _create_and_switch() -> tuple[str, Any, str]:
+        async def _create_and_switch() -> tuple[str, Any, str, int]:
             # Copying the branch is the first durable side effect. Keep the
             # generation-guarded pointer update in the same completion-owned task.
             (
@@ -1104,15 +1109,16 @@ class AdvancedSQLiteSession(SQLiteSession):
                 turn_content,
                 source_branch_id,
                 generation,
-            ) = await self._copy_messages_to_new_branch(branch_name, turn_number)
+                turn_number,
+            ) = await self._copy_messages_to_new_branch(branch_name, resolve_turn)
             await asyncio.to_thread(
                 self._commit_branch_pointer,
                 resolved_name,
                 generation,
             )
-            return resolved_name, turn_content, source_branch_id
+            return resolved_name, turn_content, source_branch_id, turn_number
 
-        resolved_branch_name, turn_content, source_branch_id = await _await_mutation(
+        resolved_branch_name, turn_content, source_branch_id, turn_number = await _await_mutation(
             _create_and_switch()
         )
 
@@ -1150,13 +1156,14 @@ class AdvancedSQLiteSession(SQLiteSession):
             ValueError: If no matching turns are found or `branch_name` is blank or has
                 already been used in this session.
         """
-        matching_turns = await self.find_turns_by_content(search_term)
-        if not matching_turns:
-            raise ValueError(f"No user turns found containing '{search_term}'")
 
-        # Use the first (earliest) match
-        turn_number = matching_turns[0]["turn"]
-        return await self.create_branch_from_turn(turn_number, branch_name)
+        def _resolve_turn(conn: sqlite3.Connection, branch_id: str) -> int:
+            matches = self._find_turns_by_content(conn, branch_id, search_term, first_only=True)
+            if not matches:
+                raise ValueError(f"No user turns found containing '{search_term}'")
+            return cast(int, matches[0]["turn"])
+
+        return await self._create_branch(_resolve_turn, branch_name)
 
     async def switch_to_branch(self, branch_id: str) -> None:
         """Switch to a different branch.
@@ -1536,21 +1543,21 @@ class AdvancedSQLiteSession(SQLiteSession):
             branch_id = f"{base_branch_id}_{suffix}"
 
     async def _copy_messages_to_new_branch(
-        self, new_branch_id: str | None, from_turn_number: int
-    ) -> tuple[str, Any, str, int]:
+        self, new_branch_id: str | None, resolve_turn: Callable[[sqlite3.Connection, str], int]
+    ) -> tuple[str, Any, str, int, int]:
         """Copy messages before the branch point to the new branch.
 
         Args:
             new_branch_id: The ID of the new branch, or None to generate an unused ID.
-            from_turn_number: The turn number to copy messages up to (exclusive).
+            resolve_turn: Resolve the branch point in the same transaction as the copy.
         Returns:
-            The resolved branch ID, source preview, source branch, and clear generation.
+            The new branch ID, source preview, source branch, generation, and matched turn.
 
         Raises:
             ValueError: If `new_branch_id` has already been used in this session.
         """
 
-        def _copy_sync() -> tuple[str, Any, str, int]:
+        def _copy_sync() -> tuple[str, Any, str, int, int]:
             """Synchronous helper to copy messages to new branch."""
             with self._write_connection() as conn:
                 # Acquire SQLite's write reservation before checking the branch ID so
@@ -1558,6 +1565,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                 conn.execute("BEGIN IMMEDIATE")
                 self._refresh_branch_after_external_clear(conn)
                 source_branch_id, generation = self._branch_state
+                from_turn_number = resolve_turn(conn, source_branch_id)
                 with closing(conn.cursor()) as cursor:
                     cursor.execute(
                         f"""
@@ -1651,7 +1659,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                         )
 
                 conn.commit()
-                return branch_id, turn_content, source_branch_id, generation
+                return branch_id, turn_content, source_branch_id, generation, from_turn_number
 
         return await asyncio.to_thread(_copy_sync)
 
@@ -1725,59 +1733,70 @@ class AdvancedSQLiteSession(SQLiteSession):
         """
 
         def _search_sync():
-            """Synchronous helper to search turns by content."""
-            encoded_term = json.dumps(search_term)[1:-1]
-            for char in ("\\", "%", "_"):
-                encoded_term = encoded_term.replace(char, "\\" + char)
-            # Preserve SQLite LIKE's ASCII-only case-insensitive matching.
-            search_pattern = re.compile(re.escape(search_term), re.IGNORECASE | re.ASCII)
             with self._locked_connection() as conn:
                 resolved_branch_id = self._resolve_read_branch(conn, branch_id)
-                with closing(conn.cursor()) as cursor:
-                    cursor.execute(
-                        f"""
-                        SELECT
-                            ms.branch_turn_number,
-                            am.message_data,
-                            ms.created_at
-                        FROM message_structure ms
-                        JOIN {self.messages_table} am ON ms.message_id = am.id
-                        WHERE ms.session_id = ? AND ms.branch_id = ?
-                        AND ms.message_type = 'user'
-                        AND am.message_data LIKE ? ESCAPE '\\'
-                        ORDER BY ms.branch_turn_number
-                    """,
-                        (self.session_id, resolved_branch_id, f"%{encoded_term}%"),
-                    )
-
-                    matches = []
-                    for row in cursor.fetchall():
-                        turn_num, message_data, created_at = row
-                        try:
-                            content = json.loads(message_data).get("content", "")
-                            # An encoded match can start inside a literal JSON escape.
-                            texts = (
-                                [content]
-                                if isinstance(content, str)
-                                else [part.get("text", "") for part in content]
-                            )
-                            if not any(search_pattern.search(text) for text in texts):
-                                continue
-                            matches.append(
-                                {
-                                    "turn": turn_num,
-                                    "content": _content_preview(content),
-                                    "full_content": content,
-                                    "timestamp": created_at,
-                                    "can_branch": True,
-                                }
-                            )
-                        except (json.JSONDecodeError, AttributeError):
-                            continue
-
-                    return matches
+                return self._find_turns_by_content(conn, resolved_branch_id, search_term)
 
         return await asyncio.to_thread(_search_sync)
+
+    def _find_turns_by_content(
+        self,
+        conn: sqlite3.Connection,
+        branch_id: str,
+        search_term: str,
+        *,
+        first_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        encoded_term = json.dumps(search_term)[1:-1]
+        for char in ("\\", "%", "_"):
+            encoded_term = encoded_term.replace(char, "\\" + char)
+        # Preserve SQLite LIKE's ASCII-only case-insensitive matching.
+        search_pattern = re.compile(re.escape(search_term), re.IGNORECASE | re.ASCII)
+        with closing(conn.cursor()) as cursor:
+            cursor.execute(
+                f"""
+                SELECT
+                    ms.branch_turn_number,
+                    am.message_data,
+                    ms.created_at
+                FROM message_structure ms
+                JOIN {self.messages_table} am ON ms.message_id = am.id
+                WHERE ms.session_id = ? AND ms.branch_id = ?
+                AND ms.message_type = 'user'
+                AND am.message_data LIKE ? ESCAPE '\\'
+                ORDER BY ms.branch_turn_number
+            """,
+                (self.session_id, branch_id, f"%{encoded_term}%"),
+            )
+
+            matches = []
+            for row in cursor:
+                turn_num, message_data, created_at = row
+                try:
+                    content = json.loads(message_data).get("content", "")
+                    # An encoded match can start inside a literal JSON escape.
+                    texts = (
+                        [content]
+                        if isinstance(content, str)
+                        else [part.get("text", "") for part in content]
+                    )
+                    if not any(search_pattern.search(text) for text in texts):
+                        continue
+                    matches.append(
+                        {
+                            "turn": turn_num,
+                            "content": _content_preview(content),
+                            "full_content": content,
+                            "timestamp": created_at,
+                            "can_branch": True,
+                        }
+                    )
+                    if first_only:
+                        break
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+
+            return matches
 
     async def get_conversation_by_turns(
         self, branch_id: str | None = None
