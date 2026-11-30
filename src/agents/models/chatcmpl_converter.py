@@ -941,11 +941,7 @@ class Converter:
                     content_items = []
                 encrypted_content = reasoning_item.get("encrypted_content")
 
-                item_provider_data = cast(
-                    dict[str, Any] | None, reasoning_item.get("provider_data")
-                )
-                if item_provider_data is None:
-                    item_provider_data = {}
+                item_provider_data: dict[str, Any] = reasoning_item.get("provider_data", {})  # type: ignore[assignment]
                 item_model = item_provider_data.get("model", "")
                 reasoning_field = item_provider_data.get(_CHAT_COMPLETIONS_REASONING_FIELD_KEY)
                 origin_provider_data = {
