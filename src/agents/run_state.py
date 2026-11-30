@@ -964,6 +964,9 @@ class RunState(Generic[TContext, TAgent]):
     _session_write_in_progress: bool = field(default=False, repr=False)
     """Live ownership guard; independent serialized copies require caller serialization."""
 
+    # A snapshot taken before the destination has passed its check cannot skip it on resume.
+    _handoff_guardrails_pending: bool = field(default=False, repr=False)
+
     _terminal_unrecoverable: bool = field(default=False, repr=False)
     """Set once a final output, its guardrails, and its terminal hooks have all completed.
 
@@ -2074,7 +2077,7 @@ class RunState(Generic[TContext, TAgent]):
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
-        if self._terminal_unrecoverable:
+        if self._terminal_unrecoverable or self._handoff_guardrails_pending:
             result["terminal_unrecoverable"] = True
         result["trace"] = self._serialize_trace_data(
             include_tracing_api_key=include_tracing_api_key

@@ -521,6 +521,27 @@ class RunConfig:
     output and guardrail ``output_info`` are never passed to the formatter.
     """
 
+    run_handoff_input_guardrails: bool = False
+    """Run the destination agent's input guardrails before its first model call after each handoff.
+
+    These checks block even when a guardrail normally runs in parallel. They see the filtered
+    model input. For server-managed conversations, they also see earlier items from this run,
+    including tool results already sent to the server. History held only by the server from
+    earlier runs is outside the check. Run-level input guardrails do not run again on handoff.
+    Source tools, handoff callbacks, and destination setup may already have run.
+    Treat lifecycle hooks as observers. Use the model input filter to change local input.
+
+    Pass the same configuration from the start and on every resume. RunState does not save
+    RunConfig or record which model input filters ran. With server-managed history, use this
+    option only for runs without ``call_model_input_filter``, including before any pause.
+    Combining both options with server-managed history raises ``UserError`` before execution.
+    Server requests with conflicting versions of the same item ID or call ID raise ``UserError``
+    before dispatch because request deduplication would discard a version.
+    Switching from client-managed to server-managed history on resume also raises ``UserError``
+    because earlier handoff filters may have removed items. A checkpoint taken during a guarded
+    transfer, before the first destination response succeeds, cannot be resumed.
+    """
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -552,9 +573,12 @@ class RunConfig:
             output_guardrail_blocked_message: (
                 str | OutputGuardrailBlockedMessageFormatter | None
             ) = None,
+            run_handoff_input_guardrails: bool = False,
         ) -> None: ...
 
     def __post_init__(self) -> None:
+        if not isinstance(self.run_handoff_input_guardrails, bool):
+            raise ValueError("run_handoff_input_guardrails must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):
             raise ValueError("tool_name_collision_policy must be either 'warn' or 'error'")
         blocked_message = self.output_guardrail_blocked_message

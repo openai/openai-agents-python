@@ -558,6 +558,7 @@ async def execute_handoffs(
     tool_input_guardrail_results: list[ToolInputGuardrailResult] | None = None,
     tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None = None,
     handoff_output_committer: Callable[[HandoffOutputItem, Agent[Any]], None] | None = None,
+    run_state: RunState[Any] | None = None,
 ) -> SingleStepResult:
     """Execute a handoff and prepare the next turn for the new agent."""
 
@@ -654,6 +655,13 @@ async def execute_handoffs(
             target_agent=new_agent,
         )
         new_step_items.append(handoff_output)
+        if (
+            run_state is not None
+            and run_config.run_handoff_input_guardrails
+            and new_agent.input_guardrails
+        ):
+            # Resume can publish the destination before transfer hooks and filters finish.
+            run_state._handoff_guardrails_pending = True
         if handoff_output_committer is not None:
             _register_tool_call_items(context_wrapper, [handoff_output])
             handoff_output_committer(handoff_output, new_agent)
@@ -1178,6 +1186,7 @@ async def execute_tools_and_side_effects(
                 new_step_items=new_step_items,
                 new_response=new_response,
                 run_handoffs=run_handoffs,
+                run_state=run_state,
                 hooks=hooks,
                 context_wrapper=context_wrapper,
                 run_config=run_config,
@@ -3103,6 +3112,7 @@ async def resolve_interrupted_turn(
                 tool_input_guardrail_results=tool_input_guardrail_results,
                 tool_output_guardrail_results=tool_output_guardrail_results,
                 handoff_output_committer=_commit_handoff_output,
+                run_state=run_state,
             )
         )
 

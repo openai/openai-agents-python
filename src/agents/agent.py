@@ -375,8 +375,9 @@ class Agent(AgentBase, Generic[TContext]):
     """
 
     input_guardrails: list[InputGuardrail[TContext]] = field(default_factory=list)
-    """A list of checks that run in parallel to the agent's execution, before generating a
-    response. Runs only if the agent is the first agent in the chain.
+    """Checks on initial or newly staged input. By default, a handoff skips these checks.
+    Set ``RunConfig.run_handoff_input_guardrails`` to check the destination's input before
+    its first model call after each handoff.
     """
 
     output_guardrails: list[OutputGuardrail[TContext]] = field(default_factory=list)

@@ -126,6 +126,7 @@ from .run_internal.run_loop import (
     cleanup_models_after_run,
     finalize_max_turns_handler_output,
     get_output_schema,
+    handoff_input_check,
     preserve_tool_task_cancellation,
     resolve_interrupted_turn,
     run_input_guardrails,
@@ -312,7 +313,8 @@ class Runner:
              e.g. InputGuardrailTripwireTriggered or OutputGuardrailTripwireTriggered.
 
         Note:
-            Only the first agent's input guardrails are run.
+            By default, handoffs skip the destination's input guardrails. Set
+            ``RunConfig.run_handoff_input_guardrails`` to run them before its first model call.
 
         Args:
             starting_agent: The starting agent to run.
@@ -422,7 +424,8 @@ class Runner:
              e.g. InputGuardrailTripwireTriggered or OutputGuardrailTripwireTriggered.
 
         Note:
-            Only the first agent's input guardrails are run.
+            By default, handoffs skip the destination's input guardrails. Set
+            ``RunConfig.run_handoff_input_guardrails`` to run them before its first model call.
 
         Args:
             starting_agent: The starting agent to run.
@@ -523,7 +526,8 @@ class Runner:
              e.g. InputGuardrailTripwireTriggered or OutputGuardrailTripwireTriggered.
 
         Note:
-            Only the first agent's input guardrails are run.
+            By default, handoffs skip the destination's input guardrails. Set
+            ``RunConfig.run_handoff_input_guardrails`` to run them before its first model call.
 
         Args:
             starting_agent: The starting agent to run.
@@ -683,6 +687,8 @@ class AgentRunner:
             )
             validate_session_conversation_settings(
                 session,
+                run_config=run_config,
+                resumed_state=run_state,
                 conversation_id=conversation_id,
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
@@ -707,6 +713,7 @@ class AgentRunner:
 
             validate_session_conversation_settings(
                 session,
+                run_config=run_config,
                 conversation_id=conversation_id,
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
@@ -915,6 +922,9 @@ class AgentRunner:
                         )
                         finalized_result._pending_input_for_state = run_state.pending_input
                         finalized_result._current_step_for_state = run_state._current_step
+                        finalized_result._handoff_guardrails_pending = (
+                            run_state._handoff_guardrails_pending
+                        )
                         finalized_result._nested_history_owned_session_item_refs = list(
                             run_state._nested_history_owned_session_item_refs
                         )
@@ -1753,6 +1763,16 @@ class AgentRunner:
                         else generated_items
                     )
 
+                    check_input = handoff_input_check(
+                        run_state=run_state,
+                        agent=current_agent,
+                        context_wrapper=context_wrapper,
+                        results=input_guardrail_results,
+                        server_manages_conversation=server_conversation_tracker is not None,
+                        original_input=original_input,
+                        run_items=session_items,
+                        reasoning_item_id_policy=resolved_reasoning_item_id_policy,
+                    )
                     turn_usage_start = snapshot_usage(context_wrapper.usage)
                     current_turn_span = (
                         turn_span(
@@ -1806,6 +1826,7 @@ class AgentRunner:
                                         context_wrapper=context_wrapper,
                                         run_config=run_config,
                                         should_run_agent_start_hooks=should_run_agent_start_hooks,
+                                        check_input=check_input,
                                         tool_use_tracker=tool_use_tracker,
                                         server_conversation_tracker=server_conversation_tracker,
                                         session=session,
@@ -1924,6 +1945,7 @@ class AgentRunner:
                                 context_wrapper=context_wrapper,
                                 run_config=run_config,
                                 should_run_agent_start_hooks=should_run_agent_start_hooks,
+                                check_input=check_input,
                                 tool_use_tracker=tool_use_tracker,
                                 server_conversation_tracker=server_conversation_tracker,
                                 session=session,
@@ -2691,6 +2713,8 @@ class AgentRunner:
                 )
                 validate_session_conversation_settings(
                     session,
+                    run_config=run_config,
+                    resumed_state=run_state,
                     conversation_id=conversation_id,
                     previous_response_id=previous_response_id,
                     auto_previous_response_id=auto_previous_response_id,
@@ -2735,6 +2759,7 @@ class AgentRunner:
                 input_for_result = cast(str | list[TResponseInputItem], input)
                 validate_session_conversation_settings(
                     session,
+                    run_config=run_config,
                     conversation_id=conversation_id,
                     previous_response_id=previous_response_id,
                     auto_previous_response_id=auto_previous_response_id,

@@ -6,6 +6,7 @@ approvals, and turn processing; all symbols here are internal and not part of th
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses as _dc
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
@@ -47,7 +48,7 @@ from ..exceptions import (
     _mark_error_data_redacted,
     _mark_error_to_drain_stream_events,
 )
-from ..guardrail import OutputGuardrailResult
+from ..guardrail import InputGuardrailResult, OutputGuardrailResult
 from ..handoffs import Handoff
 from ..items import (
     InputItem,
@@ -2438,6 +2439,38 @@ async def _record_stream_usage_on_error(
         raise
 
 
+def handoff_input_check(
+    *,
+    run_state: RunState[Any] | None,
+    agent: Agent[TContext],
+    context_wrapper: RunContextWrapper[TContext],
+    results: list[InputGuardrailResult],
+    server_manages_conversation: bool,
+    original_input: str | list[TResponseInputItem],
+    run_items: list[RunItem],
+    reasoning_item_id_policy: ReasoningItemIdPolicy | None,
+) -> Callable[[list[TResponseInputItem]], Awaitable[None]] | None:
+    if run_state is None or not run_state._handoff_guardrails_pending:
+        return None
+
+    async def check(filtered_input: list[TResponseInputItem]) -> None:
+        # Server requests carry only a delta. The full local run is available because
+        # server-managed handoff checks reject model input filters and handoff filters.
+        guard_input = (
+            _prepare_turn_input_items(original_input, run_items, reasoning_item_id_policy)
+            if server_manages_conversation
+            else filtered_input
+        )
+        try:
+            await run_input_guardrails(
+                agent, agent.input_guardrails, copy.deepcopy(guard_input), context_wrapper, results
+            )
+        finally:
+            run_state._input_guardrail_results = list(results)
+
+    return check
+
+
 async def run_single_turn_streamed(
     streamed_result: RunResultStreaming,
     bindings: AgentBindings[TContext],
@@ -2573,7 +2606,12 @@ async def run_single_turn_streamed(
         system_instructions=system_prompt,
     )
     if isinstance(filtered.input, list):
-        filtered.input = deduplicate_input_items_preferring_latest(filtered.input)
+        filtered.input = deduplicate_input_items_preferring_latest(
+            filtered.input,
+            reject_conflicts=(
+                run_config.run_handoff_input_guardrails and server_conversation_tracker is not None
+            ),
+        )
     if server_conversation_tracker is not None:
         server_conversation_tracker.validate_pending_input_filter(filtered.input)
         logger.debug(
@@ -2605,6 +2643,25 @@ async def run_single_turn_streamed(
         server_conversation_tracker=server_conversation_tracker,
         context_wrapper=context_wrapper,
     )
+
+    check_input = handoff_input_check(
+        run_state=run_state,
+        agent=public_agent,
+        context_wrapper=context_wrapper,
+        results=streamed_result.input_guardrail_results,
+        server_manages_conversation=server_conversation_tracker is not None,
+        original_input=streamed_result.input,
+        run_items=streamed_result.new_items,
+        reasoning_item_id_policy=reasoning_item_id_policy,
+    )
+    if check_input is not None:
+        try:
+            await check_input(filtered.input)
+        except asyncio.CancelledError as error:
+            # A cancelled task has no exception for stream_events() to retrieve.
+            if streamed_result._cancel_mode != "immediate":
+                streamed_result._stored_exception = error
+            raise
 
     previous_response_id = (
         server_conversation_tracker.previous_response_id
@@ -2784,6 +2841,8 @@ async def run_single_turn_streamed(
         server_conversation_tracker.mark_input_as_sent(filtered.input)
         server_conversation_tracker.mark_input_as_accepted(filtered.input)
         server_conversation_tracker.track_server_items(final_response)
+    if run_state is not None:
+        run_state._handoff_guardrails_pending = False
 
     response_accepted = False
     if on_response_accepted is not None:
@@ -2875,6 +2934,7 @@ async def run_single_turn(
     run_state: RunState[Any] | None = None,
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
+    check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
 ) -> SingleStepResult:
     """Run a single non-streaming turn of the agent loop."""
     public_agent = bindings.public_agent
@@ -2948,9 +3008,12 @@ async def run_single_turn(
         session_items_to_rewind=session_items_to_rewind,
         prompt_cache_key_resolver=prompt_cache_key_resolver,
         defer_llm_end_hooks=True,
+        check_input=check_input,
         reasoning_item_id_policy=reasoning_item_id_policy,
     )
 
+    if run_state is not None:
+        run_state._handoff_guardrails_pending = False
     response_accepted = False
     if on_response_accepted is not None:
         response_accepted = on_response_accepted(new_response, None)
@@ -3011,6 +3074,7 @@ async def get_new_response(
     prompt_cache_key_resolver: PromptCacheKeyResolver | None = None,
     defer_llm_end_hooks: bool = False,
     reasoning_item_id_policy: ReasoningItemIdPolicy | None = None,
+    check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
 ) -> ModelResponse:
     """Call the model and return the raw response, handling retries and hooks."""
     public_agent = bindings.public_agent
@@ -3023,7 +3087,12 @@ async def get_new_response(
         system_instructions=system_prompt,
     )
     if isinstance(filtered.input, list):
-        filtered.input = deduplicate_input_items_preferring_latest(filtered.input)
+        filtered.input = deduplicate_input_items_preferring_latest(
+            filtered.input,
+            reject_conflicts=(
+                run_config.run_handoff_input_guardrails and server_conversation_tracker is not None
+            ),
+        )
 
     model = get_model(execution_agent, run_config)
     tool_use_tracker.record_model(model)
@@ -3054,6 +3123,9 @@ async def get_new_response(
             else _coro.noop_coroutine()
         ),
     )
+
+    if check_input is not None:
+        await check_input(filtered.input)
 
     previous_response_id = (
         server_conversation_tracker.previous_response_id
