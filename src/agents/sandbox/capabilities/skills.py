@@ -385,6 +385,8 @@ def _get_manifest_entry_by_path(manifest: Manifest, path: Path) -> BaseEntry | N
 
 
 _BLOCK_SCALAR_HEADER = re.compile(r"[>|](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?")
+# Exclude leading YAML indicators and mapping separators when looking for plain text.
+_NON_PLAIN_VALUE = re.compile(r"""[\[\]{},#&*!|>'"%@`]|[-?](?:[ \t]|$)|.*:(?:[ \t]|$)""")
 
 
 def _indent_of(line: str) -> int:
@@ -450,10 +452,11 @@ def _take_continuation_lines(
 def _parse_frontmatter(markdown: str) -> dict[str, str]:
     """Read the string metadata subset used by skill indexes, without a YAML dependency.
 
-    Supports single-line values, indented wrapped plain values, and folded/literal blocks
-    with optional indentation/chomping indicators and header comments. Block values have
-    outer whitespace removed for the index; chomping indicators are accepted but do not
-    change that normalization. Internal paragraph breaks and block indentation survive.
+    Supports single-line values, indented wrapped plain values that may start on the next
+    line, and folded/literal blocks with optional indentation/chomping indicators and
+    header comments. Block values have outer whitespace removed for the index. Chomping
+    indicators are accepted but do not change that normalization. Internal paragraph
+    breaks and block indentation survive.
 
     This is not a general YAML loader: tags, aliases, collections, multiline quoted values,
     and quoted escape decoding are not interpreted. Nested fields are consumed without
@@ -508,8 +511,15 @@ def _parse_frontmatter(markdown: str) -> dict[str, str]:
             and parsed_value[0] in {"'", '"'}
         ):
             parsed_value = parsed_value[1:-1]
-        elif parsed_value and continuation:
-            parsed_value = _fold_lines([parsed_value, *(item.strip() for item in continuation)])
+        elif continuation:
+            first_value = parsed_value or next(
+                item.strip() for item in continuation if item.strip()
+            )
+            # Ignore the comment when detecting mappings, but keep it in the indexed text.
+            if parsed_value or not _NON_PLAIN_VALUE.match(
+                re.split(r"[ \t]#", first_value, maxsplit=1)[0]
+            ):
+                parsed_value = _fold_lines([parsed_value, *(item.strip() for item in continuation)])
 
         metadata[key.strip()] = parsed_value
     return metadata
