@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 from types import ModuleType
 
@@ -150,3 +151,69 @@ def test_ref_pages_are_skipped_with_windows_separators(
     )
 
     assert translated == []
+
+
+@pytest.mark.parametrize("file_count", [1, 6, 7])
+def test_main_surfaces_directory_translation_failures(
+    translate_docs: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    file_count: int,
+) -> None:
+    source = tmp_path / "docs"
+    source.mkdir()
+    monkeypatch.chdir(tmp_path)
+    for index in range(file_count):
+        (source / f"page{index}.md").write_text(f"Page {index}", encoding="utf-8")
+    file_names = [f"page{index}.md" for index in range(file_count)]
+    # Fix discovery order so the failing page follows the earlier full batch.
+    monkeypatch.setattr(translate_docs.os, "walk", lambda path: [(path, [], file_names)])
+    failing_content = f"Page {file_count - 1}"
+
+    # Replace only the remote translation boundary while exercising the CLI and real files.
+    def translate_chunk(chunk: str, instructions: str) -> str:
+        if chunk == failing_content:
+            raise RuntimeError("Translation request failed")
+        return chunk
+
+    monkeypatch.setattr(translate_docs, "source_dir", "docs")
+    monkeypatch.setattr(translate_docs, "languages", {"ja": "Japanese"})
+    monkeypatch.setattr(translate_docs, "translate_chunk", translate_chunk)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--mode", "full"])
+
+    with pytest.raises(RuntimeError, match="Translation request failed"):
+        translate_docs.main()
+
+    assert "Translation completed." not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("file_count", [0, 1, 6, 7])
+def test_main_completes_directory_translations(
+    translate_docs: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    file_count: int,
+) -> None:
+    source = tmp_path / "docs"
+    source.mkdir()
+    monkeypatch.chdir(tmp_path)
+    for index in range(file_count):
+        (source / f"page{index}.md").write_text(f"Page {index}", encoding="utf-8")
+
+    monkeypatch.setattr(translate_docs, "source_dir", "docs")
+    monkeypatch.setattr(translate_docs, "languages", {"ja": "Japanese"})
+    # Return a deterministic translation without making requests.
+    monkeypatch.setattr(
+        translate_docs, "translate_chunk", lambda chunk, instructions: f"訳 {chunk}"
+    )
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--mode", "full"])
+
+    translate_docs.main()
+
+    assert "Translation completed." in capsys.readouterr().out
+    for index in range(file_count):
+        assert (source / "ja" / f"page{index}.md").read_text(encoding="utf-8") == (
+            translate_docs.SEARCH_EXCLUSION + f"訳 Page {index}"
+        )
