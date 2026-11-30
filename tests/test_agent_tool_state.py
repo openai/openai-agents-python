@@ -104,13 +104,18 @@ def test_agent_tool_run_result_is_dropped_when_tool_call_is_collected() -> None:
     tool_call = _function_tool_call("lookup_account", "{}", call_id="call-1")
     tool_call_ref = weakref.ref(tool_call)
     tool_call_obj_id = id(tool_call)
+    scoped_object = ("scope-1", tool_call_obj_id)
 
     tool_state.record_agent_tool_run_result(tool_call, cast(Any, object()), scope_id="scope-1")
+
+    assert scoped_object in tool_state._agent_tool_run_results_by_obj
+    assert scoped_object in tool_state._agent_tool_run_result_signature_by_obj
+    assert tool_call_obj_id in tool_state._agent_tool_call_refs_by_obj
 
     del tool_call
     gc.collect()
 
     assert tool_call_ref() is None
-    assert tool_call_obj_id not in tool_state._agent_tool_run_results_by_obj
-    assert tool_call_obj_id not in tool_state._agent_tool_run_result_signature_by_obj
+    assert scoped_object not in tool_state._agent_tool_run_results_by_obj
+    assert scoped_object not in tool_state._agent_tool_run_result_signature_by_obj
     assert tool_call_obj_id not in tool_state._agent_tool_call_refs_by_obj
