@@ -273,13 +273,18 @@ Supported forms:
 - A grouped object: `{"always": {"tool_names": [...]}, "never": {"tool_names": [...]}}`.
 - A synchronous or asynchronous callable with the signature `(run_context, agent, tool) -> bool | Awaitable[bool]`. Return `True` to require approval or `False` to allow the call without approval.
 
+Both the per-tool map and the grouped object match exact MCP tool names. Tools you leave out can run without approval, including tools the server adds later. `"*"` matches only a tool named `*`.
+
+Set `require_approval="always"` to require approval for all tools. To make exceptions, use a callable. This example requires approval for every tool except `list_files`.
+
 ```python
-async with MCPServerStreamableHttp(
+from agents.mcp import MCPServerStreamableHttp
+
+server = MCPServerStreamableHttp(
     name="Filesystem MCP",
     params={"url": "http://localhost:8000/mcp"},
-    require_approval={"always": {"tool_names": ["delete_file"]}},
-) as server:
-    ...
+    require_approval=lambda run_context, agent, tool: tool.name not in {"list_files"},
+)
 ```
 
 The callable receives the current `RunContextWrapper`, the agent, and the original MCP SDK `Tool`, including `tool.annotations`. The callable can use application context or tool metadata to decide whether approval is required. Server-provided annotations are advisory hints; use them to bypass approval only when your application trusts the server's classification.
