@@ -526,6 +526,63 @@ class TestSkillsInstructions:
         ) in instructions
 
     @pytest.mark.asyncio
+    async def test_instructions_omit_unmaterialized_from_skills_when_manifest_predeclares_dir(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        workspace_root = tmp_path / "workspace"
+        workspace_root.mkdir()
+        capability = Skills(
+            from_=Dir(
+                children={
+                    "demo": Dir(
+                        description="demo skill",
+                        children={
+                            "SKILL.md": File(
+                                content=(
+                                    b"---\nname: demo\ndescription: demo skill\n---\n\n# Demo\n"
+                                )
+                            )
+                        },
+                    )
+                }
+            )
+        )
+        manifest = capability.process_manifest(
+            Manifest(root=str(workspace_root), entries={".agents": Dir()})
+        )
+        session = _SkillsSession(manifest)
+        await session.apply_manifest()
+        capability.bind(session)
+
+        with caplog.at_level("WARNING"):
+            instructions = await capability.instructions(session.state.manifest)
+
+        assert instructions is None
+        assert "no SKILL.md files were materialized" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_instructions_omit_unmaterialized_from_skills_when_unbound_with_predeclared_dir(
+        self,
+    ) -> None:
+        capability = Skills(
+            from_=Dir(
+                children={
+                    "demo": Dir(
+                        description="demo skill",
+                        children={"SKILL.md": File(content=b"# Demo\n")},
+                    )
+                }
+            )
+        )
+        manifest = capability.process_manifest(
+            Manifest(root="/workspace", entries={".agents": Dir()})
+        )
+
+        instructions = await capability.instructions(manifest)
+
+        assert instructions is None
+
+    @pytest.mark.asyncio
     async def test_instructions_resolve_opt_in_lazy_local_dir_metadata(
         self, tmp_path: Path
     ) -> None:

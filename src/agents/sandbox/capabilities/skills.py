@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import io
+import logging
 import re
 import stat
 from collections.abc import Mapping, Sequence
@@ -25,6 +26,8 @@ from ..workspace_paths import (
     windows_absolute_path,
 )
 from .capability import Capability
+
+logger = logging.getLogger(__name__)
 
 _SKILLS_SECTION_INTRO = (
     "A skill is a set of local instructions to follow that is stored in a `SKILL.md` file. "
@@ -906,17 +909,31 @@ class Skills(Capability):
             metadata.extend(await self._resolve_runtime_metadata(manifest))
 
         if isinstance(self.from_, Dir) and not metadata:
-            for key, entry in self.from_.children.items():
-                if not isinstance(entry, Dir):
-                    continue
-                skill_name = coerce_posix_path(key).as_posix()
-                metadata.append(
-                    SkillMetadata(
-                        name=skill_name,
-                        description=entry.description or "No description provided.",
-                        path=posix_path_as_path(coerce_posix_path(self.skills_path) / skill_name),
+            skills_root = posix_path_as_path(coerce_posix_path(self.skills_path))
+            existing_entry = _get_manifest_entry_by_path(manifest, skills_root)
+            if self.session is not None or (
+                existing_entry is not None and existing_entry is not self.from_
+            ):
+                if any(isinstance(entry, Dir) for entry in self.from_.children.values()):
+                    logger.warning(
+                        "Skipping skills from `from_` at %r because no SKILL.md files were "
+                        "materialized at that path.",
+                        self.skills_path,
                     )
-                )
+            else:
+                for key, entry in self.from_.children.items():
+                    if not isinstance(entry, Dir):
+                        continue
+                    skill_name = coerce_posix_path(key).as_posix()
+                    metadata.append(
+                        SkillMetadata(
+                            name=skill_name,
+                            description=entry.description or "No description provided.",
+                            path=posix_path_as_path(
+                                coerce_posix_path(self.skills_path) / skill_name
+                            ),
+                        )
+                    )
 
         deduped: dict[tuple[str, str], SkillMetadata] = {}
         for item in metadata:
