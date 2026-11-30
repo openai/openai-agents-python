@@ -212,6 +212,7 @@ plugins:
                     - クイックスタート: sandbox_agents.md
                     - 概念: sandbox/guide.md
                     - Sandbox クライアント: sandbox/clients.md
+                    - sandbox/custom-providers.md
                     - エージェントメモリ: sandbox/memory.md
                 - リアルタイムエージェント:
                     - realtime/quickstart.md
@@ -255,6 +256,7 @@ plugins:
                     - 빠른 시작: sandbox_agents.md
                     - 개념: sandbox/guide.md
                     - 샌드박스 클라이언트: sandbox/clients.md
+                    - sandbox/custom-providers.md
                     - 에이전트 메모리: sandbox/memory.md
                 - 실시간 에이전트:
                     - realtime/quickstart.md
@@ -298,6 +300,7 @@ plugins:
                     - 快速入门: sandbox_agents.md
                     - 概念: sandbox/guide.md
                     - 沙箱客户端: sandbox/clients.md
+                    - sandbox/custom-providers.md
                     - 智能体记忆: sandbox/memory.md
                 - 实时智能体:
                     - realtime/quickstart.md
