@@ -526,6 +526,155 @@ class TestSkillsInstructions:
         ) in instructions
 
     @pytest.mark.asyncio
+    async def test_instructions_omit_unmaterialized_from_skills_when_manifest_predeclares_dir(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        workspace_root = tmp_path / "workspace"
+        workspace_root.mkdir()
+        capability = Skills(
+            from_=Dir(
+                children={
+                    "demo": Dir(
+                        description="demo skill",
+                        children={
+                            "SKILL.md": File(
+                                content=(
+                                    b"---\nname: demo\ndescription: demo skill\n---\n\n# Demo\n"
+                                )
+                            )
+                        },
+                    )
+                }
+            )
+        )
+        manifest = capability.process_manifest(
+            Manifest(root=str(workspace_root), entries={".agents": Dir()})
+        )
+        session = _SkillsSession(manifest)
+        await session.apply_manifest()
+        capability.bind(session)
+
+        with caplog.at_level("WARNING"):
+            instructions = await capability.instructions(session.state.manifest)
+
+        assert instructions is None
+        assert "SKILL.md could not be read" in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("empty_root", [Dir(), LocalDir()], ids=["dir", "empty-local-dir"])
+    async def test_instructions_omit_unmaterialized_from_skills_when_unbound_with_predeclared_dir(
+        self,
+        empty_root: Dir | LocalDir,
+    ) -> None:
+        capability = Skills(
+            from_=Dir(
+                children={
+                    "demo": Dir(
+                        description="demo skill",
+                        children={"SKILL.md": File(content=b"# Demo\n")},
+                    )
+                }
+            )
+        )
+        manifest = capability.process_manifest(
+            Manifest(root="/workspace", entries={".agents": empty_root})
+        )
+
+        instructions = await capability.instructions(manifest)
+
+        assert instructions is None
+
+    @pytest.mark.asyncio
+    async def test_unbound_instructions_follow_each_manifest(self) -> None:
+        source = Dir(children={"demo": Dir(), Path("demo/SKILL.md"): File(content=b"# Demo")})
+        capability = Skills(from_=source)
+        owned = capability.process_manifest(Manifest(root="/workspace")).model_copy(deep=True)
+        empty = Manifest(root="/workspace", entries={".agents": Dir()})
+
+        instructions = await capability.instructions(owned)
+        assert instructions is not None
+        assert "(file: .agents/demo)" in instructions
+        assert await capability.instructions(empty) is None
+        assert await capability.instructions(owned) == instructions
+
+    @pytest.mark.asyncio
+    async def test_unbound_preview_preserves_a_skill_populated_by_local_dir(
+        self, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / "SKILL.md").write_text("# Demo", encoding="utf-8")
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        capability = Skills(from_=Dir(children={"demo": Dir(children={".": LocalDir(src=source)})}))
+        manifest = capability.process_manifest(_source_granted_manifest(workspace, source=source))
+
+        preview = await capability.instructions(manifest)
+        session = _SkillsSession(manifest)
+        await session.apply_manifest()
+        capability.bind(session)
+        instructions = await capability.instructions(manifest)
+
+        assert preview is not None and "(file: .agents/demo)" in preview
+        assert instructions is not None and "(file: .agents/demo)" in instructions
+
+    @pytest.mark.asyncio
+    async def test_unbound_preview_matches_sandbox_paths_case_sensitively(self) -> None:
+        capability = Skills(from_=Dir(children={"demo": Dir()}))
+        manifest = Manifest(
+            root="/workspace",
+            entries={".agents": Dir(children={Path("Demo/SKILL.md"): File(content=b"# Demo")})},
+        )
+
+        assert await capability.instructions(manifest) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "listing_fails", [True, False], ids=["failed-listing", "shallow-listing"]
+    )
+    async def test_declared_skill_stays_available_when_listing_misses_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listing_fails: bool
+    ) -> None:
+        name = "demo" if listing_fails else "nested/demo"
+        source = Dir(
+            children={
+                name: Dir(description="demo skill", children={"SKILL.md": File(content=b"# Demo")})
+            }
+        )
+        capability = Skills(from_=source)
+        manifest = capability.process_manifest(Manifest(root=str(tmp_path)))
+        session = _SkillsSession(manifest)
+        await session.apply_manifest()
+        capability.bind(session)
+        if listing_fails:
+
+            async def deny_listing(*args: object, **kwargs: object) -> list[FileEntry]:
+                raise PermissionError("cannot list the skills directory")
+
+            monkeypatch.setattr(session, "ls", deny_listing)
+
+        instructions = await capability.instructions(manifest)
+
+        assert instructions is not None
+        assert f"- {name}: demo skill (file: .agents/{name})" in instructions
+
+    @pytest.mark.asyncio
+    async def test_unreadable_declared_skill_stays_omitted(self, tmp_path: Path) -> None:
+        source = Dir(children={"demo": Dir(children={"SKILL.md": File(content=b"# Demo")})})
+        capability = Skills(from_=source)
+        manifest = capability.process_manifest(Manifest(root=str(tmp_path)))
+        session = _ArchiveReadErrorSkillsSession(manifest)
+        await session.apply_manifest()
+        capability.bind(session)
+        capability.bind_run_as(User(name="sandbox-user"))
+
+        assert await capability.instructions(manifest) is None
+        assert set(session.read_users) == {"sandbox-user"}
+        reads = len(session.read_users)
+        assert await capability.instructions(manifest) is None
+        assert len(session.read_users) == reads
+
+    @pytest.mark.asyncio
     async def test_instructions_resolve_opt_in_lazy_local_dir_metadata(
         self, tmp_path: Path
     ) -> None:
