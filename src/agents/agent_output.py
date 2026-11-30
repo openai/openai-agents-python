@@ -2,7 +2,7 @@ import abc
 from dataclasses import dataclass
 from typing import Any, cast, get_args, get_origin
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, RootModel, TypeAdapter
 from typing_extensions import TypedDict
 
 from .exceptions import (
@@ -12,7 +12,7 @@ from .exceptions import (
     _is_error_data_redacted,
     _raise_data_redacted_error,
 )
-from .strict_schema import ensure_strict_json_schema
+from .strict_schema import _prepare_strict_json_schema, ensure_strict_json_schema
 from .tracing import SpanError
 from .util import _error_tracing, _json
 
@@ -69,6 +69,9 @@ class AgentOutputSchema(AgentOutputSchemaBase):
     _type_adapter: TypeAdapter[Any]
     """A type adapter that wraps the output type, so that we can validate JSON."""
 
+    _bare_root_adapter: TypeAdapter[Any] | None
+    """The original validator for previously supported bare non-object RootModel outputs."""
+
     _is_wrapped: bool
     """Whether the output type is wrapped in a dictionary. This is generally done if the base
     output type cannot be represented as a JSON Schema object.
@@ -91,6 +94,7 @@ class AgentOutputSchema(AgentOutputSchemaBase):
         """
         self.output_type = output_type
         self._strict_json_schema = strict_json_schema
+        self._bare_root_adapter = None
 
         if output_type is None or output_type is str:
             self._is_wrapped = False
@@ -102,6 +106,27 @@ class AgentOutputSchema(AgentOutputSchemaBase):
         # not be a JSON Schema object.
         self._is_wrapped = not _is_subclass_of_base_model_or_dict(output_type)
 
+        if not self._is_wrapped:
+            self._type_adapter = TypeAdapter(output_type)
+            self._output_schema = self._type_adapter.json_schema()
+            if (
+                self._strict_json_schema
+                and isinstance(output_type, type)
+                and issubclass(output_type, RootModel)
+            ):
+                # A RootModel exposes the JSON shape of its root, which may itself be a reference.
+                try:
+                    direct_schema, root_error = _prepare_strict_json_schema(self._output_schema)
+                except UserError as e:
+                    raise _invalid_strict_output_type() from e
+                if root_error is None:
+                    if _root_can_be_object(direct_schema):
+                        self._output_schema = direct_schema
+                        return
+                    # Custom providers may still return the bare value accepted before wrapping.
+                    self._bare_root_adapter = self._type_adapter
+                self._is_wrapped = True
+
         if self._is_wrapped:
             OutputType = TypedDict(
                 "OutputType",
@@ -111,19 +136,12 @@ class AgentOutputSchema(AgentOutputSchemaBase):
             )
             self._type_adapter = TypeAdapter(OutputType)
             self._output_schema = self._type_adapter.json_schema()
-        else:
-            self._type_adapter = TypeAdapter(output_type)
-            self._output_schema = self._type_adapter.json_schema()
 
         if self._strict_json_schema:
             try:
                 self._output_schema = ensure_strict_json_schema(self._output_schema)
             except UserError as e:
-                raise UserError(
-                    "Strict JSON schema is enabled, but the output type is not valid. "
-                    "Either make the output type strict, "
-                    "or wrap your type with AgentOutputSchema(YourType, strict_json_schema=False)"
-                ) from e
+                raise _invalid_strict_output_type() from e
 
     def is_plain_text(self) -> bool:
         """Whether the output type is plain text (versus a JSON object)."""
@@ -144,10 +162,16 @@ class AgentOutputSchema(AgentOutputSchemaBase):
         a `ModelBehaviorError` if the JSON is invalid.
         """
         redacted_error: ModelBehaviorError | None = None
+        # An object must match the advertised envelope, even when bare scalar or list JSON is valid.
+        bare_adapter = (
+            self._bare_root_adapter
+            if self._bare_root_adapter is not None and not json_str.lstrip().startswith("{")
+            else None
+        )
         try:
             validated = _json.validate_json(
                 json_str,
-                self._type_adapter,
+                bare_adapter or self._type_adapter,
                 partial=False,
                 strict=True if self._strict_json_schema else None,
             )
@@ -159,9 +183,10 @@ class AgentOutputSchema(AgentOutputSchemaBase):
 
         if redacted_error is not None:
             self = cast(Any, None)
+            bare_adapter = None
             json_str = "<redacted>"
             _raise_data_redacted_error(redacted_error)
-        if self._is_wrapped:
+        if self._is_wrapped and bare_adapter is None:
             if not isinstance(validated, dict):
                 _error_tracing.attach_error_to_current_span(
                     SpanError(
@@ -189,6 +214,25 @@ class AgentOutputSchema(AgentOutputSchemaBase):
     def name(self) -> str:
         """The name of the output type."""
         return _type_to_str(self.output_type)
+
+
+def _root_can_be_object(schema: dict[str, object]) -> bool:
+    if schema.get("type") is not None:
+        return schema["type"] == "object"
+
+    # Pydantic omits the type for mixed enums. An object member can itself look like the wrapper.
+    values = schema.get("enum")
+    if isinstance(values, list) and values:
+        return any(isinstance(value, dict) for value in values)
+    return True
+
+
+def _invalid_strict_output_type() -> UserError:
+    return UserError(
+        "Strict JSON schema is enabled, but the output type is not valid. "
+        "Either make the output type strict, "
+        "or wrap your type with AgentOutputSchema(YourType, strict_json_schema=False)"
+    )
 
 
 def _is_subclass_of_base_model_or_dict(t: Any) -> bool:
