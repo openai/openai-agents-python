@@ -949,7 +949,9 @@ class Converter:
             elif reasoning_item := cls.maybe_reasoning_message(item):
                 clear_pending_reasoning_state()
                 # Reconstruct thinking blocks from content (text) and encrypted_content (signature)
-                content_items = reasoning_item.get("content", [])
+                content_items = reasoning_item.get("content")
+                if content_items is None:
+                    content_items = []
                 encrypted_content = reasoning_item.get("encrypted_content")
 
                 item_provider_data: dict[str, Any] = reasoning_item.get("provider_data", {})  # type: ignore[assignment]

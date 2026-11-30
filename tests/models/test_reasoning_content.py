@@ -25,7 +25,8 @@ from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from agents.models.openai_provider import OpenAIProvider
 
 
-def test_plaintext_reasoning_round_trips_on_its_assistant_message() -> None:
+@pytest.mark.parametrize("as_tuple", [False, True], ids=["list", "tuple"])
+def test_plaintext_reasoning_round_trips_on_its_assistant_message(as_tuple: bool) -> None:
     message = ChatCompletionMessage.model_validate(
         {
             "role": "assistant",
@@ -38,9 +39,10 @@ def test_plaintext_reasoning_round_trips_on_its_assistant_message() -> None:
         message,
         provider_data={"model": "openrouter/reasoning-model", "response_id": "chatcmpl-test"},
     )
-    messages = Converter.items_to_messages(
-        [item.model_dump() for item in items], model="openrouter/reasoning-model"
-    )
+    history = [item.model_dump() for item in items]
+    if as_tuple:
+        history[0]["content"] = tuple(history[0]["content"])
+    messages = Converter.items_to_messages(history, model="openrouter/reasoning-model")
 
     assert len(items) == 2
     assert isinstance(items[0], ResponseReasoningItem)
