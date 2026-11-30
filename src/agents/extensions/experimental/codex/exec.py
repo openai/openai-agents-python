@@ -20,6 +20,7 @@ _SUBPROCESS_STREAM_LIMIT_ENV_VAR = "OPENAI_AGENTS_CODEX_SUBPROCESS_STREAM_LIMIT_
 _DEFAULT_SUBPROCESS_STREAM_LIMIT_BYTES = 8 * 1024 * 1024
 _MIN_SUBPROCESS_STREAM_LIMIT_BYTES = 64 * 1024
 _MAX_SUBPROCESS_STREAM_LIMIT_BYTES = 64 * 1024 * 1024
+_TASKKILL_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -158,10 +159,33 @@ class CodexExec:
             raise RuntimeError("Codex subprocess has no stdout")
         stdout = process.stdout
 
+        windows_batch = sys.platform == "win32" and Path(self._executable_path).suffix.lower() in (
+            ".cmd",
+            ".bat",
+        )
+        tree_stop: asyncio.Task[None] | None = None
+
+        def _stop(*, kill: bool = False) -> None:
+            nonlocal tree_stop
+            if process.returncode is not None:
+                return
+            if windows_batch:
+                # Overlapping stops must not kill the launcher before taskkill walks its tree.
+                if tree_stop is None:
+                    tree_stop = asyncio.create_task(_stop_windows_batch(process))
+            elif kill:
+                process.kill()
+            else:
+                process.terminate()
+
+        async def _watch_signal(signal: asyncio.Event) -> None:
+            await signal.wait()
+            _stop()
+
         cancel_task: asyncio.Task[None] | None = None
         if args.signal is not None:
             # Mirror AbortSignal semantics by terminating the subprocess.
-            cancel_task = asyncio.create_task(_watch_signal(args.signal, process))
+            cancel_task = asyncio.create_task(_watch_signal(args.signal))
 
         async def _read_stdout_line() -> bytes:
             if args.idle_timeout_seconds is None:
@@ -179,8 +203,7 @@ class CodexExec:
 
                 if args.signal is not None:
                     args.signal.set()
-                if process.returncode is None:
-                    process.terminate()
+                _stop()
 
                 raise RuntimeError(f"Codex stream idle for {args.idle_timeout_seconds} seconds.")
             finally:
@@ -211,8 +234,7 @@ class CodexExec:
         finally:
             if cancel_task is not None and not cancel_task.done():
                 cancel_task.cancel()
-            if process.returncode is None:
-                process.kill()
+            _stop(kill=True)
             try:
                 while await stdout.read(1024):
                     pass
@@ -221,6 +243,8 @@ class CodexExec:
                     await stderr_task
                 finally:
                     await process.wait()
+                    if tree_stop is not None:
+                        await asyncio.shield(tree_stop)
 
     def _build_env(self, args: CodexExecArgs) -> dict[str, str]:
         # Respect env overrides when provided; otherwise copy from os.environ.
@@ -242,10 +266,35 @@ class CodexExec:
         return env
 
 
-async def _watch_signal(signal: asyncio.Event, process: asyncio.subprocess.Process) -> None:
-    await signal.wait()
-    if process.returncode is None:
-        process.terminate()
+async def _stop_windows_batch(process: asyncio.subprocess.Process) -> None:
+    # Keep the process (and its Windows handle) alive while taskkill looks up the PID.
+    # Use an absolute path because Windows searches the working directory before System32.
+    taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            taskkill,
+            "/PID",
+            str(process.pid),
+            "/T",
+            "/F",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(killer.wait(), timeout=_TASKKILL_TIMEOUT_SECONDS)
+        finally:
+            if killer.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    killer.kill()
+                await killer.wait()
+    except (OSError, asyncio.TimeoutError):
+        # If taskkill fails or times out, let the finally block try stopping the launcher directly.
+        pass
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
 
 
 def _platform_target_triple() -> str:
