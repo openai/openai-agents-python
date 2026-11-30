@@ -57,6 +57,7 @@ from ..usage import (
     _extract_raw_usage_snapshot,
     _make_input_tokens_details,
     _mark_request_completed_without_usage,
+    _response_usage_to_usage,
 )
 from .chatcmpl_helpers import ChatCmplHelpers
 from .fake_id import FAKE_RESPONSES_ID
@@ -1224,10 +1225,13 @@ class ChatCmplStreamHandler:
                 _mark_request_completed_without_usage(response)
             if preserve_raw_usage and raw_usage is not None:
                 _attach_raw_usage_snapshot(response, raw_usage)
-            raise ModelBehaviorError(
+            error = ModelBehaviorError(
                 "Chat Completions stream terminated with finish_reason='length' "
                 "but produced no assistant text, tool call, or refusal."
             )
+            if response.usage is not None:
+                error._terminal_usage = _response_usage_to_usage(response.usage)
+            raise error
 
         cls._finalize_thinking_blocks(state)
         for event in cls._finish_reasoning_item(state, sequence_number):

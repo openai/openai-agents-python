@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses as _dc
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from functools import partial
 from typing import Any, TypeVar, cast
 from uuid import uuid4
@@ -2420,6 +2420,24 @@ async def start_streaming(
             streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
 
 
+@asynccontextmanager
+async def _record_stream_usage_on_error(
+    run_usage: Usage, failed_attempts: list[int], reported_usage: dict[int, Usage]
+) -> AsyncIterator[None]:
+    """Count reported attempts when a stream raises instead of returning a response."""
+    try:
+        yield
+    except BaseException as error:
+        retries = failed_attempts[0]
+        terminal = reported_usage.get(retries + 1)
+        if terminal is not None and isinstance(error, ModelBehaviorError):
+            run_usage.add(apply_retry_attempt_usage(terminal, retries, reported_usage))
+        else:
+            for usage in reported_usage.values():
+                run_usage.add(usage)
+        raise
+
+
 async def run_single_turn_streamed(
     streamed_result: RunResultStreaming,
     bindings: AgentBindings[TContext],
@@ -2622,6 +2640,7 @@ async def run_single_turn_streamed(
             server_conversation_tracker.rewind_input(filtered.input)
 
     stream_failed_retry_attempts: list[int] = [0]
+    reported_usage: dict[int, Usage] = {}
 
     compaction_input_digests = prepare_compaction_model_input(
         session, context_wrapper, filtered.input
@@ -2655,6 +2674,7 @@ async def run_single_turn_streamed(
         conversation_id=conversation_id,
         timeout=model_settings.timeout,
         failed_retry_attempts_out=stream_failed_retry_attempts,
+        reported_usage=reported_usage,
         replay_unsafe_request=any(
             isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
         ),
@@ -2667,7 +2687,12 @@ async def run_single_turn_streamed(
 
     # Raising out of this loop leaves the model stream suspended at its yield, so close it
     # explicitly instead of waiting for garbage collection to finalize the generator chain.
-    async with aclosing(model_run_context_stream(retry_stream, tool_use_tracker)) as model_events:
+    async with (
+        aclosing(model_run_context_stream(retry_stream, tool_use_tracker)) as model_events,
+        _record_stream_usage_on_error(
+            context_wrapper.usage, stream_failed_retry_attempts, reported_usage
+        ),
+    ):
         async for event in model_events:
             stream_event_count += 1
             last_stream_event_type = getattr(event, "type", None)
@@ -2689,8 +2714,16 @@ async def run_single_turn_streamed(
                     event_type,
                     maybe_response if isinstance(maybe_response, Response) else None,
                 )
-                if terminal_error._terminal_usage is not None:
-                    context_wrapper.usage.add(terminal_error._terminal_usage)
+                terminal_usage = terminal_error._terminal_usage
+                if terminal_usage is not None or stream_failed_retry_attempts[0]:
+                    # Record usage before raising so a usage error cannot chain the provider error.
+                    usage = apply_retry_attempt_usage(
+                        _dc.replace(terminal_usage) if terminal_usage is not None else Usage(),
+                        stream_failed_retry_attempts[0],
+                        reported_usage,
+                    )
+                    reported_usage.clear()
+                    context_wrapper.usage.add(usage)
                 raise terminal_error
             elif getattr(event, "type", None) in {"error", "response.error"}:
                 raise response_error_event_failure_error(cast(str, event.type), event)
@@ -2714,6 +2747,7 @@ async def run_single_turn_streamed(
                         else Usage(requests=_requests_for_response_without_usage(terminal_response))
                     ),
                     stream_failed_retry_attempts[0],
+                    reported_usage,
                 )
                 final_response = ModelResponse(
                     output=terminal_response.output,
@@ -2730,14 +2764,14 @@ async def run_single_turn_streamed(
             if isinstance(event, ResponseOutputItemDoneEvent):
                 streamed_response_output.append(event.item)
 
-    if final_response is None:
-        raise ModelBehaviorError(
-            "Model did not produce a final response! The stream ended before a "
-            "response.completed event was received. "
-            f"event_count={stream_event_count}, last_event_type={last_stream_event_type!r}, "
-            f"response_id={stream_response_id!r}, request_id={stream_request_id!r}. "
-            "Share these IDs when reporting this issue; None means no value was observed."
-        )
+        if final_response is None:
+            raise ModelBehaviorError(
+                "Model did not produce a final response! The stream ended before a "
+                "response.completed event was received. "
+                f"event_count={stream_event_count}, last_event_type={last_stream_event_type!r}, "
+                f"response_id={stream_response_id!r}, request_id={stream_request_id!r}. "
+                "Share these IDs when reporting this issue; None means no value was observed."
+            )
 
     record_compaction_model_response(
         session, context_wrapper, compaction_input_digests, final_response, reasoning_item_id_policy
