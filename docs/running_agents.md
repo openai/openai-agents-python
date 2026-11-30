@@ -578,7 +578,7 @@ For tool approval pause/resume patterns, start with the dedicated [Human-in-the-
 
 ### Apache Airflow
 
-[Apache Airflow's Common AI provider](https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/frameworks/openai_agents.html) includes an experimental durable runner for agents in Airflow tasks. When Airflow retries a task, the runner starts the agent from the beginning and can reuse recorded results for matching model calls and function tool calls.
+You can use the Agents SDK [Apache Airflow](https://airflow.apache.org/) integration to run agents as Airflow tasks. Your agents can query warehouses and read files from storage buckets through Airflow connections. On retry, the task can reuse results from completed model and function tool calls. You can review tool calls that need approval in the Airflow UI. See the [Airflow integration guide](https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/frameworks/openai_agents.html) for setup and supported versions.
 
 ### Dapr
 
