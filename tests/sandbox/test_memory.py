@@ -76,7 +76,7 @@ from agents.sandbox.memory.storage import (
 )
 from agents.sandbox.runtime import _stream_memory_input_override
 from agents.sandbox.workspace_paths import SandboxWorkspaceScope
-from agents.testing import ScriptedModel
+from agents.testing import ScriptedModel, scripted_sandbox_session
 from tests.sandbox._filesystem_test_session import FilesystemTestSandboxClient
 from tests.test_responses import get_final_output_message, get_text_message
 from tests.utils.hitl import make_shell_call
@@ -759,6 +759,30 @@ async def test_sandbox_agent_without_memory_capability_skips_memory_generation()
         assert not (root / "memories").exists()
     finally:
         await _cleanup_session(client, session)
+
+
+@pytest.mark.asyncio
+async def test_memory_capability_reads_text_and_binary_summaries() -> None:
+    summary = "  café  "
+    text = io.StringIO(summary)
+    binary = io.BytesIO(summary.encode())
+    session = scripted_sandbox_session(
+        [
+            {"method": "read", "responder": lambda _call: text},
+            {"method": "read", "responder": lambda _call: binary},
+        ]
+    )
+    capability = Memory(generate=None)
+    capability.bind(session)
+
+    text_instructions = await capability.instructions(session.state.manifest)
+    binary_instructions = await capability.instructions(session.state.manifest)
+
+    assert text_instructions is not None
+    assert "café" in text_instructions
+    assert text_instructions == binary_instructions
+    assert text.closed
+    assert binary.closed
 
 
 @pytest.mark.asyncio
