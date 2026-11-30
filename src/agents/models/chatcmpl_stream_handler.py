@@ -1100,8 +1100,9 @@ class ChatCmplStreamHandler:
                             state, tc_delta.index
                         )
 
-                        # Include fragments received before the call ID in the first delta.
-                        if tc_delta.id and argument_delta:
+                        # Flush buffered arguments when the indexed call has both its ID and name.
+                        # Without an index, fragments can belong to different calls.
+                        if tc_delta.index is not None or (tc_delta.id and argument_delta):
                             argument_delta = function_call.arguments
 
                         # Mark this function call as streaming.
