@@ -3074,6 +3074,54 @@ async def test_stream_response_yields_real_time_function_call_arguments(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prefix", "name_args"),
+    [('{"city":', '"NY'), ('{"city":"NY', "")],
+    ids=["late-name-with-arguments", "late-name-with-empty-arguments"],
+)
+async def test_stream_response_flushes_arguments_when_each_call_starts(
+    monkeypatch, prefix: str, name_args: str
+) -> None:
+    deltas = [
+        ChoiceDeltaToolCall(
+            index=0, id="weather", function=ChoiceDeltaToolCallFunction(arguments=prefix)
+        ),
+        ChoiceDeltaToolCall(
+            index=1, function=ChoiceDeltaToolCallFunction(name="count", arguments='{"n":1}')
+        ),
+        ChoiceDeltaToolCall(index=1, id="counter"),
+        ChoiceDeltaToolCall(
+            index=0, function=ChoiceDeltaToolCallFunction(name="get_weather", arguments=name_args)
+        ),
+        ChoiceDeltaToolCall(index=0, function=ChoiceDeltaToolCallFunction(arguments='C"}')),
+    ]
+    chunks = [_chunk_with([Choice(index=0, delta=ChoiceDelta(tool_calls=[d]))]) for d in deltas]
+    chunks.append(_chunk_with([Choice(index=0, delta=ChoiceDelta(), finish_reason="tool_calls")]))
+    events = await _model_stream_events(monkeypatch, chunks, buffer_streamed_tool_calls=False)
+
+    assert [(e.type, e.output_index) for e in events if hasattr(e, "output_index")] == [
+        ("response.output_item.added", 1),
+        ("response.function_call_arguments.delta", 1),
+        ("response.output_item.added", 0),
+        ("response.function_call_arguments.delta", 0),
+        ("response.function_call_arguments.delta", 0),
+        ("response.output_item.done", 0),
+        ("response.output_item.done", 1),
+    ]
+    assert [
+        (e.output_index, e.delta)
+        for e in events
+        if e.type == "response.function_call_arguments.delta"
+    ] == [(1, '{"n":1}'), (0, '{"city":"NY'), (0, 'C"}')]
+    assert [
+        (e.output_index, e.item.call_id, e.item.arguments)
+        for e in events
+        if e.type == "response.output_item.done"
+    ] == [(0, "weather", '{"city":"NYC"}'), (1, "counter", '{"n":1}')]
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 async def test_fallback_function_calls_have_unique_output_indexes(monkeypatch) -> None:
     tool_call_delta1 = ChoiceDeltaToolCall(
         index=0,
@@ -3587,9 +3635,10 @@ async def test_mixed_function_calls_before_text_keep_tracked_order(
     assert isinstance(completed_event.response.output[2], ResponseOutputMessage)
 
 
-async def _buffered_stream_events(monkeypatch, chunks: list[ChatCompletionChunk]) -> list[Any]:
-    """Run the given chunks through the Chat Completions model with tool-call
-    buffering enabled, returning the streamed events."""
+async def _model_stream_events(
+    monkeypatch, chunks: list[ChatCompletionChunk], *, buffer_streamed_tool_calls: bool = True
+) -> list[Any]:
+    """Run the given chunks through the Chat Completions model and collect its events."""
 
     async def fake_stream() -> AsyncIterator[ChatCompletionChunk]:
         for chunk in chunks:
@@ -3601,7 +3650,7 @@ async def _buffered_stream_events(monkeypatch, chunks: list[ChatCompletionChunk]
     monkeypatch.setattr(OpenAIChatCompletionsModel, "_fetch_response", patched_fetch_response)
     model = OpenAIProvider(
         use_responses=False,
-        buffer_streamed_tool_calls=True,
+        buffer_streamed_tool_calls=buffer_streamed_tool_calls,
     ).get_model("gpt-4")
 
     return [
@@ -3648,7 +3697,7 @@ async def test_buffered_stream_synthesizes_refusal_on_content_filter(monkeypatch
         usage=CompletionUsage(completion_tokens=0, prompt_tokens=7, total_tokens=7),
     )
 
-    output_events = await _buffered_stream_events(monkeypatch, [chunk1, chunk2])
+    output_events = await _model_stream_events(monkeypatch, [chunk1, chunk2])
 
     types = [e.type for e in output_events]
     assert "response.refusal.delta" in types
@@ -3702,7 +3751,7 @@ async def test_buffered_stream_content_filter_does_not_clobber_text(monkeypatch)
         usage=CompletionUsage(completion_tokens=1, prompt_tokens=7, total_tokens=8),
     )
 
-    output_events = await _buffered_stream_events(monkeypatch, [chunk1, chunk2])
+    output_events = await _model_stream_events(monkeypatch, [chunk1, chunk2])
 
     assert "response.refusal.delta" not in [e.type for e in output_events]
     completed_event = output_events[-1]
@@ -3746,7 +3795,7 @@ async def test_buffered_stream_content_filter_refusal_after_reasoning(monkeypatc
         usage=CompletionUsage(completion_tokens=0, prompt_tokens=7, total_tokens=7),
     )
 
-    output_events = await _buffered_stream_events(
+    output_events = await _model_stream_events(
         monkeypatch, [chunk_reasoning, chunk_empty, chunk_filter]
     )
 
@@ -3893,7 +3942,7 @@ async def test_buffered_stream_raises_on_length_truncation(monkeypatch) -> None:
     )
 
     with pytest.raises(ModelBehaviorError, match="finish_reason='length'"):
-        await _buffered_stream_events(monkeypatch, [chunk1, chunk2])
+        await _model_stream_events(monkeypatch, [chunk1, chunk2])
 
 
 @pytest.mark.allow_call_model_methods
@@ -3917,7 +3966,7 @@ async def test_buffered_stream_length_does_not_clobber_text(monkeypatch) -> None
         usage=CompletionUsage(completion_tokens=1, prompt_tokens=7, total_tokens=8),
     )
 
-    output_events = await _buffered_stream_events(monkeypatch, [chunk1, chunk2])
+    output_events = await _model_stream_events(monkeypatch, [chunk1, chunk2])
 
     assert "response.refusal.delta" not in [e.type for e in output_events]
     completed_event = output_events[-1]
