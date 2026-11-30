@@ -231,9 +231,19 @@ async def test_observer_failure_diagnostics_preserve_cleanup(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [200, 404, 500])
-async def test_accept_call_omits_provider_error_details(
-    twilio_server: ModuleType, caplog: pytest.LogCaptureFixture, status: int
+async def test_webhook_observes_only_accepted_calls_and_omits_provider_error_details(
+    monkeypatch: pytest.MonkeyPatch,
+    twilio_server: ModuleType,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
 ) -> None:
+    event = Mock(type="realtime.call.incoming")
+    event.data.call_id = "call-test"
+    twilio_server.client.webhooks.unwrap = Mock(return_value=event)
+    request = Mock(body=AsyncMock(return_value=b""), headers={})
+    # Exercise webhook task scheduling without connecting an observer to a real call.
+    observer = AsyncMock()
+    monkeypatch.setattr(twilio_server, "observe_call", observer)
     if status != 200:
         response = httpx.Response(
             status,
@@ -246,13 +256,19 @@ async def test_accept_call_omits_provider_error_details(
     with caplog.at_level(logging.INFO, logger=twilio_server.logger.name):
         if status == 500:
             with pytest.raises(HTTPException) as caught:
-                await twilio_server.accept_call("call-test")
+                await twilio_server.openai_webhook(request)
             assert caught.value.status_code == 500
             assert caught.value.detail == "Failed to accept call"
             assert caught.value.__cause__ is None
             assert caught.value.__context__ is None
         else:
-            await twilio_server.accept_call("call-test")
+            webhook_response = await twilio_server.openai_webhook(request)
+            assert webhook_response.status_code == 200
+    await asyncio.gather(*twilio_server.active_call_tasks.values())
+    if status == 200:
+        observer.assert_awaited_once_with("call-test")
+    else:
+        observer.assert_not_awaited()
     _assert_no_payload(caplog.records, "response-sentinel", "message-sentinel", "body-sentinel")
     twilio_server.client.post.assert_awaited_once()
     assert {200: "Accepted call", 404: "no longer exists", 500: "HTTP 500"}[status] in caplog.text
