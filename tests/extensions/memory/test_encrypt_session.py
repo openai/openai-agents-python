@@ -31,7 +31,7 @@ from agents.decorators import tool
 from agents.extensions.memory.encrypt_session import EncryptedSession
 from agents.memory import OpenAIResponsesCompactionSession
 from agents.memory.openai_responses_compaction_session import OpenAIResponsesCompactionMode
-from agents.testing import ModelStep, ScriptedModel
+from agents.testing import ModelStep, ScriptedModel, assistant_message
 from tests.test_responses import get_function_tool_call, get_text_message
 
 # Mark all tests in this file as asyncio
@@ -243,6 +243,30 @@ def _decrypt_stored_items(
     assert all(set(item) == {"__enc__", "v", "kid", "payload"} for item in envelopes)
     assert all(item["__enc__"] == 1 for item in envelopes)
     return [json.loads(session.cipher.decrypt(item["payload"].encode())) for item in envelopes]
+
+
+@pytest.mark.parametrize("max_scan_items", [None, 8])
+async def test_runner_uses_encrypted_history_window(
+    max_scan_items: int | None, encryption_key: str
+) -> None:
+    with closing(SQLiteSession("window", session_settings=SessionSettings(limit=1))) as backend:
+        compact = OpenAIResponsesCompactionSession("window", backend, client=MagicMock())
+        encrypted = EncryptedSession(
+            "window", compact, encryption_key, max_scan_items=max_scan_items
+        )
+        session = OpenAIResponsesCompactionSession(
+            "window", encrypted, client=MagicMock(), should_trigger_compaction=lambda _: False
+        )
+        answer = assistant_message("answer", item_id="msg_boundary").model_dump(exclude_unset=True)
+        await session.add_items([cast(TResponseInputItem, answer)])
+        model = ScriptedModel([[get_text_message("ok")]])
+        await Runner.run(Agent(name="test", model=model), "next", session=session)
+
+        # A budgeted scan explicitly reads the full history here, bypassing the store default.
+        expected = dict(answer)
+        if max_scan_items is None:
+            del expected["id"]
+        assert model.calls[-1].input == [expected, {"role": "user", "content": "next"}]
 
 
 @pytest.mark.parametrize("streamed", [False, True])

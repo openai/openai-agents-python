@@ -312,9 +312,12 @@ class MongoDBSession(SessionABC):
         Returns:
             List of input items representing the conversation history.
         """
+        history_window = self._take_history_window()
         await self._ensure_indexes()
 
         session_limit = resolve_session_limit(limit, self.session_settings)
+        if history_window is not None:
+            history_window.limit = session_limit
 
         if session_limit is not None and session_limit <= 0:
             return []
@@ -356,6 +359,8 @@ class MongoDBSession(SessionABC):
             if len(docs) < window:
                 return items
             window *= 2
+
+    _windowed_get_items = get_items
 
     async def add_items(self, items: list[TResponseInputItem]) -> None:
         """Add new items and wait until the batch outcome is known."""

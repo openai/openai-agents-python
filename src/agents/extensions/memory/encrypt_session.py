@@ -349,6 +349,7 @@ class EncryptedSession(SessionABC):
         *,
         wrapper: RunContextWrapper[Any] | None = None,
     ) -> list[TResponseInputItem]:
+        history_window = self._take_history_window()
         self._compaction_read_overhead = 0
         wrapper = _get_session_wrapper(self.underlying_session, wrapper)
         effective_limit = resolve_session_limit(limit, self.session_settings)
@@ -357,6 +358,8 @@ class EncryptedSession(SessionABC):
             raise ValueError("limit must be non-negative when max_scan_items is set")
         positive_limit = effective_limit is not None and effective_limit > 0
         if positive_limit or (remaining is not None and effective_limit is None):
+            if history_window is not None:
+                history_window.limit = effective_limit
             window = effective_limit if positive_limit else remaining
             assert window is not None
             if remaining is not None:
@@ -392,10 +395,13 @@ class EncryptedSession(SessionABC):
                         )
                 window = next_window
 
+        reader = self.underlying_session.get_items
+        if history_window is not None:
+            history_window.reader = reader
         encrypted_items = cast(
             list[TResponseInputItem],
             await _call_session_method(
-                self.underlying_session.get_items,
+                reader,
                 limit,
                 wrapper=wrapper,
             ),
@@ -403,6 +409,8 @@ class EncryptedSession(SessionABC):
         valid_items = self._unwrap_valid_items(encrypted_items)
         self._compaction_read_overhead = len(encrypted_items) - len(valid_items)
         return valid_items
+
+    _windowed_get_items = get_items
 
     def _encrypt_items(self, items: list[TResponseInputItem]) -> list[TResponseInputItem]:
         return cast(list[TResponseInputItem], [self._wrap(item) for item in items])

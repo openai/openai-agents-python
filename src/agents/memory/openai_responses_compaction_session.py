@@ -534,7 +534,13 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         )
 
     async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
-        return await self.underlying_session.get_items(limit)
+        history_window = self._take_history_window()
+        reader = self.underlying_session.get_items
+        if history_window is not None:
+            history_window.reader = reader
+        return await reader(limit)
+
+    _windowed_get_items = get_items
 
     async def _get_items_with_generation(
         self, read_items: Callable[[], Awaitable[list[TResponseInputItem]]]

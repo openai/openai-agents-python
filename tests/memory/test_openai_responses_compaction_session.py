@@ -27,6 +27,7 @@ from agents.items import MessageOutputItem, TResponseInputItem
 from agents.memory import (
     OpenAIResponsesCompactionSession,
     Session,
+    SessionABC,
     SessionSettings,
     SQLiteSession,
     is_openai_responses_compaction_aware_session,
@@ -47,7 +48,7 @@ from agents.run_internal.session_persistence import (
     save_result_to_session,
 )
 from agents.run_state import RunState
-from agents.testing import ModelStep, ScriptedModel
+from agents.testing import ModelStep, ScriptedModel, assistant_message
 from tests.model_test_helpers import get_response_obj
 from tests.test_responses import get_function_tool, get_function_tool_call, get_text_message
 from tests.utils.simple_session import SimpleListSession
@@ -709,6 +710,153 @@ class TestOpenAIResponsesCompactionSession:
         result = await session.get_items()
         assert len(result) == 1
         mock_session.get_items.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streamed", [False, True])
+    async def test_underlying_session_limit_drops_output_whose_call_is_outside_window(
+        self, streamed: bool
+    ) -> None:
+        backend = SQLiteSession("window", session_settings=SessionSettings(limit=4))
+        call: TResponseInputItem = {
+            "type": "function_call",
+            "call_id": "call_2",
+            "name": "weather",
+            "arguments": "{}",
+        }
+        output: TResponseInputItem = {
+            "type": "function_call_output",
+            "call_id": "call_2",
+            "output": "sunny",
+        }
+        answer = assistant_message("It is sunny.", item_id="msg_boundary").model_dump(
+            exclude_unset=True
+        )
+        history: list[TResponseInputItem] = [
+            {"type": "function_call", "call_id": "call_1", "name": "weather", "arguments": "{}"},
+            call,
+            {"type": "function_call_output", "call_id": "call_1", "output": "cloudy"},
+            output,
+            cast(TResponseInputItem, answer),
+        ]
+        client = MagicMock()
+        client.responses.compact = AsyncMock()
+        inner = OpenAIResponsesCompactionSession("window", backend, client=client)
+        session = OpenAIResponsesCompactionSession(
+            "window", inner, client=client, should_trigger_compaction=lambda ctx: False
+        )
+        model = ScriptedModel([[get_text_message("ok")]])
+        agent = Agent(name="test", model=model)
+        try:
+            await backend.add_items(history)
+            if streamed:
+                result = Runner.run_streamed(agent, "tomorrow?", session=session)
+                async for _ in result.stream_events():
+                    pass
+            else:
+                await Runner.run(agent, "tomorrow?", session=session)
+
+            # Only call_1 falls outside the window. Replay the boundary answer by value.
+            boundary = dict(answer)
+            del boundary["id"]
+            assert model.calls[-1].input == [
+                call,
+                output,
+                boundary,
+                {"role": "user", "content": "tomorrow?"},
+            ]
+            assert (await backend.get_items(limit=100))[: len(history)] == history
+            client.responses.compact.assert_not_awaited()
+        finally:
+            backend.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("old_limit", "new_limit"),
+        [(2, None), (None, 2)],
+        ids=["remove-window", "add-window"],
+    )
+    async def test_queued_read_uses_limit_at_read_time(
+        self, old_limit: int | None, new_limit: int | None
+    ) -> None:
+        queued = asyncio.Event()
+
+        class QueuedSession(OpenAIResponsesCompactionSession):
+            async def _get_items_with_generation(
+                self, read_items: Callable[[], Awaitable[list[TResponseInputItem]]]
+            ) -> tuple[list[TResponseInputItem], int]:
+                queued.set()
+                return await super()._get_items_with_generation(read_items)
+
+        backend = SQLiteSession("queued", session_settings=SessionSettings(limit=old_limit))
+        history: list[TResponseInputItem] = [
+            {"type": "function_call_output", "call_id": "call_1", "output": "sunny"},
+            {"role": "assistant", "content": "It is sunny."},
+        ]
+        if new_limit is not None:
+            history.insert(
+                0,
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "weather",
+                    "arguments": "{}",
+                },
+            )
+        session = QueuedSession(
+            "queued", backend, client=MagicMock(), should_trigger_compaction=lambda ctx: False
+        )
+        model = ScriptedModel([[get_text_message("ok")]])
+        try:
+            await backend.add_items(history)
+            async with session._mutation_lock:
+                run = asyncio.create_task(
+                    Runner.run(Agent(name="test", model=model), "next", session=session)
+                )
+                await asyncio.wait_for(queued.wait(), timeout=5)
+            # The previous lock holder has finished, but the queued reader has not resumed yet.
+            backend.session_settings = SessionSettings(limit=new_limit)
+            await run
+            expected = history if new_limit is None else history[-1:]
+            assert model.calls[-1].input == [*expected, {"role": "user", "content": "next"}]
+        finally:
+            backend.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("store_kind", ["override", "registered", "negative"])
+    async def test_compaction_preserves_unlimited_read(self, store_kind: str) -> None:
+        class CustomSession(SQLiteSession):
+            async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
+                # This store only limits explicit reads.
+                return await super().get_items(-1 if limit is None else limit)
+
+        @SessionABC.register
+        class RegisteredSession(SimpleListSession):
+            pass
+
+        backend: Session
+        if store_kind == "registered":
+            backend = RegisteredSession("custom")
+            backend.session_settings = SessionSettings(limit=1)
+        elif store_kind == "override":
+            backend = CustomSession("custom", session_settings=SessionSettings(limit=1))
+        else:
+            # SQLite treats a negative limit as unlimited.
+            backend = SQLiteSession("custom", session_settings=SessionSettings(limit=-1))
+        history: list[TResponseInputItem] = [
+            {"type": "function_call_output", "call_id": "external", "output": "sunny"},
+            {"role": "assistant", "content": "It is sunny."},
+        ]
+        session = OpenAIResponsesCompactionSession(
+            "custom", backend, client=MagicMock(), should_trigger_compaction=lambda ctx: False
+        )
+        model = ScriptedModel([[get_text_message("ok")]])
+        try:
+            await backend.add_items(history)
+            await Runner.run(Agent(name="test", model=model), "next", session=session)
+            assert model.calls[-1].input == [*history, {"role": "user", "content": "next"}]
+        finally:
+            if isinstance(backend, SQLiteSession):
+                backend.close()
 
     @pytest.mark.asyncio
     async def test_run_compaction_requires_response_id(self) -> None:
