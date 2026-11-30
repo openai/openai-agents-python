@@ -1652,6 +1652,149 @@ async def test_chat_completions_requests_normalize_dictionary_agent_settings(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "model", "settings", "expected_tokens"),
+    [
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256),
+            {"max_completion_tokens": 256},
+            id="official",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=0),
+            {"max_completion_tokens": 0},
+            id="zero-cap",
+        ),
+        pytest.param(
+            "https://provider.example/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256),
+            {"max_tokens": 256},
+            id="compatible-provider",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(extra_args={"max_tokens": 100}),
+            {"max_tokens": 100},
+            id="explicit-legacy-only",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256, extra_args={"max_completion_tokens": 512}),
+            {"max_tokens": 256, "max_completion_tokens": 512},
+            id="explicit-pair-keeps-both-values",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256, extra_args={"max_completion_tokens": omit}),
+            {"max_tokens": 256},
+            id="omitted-extra-keeps-cap",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256, extra_args={"max_completion_tokens": None}),
+            {"max_tokens": 256, "max_completion_tokens": None},
+            id="explicit-null-keeps-cap",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256, extra_body={"max_tokens": 100}),
+            {"max_tokens": 100},
+            id="raw-body-overrides-legacy-cap",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256, extra_body={"max_completion_tokens": omit}),
+            {"max_tokens": 256},
+            id="raw-body-omission-keeps-cap",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "gpt-4o",
+            ModelSettings(
+                max_tokens=256, extra_args={"prediction": {"type": "content", "content": "ok"}}
+            ),
+            {"max_tokens": 256},
+            id="predicted-outputs",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "gpt-4o",
+            ModelSettings(max_tokens=256, extra_body={"prompt_cache_key": "key"}),
+            {"max_tokens": 256},
+            id="raw-body-pass-through",
+        ),
+    ],
+)
+async def test_chat_completions_max_tokens_request_parameter(
+    base_url: str, model: str, settings: ModelSettings, expected_tokens: dict[str, int | None]
+) -> None:
+    requests: list[dict[str, Any]] = []
+
+    # Inspect the final JSON after the OpenAI client merges extra_body and removes omitted keys.
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(200, json=_minimal_chat_completion().model_dump())
+
+    async with AsyncOpenAI(
+        api_key="test-placeholder",
+        base_url=base_url,
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(
+            name="test",
+            model=OpenAIChatCompletionsModel(model=model, openai_client=client),
+            model_settings=settings,
+        )
+        await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+
+    assert len(requests) == 1
+    assert {
+        key: requests[0][key]
+        for key in ("max_tokens", "max_completion_tokens")
+        if key in requests[0]
+    } == expected_tokens
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_official_duplicate_max_tokens_rejected_before_request() -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(200, json=_minimal_chat_completion().model_dump())
+
+    async with AsyncOpenAI(
+        api_key="test-placeholder",
+        base_url="https://api.openai.com/v1",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(
+            name="test",
+            model=OpenAIChatCompletionsModel(model="o4-mini", openai_client=client),
+            model_settings=ModelSettings(max_tokens=256, extra_args={"max_tokens": 128}),
+        )
+        with pytest.raises(TypeError, match="multiple values.*max_tokens"):
+            await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+
+    assert requests == []
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 async def test_custom_base_url_prompt_cache_key_uses_model_settings_only() -> None:
     default_kwargs = await _run_chat_completions_model_with_custom_base_url()
     explicit_kwargs = await _run_chat_completions_model_with_custom_base_url(
