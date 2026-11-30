@@ -19,7 +19,6 @@ from pydantic import BaseModel
 from .._tool_identity import get_hosted_mcp_approval_request_identity
 from .._tool_invocation import tool_output_identity
 from ..agent_tool_state import drop_agent_tool_run_result
-from ..exceptions import UserError
 from ..items import ItemHelpers, RunItem, ToolCallOutputItem, TResponseInputItem
 from ..models.fake_id import FAKE_RESPONSES_ID
 from ..tool import DEFAULT_APPROVAL_REJECTION_MESSAGE
@@ -829,8 +828,6 @@ def deduplicate_input_items(items: Sequence[TResponseInputItem]) -> list[TRespon
 
 def deduplicate_input_items_preferring_latest(
     items: Sequence[TResponseInputItem],
-    *,
-    reject_conflicts: bool = False,
 ) -> list[TResponseInputItem]:
     """Deduplicate by stable identifiers while keeping the latest value.
 
@@ -845,11 +842,6 @@ def deduplicate_input_items_preferring_latest(
         if dedupe_key is None:
             continue
 
-        if reject_conflicts and dedupe_key in latest_by_key and latest_by_key[dedupe_key] != item:
-            raise UserError(
-                "Server-managed handoff input guardrails cannot reconstruct requests with "
-                "conflicting versions of the same item. Use unique items or local history."
-            )
         latest_by_key[dedupe_key] = item
         payload = _coerce_to_dict(item)
         item_type = payload.get("type") if payload is not None else None

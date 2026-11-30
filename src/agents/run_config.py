@@ -524,22 +524,26 @@ class RunConfig:
     run_handoff_input_guardrails: bool = False
     """Run the destination agent's input guardrails before its first model call after each handoff.
 
-    These checks block even when a guardrail normally runs in parallel. They see the filtered
-    model input. For server-managed conversations, they also see earlier items from this run,
-    including tool results already sent to the server. History held only by the server from
-    earlier runs is outside the check. Run-level input guardrails do not run again on handoff.
-    Source tools, handoff callbacks, and destination setup may already have run.
-    Treat lifecycle hooks as observers. Use the model input filter to change local input.
+    These checks block even when a guardrail normally runs in parallel. With local history,
+    they see the destination's input after handoff and model input filters. With a fresh
+    ``auto_previous_response_id=True`` chain, they also see earlier items from this run,
+    including tool results already sent to the server. Run-level input guardrails do not
+    run again. Source tools, handoff callbacks, and destination setup may already have run.
+
+    A guarded handoff raises ``UserError`` before the destination's first model call if it
+    uses ``conversation_id``, starts with a ``previous_response_id``, or resumes server-managed
+    history. A checkpoint cannot establish where a response chain began. Use local history
+    for guarded handoffs across pauses. The runner also refuses server item references,
+    request overrides of history or input, and server chains where a context rewrite changed
+    the initial input or deduplication discarded a different version of an item.
+    It does not fetch server history. The check covers SDK
+    input items, not additional context a custom model may supply.
 
     Pass the same configuration from the start and on every resume. RunState does not save
-    RunConfig or record which model input filters ran. With server-managed history, use this
-    option only for runs without ``call_model_input_filter``, including before any pause.
-    Combining both options with server-managed history raises ``UserError`` before execution.
-    Server requests with conflicting versions of the same item ID or call ID raise ``UserError``
-    before dispatch because request deduplication would discard a version.
-    Switching from client-managed to server-managed history on resume also raises ``UserError``
-    because earlier handoff filters may have removed items. A checkpoint taken during a guarded
-    transfer, before the first destination response succeeds, cannot be resumed.
+    RunConfig. Combining this option with server-managed history and ``call_model_input_filter``
+    raises ``UserError`` before execution. Treat lifecycle hooks as observers. A checkpoint
+    taken during a guarded transfer, before the first destination response succeeds, cannot
+    be resumed.
     """
 
     if TYPE_CHECKING:

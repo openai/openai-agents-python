@@ -287,7 +287,6 @@ def validate_session_conversation_settings(
     session: Session | None,
     *,
     run_config: RunConfig,
-    resumed_state: RunState[Any] | None = None,
     conversation_id: str | None,
     previous_response_id: str | None,
     auto_previous_response_id: bool,
@@ -299,18 +298,6 @@ def validate_session_conversation_settings(
             "run_handoff_input_guardrails cannot be combined with call_model_input_filter "
             "and server-managed conversations. Earlier filtered inputs cannot be reconstructed. "
             "Use client-managed history or omit call_model_input_filter."
-        )
-    if (
-        run_config.run_handoff_input_guardrails
-        and resumed_state is not None
-        and resumed_state._conversation_id is None
-        and resumed_state._previous_response_id is None
-        and not resumed_state._auto_previous_response_id
-    ):
-        raise UserError(
-            "run_handoff_input_guardrails cannot switch from client-managed to server-managed "
-            "history on resume. Earlier items may have been removed by a handoff filter. "
-            "Keep using client-managed history."
         )
     if session is None:
         return

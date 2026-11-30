@@ -11,6 +11,7 @@ from agents import (
     GuardrailFunctionOutput,
     HandoffInputData,
     InputGuardrailTripwireTriggered,
+    ModelSettings,
     RunConfig,
     RunContextWrapper,
     Runner,
@@ -161,7 +162,18 @@ async def test_guard_sees_final_filtered_destination_input(streamed: bool, neste
     def filter_model(data: CallModelData[Any]) -> ModelInputData:
         filtered_agents.append(data.agent.name)
         if data.agent.name == "Dest":
-            data.model_data.input.append({"role": "user", "content": "added at dispatch"})
+            data.model_data.input.append(
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": "msg_filtered",
+                    "status": "completed",
+                    "content": (
+                        {"type": "output_text", "text": text, "annotations": []}
+                        for text in ["added at dispatch"]
+                    ),
+                }
+            )
         return data.model_data
 
     model = ScriptedModel([[get_text_message("done")]])
@@ -180,22 +192,26 @@ async def test_guard_sees_final_filtered_destination_input(streamed: bool, neste
     await _run(source, "original", streamed, run_config=config)
     assert filtered_agents == ["Source", "Dest"]
     assert checked == [model.calls[0].input]
-    assert checked[0][-1]["content"] == "added at dispatch"
+    expected = {
+        "type": "message",
+        "role": "assistant",
+        "id": "msg_filtered",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "added at dispatch", "annotations": []}],
+    }
+    assert checked[0][-1] == expected
     if nested:
         assert "original" in str(checked[0])
     else:
         assert checked[0] == [
             {"role": "user", "content": "replacement"},
-            {"role": "user", "content": "added at dispatch"},
+            expected,
         ]
 
 
 @pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.parametrize(
-    "server_mode", ["conversation_id", "previous_response_id", "auto_previous_response_id"]
-)
 async def test_server_handoff_checks_earlier_tool_result_and_preserves_delta(
-    streamed: bool, server_mode: str
+    streamed: bool,
 ) -> None:
     checked: list[Any] = []
 
@@ -217,9 +233,8 @@ async def test_server_handoff_checks_earlier_tool_result_and_preserves_delta(
         [[get_function_tool_call("read_ticket", "{}", call_id="read")], [call]]
     )
     source = Agent(name="Source", handoffs=[dest], tools=[read_ticket], model=source_model)
-    server = {server_mode: True if server_mode == "auto_previous_response_id" else "server-id"}
     config = RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True)
-    await _run(source, "route", streamed, run_config=config, **server)
+    await _run(source, "route", streamed, run_config=config, auto_previous_response_id=True)
     assert len(checked) == 1
     assert checked[0][0] == {"role": "user", "content": "route"}
     assert [i.get("type") for i in checked[0][1:]] == [
@@ -229,6 +244,9 @@ async def test_server_handoff_checks_earlier_tool_result_and_preserves_delta(
         "function_call_output",
     ]
     assert checked[0][2]["output"] == "earlier result"
+    assert source_model.calls[0].previous_response_id is None
+    assert source_model.calls[1].previous_response_id == "resp-789"
+    assert model.calls[0].previous_response_id == "resp-789"
     assert source_model.calls[1].input == [checked[0][2]]
     assert model.calls[0].input == [checked[0][-1]]
 
@@ -273,57 +291,68 @@ async def test_server_filter_rejected_before_work_including_resume(streamed: boo
 
 
 @pytest.mark.parametrize("streamed", [False, True])
-async def test_server_guard_keeps_earlier_items_across_approval(streamed: bool) -> None:
-    checked: list[Any] = []
+@pytest.mark.parametrize(
+    "server",
+    [
+        {"previous_response_id": "inherited"},
+        {"conversation_id": "conv"},
+        {"auto_previous_response_id": True, "previous_response_id": "inherited"},
+        {"auto_previous_response_id": True},
+        {},
+    ],
+)
+async def test_guarded_transfer_refuses_unknown_history_after_approval(
+    streamed: bool, server: dict[str, Any]
+) -> None:
+    effects: list[str] = []
 
     @input_guardrail
-    async def check(
+    async def allow(
         ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
     ) -> GuardrailFunctionOutput:
-        checked.append(value)
-        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
-
-    @tool
-    def read_before_pause() -> str:
-        return "before pause"
+        effects.append("checked")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
 
     @tool(needs_approval=True)
-    def read_after_pause() -> str:
-        return "after pause"
+    def approve_route() -> str:
+        return "approved"
 
-    model = ScriptedModel()
-    dest = Agent(name="Dest", input_guardrails=[check], model=model)
+    @tool
+    def deliver() -> str:
+        effects.append("delivered")
+        return "done"
+
+    model = ScriptedModel([[get_function_tool_call("deliver", "{}")], [get_text_message("done")]])
+    dest = Agent(name="Dest", input_guardrails=[allow], model=model, tools=[deliver])
     source = Agent(
         name="Source",
         handoffs=[dest],
-        tools=[read_before_pause, read_after_pause],
+        tools=[approve_route],
         model=ScriptedModel(
             [
-                [get_function_tool_call("read_before_pause", "{}", call_id="first")],
                 [
-                    get_function_tool_call("read_after_pause", "{}", call_id="second").model_copy(
-                        update={"id": "second-id"}
-                    ),
+                    get_function_tool_call("approve_route", "{}", call_id="approve"),
                     get_handoff_tool_call(dest).model_copy(update={"id": "handoff-id"}),
-                ],
+                ]
             ]
         ),
     )
     config = RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True)
-    paused = await _run(
-        source, "route", streamed, run_config=config, auto_previous_response_id=True
-    )
+    paused = await _run(source, "route", streamed, run_config=config, **server)
     state = paused.to_state()
     state.approve(paused.interruptions[0])
     restored = await RunState.from_json(source, json.loads(json.dumps(state.to_json())))
-    with pytest.raises(InputGuardrailTripwireTriggered):
+    # The final case supplies a new server continuation only when resuming a local run.
+    override = {} if server else {"previous_response_id": "inherited"}
+    with pytest.raises(UserError, match="full input history"):
+        await _run(source, restored, streamed, run_config=config, **override)
+    with pytest.raises(UserError):
         await _run(source, restored, streamed, run_config=config)
-    assert [i.get("output") for i in checked[0] if i.get("type") == "function_call_output"] == [
-        "before pause",
-        "after pause",
-        '{"assistant": "Dest"}',
-    ]
+    saved = await RunState.from_json(source, json.loads(json.dumps(restored.to_json())))
+    with pytest.raises(UserError):
+        await _run(source, saved, streamed, run_config=config)
     assert not model.calls
+    assert not effects
 
 
 async def test_stream_checkpoint_during_check_cannot_bypass_it() -> None:
@@ -371,51 +400,145 @@ async def test_stream_checkpoint_during_check_cannot_bypass_it() -> None:
 
 
 @pytest.mark.parametrize("streamed", [False, True])
-async def test_rejects_switch_to_server_history_on_guarded_resume(streamed: bool) -> None:
-    calls: list[str] = []
+@pytest.mark.parametrize(
+    "server",
+    [
+        {"conversation_id": "conv"},
+        {"previous_response_id": "prior"},
+        {"previous_response_id": "prior", "auto_previous_response_id": True},
+    ],
+)
+async def test_inherited_history_refused_at_guarded_handoff_only(
+    streamed: bool, server: dict[str, Any]
+) -> None:
+    @input_guardrail
+    async def allow(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
+    ) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
 
-    @tool(needs_approval=True)
-    def lookup() -> str:
-        calls.append("tool")
-        return "result"
-
-    agent = Agent(
+    model = ScriptedModel([[get_text_message("done")]])
+    dest = Agent(name="Dest", input_guardrails=[allow], model=model)
+    # The unguarded intermediate agent can continue the chain, but cannot make its origin local.
+    middle_model = ScriptedModel(
+        [[get_handoff_tool_call(dest).model_copy(update={"id": "second", "call_id": "second"})]]
+    )
+    middle = Agent(name="Middle", handoffs=[dest], model=middle_model)
+    source = Agent(
         name="Source",
-        model=ScriptedModel([[get_function_tool_call("lookup", "{}")]]),
-        tools=[lookup],
+        handoffs=[middle],
+        model=ScriptedModel([[get_handoff_tool_call(middle).model_copy(update={"id": "first"})]]),
     )
     config = RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True)
-    paused = await _run(agent, "route", streamed, run_config=config)
-    state = paused.to_state()
-    state.approve(paused.interruptions[0])
-    with pytest.raises(UserError, match="cannot switch"):
-        await _run(agent, state, streamed, run_config=config, conversation_id="conv")
-    assert not calls
+    with pytest.raises(UserError, match="full input history"):
+        await _run(source, "route", streamed, run_config=config, **server)
+    assert len(middle_model.calls) == 1
+    assert not model.calls
+    direct = Agent(
+        name="Source", handoffs=[dest], model=ScriptedModel([[get_handoff_tool_call(dest)]])
+    )
+    assert (await _run(direct, "route", streamed, **server)).final_output == "done"
 
 
 @pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.parametrize("enabled,conflict", [(True, True), (True, False), (False, True)])
-async def test_server_guard_rejects_lossy_request_deduplication(
-    streamed: bool, enabled: bool, conflict: bool
+@pytest.mark.parametrize(
+    "on_source,settings",
+    [
+        (False, ModelSettings(extra_args={"previous_response_id": "prior"})),
+        (False, ModelSettings(extra_body={"conversation": {"id": "conv"}})),
+        (False, ModelSettings(extra_args={"extra_body": {"previous_response_id": "prior"}})),
+        (False, ModelSettings(extra_body={"input": "replacement"})),
+        (
+            False,
+            ModelSettings(extra_body={"messages": [{"role": "user", "content": "replacement"}]}),
+        ),
+        (True, ModelSettings(extra_body={"previous_response_id": "prior"})),
+        (True, ModelSettings(extra_args={"extra_body": {"conversation": "conv"}})),
+    ],
+)
+async def test_request_override_cannot_attach_unchecked_history(
+    streamed: bool, on_source: bool, settings: ModelSettings
 ) -> None:
+    @input_guardrail
+    async def allow(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
+    ) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
     model = ScriptedModel([[get_text_message("done")]])
-    source = Agent(name="Source", model=model)
-    outputs = ["stale", "second", "latest"] if conflict else ["latest", "latest"]
-    items: list[TResponseInputItem] = [
-        {"type": "function_call", "call_id": "old", "name": "read", "arguments": "{}"}
-    ]
-    items.extend({"type": "function_call_output", "call_id": "old", "output": v} for v in outputs)
-    config = RunConfig(run_handoff_input_guardrails=enabled, tracing_disabled=True)
-    run = _run(source, items, streamed, conversation_id="conv", run_config=config)
-    if enabled and conflict:
-        with pytest.raises(UserError, match="conflicting"):
+    dest = Agent(name="Dest", input_guardrails=[allow], model=model)
+    source = Agent(
+        name="Source", handoffs=[dest], model=ScriptedModel([[get_handoff_tool_call(dest)]])
+    )
+    if on_source:
+        source.model_settings = settings
+    config = RunConfig(
+        run_handoff_input_guardrails=True,
+        tracing_disabled=True,
+        model_settings=None if on_source else settings,
+    )
+    with pytest.raises(UserError, match="full input history"):
+        await _run(
+            source, "route", streamed, run_config=config, auto_previous_response_id=on_source
+        )
+    assert not model.calls
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("variant", ["insert", "remove", "chain", "conflict", "identical"])
+async def test_guard_checks_only_materialized_history(streamed: bool, variant: str) -> None:
+    seen: list[Any] = []
+
+    @input_guardrail
+    async def allow(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
+    ) -> GuardrailFunctionOutput:
+        seen.append(value)
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    def change(data: CallModelData[Any]) -> ModelInputData:
+        if data.agent.name == "Dest":
+            data.model_data.input = (
+                [{"id": "server-item"}]
+                if variant == "insert"
+                else [{"role": "user", "content": "local"}]
+            )
+        return data.model_data
+
+    model = ScriptedModel([[get_text_message("done")]])
+    dest = Agent(name="Dest", input_guardrails=[allow], model=model)
+    source = Agent(
+        name="Source", handoffs=[dest], model=ScriptedModel([[get_handoff_tool_call(dest)]])
+    )
+    local = variant in ("insert", "remove")
+    config = RunConfig(
+        run_handoff_input_guardrails=True,
+        tracing_disabled=True,
+        call_model_input_filter=change if local else None,
+        model_settings=ModelSettings(extra_body={"metadata": {"safe": "true"}}),
+    )
+    items: list[TResponseInputItem] = [{"type": "item_reference", "id": "server-item"}]
+    if variant in ("conflict", "identical"):
+        items = [
+            {"type": "function_call", "call_id": "old", "name": "read", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "old",
+                "output": "stale" if variant == "conflict" else "latest",
+            },
+            {"type": "function_call_output", "call_id": "old", "output": "latest"},
+        ]
+    run = _run(source, items, streamed, run_config=config, auto_previous_response_id=not local)
+    if variant in ("remove", "identical"):
+        assert (await run).final_output == "done"
+        assert len(seen) == 1
+        if variant == "remove":
+            assert seen[0] == model.calls[0].input == [{"role": "user", "content": "local"}]
+    else:
+        with pytest.raises(UserError, match="full input history"):
             await run
         assert not model.calls
-    else:
-        assert (await run).final_output == "done"
-        assert [
-            i["output"] for i in model.calls[0].input if i.get("type") == "function_call_output"
-        ] == ["latest"]
+        assert not seen
 
 
 @pytest.mark.parametrize("cancel_stream", [False, True])
@@ -452,3 +575,20 @@ async def test_stream_distinguishes_cancelled_guard_from_caller_cancellation(
     assert not model.calls
     with pytest.raises(UserError, match="cannot be resumed"):
         await Runner.run(source, stream.to_state(), run_config=config)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_no_handoff_keeps_normal_server_request(streamed: bool) -> None:
+    model = ScriptedModel([[get_text_message("done")]])
+    source = Agent(name="Source", model=model)
+    config = RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True)
+    items: list[TResponseInputItem] = [
+        {"type": "function_call", "call_id": "old", "name": "read", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "old", "output": "stale"},
+        {"type": "function_call_output", "call_id": "old", "output": "latest"},
+    ]
+    result = await _run(source, items, streamed, conversation_id="conv", run_config=config)
+    assert result.final_output == "done"
+    assert [
+        i["output"] for i in model.calls[0].input if i.get("type") == "function_call_output"
+    ] == ["latest"]

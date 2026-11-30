@@ -2453,6 +2453,56 @@ async def test_runner_rebuilds_sandbox_resources_for_handoff_target_agent() -> N
 
 @pytest.mark.parametrize("streamed", [False, True], ids=["non_streamed", "streamed"])
 @pytest.mark.asyncio
+async def test_guarded_chain_refuses_rewritten_initial_context(streamed: bool) -> None:
+    checked: list[Any] = []
+
+    async def guard(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
+    ) -> GuardrailFunctionOutput:
+        checked.append(value)
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered="earlier" in str(value))
+
+    worker_model = ScriptedModel([[get_final_output_message("done")]])
+    worker = SandboxAgent(
+        name="worker",
+        model=worker_model,
+        default_manifest=Manifest(),
+        capabilities=[_DropContextTextCapability("earlier")],
+        input_guardrails=[InputGuardrail(guardrail_function=guard)],
+    )
+    source_model = ScriptedModel([[get_handoff_tool_call(worker)]])
+    triage = SandboxAgent(
+        name="triage",
+        model=source_model,
+        default_manifest=Manifest(),
+        capabilities=[],
+        handoffs=[worker],
+    )
+    config = RunConfig(
+        sandbox=SandboxRunConfig(client=_ManifestSessionClient()),
+        run_handoff_input_guardrails=True,
+        tracing_disabled=True,
+    )
+    items: list[TResponseInputItem] = [
+        {"role": "user", "content": "earlier"},
+        {"role": "user", "content": "route"},
+    ]
+    with pytest.raises(UserError, match="full input history"):
+        if streamed:
+            result = Runner.run_streamed(
+                triage, items, run_config=config, auto_previous_response_id=True
+            )
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(triage, items, run_config=config, auto_previous_response_id=True)
+    assert "earlier" in str(source_model.calls[0].input)
+    assert not checked
+    assert not worker_model.calls
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["non_streamed", "streamed"])
+@pytest.mark.asyncio
 async def test_context_rewrite_releases_removed_nested_history_ownership(streamed: bool) -> None:
     triage_model = ScriptedModel()
     worker_model = ScriptedModel(steps=[[get_final_output_message("done")]])

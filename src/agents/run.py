@@ -688,7 +688,6 @@ class AgentRunner:
             validate_session_conversation_settings(
                 session,
                 run_config=run_config,
-                resumed_state=run_state,
                 conversation_id=conversation_id,
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
@@ -2714,7 +2713,6 @@ class AgentRunner:
                 validate_session_conversation_settings(
                     session,
                     run_config=run_config,
-                    resumed_state=run_state,
                     conversation_id=conversation_id,
                     previous_response_id=previous_response_id,
                     auto_previous_response_id=auto_previous_response_id,
