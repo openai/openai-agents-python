@@ -72,6 +72,36 @@ if result.interruptions:
 -   ストリーミング実行がツールの承認待ちで停止した場合、それを新しいターンとして扱わないでください。ストリームを最後まで取得し、`result.interruptions` を確認して、代わりに `result.to_state()` から再開します。
 -   [`RunConfig.session_input_callback`][agents.run.RunConfig.session_input_callback] を使用すると、取得したセッション履歴と新しいユーザー入力を次のモデル呼び出しの前にどのようにマージするかをカスタマイズできます。そこで新しいターンの項目を書き換えた場合、そのターンでは書き換え後の内容が永続化されます。
 
+### イベントの受信処理が途中で終了したときの実行停止 {#stop-when-your-event-consumer-exits-early}
+
+バックグラウンドでの実行とイベントの受信処理は、それぞれ別のライフサイクルを持ちます。アプリケーションがイベントを読み取る `async for` ループを途中で抜けた場合や、イベントの処理中に例外が発生したり受信処理がキャンセルされたりした場合でも、モデルやツールの呼び出しが続くことがあります。`aclose()` でイベントのイテレーターを閉じるだけでは、実行の終了を待つことになります。キャンセルは要求されません。一方、受信処理が次のイベントを待っている間にキャンセルされると、実行のキャンセルも要求されます。不要な処理を確実に止めるには、キャンセルが起きるタイミングに頼らないでください。
+
+1 つの受信処理が実行を管理している場合は、途中で終了するときに明示的にキャンセルし、クリーンアップを待ってください。以下の例では、`agent` は使用するエージェント、`forward(event)` はアプリケーションの非同期イベントハンドラーです。
+
+```python
+from agents import Runner
+
+result = Runner.run_streamed(agent, input="Please tell me 5 jokes.")
+events = result.stream_events()
+exhausted = False
+try:
+    async for event in events:
+        await forward(event)
+    else:
+        exhausted = True
+finally:
+    if not exhausted:
+        result.cancel()
+        await events.aclose()
+        # Use a fresh iterator in case cancellation already closed the original.
+        async for _event in result.stream_events():
+            pass
+```
+
+イベントを正常に最後まで読み取った場合、実行結果は変わりません。途中での `break`、ハンドラーの例外、受信処理のキャンセルのいずれかが発生すると、クリーンアップブロックに入ります。`cancel()` はキャンセルを要求します。クリーンアップ用のストリームを最後まで読み取ると、SDK がストリームの後処理を行います。`result.is_complete` も、クリーンアップ用ストリームの終了も、ツール内のすべての非同期の終了処理が完了したことを保証しません。それらの完了に依存するアプリケーションは、ツールのクリーンアップを別途追跡し、完了を待つ必要があります。
+
+この例では、受信処理は 1 つだけで、非同期ツールはキャンセルに協調的に応答することを前提としています。クリーンアップ中に再度キャンセルされると、クリーンアップブロックが中断される場合があります。また、クリーンアップ中のエラーが元の例外に取って代わる場合もあります。これらのケースに対処する必要があるアプリケーションでは、クリーンアップ用のタスクを監視し、エラー処理の方針を明確に定める必要があります。キャンセルしても、すでに生じたツールの副作用は取り消せません。
+
 ## 実行項目イベントとエージェントイベント {#run-item-events-and-agent-events}
 
 [`RunItemStreamEvent`][agents.stream_events.RunItemStreamEvent] は、より上位レベルのイベントです。項目の生成が完全に完了したときに通知されます。これにより、トークンごとではなく、「メッセージが生成された」「ツールが実行された」などの単位で進捗状況を通知できます。同様に、[`AgentUpdatedStreamEvent`][agents.stream_events.AgentUpdatedStreamEvent] は、現在のエージェントが変更されたとき（ハンドオフの結果など）に更新を提供します。

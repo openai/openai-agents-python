@@ -14,6 +14,7 @@ SDK は、エージェントワークフロー、Sandbox セッション、Realt
 | --- | --- | --- |
 | 固定された最終回答を返す | `assistant_message()` を指定した `ScriptedModel` | [固定レスポンスの返却](#return-a-fixed-response) |
 | 複数ターンのツールループを実行する | `function_call()` と、それに続くアシスタントレスポンス | [ツールワークフローのテスト](#test-a-tool-workflow) |
+| 承認が必要なツールをテストする | `RunState.approve()` と `RunState.reject()` | [ツールの承認と拒否のテスト](#test-tool-approval-and-rejection) |
 | リクエストからレスポンスを選択する | `ModelStep.respond()` または `responder` マッピング | [リクエストからのレスポンス導出](#derive-a-response-from-the-request) |
 | ランナーがモデルへ送信した内容を検証する | `calls`、`first_call`、または `last_call` | [モデル呼び出しの確認](#inspect-model-calls) |
 | ストリーミング実行をテストする | 通常のレスポンスステップ、またはイベントを厳密に指定する `ModelStep.stream()` | [ストリーミングのテスト](#test-streaming) |
@@ -111,6 +112,59 @@ async def test_tool_workflow() -> None:
 ```
 
 このパターンでは、ツール入力の検証、実行、実行結果の変換、フック、ガードレール、および次のモデルターンを対象にできます。Python 関数を直接呼び出すと、これらの SDK 動作が迂回されます。
+
+### ツールの承認と拒否のテスト {#test-tool-approval-and-rejection}
+
+`ScriptedModel` を使って、`needs_approval=True` を設定したツールに返金を依頼します。ツールでは実際に返金する代わりに、注文 ID をリストに記録します。実行を再開するまでリストが空のままであることと、承認された呼び出しの場合にだけ返金が記録されることを確認します。
+
+```python
+import pytest
+
+from agents import Agent, RunConfig, Runner
+from agents.decorators import tool
+from agents.testing import ScriptedModel, assistant_message, function_call
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision, expected_refunds", [("approve", ["A1"]), ("reject", [])])
+async def test_tool_approval_decision(decision: str, expected_refunds: list[str]) -> None:
+    refunds: list[str] = []
+
+    @tool(needs_approval=True)
+    def issue_refund(order_id: str) -> str:
+        """Refund an order."""
+        refunds.append(order_id)
+        return f"Refunded {order_id}"
+
+    model = ScriptedModel(
+        [
+            [function_call("issue_refund", {"order_id": "A1"}, call_id="call_1")],
+            [assistant_message("Done.")],
+        ]
+    )
+    agent = Agent(name="Support", model=model, tools=[issue_refund])
+    config = RunConfig(tracing_disabled=True)
+
+    first = await Runner.run(agent, "Refund order A1", run_config=config)
+
+    assert len(first.interruptions) == 1
+    interruption = first.interruptions[0]
+    assert interruption.tool_name == "issue_refund"
+    assert refunds == []
+
+    state = first.to_state()
+    if decision == "approve":
+        state.approve(interruption)
+    else:
+        state.reject(interruption)
+
+    assert refunds == []
+    resumed = await Runner.run(agent, state, run_config=config)
+
+    assert refunds == expected_refunds
+    assert resumed.final_output == "Done."
+    model.assert_complete()
+```
 
 ### リクエストからのレスポンス導出 {#derive-a-response-from-the-request}
 
