@@ -45,7 +45,12 @@ from ..memory.openai_conversations_session import (
     _MAX_ITEMS_PER_REQUEST,
     OpenAIConversationsSession,
 )
-from ..memory.session import _call_session_method, _get_session_wrapper
+from ..memory.session import (
+    _call_session_method,
+    _current_history_window,
+    _get_session_wrapper,
+    _HistoryWindow,
+)
 from ..models.fake_id import FAKE_RESPONSES_ID
 from ..run_config import RunConfig
 from ..run_context import RunContextWrapper
@@ -273,13 +278,25 @@ async def _session_get_items(
     *,
     wrapper: RunContextWrapper[Any] | None = None,
     capture_compaction_generation: bool = False,
+    history_window: _HistoryWindow | None = None,
 ) -> list[TResponseInputItem]:
     """Read session items while preserving the legacy method call shape."""
     session_wrapper = _get_session_wrapper(session, wrapper)
 
     async def read_items() -> list[TResponseInputItem]:
         if limit is _SESSION_LIMIT_UNSET:
-            result = await _call_session_method(session.get_items, wrapper=session_wrapper)
+            reader = session.get_items
+            if history_window is None:
+                result = await _call_session_method(reader, wrapper=session_wrapper)
+            else:
+                history_window.reader = reader
+                history_window.limit = None
+                token = _current_history_window.set(history_window)
+                try:
+                    result = await _call_session_method(reader, wrapper=session_wrapper)
+                finally:
+                    history_window.reader = None
+                    _current_history_window.reset(token)
         else:
             result = await _call_session_method(
                 session.get_items, limit=limit, wrapper=session_wrapper
@@ -454,6 +471,7 @@ async def prepare_input_with_session(
     if session_settings is not None:
         resolved_settings = resolved_settings.resolve(session_settings)
 
+    history_window_limit = resolved_settings.limit
     if resolved_settings.limit is not None:
         history = await _session_get_items(
             session,
@@ -462,11 +480,20 @@ async def prepare_input_with_session(
             capture_compaction_generation=True,
         )
     else:
+        # A wrapper can delegate the default read to a store that applies its own window.
+        window = (
+            _HistoryWindow()
+            if session_input_callback is None and include_history_in_prepared_input
+            else None
+        )
         history = await _session_get_items(
             session,
             wrapper=wrapper,
             capture_compaction_generation=True,
+            history_window=window,
         )
+        if window is not None and window.limit is not None and window.limit > 0:
+            history_window_limit = window.limit
     is_openai_conversation_session = isinstance(session, OpenAIConversationsSession)
     converted_history = [
         strip_internal_input_item_metadata(ensure_input_item_format(item)) for item in history
@@ -495,9 +522,9 @@ async def prepare_input_with_session(
         appended_items = list(new_input_list)
         if include_history_in_prepared_input:
             prune_history_indexes = set(range(len(converted_history)))
-            if session_input_callback is None and resolved_settings.limit is not None:
+            if session_input_callback is None and history_window_limit is not None:
                 output_pruning_indexes = set(prune_history_indexes)
-                if len(converted_history) == resolved_settings.limit:
+                if len(converted_history) == history_window_limit:
                     _omit_boundary_assistant_message_ids(converted_history)
     else:
         if not callable(session_input_callback):

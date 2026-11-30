@@ -256,7 +256,10 @@ class AsyncSQLiteSession(SessionABC):
             List of input items representing the conversation history
         """
 
+        history_window = self._take_history_window()
         session_limit = resolve_session_limit(limit, self.session_settings)
+        if history_window is not None:
+            history_window.limit = session_limit
 
         def _decode_rows(rows: list[Any]) -> list[TResponseInputItem]:
             items: list[TResponseInputItem] = []
@@ -320,6 +323,8 @@ class AsyncSQLiteSession(SessionABC):
             rows = list(await cursor.fetchall())
             await cursor.close()
             return _decode_rows(rows[::-1])
+
+    _windowed_get_items = get_items
 
     async def _insert_items(
         self, conn: aiosqlite.Connection, items: list[TResponseInputItem]

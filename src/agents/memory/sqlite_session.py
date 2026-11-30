@@ -293,7 +293,10 @@ class SQLiteSession(SessionABC):
         Returns:
             List of input items representing the conversation history
         """
+        history_window = self._take_history_window()
         session_limit = resolve_session_limit(limit, self.session_settings)
+        if history_window is not None:
+            history_window.limit = session_limit
 
         def _decode_rows(rows: list[Any]) -> list[TResponseInputItem]:
             items: list[TResponseInputItem] = []
@@ -357,6 +360,8 @@ class SQLiteSession(SessionABC):
                 return _decode_rows(list(reversed(cursor.fetchall())))
 
         return await asyncio.to_thread(_get_items_sync)
+
+    _windowed_get_items = get_items
 
     async def _get_compaction_snapshot(
         self,

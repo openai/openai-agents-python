@@ -354,9 +354,12 @@ class SQLAlchemySession(SessionABC):
         Returns:
             List of input items representing the conversation history
         """
+        history_window = self._take_history_window()
         await self._ensure_tables()
 
         session_limit = resolve_session_limit(limit, self.session_settings)
+        if history_window is not None:
+            history_window.limit = session_limit
 
         async def _decode_rows(rows: list[str]) -> list[TResponseInputItem]:
             items: list[TResponseInputItem] = []
@@ -406,6 +409,8 @@ class SQLAlchemySession(SessionABC):
             # Preserve existing non-positive LIMIT semantics, which are dialect-defined.
             result = await sess.execute(_latest_first_stmt(session_limit))
             return await _decode_rows([row[0] for row in result.all()][::-1])
+
+    _windowed_get_items = get_items
 
     async def _lock_session(self, sess: AsyncSession, *, create: bool = False) -> bool:
         """Serialize mutations across instances before reading or changing message rows."""
