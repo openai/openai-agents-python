@@ -111,6 +111,7 @@ from .logger import (
     log_model_and_tool_data_warning,
     logger,
 )
+from .models.fake_id import FAKE_RESPONSES_ID, normalize_response_id
 from .run_context import RunContextWrapper, _ApprovalRecord, _FunctionToolApprovalKey
 from .run_internal.items import (
     NestedHistoryOwnedItemRef,
@@ -4422,6 +4423,12 @@ async def _build_run_state_from_json(
         [dict(item) if isinstance(item, Mapping) else item for item in pending_input_raw],
     )
     state._model_responses = _deserialize_model_responses(state_json.get("model_responses", []))
+    if state._previous_response_id == FAKE_RESPONSES_ID:
+        # Older streamed runs could overwrite the chain with the placeholder before saving.
+        state._previous_response_id = next(
+            (r.response_id for r in reversed(state._model_responses) if r.response_id is not None),
+            None,
+        )
     serialized_generated_items = state_json.get("generated_items", [])
     state._generated_items, generated_source_indexes = _deserialize_items_with_source_indexes(
         serialized_generated_items,
@@ -4802,6 +4809,8 @@ async def _build_run_state_from_json(
         ):
             raise validation_error_factory("Run state pending Session write is invalid", UserError)
         state._pending_session_write = copy.deepcopy(cast(_PendingSessionWrite, pending_write))
+        if state._pending_session_write.get("response_id") == FAKE_RESPONSES_ID:
+            state._pending_session_write["response_id"] = None
     terminal_unrecoverable = state_json.get("terminal_unrecoverable")
     if terminal_unrecoverable is not None:
         # An older label never wrote this marker, so honoring one would let a snapshot claim a
@@ -5149,7 +5158,7 @@ def _deserialize_model_responses(responses_data: list[dict[str, Any]]) -> list[M
             else:
                 output.append(item)
 
-        response_id = resp_data.get("response_id")
+        response_id = normalize_response_id(resp_data.get("response_id"))
         request_id = resp_data.get("request_id")
 
         if any(

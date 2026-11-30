@@ -72,6 +72,7 @@ from ..models._response_terminal import (
     response_terminal_failure_error,
 )
 from ..models._run_context import model_run_context, model_run_context_stream
+from ..models.fake_id import normalize_response_id
 from ..result import RunResultStreaming
 from ..run_config import ReasoningItemIdPolicy, RunConfig
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
@@ -2717,7 +2718,7 @@ async def run_single_turn_streamed(
                 final_response = ModelResponse(
                     output=terminal_response.output,
                     usage=usage,
-                    response_id=terminal_response.id,
+                    response_id=normalize_response_id(terminal_response.id),
                     request_id=getattr(terminal_response, "_request_id", None),
                     raw_usage=(
                         _extract_raw_usage_snapshot(terminal_response)

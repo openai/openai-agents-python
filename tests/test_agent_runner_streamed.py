@@ -57,6 +57,7 @@ from agents.items import (
     TResponseStreamEvent,
 )
 from agents.memory.openai_conversations_session import OpenAIConversationsSession
+from agents.models.fake_id import FAKE_RESPONSES_ID
 from agents.models.interface import Model
 from agents.run import RunConfig
 from agents.run_internal import run_loop
@@ -179,6 +180,36 @@ async def test_simple_first_run():
     assert result.final_output == "second"
     assert len(result.raw_responses) == 1, "exactly one model response should be generated"
     assert len(result.to_input_list()) == 3, "should have original input and generated item"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_id", "expected_response_id"),
+    [
+        (FAKE_RESPONSES_ID, None),
+        ("resp-real", "resp-real"),
+    ],
+)
+async def test_streamed_response_id_normalizes_provider_placeholder(
+    response_id: str, expected_response_id: str | None
+) -> None:
+    model = ScriptedModel(
+        [ModelStep(output=[get_text_message("first")], response_id=response_id, request_id="req-1")]
+    )
+    agent = Agent(name="test", model=model)
+
+    result = Runner.run_streamed(agent, input="test")
+    raw_ids = [
+        event.data.response.id
+        async for event in result.stream_events()
+        if isinstance(event, RawResponsesStreamEvent)
+        and isinstance(event.data, ResponseCompletedEvent)
+    ]
+
+    assert raw_ids == [response_id]
+    assert result.last_response_id == expected_response_id
+    assert result.raw_responses[-1].response_id == expected_response_id
+    assert result.raw_responses[-1].request_id == "req-1"
 
 
 @pytest.mark.asyncio
