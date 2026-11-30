@@ -2773,14 +2773,6 @@
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/visualization/"/>
     </url>
     <url>
-        <loc>Noneja/sessions/</loc>
-        <lastmod>2026-11-30</lastmod>
-        <changefreq>daily</changefreq>
-        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/sessions/"/>
-        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/sessions/"/>
-        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/sessions/"/>
-    </url>
-    <url>
         <loc>Noneja/models/</loc>
         <lastmod>2026-11-30</lastmod>
         <changefreq>daily</changefreq>
@@ -2833,6 +2825,15 @@
         <xhtml:link rel="alternate" hreflang="en" href="Nonesandbox/clients/"/>
         <xhtml:link rel="alternate" hreflang="ko" href="Noneko/sandbox/clients/"/>
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/sandbox/clients/"/>
+    </url>
+    <url>
+        <loc>Noneja/sandbox/custom-providers/</loc>
+        <lastmod>2026-11-30</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/sandbox/custom-providers/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonesandbox/custom-providers/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/sandbox/custom-providers/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/sandbox/custom-providers/"/>
     </url>
     <url>
         <loc>Noneja/sandbox/guide/</loc>
@@ -5148,15 +5149,6 @@
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/ref/voice/models/openai_tts/"/>
     </url>
     <url>
-        <loc>Noneja/sandbox/custom-providers/</loc>
-        <lastmod>2026-11-30</lastmod>
-        <changefreq>daily</changefreq>
-        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/sandbox/custom-providers/"/>
-        <xhtml:link rel="alternate" hreflang="en" href="Nonesandbox/custom-providers/"/>
-        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/sandbox/custom-providers/"/>
-        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/sandbox/custom-providers/"/>
-    </url>
-    <url>
         <loc>Noneko/</loc>
         <lastmod>2026-11-30</lastmod>
         <changefreq>daily</changefreq>
@@ -5355,14 +5347,6 @@
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/visualization/"/>
     </url>
     <url>
-        <loc>Noneko/sessions/</loc>
-        <lastmod>2026-11-30</lastmod>
-        <changefreq>daily</changefreq>
-        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/sessions/"/>
-        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/sessions/"/>
-        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/sessions/"/>
-    </url>
-    <url>
         <loc>Noneko/models/</loc>
         <lastmod>2026-11-30</lastmod>
         <changefreq>daily</changefreq>
@@ -5415,6 +5399,15 @@
         <xhtml:link rel="alternate" hreflang="en" href="Nonesandbox/clients/"/>
         <xhtml:link rel="alternate" hreflang="ja" href="Noneja/sandbox/clients/"/>
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/sandbox/clients/"/>
+    </url>
+    <url>
+        <loc>Noneko/sandbox/custom-providers/</loc>
+        <lastmod>2026-11-30</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/sandbox/custom-providers/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonesandbox/custom-providers/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/sandbox/custom-providers/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/sandbox/custom-providers/"/>
     </url>
     <url>
         <loc>Noneko/sandbox/guide/</loc>
@@ -7728,15 +7721,6 @@
         <xhtml:link rel="alternate" hreflang="en" href="Noneref/voice/models/openai_tts/"/>
         <xhtml:link rel="alternate" hreflang="ja" href="Noneja/ref/voice/models/openai_tts/"/>
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/ref/voice/models/openai_tts/"/>
-    </url>
-    <url>
-        <loc>Noneko/sandbox/custom-providers/</loc>
-        <lastmod>2026-11-30</lastmod>
-        <changefreq>daily</changefreq>
-        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/sandbox/custom-providers/"/>
-        <xhtml:link rel="alternate" hreflang="en" href="Nonesandbox/custom-providers/"/>
-        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/sandbox/custom-providers/"/>
-        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/sandbox/custom-providers/"/>
     </url>
     <url>
         <loc>Nonezh/</loc>
@@ -10311,13 +10295,5 @@
         <xhtml:link rel="alternate" hreflang="en" href="Nonevoice/tracing/"/>
         <xhtml:link rel="alternate" hreflang="ja" href="Noneja/voice/tracing/"/>
         <xhtml:link rel="alternate" hreflang="ko" href="Noneko/voice/tracing/"/>
-    </url>
-    <url>
-        <loc>Nonezh/sessions/</loc>
-        <lastmod>2026-11-30</lastmod>
-        <changefreq>daily</changefreq>
-        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/sessions/"/>
-        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/sessions/"/>
-        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/sessions/"/>
     </url>
 </urlset>
