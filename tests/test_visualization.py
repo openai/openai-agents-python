@@ -103,7 +103,7 @@ def test_get_all_nodes(mock_agent):
 def test_get_all_edges(mock_agent):
     result = get_all_edges(mock_agent)
     assert '"__start__" -> "Agent1";' in result
-    assert '"Agent1" -> "__end__";'
+    assert '"Agent1" -> "__end__";' not in result
     assert '"Agent1" -> "Tool1" [style=dotted, penwidth=1.5];' in result
     assert '"Tool1" -> "Agent1" [style=dotted, penwidth=1.5];' in result
     assert '"Agent1" -> "Tool2" [style=dotted, penwidth=1.5];' in result
