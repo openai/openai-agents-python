@@ -3008,6 +3008,44 @@ async def test_session_settings_constructor(use_dictionary: bool):
     session.close()
 
 
+async def test_get_items_reads_only_the_requested_branch_tail(tmp_path: Path):
+    """Reading a short tail should not scan or sort the entire session history."""
+    steps = 0
+
+    def count_step() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    class CountingSession(AdvancedSQLiteSession):
+        @staticmethod
+        def _configure_connection(conn: sqlite3.Connection) -> None:
+            AdvancedSQLiteSession._configure_connection(conn)
+            # File sessions open the read connection in the worker thread.
+            conn.set_progress_handler(count_step, 1)
+
+    db_path = tmp_path / "branch_tail.db"
+    items: list[TResponseInputItem] = [{"role": "user", "content": str(i)} for i in range(1024)]
+    session = CountingSession(session_id="first", db_path=db_path, create_tables=True)
+    try:
+        await session.add_items(items)
+        await session.create_branch_from_turn(len(items), "copy")
+        tail: TResponseInputItem = {"role": "user", "content": "on copy"}
+        await session.add_items([tail])
+        with contextlib.closing(
+            AdvancedSQLiteSession(session_id="second", db_path=db_path, create_tables=True)
+        ) as other:
+            await other.add_items([{"role": "user", "content": "another session"}])
+
+        steps = 0
+        assert await session.get_items(limit=20) == items[-20:-1] + [tail]
+        # Visiting even one instruction per history row would exceed this bound.
+        assert 0 < steps < len(items)
+        assert await session.get_items(limit=20, branch_id="main") == items[-20:]
+    finally:
+        session.close()
+
+
 async def test_get_items_uses_session_settings_limit():
     """Test that get_items uses session_settings.limit as default."""
     from agents.memory import SessionSettings

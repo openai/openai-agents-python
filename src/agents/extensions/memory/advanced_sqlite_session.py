@@ -472,6 +472,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                             SELECT m.message_data
                             FROM {self.messages_table} m
                             JOIN message_structure s ON m.id = s.message_id
+                                AND m.session_id = s.session_id
                             WHERE m.session_id = ? AND s.branch_id = ?
                             ORDER BY s.sequence_number ASC
                         """,
@@ -490,6 +491,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                                 SELECT m.message_data
                                 FROM {self.messages_table} m
                                 JOIN message_structure s ON m.id = s.message_id
+                                    AND m.session_id = s.session_id
                                 WHERE m.session_id = ? AND s.branch_id = ?
                                 ORDER BY s.sequence_number DESC
                                 LIMIT ?
@@ -511,6 +513,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                         SELECT m.message_data
                         FROM {self.messages_table} m
                         JOIN message_structure s ON m.id = s.message_id
+                            AND m.session_id = s.session_id
                         WHERE m.session_id = ? AND s.branch_id = ?
                         ORDER BY s.sequence_number DESC
                         LIMIT ?
