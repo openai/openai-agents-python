@@ -67,6 +67,14 @@ The workflow forwards the same context object to every agent run that it starts,
 
 ### Configure OpenAI speech models
 
+!!! warning "OpenAI text-to-speech models shut down on January 6, 2027"
+
+    By default, `VoicePipeline` uses `gpt-4o-mini-tts` to read your workflow's output. OpenAI's [shutdown schedule](https://developers.openai.com/api/docs/deprecations) covers that model, both dated snapshots, `tts-1`, and `tts-1-hd`. The [recommended replacement](https://developers.openai.com/api/docs/guides/text-to-speech), `gpt-realtime-2.1-mini`, requires the Realtime API. If you set `tts_model="gpt-realtime-2.1-mini"` on `VoicePipeline`, the default OpenAI provider still calls `/v1/audio/speech`, which does not support that model.
+
+    To keep your transcription and workflow, pass an instance of your own [`TTSModel`][agents.voice.model.TTSModel] to `VoicePipeline(workflow=workflow, tts_model=my_tts)`. Implement the `model_name` property and `run(text, settings)`. For each text segment, `run` must return an async iterator of raw 16-bit PCM audio chunks as bytes.
+
+    For a [Realtime WebSocket](https://developers.openai.com/api/docs/guides/voice-websockets?api=realtime) implementation, connect to `/v1/realtime`, request 24 kHz PCM output, and decode the base64 audio in [`response.output_audio.delta` events](https://developers.openai.com/api/docs/guides/realtime-conversations#working-with-audio-output-from-a-websocket). Check your voice and speed settings. For example, Realtime does not offer the built-in voice `fable` and limits speed to 0.25–1.5. The pipeline can synthesize several segments concurrently. Test that the model reads partial sentences verbatim, that audio plays in order, and that cancellation stops synthesis.
+
 Pass [`STTModelSettings`][agents.voice.model.STTModelSettings] and [`TTSModelSettings`][agents.voice.model.TTSModelSettings] through `VoicePipelineConfig` to configure the default OpenAI speech models:
 
 ```python
