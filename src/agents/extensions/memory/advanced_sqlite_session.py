@@ -374,6 +374,21 @@ class AdvancedSQLiteSession(SQLiteSession):
             CREATE INDEX IF NOT EXISTS idx_structure_branch_seq
             ON message_structure(session_id, branch_id, sequence_number)
         """)
+        # Put message_id first so SQLite can also check the foreign key on delete.
+        # Preserve other schema objects, including indexes with a different column order.
+        index_name = "idx_structure_message"
+        while True:
+            create_index = f"CREATE INDEX {index_name} ON message_structure(message_id, session_id)"
+            existing = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = ? COLLATE NOCASE AND type != 'trigger'",
+                (index_name,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(create_index)
+                break
+            if existing[0] == create_index:
+                break
+            index_name += "_"
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_turn_usage_session_turn
             ON turn_usage(session_id, branch_id, user_turn_number)
@@ -480,6 +495,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                             SELECT m.message_data
                             FROM {self.messages_table} m
                             JOIN message_structure s ON m.id = s.message_id
+                                AND m.session_id = s.session_id
                             WHERE m.session_id = ? AND s.branch_id = ?
                             ORDER BY s.sequence_number ASC
                         """,
@@ -498,6 +514,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                                 SELECT m.message_data
                                 FROM {self.messages_table} m
                                 JOIN message_structure s ON m.id = s.message_id
+                                    AND m.session_id = s.session_id
                                 WHERE m.session_id = ? AND s.branch_id = ?
                                 ORDER BY s.sequence_number DESC
                                 LIMIT ?
@@ -519,6 +536,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                         SELECT m.message_data
                         FROM {self.messages_table} m
                         JOIN message_structure s ON m.id = s.message_id
+                            AND m.session_id = s.session_id
                         WHERE m.session_id = ? AND s.branch_id = ?
                         ORDER BY s.sequence_number DESC
                         LIMIT ?
@@ -581,7 +599,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                         message_row = cursor.fetchone()
 
                         # Drop the underlying message only if no other branch references it.
-                        self._cleanup_orphaned_messages_sync(conn)
+                        self._cleanup_orphaned_messages_sync(conn, message_id=message_id)
 
                         # If this was the last item of the turn on this
                         # branch, drop the now-stale turn_usage row for it.
@@ -1008,20 +1026,36 @@ class AdvancedSQLiteSession(SQLiteSession):
 
         return await _await_mutation(asyncio.to_thread(_cleanup_sync))
 
-    def _cleanup_orphaned_messages_sync(self, conn: sqlite3.Connection) -> int:
+    def _cleanup_orphaned_messages_sync(
+        self, conn: sqlite3.Connection, *, message_id: int | None = None
+    ) -> int:
         with closing(conn.cursor()) as cursor:
-            cursor.execute(
-                f"""
-                DELETE FROM {self.messages_table}
-                WHERE session_id = ?
-                AND id NOT IN (
-                    SELECT message_id
-                    FROM message_structure ms
-                    WHERE ms.session_id = ?
+            if message_id is not None:
+                cursor.execute(
+                    f"""
+                    DELETE FROM {self.messages_table}
+                    WHERE id = ? AND session_id = ?
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM message_structure
+                        WHERE session_id = ? AND message_id = ?
+                    )
+                    """,
+                    (message_id, self.session_id, self.session_id, message_id),
                 )
-                """,
-                (self.session_id, self.session_id),
-            )
+            else:
+                cursor.execute(
+                    f"""
+                    DELETE FROM {self.messages_table}
+                    WHERE session_id = ?
+                    AND id NOT IN (
+                        SELECT message_id
+                        FROM message_structure ms
+                        WHERE ms.session_id = ?
+                    )
+                    """,
+                    (self.session_id, self.session_id),
+                )
 
             deleted_count = cursor.rowcount
             if deleted_count:
