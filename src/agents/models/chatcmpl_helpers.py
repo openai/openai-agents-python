@@ -147,6 +147,37 @@ class ChatCmplHelpers:
                 log_model_action_debug(logger, "Skipping malformed url citation", exc)
         return annotations
 
+    @staticmethod
+    def content_filter_refusal(
+        finish_reason: str | None, *, recognize_extended_content_filter: bool
+    ) -> str | None:
+        """Return safe refusal text for a recognized content-filter finish reason."""
+        generic = "Response withheld by the provider's content filter."
+        if finish_reason == "content_filter":
+            return generic
+        if not recognize_extended_content_filter or not isinstance(finish_reason, str):
+            return None
+        if not finish_reason.startswith("content_filter:"):
+            return None
+
+        # Refusals can reach exceptions, traces, and history. Only echo known block codes.
+        reason = finish_reason.removeprefix("content_filter:").strip()
+        if reason in {
+            "SAFETY",
+            "RECITATION",
+            "LANGUAGE",
+            "OTHER",
+            "BLOCKLIST",
+            "PROHIBITED_CONTENT",
+            "SPII",
+            "IMAGE_SAFETY",
+            "IMAGE_PROHIBITED_CONTENT",
+            "IMAGE_RECITATION",
+            "IMAGE_OTHER",
+        }:
+            return f"Response withheld by the provider's content filter ({reason})."
+        return generic
+
     @classmethod
     def clean_gemini_tool_call_id(cls, tool_call_id: str, model: str | None = None) -> str:
         """Clean up litellm's __thought__ suffix from Gemini tool call IDs.

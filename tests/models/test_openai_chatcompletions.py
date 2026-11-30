@@ -49,6 +49,7 @@ from agents import (
     OpenAIProvider,
     ReasoningItem,
     RunConfig,
+    RunErrorHandlerInput,
     Runner,
     RunState,
     TResponseInputItem,
@@ -59,7 +60,7 @@ from agents import (
     trace,
 )
 from agents.decorators import tool
-from agents.exceptions import ModelBehaviorError, UserError
+from agents.exceptions import ModelBehaviorError, ModelRefusalError, UserError
 from agents.models._retry_runtime import provider_managed_retries_disabled
 from agents.models.chatcmpl_helpers import HEADERS_OVERRIDE, ChatCmplHelpers
 from agents.models.fake_id import FAKE_RESPONSES_ID
@@ -654,6 +655,153 @@ async def test_get_response_surfaces_empty_content_filter_as_refusal(monkeypatch
     assert (
         resp.output[0].content[0].refusal == "Response withheld by the provider's content filter."
     )
+
+
+def _return_refusal(data: RunErrorHandlerInput[Any]) -> str:
+    assert isinstance(data.error, ModelRefusalError)
+    return data.error.refusal
+
+
+def _filtered_completion_client(
+    finish_reason: str, output: dict[str, Any] | None = None
+) -> AsyncOpenAI:
+    # Use the wire format because validated choices require a message/delta and a standard reason.
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        usage = {"prompt_tokens": 14, "completion_tokens": 0, "total_tokens": 14}
+        choice: dict[str, Any] = {"index": 0, "finish_reason": finish_reason}
+        if not json.loads(request.content).get("stream"):
+            if output is not None:
+                choice["message"] = {"role": "assistant", **output}
+            return httpx2.Response(200, json={"choices": [choice], "usage": usage})
+
+        chunks: list[dict[str, Any]] = []
+        if output is not None:
+            chunks.append({"choices": [{"index": 0, "delta": output}]})
+        chunks.extend([{"choices": [choice]}, {"choices": [], "usage": usage}])
+        data = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=data + "data: [DONE]\n\n"
+        )
+
+    return AsyncOpenAI(
+        api_key="test-placeholder",
+        base_url="https://example.invalid/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["nonstream", "stream", "buffered"])
+@pytest.mark.parametrize(
+    ("enabled", "finish_reason", "expected"),
+    [
+        (False, "content_filter: OTHER", ""),
+        (True, "content_filter", "Response withheld by the provider's content filter."),
+        (
+            True,
+            "content_filter: OTHER",
+            "Response withheld by the provider's content filter (OTHER).",
+        ),
+        (
+            True,
+            "content_filter: private\ntext",
+            "Response withheld by the provider's content filter.",
+        ),
+        (True, "content_filtered", ""),
+    ],
+)
+async def test_content_filter_without_message_or_delta(
+    mode: str, enabled: bool, finish_reason: str, expected: str
+) -> None:
+    async with _filtered_completion_client(finish_reason) as client:
+        model = OpenAIChatCompletionsModel(
+            "fake",
+            client,
+            buffer_streamed_tool_calls=mode == "buffered",
+            **({"recognize_extended_content_filter": True} if enabled else {}),
+        )
+        agent = Agent(name="test", model=model)
+
+        if mode == "nonstream":
+            result = await Runner.run(
+                agent, "hi", error_handlers={"model_refusal": _return_refusal}
+            )
+        else:
+            result = Runner.run_streamed(
+                agent, "hi", error_handlers={"model_refusal": _return_refusal}
+            )
+            deltas = [
+                event.data.delta
+                async for event in result.stream_events()
+                if event.type == "raw_response_event"
+                and event.data.type == "response.refusal.delta"
+            ]
+            assert deltas == ([expected] if expected else [])
+
+        assert result.final_output == expected
+        assert result.context_wrapper.usage.requests == 1
+        assert result.context_wrapper.usage.input_tokens == 14
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_extended_content_filter_raises_for_empty_message() -> None:
+    async with _filtered_completion_client("content_filter:SAFETY", {"content": ""}) as client:
+        model = OpenAIChatCompletionsModel("fake", client, recognize_extended_content_filter=True)
+        with pytest.raises(ModelRefusalError) as exc:
+            await Runner.run(Agent(name="test", model=model), "hi")
+        assert exc.value.refusal == "Response withheld by the provider's content filter (SAFETY)."
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ({"content": "partial"}, "partial"),
+        ({"refusal": "original refusal"}, "original refusal"),
+        (
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "answer", "arguments": "{}"},
+                    }
+                ]
+            },
+            "tool output",
+        ),
+    ],
+)
+async def test_extended_content_filter_preserves_output(
+    stream: bool, output: dict[str, Any], expected: str
+) -> None:
+    @tool
+    def answer() -> str:
+        return "tool output"
+
+    async with _filtered_completion_client("content_filter: OTHER", output) as client:
+        model = OpenAIChatCompletionsModel(
+            "fake", client, recognize_extended_content_filter=True, buffer_streamed_tool_calls=True
+        )
+        agent = Agent(
+            name="test", model=model, tools=[answer], tool_use_behavior="stop_on_first_tool"
+        )
+        if stream:
+            result = Runner.run_streamed(
+                agent, "hi", error_handlers={"model_refusal": _return_refusal}
+            )
+            async for _ in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(
+                agent, "hi", error_handlers={"model_refusal": _return_refusal}
+            )
+        assert result.final_output == expected
 
 
 @pytest.mark.allow_call_model_methods
