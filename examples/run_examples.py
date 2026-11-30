@@ -532,7 +532,7 @@ def discover_examples(filters: Iterable[str]) -> list[ExampleScript]:
         ):
             continue
 
-        tags = detect_tags(path, source)
+        tags = detect_tags(path.relative_to(ROOT_DIR), source)
         examples.append(ExampleScript(path=path, tags=tags))
 
     return sorted(examples, key=lambda item: item.relpath)
