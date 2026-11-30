@@ -7071,7 +7071,7 @@ class Session(Generic[ContextT, OutputT]):
         self._approval_decisions: dict[tuple[str | None, str, int, int], tuple[bool, str]] = {}
         self._remembered_approvals: dict[tuple[str | None, str, str], _RememberedApproval] = {}
         self._restored_approval_slots: dict[tuple[str | None, int, int], _RememberedApproval] = {}
-        self._approval_preparations: set[int] = set()
+        self._approval_preparations: dict[int, asyncio.Task[None]] = {}
         self._approval_ready: dict[int, _ApprovalArguments] = {}
         self._max_function_concurrency = max_function_concurrency
         # MCP publication keeps this exact captured tuple; rebinding an idle
@@ -8381,14 +8381,22 @@ class Session(Generic[ContextT, OutputT]):
             await request.respond(reply._value)
 
     async def pending_interactions(self) -> tuple[_tool_types.Interaction, ...]:
-        """Read fresh, still-live requests from this Session and its children."""
+        """Read fresh, still-live requests from this Session and its children.
+
+        Waits for managed approvals whose approval policy is still being prepared.
+        """
         self._check_open()
         self._check_callback_operation("read interactions from its own Session")
-        seen: set[int] = set()
-        requests: list[_tool_types.Interaction] = []
-        while (request := self._manual_request(None, seen)) is not None:
-            seen.add(request._invocation)
-            requests.append(request)
+        while True:
+            seen: set[int] = set()
+            requests: list[_tool_types.Interaction] = []
+            while (request := self._manual_request(None, seen)) is not None:
+                seen.add(request._invocation)
+                requests.append(request)
+            preparing = [task for task in self._approval_preparations.values() if not task.done()]
+            if not preparing:
+                break
+            await asyncio.wait(preparing)
         requests.extend(cast("Iterator[Interaction]", self._pending_questions()))
         requests.extend(await self._configured_requests())
         return tuple(requests)
@@ -9412,7 +9420,11 @@ class Session(Generic[ContextT, OutputT]):
             pending = self._native._pending_manual_tools()
             live_invocations = {invocation for invocation, _, _ in pending}
             seen.intersection_update(live_invocations)
-            self._approval_preparations.intersection_update(live_invocations)
+            self._approval_preparations = {
+                invocation: task
+                for invocation, task in self._approval_preparations.items()
+                if invocation in live_invocations
+            }
             for invocation in tuple(self._approval_ready):
                 if (
                     invocation not in live_invocations
@@ -9569,12 +9581,12 @@ class Session(Generic[ContextT, OutputT]):
                     )
                     if invocation not in self._approval_ready:
                         if invocation not in self._approval_preparations:
-                            self._approval_preparations.add(invocation)
                             preparation = _create_task(
                                 self._prepare_managed_approval(
                                     state, entry, request, deepcopy(message)
                                 )
                             )
+                            self._approval_preparations[invocation] = preparation
                             state.add_callback(preparation)
                         continue
                 if new_input:
