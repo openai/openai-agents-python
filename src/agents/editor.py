@@ -21,6 +21,8 @@ class ApplyPatchOperation:
     diff: str | None = None
     ctx_wrapper: RunContextWrapper | None = None
     move_to: str | None = None
+    call_id: str | None = None
+    """The enclosing tool call ID, when available, for correlation only."""
 
 
 @dataclass(**_DATACLASS_KWARGS)
