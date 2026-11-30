@@ -280,6 +280,9 @@ class StreamedAudioResult:
         if self._dispatcher_task is None:
             self._dispatcher_task = asyncio.create_task(self._dispatch_audio())
         await asyncio.gather(*self._tasks)
+        # Release completed tasks and their captured contexts. Keep one so a later
+        # silent turn still awaits a nonempty gather (a cancellation point on Python 3.10/3.11).
+        del self._tasks[1:]
 
     def _finish_turn(self):
         if self._tracing_span is not None:

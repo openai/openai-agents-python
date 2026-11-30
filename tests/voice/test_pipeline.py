@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+import sys
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 from unittest.mock import patch
@@ -987,6 +989,75 @@ async def test_voicepipeline_streamed_audio_input() -> None:
     assert len(audio_chunks) == 2
     await fake_tts.verify_audio("out_1", audio_chunks[0])
     await fake_tts.verify_audio("out_2", audio_chunks[1])
+
+
+@pytest.mark.asyncio
+async def test_voicepipeline_releases_completed_turn_contexts() -> None:
+    class TurnContext:
+        pass
+
+    current_turn: ContextVar[TurnContext] = ContextVar("current_turn")
+    refs: list[weakref.ref[TurnContext]] = []
+    retained: int | None = None
+
+    class Workflow(QueuedVoiceWorkflow):
+        async def run(self, text: str) -> AsyncIterator[str]:
+            nonlocal retained
+            if text == "check":
+                # Let the last gather callback release its references before checking
+                # which contexts are still reachable in the open session.
+                await asyncio.sleep(0)
+                gc.collect()
+                retained = sum(ref() is not None for ref in refs)
+                return
+
+            context = TurnContext()
+            refs.append(weakref.ref(context))
+            token = current_turn.set(context)
+            try:
+                yield text
+            finally:
+                current_turn.reset(token)
+
+    pipeline = VoicePipeline(
+        workflow=Workflow(),
+        stt_model=QueuedSTTModel(["first", "second", "third", "check"]),
+        tts_model=ZeroPcmTTSModel(),
+        config=VoicePipelineConfig(
+            tts_settings=TTSModelSettings(text_splitter=lambda text: (text, ""))
+        ),
+    )
+    result = await pipeline.run(StreamedAudioInput())
+    events, _ = await extract_events(result)
+    assert events == ["turn_started", "audio", "turn_ended"] * 3 + ["session_ended"]
+    # The dispatcher can retain its starting context for the lifetime of the session.
+    assert retained is not None and retained <= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info >= (3, 12), reason="gather can finish inline on Python 3.12+")
+async def test_voicepipeline_cancellation_after_silent_turn() -> None:
+    turns: list[str] = []
+
+    class Workflow(QueuedVoiceWorkflow):
+        async def run(self, text: str) -> AsyncIterator[str]:
+            turns.append(text)
+            if text == "silent":
+                task = asyncio.current_task()
+                assert task is not None
+                asyncio.get_running_loop().call_soon(task.cancel)
+                return
+            yield text
+
+    pipeline = VoicePipeline(
+        workflow=Workflow(),
+        stt_model=QueuedSTTModel(["spoken", "silent", "unexpected"]),
+        tts_model=ZeroPcmTTSModel(),
+    )
+    result = await pipeline.run(StreamedAudioInput())
+    with pytest.raises(asyncio.CancelledError):
+        await extract_events(result)
+    assert turns == ["spoken", "silent"]
 
 
 def _never_complete(text: str) -> tuple[str, str]:
