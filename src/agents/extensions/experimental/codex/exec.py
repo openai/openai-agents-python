@@ -289,9 +289,9 @@ async def _stop_windows_batch(process: asyncio.subprocess.Process) -> None:
                     killer.kill()
                 await killer.wait()
     except (OSError, asyncio.TimeoutError):
+        # If taskkill fails or times out, let the finally block try stopping the launcher directly.
         pass
     finally:
-        # Fall back to stopping the launcher if taskkill failed.
         if process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
