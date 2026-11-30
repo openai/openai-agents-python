@@ -118,6 +118,27 @@ class AdvancedSQLiteSession(SQLiteSession):
         else:
             self._claim_structure_tables(conn)
             self._create_schema_for_connection(conn)
+        # A partial index cannot divert unrelated lookups when only older indexes have statistics.
+        # Preserve existing schema objects, including indexes with different definitions.
+        index_name = "idx_structure_branch_turn"
+        while True:
+            create_index = (
+                f"CREATE INDEX {index_name} "
+                "ON message_structure(session_id, branch_id, branch_turn_number) "
+                "WHERE branch_turn_number IS NOT NULL"
+            )
+            existing = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = ? COLLATE NOCASE AND type != 'trigger'",
+                (index_name,),
+            ).fetchone()
+            if existing is None:
+                if self._create_structure_tables_on_init:
+                    conn.execute(create_index)
+                break
+            if existing[0] == create_index:
+                break
+            index_name += "_"
+        self._branch_turn_index = (index_name, create_index)
         self._init_branch_reservations(conn)
         conn.commit()
         self._refresh_branch_after_external_clear(conn, initialize=False)
@@ -887,29 +908,45 @@ class AdvancedSQLiteSession(SQLiteSession):
                 "Failed to resolve inserted message IDs while writing structure metadata"
             )
 
+        # Mixed planner statistics can make SQLite scan a different index for any of the maxima.
+        # Check the current schema inside the write transaction so older files need no migration.
+        usable_indexes = {
+            row[1] for row in conn.execute("PRAGMA index_list(message_structure)") if not row[4]
+        }
+        branch_index, branch_index_sql = self._branch_turn_index
+        if conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", (branch_index,)
+        ).fetchone() == (branch_index_sql,):
+            usable_indexes.add(branch_index)
+
+        def indexed_by(name: str) -> str:
+            return f"INDEXED BY {name}" if name in usable_indexes else ""
+
         # Get current max sequence number (global).
         with closing(conn.cursor()) as cursor:
             cursor.execute(
-                """
+                f"""
                 SELECT COALESCE(MAX(sequence_number), 0)
-                FROM message_structure
+                FROM message_structure {indexed_by("idx_structure_session_seq")}
                 WHERE session_id = ?
             """,
                 (self.session_id,),
             )
             seq_start = cursor.fetchone()[0]
 
-        # Get current turn numbers atomically with a single query.
+        # Separate the maxima so SQLite can seek to the end of each turn index.
         with closing(conn.cursor()) as cursor:
             cursor.execute(
-                """
+                f"""
                 SELECT
-                    COALESCE(MAX(user_turn_number), 0) as max_global_turn,
-                    COALESCE(MAX(branch_turn_number), 0) as max_branch_turn
-                FROM message_structure
-                WHERE session_id = ? AND branch_id = ?
+                    (SELECT COALESCE(MAX(user_turn_number), 0)
+                     FROM message_structure {indexed_by("idx_structure_turn")}
+                     WHERE session_id = ? AND branch_id = ?),
+                    (SELECT COALESCE(MAX(branch_turn_number), 0)
+                     FROM message_structure {indexed_by(branch_index)}
+                     WHERE session_id = ? AND branch_id = ? AND branch_turn_number IS NOT NULL)
             """,
-                (self.session_id, target_branch),
+                (self.session_id, target_branch, self.session_id, target_branch),
             )
             result = cursor.fetchone()
             current_turn = result[0] if result else 0
