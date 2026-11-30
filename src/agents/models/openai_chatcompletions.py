@@ -766,6 +766,17 @@ class OpenAIChatCompletionsModel(Model):
             raise TypeError(
                 f"chat.completions.create() got multiple values for keyword arguments {keys}"
             )
+        # Preserve explicit token fields. Predicted outputs do not support max_completion_tokens.
+        if (
+            model_settings.max_tokens is not None
+            and ChatCmplHelpers.is_openai(self._get_client())
+            and model_settings.extra_body is None
+            and {"max_tokens", "max_completion_tokens", "prediction"}.isdisjoint(
+                model_settings.extra_args or {}
+            )
+        ):
+            create_kwargs["max_tokens"] = omit
+            create_kwargs["max_completion_tokens"] = model_settings.max_tokens
         create_kwargs.update(model_settings.extra_args or {})
 
         ret = await self._get_client().chat.completions.create(**create_kwargs)
