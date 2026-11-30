@@ -1278,6 +1278,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#recovering-after-a-crash" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        비정상 종료 후 복구
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#serialization-options" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1840,6 +1851,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#recovering-after-a-crash" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        비정상 종료 후 복구
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#serialization-options" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2002,6 +2024,7 @@
 <li><code>result.to_state()</code>을 사용해 결과를 <code>RunState</code>로 변환하고, <code>state.approve(...)</code> 또는 <code>state.reject(...)</code>를 호출한 다음, <code>Runner.run(agent, state)</code> 또는 <code>Runner.run_streamed(agent, state)</code>로 재개합니다. 여기서 <code>agent</code>는 해당 실행의 원래 최상위 에이전트입니다.</li>
 <li>재개된 실행은 중단된 지점부터 계속되며, 새로운 승인이 필요하면 이 흐름으로 다시 진입합니다.</li>
 </ol>
+<p><code>ScriptedModel</code>로 승인과 거부를 모두 테스트하는 실행 가능한 예제는 <a href="../testing/#test-tool-approval-and-rejection">도구 승인 및 거부 테스트</a>를 참조하세요.</p>
 <p><code>always_approve=True</code> 또는 <code>always_reject=True</code>로 생성된 지속 결정은 승인을 보유한 <code>RunContextWrapper</code>가 재사용되는 동안 계속 유효하며, 별도의 <code>Runner.run(...)</code> 또는 <code>Runner.run_streamed(...)</code> 호출 간에도 유지됩니다. 일반 애플리케이션 컨텍스트 객체를 새 실행에 전달하면 새로운 래퍼가 생성됩니다. 해당 객체만 재사용해서는 승인이 전달되지 않습니다. <code>RunState</code>도 지속 결정을 저장하므로, 나중에 일시 중지된 실행을 재개할 때 <code>state.to_string()</code> / <code>RunState.from_string(...)</code> 및 <code>state.to_json()</code> / <code>RunState.from_json(...)</code> 이후에도 유지됩니다.</p>
 <p>함수 도구에서 지속 결정은 승인을 요청한 에이전트에 한정됩니다. 다른 에이전트의 함수 도구는 이름이 같다는 이유만으로 결정을 상속하지 않습니다.</p>
 <div class="admonition warning">
@@ -2190,6 +2213,10 @@
 </ol>
 <p><a href="https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/human_in_the_loop_server.py">서버 측 승인 예제</a>는 CLI 클라이언트 시뮬레이션과 단일 프로세스의 단일 이벤트 루프로 제한된 저장소를 사용하여 이 패턴을 보여 줍니다. 이 예제에서는 배치의 보류 중인 모든 호출에 대해 각각 하나의 결정이 필요합니다. 역직렬화 및 재개된 실행 전에 요청을 소비하므로 실패와 취소가 발생해도 요청이 소비됩니다. 프로덕션 애플리케이션은 인증, 요청 보호, 저장소 보존, 재시도 전에 도구의 부수 효과를 조정하는 복구 기능을 제공해야 합니다. 이 예제는 배포 가능한 HTTP 서비스가 아닙니다.</p>
 <p><code>context</code>을 <code>context_override</code>로 교체하거나, <code>strict_context=True</code>을 설정하거나, 직렬화된 승인 레코드만 제거해도 신뢰할 수 없는 스냅샷이 안전해지지는 않습니다. 다른 필드가 여전히 재개된 실행을 제어하기 때문입니다. 애플리케이션이 전체 스냅샷을 클라이언트를 통해 전송하는 경우, 역직렬화 전에 무결성을 검증하고 권한이 있는 사용자 및 실행에 바인딩하며 재전송을 방지해야 합니다. 이러한 검증은 스냅샷을 암호화하거나 클라이언트에서 그 내용을 숨기지 않습니다.</p>
+<h3 id="recovering-after-a-crash">비정상 종료 후 복구</h3>
+<p>도구 호출을 승인하면 해당 호출을 실행할 수 있지만, 정확히 한 번만 실행된다는 보장은 없습니다. 도구가 외부 작업을 수행한 뒤 애플리케이션이 업데이트된 실행 상태를 저장하기 전에 프로세스가 중단되면, 승인이 기록된 이전 스냅샷에서 재개할 때 도구가 다시 실행될 수 있습니다. 예를 들어 저장된 스냅샷에 결제 결과가 기록되어 있지 않아도 결제는 이미 완료되었을 수 있습니다.</p>
+<p>중요한 부수 효과를 일으키는 도구의 경우, 애플리케이션은 논리적 작업마다 고정된 멱등성 키를 할당하고 그 키를 사용해 중복 처리를 원자적으로 방지하는 대상 시스템에 전달해야 합니다. 재시도할 때는 같은 키와 작업 매개변수를 다시 사용하고 대상 시스템의 키 보존 기간과 재시도 규칙을 따르세요. 승인 결정이나 로컬 완료 플래그만으로는 외부 작업의 수행과 실행 상태 저장을 하나의 원자적 작업으로 묶을 수 없습니다.</p>
+<p>대상 시스템에서 멱등성을 보장하지 않거나 그 보장이 만료되었다면 재시도하기 전에 대상 시스템과 처리 결과를 대조하세요. 일반적인 조회에서 결과가 나오지 않았다고 해서 안전하게 재시도할 수 있는 것은 아닙니다. 조회 결과 반영이 늦어지거나 이전 요청이 나중에 완료될 수 있기 때문입니다. 신뢰할 수 있는 기록과 대조하여 이전 시도에서 작업이 수행되지 않았고 앞으로도 수행될 가능성이 없음을 확인한 경우에만 재시도하세요. 결과가 여전히 불확실하면 애플리케이션은 결과를 알 수 없음으로 기록하고 자동으로 다시 실행하지 않아야 합니다.</p>
 <h3 id="serialization-options">직렬화 옵션</h3>
 <p>유용한 직렬화 옵션은 다음과 같습니다.</p>
 <ul>

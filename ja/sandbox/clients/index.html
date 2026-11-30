@@ -677,6 +677,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="マウントとリモートストレージ">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#upgrade-docker-storage-mounts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Docker のストレージマウントの移行
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -704,6 +721,17 @@
         
       </ul>
     </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#external-providers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        外部プロバイダー
+      
+    </span>
+  </a>
   
 </li>
       
@@ -1782,6 +1810,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="マウントとリモートストレージ">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#upgrade-docker-storage-mounts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Docker のストレージマウントの移行
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1809,6 +1854,17 @@
         
       </ul>
     </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#external-providers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        外部プロバイダー
+      
+    </span>
+  </a>
   
 </li>
       
@@ -2025,7 +2081,6 @@
 <li><code>mount_strategy</code>: 必須です。マウントエントリとサンドボックスバックエンドの両方に適合する戦略を使用してください。</li>
 </ul>
 <p>マウントは一時的なワークスペースエントリとして扱われます。スナップショットおよび永続化のフローでは、マウントされたリモートストレージを保存済みワークスペースにコピーせず、マウントされたパスをデタッチまたはスキップします。</p>
-<p>汎用的なローカル／コンテナ戦略は次のとおりです。</p>
 <div class="sandbox-nowrap-first-column-table">
 <table>
 <thead>
@@ -2038,32 +2093,42 @@
 <tbody>
 <tr>
 <td><code>InContainerMountStrategy(pattern=RcloneMountPattern(...))</code></td>
-<td>サンドボックスイメージで <code>rclone</code> を実行できる場合。</td>
+<td>Docker 以外の対応サンドボックスで <code>rclone</code> を実行できる場合。</td>
 <td>S3、GCS、R2、Azure Blob、Box をサポートします。<code>RcloneMountPattern</code> は <code>fuse</code> モードまたは <code>nfs</code> モードで実行できます。</td>
 </tr>
 <tr>
 <td><code>InContainerMountStrategy(pattern=MountpointMountPattern(...))</code></td>
-<td>イメージに <code>mount-s3</code> があり、Mountpoint 形式の S3 または S3 互換アクセスが必要な場合。</td>
+<td>Docker 以外の対応サンドボックスに <code>mount-s3</code> があり、Mountpoint 形式の S3 または S3 互換アクセスが必要な場合。</td>
 <td><code>S3Mount</code> と <code>GCSMount</code> をサポートします。</td>
 </tr>
 <tr>
 <td><code>InContainerMountStrategy(pattern=FuseMountPattern(...))</code></td>
-<td>イメージに <code>blobfuse2</code> と FUSE サポートがある場合。</td>
+<td>Docker 以外の対応サンドボックスに <code>blobfuse2</code> と FUSE サポートがある場合。</td>
 <td><code>AzureBlobMount</code> をサポートします。</td>
 </tr>
 <tr>
 <td><code>InContainerMountStrategy(pattern=S3FilesMountPattern(...))</code></td>
-<td>イメージに <code>mount.s3files</code> があり、既存の S3 Files マウントターゲットに到達できる場合。</td>
+<td>Docker 以外の対応サンドボックスに <code>mount.s3files</code> があり、既存の S3 Files マウントターゲットに到達できる場合。</td>
 <td><code>S3FilesMount</code> をサポートします。</td>
 </tr>
 <tr>
 <td><code>DockerVolumeMountStrategy(driver=...)</code></td>
-<td>コンテナの起動前に、Docker でボリュームドライバーを利用したマウントを接続する場合。</td>
-<td>Docker 専用です。S3、GCS、R2、Azure Blob、Box は <code>rclone</code> を介してマウントできます。S3 と GCS は <code>mountpoint</code> を介してマウントすることもできます。</td>
+<td>コンテナの起動前に、<code>DockerSandboxClient</code> でボリュームドライバーを使ってストレージをマウントする場合。</td>
+<td>組み込みのサンドボックスバックエンドでこの戦略をサポートしているのは Docker だけです。<code>rclone</code> ドライバーは <code>S3Mount</code>、<code>GCSMount</code>、<code>R2Mount</code>、<code>AzureBlobMount</code>、<code>BoxMount</code> をサポートします。<code>mountpoint</code> ドライバーは <code>S3Mount</code> と <code>GCSMount</code> をサポートします。</td>
 </tr>
 </tbody>
 </table>
 </div>
+<h3 id="upgrade-docker-storage-mounts">Docker のストレージマウントの移行</h3>
+<p>v0.25.0 で Docker とともに <code>InContainerMountStrategy</code> を使用していた場合は、次のセッションを作成する前にアプリケーションのマウント設定を更新してください。<code>DockerSandboxClient</code> は、読み取り専用のマウントも含め、セッションの作成時と再開時の両方でこの戦略を拒否します。セッションの再開時に SDK が使用するのは、保存済みのサンドボックスの状態に含まれるマウントエントリです。マウント戦略を変更するには、更新したマニフェストで新しいセッションを作成してください。</p>
+<ol>
+<li><code>SandboxRunConfig.manifest</code> または <code>SandboxAgent.default_manifest</code> が使用する、アプリケーション管理下のマニフェストを更新します。Docker がストレージにアクセスする方法に合わせて、次のいずれかを選択してください。<ul>
+<li><strong>Docker ボリュームドライバー</strong> を使用する場合は、エントリの <code>mount_strategy</code> を <code>DockerVolumeMountStrategy</code> に置き換え、Docker デーモンで使用する互換性のあるボリュームドライバーと、そのストレージへのアクセスを設定します。エントリの <code>mount_path</code> と <code>read_only</code> の設定は維持してください。以前のヘルパーパターンのストレージ設定を、マウントエントリの該当フィールドまたは <code>DockerVolumeMountStrategy.driver_options</code> に移します。たとえば、<code>MountpointMountPattern.options</code> にバケットのプレフィックスを設定していた場合は、サンドボックスから引き続きバケットの同じ範囲が見えるように、そのプレフィックスを引き継ぎます。</li>
+<li><strong>ホストマウント</strong> を使用する場合は、S3 Files など、アプリケーションが管理するストレージへのアクセスを、信頼できるホストパスの許可設定で付与します。サンドボックスを起動する前に、アプリケーションまたは管理者が、Docker デーモンが動作しているマシンにストレージをマウントします。以前のマウントエントリを削除し、信頼できるアプリケーション設定から <code>SandboxPathGrant</code> を <code>Manifest.extra_path_grants</code> に追加します。<code>host_path</code> には Docker ホスト上のマウントの絶対パスを設定し、<code>path</code> にはコンテナ内の POSIX 絶対パスを設定します。マウント先はワークスペースのルートの外に配置し、ルートのどの祖先パスとも一致しないようにしてください。たとえば、マウント先を <code>/mnt/data</code> にできます（ワークスペースのルートが <code>/workspace</code> の場合）。サンドボックスに読み取り権限だけが必要な場合は <code>read_only=True</code> を設定します。以前のマウント先を参照しているエージェントの指示とアプリケーションのパスも更新してください。詳細は、<a href="../guide/#manifest">マニフェストのパス許可</a>を参照してください。</li>
+</ul>
+</li>
+<li>更新したマニフェストで新しいセッションを作成します。クライアントを直接使用する場合は、マニフェストを <code>DockerSandboxClient.create()</code> に渡します。ランナーを使用する場合は、Docker クライアントで新しい実行を開始し、以前の <code>session</code>、<code>session_state</code>、および以前のサンドボックスのセッション状態を含む <code>RunState</code> は渡さないでください。保存済みのワークスペースのファイルを新しいコンテナに復元するには、<a href="../guide/#start-from-a-snapshot">ワークスペースのスナップショット</a>を使用します。新しいセッションのマウントとパスの許可には、更新したマニフェストの設定が使われます。</li>
+</ol>
 <h2 id="supported-hosted-platforms">対応ホステッドプラットフォーム</h2>
 <p>ホステッド環境が必要な場合、通常は同じ <code>SandboxAgent</code> 定義を引き継ぎ、<a class="autorefs autorefs-internal" title="SandboxRunConfig
 
@@ -2094,6 +2159,11 @@
 <td><a href="https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/cloudflare_runner.py">Cloudflare ランナー</a></td>
 </tr>
 <tr>
+<td><code>DatabricksSandboxClient</code></td>
+<td><code>databricks-openai[sandbox]</code></td>
+<td><a href="https://github.com/databricks/databricks-ai-bridge/blob/main/integrations/openai/examples/sandbox_runner.py">Databricks ランナー</a></td>
+</tr>
+<tr>
 <td><code>DaytonaSandboxClient</code></td>
 <td><code>openai-agents[daytona]</code></td>
 <td><a href="https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/daytona/daytona_runner.py">Daytona ランナー</a></td>
@@ -2107,11 +2177,6 @@
 <td><code>ModalSandboxClient</code></td>
 <td><code>openai-agents[modal]</code></td>
 <td><a href="https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/modal_runner.py">Modal ランナー</a></td>
-</tr>
-<tr>
-<td><code>RunloopSandboxClient</code></td>
-<td><code>openai-agents[runloop]</code></td>
-<td><a href="https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/runloop/runner.py">Runloop ランナー</a></td>
 </tr>
 <tr>
 <td><code>VercelSandboxClient</code></td>
@@ -2144,7 +2209,7 @@
 <tbody>
 <tr>
 <td>Docker</td>
-<td><code>InContainerMountStrategy</code> や <code>DockerVolumeMountStrategy</code> などのローカル戦略で、<code>S3Mount</code>、<code>GCSMount</code>、<code>R2Mount</code>、<code>AzureBlobMount</code>、<code>BoxMount</code>、<code>S3FilesMount</code> をサポートします。</td>
+<td>サポートされているストレージエントリには <code>DockerVolumeMountStrategy</code> を使用します。Docker ホストにマウントしたストレージには、<a href="#upgrade-docker-storage-mounts">信頼できるホストパスの許可設定</a>を使用してください。</td>
 </tr>
 <tr>
 <td><code>ModalSandboxClient</code></td>
@@ -2167,18 +2232,18 @@
 <td><code>E2BCloudBucketMountStrategy</code> を使用して <code>rclone</code> 経由でクラウドストレージをマウントできます。<code>S3Mount</code>、<code>GCSMount</code>、<code>R2Mount</code>、<code>AzureBlobMount</code>、<code>BoxMount</code> とともに使用します。</td>
 </tr>
 <tr>
-<td><code>RunloopSandboxClient</code></td>
-<td><code>RunloopCloudBucketMountStrategy</code> を使用して <code>rclone</code> 経由でクラウドストレージをマウントできます。<code>S3Mount</code>、<code>GCSMount</code>、<code>R2Mount</code>、<code>AzureBlobMount</code>、<code>BoxMount</code> とともに使用します。</td>
-</tr>
-<tr>
 <td><code>VercelSandboxClient</code></td>
 <td><code>VercelCloudBucketMountStrategy</code> と <code>S3Mount</code> エントリを組み合わせることで、作成時に限り S3 および S3 互換バケットのマウントをサポートします。マウントされたセッションは再開できず、インライン認証情報には <code>allow_s3_credential_exposure=True</code> が必要です。</td>
+</tr>
+<tr>
+<td><code>DatabricksSandboxClient</code></td>
+<td>Unity Catalog ボリュームを介して、<a href="https://docs.databricks.com/aws/en/connect/unity-catalog/cloud-storage/">AWS</a>、<a href="https://learn.microsoft.com/en-us/azure/databricks/connect/unity-catalog/cloud-storage/">Azure</a>、<a href="https://docs.databricks.com/gcp/en/connect/unity-catalog/cloud-storage/">GCP</a>、または <a href="https://docs.databricks.com/aws/en/connect/unity-catalog/cloud-storage/external-locations-r2">Cloudflare R2</a> のクラウドストレージをマウントできます。SDK でマウント戦略を明示的に指定する必要はありません。</td>
 </tr>
 </tbody>
 </table>
 </div>
 <p>マウントの表は、各バックエンドで実行できるストレージの種類を示しています。チェックマークが付いていても、モデル制御下のサンドボックス内で動作するマウントヘルパーの認証情報境界を回避できるわけではなく、すべての戦略が認証情報なしで動作できることを意味するものでもありません。Agents SDKは、選択されたヘルパーが保護された権限なしで動作できる場合に限り、承認なしでコンテナ内マウントを受け入れます。保護された権限を必要とするマウントについては、信頼できるアプリケーションコードが対象となる正確なマウントパスへの権限公開を明示的に承認しない限り、サンドボックスまたはマウントヘルパーの起動前に拒否します。</p>
-<p>認証情報なしの <code>rclone</code> マウントは、S3、GCS、R2、Azure Blob に限定されます。コンテナ内の Box マウントには、非対話型の認証ソースと、そのソースに対応する承認が必要です。インライン認証情報が構成されていない場合でも、<code>blobfuse2</code> が環境内の Azure 権限を検出するため、<code>FuseMountPattern</code> には広範な承認が必要です。同様に、<code>mount.s3files</code> が環境内の IAM 権限を使用するため、<code>S3FilesMountPattern</code> にも広範な承認が必要です。これらの要件は、Docker がバックエンドの場合にも適用されます。以下のチェックマークは、該当する権限境界の要件を満たした後に Docker がマウントを実行できることを示しています。</p>
+<p>コンテナ内マウントをサポートするバックエンドでは、認証情報なしの <code>rclone</code> マウントは、S3、GCS、R2、Azure Blob に限定されます。コンテナ内の Box マウントには、非対話型の認証ソースと、そのソースに対応する承認が必要です。インライン認証情報が構成されていない場合でも、<code>blobfuse2</code> が環境内の Azure 権限を検出するため、<code>FuseMountPattern</code> には広範な承認が必要です。同様に、<code>mount.s3files</code> が環境内の IAM 権限を使用するため、<code>S3FilesMountPattern</code> にも広範な承認が必要です。</p>
 <p><code>"data"</code> という名前のマウントエントリでは、構成された権限に対応する承認によって返された、コピー済みの <code>Manifest</code> を保持してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1"># Mount-scoped values such as inline access keys.</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="n">manifest</span> <span class="o">=</span> <span class="n">manifest</span><span class="o">.</span><span class="n">with_in_container_mount_credential_exposure_acknowledged</span><span class="p">(</span><span class="s2">&quot;data&quot;</span><span class="p">)</span>
@@ -2210,7 +2275,7 @@
 <td>✓</td>
 <td>✓</td>
 <td>✓</td>
-<td>✓</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>ModalSandboxClient</code></td>
@@ -2258,15 +2323,6 @@
 <td>-</td>
 </tr>
 <tr>
-<td><code>RunloopSandboxClient</code></td>
-<td>✓</td>
-<td>✓</td>
-<td>✓</td>
-<td>✓</td>
-<td>✓</td>
-<td>-</td>
-</tr>
-<tr>
 <td><code>VercelSandboxClient</code></td>
 <td>✓</td>
 <td>-</td>
@@ -2275,10 +2331,22 @@
 <td>-</td>
 <td>-</td>
 </tr>
+<tr>
+<td><code>DatabricksSandboxClient</code></td>
+<td>✓</td>
+<td>✓</td>
+<td>✓</td>
+<td>-</td>
+<td>-</td>
+<td>-</td>
+</tr>
 </tbody>
 </table>
 </div>
+<p>Databricks サンドボックスは、<a href="https://learn.microsoft.com/en-us/azure/databricks/connect/unity-catalog/cloud-storage/external-locations-adls">ADLS Gen2</a> 上の Azure ストレージに Unity Catalog 経由でアクセスします。</p>
 <p>実行可能なコード例については、ローカル、コーディング、メモリ、ハンドオフ、エージェント構成のパターンを示す <a href="https://github.com/openai/openai-agents-python/tree/main/examples/sandbox">examples/sandbox/</a> と、ホステッドサンドボックスクライアントを示す <a href="https://github.com/openai/openai-agents-python/tree/main/examples/sandbox/extensions">examples/sandbox/extensions/</a> を参照してください。</p>
+<h2 id="external-providers">外部プロバイダー</h2>
+<p>アプリケーションは、<code>SandboxRunConfig(client=...)</code> を通じて、別途インストールしたパッケージのサンドボックスクライアントを指定できます。プロバイダーの実装要件と、実行可能な外部パッケージの例については、<a href="../custom-providers/">サンドボックスプロバイダーの構築</a>を参照してください。</p>
 
 
 

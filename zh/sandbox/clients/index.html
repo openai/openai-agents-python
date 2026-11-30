@@ -681,6 +681,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="挂载与远程存储">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#upgrade-docker-storage-mounts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Docker 存储挂载迁移
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -708,6 +725,17 @@
         
       </ul>
     </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#external-providers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        外部提供商
+      
+    </span>
+  </a>
   
 </li>
       
@@ -1786,6 +1814,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="挂载与远程存储">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#upgrade-docker-storage-mounts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Docker 存储挂载迁移
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1813,6 +1858,17 @@
         
       </ul>
     </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#external-providers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        外部提供商
+      
+    </span>
+  </a>
   
 </li>
       
@@ -2029,7 +2085,6 @@
 <li><code>mount_strategy</code>：必填。请使用同时匹配挂载条目和沙箱后端的策略。</li>
 </ul>
 <p>挂载被视为临时工作区条目。快照和持久化流程会分离或跳过已挂载路径，而不会将已挂载的远程存储复制到保存的工作区中。</p>
-<p>通用本地/容器策略：</p>
 <div class="sandbox-nowrap-first-column-table">
 <table>
 <thead>
@@ -2042,32 +2097,42 @@
 <tbody>
 <tr>
 <td><code>InContainerMountStrategy(pattern=RcloneMountPattern(...))</code></td>
-<td>沙箱镜像可以运行 <code>rclone</code>。</td>
+<td>兼容的非 Docker 沙箱可以运行 <code>rclone</code>。</td>
 <td>支持 S3、GCS、R2、Azure Blob 和 Box。<code>RcloneMountPattern</code> 可以在 <code>fuse</code> 模式或 <code>nfs</code> 模式下运行。</td>
 </tr>
 <tr>
 <td><code>InContainerMountStrategy(pattern=MountpointMountPattern(...))</code></td>
-<td>镜像包含 <code>mount-s3</code>，并且需要 Mountpoint 风格的 S3 或 S3 兼容访问。</td>
+<td>兼容的非 Docker 沙箱中装有 <code>mount-s3</code>，并且需要通过 Mountpoint 访问 S3 或兼容 S3 的存储。</td>
 <td>支持 <code>S3Mount</code> 和 <code>GCSMount</code>。</td>
 </tr>
 <tr>
 <td><code>InContainerMountStrategy(pattern=FuseMountPattern(...))</code></td>
-<td>镜像包含 <code>blobfuse2</code> 并支持 FUSE。</td>
+<td>兼容的非 Docker 沙箱中装有 <code>blobfuse2</code> 并支持 FUSE。</td>
 <td>支持 <code>AzureBlobMount</code>。</td>
 </tr>
 <tr>
 <td><code>InContainerMountStrategy(pattern=S3FilesMountPattern(...))</code></td>
-<td>镜像包含 <code>mount.s3files</code>，并且可以访问现有的 S3 Files 挂载目标。</td>
+<td>兼容的非 Docker 沙箱中装有 <code>mount.s3files</code>，并且可以访问现有的 S3 Files 挂载目标。</td>
 <td>支持 <code>S3FilesMount</code>。</td>
 </tr>
 <tr>
 <td><code>DockerVolumeMountStrategy(driver=...)</code></td>
-<td>Docker 应在容器启动前附加由卷驱动程序支持的挂载。</td>
-<td>仅适用于 Docker。S3、GCS、R2、Azure Blob 和 Box 可以通过 <code>rclone</code> 挂载；S3 和 GCS 也可以通过 <code>mountpoint</code> 挂载。</td>
+<td><code>DockerSandboxClient</code> 需要在容器启动前通过卷驱动程序挂载存储。</td>
+<td>在内置沙箱后端中，只有 Docker 支持此策略。<code>rclone</code> 驱动程序支持 <code>S3Mount</code>、<code>GCSMount</code>、<code>R2Mount</code>、<code>AzureBlobMount</code> 和 <code>BoxMount</code>。<code>mountpoint</code> 驱动程序支持 <code>S3Mount</code> 和 <code>GCSMount</code>。</td>
 </tr>
 </tbody>
 </table>
 </div>
+<h3 id="upgrade-docker-storage-mounts">Docker 存储挂载迁移</h3>
+<p>如果你在 v0.25.0 中将 <code>InContainerMountStrategy</code> 与 Docker 配合使用，请在创建下一次会话之前更新应用程序的挂载配置。<code>DockerSandboxClient</code> 在创建和恢复会话时都会拒绝此策略，即使挂载是只读的也不例外。SDK 恢复会话时会使用已保存的沙箱状态中的挂载条目。要更改挂载策略，请使用更新后的清单创建新会话。</p>
+<ol>
+<li>更新应用程序为 <code>SandboxRunConfig.manifest</code> 或 <code>SandboxAgent.default_manifest</code> 提供的清单。根据 Docker 访问存储的方式选择以下一种做法。<ul>
+<li><strong>Docker 卷驱动程序。</strong> 将条目的 <code>mount_strategy</code> 替换为 <code>DockerVolumeMountStrategy</code>，为 Docker 守护进程配置兼容的卷驱动程序，并配置该驱动程序对存储的访问权限。保留条目的 <code>mount_path</code> 和 <code>read_only</code> 设置。将原挂载辅助程序模式中的存储设置迁移到挂载条目的相应字段或 <code>DockerVolumeMountStrategy.driver_options</code>。例如，如果你在 <code>MountpointMountPattern.options</code> 中设置了存储桶前缀，请一并迁移该前缀，以便沙箱继续访问存储桶中的同一部分内容。</li>
+<li><strong>主机挂载。</strong> 对于 S3 Files 或由应用程序管理的其他存储，请使用可信的主机路径授权。启动沙箱前，由应用程序或管理员在运行 Docker 守护进程的主机上挂载存储。移除旧的挂载条目，根据可信的应用程序配置向 <code>Manifest.extra_path_grants</code> 添加 <code>SandboxPathGrant</code>。将 <code>host_path</code> 设为 Docker 主机上挂载点的绝对路径，将 <code>path</code> 设为容器内的绝对 POSIX 路径。目标必须位于工作区根目录之外，也不能是该根目录的任何上级目录。例如，如果工作区根目录是 <code>/workspace</code>，则可以使用 <code>/mnt/data</code> 作为目标。如果沙箱只需要读取权限，请设置 <code>read_only=True</code>。更新智能体的指令以及应用程序中所有引用旧挂载目标的路径。有关详情，请参阅<a href="../guide/#manifest">清单路径授权</a>。</li>
+</ul>
+</li>
+<li>使用更新后的清单创建新会话。如果直接使用客户端，请将清单传入 <code>DockerSandboxClient.create()</code>。如果使用运行器，请用 Docker 客户端开始一次新的运行，不要传入先前的 <code>session</code>、<code>session_state</code>，也不要传入包含旧沙箱会话状态的任何 <code>RunState</code>。要将已保存的工作区文件恢复到新容器中，请使用<a href="../guide/#start-from-a-snapshot">工作区快照</a>。新会话的挂载和路径授权由更新后的清单提供。</li>
+</ol>
 <h2 id="supported-hosted-platforms">支持的托管平台</h2>
 <p>当需要托管环境时，通常可以继续使用相同的 <code>SandboxAgent</code> 定义，仅在 <a class="autorefs autorefs-internal" title="SandboxRunConfig
 
@@ -2098,6 +2163,11 @@
 <td><a href="https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/cloudflare_runner.py">Cloudflare 运行器</a></td>
 </tr>
 <tr>
+<td><code>DatabricksSandboxClient</code></td>
+<td><code>databricks-openai[sandbox]</code></td>
+<td><a href="https://github.com/databricks/databricks-ai-bridge/blob/main/integrations/openai/examples/sandbox_runner.py">Databricks 运行器</a></td>
+</tr>
+<tr>
 <td><code>DaytonaSandboxClient</code></td>
 <td><code>openai-agents[daytona]</code></td>
 <td><a href="https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/daytona/daytona_runner.py">Daytona 运行器</a></td>
@@ -2111,11 +2181,6 @@
 <td><code>ModalSandboxClient</code></td>
 <td><code>openai-agents[modal]</code></td>
 <td><a href="https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/modal_runner.py">Modal 运行器</a></td>
-</tr>
-<tr>
-<td><code>RunloopSandboxClient</code></td>
-<td><code>openai-agents[runloop]</code></td>
-<td><a href="https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/runloop/runner.py">Runloop 运行器</a></td>
 </tr>
 <tr>
 <td><code>VercelSandboxClient</code></td>
@@ -2148,7 +2213,7 @@
 <tbody>
 <tr>
 <td>Docker</td>
-<td>支持将 <code>S3Mount</code>、<code>GCSMount</code>、<code>R2Mount</code>、<code>AzureBlobMount</code>、<code>BoxMount</code> 和 <code>S3FilesMount</code> 与 <code>InContainerMountStrategy</code>、<code>DockerVolumeMountStrategy</code> 等本地策略配合使用。</td>
+<td>对于支持的存储条目，使用 <code>DockerVolumeMountStrategy</code>。对于挂载在 Docker 主机上的存储，请使用<a href="#upgrade-docker-storage-mounts">可信的主机路径授权</a>。</td>
 </tr>
 <tr>
 <td><code>ModalSandboxClient</code></td>
@@ -2171,18 +2236,18 @@
 <td>支持使用 <code>E2BCloudBucketMountStrategy</code> 通过 <code>rclone</code> 挂载云存储；可将其与 <code>S3Mount</code>、<code>GCSMount</code>、<code>R2Mount</code>、<code>AzureBlobMount</code> 和 <code>BoxMount</code> 配合使用。</td>
 </tr>
 <tr>
-<td><code>RunloopSandboxClient</code></td>
-<td>支持使用 <code>RunloopCloudBucketMountStrategy</code> 通过 <code>rclone</code> 挂载云存储；可将其与 <code>S3Mount</code>、<code>GCSMount</code>、<code>R2Mount</code>、<code>AzureBlobMount</code> 和 <code>BoxMount</code> 配合使用。</td>
-</tr>
-<tr>
 <td><code>VercelSandboxClient</code></td>
 <td>支持将 <code>VercelCloudBucketMountStrategy</code> 与 <code>S3Mount</code> 条目配对，以仅在创建时挂载 S3 和 S3 兼容存储桶；已挂载的会话无法恢复，内联凭据需要 <code>allow_s3_credential_exposure=True</code>。</td>
+</tr>
+<tr>
+<td><code>DatabricksSandboxClient</code></td>
+<td>支持通过 Unity Catalog 卷挂载 <a href="https://docs.databricks.com/aws/en/connect/unity-catalog/cloud-storage/">AWS</a>、<a href="https://learn.microsoft.com/en-us/azure/databricks/connect/unity-catalog/cloud-storage/">Azure</a>、<a href="https://docs.databricks.com/gcp/en/connect/unity-catalog/cloud-storage/">GCP</a> 或 <a href="https://docs.databricks.com/aws/en/connect/unity-catalog/cloud-storage/external-locations-r2">Cloudflare R2</a> 上的云存储，无需显式指定 SDK 挂载策略。</td>
 </tr>
 </tbody>
 </table>
 </div>
 <p>挂载表说明了每个后端能够处理哪些存储类型。如果挂载辅助程序在由模型控制的沙箱内运行，勾选标记并不会绕过其凭据边界，也不表示每种策略都能在没有凭据的情况下运行。只有当所选辅助程序无需受保护的权限即可运行时，Agents SDK 才会在没有确认的情况下接受容器内挂载。如果挂载需要受保护的权限，而可信应用程序代码未明确确认要为该确切挂载路径开放权限，Agents SDK 会在启动沙箱或挂载辅助程序之前拒绝该挂载。</p>
-<p>无需凭据的 <code>rclone</code> 挂载仅限于 S3、GCS、R2 和 Azure Blob。容器内 Box 挂载需要非交互式身份验证来源，以及与该来源匹配的确认。<code>FuseMountPattern</code> 需要广泛权限确认，因为即使未配置内联凭据，<code>blobfuse2</code> 也会发现环境中的 Azure 权限。类似地，<code>S3FilesMountPattern</code> 也需要广泛权限确认，因为 <code>mount.s3files</code> 会使用环境中的 IAM 权限。当 Docker 用作后端时，这些要求同样适用；下方的勾选标记表示，在满足适用的权限边界后，Docker 可以执行该挂载。</p>
+<p>对于支持容器内挂载的后端，无需凭据的 <code>rclone</code> 挂载仅限于 S3、GCS、R2 和 Azure Blob。容器内 Box 挂载需要非交互式身份验证来源，以及与该来源匹配的确认。<code>FuseMountPattern</code> 需要广泛权限确认，因为即使未配置内联凭据，<code>blobfuse2</code> 也会发现环境中的 Azure 权限。类似地，<code>S3FilesMountPattern</code> 也需要广泛权限确认，因为 <code>mount.s3files</code> 会使用环境中的 IAM 权限。</p>
 <p>对于名为 <code>"data"</code> 的挂载条目，请保留由与所配置权限匹配的确认所返回并复制的 <code>Manifest</code>：</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1"># Mount-scoped values such as inline access keys.</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="n">manifest</span> <span class="o">=</span> <span class="n">manifest</span><span class="o">.</span><span class="n">with_in_container_mount_credential_exposure_acknowledged</span><span class="p">(</span><span class="s2">&quot;data&quot;</span><span class="p">)</span>
@@ -2214,7 +2279,7 @@
 <td>✓</td>
 <td>✓</td>
 <td>✓</td>
-<td>✓</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>ModalSandboxClient</code></td>
@@ -2262,15 +2327,6 @@
 <td>-</td>
 </tr>
 <tr>
-<td><code>RunloopSandboxClient</code></td>
-<td>✓</td>
-<td>✓</td>
-<td>✓</td>
-<td>✓</td>
-<td>✓</td>
-<td>-</td>
-</tr>
-<tr>
 <td><code>VercelSandboxClient</code></td>
 <td>✓</td>
 <td>-</td>
@@ -2279,10 +2335,22 @@
 <td>-</td>
 <td>-</td>
 </tr>
+<tr>
+<td><code>DatabricksSandboxClient</code></td>
+<td>✓</td>
+<td>✓</td>
+<td>✓</td>
+<td>-</td>
+<td>-</td>
+<td>-</td>
+</tr>
 </tbody>
 </table>
 </div>
+<p>Databricks 沙箱通过 Unity Catalog 访问 <a href="https://learn.microsoft.com/en-us/azure/databricks/connect/unity-catalog/cloud-storage/external-locations-adls">ADLS Gen2</a> 上的 Azure 存储。</p>
 <p>如需更多可运行的代码示例，请浏览 <a href="https://github.com/openai/openai-agents-python/tree/main/examples/sandbox">examples/sandbox/</a>，其中包含本地、编码、内存、任务转移和智能体组合模式；有关托管沙箱客户端，请浏览 <a href="https://github.com/openai/openai-agents-python/tree/main/examples/sandbox/extensions">examples/sandbox/extensions/</a>。</p>
+<h2 id="external-providers">外部提供商</h2>
+<p>应用程序可以通过 <code>SandboxRunConfig(client=...)</code> 传入单独安装的软件包中提供的沙箱客户端。有关实现要求和可运行的外部包示例，请参阅<a href="../custom-providers/">构建沙箱提供程序</a>。</p>
 
 
 

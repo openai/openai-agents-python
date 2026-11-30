@@ -1280,6 +1280,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#recovering-after-a-crash" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        崩溃后的恢复
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#serialization-options" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1842,6 +1853,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#recovering-after-a-crash" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        崩溃后的恢复
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#serialization-options" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2004,6 +2026,7 @@
 <li>使用 <code>result.to_state()</code> 将结果转换为 <code>RunState</code>，调用 <code>state.approve(...)</code> 或 <code>state.reject(...)</code>，然后通过 <code>Runner.run(agent, state)</code> 或 <code>Runner.run_streamed(agent, state)</code> 恢复运行，其中 <code>agent</code> 是该次运行原始的顶层智能体。</li>
 <li>恢复后的运行将从暂停位置继续；如果需要新的批准，则会重新进入此流程。</li>
 </ol>
+<p>如需使用 <code>ScriptedModel</code> 测试批准和拒绝两种决定的可运行示例，请参阅<a href="../testing/#test-tool-approval-and-rejection">测试工具调用的批准与拒绝</a>。</p>
 <p>通过 <code>always_approve=True</code> 或 <code>always_reject=True</code> 创建的持久决定，在复用承载批准状态的 <code>RunContextWrapper</code> 时会保持有效，包括跨不同的 <code>Runner.run(...)</code> 或 <code>Runner.run_streamed(...)</code> 调用。将普通应用上下文对象传入新的运行会创建全新的包装器；仅复用该对象并不会保留批准状态。<code>RunState</code> 也会存储持久决定，因此稍后恢复已暂停的运行时，这些决定可以在 <code>state.to_string()</code> / <code>RunState.from_string(...)</code> 和 <code>state.to_json()</code> / <code>RunState.from_json(...)</code> 之间保留。</p>
 <p>对于函数工具，持久决定的作用域限定为请求批准的智能体。即使另一个智能体的函数工具名称相同，也不会因此继承该决定。</p>
 <div class="admonition warning">
@@ -2192,6 +2215,10 @@
 </ol>
 <p><a href="https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/human_in_the_loop_server.py">服务器端批准示例</a>通过 CLI 客户端模拟和仅限单个进程中单个事件循环的存储，展示了此模式。它要求对一批待处理调用中的每个调用都作出决定。该示例会在反序列化和恢复执行之前消费请求，因此失败和取消同样会消费请求。生产应用必须提供身份验证、请求保护、存储保留机制和恢复机制，并在重试之前核对工具副作用；此示例并非可部署的 HTTP 服务。</p>
 <p>将 <code>context</code> 替换为 <code>context_override</code>、设置 <code>strict_context=True</code>，或仅移除序列化的批准记录，都无法使不受信任的快照变得安全。其他字段仍会控制恢复后的执行。如果应用通过客户端传输完整快照，则必须在反序列化之前验证其完整性，将其绑定到已授权的用户和运行，并防止重放。此类验证不会加密快照，也不会向客户端隐藏其内容。</p>
+<h3 id="recovering-after-a-crash">崩溃后的恢复</h3>
+<p>批准表示允许执行某次工具调用，但不能保证该调用只执行一次。如果工具已经执行了外部操作，而进程在应用保存更新后的运行状态之前停止，那么从先前已批准的快照恢复时，工具可能会再次执行。例如，付款可能已经完成，但保存的快照中没有付款结果的记录。</p>
+<p>对于可能产生重大后果的工具操作，应用应为每个逻辑操作分配一个稳定的幂等键，并将该键传给能以原子方式防止操作重复生效的目标系统。重试时沿用同一个键和相同的操作参数，并遵守目标系统规定的幂等键保留期限和重试规则。仅凭批准决定或本地完成标记，无法将外部操作和运行状态的保存合并为一个原子操作。</p>
+<p>如果目标系统无法保证幂等性，或原有的幂等保证已失效，请先向目标系统核实操作结果，再考虑重试。常规查询未返回结果并不能证明可以安全重试，因为读取到的数据可能有延迟，之前的请求也可能仍在执行并最终完成。重试前，必须通过权威渠道核实此前的尝试都没有执行该操作，而且也不可能再执行该操作。如果结果仍不确定，应用应将其记为未知，并避免自动重放。</p>
 <h3 id="serialization-options">序列化选项</h3>
 <p>实用的序列化选项：</p>
 <ul>
