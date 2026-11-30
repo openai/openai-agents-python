@@ -576,6 +576,10 @@ print(result.final_output)
 
 For tool approval pause/resume patterns, start with the dedicated [Human-in-the-loop guide](human_in_the_loop.md). The integrations below are for durable orchestration when runs may span long waits, retries, or process restarts.
 
+### Apache Airflow
+
+[Apache Airflow's Common AI provider](https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/frameworks/openai_agents.html) includes an experimental durable runner for agents in Airflow tasks. When Airflow retries a task, the runner starts the agent from the beginning and can reuse recorded results for matching model calls and function tool calls.
+
 ### Dapr
 
 You can use the Agents SDK [Dapr](https://dapr.io) Diagrid integration to run durable, long-running agents that automatically recover from failures and support human-in-the-loop workflows. Dapr is a vendor-neutral, [CNCF](https://cncf.io) workflow orchestrator. Get started with Dapr and OpenAI agents [here](https://docs.diagrid.io/getting-started/quickstarts/ai-agents/?agentframework=openai).
