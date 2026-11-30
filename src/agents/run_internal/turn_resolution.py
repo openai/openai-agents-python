@@ -2444,6 +2444,9 @@ async def resolve_interrupted_turn(
 
     def _pending_nested_result(run: ToolRunFunction) -> Any | None:
         result = _cached_nested_result(run)
+        live_state = get_agent_tool_resume_state(result)
+        if isinstance(live_state, RunState) and live_state._has_handoff_guardrail_requirement():
+            return result
         return result if result and getattr(result, "interruptions", None) else None
 
     def _reject_nested_replacement(run: ToolRunFunction) -> None:
@@ -2476,6 +2479,16 @@ async def resolve_interrupted_turn(
                 _reject_nested_replacement(stale_run)
             if cached_result is not None and pending_result is None:
                 pending_nested_drops.append(stale_run.tool_call)
+        if pending_result is not None:
+            # Use the actual enabled wrapper after discovery, before dispatching this batch.
+            # The parent may have needed to set up a sandbox to supply that wrapper.
+            child = pending_result.to_state()
+            if isinstance(child, RunState) and child._requires_handoff_input_guardrails:
+                resolve = current_run.function_tool._resolve_agent_tool_run_config
+                child_config = resolve(run_config) if resolve is not None else run_config
+                child._validate_handoff_guardrails(
+                    child_config is not None and child_config.run_handoff_input_guardrails
+                )
         if pending_result is not None and current_run.tool_call is not stale_run.tool_call:
             pending_nested_transfers.append((current_run.tool_call, pending_result))
             pending_nested_drops.append(stale_run.tool_call)

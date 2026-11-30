@@ -592,3 +592,120 @@ async def test_no_handoff_keeps_normal_server_request(streamed: bool) -> None:
     assert [
         i["output"] for i in model.calls[0].input if i.get("type") == "function_call_output"
     ] == ["latest"]
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("restored", [False, True])
+async def test_approval_resume_requires_original_opt_in(streamed: bool, restored: bool) -> None:
+    events: list[str] = []
+
+    @tool(needs_approval=True)
+    def confirm() -> str:
+        events.append("approved tool")
+        return "approved"
+
+    @input_guardrail
+    async def check(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
+    ) -> GuardrailFunctionOutput:
+        events.append("guard")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    model = ScriptedModel([[get_text_message("done")]])
+    dest = Agent(name="Dest", model=model, input_guardrails=[check])
+    source = Agent(
+        name="Source",
+        tools=[confirm],
+        handoffs=[dest],
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call("confirm", "{}", call_id="confirm"),
+                    get_handoff_tool_call(dest),
+                ]
+            ]
+        ),
+    )
+    config = RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True)
+    paused = await _run(source, "route", streamed, run_config=config)
+    state = paused.to_state()
+    state.approve(paused.interruptions[0])
+    if restored:
+        state = await RunState.from_string(source, state.to_string())
+    snapshot = state.to_json()
+    assert snapshot["requires_handoff_input_guardrails"] is True
+    for kwargs in ({}, {"run_config": RunConfig(tracing_disabled=True)}):
+        with pytest.raises(UserError, match="run_handoff_input_guardrails"):
+            await _run(source, state, streamed, **kwargs)
+        assert events == []
+        assert not model.calls
+        assert state.to_json() == snapshot
+    result = await _run(
+        source,
+        state,
+        streamed,
+        run_config={"run_handoff_input_guardrails": True, "tracing_disabled": True},
+    )
+    assert result.final_output == "done"
+    assert events == ["approved tool", "guard"]
+    assert len(model.calls) == 1
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_enabling_on_legacy_resume_protects_next_pause(streamed: bool) -> None:
+    calls: list[str] = []
+
+    @tool(needs_approval=True)
+    def confirm(value: str) -> str:
+        calls.append(value)
+        return value
+
+    agent = Agent(
+        name="Source",
+        tools=[confirm],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("confirm", '{"value":"one"}', call_id="first")],
+                [get_function_tool_call("confirm", '{"value":"two"}', call_id="second")],
+                [get_text_message("done")],
+            ]
+        ),
+    )
+    paused = await _run(agent, "route", streamed)
+    state = paused.to_state()
+    state.approve(paused.interruptions[0])
+    payload = state.to_json()
+    assert "requires_handoff_input_guardrails" not in payload
+    payload["$schemaVersion"] = "1.22"
+    state = await RunState.from_json(agent, payload)
+    config = RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True)
+    again = await _run(agent, state, streamed, run_config=config)
+    state = again.to_state()
+    state.approve(again.interruptions[0])
+    state = await RunState.from_json(agent, state.to_json())
+    with pytest.raises(UserError, match="run_handoff_input_guardrails"):
+        await _run(agent, state, streamed)
+    assert calls == ["one"]
+    result = await _run(agent, state, streamed, run_config=config)
+    assert result.final_output == "done"
+    assert calls == ["one", "two"]
+
+
+async def test_protected_marker_requires_its_schema_before_restore() -> None:
+    agent = Agent(name="Source", model=ScriptedModel([[get_text_message("done")]]))
+    result = await Runner.run(
+        agent,
+        "route",
+        run_config=RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True),
+    )
+    assert result.final_output == "done"
+    payload = result.to_state().to_json()
+    assert payload["$schemaVersion"] == "1.25"
+    assert payload["requires_handoff_input_guardrails"] is True
+    for change in (
+        {"$schemaVersion": "1.22"},
+        {"requires_handoff_input_guardrails": 1},
+        {"requires_handoff_input_guardrails": False},
+    ):
+        with pytest.raises(UserError, match="handoff input guardrail marker"):
+            await RunState.from_json(agent, {**payload, **change})

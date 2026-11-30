@@ -3279,6 +3279,116 @@ async def test_runner_rejects_unix_local_manifest_user_and_group_provisioning() 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,protected",
+    [
+        pytest.param("capability", True, id="protected-capability"),
+        pytest.param("override", True, id="capability-overrides-static"),
+        pytest.param("capability", False, id="unprotected-capability"),
+        pytest.param("static", True, id="protected-static"),
+    ],
+)
+async def test_sandbox_nested_handoff_guardrail_resume(source: str, protected: bool) -> None:
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def read_ticket() -> str:
+        calls.append("read")
+        return "ticket"
+
+    @function_tool(needs_approval=True)
+    def log_request() -> str:
+        calls.append("log")
+        return "logged"
+
+    inner = Agent(
+        name="Inner",
+        tools=[read_ticket],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("read_ticket", "{}", call_id="read")],
+                [get_final_output_message("inner done")],
+            ]
+        ),
+    )
+    nested = inner.as_tool(
+        "delegate",
+        "Delegate a ticket.",
+        run_config=RunConfig(run_handoff_input_guardrails=protected, tracing_disabled=True),
+    )
+    outer = SandboxAgent(
+        name="Outer",
+        default_manifest=Manifest(),
+        tools=[log_request] if source == "capability" else [log_request, nested],
+        capabilities=[_RecordingCapability(provided_tools=[nested])]
+        if source == "capability"
+        else [],
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call("log_request", "{}", call_id="log"),
+                    get_function_tool_call("delegate", '{"input":"go"}', call_id="delegate"),
+                ],
+                [get_final_output_message("outer done")],
+            ]
+        ),
+    )
+    config = _sandbox_run_config(_FakeClient(_FakeSession(Manifest())))
+    paused = await Runner.run(outer, "go", run_config=config)
+    state = paused.to_state()
+    for approval in state.get_interruptions():
+        state.approve(approval)
+    if source == "override":
+
+        def build_input(_options: Any) -> str:
+            calls.append("build")
+            return "go"
+
+        weaker = inner.as_tool(
+            "delegate", "Delegate a ticket.", run_config=RunConfig(), input_builder=build_input
+        )
+        outer.capabilities = [_RecordingCapability(provided_tools=[weaker])]
+        with pytest.raises(UserError, match="run_handoff_input_guardrails"):
+            await Runner.run(outer, state, run_config=config)
+        assert calls == []
+        outer.capabilities = []
+
+    result = await Runner.run(outer, state, run_config=config)
+    assert result.final_output == "outer done"
+    assert sorted(calls) == ["log", "read"]
+
+
+@pytest.mark.asyncio
+async def test_sandbox_top_level_guarded_resume_allows_capability_tools() -> None:
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def read_ticket() -> str:
+        calls.append("read")
+        return "ticket"
+
+    agent = SandboxAgent(
+        name="Outer",
+        default_manifest=Manifest(),
+        capabilities=[_RecordingCapability(provided_tools=[read_ticket])],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("read_ticket", "{}", call_id="read")],
+                [get_final_output_message("done")],
+            ]
+        ),
+    )
+    config = _sandbox_run_config(_FakeClient(_FakeSession(Manifest())))
+    config.run_handoff_input_guardrails = True
+    paused = await Runner.run(agent, "go", run_config=config)
+    state = paused.to_state()
+    state.approve(state.get_interruptions()[0])
+    resumed = await Runner.run(agent, state, run_config=config)
+    assert resumed.final_output == "done"
+    assert calls == ["read"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.requires_native_macos_sandbox
 async def test_runner_persists_workspace_and_tool_choice_state_across_sandbox_resume() -> None:
     client = UnixLocalSandboxClient()

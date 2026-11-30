@@ -8,7 +8,7 @@ import dataclasses
 import json
 import math
 from collections import deque
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, cast, get_args
@@ -70,6 +70,7 @@ from .exceptions import (
     ModelBehaviorError,
     UserError,
     _detach_source_exception_traceback,
+    _HandoffGuardrailConfigError,
     _mark_error_data_redacted,
     _prepare_data_redacted_error,
     _raise_data_redacted_error,
@@ -247,7 +248,8 @@ def _default_run_state_validation_error(
 # 3. to_json() always emits CURRENT_SCHEMA_VERSION.
 # 4. Forward compatibility is intentionally fail-fast (older SDKs reject newer or unsupported
 #    versions).
-CURRENT_SCHEMA_VERSION = "1.22"
+# The released 1.0 alpha line already reads 1.23 and 1.24 with different meanings.
+CURRENT_SCHEMA_VERSION = "1.25"
 _PROGRAMMATIC_TOOL_CALLING_MIN_SCHEMA_VERSION = "1.13"
 _HOSTED_MCP_APPROVALS_MIN_SCHEMA_VERSION = "1.14"
 _CURRENT_RESPONSE_OWNERSHIP_MIN_SCHEMA_VERSION = "1.17"
@@ -307,6 +309,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     ),
     "1.21": "Makes duplicate-agent identity independent of mutable hook instance state.",
     "1.22": "Records current-response ownership for approvals propagated from nested agent tools.",
+    "1.25": "Requires the handoff input guardrail opt-in again when resuming a protected run.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -854,6 +857,11 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
+    Upgrade every process that reads checkpoints before upgrading writers. All new snapshots
+    use schema 1.25, including runs with the default configuration. This reader accepts stable
+    schemas 1.0 through 1.22. Versions 1.23 and 1.24 belong to a separate preview format.
+    Older stable and preview readers reject 1.25.
+
     A failed Session append after resumed tool work that continues to another model call remains
     pending across serialization.
     Resume with the original Session backend and session ID, with exclusive access to that history.
@@ -963,6 +971,9 @@ class RunState(Generic[TContext, TAgent]):
 
     _session_write_in_progress: bool = field(default=False, repr=False)
     """Live ownership guard; independent serialized copies require caller serialization."""
+
+    _requires_handoff_input_guardrails: bool = field(default=False, repr=False)
+    """The caller must supply the handoff guardrail opt-in again on resume."""
 
     # A snapshot taken before the destination has passed its check cannot skip it on resume.
     _handoff_guardrails_pending: bool = field(default=False, repr=False)
@@ -1227,6 +1238,30 @@ class RunState(Generic[TContext, TAgent]):
                 "and a nested agent-tool run. Use unique call IDs."
             )
         return canonical_matches[0] if canonical_matches else None
+
+    def _validate_handoff_guardrails(self, enabled: bool) -> None:
+        if self._requires_handoff_input_guardrails and not enabled:
+            raise _HandoffGuardrailConfigError(
+                "This RunState requires RunConfig(run_handoff_input_guardrails=True). "
+                "Pass the original configuration and retry."
+            )
+
+    def _has_handoff_guardrail_requirement(self) -> bool:
+        """Include resumable children, even after their last approval has been consumed."""
+        from .agent_tool_state import get_agent_tool_resume_state, peek_agent_tool_run_result
+
+        if self._requires_handoff_input_guardrails:
+            return True
+        for call in getattr(self._last_processed_response, "functions", ()):
+            pending = peek_agent_tool_run_result(
+                call.tool_call, scope_id=self._agent_tool_state_scope_id
+            )
+            child = get_agent_tool_resume_state(pending)
+            if child is None and pending is not None and pending.interruptions:
+                child = pending.to_state()
+            if isinstance(child, RunState) and child._has_handoff_guardrail_requirement():
+                return True
+        return False
 
     def _find_nested_approval_state(
         self,
@@ -2077,6 +2112,8 @@ class RunState(Generic[TContext, TAgent]):
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
+        if self._requires_handoff_input_guardrails:
+            result["requires_handoff_input_guardrails"] = True
         if self._terminal_unrecoverable or self._handoff_guardrails_pending:
             result["terminal_unrecoverable"] = True
         result["trace"] = self._serialize_trace_data(
@@ -2522,6 +2559,18 @@ class RunState(Generic[TContext, TAgent]):
                 validation_error_factory=validation_error_factory,
             )
 
+            # Validate nested markers before best-effort child restoration can discard an error.
+            for marked in _marked_handoff_states(state_json):
+                version = _validate_run_state_schema_version(
+                    marked, validation_error_factory=validation_error_factory
+                )
+                if (
+                    tuple(int(part) for part in version.split(".")) < (1, 25)
+                    or marked["requires_handoff_input_guardrails"] is not True
+                ):
+                    raise validation_error_factory(
+                        "Run state handoff input guardrail marker is invalid", UserError
+                    )
             from .sandbox._mount_security import sanitize_run_state_sandbox_mount_authority
 
             if "sandbox" in state_json:
@@ -2975,6 +3024,28 @@ def _serialize_tool_action_groups(
     return serialized
 
 
+def _validate_nested_checkpoint(functions: Sequence[ToolRunFunction], scope_id: str | None) -> None:
+    """Check live resumes before copying any sibling or assigning new checkpoint scopes."""
+    from .agent_tool_state import get_agent_tool_resume_state, peek_agent_tool_run_result
+
+    for call in functions:
+        pending = peek_agent_tool_run_result(call.tool_call, scope_id=scope_id)
+        live = get_agent_tool_resume_state(pending)
+        if not isinstance(live, RunState):
+            continue
+        # Only an in-flight resume can outlive its last approval. The original is still
+        # retryable, but a detached checkpoint cannot represent it without an interruption.
+        if not live.get_interruptions() and live._has_handoff_guardrail_requirement():
+            raise UserError(
+                "Cannot save an interrupted nested resume with handoff input guardrails. "
+                "Retry the original in-memory state with the required configuration."
+            )
+        if live._last_processed_response is not None:
+            _validate_nested_checkpoint(
+                live._last_processed_response.functions, live._agent_tool_state_scope_id
+            )
+
+
 def _serialize_pending_nested_agent_tool_runs(
     *,
     parent_state: RunState[Any, Any],
@@ -2991,6 +3062,7 @@ def _serialize_pending_nested_agent_tool_runs(
 
     from .agent_tool_state import peek_agent_tool_run_result
 
+    _validate_nested_checkpoint(function_runs, scope_id)
     for entry, function_run in zip(function_entries, function_runs, strict=False):
         tool_call = getattr(function_run, "tool_call", None)
         if not isinstance(tool_call, ResponseFunctionToolCall):
@@ -3032,7 +3104,7 @@ def _serialize_pending_nested_agent_tool_runs(
                 include_tracing_api_key=include_tracing_api_key,
             )
         except Exception:
-            if strict_context:
+            if strict_context or nested_state._has_handoff_guardrail_requirement():
                 raise
             logger.warning(
                 "Failed to serialize nested agent run state for tool call %s.",
@@ -3230,7 +3302,7 @@ async def _restore_pending_nested_agent_tool_runs(
                 validation_error_factory=validation_error_factory,
             )
         except Exception:
-            if strict_context:
+            if strict_context or any(_marked_handoff_states(nested_state_data)):
                 raise
             logger.warning(
                 "Failed to deserialize nested agent run state for tool call %s.",
@@ -3440,6 +3512,13 @@ async def _deserialize_processed_response(
                 tool_name = _resolve_function_tool_name(entry)
                 function_tool = tools_map.get(tool_name) if tool_name else None
                 if function_tool is None:
+                    if any(_marked_handoff_states(entry.get("agent_run_state"))):
+                        raise validation_error_factory(
+                            "Cannot restore a protected nested agent tool. Provide the matching "
+                            "tool on the parent when loading the state, or retry the original "
+                            "in-memory state.",
+                            UserError,
+                        )
                     continue
 
                 tool_call_data_raw = entry.get("tool_call", {})
@@ -3452,6 +3531,8 @@ async def _deserialize_processed_response(
                         tool_call_data, by_name=True
                     )
                 except Exception:
+                    if any(_marked_handoff_states(entry.get("agent_run_state"))):
+                        raise
                     continue
                 _ensure_restored_tool_call_allowed(
                     tool_call=tool_call,
@@ -4172,6 +4253,18 @@ def _deserialize_tool_output_guardrail_results(
     return deserialized
 
 
+def _marked_handoff_states(data: object) -> Iterator[Mapping[str, Any]]:
+    if not isinstance(data, Mapping):
+        return
+    if "requires_handoff_input_guardrails" in data:
+        yield data
+    processed = data.get("last_processed_response")
+    if isinstance(processed, Mapping) and isinstance(processed.get("functions"), list):
+        for entry in processed["functions"]:
+            if isinstance(entry, Mapping):
+                yield from _marked_handoff_states(entry.get("agent_run_state"))
+
+
 def _validate_run_state_schema_version(
     state_json: Mapping[str, Any],
     *,
@@ -4412,6 +4505,9 @@ async def _build_run_state_from_json(
     )
     state._starting_agent = initial_agent
     state._schema_version = schema_version
+    state._requires_handoff_input_guardrails = state_json.get(
+        "requires_handoff_input_guardrails", False
+    )
     from .agent_tool_state import set_agent_tool_state_scope
 
     state._agent_tool_state_scope_id = uuid4().hex
@@ -5616,6 +5712,9 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
         "Run state JSON must be an object",
         "Run state is missing schema version",
+        "Run state handoff input guardrail marker is invalid",
+        "Cannot restore a protected nested agent tool. Provide the matching "
+        "tool on the parent when loading the state, or retry the original in-memory state.",
         "Run state schema version has an invalid type",
         (
             "Run state schema version is not supported. "

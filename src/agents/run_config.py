@@ -539,8 +539,12 @@ class RunConfig:
     It does not fetch server history. The check covers SDK
     input items, not additional context a custom model may supply.
 
-    Pass the same configuration from the start and on every resume. RunState does not save
-    RunConfig. Combining this option with server-managed history and ``call_model_input_filter``
+    Pass the same configuration from the start and on every resume. RunState records only
+    that this option is required. If you resume without enabling it, the runner raises
+    ``UserError`` before continuing. Retry the same state with the option enabled.
+    For a nested agent tool, the parent may run setup to resolve the active tool before
+    checking its configuration and dispatching the approved batch.
+    Combining this option with server-managed history and ``call_model_input_filter``
     raises ``UserError`` before execution. Treat lifecycle hooks as observers. A checkpoint
     taken during a guarded transfer, before the first destination response succeeds, cannot
     be resumed.

@@ -589,6 +589,8 @@ class AgentRunner:
         with contextlib.ExitStack() as trace_stack:
             try:
                 try:
+                    if isinstance(input, RunState):
+                        input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
                     if run_config.tracing_disabled:
                         workflow_name, trace_id, group_id, metadata, tracing = (
                             resolve_trace_settings(
@@ -861,6 +863,7 @@ class AgentRunner:
                 run_state._reasoning_item_id_policy = resolved_reasoning_item_id_policy
                 run_state.set_trace(get_current_trace())
 
+            run_state._requires_handoff_input_guardrails = run_config.run_handoff_input_guardrails
             use_task_and_turn_spans = include_task_and_turn_spans(run_config.tracing)
             current_task_span: Span[TaskSpanData] | None = (
                 task_span(name=trace_workflow_name) if use_task_and_turn_spans else None
@@ -921,6 +924,9 @@ class AgentRunner:
                         )
                         finalized_result._pending_input_for_state = run_state.pending_input
                         finalized_result._current_step_for_state = run_state._current_step
+                        finalized_result._requires_handoff_input_guardrails = (
+                            run_state._requires_handoff_input_guardrails
+                        )
                         finalized_result._handoff_guardrails_pending = (
                             run_state._handoff_guardrails_pending
                         )
@@ -2678,6 +2684,9 @@ class AgentRunner:
 
         run_config, owns_model_provider = _normalize_run_config_for_runner(run_config)
 
+        if isinstance(input, RunState):
+            input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
+
         # Synchronous setup can invoke application providers before the task starts.
         # Restore caller context before creating the independently masked background task.
         with (
@@ -2784,6 +2793,9 @@ class AgentRunner:
             )
             if run_state is not None:
                 run_state._reasoning_item_id_policy = resolved_reasoning_item_id_policy
+                run_state._requires_handoff_input_guardrails = (
+                    run_config.run_handoff_input_guardrails
+                )
 
             schema_agent = (
                 run_state._current_agent

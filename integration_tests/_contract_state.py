@@ -174,6 +174,15 @@ def _restore_agent(payload: dict[str, Any]) -> Any:
         if isinstance(current_agent, dict)
         else "compat-agent"
     )
+    if name == "nested-approval-parent":
+        from agents import function_tool
+
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            return "approved"
+
+        child = Agent(name="child", tools=[check])
+        return Agent(name=name, tools=[child.as_tool(tool_name="ask", tool_description="Check")])
     identity = current_agent.get("identity") if isinstance(current_agent, dict) else None
     if identity == f"{name}#2":
         duplicate = Agent(name=name)
@@ -198,10 +207,13 @@ async def validate_historical_run_state_fixture(path: Path) -> list[str]:
             f"{path.name} rewrote as {canonical.get('$schemaVersion')!r}, "
             f"expected {CURRENT_SCHEMA_VERSION!r}"
         )
-    semantic_errors = _find_subset_errors(
-        _normalized_durable_state(historical),
-        _normalized_durable_state(canonical),
-    )
+    expected = _normalized_durable_state(historical)
+    response = expected.get("last_processed_response") or {}
+    for action in response.get("functions", []):
+        nested = action.get("agent_run_state")
+        if nested is not None:
+            nested["$schemaVersion"] = CURRENT_SCHEMA_VERSION
+    semantic_errors = _find_subset_errors(expected, _normalized_durable_state(canonical))
     errors.extend(f"{path.name}: {error}" for error in semantic_errors)
 
     expected_canonical = deepcopy(canonical)

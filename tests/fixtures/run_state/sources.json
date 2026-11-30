@@ -157,6 +157,13 @@
       "fixture": "features/v1_21_duplicate_agent_hook_identity.json",
       "provenance": "historical_writer",
       "version": "1.21"
+    },
+    {
+      "commit": "a1e3ff23802b4bc707b0fc8ed4b3171edd132bc4",
+      "feature": "nested_approval_ownership",
+      "fixture": "features/v1_22_nested_approval_ownership.json",
+      "provenance": "historical_writer",
+      "version": "1.22"
     }
   ],
   "resume": {
@@ -247,6 +254,10 @@
     "1.21": {
       "commit": "17d994bd3045dae71acda676a4ef4762ed8ecd94",
       "fixture": "minimal/v1_21.json"
+    },
+    "1.22": {
+      "commit": "a1e3ff23802b4bc707b0fc8ed4b3171edd132bc4",
+      "fixture": "minimal/v1_22.json"
     },
     "1.3": {
       "commit": "6814a54711f591712c893f0a8be1cf56c512ae63",
