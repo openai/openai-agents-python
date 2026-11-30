@@ -5335,6 +5335,7 @@
 <li>Convert the result to a <code>RunState</code> with <code>result.to_state()</code>, call <code>state.approve(...)</code> or <code>state.reject(...)</code>, and then resume with <code>Runner.run(agent, state)</code> or <code>Runner.run_streamed(agent, state)</code>, where <code>agent</code> is the original top-level agent for the run.</li>
 <li>The resumed run continues where it left off and will re-enter this flow if new approvals are needed.</li>
 </ol>
+<p>For a runnable test of both decisions with <code>ScriptedModel</code>, see <a href="../testing/#test-tool-approval-and-rejection">Test tool approval and rejection</a>.</p>
 <p>Sticky decisions created with <code>always_approve=True</code> or <code>always_reject=True</code> remain active while the approval-bearing <code>RunContextWrapper</code> is reused, including across separate <code>Runner.run(...)</code> or <code>Runner.run_streamed(...)</code> calls. Passing a plain application context object to a new run creates a fresh wrapper; reusing that object alone does not carry approvals forward. <code>RunState</code> also stores sticky decisions, so they survive <code>state.to_string()</code> / <code>RunState.from_string(...)</code> and <code>state.to_json()</code> / <code>RunState.from_json(...)</code> when you resume the paused run later.</p>
 <p>For function tools, sticky decisions are scoped to the agent that requested approval. A different agent's function tool does not inherit a decision merely because the tool has the same name.</p>
 <div class="admonition warning">
