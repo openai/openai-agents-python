@@ -1459,6 +1459,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#apache-airflow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Apache Airflow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#dapr" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5778,6 +5789,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#apache-airflow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Apache Airflow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#dapr" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6625,6 +6647,8 @@ broader opt-in retry behavior on model requests, see <a href="../models/#runner-
 </span></code></pre></div>
 <h2 id="durable-execution-integrations-and-human-in-the-loop">Durable execution integrations and human-in-the-loop</h2>
 <p>For tool approval pause/resume patterns, start with the dedicated <a href="../human_in_the_loop/">Human-in-the-loop guide</a>. The integrations below are for durable orchestration when runs may span long waits, retries, or process restarts.</p>
+<h3 id="apache-airflow">Apache Airflow</h3>
+<p>You can use the Agents SDK <a href="https://airflow.apache.org/">Apache Airflow</a> integration to run agents as Airflow tasks. Your agents can query warehouses and read files from storage buckets through Airflow connections. On retry, the task can reuse results from completed model and function tool calls. You can review tool calls that need approval in the Airflow UI. See the <a href="https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/frameworks/openai_agents.html">Airflow integration guide</a> for setup and supported versions.</p>
 <h3 id="dapr">Dapr</h3>
 <p>You can use the Agents SDK <a href="https://dapr.io">Dapr</a> Diagrid integration to run durable, long-running agents that automatically recover from failures and support human-in-the-loop workflows. Dapr is a vendor-neutral, <a href="https://cncf.io">CNCF</a> workflow orchestrator. Get started with Dapr and OpenAI agents <a href="https://docs.diagrid.io/getting-started/quickstarts/ai-agents/?agentframework=openai">here</a>.</p>
 <h3 id="temporal">Temporal</h3>
