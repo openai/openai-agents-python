@@ -802,8 +802,7 @@ async def test_get_response_traces_error_on_truncated_empty_turn(monkeypatch) ->
     exported_span = generation.export()
     assert exported_span is not None
     assert exported_span["error"] is not None
-    # The request (and any reported tokens) must be preserved on the span even though
-    # the call raised, so the run's usage accounting does not lose the request.
+    # The request and any reported tokens must be preserved on the span even though the call raised.
     assert generation.span_data.usage is not None
     assert generation.span_data.usage["requests"] == 1
 
@@ -2132,3 +2131,44 @@ async def test_request_is_counted_when_provider_omits_usage(monkeypatch) -> None
     assert resp.usage.input_tokens == 0
     assert resp.usage.output_tokens == 0
     assert resp.usage.total_tokens == 0
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_usage", [True, False], ids=["usage", "no-usage"])
+async def test_runner_counts_usage_for_truncated_empty_turn(with_usage: bool) -> None:
+    """Exercise the Chat Completions wire response that carries usage on an empty turn."""
+    payload = _minimal_chat_completion().model_dump()
+    payload["choices"][0]["finish_reason"] = "length"
+    payload["choices"][0]["message"]["content"] = None
+    if with_usage:
+        payload["usage"] = {
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "total_tokens": 150,
+            "completion_tokens_details": {"reasoning_tokens": 50},
+        }
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(name="test", model=OpenAIChatCompletionsModel("gpt-x", client))
+        with pytest.raises(ModelBehaviorError, match="finish_reason='length'") as exc_info:
+            await Runner.run(agent, "hi")
+
+    assert exc_info.value.run_data is not None
+    usage = exc_info.value.run_data.context_wrapper.usage
+    assert (
+        usage.requests,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+    ) == ((1, 100, 50, 150) if with_usage else (0, 0, 0, 0))
+    assert usage.output_tokens_details.reasoning_tokens == (50 if with_usage else 0)
+    assert [entry.total_tokens for entry in usage.request_usage_entries] == (
+        [150] if with_usage else []
+    )

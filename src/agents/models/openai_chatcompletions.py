@@ -357,10 +357,13 @@ class OpenAIChatCompletionsModel(Model):
                 and not message.refusal
                 and not message.tool_calls
             ):
-                raise ModelBehaviorError(
+                error = ModelBehaviorError(
                     "Chat Completions response terminated with finish_reason='length' "
                     "but produced no assistant text, tool call, or refusal."
                 )
+                if response.usage is not None:
+                    error._terminal_usage = usage
+                raise error
 
             if tracing.include_data():
                 span_generation.span_data.output = (
