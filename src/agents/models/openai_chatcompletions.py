@@ -53,6 +53,19 @@ if TYPE_CHECKING:
 
 
 class OpenAIChatCompletionsModel(Model):
+    """Adapt the Chat Completions API for the Agents SDK.
+
+    Set ``recognize_extended_content_filter=True`` on this model to treat ``content_filter`` and
+    ``content_filter:<reason>`` as refusals when a provider returns no text, refusal, or tool
+    calls. This includes a missing message or delta and applies to non-streaming, streaming, and
+    buffered streaming. Known block codes such as ``OTHER`` appear in the refusal. Other suffixes
+    are omitted.
+
+    By default, the adapter only synthesizes a refusal for bare ``content_filter`` when the
+    message is present but empty or the stream produces no text, refusal, or tool calls. A missing
+    non-streaming message keeps its empty output.
+    """
+
     _OFFICIAL_OPENAI_SUPPORTED_INPUT_CONTENT_TYPES = frozenset(
         {"input_text", "input_image", "input_audio", "input_file"}
     )
@@ -64,12 +77,14 @@ class OpenAIChatCompletionsModel(Model):
         should_replay_reasoning_content: ShouldReplayReasoningContent | None = None,
         strict_feature_validation: bool = False,
         buffer_streamed_tool_calls: bool = False,
+        recognize_extended_content_filter: bool = False,
     ) -> None:
         self.model = model
         self._client = openai_client
         self.should_replay_reasoning_content = should_replay_reasoning_content
         self._strict_feature_validation = strict_feature_validation
         self._buffer_streamed_tool_calls = buffer_streamed_tool_calls
+        self._recognize_extended_content_filter = recognize_extended_content_filter
         self._has_warned_unsupported_prompt = False
         self._has_warned_unsupported_conversation_state = False
         self._has_warned_unsupported_reasoning_settings = False
@@ -332,18 +347,25 @@ class OpenAIChatCompletionsModel(Model):
                 "output_tokens_details": usage.output_tokens_details.model_dump(),
             }
 
-            # Some providers signal a filtered non-streaming completion only through
-            # finish_reason="content_filter" and an otherwise empty message. Preserve
+            # Some providers signal a filtered non-streaming completion only through a
+            # content-filter finish_reason and an empty or missing message. Preserve
             # that terminal signal as a refusal instead of returning an empty output.
-            if (
-                message is not None
-                and first_choice is not None
-                and first_choice.finish_reason == "content_filter"
-                and not message.content
-                and not message.refusal
-                and not message.tool_calls
-            ):
-                message.refusal = "Response withheld by the provider's content filter."
+            content_filter_refusal = (
+                ChatCmplHelpers.content_filter_refusal(
+                    first_choice.finish_reason,
+                    recognize_extended_content_filter=self._recognize_extended_content_filter,
+                )
+                if first_choice is not None
+                and (message is not None or self._recognize_extended_content_filter)
+                else None
+            )
+            if content_filter_refusal is not None:
+                if message is None:
+                    message = ChatCompletionMessage(
+                        role="assistant", refusal=content_filter_refusal
+                    )
+                elif not message.content and not message.refusal and not message.tool_calls:
+                    message.refusal = content_filter_refusal
 
             # A completion truncated before any visible token (finish_reason="length")
             # is a token- or reasoning-budget exhaustion, not a policy refusal.
@@ -517,6 +539,7 @@ class OpenAIChatCompletionsModel(Model):
                     model=self.model,
                     strict_feature_validation=self._strict_feature_validation,
                     raise_on_length_truncation=True,
+                    recognize_extended_content_filter=self._recognize_extended_content_filter,
                     require_finish_reason=ChatCmplHelpers.is_openai(self._client),
                     **raw_usage_options,
                 ):
