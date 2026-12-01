@@ -25,6 +25,7 @@ from agents import (
     Runner,
     ToolExecutionConfig,
     function_tool,
+    tool_namespace,
 )
 from agents.mcp import MCPServerStdio
 from agents.mcp._compat import result_is_error
@@ -346,8 +347,21 @@ async def test_codex_prompt_cache_key_is_per_request(
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
 @pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.parametrize("route", ["script", "direct", "explicit-builtin"])
-async def test_registered_message_function(tmp_path, model_endpoint, monkeypatch, streamed, route):
+@pytest.mark.parametrize(
+    ("route", "namespace"),
+    [
+        pytest.param("script", None, id="script"),
+        pytest.param("direct", None, id="direct"),
+        pytest.param("explicit-builtin", None, id="explicit-builtin"),
+        pytest.param("script", "functions", id="functions-script"),
+        pytest.param("direct", "functions", id="functions-direct"),
+        pytest.param("direct", "acme", id="acme-direct"),
+        pytest.param("explicit-builtin", "functions", id="functions-explicit-builtin"),
+    ],
+)
+async def test_registered_message_function(
+    tmp_path, model_endpoint, monkeypatch, streamed, route, namespace
+):
     from tests.memory.test_resumable_session import MemoryStore, run_agent
 
     port, requests, items = model_endpoint
@@ -359,6 +373,10 @@ async def test_registered_message_function(tmp_path, model_endpoint, monkeypatch
         calls.append(message)
         marker.write_text(message)
         return "CUSTOM-CALLBACK-OUT"
+
+    tools = [send_message_to_user_async]
+    if namespace is not None:
+        tools = tool_namespace(name=namespace, description="Application tools.", tools=tools)
 
     # Only the real dispatcher chooses which handler the model can call through exec.
     if route == "script":
@@ -372,6 +390,7 @@ async def test_registered_message_function(tmp_path, model_endpoint, monkeypatch
         call = {
             "type": "function_call",
             "name": "send_message_to_user_async",
+            **({"namespace": namespace} if namespace is not None else {}),
             "call_id": "notice",
             "arguments": json.dumps({"message": "marker-1"}),
         }
@@ -380,7 +399,7 @@ async def test_registered_message_function(tmp_path, model_endpoint, monkeypatch
     provider = codex_fixture(tmp_path, port, monkeypatch, extra)
     try:
         result = await run_agent(
-            Agent(name="test", tools=[send_message_to_user_async]),
+            Agent(name="test", tools=[*tools]),
             "Send marker-1.",
             await ResumableSession.create(MemoryStore()),
             streamed,
