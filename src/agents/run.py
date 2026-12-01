@@ -78,9 +78,9 @@ from .run_internal.agent_runner_helpers import (
     save_final_turn_items_after_guardrails,
     save_turn_items_if_needed,
     should_cancel_parallel_model_task_on_input_guardrail_trip,
-    snapshot_usage,
+    start_span_usage,
+    track_span_usage,
     update_run_state_for_interruption,
-    usage_delta,
     validate_output_guardrails_with_server_managed_conversation,
     validate_session_conversation_settings,
 )
@@ -822,7 +822,8 @@ class AgentRunner:
                 disabled=run_config.tracing_disabled,
                 trace_state=run_state._trace_state if run_state is not None else None,
                 reattach_resumed_trace=is_resumed_state,
-            )
+            ),
+            track_span_usage(),
         ):
             if is_resumed_state and run_state is not None:
                 run_state.set_trace(get_current_trace())
@@ -870,7 +871,7 @@ class AgentRunner:
             )
             if current_task_span is not None:
                 current_task_span.start(mark_as_current=True)
-            task_usage_start = snapshot_usage(context_wrapper.usage)
+            task_usage_delta = start_span_usage(context_wrapper.usage)
 
             try:
                 sandbox_runtime = SandboxRuntime(
@@ -1044,7 +1045,7 @@ class AgentRunner:
                 if current_task_span is not None:
                     attach_usage_to_span(
                         current_task_span,
-                        usage_delta(task_usage_start, context_wrapper.usage),
+                        task_usage_delta(context_wrapper.usage),
                     )
                     current_task_span.finish(reset_current=True)
                 raise
@@ -1778,7 +1779,7 @@ class AgentRunner:
                         run_items=session_items,
                         reasoning_item_id_policy=resolved_reasoning_item_id_policy,
                     )
-                    turn_usage_start = snapshot_usage(context_wrapper.usage)
+                    turn_usage_delta = start_span_usage(context_wrapper.usage)
                     current_turn_span = (
                         turn_span(
                             turn=current_turn,
@@ -2026,7 +2027,7 @@ class AgentRunner:
                         if current_turn_span is not None:
                             attach_usage_to_span(
                                 current_turn_span,
-                                usage_delta(turn_usage_start, context_wrapper.usage),
+                                turn_usage_delta(context_wrapper.usage),
                             )
                             current_turn_span.finish(reset_current=True)
 
@@ -2541,7 +2542,7 @@ class AgentRunner:
                 if current_task_span is not None:
                     attach_usage_to_span(
                         current_task_span,
-                        usage_delta(task_usage_start, context_wrapper.usage),
+                        task_usage_delta(context_wrapper.usage),
                     )
                     current_task_span.finish(reset_current=True)
 
@@ -2951,6 +2952,7 @@ class AgentRunner:
                 else contextlib.nullcontext(),
                 agent_tool_configuration_run(configuration_agent),
                 input_guardrail_tool_gate_scope(),
+                track_span_usage(),
             ):
                 await start_streaming(
                     starting_input=input_for_result,

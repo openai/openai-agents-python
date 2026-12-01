@@ -109,8 +109,7 @@ from .agent_runner_helpers import (
     attach_usage_to_span,
     get_unsent_tool_call_ids_for_interrupted_state,
     reject_unrecoverable_terminal_state,
-    snapshot_usage,
-    usage_delta,
+    start_span_usage,
     validate_output_guardrails_with_server_managed_conversation,
 )
 from .agent_tool_configuration import guard_agent_tool_configuration
@@ -1035,7 +1034,7 @@ async def start_streaming(
     )
     if current_task_span is not None:
         current_task_span.start(mark_as_current=True)
-    task_usage_start = snapshot_usage(context_wrapper.usage)
+    task_usage_delta = start_span_usage(context_wrapper.usage)
 
     try:
         resolved_reasoning_item_id_policy: ReasoningItemIdPolicy | None = (
@@ -1345,7 +1344,7 @@ async def start_streaming(
         if current_task_span is not None:
             attach_usage_to_span(
                 current_task_span,
-                usage_delta(task_usage_start, context_wrapper.usage),
+                task_usage_delta(context_wrapper.usage),
             )
             current_task_span.finish(reset_current=True)
         if streamed_result.trace is not None:
@@ -1977,7 +1976,7 @@ async def start_streaming(
                     current_turn,
                     current_agent.name,
                 )
-                turn_usage_start = snapshot_usage(context_wrapper.usage)
+                turn_usage_delta = start_span_usage(context_wrapper.usage)
                 current_turn_span = (
                     turn_span(
                         turn=current_turn,
@@ -2109,7 +2108,7 @@ async def start_streaming(
                     if current_turn_span is not None:
                         attach_usage_to_span(
                             current_turn_span,
-                            usage_delta(turn_usage_start, context_wrapper.usage),
+                            turn_usage_delta(context_wrapper.usage),
                         )
                         current_turn_span.finish(reset_current=True)
                 logger.debug(
@@ -2411,7 +2410,7 @@ async def start_streaming(
         if current_task_span is not None:
             attach_usage_to_span(
                 current_task_span,
-                usage_delta(task_usage_start, context_wrapper.usage),
+                task_usage_delta(context_wrapper.usage),
             )
             current_task_span.finish(reset_current=True)
         if streamed_result.trace is not None:
