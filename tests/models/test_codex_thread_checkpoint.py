@@ -710,3 +710,96 @@ async def test_filtered_patch_field_order_reaches_the_next_request(
         {"operation": {"path": "note.txt", "type": "create_file", "diff": "+hello"}}
     )
     assert output["output"] == json.dumps({"output": "Created note.txt", "status": "completed"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize(
+    ("before", "after", "legacy", "streamed"),
+    [
+        (10000, 100, False, False),
+        (100, 10000, False, True),
+        (100, 100, False, False),
+        (10000, 100, True, True),
+    ],
+)
+async def test_resume_uses_current_tool_output_limit(
+    tmp_path, monkeypatch, model_endpoint, session_ids, before, after, legacy, streamed
+):
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    port, requests, items = model_endpoint
+    calls = []
+
+    @function_tool
+    def read_text() -> str:
+        calls.append("read")
+        return "start " + "a " * 1000 + "middle " + "b " * 1000 + "end"
+
+    items.extend(
+        [
+            {"type": "function_call", "name": "read_text", "call_id": "read", "arguments": "{}"},
+            final_message(),
+            final_message(),
+            final_message(),
+        ]
+    )
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test", tools=[read_text])
+    first = codex_fixture(tmp_path, port, monkeypatch)
+    config_file = tmp_path / "codex" / "config.toml"
+    config_file.write_text(f"tool_output_token_limit = {before}\n")
+    async with aclosing(first):
+        await Runner.run(
+            agent,
+            "read",
+            session=session,
+            run_config=RunConfig(model_provider=first, tracing_disabled=True),
+        )
+    row = store.checkpoint(session.session_id)
+    nonce, saved = row["revision"].split(":codex:")
+    if legacy:
+        state = json.loads(saved)
+        snapshot = json.loads(state["snapshot"])
+        snapshot.pop("truncation_policy", None)
+        state["snapshot"] = json.dumps(snapshot)
+        row["revision"] = nonce + ":codex:" + json.dumps(state)
+        store.records[session.session_id] = json.dumps(row)
+    # Replay the exact same SDK history without its optional native snapshot as the control.
+    replay = MemoryStore()
+    replay.records[session.session_id] = json.dumps({**row, "revision": nonce})
+    config_file.write_text(f"tool_output_token_limit = {after}\n")
+    for source in (store, replay):
+        fresh = await ResumableSession.resume(source, session.session_id)
+        async with aclosing(
+            CodexProvider(
+                cwd=tmp_path,
+                config_overrides=first._config_overrides,
+                api_key="synthetic-fixture-key",
+            )
+        ) as provider:
+            config = RunConfig(model_provider=provider, tracing_disabled=True)
+            if streamed:
+                result = Runner.run_streamed(agent, "next", session=fresh, run_config=config)
+                async for _ in result.stream_events():
+                    pass
+                assert result.final_output == "done"
+            else:
+                answer = await Runner.run(agent, "next", session=fresh, run_config=config)
+                assert answer.final_output == "done"
+
+    def output(request):
+        [item] = [
+            x
+            for x in request["input"]
+            if x.get("type") == "function_call_output" and x.get("call_id") == "read"
+        ]
+        return item["output"]
+
+    assert calls == ["read"] and len(requests) == 4
+    assert ("middle" in output(requests[1])) == (before == 10000)
+    assert ("middle" in output(requests[3])) == (after == 10000)
+    assert output(requests[2]) == output(requests[3])
+    if before == after and not legacy:
+        assert session_ids[1] and session_ids[1] == session_ids[2]

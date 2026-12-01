@@ -1,0 +1,125 @@
+diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
+index 968d331a5e303cccef4d6c340a571ffc33f8bff7..bebcc5a74467a3025519c85a3c335a22379a30ba 100644
+--- a/codex-rs/core/src/codex_thread.rs
++++ b/codex-rs/core/src/codex_thread.rs
+@@ -334,6 +334,24 @@ impl CodexThread {
+         task.turn_context.extension_data.get::<T>()
+     }
+
++    /// Observes the end of one network review without taking the decision sender.
++    pub async fn network_approval_closed(
++        &self,
++        turn_id: &str,
++        approval_id: &str,
++    ) -> Option<tokio::sync::watch::Receiver<()>> {
++        let state = {
++            let active = self.session.active_turn.lock().await;
++            let active = active.as_ref()?;
++            let task = active.task.as_ref()?;
++            if task.turn_context.sub_id != turn_id || task.cancellation_token.is_cancelled() {
++                return None;
++            }
++            active.turn_state.clone()
++        };
++        state.lock().await.network_approval_closed(approval_id)
++    }
++
+     /// Returns the model selected for the named running turn's next step, not future turns.
+     /// Returns `None` if that turn is no longer running.
+     pub async fn current_turn_model(&self, expected_turn_id: &str) -> Option<String> {
+diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
+index cc418ca5ed5bcc695784212f3682e94d74c0e5e3..62a88715efe0723192cba14ed172d2a624967783 100644
+--- a/codex-rs/core/src/session/mod.rs
++++ b/codex-rs/core/src/session/mod.rs
+@@ -3100,6 +3100,10 @@ impl Session {
+         //  command-level approvals use `call_id`.
+         // `approval_id` identifies subcommand callbacks and stdin writes.
+         let effective_approval_id = approval_id.clone().unwrap_or_else(|| call_id.clone());
++        // The waiting future alone owns the sender. Dropping it also ends the prompt.
++        let network_lifetime = network_approval_context
++            .as_ref()
++            .map(|_| tokio::sync::watch::channel(()));
+         // Add the tx_approve callback to the map before sending the request.
+         let (tx_approve, rx_approve) = oneshot::channel();
+         let prev_entry = {
+@@ -3107,7 +3111,11 @@ impl Session {
+             match active.as_mut() {
+                 Some(at) => {
+                     let mut ts = at.turn_state.lock().await;
+-                    ts.insert_pending_approval(effective_approval_id.clone(), tx_approve)
++                    ts.insert_pending_approval(
++                        effective_approval_id.clone(),
++                        tx_approve,
++                        network_lifetime.as_ref().map(|(_, closed)| closed.clone()),
++                    )
+                 }
+                 None => None,
+             }
+@@ -3193,7 +3201,7 @@ impl Session {
+             match active.as_mut() {
+                 Some(at) => {
+                     let mut ts = at.turn_state.lock().await;
+-                    ts.insert_pending_approval(approval_id.clone(), tx_approve)
++                    ts.insert_pending_approval(approval_id.clone(), tx_approve, None)
+                 }
+                 None => None,
+             }
+diff --git a/codex-rs/core/src/state/turn.rs b/codex-rs/core/src/state/turn.rs
+index 0fe0fea1bb119ba993113ac55dd52916bab64f28..505b2f7c4ce850363e2b9f20c19c0369dc002d40 100644
+--- a/codex-rs/core/src/state/turn.rs
++++ b/codex-rs/core/src/state/turn.rs
+@@ -88,7 +88,7 @@ pub(crate) struct RunningTask {
+ /// Mutable state for a single turn.
+ #[derive(Default)]
+ pub(crate) struct TurnState {
+-    pending_approvals: HashMap<String, oneshot::Sender<ReviewDecision>>,
++    pending_approvals: HashMap<String, PendingApproval>,
+     pending_request_permissions: HashMap<String, PendingRequestPermissions>,
+     pending_user_input: HashMap<String, oneshot::Sender<AcceptedUserInputResponse>>,
+     pending_elicitations: HashMap<(String, RequestId), oneshot::Sender<ElicitationResponse>>,
+@@ -111,6 +111,11 @@ pub(crate) struct AcceptedUserInputResponse {
+     pub(crate) acceptance_order: u64,
+ }
+
++struct PendingApproval {
++    decision: oneshot::Sender<ReviewDecision>,
++    network_closed: Option<tokio::sync::watch::Receiver<()>>,
++}
++
+ pub(crate) struct PendingRequestPermissions {
+     pub(crate) tx_response: oneshot::Sender<RequestPermissionsResponse>,
+     pub(crate) requested_permissions: RequestPermissionProfile,
+@@ -124,15 +129,31 @@ impl TurnState {
+         &mut self,
+         key: String,
+         tx: oneshot::Sender<ReviewDecision>,
++        network_closed: Option<tokio::sync::watch::Receiver<()>>,
+     ) -> Option<oneshot::Sender<ReviewDecision>> {
+-        self.pending_approvals.insert(key, tx)
++        self.pending_approvals
++            .insert(
++                key,
++                PendingApproval {
++                    decision: tx,
++                    network_closed,
++                },
++            )
++            .map(|p| p.decision)
++    }
++
++    pub(crate) fn network_approval_closed(
++        &self,
++        key: &str,
++    ) -> Option<tokio::sync::watch::Receiver<()>> {
++        self.pending_approvals.get(key)?.network_closed.clone()
+     }
+
+     pub(crate) fn remove_pending_approval(
+         &mut self,
+         key: &str,
+     ) -> Option<oneshot::Sender<ReviewDecision>> {
+-        self.pending_approvals.remove(key)
++        self.pending_approvals.remove(key).map(|p| p.decision)
+     }
+
+     pub(crate) fn clear_pending_waiters(&mut self) {

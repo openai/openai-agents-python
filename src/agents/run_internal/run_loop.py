@@ -2474,7 +2474,12 @@ def _model_request_context(
 ) -> _AbstractContextManager[None]:
     run = session if isinstance(session, ResumableRun) else None
     bindings = ModelToolHooks(
-        agent, context, hooks, run_config.tool_execution, resumable=run is not None
+        agent,
+        context,
+        hooks,
+        run_config.tool_execution,
+        resumable=run is not None,
+        run_config=run_config,
     )
     if run is None:
         return model_run_context(owner, bindings)

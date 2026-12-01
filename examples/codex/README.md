@@ -99,6 +99,12 @@ For the separate CLI route, run `python examples/tools/codex.py`. It requires bo
 
 To try SDK approval recovery offline, run `python examples/memory/resumable_sqlite_session.py`. It uses a scripted model and a local SQLite store.
 
+### Fix a shipping bug across two turns (source checkout)
+
+With the matching native wheel installed, run `python examples/codex/shipping_fix.py --backend local` from this checkout on a trusted, disposable macOS or Linux host. This sends live requests and runs commands as your user. For a remote workspace, install the SDK's Modal extra alongside the wheel, configure Modal, and use `--backend modal` instead. Modal usage may incur charges.
+
+`CodexProvider` handles model calls. The SDK's `Shell` capability runs commands in the selected workspace. The first turn diagnoses a failing test. The second reopens the SQLite conversation, streams the repair, and reuses the same sandbox for files. The example runs the original test against the edited module and checks fees below, at, and above $50.
+
 ## Limits and execution boundaries
 
 Native commands can change files and start processes. Cancellation and output guardrails do not undo those effects. An SDK `SandboxAgent`, `ShellTool`, or `ApplyPatchTool` disables competing native workspace tools. Required SDK-tool selection also disables native shell and image-view tools.
