@@ -159,11 +159,18 @@
       "version": "1.21"
     },
     {
-      "commit": "0a74177ed23ffb0c2dba24eda3fb12fb58e3e09d",
-      "feature": "nested_approval_current_response_ownership",
-      "fixture": "features/v1_22_nested_approval_current_response_ownership.json",
+      "commit": "a1e3ff23802b4bc707b0fc8ed4b3171edd132bc4",
+      "feature": "nested_approval_ownership",
+      "fixture": "features/v1_22_nested_approval_ownership.json",
       "provenance": "historical_writer",
       "version": "1.22"
+    },
+    {
+      "commit": "f56b2330ae3c575edb7f66c8182988ad53360ac8",
+      "feature": "handoff_guardrail_approval_default",
+      "fixture": "features/v1_25_handoff_guardrail_approval_default.json",
+      "provenance": "historical_writer",
+      "version": "1.25"
     }
   ],
   "resume": {
@@ -256,8 +263,12 @@
       "fixture": "minimal/v1_21.json"
     },
     "1.22": {
-      "commit": "0a74177ed23ffb0c2dba24eda3fb12fb58e3e09d",
+      "commit": "a1e3ff23802b4bc707b0fc8ed4b3171edd132bc4",
       "fixture": "minimal/v1_22.json"
+    },
+    "1.25": {
+      "commit": "f56b2330ae3c575edb7f66c8182988ad53360ac8",
+      "fixture": "minimal/v1_25.json"
     },
     "1.3": {
       "commit": "6814a54711f591712c893f0a8be1cf56c512ae63",

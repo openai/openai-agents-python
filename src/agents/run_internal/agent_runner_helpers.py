@@ -286,13 +286,20 @@ def get_unsent_tool_call_ids_for_interrupted_state(run_state: RunState[Any] | No
 def validate_session_conversation_settings(
     session: Session | None,
     *,
+    run_config: RunConfig,
     conversation_id: str | None,
     previous_response_id: str | None,
     auto_previous_response_id: bool,
 ) -> None:
-    if session is None:
-        return
     if conversation_id is None and previous_response_id is None and not auto_previous_response_id:
+        return
+    if run_config.run_handoff_input_guardrails and run_config.call_model_input_filter is not None:
+        raise UserError(
+            "run_handoff_input_guardrails cannot be combined with call_model_input_filter "
+            "and server-managed conversations. Earlier filtered inputs cannot be reconstructed. "
+            "Use client-managed history or omit call_model_input_filter."
+        )
+    if session is None:
         return
     raise UserError(
         "Session persistence cannot be combined with conversation_id, "
@@ -544,7 +551,9 @@ def reject_unrecoverable_terminal_state(run_state: RunState | None) -> None:
     guardrail. Resuming would repeat completed work or bypass the failed input check. Reject
     before any Session, sandbox, model, tool, guardrail, or hook work.
     """
-    if run_state is not None and run_state._terminal_unrecoverable:
+    if run_state is not None and (
+        run_state._terminal_unrecoverable or run_state._handoff_guardrails_pending
+    ):
         raise UserError(
             "This RunState ended at an unrecoverable boundary and cannot be resumed. "
             "Start a new run instead."

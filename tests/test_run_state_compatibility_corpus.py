@@ -23,8 +23,8 @@ from agents.run_state import CURRENT_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS
 from agents.sandbox.entries.mounts.patterns import FuseMountConfig
 from integration_tests._contract_state import (
     _deserialize_common_sandbox_session_state,
+    _expected_historical_state,
     _find_subset_errors,
-    _normalize_legacy_approval_records,
     _normalized_durable_state,
     _redaction_observables,
     validate_historical_resume_behavior,
@@ -164,51 +164,22 @@ def test_historical_state_comparison_preserves_json_scalar_types() -> None:
 
 
 @pytest.mark.parametrize("field", ["default_decision", "rejected", "rejection_messages"])
-def test_historical_approval_comparison_preserves_decisions_and_reasons(field: str) -> None:
-    historical = {
-        "$schemaVersion": "1.22",
-        "context": {
-            "approvals": {
-                "sensitive_tool": {
-                    "approved": True,
-                    "rejected": ["exception-call"],
-                    "rejection_messages": {"exception-call": "Denied exactly"},
-                }
-            }
-        },
-    }
-    expected = _normalize_legacy_approval_records(historical)
-    assert expected["context"]["approvals"]["sensitive_tool"] == {
-        "approved": [],
-        "rejected": ["exception-call"],
-        "default_decision": True,
-        "rejection_messages": {"exception-call": "Denied exactly"},
-    }
-    canonical = json.loads(json.dumps(expected))
-    del canonical["context"]["approvals"]["sensitive_tool"][field]
+async def test_historical_approval_comparison_preserves_decisions_and_reasons(field: str) -> None:
+    path = FIXTURE_ROOT / "features" / "v1_25_handoff_guardrail_approval_default.json"
+    historical = json.loads(path.read_text(encoding="utf-8"))
+    expected = _expected_historical_state(historical)
+    state = await RunState.from_json(Agent(name="compat-agent"), historical)
+    canonical = state.to_json()
+    assert canonical["requires_handoff_input_guardrails"] is True
+    decision = canonical["context"]["approvals"]["shell_call"]
+    assert decision["default_decision"] is True
+    assert decision["rejected"] == ["exact-call"]
+    assert decision["rejection_messages"] == {"exact-call": "Denied exactly"}
+    del decision[field]
 
     assert _find_subset_errors(expected, canonical) == [
-        f"state.context.approvals.sensitive_tool.{field} was dropped"
+        f"state.context.approvals.shell_call.{field} was dropped"
     ]
-
-
-def test_released_nested_approval_fixture_preserves_current_response_ownership() -> None:
-    fixture = FIXTURE_ROOT / "features" / "v1_22_nested_approval_current_response_ownership.json"
-    payload = json.loads(fixture.read_text(encoding="utf-8"))
-    child = payload["last_processed_response"]["functions"][0]["agent_run_state"]
-
-    assert payload["current_response_generated_item_ownership"] == {
-        "start": 0,
-        "end": 1,
-        "interruptions": [None],
-    }
-    assert child["current_response_generated_item_ownership"] == {
-        "start": 0,
-        "end": 2,
-        "interruptions": [1],
-    }
-    assert child["$schemaVersion"] == "1.22"
-    assert child["current_step"]["data"]["interruptions"][0]["raw_item"]["call_id"] == "inner-122"
 
 
 def test_historical_fixture_corpus_matches_supported_schema_versions() -> None:

@@ -43,10 +43,10 @@ state = RunState(
 # from main either.
 RELEASED_1_18_WRITER = "ce8ae9f368e7e3e2f495fc80a0c44137e88b78c4"
 HELD_WRITE_1_19_WRITER = "9303a8f8b8a528f572582ba09743b37b9fd0735c"
-# v0.25.0 is the first released writer for schema 1.22.
-RELEASED_1_22_WRITER = "0a74177ed23ffb0c2dba24eda3fb12fb58e3e09d"
 RELEASED_1_21_WRITER = "17d994bd3045dae71acda676a4ef4762ed8ecd94"
+RELEASED_1_22_WRITER = "a1e3ff23802b4bc707b0fc8ed4b3171edd132bc4"
 GUARDRAIL_1_20_WRITER = "125efa029b4bfd84238bd2c4fd69c3406f802663"
+HANDOFF_GUARDRAIL_1_25_WRITER = "f56b2330ae3c575edb7f66c8182988ad53360ac8"
 
 LEGACY_CANONICAL_COMPATIBILITY_NOTE = (
     "The release-boundary schema renumbering introduced this reader version without a writer "
@@ -572,34 +572,71 @@ state._current_agent = duplicate
     Scenario(
         "1.22",
         RELEASED_1_22_WRITER,
-        "nested_approval_current_response_ownership",
+        "nested_approval_ownership",
+        r"""
+import asyncio
+
+from agents import Runner, RunConfig, function_tool
+from agents.testing import ScriptedModel
+from openai.types.responses import ResponseFunctionToolCall
+
+@function_tool(needs_approval=True)
+def check() -> str:
+    return "approved"
+
+async def produce_nested_approval():
+    child_model = ScriptedModel()
+    child_model.enqueue([ResponseFunctionToolCall(
+        type="function_call", name="check", arguments="{}", call_id="child-call",
+    )])
+    child = Agent(name="child", model=child_model, tools=[check])
+    parent_model = ScriptedModel()
+    parent_model.enqueue([ResponseFunctionToolCall(
+        type="function_call", name="ask", arguments='{"input":"check"}', call_id="parent-call",
+    )])
+    parent = Agent(
+        name="nested-approval-parent", model=parent_model,
+        tools=[child.as_tool(tool_name="ask", tool_description="Check")],
+    )
+    result = await Runner.run(
+        parent, "historical input", run_config=RunConfig(tracing_disabled=True),
+    )
+    assert len(result.interruptions) == 1
+    return result.to_state()
+
+state = asyncio.run(produce_nested_approval())
+""",
+    ),
+    Scenario(
+        "1.25",
+        HANDOFF_GUARDRAIL_1_25_WRITER,
+        "handoff_guardrail_approval_default",
         """
 import asyncio
 
-from agents import RunConfig, Runner
-from agents.decorators import function_tool
-from agents.testing import ScriptedModel, function_call
+from agents import Runner, RunConfig
+from agents.items import ToolApprovalItem
+from agents.testing import ScriptedModel, assistant_message
 
-@function_tool(needs_approval=True)
-def needs_ok(text: str) -> str:
-    return text
+async def produce_guarded_state():
+    run_agent = Agent(
+        name="compat-agent", model=ScriptedModel([[assistant_message("done")]]),
+    )
+    result = await Runner.run(
+        run_agent, "historical input", context={},
+        run_config=RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True),
+    )
+    saved = result.to_state()
+    def approval(call_id):
+        return ToolApprovalItem(agent=run_agent, raw_item={
+            "type": "shell_call", "call_id": call_id, "status": "completed",
+            "action": {"commands": ["true"]},
+        })
+    saved.approve(approval("default-call"), always_approve=True)
+    saved.reject(approval("exact-call"), rejection_message="Denied exactly")
+    return saved
 
-nested = Agent(
-    name="compat-nested",
-    tools=[needs_ok],
-    model=ScriptedModel([[function_call("needs_ok", {"text": "one"}, call_id="inner-122")]]),
-)
-agent = Agent(
-    name="compat-agent",
-    tools=[nested.as_tool(tool_name="nested_agent", tool_description="Run nested agent")],
-    model=ScriptedModel([
-        [function_call("nested_agent", {"input": "hi"}, call_id="outer-122")]
-    ]),
-)
-result = asyncio.run(Runner.run(
-    agent, "historical input", context={}, run_config=RunConfig(tracing_disabled=True),
-))
-state = result.to_state()
+state = asyncio.run(produce_guarded_state())
 """,
     ),
 )
@@ -649,6 +686,7 @@ MINIMAL_SCENARIOS = (
     Scenario("1.20", GUARDRAIL_1_20_WRITER, "minimal", ""),
     Scenario("1.21", RELEASED_1_21_WRITER, "minimal", ""),
     Scenario("1.22", RELEASED_1_22_WRITER, "minimal", ""),
+    Scenario("1.25", HANDOFF_GUARDRAIL_1_25_WRITER, "minimal", ""),
 )
 
 

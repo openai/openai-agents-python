@@ -3,19 +3,19 @@
   "auto_previous_response_id": false,
   "context": {
     "approvals": {},
-    "context": {},
+    "context": null,
     "context_meta": {
       "omitted": false,
-      "original_type": "mapping",
+      "original_type": "none",
       "requires_deserializer": false,
-      "serialized_via": "mapping"
+      "serialized_via": "none"
     },
     "tool_invocations": {
-      "outer-122": {
-        "approval_scope": "96902415f907ecaf2a240d2dde65549e65c357255aa92ab595b5ca0731d6d7d2",
+      "parent-call": {
+        "approval_scope": "3401e7a3e8cbebcb4d442b33d5a951d89bb2f888b64487c36d7ca5f438632cfd",
         "completed": false,
         "executed": true,
-        "fingerprint": "c4670aa906dc65d70d151b715fa0daeb4767b44b4b2db87b7f014e9545462a4b",
+        "fingerprint": "108609f1c13e2d5cad900ea8941aaf16e525e37f09b2c0fee3465f8cfc044a91",
         "type": "function_call"
       }
     },
@@ -41,7 +41,7 @@
   },
   "conversation_id": null,
   "current_agent": {
-    "name": "compat-agent"
+    "name": "nested-approval-parent"
   },
   "current_response_generated_item_ownership": {
     "end": 1,
@@ -55,20 +55,19 @@
       "interruptions": [
         {
           "agent": {
-            "name": "compat-nested"
+            "name": "child"
           },
           "raw_item": {
-            "arguments": "{\"text\":\"one\"}",
-            "call_id": "inner-122",
-            "id": "inner-122",
-            "name": "needs_ok",
+            "arguments": "{}",
+            "call_id": "child-call",
+            "name": "check",
             "type": "function_call"
           },
           "tool_lookup_key": {
             "kind": "bare",
-            "name": "needs_ok"
+            "name": "check"
           },
-          "tool_name": "needs_ok",
+          "tool_name": "check",
           "tool_origin": {
             "type": "function"
           },
@@ -85,20 +84,19 @@
   "generated_items": [
     {
       "agent": {
-        "name": "compat-agent"
+        "name": "nested-approval-parent"
       },
-      "description": "Run nested agent",
+      "description": "Check",
       "raw_item": {
-        "arguments": "{\"input\":\"hi\"}",
-        "call_id": "outer-122",
-        "id": "outer-122",
-        "name": "nested_agent",
+        "arguments": "{\"input\":\"check\"}",
+        "call_id": "parent-call",
+        "name": "ask",
         "type": "function_call"
       },
-      "tool_name": "nested_agent",
+      "tool_name": "ask",
       "tool_origin": {
-        "agent_name": "compat-nested",
-        "agent_tool_name": "nested_agent",
+        "agent_name": "child",
+        "agent_tool_name": "ask",
         "type": "agent_as_tool"
       },
       "type": "tool_call_item"
@@ -112,10 +110,9 @@
   "last_model_response": {
     "output": [
       {
-        "arguments": "{\"input\":\"hi\"}",
-        "call_id": "outer-122",
-        "id": "outer-122",
-        "name": "nested_agent",
+        "arguments": "{\"input\":\"check\"}",
+        "call_id": "parent-call",
+        "name": "ask",
         "type": "function_call"
       }
     ],
@@ -152,19 +149,19 @@
           "auto_previous_response_id": false,
           "context": {
             "approvals": {},
-            "context": {},
+            "context": null,
             "context_meta": {
               "omitted": false,
-              "original_type": "mapping",
+              "original_type": "none",
               "requires_deserializer": false,
-              "serialized_via": "mapping"
+              "serialized_via": "none"
             },
             "tool_invocations": {
-              "inner-122": {
-                "approval_scope": "34c160db79d13de48500ea050cdf1b4d2a86f0e1e8cd3cfd92f2b47d13817047",
+              "child-call": {
+                "approval_scope": "411c41cc8748156bed906c7d5d2469fd613437760309aaf6bd8d8a68059e2be2",
                 "completed": false,
                 "executed": false,
-                "fingerprint": "663f05316cebdb0b0dad06d6f5d7575f91725d0bf43b3f01638f0ea7fd3ba8ab",
+                "fingerprint": "d4ccf2fb8332c8c837160bf62c7aded4be94f1340c7aaf9555dd5abaf0dc2af5",
                 "type": "function_call"
               }
             },
@@ -190,7 +187,7 @@
           },
           "conversation_id": null,
           "current_agent": {
-            "name": "compat-nested"
+            "name": "child"
           },
           "current_response_generated_item_ownership": {
             "end": 2,
@@ -204,20 +201,19 @@
               "interruptions": [
                 {
                   "agent": {
-                    "name": "compat-nested"
+                    "name": "child"
                   },
                   "raw_item": {
-                    "arguments": "{\"text\":\"one\"}",
-                    "call_id": "inner-122",
-                    "id": "inner-122",
-                    "name": "needs_ok",
+                    "arguments": "{}",
+                    "call_id": "child-call",
+                    "name": "check",
                     "type": "function_call"
                   },
                   "tool_lookup_key": {
                     "kind": "bare",
-                    "name": "needs_ok"
+                    "name": "check"
                   },
-                  "tool_name": "needs_ok",
+                  "tool_name": "check",
                   "tool_origin": {
                     "type": "function"
                   },
@@ -234,17 +230,16 @@
           "generated_items": [
             {
               "agent": {
-                "name": "compat-nested"
+                "name": "child"
               },
               "description": "",
               "raw_item": {
-                "arguments": "{\"text\":\"one\"}",
-                "call_id": "inner-122",
-                "id": "inner-122",
-                "name": "needs_ok",
+                "arguments": "{}",
+                "call_id": "child-call",
+                "name": "check",
                 "type": "function_call"
               },
-              "tool_name": "needs_ok",
+              "tool_name": "check",
               "tool_origin": {
                 "type": "function"
               },
@@ -252,20 +247,19 @@
             },
             {
               "agent": {
-                "name": "compat-nested"
+                "name": "child"
               },
               "raw_item": {
-                "arguments": "{\"text\":\"one\"}",
-                "call_id": "inner-122",
-                "id": "inner-122",
-                "name": "needs_ok",
+                "arguments": "{}",
+                "call_id": "child-call",
+                "name": "check",
                 "type": "function_call"
               },
               "tool_lookup_key": {
                 "kind": "bare",
-                "name": "needs_ok"
+                "name": "check"
               },
-              "tool_name": "needs_ok",
+              "tool_name": "check",
               "tool_origin": {
                 "type": "function"
               },
@@ -281,10 +275,9 @@
           "last_model_response": {
             "output": [
               {
-                "arguments": "{\"text\":\"one\"}",
-                "call_id": "inner-122",
-                "id": "inner-122",
-                "name": "needs_ok",
+                "arguments": "{}",
+                "call_id": "child-call",
+                "name": "check",
                 "type": "function_call"
               }
             ],
@@ -320,29 +313,21 @@
                   "description": "",
                   "lookupKey": {
                     "kind": "bare",
-                    "name": "needs_ok"
+                    "name": "check"
                   },
-                  "name": "needs_ok",
+                  "name": "check",
                   "paramsJsonSchema": {
                     "additionalProperties": false,
-                    "properties": {
-                      "text": {
-                        "title": "Text",
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "text"
-                    ],
-                    "title": "needs_ok_args",
+                    "properties": {},
+                    "required": [],
+                    "title": "check_args",
                     "type": "object"
                   }
                 },
                 "tool_call": {
-                  "arguments": "{\"text\":\"one\"}",
-                  "call_id": "inner-122",
-                  "id": "inner-122",
-                  "name": "needs_ok",
+                  "arguments": "{}",
+                  "call_id": "child-call",
+                  "name": "check",
                   "type": "function_call"
                 }
               }
@@ -351,20 +336,19 @@
             "interruptions": [
               {
                 "agent": {
-                  "name": "compat-nested"
+                  "name": "child"
                 },
                 "raw_item": {
-                  "arguments": "{\"text\":\"one\"}",
-                  "call_id": "inner-122",
-                  "id": "inner-122",
-                  "name": "needs_ok",
+                  "arguments": "{}",
+                  "call_id": "child-call",
+                  "name": "check",
                   "type": "function_call"
                 },
                 "tool_lookup_key": {
                   "kind": "bare",
-                  "name": "needs_ok"
+                  "name": "check"
                 },
-                "tool_name": "needs_ok",
+                "tool_name": "check",
                 "tool_origin": {
                   "type": "function"
                 },
@@ -377,17 +361,16 @@
             "new_items": [
               {
                 "agent": {
-                  "name": "compat-nested"
+                  "name": "child"
                 },
                 "description": "",
                 "raw_item": {
-                  "arguments": "{\"text\":\"one\"}",
-                  "call_id": "inner-122",
-                  "id": "inner-122",
-                  "name": "needs_ok",
+                  "arguments": "{}",
+                  "call_id": "child-call",
+                  "name": "check",
                   "type": "function_call"
                 },
-                "tool_name": "needs_ok",
+                "tool_name": "check",
                 "tool_origin": {
                   "type": "function"
                 },
@@ -396,7 +379,7 @@
             ],
             "shell_actions": [],
             "tools_used": [
-              "needs_ok"
+              "check"
             ]
           },
           "max_turns": 10,
@@ -404,10 +387,9 @@
             {
               "output": [
                 {
-                  "arguments": "{\"text\":\"one\"}",
-                  "call_id": "inner-122",
-                  "id": "inner-122",
-                  "name": "needs_ok",
+                  "arguments": "{}",
+                  "call_id": "child-call",
+                  "name": "check",
                   "type": "function_call"
                 }
               ],
@@ -436,7 +418,7 @@
           ],
           "nested_history_owned_session_item_refs": [],
           "no_active_agent_run": true,
-          "original_input": "hi",
+          "original_input": "check",
           "output_guardrail_results": [],
           "pending_input": [],
           "previous_response_id": null,
@@ -444,17 +426,16 @@
           "session_items": [
             {
               "agent": {
-                "name": "compat-nested"
+                "name": "child"
               },
               "description": "",
               "raw_item": {
-                "arguments": "{\"text\":\"one\"}",
-                "call_id": "inner-122",
-                "id": "inner-122",
-                "name": "needs_ok",
+                "arguments": "{}",
+                "call_id": "child-call",
+                "name": "check",
                 "type": "function_call"
               },
-              "tool_name": "needs_ok",
+              "tool_name": "check",
               "tool_origin": {
                 "type": "function"
               },
@@ -462,20 +443,19 @@
             },
             {
               "agent": {
-                "name": "compat-nested"
+                "name": "child"
               },
               "raw_item": {
-                "arguments": "{\"text\":\"one\"}",
-                "call_id": "inner-122",
-                "id": "inner-122",
-                "name": "needs_ok",
+                "arguments": "{}",
+                "call_id": "child-call",
+                "name": "check",
                 "type": "function_call"
               },
               "tool_lookup_key": {
                 "kind": "bare",
-                "name": "needs_ok"
+                "name": "check"
               },
-              "tool_name": "needs_ok",
+              "tool_name": "check",
               "tool_origin": {
                 "type": "function"
               },
@@ -485,19 +465,19 @@
           "tool_input_guardrail_results": [],
           "tool_output_guardrail_results": [],
           "tool_use_tracker": {
-            "compat-nested": [
-              "needs_ok"
+            "child": [
+              "check"
             ]
           },
           "trace": null
         },
         "tool": {
-          "description": "Run nested agent",
+          "description": "Check",
           "lookupKey": {
             "kind": "bare",
-            "name": "nested_agent"
+            "name": "ask"
           },
-          "name": "nested_agent",
+          "name": "ask",
           "paramsJsonSchema": {
             "additionalProperties": false,
             "description": "Default input schema for agent-as-tool calls.",
@@ -515,10 +495,9 @@
           }
         },
         "tool_call": {
-          "arguments": "{\"input\":\"hi\"}",
-          "call_id": "outer-122",
-          "id": "outer-122",
-          "name": "nested_agent",
+          "arguments": "{\"input\":\"check\"}",
+          "call_id": "parent-call",
+          "name": "ask",
           "type": "function_call"
         }
       }
@@ -527,20 +506,19 @@
     "interruptions": [
       {
         "agent": {
-          "name": "compat-nested"
+          "name": "child"
         },
         "raw_item": {
-          "arguments": "{\"text\":\"one\"}",
-          "call_id": "inner-122",
-          "id": "inner-122",
-          "name": "needs_ok",
+          "arguments": "{}",
+          "call_id": "child-call",
+          "name": "check",
           "type": "function_call"
         },
         "tool_lookup_key": {
           "kind": "bare",
-          "name": "needs_ok"
+          "name": "check"
         },
-        "tool_name": "needs_ok",
+        "tool_name": "check",
         "tool_origin": {
           "type": "function"
         },
@@ -553,20 +531,19 @@
     "new_items": [
       {
         "agent": {
-          "name": "compat-agent"
+          "name": "nested-approval-parent"
         },
-        "description": "Run nested agent",
+        "description": "Check",
         "raw_item": {
-          "arguments": "{\"input\":\"hi\"}",
-          "call_id": "outer-122",
-          "id": "outer-122",
-          "name": "nested_agent",
+          "arguments": "{\"input\":\"check\"}",
+          "call_id": "parent-call",
+          "name": "ask",
           "type": "function_call"
         },
-        "tool_name": "nested_agent",
+        "tool_name": "ask",
         "tool_origin": {
-          "agent_name": "compat-nested",
-          "agent_tool_name": "nested_agent",
+          "agent_name": "child",
+          "agent_tool_name": "ask",
           "type": "agent_as_tool"
         },
         "type": "tool_call_item"
@@ -574,7 +551,7 @@
     ],
     "shell_actions": [],
     "tools_used": [
-      "nested_agent"
+      "ask"
     ]
   },
   "max_turns": 10,
@@ -582,10 +559,9 @@
     {
       "output": [
         {
-          "arguments": "{\"input\":\"hi\"}",
-          "call_id": "outer-122",
-          "id": "outer-122",
-          "name": "nested_agent",
+          "arguments": "{\"input\":\"check\"}",
+          "call_id": "parent-call",
+          "name": "ask",
           "type": "function_call"
         }
       ],
@@ -622,20 +598,19 @@
   "session_items": [
     {
       "agent": {
-        "name": "compat-agent"
+        "name": "nested-approval-parent"
       },
-      "description": "Run nested agent",
+      "description": "Check",
       "raw_item": {
-        "arguments": "{\"input\":\"hi\"}",
-        "call_id": "outer-122",
-        "id": "outer-122",
-        "name": "nested_agent",
+        "arguments": "{\"input\":\"check\"}",
+        "call_id": "parent-call",
+        "name": "ask",
         "type": "function_call"
       },
-      "tool_name": "nested_agent",
+      "tool_name": "ask",
       "tool_origin": {
-        "agent_name": "compat-nested",
-        "agent_tool_name": "nested_agent",
+        "agent_name": "child",
+        "agent_tool_name": "ask",
         "type": "agent_as_tool"
       },
       "type": "tool_call_item"
@@ -644,8 +619,8 @@
   "tool_input_guardrail_results": [],
   "tool_output_guardrail_results": [],
   "tool_use_tracker": {
-    "compat-agent": [
-      "nested_agent"
+    "nested-approval-parent": [
+      "ask"
     ]
   },
   "trace": null

@@ -99,7 +99,7 @@ class InputGuardrail(Generic[TContext]):
 
     run_in_parallel: bool = True
     """Whether the guardrail runs concurrently with the agent (True, default) or before
-    the agent starts (False).
+    the agent starts (False). Handoff checks always block the destination model.
     """
 
     def get_name(self) -> str:
@@ -255,7 +255,7 @@ def input_guardrail(
         func: The guardrail function to wrap.
         name: Optional name for the guardrail. If not provided, uses the function's name.
         run_in_parallel: Whether to run the guardrail concurrently with the agent (True, default)
-            or before the agent starts (False).
+            or before the agent starts (False). Handoff checks always block the destination model.
     """
 
     def decorator(
