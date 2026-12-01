@@ -6,6 +6,7 @@ mod config;
 mod mcp_results;
 mod native_approval;
 mod operation_tracing;
+mod sandbox;
 mod tool_hooks;
 
 use std::path::PathBuf;

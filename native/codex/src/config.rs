@@ -29,8 +29,12 @@ use codex_protocol::permissions::{
     FileSystemSandboxPolicyContext,
 };
 use codex_protocol::protocol::{SandboxPolicy, TurnEnvironmentRequest};
-use codex_utils_path_uri::{LegacyAppPathString, PathConvention, PathUri, Platform};
+use codex_utils_path_uri::{LegacyAppPathString, PathConvention, PathUri};
 use serde_json::{Value, json};
+
+use crate::sandbox::{Sandbox, requested_cwd};
+#[cfg(test)]
+use crate::sandbox::{resolve_remote_cwd, set_remote_cwd};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -85,7 +89,7 @@ impl ModelCatalogFactory for ChildCatalog {
 }
 
 const INVALID_LOCAL_CWD: &str = "Codex cwd must name an existing directory";
-const INVALID_REMOTE_CWD: &str =
+pub(crate) const INVALID_REMOTE_CWD: &str =
     "Codex cwd must name an existing directory on the remote executor.";
 
 fn config_builder(use_scratch: bool) -> ConfigBuilder {
@@ -964,80 +968,6 @@ pub(crate) fn remote_cwd_path(value: &Value) -> Result<PathBuf> {
     }
 }
 
-// Both the direct sandbox connection and configured Runner environments resolve
-// paths on the executor. Only a directory can become the workspace root.
-async fn remote_directory(
-    fs: &dyn codex_exec_server::ExecutorFileSystem,
-    path: &PathUri,
-) -> Result<PathUri> {
-    let cwd = fs
-        .canonicalize(path, None)
-        .await
-        .map_err(|_| INVALID_REMOTE_CWD)?;
-    if cwd.infer_path_convention() != path.infer_path_convention() {
-        return Err(INVALID_REMOTE_CWD.into());
-    }
-    let metadata = fs
-        .get_metadata(&cwd, Default::default(), None)
-        .await
-        .map_err(|_| INVALID_REMOTE_CWD)?;
-    if !metadata.is_directory {
-        return Err(INVALID_REMOTE_CWD.into());
-    }
-    Ok(cwd)
-}
-
-async fn resolve_remote_cwd(
-    fs: &dyn codex_exec_server::ExecutorFileSystem,
-    (mut path, parts): (PathUri, Vec<&OsStr>),
-) -> Result<PathUri> {
-    for part in parts {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        if part == ".." {
-            path = remote_directory(fs, &path).await?;
-        }
-        path = remote_cwd_component(path, part)?;
-    }
-    remote_directory(fs, &path).await
-}
-
-pub(crate) async fn resolve_remote_environment(
-    environments: &EnvironmentManager,
-    environment_id: &str,
-    anchored: &Path,
-    original: &Path,
-) -> Result<PathUri> {
-    let environment = environments
-        .get_environment(environment_id)
-        .filter(|env| env.is_remote())
-        .ok_or("Missing remote Codex environment.")?;
-    environment
-        .wait_until_ready()
-        .await
-        .map_err(|_| "Unable to connect to the configured Codex environment.")?;
-    let info = environment.info().await.map_err(|_| INVALID_REMOTE_CWD)?;
-    let convention = Platform::from_platform_os(info.platform_os.as_deref())
-        .path_convention()
-        .unwrap_or_else(PathConvention::native);
-    let fs = environment.get_filesystem();
-    resolve_remote_cwd(
-        fs.as_ref(),
-        remote_cwd_parts(convention, anchored, original)?,
-    )
-    .await
-}
-
-fn set_remote_cwd(request: &mut TurnEnvironmentRequest, cwd: PathUri) {
-    for root in &mut request.workspace_roots {
-        if *root == request.cwd {
-            *root = cwd.clone();
-        }
-    }
-    request.cwd = cwd;
-}
-
 pub async fn thread_environments(
     services: &CoreServices,
     config: &Config,
@@ -1071,14 +1001,16 @@ pub async fn thread_environments(
         .map(Path::new)
         .unwrap_or(&services.requested_cwd);
     for request in &mut requests {
-        let cwd = resolve_remote_environment(
-            &environments,
-            &request.environment_id,
-            &services.requested_cwd,
-            original,
-        )
-        .await?;
-        set_remote_cwd(request, cwd);
+        let sandbox = Sandbox {
+            manager: &environments,
+            id: &request.environment_id,
+        };
+        *request = sandbox
+            .connect(
+                async |env| requested_cwd(env, &services.requested_cwd, original).await,
+                Some(request),
+            )
+            .await?;
         if services.config_scratch.is_none() {
             break;
         }
@@ -1087,7 +1019,7 @@ pub async fn thread_environments(
 }
 
 // Stop before the first parent so the executor can resolve any symlink first.
-fn remote_cwd_parts<'a>(
+pub(crate) fn remote_cwd_parts<'a>(
     executor: PathConvention,
     anchored: &'a Path,
     original: &'a Path,
@@ -1157,7 +1089,7 @@ fn foreign_cwd_uri(convention: PathConvention, text: &str) -> Result<PathUri> {
     encode(&format!("/{}", components.join("/")))
 }
 
-fn remote_cwd_component(path: PathUri, part: &OsStr) -> Result<PathUri> {
+pub(crate) fn remote_cwd_component(path: PathUri, part: &OsStr) -> Result<PathUri> {
     let convention = path.infer_path_convention().ok_or(INVALID_REMOTE_CWD)?;
     if part.as_encoded_bytes().contains(&0)
         || (convention == PathConvention::Windows && part.as_encoded_bytes().contains(&b':'))
