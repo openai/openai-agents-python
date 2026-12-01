@@ -2452,6 +2452,38 @@ async def test_provider_preserves_pathlib_components(tmp_path, threads, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.skipif(os.name != "posix", reason="POSIX filesystem byte names")
+async def test_resolved_surrogate_cwd_fails_before_model_request(
+    tmp_path, model_endpoint, monkeypatch
+):
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    name = os.fsdecode(b"workspace-\xff")
+    if not name.endswith("\udcff"):
+        pytest.skip("Filesystem encoding represents byte 0xff directly.")
+    workspace = tmp_path / name
+    workspace.mkdir()
+    port, requests, items = model_endpoint
+    items.append(final_message())
+    provider = codex_fixture(workspace, port, monkeypatch)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    try:
+        with pytest.raises(UnicodeEncodeError) as expected:
+            str(workspace.resolve()).encode("utf-8")
+        with pytest.raises(UnicodeEncodeError) as caught:
+            await Runner.run(
+                Agent(name="test"),
+                "Hello",
+                run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+            )
+        assert caught.value.args == expected.value.args
+        assert requests == []
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX filesystem byte names")
 async def test_provider_keeps_local_workspace_for_non_utf8_alias(tmp_path, threads, monkeypatch):
     queue, opened = threads
