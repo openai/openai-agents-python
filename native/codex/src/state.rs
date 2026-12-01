@@ -197,6 +197,34 @@ pub(crate) struct SavedPrefix {
     fingerprint: [u8; 32],
 }
 
+fn is_agent_instruction(item: &ResponseItem) -> bool {
+    matches!(item, ResponseItem::AgentMessage { .. })
+        || matches!(item, ResponseItem::Message { role, content, .. }
+            if role == "assistant" && InterAgentCommunication::is_message_content(content))
+}
+
+fn is_instruction(message: &ResponseItemEnvelope) -> bool {
+    if message
+        .metadata
+        .as_ref()
+        .is_some_and(|m| m.realtime_session_end_input)
+    {
+        return false;
+    }
+    match &message.item {
+        ResponseItem::Message { role, content, .. } if role == "user" => {
+            // Use Core's parser to exclude contextual user-role fragments.
+            codex_core::parse_turn_item(&message.item).is_some()
+                && !content.iter().any(|part| {
+                    matches!(part, ContentItem::InputText { text }
+                    if text.strip_prefix(codex_core::compact::SUMMARY_PREFIX)
+                        .is_some_and(|rest| rest.starts_with('\n')))
+                })
+        }
+        item => is_agent_instruction(item),
+    }
+}
+
 fn fingerprint(items: &[RolloutItem]) -> NativeResult<[u8; 32]> {
     let mut digest = Sha256::new();
     serde_json::to_writer(&mut digest, items).map_err(|_| invalid())?;
@@ -294,6 +322,10 @@ pub(crate) async fn open(
     let saved = saved.filter(|s| {
         s.matches_policy(policy, settings["_sdk_history_images"] == true)
             && s.matches_model_base(&config, &model)
+            && model.comp_hash.as_deref().is_none_or(|current| {
+                s.previous_comp_hash()
+                    .is_none_or(|previous| previous == current)
+            })
     });
     let saved =
         saved.and_then(|s| s.with_current_context(config.developer_instructions.as_deref()));
@@ -464,6 +496,64 @@ impl Snapshot {
         })
     }
 
+    // A hash change forces native compaction before sampling. Core takes the prior
+    // settings from the last turn with an instruction or a full context baseline,
+    // skipping tool-output-only turns even though they also persist a TurnContext.
+    fn previous_comp_hash(&self) -> Option<&str> {
+        let turns = self
+            .native
+            .history
+            .items
+            .rsplit(|item| matches!(item, RolloutItem::EventMsg(EventMsg::TurnStarted(_))));
+        let mut saw_compaction = false;
+        for turn in turns {
+            let mut context = None;
+            let mut baseline = false;
+            let mut checkpoint = None;
+            for item in turn.iter().rev() {
+                match item {
+                    RolloutItem::TurnContext(ctx) => context = Some(ctx),
+                    RolloutItem::EventMsg(EventMsg::UserMessage(_))
+                    | RolloutItem::InterAgentCommunication(_) => baseline = true,
+                    RolloutItem::WorldState(state) => baseline |= state.full,
+                    RolloutItem::ResponseItem(message) if !baseline => {
+                        baseline = is_instruction(message);
+                    }
+                    // Only the newest complete replacement can bound Core's history.
+                    RolloutItem::Compacted(c) if !saw_compaction => {
+                        saw_compaction = true;
+                        if c.replacement_history.is_some()
+                            && c.window_number.is_some()
+                            && let Some(metadata) = &c.resume_metadata
+                        {
+                            checkpoint = Some(metadata);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // A compaction's companion context supersedes its metadata only on completion.
+            if baseline
+                && let Some(ctx) = context
+                && (checkpoint.is_none()
+                    || turn.iter().any(|item| {
+                        matches!(item, RolloutItem::EventMsg(EventMsg::TurnComplete(_)))
+                    }))
+            {
+                return ctx.comp_hash.as_deref();
+            }
+            if let Some(metadata) = checkpoint {
+                return metadata
+                    .previous_turn_settings
+                    .as_ref()?
+                    .comp_hash
+                    .as_deref();
+            }
+        }
+        None
+    }
+
     // Incremental windows carry their base in history. Core appends changes, so replay
     // the SDK transcript when the retained base is stale or cannot be identified.
     pub(crate) fn matches_model_base(&self, config: &Config, model: &ModelInfo) -> bool {
@@ -587,12 +677,7 @@ impl Snapshot {
         // Pending history can itself contain a new user boundary.
         let mut earlier = pending > 0;
         let mut count = |message: &ResponseItemEnvelope| {
-            if !earlier
-                && (message.item.is_user_message()
-                    || matches!(message.item, ResponseItem::AgentMessage { .. })
-                    || matches!(&message.item, ResponseItem::Message { role, content, .. }
-                    if role == "assistant" && InterAgentCommunication::is_message_content(content)))
-            {
+            if !earlier && (message.item.is_user_message() || is_agent_instruction(&message.item)) {
                 earlier = true;
             } else if earlier
                 && let ResponseItem::Reasoning {

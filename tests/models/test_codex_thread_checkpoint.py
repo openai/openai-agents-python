@@ -18,6 +18,7 @@ from agents.models.codex import CodexProvider
 from agents.result import RunResult, RunResultStreaming
 from tests.memory.test_resumable_session import MemoryStore
 
+from .test_codex_children import catalog as catalog
 from .test_codex_mutable_tool_hooks import (
     audio_model_endpoint as audio_model_endpoint,
     model_endpoint as model_endpoint,
@@ -1254,3 +1255,86 @@ async def test_cold_resume_at_auto_compact_limit(
     assert (session_ids[2] == session_ids[1]) is reuse
     if reuse:
         assert session_ids[3] == session_ids[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize(
+    ("prefix", "restores"),
+    [
+        pytest.param(("a",), [("a", True), (None, True), ("b", False)], id="user"),
+        pytest.param(("a", None), [("b", False)], id="developer-keeps-hash"),
+        pytest.param((None, "b"), [("a", True)], id="developer-keeps-absent"),
+    ],
+)
+async def test_cold_resume_after_catalog_hash_change(
+    tmp_path, monkeypatch, model_endpoint, session_ids, catalog, streamed, prefix, restores
+):
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    port, requests, items = model_endpoint
+    path = tmp_path / "catalog.json"
+    models = json.loads(path.read_text())
+    model = models["models"][0]
+
+    def set_hash(value):
+        if value is None:
+            model.pop("comp_hash", None)
+        else:
+            model["comp_hash"] = value
+        path.write_text(json.dumps(models))
+
+    set_hash(prefix[0])
+    agent = Agent(name="test", model=model["slug"])
+    first = codex_fixture(tmp_path, port, monkeypatch, extra=catalog)
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    sid = session.session_id
+    items.append(final_message())
+    await run(agent, "first", session, tmp_path, False, provider=first)
+    developer = "just another instruction"
+
+    async def resume(prompt):
+        fresh = await ResumableSession.resume(store, sid)
+        provider = CodexProvider(
+            cwd=tmp_path,
+            config_overrides=first._config_overrides,
+            api_key="synthetic-fixture-key",
+        )
+        before = len(requests)
+        items.append(final_message())
+        result = await run(agent, prompt, fresh, tmp_path, streamed, provider=provider)
+        assert result.final_output == "done"
+        assert len(requests) == before + 1 and session_ids[-1]
+        assert store.checkpoint(sid)["status"] == "ready"
+        return [
+            (item["role"], part["text"])
+            for item in requests[-1]["input"]
+            if item.get("type") == "message"
+            for part in item["content"]
+            if item.get("role") in ("user", "assistant")
+            or (item.get("role") == "developer" and part["text"] == developer)
+            if not part["text"].startswith("<environment_context>")
+        ]
+
+    dialogue = [("user", "first"), ("assistant", "done")]
+    if len(prefix) == 2:
+        # A developer-only turn does not replace the previous user turn's settings.
+        set_hash(prefix[1])
+        dialogue.append(("developer", developer))
+        assert await resume([{"role": "developer", "content": developer}]) == dialogue
+        assert session_ids[-1] == session_ids[0]
+        dialogue.append(("assistant", "done"))
+
+    # Reopen the same saved bytes with the same catalog path and model.
+    original = store.records[sid]
+    dialogue.append(("user", "next"))
+    for current, reuse in restores:
+        store.records[sid] = original
+        set_hash(current)
+        assert await resume("next") == dialogue
+        assert (session_ids[-1] == session_ids[0]) is reuse
+
+    assert await resume("again") == [*dialogue, ("assistant", "done"), ("user", "again")]
+    assert session_ids[-1] == session_ids[-2]
