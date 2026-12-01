@@ -14,7 +14,6 @@ use futures::{
 use pyo3::{exceptions::PyOSError, prelude::*};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc, watch};
 
 // The standalone engine inherited its originator at startup. Core may further
@@ -96,7 +95,7 @@ type Done = Shared<BoxFuture<'static, std::result::Result<(), String>>>;
 #[pyclass(frozen, name = "_Transport", module = "agents.models._codex_native")]
 pub(crate) struct Transport {
     tx: mpsc::UnboundedSender<String>,
-    rx: Arc<Mutex<mpsc::Receiver<String>>>,
+    rx: Mutex<mpsc::Receiver<String>>,
     close_tx: watch::Sender<bool>,
     done: Done,
 }
@@ -164,7 +163,7 @@ impl Transport {
         .shared();
         Ok(Self {
             tx,
-            rx: Arc::new(Mutex::new(rx)),
+            rx: Mutex::new(rx),
             close_tx,
             done,
         })
@@ -179,25 +178,23 @@ impl Transport {
             .map_err(|_| PyOSError::new_err("engine disconnected"))
     }
 
-    fn receive<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let rx = self.rx.clone();
-        let done = self.done.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let line = rx.lock().await.recv().await;
+    fn receive_blocking(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        py.detach(|| -> Result<Option<String>, String> {
+            let line = self.rx.blocking_lock().blocking_recv();
             if line.is_none() {
-                done.await.map_err(PyOSError::new_err)?;
+                runtime().block_on(self.done.clone())?;
             }
             Ok(line)
         })
+        .map_err(PyOSError::new_err)
     }
 
-    fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        // Request shutdown before making an awaitable. Cancelling its waiter cannot
-        // cancel the actor or hide its eventual shutdown result from another waiter.
+    fn request_close(&self) {
         self.close_tx.send_replace(true);
-        let done = self.done.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            done.await.map_err(PyOSError::new_err)
-        })
+    }
+
+    fn wait_closed(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| runtime().block_on(self.done.clone()))
+            .map_err(PyOSError::new_err)
     }
 }

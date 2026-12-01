@@ -4,7 +4,8 @@ import asyncio
 import inspect
 import json
 import os
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from ...util._asyncio_tasks import _consume_future_exception
 from .._codex_sandbox import Sandbox
 from .approvals import ApprovalHandler, ApprovalRequest, _approve
 from .environment import (
@@ -43,10 +45,46 @@ if TYPE_CHECKING:
     from .agent import Agent
 
 
-class _Transport(Protocol):
+class _NativeTransport(Protocol):
     def send(self, line: str) -> None: ...
-    def receive(self) -> Awaitable[str | None]: ...
-    def close(self) -> Awaitable[None]: ...
+    def receive_blocking(self) -> str | None: ...
+    def request_close(self) -> None: ...
+    def wait_closed(self) -> None: ...
+
+
+class _Transport:
+    def __init__(self, native: _NativeTransport) -> None:
+        self._native = native
+        # A pending read must leave the application's default executor free for callbacks.
+        self._worker = ThreadPoolExecutor(max_workers=1)
+        self._reader = asyncio.Lock()
+        self._pending: asyncio.Future[str | None] | None = None
+
+    def send(self, line: str) -> None:
+        self._native.send(line)
+
+    async def receive(self) -> str | None:
+        async with self._reader:
+            if self._pending is None:
+                self._pending = asyncio.get_running_loop().run_in_executor(
+                    self._worker, self._native.receive_blocking
+                )
+            # A cancelled waiter leaves the same frame for the next reader.
+            try:
+                await asyncio.wait((self._pending,))
+            except asyncio.CancelledError:
+                self._pending.add_done_callback(_consume_future_exception)
+                raise
+            received, self._pending = self._pending, None
+            return received.result()
+
+    def close(self) -> asyncio.Future[None]:
+        # Wake a blocked read or full output channel before queuing the join behind it.
+        self._native.request_close()
+        return asyncio.get_running_loop().run_in_executor(self._worker, self._native.wait_closed)
+
+    def release(self) -> None:
+        self._worker.shutdown(wait=False)
 
 
 def _executable() -> str:
@@ -179,10 +217,12 @@ class Engine:
         self._busy = True
         try:
             native = import_module("agents.models._codex_native")
-            self._transport = native._Transport(
-                _executable(),
-                os.getenv("OPENAI_API_KEY"),
-                os.getenv("OPENAI_BASE_URL"),
+            self._transport = _Transport(
+                native._Transport(
+                    _executable(),
+                    os.getenv("OPENAI_API_KEY"),
+                    os.getenv("OPENAI_BASE_URL"),
+                )
             )
             self.codex_version = await asyncio.wait_for(_initialize(self._transport), timeout=10)
             return self
@@ -221,6 +261,8 @@ class Engine:
             if closing.done() and not closing.cancelled() and self._closing is closing:
                 self._transport = None
                 self._closing = None
+                # A stream can still read buffered events until we detach this transport.
+                transport.release()
         if cancelled is not None:
             raise cancelled
 

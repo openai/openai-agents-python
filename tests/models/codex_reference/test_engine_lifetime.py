@@ -28,6 +28,59 @@ async def local_engine():
             yield runtime
 
 
+def test_engine_notification_workers_at_interpreter_exit(native_runtime, tmp_path):
+    import subprocess
+    import sys
+
+    result = tmp_path / "workers"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tests.models.codex_reference.test_engine_lifetime import _observe_shutdown; "
+            "_observe_shutdown()",
+            str(result),
+        ],
+        check=True,
+        timeout=30,
+    )
+    assert result.read_text() == ""
+
+
+def _observe_shutdown():
+    import atexit
+    import sys
+    import threading
+
+    # Python joins its executors before running application exit handlers. Observe
+    # both deliveries without delaying a worker or joining it on the caller's behalf.
+    result = Path(sys.argv[1])
+    # Python cannot confirm termination of threads created outside threading.
+    senders: set[tuple[str, threading.Thread]] = set()
+
+    @atexit.register
+    def record():
+        result.write_text(",".join(sorted(phase for phase, thread in senders if thread.is_alive())))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        owner = threading.get_ident()
+        notify = loop.call_soon_threadsafe
+        phase = "handshake"
+
+        def observe(callback, *args, **kwargs):
+            if phase and threading.get_ident() != owner:
+                senders.add((phase, threading.current_thread()))
+            return notify(callback, *args, **kwargs)
+
+        with patch.object(loop, "call_soon_threadsafe", observe):
+            async with Engine():
+                phase = "close"
+            phase = ""
+
+    asyncio.run(run())
+
+
 @pytest.mark.asyncio
 async def test_cancel_open_during_executor_handshake(mock_model):
     # A real socket holds the upgrade until cancellation closes the native connection.
