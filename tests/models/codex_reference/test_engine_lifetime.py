@@ -41,6 +41,7 @@ def test_engine_notification_workers_at_interpreter_exit(native_runtime, tmp_pat
             "_observe_shutdown()",
             str(result),
         ],
+        cwd=Path(__file__).resolve().parents[3],
         check=True,
         timeout=30,
     )
