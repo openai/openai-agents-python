@@ -58,9 +58,20 @@ class Sandbox:
         _validate_url(self.url)
         if not isinstance(self.token, str) or not _BEARER.fullmatch(self.token):
             raise ValueError("Expected a nonempty bearer token.")
+        self._cwd_path()
+
+    def _cwd_path(self) -> PurePosixPath | PureWindowsPath:
+        # Interpret the executor's path without resolving it on the worker.
         path = os.fspath(self.cwd)
-        # Validate the executor's path without resolving it on the worker.
-        if "\x00" in path or not (
-            PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute()
-        ):
+        cwd = PurePosixPath(path) if path.startswith("/") else PureWindowsPath(path)
+        if "\x00" in path or not cwd.is_absolute():
             raise ValueError("Expected an absolute executor directory.")
+        return cwd
+
+    def _params(self) -> dict[str, str]:
+        return {
+            "id": self.id,
+            "url": self.url,
+            "cwd": self._cwd_path().as_uri(),
+            "token": self.token,
+        }

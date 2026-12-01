@@ -13,348 +13,26 @@ use codex_core::config::{
 };
 use codex_core_api::{
     AuthManager, CodexAppsToolsCache, CodexHomeUserInstructionsProvider, EnvironmentManager,
-    ExecServerRuntimeOptions, ExtensionRegistryBuilder, SessionSource, ThreadManager,
-    build_models_manager, init_state_db, local_agent_graph_store_from_state_db,
-    passthrough_image_store, resolve_installation_id, thread_store_from_config,
+    ExecServerRuntimeOptions, ExtensionRegistryBuilder, ModelCatalogFactory, ModelCatalogSettings,
+    ModelsResponse, SessionSource, SharedModelProvider, SharedModelsManager, ThreadManager,
+    ThreadStoreBuilder, build_startup_models, init_state_db, local_agent_graph_store_from_state_db,
+    passthrough_image_store, resolve_installation_id,
 };
 use codex_features::Feature;
-use codex_http_client::{DestinationPolicy, HttpClientFactory, NetworkPolicyController};
+use codex_http_client::{DestinationPolicy, NetworkPolicyController};
 use codex_login::{CodexAuth, ExternalAuth, ExternalAuthFuture, ExternalAuthRefreshContext};
-use codex_models_manager::manager::{
-    ModelsManager, ModelsManagerFuture, RefreshStrategy, SharedModelsManager,
-};
-use codex_models_manager::{CatalogModel, ModelsManagerConfig};
-use codex_protocol::config_types::CollaborationModeMask;
 use codex_protocol::config_types::{ShellEnvironmentPolicyInherit, WebSearchMode};
 use codex_protocol::models::{PermissionProfile, SandboxEnforcement};
 use codex_protocol::openai_models::{InputModality, ModelInfo, WebSearchToolType};
 use codex_protocol::permissions::{
     FileSystemAccessMode, FileSystemSandboxEntry, FileSystemSandboxPolicy,
-    FileSystemSandboxPolicyContext,
+    FileSystemSandboxPolicyContext, compatibility_sandbox_policy_for_permission_profile,
 };
 use codex_protocol::protocol::{SandboxPolicy, TurnEnvironmentRequest};
 use codex_utils_path_uri::{LegacyAppPathString, PathConvention, PathUri, Platform};
 use serde_json::{Value, json};
 
-use codex_core::windows_sandbox::WindowsSandboxLevelExt;
-use codex_core_api::AskForApproval;
-use codex_exec_server::RemoteEnvironmentOptions;
-use codex_protocol::config_types::{ApprovalsReviewer, WindowsSandboxLevel};
-use codex_protocol::hooks::HookEventsToml;
-use codex_protocol::models::PermissionProfileSnapshot;
-use codex_protocol::protocol::{EnvironmentConfig, EnvironmentConfigState};
-use serde::Deserialize;
-
-type Result<T, E = String> = std::result::Result<T, E>;
-
-// Settings stay with the dedicated host. In particular, executor connection details
-// never become CLI overrides, environment variables, or thread configuration.
-#[derive(Deserialize, PartialEq)]
-struct LiveSettings {
-    approval_policy: Option<AskForApproval>,
-    #[serde(default)]
-    guardian: bool,
-    subagents: Option<bool>,
-    #[serde(default)]
-    hooks: HookEventsToml,
-    #[serde(default)]
-    environment: LiveEnvironment,
-}
-
-#[derive(Default, Deserialize, PartialEq)]
-#[serde(untagged, deny_unknown_fields)]
-enum LiveEnvironment {
-    #[default]
-    #[serde(skip)]
-    Configured,
-    Empty,
-    Local {
-        workspace: PathBuf,
-    },
-    Remote {
-        sandbox: RemoteExecutor,
-    },
-}
-
-#[derive(Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct RemoteExecutor {
-    id: String,
-    url: String,
-    cwd: String,
-    token: String,
-}
-
-const INVALID_LIVE: &str = "Invalid private Codex session settings.";
-impl LiveSettings {
-    fn parse(attempt: &Value) -> Result<Option<Self>> {
-        let Some(value) = attempt.get("_live_session") else {
-            return Ok(None);
-        };
-        let live: Self = serde_json::from_value(value.clone()).map_err(|_| INVALID_LIVE)?;
-        if matches!(live.environment, LiveEnvironment::Empty) && !live.hooks.is_empty() {
-            return Err("Codex command hooks require an executor.".into());
-        }
-        Ok(Some(live))
-    }
-
-    fn apply_overrides(&self, overrides: &mut Vec<(String, toml::Value)>) -> Result<()> {
-        // Omission follows the current model and the host's collaboration limits.
-        if let Some(enabled) = self.subagents {
-            override_value(overrides, "agents.enabled", json!(enabled))?;
-        }
-        let explicit = self.subagents == Some(true);
-        for (key, value) in [
-            ("features.multi_agent", false),
-            ("features.multi_agent_v2.enabled", explicit),
-            ("features.guardian_approval", self.guardian),
-            ("allow_login_shell", false),
-        ] {
-            override_value(overrides, key, json!(value))?;
-        }
-        if !self.hooks.is_empty() {
-            override_value(overrides, "features.hooks", json!(true))?;
-        }
-        if let Some(policy) = &self.approval_policy {
-            override_value(
-                overrides,
-                "features.request_permissions_tool",
-                json!(!matches!(policy, AskForApproval::Never)),
-            )?;
-        }
-        override_value(
-            overrides,
-            "approvals_reviewer",
-            json!(if self.guardian {
-                ApprovalsReviewer::AutoReview
-            } else {
-                ApprovalsReviewer::User
-            }),
-        )?;
-        Ok(())
-    }
-
-    fn validate(&self, config: &Config) -> Result<()> {
-        let collab = config.features.enabled(Feature::MultiAgentV2);
-        if collab != (self.subagents == Some(true))
-            || self
-                .subagents
-                .is_some_and(|enabled| config.agents_enabled != enabled)
-            || (!self.hooks.is_empty()
-                && (!config.features.enabled(Feature::CodexHooks)
-                    || config
-                        .config_layer_stack
-                        .requirements()
-                        .allow_managed_hooks_only
-                        .as_ref()
-                        .is_some_and(|r| r.value)))
-            || (self.guardian
-                && (config.approvals_reviewer != ApprovalsReviewer::AutoReview
-                    || !config.features.enabled(Feature::GuardianApproval)))
-            || self
-                .approval_policy
-                .as_ref()
-                .is_some_and(|p| config.permissions.approval_policy.get() != p)
-        {
-            return Err("Codex policy did not allow the requested session configuration.".into());
-        }
-        Ok(())
-    }
-}
-
-async fn live_manager(
-    selection: &LiveEnvironment,
-    config: &Config,
-    paths: ExecServerRuntimeOptions,
-) -> Result<EnvironmentManager> {
-    match selection {
-        LiveEnvironment::Configured => Err(INVALID_LIVE.into()),
-        LiveEnvironment::Empty => Ok(EnvironmentManager::without_environments(
-            config.http_client_factory(),
-        )),
-        LiveEnvironment::Local { .. } => {
-            // Select only the local executor even if the user's normal default is remote.
-            // Keep the selection separate from the real home used for policy and auth.
-            let dir = tempfile::tempdir().map_err(|_| INVALID_LIVE)?;
-            std::fs::write(
-                dir.path().join("environments.toml"),
-                "include_local=true\ndefault=\"local\"\n",
-            )
-            .map_err(|_| INVALID_LIVE)?;
-            let prepared = EnvironmentManager::prepare_from_codex_home(dir.path())
-                .await
-                .map_err(|_| INVALID_LIVE)?;
-            if prepared.default_environment_is_remote() {
-                return Err(INVALID_LIVE.into());
-            }
-            let manager = prepared
-                .build(Some(paths), config.http_client_factory())
-                .map_err(|_| INVALID_LIVE)?;
-            if !manager
-                .default_environment()
-                .is_some_and(|e| !e.is_remote())
-            {
-                return Err(INVALID_LIVE.into());
-            }
-            Ok(manager)
-        }
-        LiveEnvironment::Remote { sandbox } => {
-            let manager = EnvironmentManager::without_environments(config.http_client_factory());
-            if sandbox.token.is_empty() || sandbox.id.trim().is_empty() || sandbox.id == "local" {
-                return Err(INVALID_LIVE.into());
-            }
-            manager
-                .upsert_environment_with_options(
-                    sandbox.id.clone(),
-                    RemoteEnvironmentOptions {
-                        exec_server_url: sandbox.url.clone(),
-                        connect_timeout: None,
-                        http_headers: [(
-                            "Authorization".into(),
-                            format!("Bearer {}", sandbox.token),
-                        )]
-                        .into(),
-                    },
-                    Default::default(),
-                )
-                .map_err(|_| "Unable to configure the private Codex executor.")?;
-            Ok(manager)
-        }
-    }
-}
-
-fn attach_live_hooks(
-    config: &Config,
-    request: &mut TurnEnvironmentRequest,
-    hooks: &HookEventsToml,
-) -> Result<()> {
-    match &mut request.config {
-        EnvironmentConfigState::Ready(effective) => {
-            for ((event, destination), (source, groups)) in effective
-                .environment_hooks
-                .matcher_groups_mut()
-                .into_iter()
-                .zip(hooks.clone().into_matcher_groups())
-            {
-                if event != source {
-                    return Err(INVALID_LIVE.into());
-                }
-                destination.extend(groups);
-            }
-            return Ok(());
-        }
-        EnvironmentConfigState::FromThread => {}
-        _ => return Err("Codex executor configuration is not ready.".into()),
-    }
-    let permission_profile = match config.permissions.active_permission_profile() {
-        Some(active) => PermissionProfileSnapshot::active_with_profile_workspace_roots(
-            config.permissions.permission_profile().clone(),
-            active,
-            config.permissions.profile_workspace_roots().to_vec(),
-        ),
-        None => PermissionProfileSnapshot::legacy(config.permissions.permission_profile().clone()),
-    };
-    request.config = EnvironmentConfigState::Ready(EnvironmentConfig {
-        environment_hooks: hooks.clone(),
-        allow_login_shell: config.permissions.allow_login_shell,
-        workspace_roots: request.workspace_roots.clone(),
-        permission_profile,
-        shell_environment_policy: config.permissions.shell_environment_policy.clone(),
-        windows_sandbox_level: WindowsSandboxLevel::from_config(config),
-        windows_sandbox_type: config.windows_sandbox_type_from_config(),
-        use_legacy_landlock: config.features.enabled(Feature::UseLegacyLandlock),
-        exec_policy: None,
-        mcp_policy: None,
-        network_policy: None,
-        selected_capability_roots: Vec::new(),
-    });
-    Ok(())
-}
-
-async fn live_environments(
-    services: &CoreServices,
-    config: &Config,
-    attempt: &Value,
-    live: &LiveSettings,
-) -> Result<Option<Vec<TurnEnvironmentRequest>>, crate::StartError> {
-    let mut requests = match &live.environment {
-        LiveEnvironment::Configured => {
-            let configured = configured_environments(services, config, attempt).await?;
-            if live.hooks.is_empty() {
-                return Ok(configured);
-            }
-            configured.unwrap_or_else(|| {
-                services
-                    .manager
-                    .default_environment_requests(&config.cwd, &config.workspace_roots)
-            })
-        }
-        LiveEnvironment::Empty => Vec::new(),
-        LiveEnvironment::Local { .. } => {
-            let cwd = PathUri::from_abs_path(&config.cwd);
-            vec![TurnEnvironmentRequest {
-                environment_id: services
-                    .environments
-                    .default_environment_id()
-                    .ok_or(INVALID_LIVE)?
-                    .to_owned(),
-                workspace_roots: vec![cwd.clone()],
-                cwd,
-                config: EnvironmentConfigState::FromThread,
-            }]
-        }
-        LiveEnvironment::Remote { sandbox } => {
-            use crate::StartError::SandboxUnavailable;
-
-            let remote = services
-                .environments
-                .get_environment(&sandbox.id)
-                .ok_or(SandboxUnavailable)?;
-            remote
-                .wait_until_ready()
-                .await
-                .map_err(|_| SandboxUnavailable)?;
-            let fs = remote.get_filesystem();
-            let cwd = if sandbox.cwd.starts_with("file:") {
-                let path = PathUri::parse(&sandbox.cwd).map_err(|_| SandboxUnavailable)?;
-                remote_directory(fs.as_ref(), &path)
-                    .await
-                    .map_err(|_| SandboxUnavailable)?
-            } else {
-                let info = remote.info().await.map_err(|_| SandboxUnavailable)?;
-                let convention = Platform::from_platform_os(info.platform_os.as_deref())
-                    .path_convention()
-                    .unwrap_or_else(PathConvention::native);
-                let path = Path::new(&sandbox.cwd);
-                let (prefix, tail) = remote_cwd_parts(convention, &services.requested_cwd, path)
-                    .map_err(|_| SandboxUnavailable)?;
-                let mut req = TurnEnvironmentRequest {
-                    environment_id: sandbox.id.clone(),
-                    workspace_roots: vec![prefix.clone()],
-                    cwd: prefix.clone(),
-                    config: EnvironmentConfigState::FromThread,
-                };
-                resolve_remote_cwd(fs.as_ref(), &mut req, (prefix, tail))
-                    .await
-                    .map_err(|_| SandboxUnavailable)?;
-                req.cwd
-            };
-            vec![TurnEnvironmentRequest {
-                environment_id: sandbox.id.clone(),
-                workspace_roots: vec![cwd.clone()],
-                cwd,
-                config: EnvironmentConfigState::FromThread,
-            }]
-        }
-    };
-    if !live.hooks.is_empty() {
-        let primary = requests
-            .first_mut()
-            .ok_or("Codex command hooks require an executor.")?;
-        attach_live_hooks(config, primary, &live.hooks)?;
-    }
-    Ok(Some(requests))
-}
+type Result<T> = std::result::Result<T, String>;
 
 pub struct CoreServices {
     provider: Arc<ProviderServices>,
@@ -373,19 +51,18 @@ impl std::ops::Deref for CoreServices {
     }
 }
 
-// A provider keeps one serving identity and policy even when thread IDs need separate registries.
+// Snapshot threads need separate registries but share the provider's identity and policy.
 pub struct ProviderServices {
     pub children: Option<Arc<crate::children::Children>>,
     pub config: Config,
     auth: Arc<AuthManager>,
-    models: codex_core_api::SharedModelsManager,
+    catalog: Arc<dyn ModelCatalogFactory>,
     environments: Arc<EnvironmentManager>,
     installation_id: String,
     home: PathBuf,
     cwd: PathBuf,
     requested_cwd: PathBuf,
     config_scratch: Option<tempfile::TempDir>,
-    live: Option<LiveSettings>,
     overrides: Vec<(String, toml::Value)>,
     cloud: CloudConfigBundleLoader,
     network: NetworkPolicyController,
@@ -395,97 +72,17 @@ pub struct ProviderServices {
     helpers: HelperPaths,
 }
 
-impl ProviderServices {
-    fn without_executor(&self) -> bool {
-        if self.children.is_some() {
-            return false;
-        }
-        match self.live.as_ref().map(|live| &live.environment) {
-            Some(LiveEnvironment::Empty) => true,
-            // An explicitly selected remote executor need not be the manager default.
-            Some(LiveEnvironment::Remote { .. } | LiveEnvironment::Local { .. }) => false,
-            Some(LiveEnvironment::Configured) | None => {
-                self.environments.default_environment_id().is_none()
-            }
-        }
-    }
-}
+// A child must not regain an unrestricted catalog when Core refreshes its provider.
+struct ChildCatalog(SharedModelsManager);
 
-// Core selects the edit handler from resolved model metadata, independently of
-// the shell and image feature switches. Keep the live catalog (including origin,
-// discovery, auth and refresh) and remove just this capability at resolution.
-#[derive(Debug)]
-struct WithoutEditor(SharedModelsManager);
-
-impl ModelsManager for WithoutEditor {
-    fn get_model_info<'a>(
-        &'a self,
-        model: &'a str,
-        config: &'a ModelsManagerConfig,
-    ) -> ModelsManagerFuture<'a, ModelInfo> {
-        Box::pin(async move {
-            let mut info = self.0.get_model_info(model, config).await;
-            info.apply_patch_tool_type = None;
-            info
-        })
-    }
-
-    fn for_originator(&self, originator: &str) -> Option<SharedModelsManager> {
-        self.0
-            .for_originator(originator)
-            .map(|inner| Arc::new(Self(inner)) as SharedModelsManager)
-    }
-
-    fn set_api_key_model_discovery_enabled(&self, enabled: bool) {
-        self.0.set_api_key_model_discovery_enabled(enabled);
-    }
-
-    fn model_catalog_with_origins(
+impl ModelCatalogFactory for ChildCatalog {
+    fn build(
         &self,
-        strategy: RefreshStrategy,
-        factory: HttpClientFactory,
-    ) -> ModelsManagerFuture<'_, Vec<CatalogModel>> {
-        self.0.model_catalog_with_origins(strategy, factory)
-    }
-
-    fn get_default_model<'a>(
-        &'a self,
-        model: &'a Option<String>,
-        fallback: bool,
-        strategy: RefreshStrategy,
-        factory: HttpClientFactory,
-    ) -> ModelsManagerFuture<'a, String> {
-        self.0.get_default_model(model, fallback, strategy, factory)
-    }
-
-    fn get_remote_models(&self) -> ModelsManagerFuture<'_, Vec<ModelInfo>> {
-        self.0.get_remote_models()
-    }
-
-    fn try_get_remote_models(
-        &self,
-    ) -> std::result::Result<Vec<ModelInfo>, tokio::sync::TryLockError> {
-        self.0.try_get_remote_models()
-    }
-
-    fn auth_manager(&self) -> Option<&AuthManager> {
-        self.0.auth_manager()
-    }
-
-    fn list_collaboration_modes(&self) -> Vec<CollaborationModeMask> {
-        self.0.list_collaboration_modes()
-    }
-
-    fn refresh_after_auth_change(&self, factory: HttpClientFactory) -> ModelsManagerFuture<'_, ()> {
-        self.0.refresh_after_auth_change(factory)
-    }
-
-    fn refresh_if_new_etag(
-        &self,
-        etag: String,
-        factory: HttpClientFactory,
-    ) -> ModelsManagerFuture<'_, ()> {
-        self.0.refresh_if_new_etag(etag, factory)
+        _: SharedModelProvider,
+        _: Option<ModelsResponse>,
+        _: bool,
+    ) -> SharedModelsManager {
+        self.0.clone()
     }
 }
 
@@ -528,11 +125,8 @@ impl HelperPaths {
         })
     }
 
-    fn overrides(&self, cwd: &Path, live: Option<&LiveSettings>) -> ConfigOverrides {
+    fn overrides(&self, cwd: &Path) -> ConfigOverrides {
         ConfigOverrides {
-            // Core accepts the untrusted policy only as a typed harness choice.
-            // Its normal managed constraints still apply to the resulting policy.
-            approval_policy: live.and_then(|s| s.approval_policy.clone()),
             cwd: Some(cwd.to_path_buf()),
             codex_self_exe: Some(self.executable.clone()),
             codex_linux_sandbox_exe: self.linux_sandbox.clone(),
@@ -744,11 +338,7 @@ fn shared_config_builder(services: &CoreServices) -> ConfigBuilder {
     config_builder(services.config_scratch.is_some())
         .codex_home(services.home.clone())
         .cli_overrides(services.overrides.clone())
-        .harness_overrides(
-            services
-                .helpers
-                .overrides(&services.cwd, services.live.as_ref()),
-        )
+        .harness_overrides(services.helpers.overrides(&services.cwd))
         .cloud_config_bundle(services.cloud.clone())
 }
 
@@ -770,128 +360,6 @@ fn validate_manager_config(services: &CoreServices, config: &Config) -> Result<(
     Ok(())
 }
 
-pub async fn create_manager(
-    provider: Arc<ProviderServices>,
-    capture: bool,
-) -> Result<CoreServices> {
-    let config = &provider.config;
-    let children = &provider.children;
-    let helpers = &provider.helpers;
-    let auth = provider.auth.clone();
-    let models: SharedModelsManager = if provider.without_executor() {
-        Arc::new(WithoutEditor(provider.models.clone()))
-    } else {
-        provider.models.clone()
-    };
-    let environments = provider.environments.clone();
-    let installation_id = provider.installation_id.clone();
-    let snapshot_store =
-        capture.then(|| Arc::new(codex_thread_store::InMemoryThreadStore::default()));
-    let state_db = if children.is_some() || snapshot_store.is_some() || provider.live.is_some() {
-        None
-    } else {
-        init_state_db(config).await
-    };
-    let host = helpers
-        .executable
-        .parent()
-        .ok_or("Codex helper has no parent directory")?
-        .join(if cfg!(windows) {
-            "codex-code-mode-host.exe"
-        } else {
-            "codex-code-mode-host"
-        });
-    let mcp_results = Arc::new(crate::mcp_results::Transform::default());
-    let operations = Arc::new(crate::operation_tracing::Observers::default());
-    let budget = children
-        .as_ref()
-        .map(|profile| profile.budget())
-        .transpose()?;
-    let manager = Arc::new_cyclic(|weak| {
-        let mut extensions = ExtensionRegistryBuilder::<Config>::new();
-        extensions.tool_lifecycle_contributor(mcp_results.clone());
-        extensions.model_request_contributor(mcp_results.clone());
-        extensions.model_request_contributor(operations.clone());
-        extensions.tool_lifecycle_contributor(operations.clone());
-        codex_guardian_v2::install(&mut extensions, auth.clone(), weak.clone());
-        codex_core::install_agent_message_board(&mut extensions, weak.clone());
-        codex_mcp_extension::install(&mut extensions);
-        codex_mcp_extension::install_plugins(&mut extensions, environments.clone());
-        codex_web_search_extension::install(&mut extensions, auth.clone());
-        codex_image_generation_extension::install(
-            &mut extensions,
-            auth.clone(),
-            |config: &Config| Some(config.codex_home.clone()),
-        );
-        let providers = codex_skills_extension::SkillProviders::new()
-            .with_executor_provider(Arc::new(
-                codex_skills_extension::ExecutorSkillProvider::new_with_restriction_product(
-                    environments.clone(),
-                    SessionSource::Exec.restriction_product(),
-                ),
-            ))
-            .with_host_provider(Arc::new(codex_skills_extension::HostSkillProvider::new()));
-        codex_skills_extension::install_with_providers(
-            &mut extensions,
-            providers,
-            |config: &Config| codex_skills_extension::SkillsExtensionConfig {
-                include_instructions: config.include_skill_instructions,
-                catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
-                omit_descriptions: config.features.enabled(Feature::OmitSkillDescriptions),
-                max_context_tokens: config.skill_max_context_tokens,
-                bundled_skills_enabled: config.bundled_skills_enabled(),
-                cloud_skill_enabled: config.cloud_skill_enabled,
-                shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
-            },
-        );
-        // Register last so every emitted item passes the same tree-wide budget.
-        if let Some(budget) = &budget {
-            extensions.model_request_contributor(budget.clone());
-        }
-        let mut manager = ThreadManager::new(
-            config,
-            auth.clone(),
-            models,
-            CodexAppsToolsCache::default(),
-            SessionSource::Exec,
-            environments,
-            Arc::new(extensions.build()),
-            Arc::new(CodexHomeUserInstructionsProvider::new(
-                config.codex_home.clone(),
-            )),
-            None,
-            passthrough_image_store(),
-            if let Some(store) = &snapshot_store {
-                store.clone()
-            } else if children.is_some() || provider.live.is_some() {
-                Arc::new(codex_thread_store::InMemoryThreadStore::default())
-            } else {
-                thread_store_from_config(config, state_db.clone())
-            },
-            local_agent_graph_store_from_state_db(state_db.as_ref()),
-            installation_id,
-            None,
-            None,
-        );
-        if config.features.enabled(Feature::CodeModeHost)
-            || config.code_mode.disable_in_process_fallback
-        {
-            manager = manager.with_code_mode_session_provider(Arc::new(
-                codex_code_mode::ProcessOwnedCodeModeSessionProvider::with_host_program(host),
-            ));
-        }
-        manager
-    });
-    Ok(CoreServices {
-        provider,
-        budget,
-        manager,
-        snapshot_store,
-        operations,
-        mcp_results,
-    })
-}
-
 pub async fn build_services(
     cwd: PathBuf,
     helper_executable: PathBuf,
@@ -901,27 +369,8 @@ pub async fn build_services(
     attempt: &Value,
 ) -> Result<ProviderServices> {
     codex_utils_rustls_provider::ensure_rustls_crypto_provider();
-    let live = LiveSettings::parse(attempt)?;
-    if live.is_some() && (children.is_some() || flag(attempt, "sdk_sandbox")) {
-        return Err(INVALID_LIVE.into());
-    }
-    let selection = live
-        .as_ref()
-        .map(|l| &l.environment)
-        .filter(|e| !matches!(e, LiveEnvironment::Configured));
-    let cwd = match selection {
-        Some(LiveEnvironment::Local { workspace }) => workspace
-            .canonicalize()
-            .ok()
-            .filter(|p| p.is_dir())
-            .ok_or(INVALID_LOCAL_CWD)?,
-        _ => cwd,
-    };
     let requested_cwd = match attempt.get("requested_cwd") {
-        None => match selection {
-            Some(LiveEnvironment::Remote { sandbox }) => PathBuf::from(&sandbox.cwd),
-            _ => cwd.clone(),
-        },
+        None => cwd.clone(),
         Some(Value::String(path)) => PathBuf::from(path),
         #[cfg(unix)]
         Some(bytes @ Value::Array(_)) => {
@@ -940,15 +389,7 @@ pub async fn build_services(
         return Err(INVALID_LOCAL_CWD.into());
     }
     let home = find_codex_home().map_err(|e| e.to_string())?.to_path_buf();
-    let (cwd, config_scratch, prepared) = if matches!(
-        selection,
-        Some(LiveEnvironment::Empty | LiveEnvironment::Remote { .. })
-    ) {
-        let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let local = scratch.path().canonicalize().map_err(|e| e.to_string())?;
-        isolate_scratch_project(&local).map_err(|e| e.to_string())?;
-        (local, Some(scratch), None)
-    } else if let Some(local) = local_cwd {
+    let (cwd, config_scratch, prepared) = if let Some(local) = local_cwd {
         (local, None, None)
     } else {
         // Discover once, without connecting until the effective network policy is known.
@@ -972,8 +413,6 @@ pub async fn build_services(
         if let Some(effort) = attempt.get("reasoning_effort").filter(|v| !v.is_null()) {
             override_value(&mut overrides, "model_reasoning_effort", effort.clone())?;
         }
-    } else if let Some(live) = &live {
-        live.apply_overrides(&mut overrides)?;
     } else {
         // Core's V2 feature takes precedence over agents.enabled. Disable both
         // after caller overrides so no catalog can grant child dispatch.
@@ -1060,19 +499,17 @@ pub async fn build_services(
         home.clone(),
         auth_config.auth_route_config.http_client_factory().clone(),
         bootstrap.config_layer_stack.requirements_toml(),
-    );
+    )
+    .await;
     let mut config = read_config(
         config_builder(config_scratch.is_some())
             .codex_home(home.clone())
             .cli_overrides(overrides.clone())
-            .harness_overrides(helpers.overrides(&cwd, live.as_ref()))
+            .harness_overrides(helpers.overrides(&cwd))
             .cloud_config_bundle(cloud.clone()),
     )
     .await?;
     bind_policy(&mut config, &network);
-    if let Some(live) = &live {
-        live.validate(&config)?;
-    }
     let auth = AuthManager::shared_from_config(&config, true)
         .await
         .map_err(|e| e.to_string())?;
@@ -1082,23 +519,30 @@ pub async fn build_services(
             .await
             .map_err(|e| e.to_string())?;
     }
-    let mut models = build_models_manager(&config, auth.clone());
+    let installation_id = resolve_installation_id(&config.codex_home)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut catalog: Arc<dyn ModelCatalogFactory> =
+        Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf()));
     if let Some(profile) = &children {
         profile.validate(&config)?;
         let name = attempt["model"]
             .as_str()
             .ok_or(crate::children::MODEL_REQUIRED)?;
-        let catalog = models
+        let startup = build_startup_models(&config, auth.clone(), installation_id.clone(), catalog);
+        let raw = startup
+            .models_manager()
             .raw_model_catalog(
                 codex_models_manager::manager::RefreshStrategy::OnlineIfUncached,
                 config.http_client_factory(),
             )
             .await;
-        models = Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+        let models = Arc::new(codex_models_manager::manager::StaticModelsManager::new(
             Some(auth.clone()),
-            crate::children::catalog(catalog, name, &config)?,
+            crate::children::catalog(raw, name, &config)?,
             codex_models_manager::ModelOrigin::ExplicitConfig,
         ));
+        catalog = Arc::new(ChildCatalog(models));
     }
     let paths = ExecServerRuntimeOptions::from_optional_paths(
         config.codex_self_exe.clone(),
@@ -1109,35 +553,28 @@ pub async fn build_services(
     let paths = paths.with_allowed_symlinked_codex_home(
         codex_config::allowed_symlinked_codex_home(&config.config_layer_stack, &config.codex_home),
     );
-    let environments = if let Some(selection) = selection {
-        Arc::new(live_manager(selection, &config, paths).await?)
-    } else {
-        Arc::new(
-            match prepared {
-                Some(prepared) => {
-                    let manager = prepared
-                        .build(Some(paths), config.http_client_factory())
-                        .map_err(|e| e.to_string())?;
-                    if !only_remote_environments(&manager) {
-                        return Err(INVALID_LOCAL_CWD.into());
-                    }
-                    Ok(manager)
+    let environments = Arc::new(
+        match prepared {
+            Some(prepared) => {
+                let manager = prepared
+                    .build(Some(paths), config.http_client_factory())
+                    .map_err(|e| e.to_string())?;
+                if !only_remote_environments(&manager) {
+                    return Err(INVALID_LOCAL_CWD.into());
                 }
-                None => {
-                    EnvironmentManager::from_codex_home(
-                        config.codex_home.clone(),
-                        Some(paths),
-                        config.http_client_factory(),
-                    )
-                    .await
-                }
+                Ok(manager)
             }
-            .map_err(|e| e.to_string())?,
-        )
-    };
-    let installation_id = resolve_installation_id(&config.codex_home)
-        .await
-        .map_err(|e| e.to_string())?;
+            None => {
+                EnvironmentManager::from_codex_home(
+                    config.codex_home.clone(),
+                    Some(paths),
+                    config.http_client_factory(),
+                )
+                .await
+            }
+        }
+        .map_err(|e| e.to_string())?,
+    );
     let policy_source_generation = policy_auth
         .auth_change_state_receiver()
         .borrow()
@@ -1146,14 +583,13 @@ pub async fn build_services(
         children,
         config,
         auth,
-        models,
+        catalog,
         environments,
         installation_id,
         home,
         cwd,
         requested_cwd,
         config_scratch,
-        live,
         overrides,
         cloud,
         network,
@@ -1162,6 +598,138 @@ pub async fn build_services(
         policy_source_generation,
         helpers,
     })
+}
+
+pub async fn create_manager(
+    provider: Arc<ProviderServices>,
+    capture: bool,
+) -> Result<CoreServices> {
+    let config = &provider.config;
+    let children = &provider.children;
+    let helpers = &provider.helpers;
+    let auth = provider.auth.clone();
+    let environments = provider.environments.clone();
+    let startup = build_startup_models(
+        config,
+        auth.clone(),
+        provider.installation_id.clone(),
+        provider.catalog.clone(),
+    );
+    let snapshot_store =
+        capture.then(|| Arc::new(codex_thread_store::InMemoryThreadStore::default()));
+    let state_db = if children.is_some() || snapshot_store.is_some() {
+        None
+    } else {
+        init_state_db(config).await
+    };
+    let host = helpers
+        .executable
+        .parent()
+        .ok_or("Codex helper has no parent directory")?
+        .join(if cfg!(windows) {
+            "codex-code-mode-host.exe"
+        } else {
+            "codex-code-mode-host"
+        });
+    let mcp_results = Arc::new(crate::mcp_results::Transform::default());
+    let operations = Arc::new(crate::operation_tracing::Observers::default());
+    let budget = children
+        .as_ref()
+        .map(|profile| profile.budget())
+        .transpose()?;
+    let manager = Arc::new_cyclic(|weak| {
+        let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+        extensions.tool_lifecycle_contributor(mcp_results.clone());
+        extensions.model_request_contributor(mcp_results.clone());
+        extensions.model_request_contributor(operations.clone());
+        extensions.tool_lifecycle_contributor(operations.clone());
+        codex_guardian_v2::install(&mut extensions, auth.clone(), weak.clone());
+        codex_agent_message_board_host::install_agent_message_board(&mut extensions, weak.clone());
+        codex_mcp_extension::install(&mut extensions);
+        codex_mcp_extension::install_plugins(&mut extensions, environments.clone());
+        codex_web_search_extension::install(&mut extensions, auth.clone());
+        codex_image_generation_extension::install(
+            &mut extensions,
+            auth.clone(),
+            |config: &Config| Some(config.codex_home.clone()),
+        );
+        install_skills(&mut extensions);
+        // Register last so every emitted item passes the same tree-wide budget.
+        if let Some(budget) = &budget {
+            extensions.model_request_contributor(budget.clone());
+        }
+        let mut manager = ThreadManager::new(
+            config,
+            startup,
+            CodexAppsToolsCache::default(),
+            SessionSource::Exec,
+            environments,
+            Arc::new(extensions.build()),
+            Arc::new(CodexHomeUserInstructionsProvider::new(
+                config.codex_home.clone(),
+            )),
+            None,
+            passthrough_image_store(),
+            if let Some(store) = &snapshot_store {
+                store.clone()
+            } else if children.is_some() {
+                Arc::new(codex_thread_store::InMemoryThreadStore::default())
+            } else {
+                let sqlite = config.sqlite_config().clone();
+                ThreadStoreBuilder::from_config(config, state_db.clone())
+                    .with_additional_cleanup(move |ids| {
+                        let sqlite = sqlite.clone();
+                        Box::pin(async move {
+                            codex_agent_message_board_host::delete_agent_message_boards(
+                                &sqlite, &ids,
+                            )
+                            .await
+                        })
+                    })
+                    .build()
+            },
+            local_agent_graph_store_from_state_db(state_db.as_ref()),
+            None,
+            None,
+        );
+        if config.features.enabled(Feature::CodeModeHost)
+            || config.code_mode.disable_in_process_fallback
+        {
+            manager = manager.with_code_mode_session_provider(Arc::new(
+                codex_core::ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(host),
+            ));
+        }
+        manager
+    });
+    Ok(CoreServices {
+        provider,
+        budget,
+        manager,
+        snapshot_store,
+        operations,
+        mcp_results,
+    })
+}
+
+pub(crate) fn install_skills(extensions: &mut ExtensionRegistryBuilder<Config>) {
+    let providers = codex_skills_extension::SkillProviders::new()
+        .with_executor_provider(Arc::new(
+            codex_skills_extension::ExecutorSkillProvider::new_with_restriction_product(
+                SessionSource::Exec.restriction_product(),
+            ),
+        ))
+        .with_host_provider(Arc::new(codex_skills_extension::HostSkillProvider::new()));
+    codex_skills_extension::install_with_providers(extensions, providers, |config: &Config| {
+        codex_skills_extension::SkillsExtensionConfig {
+            include_instructions: config.include_skill_instructions,
+            catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
+            omit_descriptions: config.features.enabled(Feature::OmitSkillDescriptions),
+            max_context_tokens: config.skill_max_context_tokens,
+            bundled_skills_enabled: config.bundled_skills_enabled(),
+            cloud_skill_enabled: config.cloud_skill_enabled,
+            shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
+        }
+    });
 }
 
 fn override_value(
@@ -1193,9 +761,9 @@ fn configure_tools(
     config: &mut Config,
     sdk_sandbox: bool,
     deferred: &[String],
-    disable_workspace_tools: bool,
+    require_sdk_call: bool,
 ) -> Result<()> {
-    if (sdk_sandbox || disable_workspace_tools)
+    if (sdk_sandbox || require_sdk_call)
         && [Feature::ShellTool, Feature::ViewImage]
             .into_iter()
             .any(|feature| config.features.enabled(feature))
@@ -1245,6 +813,13 @@ fn configure_tools(
     Ok(())
 }
 
+fn legacy_sandbox_policy(config: &Config) -> codex_protocol::protocol::SandboxPolicy {
+    compatibility_sandbox_policy_for_permission_profile(
+        &config.permissions.effective_permission_profile(),
+        config.cwd.as_path(),
+    )
+}
+
 fn validate_web_config(config: &Config, web: &Value, model: &ModelInfo) -> Result<()> {
     if model.use_responses_lite {
         return Err(
@@ -1273,7 +848,7 @@ fn validate_web_config(config: &Config, web: &Value, model: &ModelInfo) -> Resul
     }
     if cache_only
         && matches!(
-            config.legacy_sandbox_policy(),
+            legacy_sandbox_policy(config),
             SandboxPolicy::DangerFullAccess
         )
     {
@@ -1385,118 +960,15 @@ fn only_remote_environments(manager: &EnvironmentManager) -> bool {
         })
 }
 
-/// Only private sessions use a closed list. Ordinary threads keep Core's open
-/// registry so user interaction, MCP and extensions follow their normal policy.
-pub fn configure_thread_tools(
-    services: &CoreServices,
-    settings: &Value,
-    options: &mut codex_core_api::StartThreadOptions,
-) -> Result<()> {
-    let Some(live) = &services.live else {
-        return Ok(());
-    };
-    if services.children.is_some() || flag(settings, "sdk_sandbox") {
-        return Ok(());
-    }
-    // Core forwards the parent's dynamic tools only to V2 children. Decide from
-    // this thread's supplied declarations, never from a saved or ambient catalog.
-    let inherit = live.subagents != Some(false)
-        && options.config.agents_enabled
-        && !options.config.multi_agent_v2.disable_native_tools
-        && !options.dynamic_tools.is_empty();
-    options
-        .config
-        .features
-        .set_enabled(Feature::MultiAgentV2DynamicTools, inherit)
-        .map_err(|e| e.to_string())?;
-    if options
-        .config
-        .features
-        .enabled(Feature::MultiAgentV2DynamicTools)
-        != inherit
-    {
-        return Err("Codex policy did not allow the requested session configuration.".into());
-    }
-    let empty = options.environments.as_ref().map_or_else(
-        || services.environments.default_environment_ids().is_empty(),
-        Vec::is_empty,
-    );
-    if empty {
-        // Children inherit resolved features, but not the root's tool policy.
-        // A permission request needs a selected executor just like a workspace call.
-        options
-            .config
-            .features
-            .set_enabled(Feature::RequestPermissionsTool, false)
-            .map_err(|e| e.to_string())?;
-        options
-            .thread_extension_init
-            .insert(conversation_tools(&options.config, &options.dynamic_tools));
-    }
-    Ok(())
-}
-
-fn conversation_tools(
-    config: &Config,
-    tools: &[codex_core_api::DynamicToolSpec],
-) -> codex_extension_api::ToolPolicy {
-    use codex_extension_api::{ToolName, ToolPolicy};
-    use codex_protocol::dynamic_tools::{DynamicToolNamespaceTool, DynamicToolSpec};
-    let mut allowed: Vec<_> = ["web_search", "update_plan", "exec", "wait", "tool_search"]
-        .into_iter()
-        .map(ToolName::plain)
-        .collect();
-    if config.agents_enabled {
-        for name in [
-            "spawn_agent",
-            "wait_agent",
-            "list_agents",
-            "send_message",
-            "followup_task",
-            "interrupt_agent",
-        ] {
-            allowed.push(ToolName::plain(name));
-            if let Some(namespace) = &config.multi_agent_v2.tool_namespace {
-                allowed.push(ToolName::namespaced(namespace, name));
-            }
-        }
-    }
-    for tool in tools {
-        match tool {
-            DynamicToolSpec::Function(f) => allowed.push(ToolName::plain(&f.name)),
-            DynamicToolSpec::Namespace(ns) => {
-                for DynamicToolNamespaceTool::Function(f) in &ns.tools {
-                    allowed.push(ToolName::namespaced(&ns.name, &f.name));
-                }
-            }
-        }
-    }
-    ToolPolicy {
-        allowed_tools: Some(allowed),
-        ..ToolPolicy::default()
-    }
-}
-
 /// Keep Core's configured attachment order and resolve the primary remote cwd on its owner.
 pub async fn thread_environments(
     services: &CoreServices,
     config: &Config,
     attempt: &Value,
-) -> Result<Option<Vec<TurnEnvironmentRequest>>, crate::StartError> {
+) -> Result<Option<Vec<TurnEnvironmentRequest>>> {
     if flag(attempt, "sdk_sandbox") || services.children.is_some() {
         return Ok(Some(Vec::new()));
     }
-    if let Some(live) = &services.live {
-        return live_environments(services, config, attempt, live).await;
-    }
-    Ok(configured_environments(services, config, attempt).await?)
-}
-
-async fn configured_environments(
-    services: &CoreServices,
-    config: &Config,
-    attempt: &Value,
-) -> Result<Option<Vec<TurnEnvironmentRequest>>> {
     let environments = services.manager.environment_manager();
     if !environments
         .default_environment()
@@ -1515,31 +987,49 @@ async fn configured_environments(
     {
         return Err("Missing default Codex environment.".into());
     }
+    let original = attempt
+        .get("original_cwd")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .unwrap_or(&services.requested_cwd);
     for request in &mut requests {
-        let remote = environments
-            .get_environment(&request.environment_id)
-            .filter(|env| env.is_remote())
-            .ok_or("Missing remote Codex environment.")?;
-        remote
-            .wait_until_ready()
-            .await
-            .map_err(|_| "Unable to connect to the configured Codex environment.")?;
-        let info = remote.info().await.map_err(|_| INVALID_REMOTE_CWD)?;
-        let convention = Platform::from_platform_os(info.platform_os.as_deref())
-            .path_convention()
-            .unwrap_or_else(PathConvention::native);
-        let original = attempt
-            .get("original_cwd")
-            .and_then(Value::as_str)
-            .map(Path::new)
-            .unwrap_or(&services.requested_cwd);
-        let parts = remote_cwd_parts(convention, &services.requested_cwd, original)?;
-        resolve_remote_cwd(remote.get_filesystem().as_ref(), request, parts).await?;
+        resolve_remote_environment(
+            &environments,
+            request,
+            Some((&services.requested_cwd, original)),
+        )
+        .await?;
         if services.config_scratch.is_none() {
             break;
         }
     }
     Ok(Some(requests))
+}
+
+/// Resolve the selected directory on its owner. A typed URI needs no host path conversion.
+pub(crate) async fn resolve_remote_environment(
+    environments: &EnvironmentManager,
+    request: &mut TurnEnvironmentRequest,
+    paths: Option<(&Path, &Path)>,
+) -> Result<()> {
+    let remote = environments
+        .get_environment(&request.environment_id)
+        .filter(|env| env.is_remote())
+        .ok_or("Missing remote Codex environment.")?;
+    remote
+        .wait_until_ready()
+        .await
+        .map_err(|_| "Unable to connect to the configured Codex environment.")?;
+    let parts = if let Some((anchored, original)) = paths {
+        let info = remote.info().await.map_err(|_| INVALID_REMOTE_CWD)?;
+        let convention = Platform::from_platform_os(info.platform_os.as_deref())
+            .path_convention()
+            .unwrap_or_else(PathConvention::native);
+        remote_cwd_parts(convention, anchored, original)?
+    } else {
+        (request.cwd.clone(), Vec::new())
+    };
+    resolve_remote_cwd(remote.get_filesystem().as_ref(), request, parts).await
 }
 
 const INVALID_REMOTE_CWD: &str =
@@ -1746,11 +1236,6 @@ async fn resolve_remote_cwd(
 }
 
 pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<Config> {
-    if LiveSettings::parse(attempt)? != services.live
-        || (services.live.is_some() && flag(attempt, "sdk_sandbox"))
-    {
-        return Err("Create a dedicated Codex manager for different session settings.".into());
-    }
     if services.config_scratch.is_some() && flag(attempt, "sdk_sandbox") {
         return Err(INVALID_LOCAL_CWD.into());
     }
@@ -1760,8 +1245,7 @@ pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<
     if deferred.iter().any(|n| n == "functions") {
         return Err("Codex native tool discovery reserves the functions namespace; use another namespace for deferred SDK tools".into());
     }
-    let disable_workspace_tools = flag(attempt, "require_sdk_call") || services.without_executor();
-    if sdk_sandbox || disable_workspace_tools {
+    if sdk_sandbox || flag(attempt, "require_sdk_call") {
         override_value(&mut overrides, "features.shell_tool", json!(false))?;
         override_value(&mut overrides, "features.view_image", json!(false))?;
     }
@@ -1847,9 +1331,7 @@ pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<
     if let Some(hooks) = sdk_hooks {
         crate::tool_hooks::add_overrides(&mut overrides, hooks, &services.helpers.executable)?;
     }
-    let mut typed = services
-        .helpers
-        .overrides(&services.cwd, services.live.as_ref());
+    let mut typed = services.helpers.overrides(&services.cwd);
     typed.model = attempt
         .get("model")
         .and_then(Value::as_str)
@@ -1927,13 +1409,15 @@ pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<
         if config.model.as_deref() != attempt["model"].as_str() {
             return Err("Codex policy changed the native child model.".into());
         }
-    } else if let Some(live) = &services.live {
-        live.validate(&config)?;
-        config.experimental_request_user_input_enabled = false;
     } else if config.agents_enabled || config.features.enabled(Feature::MultiAgentV2) {
         return Err("Codex policy did not disable native children.".into());
     }
-    configure_tools(&mut config, sdk_sandbox, &deferred, disable_workspace_tools)?;
+    configure_tools(
+        &mut config,
+        sdk_sandbox,
+        &deferred,
+        flag(attempt, "require_sdk_call"),
+    )?;
     #[cfg(windows)]
     validate_windows_native_tools(
         &services.manager.environment_manager(),
@@ -1974,172 +1458,6 @@ pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn live_selection_distinguishes_inheritance_from_no_executor() {
-        assert!(LiveSettings::parse(&json!({})).unwrap().is_none());
-        let parse = |settings: Value| {
-            LiveSettings::parse(&json!({"_live_session":settings}))
-                .unwrap()
-                .unwrap()
-        };
-        assert!(matches!(
-            parse(json!({})).environment,
-            LiveEnvironment::Configured
-        ));
-        assert!(matches!(
-            parse(json!({"environment":null})).environment,
-            LiveEnvironment::Empty
-        ));
-        assert!(matches!(
-            parse(json!({"environment":{"workspace":"."}})).environment,
-            LiveEnvironment::Local { .. }
-        ));
-        let remote =
-            json!({"id":"worker","url":"ws://127.0.0.1:1","cwd":"file:///work","token":"fixture"});
-        assert!(matches!(
-            parse(json!({"environment":{"sandbox":remote}})).environment,
-            LiveEnvironment::Remote { .. }
-        ));
-        assert!(
-            LiveSettings::parse(
-                &json!({"_live_session":{"environment":{"workspace":".","sandbox":remote}}})
-            )
-            .is_err()
-        );
-        assert!(
-            LiveSettings::parse(
-                &json!({"_live_session":{"environment":null,"hooks":{"PreToolUse":[{"hooks":[]}]}}})
-            )
-            .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn live_collaboration_and_approvals_use_explicit_settings() {
-        for enabled in [false, true] {
-            let live = LiveSettings::parse(&json!({"_live_session":{"approval_policy":"on-request","guardian":enabled,"subagents":enabled}})).unwrap().unwrap();
-            let mut overrides = Vec::new();
-            live.apply_overrides(&mut overrides).unwrap();
-            let root = tempfile::tempdir().unwrap();
-            let helpers = HelperPaths {
-                executable: std::env::current_exe().unwrap(),
-                linux_sandbox: None,
-            };
-            let config = fixture_builder(root.path(), &[])
-                .harness_overrides(helpers.overrides(root.path(), Some(&live)))
-                .cli_overrides(overrides)
-                .build()
-                .await
-                .unwrap();
-            live.validate(&config).unwrap();
-            assert_eq!(
-                config.approvals_reviewer == ApprovalsReviewer::AutoReview,
-                enabled
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn omitted_live_collaboration_respects_host_limits() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("config.toml"),
-            "[agents]\nenabled=false\n[features.multi_agent_v2]\nenabled=true\nmax_concurrent_threads_per_session=2\ndisable_native_tools=true\n",
-        ).unwrap();
-        let live = LiveSettings::parse(&json!({"_live_session":{}}))
-            .unwrap()
-            .unwrap();
-        let mut overrides = Vec::new();
-        live.apply_overrides(&mut overrides).unwrap();
-        let config = fixture_builder(root.path(), &[])
-            .cli_overrides(overrides)
-            .build()
-            .await
-            .unwrap();
-        live.validate(&config).unwrap();
-        assert!(!config.agents_enabled);
-        assert!(!config.features.enabled(Feature::MultiAgentV2));
-        assert!(!config.features.enabled(Feature::MultiAgentV2DynamicTools));
-        assert!(config.multi_agent_v2.disable_native_tools);
-        assert_eq!(config.multi_agent_v2.max_concurrent_threads_per_session, 2);
-    }
-
-    #[tokio::test]
-    async fn live_untrusted_uses_typed_policy_and_respects_managed_constraints() {
-        let root = tempfile::tempdir().unwrap();
-        let helpers = HelperPaths {
-            executable: std::env::current_exe().unwrap(),
-            linux_sandbox: None,
-        };
-        let live = LiveSettings::parse(&json!({"_live_session":{"approval_policy":"untrusted"}}))
-            .unwrap()
-            .unwrap();
-        let mut overrides = Vec::new();
-        live.apply_overrides(&mut overrides).unwrap();
-        let build = || {
-            fixture_builder(root.path(), &[])
-                .harness_overrides(helpers.overrides(root.path(), Some(&live)))
-                .cli_overrides(overrides.clone())
-        };
-        let config = read_config(build()).await.unwrap();
-        live.validate(&config).unwrap();
-        assert_eq!(
-            config.permissions.approval_policy.get(),
-            &AskForApproval::UnlessTrusted
-        );
-        std::fs::write(
-            root.path().join("requirements.toml"),
-            "allowed_approval_policies = [\"never\"]\n",
-        )
-        .unwrap();
-        assert!(
-            read_config(build())
-                .await
-                .and_then(|cfg| live.validate(&cfg))
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn live_hooks_cannot_acquire_managed_hook_authority() {
-        let live = LiveSettings::parse(&json!({"_live_session":{
-            "hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}
-        }}))
-        .unwrap()
-        .unwrap();
-        let mut overrides = Vec::new();
-        live.apply_overrides(&mut overrides).unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let build = || fixture_builder(root.path(), &[]).cli_overrides(overrides.clone());
-        let config = build().build().await.unwrap();
-        live.validate(&config).unwrap();
-        std::fs::write(
-            root.path().join("requirements.toml"),
-            "allow_managed_hooks_only = true\n",
-        )
-        .unwrap();
-        let managed = build().build().await.unwrap();
-        assert!(live.validate(&managed).is_err());
-    }
-
-    #[tokio::test]
-    async fn conversation_policy_keeps_callable_tools_without_workspace_access() {
-        use codex_extension_api::ToolName;
-        let (_root, config) = fixture_config("", &[]).await;
-        let functions = serde_json::from_value::<Vec<codex_core_api::DynamicToolSpec>>(json!([
-            {"type":"function","name":"record","description":"save","inputSchema":{"type":"object"}},
-            {"type":"namespace","name":"records","description":"records","tools":[
-                {"type":"function","name":"read","description":"read","inputSchema":{"type":"object"}}]}
-        ])).unwrap();
-        let policy = conversation_tools(&config, &functions);
-        assert!(policy.allows(&ToolName::plain("record")));
-        assert!(policy.allows(&ToolName::namespaced("records", "read")));
-        assert!(policy.allows(&ToolName::plain("exec")));
-        assert!(!policy.allows(&ToolName::plain("exec_command")));
-        assert!(!policy.allows(&ToolName::plain("apply_patch")));
-        assert!(!policy.allows(&ToolName::plain("view_image")));
-    }
 
     fn test_model_info(model: &str) -> ModelInfo {
         codex_models_manager::bundled_models_response()
@@ -2243,7 +1561,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            config.legacy_sandbox_policy(),
+            legacy_sandbox_policy(&config),
             SandboxPolicy::WorkspaceWrite { .. }
         ));
         assert_eq!(
@@ -2313,7 +1631,7 @@ mod tests {
             let config = read_config(builder(overrides.clone())).await.unwrap();
             assert_eq!(config.active_project.trust_level, None);
             assert!(matches!(
-                config.legacy_sandbox_policy(),
+                legacy_sandbox_policy(&config),
                 SandboxPolicy::ReadOnly { .. }
             ));
             assert_eq!(
@@ -2331,7 +1649,7 @@ mod tests {
         );
         let config = read_config(builder(overrides)).await.unwrap();
         assert!(matches!(
-            config.legacy_sandbox_policy(),
+            legacy_sandbox_policy(&config),
             SandboxPolicy::WorkspaceWrite { .. }
         ));
         assert_eq!(

@@ -1,7 +1,5 @@
 """The messages, model tool exchanges and sandbox activity produced by a turn."""
 
-from __future__ import annotations
-
 import json
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias
@@ -139,14 +137,14 @@ def _output(value: str | list[dict[str, Any]]) -> str | list[dict[str, Any]]:
     if (
         isinstance(value, list)
         and len(value) == 1
-        and value[0].get("type") in ("input_text", "inputText")
-        and isinstance(text := value[0].get("text"), str)
+        and value[0]["type"] in ("input_text", "inputText")
     ):
+        text: str = value[0]["text"]
         return text
     return value
 
 
-def parse_item(raw: dict[str, Any], success: bool | None = None) -> RunItem:
+def _parse_item(raw: dict[str, Any], success: bool | None = None) -> RunItem:
     common: dict[str, Any] = {"id": raw.get("id"), "raw": raw}
     call_id = raw.get("call_id")
     match raw["type"]:

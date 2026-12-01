@@ -1,32 +1,31 @@
 diff --git a/codex-rs/core/src/client.rs b/codex-rs/core/src/client.rs
-index 2ac9b93..5c71c92 100644
+index 9fa408ad5add4b31c269c66587c439be527275c6..36178542ac8ed4742186975fecedd008a2de610c 100644
 --- a/codex-rs/core/src/client.rs
 +++ b/codex-rs/core/src/client.rs
-@@ -30,6 +30,7 @@ use std::sync::Arc;
+@@ -31,6 +31,7 @@ use std::sync::Arc;
  use std::sync::Mutex as StdMutex;
  use std::sync::OnceLock;
  use std::sync::atomic::AtomicBool;
 +use std::sync::atomic::AtomicU64;
  use std::sync::atomic::Ordering;
-
- #[path = "client_tool_metadata.rs"]
-@@ -2017,7 +2018,7 @@ impl ResponsesHttpExecutor<'_> {
-             let request_session_telemetry =
-                 session_telemetry_for_request(session_telemetry, &request);
-             options.extra_headers.extend(responses_headers);
+ 
+ mod response_delivery;
+@@ -2227,7 +2228,7 @@ impl ResponsesHttpExecutor<'_> {
+                 continue;
+             }
+             self.client.check_generation_start(responses_metadata)?;
 -            let interceptors = crate::model_request::prepare(
 +            let mut interceptors = crate::model_request::prepare(
                  &self.client.request_contributors,
-                 &self.client.state.thread_id.to_string(),
+                 &thread_id,
                  &model_info.slug,
-@@ -2032,14 +2033,23 @@ impl ResponsesHttpExecutor<'_> {
+@@ -2242,12 +2243,15 @@ impl ResponsesHttpExecutor<'_> {
                  }
                  request.input = input;
              }
 +            for interceptor in &mut interceptors {
 +                interceptor.on_request(&request, &request.input, None);
 +            }
-             inference_trace_attempt.record_started(&request);
              let client = ApiResponsesClient::new(
                  transport,
                  client_setup.api_provider,
@@ -34,51 +33,57 @@ index 2ac9b93..5c71c92 100644
              )
 -            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
 +            .with_telemetry(Some(request_telemetry.clone()), Some(sse_telemetry));
-             let stream_result = client.stream_request(request, options).await;
+             options.tool_results = self.client.sampling_result_bodies(
+                 responses_metadata,
+                 result_body_destination.as_ref(),
+@@ -2264,6 +2268,12 @@ impl ResponsesHttpExecutor<'_> {
+                     );
+                 })
+                 .await;
 +            for interceptor in &mut interceptors {
 +                interceptor.on_request_result(
 +                    Some(request_telemetry.http_attempts.load(Ordering::Relaxed)),
 +                    stream_result.as_ref().err(),
 +                );
 +            }
-
+ 
              match stream_result {
                  Ok(stream) => {
-@@ -2315,7 +2325,7 @@ impl ModelClientSession {
-                 client_setup.auth.as_ref(),
-                 &responses_headers,
-             );
+@@ -2588,7 +2598,7 @@ impl ModelClientSession {
+             if !warmup {
+                 self.client.check_generation_start(responses_metadata)?;
+             }
 -            let interceptors = crate::model_request::prepare(
 +            let mut interceptors = crate::model_request::prepare(
                  &self.client.request_contributors,
-                 &self.client.state.thread_id.to_string(),
+                 &thread_id,
                  &model_info.slug,
-@@ -2337,6 +2347,14 @@ impl ModelClientSession {
+@@ -2606,6 +2616,14 @@ impl ModelClientSession {
                  let ResponsesWsRequest::ResponseCreate(payload) = &mut ws_request;
                  payload.input = input;
              }
 +            let ResponsesWsRequest::ResponseCreate(payload) = &ws_request;
 +            for interceptor in &mut interceptors {
 +                interceptor.on_request(
-+                    &request,
++                    request.as_ref(),
 +                    payload.input,
 +                    payload.previous_response_id.as_deref(),
 +                );
 +            }
-             if !previous_response_id_from_untraced_warmup {
-                 inference_trace_attempt.record_started(&ws_request);
-             }
-@@ -2369,6 +2387,9 @@ impl ModelClientSession {
-                     Some(Arc::clone(&self.turn_state)),
+             // A generate=false warmup can send [A]. An inference that reuses it sends
+             // only [B] (or []) with previous_response_id pointing to the warmup.
+             // Replay has no inference row for that ID. Keep the delta as sent and
+@@ -2670,6 +2688,9 @@ impl ModelClientSession {
+                     },
                  )
                  .await;
 +            for interceptor in &mut interceptors {
 +                interceptor.on_request_result(None, stream_result.as_ref().err());
 +            }
              if let Some(original_item_ids) = original_item_ids {
-                 for (item, original_item_id) in request.input.iter_mut().zip(original_item_ids) {
-                     item.set_id(original_item_id);
-@@ -2406,16 +2427,15 @@ impl ModelClientSession {
+                 for (item, original_item_id) in Arc::make_mut(&mut request)
+                     .input
+@@ -2717,16 +2738,15 @@ impl ModelClientSession {
          auth_context: AuthRequestTelemetryContext,
          request_route_telemetry: RequestRouteTelemetry,
          auth_env_telemetry: AuthEnvTelemetry,
@@ -96,17 +101,17 @@ index 2ac9b93..5c71c92 100644
 +        let sse_telemetry: Arc<dyn SseTelemetry> = telemetry.clone();
 +        (telemetry, sse_telemetry)
      }
-
+ 
      /// Builds telemetry for the Responses API WebSocket transport.
-@@ -3115,6 +3135,7 @@ fn api_error_http_status(error: &ApiError) -> Option<u16> {
+@@ -3521,6 +3541,7 @@ fn api_error_http_status(error: &ApiError) -> Option<u16> {
  }
-
+ 
  struct ApiTelemetry {
 +    http_attempts: AtomicU64,
      session_telemetry: SessionTelemetry,
      auth_context: AuthRequestTelemetryContext,
      request_route_telemetry: RequestRouteTelemetry,
-@@ -3129,6 +3150,7 @@ impl ApiTelemetry {
+@@ -3535,6 +3556,7 @@ impl ApiTelemetry {
          auth_env_telemetry: AuthEnvTelemetry,
      ) -> Self {
          Self {
@@ -114,20 +119,20 @@ index 2ac9b93..5c71c92 100644
              session_telemetry,
              auth_context,
              request_route_telemetry,
-@@ -3145,6 +3167,8 @@ impl RequestTelemetry for ApiTelemetry {
+@@ -3551,6 +3573,8 @@ impl RequestTelemetry for ApiTelemetry {
          error: Option<&TransportError>,
          duration: Duration,
      ) {
-+        self.http_attempts
-+            .store(attempt.saturating_add(1), Ordering::Relaxed);
++        // A redirect that drops private tool results starts a new zero-based retry loop.
++        self.http_attempts.fetch_add(1, Ordering::Relaxed);
          let error_message = error.map(telemetry_transport_error_message);
          let status = status.map(|s| s.as_u16());
          let debug = error
 diff --git a/codex-rs/core/src/tools/orchestrator.rs b/codex-rs/core/src/tools/orchestrator.rs
-index a1a88e4..c5f8077 100644
+index 7a606ff394f3fc327f0eefb0d1b39535a6807cd4..0ec012f7d079d73405211e2d67216f55964ce049 100644
 --- a/codex-rs/core/src/tools/orchestrator.rs
 +++ b/codex-rs/core/src/tools/orchestrator.rs
-@@ -102,6 +102,18 @@ impl ToolOrchestrator {
+@@ -103,6 +103,18 @@ impl ToolOrchestrator {
                  .as_ref()
                  .map(ActiveNetworkApproval::execution_proxy),
          };
@@ -147,10 +152,10 @@ index a1a88e4..c5f8077 100644
              .run(req, &attempt_with_network_approval, &attempt_tool_ctx)
              .await;
 diff --git a/codex-rs/ext/extension-api/src/contributors.rs b/codex-rs/ext/extension-api/src/contributors.rs
-index dc95f99..e985a9a 100644
+index 18bdf69bb49c83e1a37e1fc073d399e7dcc035b1..55be79a8c3ee27e554f529d01d9c577654fdd21a 100644
 --- a/codex-rs/ext/extension-api/src/contributors.rs
 +++ b/codex-rs/ext/extension-api/src/contributors.rs
-@@ -413,6 +413,10 @@ pub trait ToolContributor: Send + Sync {
+@@ -448,6 +448,10 @@ pub trait ToolContributor: Send + Sync {
  /// rewriting the invocation. Use `ToolContributor` for owning a tool implementation
  /// and hooks for policy that changes tool payloads.
  pub trait ToolLifecycleContributor: Send + Sync {
@@ -162,27 +167,27 @@ index dc95f99..e985a9a 100644
      /// Excludes nested code-mode calls. Observers must return promptly.
      fn on_tool_dispatch(&self, _input: ToolDispatchInput<'_>) {}
 diff --git a/codex-rs/ext/extension-api/src/lib.rs b/codex-rs/ext/extension-api/src/lib.rs
-index 147b52f..aeb511f 100644
+index 5d87b363e9cf80fdfbe6069318ff454fe8700222..a30f1064425c821a0164b0ff6c59310033685b4a 100644
 --- a/codex-rs/ext/extension-api/src/lib.rs
 +++ b/codex-rs/ext/extension-api/src/lib.rs
-@@ -134,3 +134,4 @@ pub use model_request::ModelResponseError;
+@@ -137,3 +137,4 @@ pub use model_request::ModelResponseError;
  pub use model_request::ModelResponseInterceptor;
  pub use model_request::ModelResponseStream;
  pub use model_request::ResponseEvent;
 +pub use model_request::ResponsesApiRequest;
 diff --git a/codex-rs/ext/extension-api/src/model_request.rs b/codex-rs/ext/extension-api/src/model_request.rs
-index 0f477aa..36ed01d 100644
+index aaf1bbf79b47ad056072756e2486a362e96387d8..1c62adc08d40d541094b969d73d5879ac1867139 100644
 --- a/codex-rs/ext/extension-api/src/model_request.rs
 +++ b/codex-rs/ext/extension-api/src/model_request.rs
-@@ -2,6 +2,7 @@
+@@ -3,6 +3,7 @@ use crate::ExtensionFuture;
  pub use codex_api::ApiError as ModelResponseError;
  pub use codex_api::GuardianAssessment;
  pub use codex_api::ResponseEvent;
 +pub use codex_api::ResponsesApiRequest;
  use futures::stream::BoxStream;
  use std::collections::HashMap;
-
-@@ -39,6 +40,25 @@ pub trait ModelRequestContributor: Send + Sync + std::fmt::Debug {
+ 
+@@ -47,6 +48,25 @@ pub trait ModelRequestContributor: Send + Sync + std::fmt::Debug {
  /// Interceptors compose in registration order; dropping their stream must release unfinished work.
  /// Trusted host implementations must bound any model-visible content they synthesize.
  pub trait ModelResponseInterceptor: Send + Sync {

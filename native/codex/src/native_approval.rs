@@ -16,6 +16,7 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::engine::harness::Session;
 use crate::{NativeResult, approval_files};
 
 struct Pending {
@@ -260,7 +261,7 @@ pub(super) async fn checkpoint(
 }
 
 pub(super) async fn resolve(
-    thread: &CodexThread,
+    session: &Session,
     call: ResponseItem,
     expected: EventMsg,
     checkpoint: Value,
@@ -299,7 +300,7 @@ pub(super) async fn resolve(
         return Err("Invalid saved Codex approval.".into());
     }
     let call_id = id.clone();
-    let mut init = thread.config_snapshot().await.turn_extension_init;
+    let mut init = session.thread.config_snapshot().await.turn_extension_init;
     let checks = Arc::new(Checks::Restore {
         expected: Box::new(expected),
         approved_turn: OnceLock::new(),
@@ -311,10 +312,9 @@ pub(super) async fn resolve(
         hooks,
     });
     let request = WithTurnExtensionData::new(TurnInputRequest::user_input(Vec::new()), init);
-    let StartIfIdleSubmission::Started { turn_id, .. } =
-        Box::pin(thread.start_turn_if_idle(request))
-            .await
-            .map_err(|_| "Could not restore the pending Codex approval.")?
+    let StartIfIdleSubmission::Started { turn_id, .. } = Box::pin(session.start_turn(request))
+        .await
+        .map_err(|_| "Could not restore the pending Codex approval.")?
     else {
         return Err("The Codex thread is busy.".into());
     };
@@ -323,7 +323,7 @@ pub(super) async fn resolve(
     let mut finished = false;
     let mut result = None;
     loop {
-        let event = thread
+        let event = session
             .next_event()
             .await
             .map_err(|_| "The restored Codex turn ended unexpectedly.")?;
@@ -391,7 +391,8 @@ pub(super) async fn resolve(
             }
             _ => continue,
         };
-        thread
+        session
+            .thread
             .submit(decision)
             .await
             .map_err(|_| "Could not submit the saved approval to Codex.")?;

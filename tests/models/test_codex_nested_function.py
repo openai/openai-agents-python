@@ -425,3 +425,54 @@ async def test_provider_close_during_stream_cannot_park_a_late_script(
                     await provider.aclose()
     assert calls == []
     assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_finishing_one_root_keeps_another_roots_held_call(
+    tmp_path, model_endpoint, session_ids, monkeypatch, streamed
+):
+    port, requests, items = model_endpoint
+    entered, release = asyncio.Event(), asyncio.Event()
+    effects = []
+
+    @function_tool
+    async def welcome(name: str) -> str:
+        if name == "first":
+            entered.set()
+            await release.wait()
+        effects.append(name)
+        return f"result-{name}"
+
+    for name in ("first", "second"):
+        call = script()
+        call["input"] = f'text(await tools.welcome({{name:"{name}"}}))'
+        items.append(call)
+    items.extend([final_message(), final_message()])
+    async with aclosing(
+        codex_fixture(tmp_path, port, monkeypatch, extra=["features.code_mode=true"])
+    ) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        agent = Agent(name="test", tools=[welcome])
+        first = asyncio.create_task(run(agent, config, streamed))
+        try:
+            await asyncio.wait_for(entered.wait(), 12)
+            second = await asyncio.wait_for(run(agent, config, streamed), 12)
+            assert second.final_output == "done"
+            assert effects == ["second"]
+            release.set()
+            assert (await asyncio.wait_for(first, 12)).final_output == "done"
+        finally:
+            release.set()
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+    assert effects == ["second", "first"]
+    assert len(requests) == 4
+    assert session_ids[0] != session_ids[1]
+    assert session_ids == [session_ids[0], session_ids[1], session_ids[1], session_ids[0]]
+    for request, own, other in ((requests[2], "second", "first"), (requests[3], "first", "second")):
+        outputs = [i for i in request["input"] if i.get("type") == "custom_tool_call_output"]
+        assert len(outputs) == 1 and outputs[0]["call_id"] == "script"
+        assert f"result-{own}" in str(outputs[0]["output"])
+        assert f"result-{other}" not in str(outputs[0]["output"])

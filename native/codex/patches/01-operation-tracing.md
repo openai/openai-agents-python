@@ -7,7 +7,7 @@ The SDK has been using [three optional Codex callbacks](01-operation-tracing.pat
 | Callback | Observation |
 | --- | --- |
 | `on_request` | Borrowed full request, exact submitted input and previous response ID, including WebSocket deltas |
-| `on_request_result` | Stream setup errors and total HTTP attempts, including the first send. No HTTP count for WebSockets. |
+| `on_request_result` | Stream setup errors and total HTTP attempts, including the first send and any new retry sequence after a redirect. No HTTP count for WebSockets. |
 | `on_tool_execution_start` | A native execution attempt after approval and network admission |
 
 The existing stream interceptor has been reporting completions and later errors. Requests that fail before preparation and WebSocket warmups without a contributor fall outside these callbacks.
@@ -29,7 +29,7 @@ The SDK has been using existing Codex events for model responses, usage, and too
 
 ## Apply and verify
 
-The [wheel build](README.md#test-a-change) has been applying both patches to a temporary copy of the locked Codex source. After installing that wheel in `.venv-wheel`, use the following commands from the SDK root on Linux or macOS.
+The [wheel build](README.md#test-a-change) has been applying all three patches to a temporary copy of the locked Codex source. After installing that wheel in `.venv-wheel`, use the following commands from the SDK root on Linux or macOS.
 
 ```sh
 uv pip install --python .venv-wheel/bin/python "pytest>=9.0.3" pytest-asyncio "opentelemetry-sdk>=1.45.0,<2"

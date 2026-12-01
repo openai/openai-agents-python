@@ -2,52 +2,53 @@
 use std::sync::Arc;
 
 use codex_core::config::Config;
-use codex_core_api::{AbsolutePathBuf, CodexThread, ThreadManager};
+use codex_core_api::{CodexThread, ThreadManager};
 use codex_features::Feature;
-use codex_history::{InitialHistory, ResponseItemEnvelope, ResumedHistory, RolloutItem};
+use codex_history::{InitialHistory, ResponseItemEnvelope, RolloutItem};
 use codex_hooks::{
     HookListOutcome, HooksConfig, hook_states_from_stack, list_hooks, plugin_hook_declarations,
 };
 use codex_protocol::items::{TurnItem, parse_hook_prompt_message};
 use codex_protocol::models::{
-    ContentItem, ContentItemKind, ContentItemMetadata, ContentItemProvenance,
+    ContentItemKind, ContentItemMetadata, ContentItemProvenance,
     InternalChatMessageMetadataPassthrough, ResponseItem, input_text,
 };
 use codex_protocol::openai_models::TruncationPolicyConfig;
-use codex_protocol::protocol::{
-    EventMsg, HookEventName, MultiAgentVersion, SessionMeta, ThreadMemoryMode, TokenUsage,
-    TokenUsageInfo, TurnAbortReason,
-};
-use codex_thread_store::{
-    AppendThreadItemsParams, CreateThreadParams, InMemoryThreadStore, StoredThreadHistory,
-    ThreadPersistenceMetadata, ThreadStore,
-};
+use codex_protocol::protocol::{EventMsg, HookEventName, TokenUsage, TokenUsageInfo};
+use codex_thread_store::{InMemoryThreadStore, StoredThreadHistory};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::{RawValue, to_raw_value};
 use sha2::{Digest, Sha256};
 
 use crate::NativeResult;
+use crate::engine::state::ConversationState;
 
 const VERSION: u32 = 1;
-const LIVE_V1_REVISION: &str = "3d86e43b075adeba2193ec5c22ac92f55afd82e6";
 fn invalid() -> String {
     "Invalid saved Codex thread state.".to_owned()
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct Snapshot {
-    version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     codex_revision: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     truncation_policy: Option<TruncationPolicyConfig>,
     #[serde(flatten)]
-    history: StoredThreadHistory,
+    native: ConversationState,
     #[serde(skip)]
     original: String,
-    #[serde(skip)]
-    live: bool,
+}
+
+// Runner pairs its untagged native prefix with SDK history and the applicable tool output limit.
+#[derive(Deserialize, Serialize)]
+struct Rollout<I> {
+    version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    truncation_policy: Option<TruncationPolicyConfig>,
+    thread_id: codex_protocol::ThreadId,
+    items: I,
 }
 
 // Core reopens the history in its store, so the store must contain the live projection.
@@ -76,15 +77,8 @@ impl SavedPrefix {
         if digest(prefix)? != self.digest {
             return Ok(None);
         }
-        #[derive(Deserialize, Serialize)]
-        struct Rollout {
-            version: u32,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            truncation_policy: Option<TruncationPolicyConfig>,
-            thread_id: codex_protocol::ThreadId,
-            items: Vec<Box<RawValue>>,
-        }
-        let mut saved: Rollout = serde_json::from_str(&self.original).map_err(|_| invalid())?;
+        let mut saved: Rollout<Vec<Box<RawValue>>> =
+            serde_json::from_str(&self.original).map_err(|_| invalid())?;
         if saved.thread_id != current.thread_id {
             return Ok(None);
         }
@@ -152,52 +146,21 @@ pub(crate) async fn allows_snapshot(
 // Remove the payload before forwarding settings to any configuration or tracing code.
 // The null placeholder still selects the private in-memory store for this attempt.
 pub(crate) fn take(settings: &mut Value) -> NativeResult<Option<Snapshot>> {
-    let live = settings.get("_live_session");
-    if live.is_some_and(|value| !value.is_object()) {
-        return Err(invalid());
-    }
-    let live = live.is_some();
-    if live && settings.get("_thread_state").is_none() {
-        settings["_thread_state"] = Value::Null;
-    }
     let Some(value) = settings.get_mut("_thread_state") else {
         return Ok(None);
     };
-    let value = value.take();
-    if value.is_null() {
-        return Ok(None);
-    }
-    let original = match value {
+    let original = match value.take() {
+        Value::Null => return Ok(None),
         Value::String(original) => original,
-        Value::Object(_) if live => serde_json::to_string(&value).map_err(|_| invalid())?,
         _ => return Err(invalid()),
     };
     let mut snapshot: Snapshot = serde_json::from_str(&original).map_err(|_| invalid())?;
-    if live {
-        match snapshot.codex_revision.as_deref() {
-            Some(crate::CODEX_REVISION | LIVE_V1_REVISION) => {}
-            None if snapshot.truncation_policy.is_none() => {
-                // The first v1 writer omitted the field. An explicit null was never a producer.
-                let fields: std::collections::BTreeMap<String, serde::de::IgnoredAny> =
-                    serde_json::from_str(&original).map_err(|_| invalid())?;
-                if fields.contains_key("codex_revision") {
-                    return Err(invalid());
-                }
-            }
-            _ => return Err(invalid()),
-        }
-        snapshot.live_boundary()?;
-        snapshot.rebind_live()?;
-    } else {
-        snapshot.boundary()?;
-        // A live history can contain private context or a prior tool catalog.
-        // The ordinary reader must rebuild from its paired SDK transcript instead.
-        if snapshot.codex_revision.is_some() || snapshot.requires_sdk_replay() {
-            return Ok(None);
-        }
+    snapshot.boundary()?;
+    // A direct engine history can contain private context or an earlier tool catalog.
+    if snapshot.codex_revision.is_some() || snapshot.requires_sdk_replay() {
+        return Ok(None);
     }
     snapshot.original = original;
-    snapshot.live = live;
     Ok(Some(snapshot))
 }
 
@@ -207,35 +170,16 @@ pub(crate) async fn capture(
     prefix: Option<&SavedPrefix>,
     policy: TruncationPolicyConfig,
 ) -> NativeResult<Option<String>> {
-    let mut snapshot = read(thread).await?;
-    snapshot.truncation_policy = Some(policy);
-    snapshot.for_sdk(turn_id, prefix)
-}
-
-async fn read(thread: &CodexThread) -> NativeResult<Snapshot> {
-    thread.flush_rollout().await.map_err(|_| invalid())?;
-    Ok(Snapshot {
-        version: VERSION,
+    let state = ConversationState::capture(thread, Some(turn_id))
+        .await
+        .map_err(|_| invalid())?;
+    Snapshot {
+        native: state,
         codex_revision: None,
-        truncation_policy: None,
-        history: thread.load_history(false).await.map_err(|_| invalid())?,
+        truncation_policy: Some(policy),
         original: String::new(),
-        live: false,
-    })
-}
-
-pub(crate) async fn capture_live(
-    thread: &CodexThread,
-    turn_id: Option<&str>,
-    prefix: Option<&SavedPrefix>,
-) -> NativeResult<Value> {
-    if turn_id.is_none() {
-        thread
-            .checkpoint_preparation()
-            .await
-            .map_err(|_| invalid())?;
     }
-    read(thread).await?.for_live(turn_id, prefix)
+    .for_sdk(turn_id, prefix)
 }
 
 // The SDK reports usage per attempt. Core keeps cumulative counts for the whole thread.
@@ -257,18 +201,14 @@ pub(crate) fn rebase_usage(total: &mut TokenUsage, initial: &TokenUsage) {
 }
 
 impl Snapshot {
-    fn for_live(&self, turn_id: Option<&str>, prefix: Option<&SavedPrefix>) -> NativeResult<Value> {
-        if self.live_boundary()? != turn_id {
-            return Err(invalid());
+    fn rollout(&self) -> Rollout<&[RolloutItem]> {
+        let history = &self.native.history;
+        Rollout {
+            version: VERSION,
+            truncation_policy: self.truncation_policy,
+            thread_id: history.thread_id,
+            items: &history.items,
         }
-        let mut value = if let Some(prefix) = prefix {
-            let saved = prefix.export(&self.history, None)?.ok_or_else(invalid)?;
-            serde_json::from_str(&saved).map_err(|_| invalid())?
-        } else {
-            serde_json::to_value(self).map_err(|_| invalid())?
-        };
-        value["codex_revision"] = Value::String(crate::CODEX_REVISION.to_owned());
-        Ok(value)
     }
 
     fn for_sdk(&self, turn_id: &str, prefix: Option<&SavedPrefix>) -> NativeResult<Option<String>> {
@@ -279,15 +219,17 @@ impl Snapshot {
             return Ok(None);
         }
         if let Some(prefix) = prefix {
-            return prefix.export(&self.history, self.truncation_policy);
+            return prefix.export(&self.native.history, self.truncation_policy);
         }
-        serde_json::to_string(self).map(Some).map_err(|_| invalid())
+        serde_json::to_string(&self.rollout())
+            .map(Some)
+            .map_err(|_| invalid())
     }
 
     // Hook context and MCP metadata can survive in Core but be absent from the SDK
     // transcript. Apply the same rule to old snapshots and newly completed turns.
     fn requires_sdk_replay(&self) -> bool {
-        self.history.items.iter().any(|item| match item {
+        self.native.history.items.iter().any(|item| match item {
             RolloutItem::EventMsg(EventMsg::McpToolCallEnd(_)) => true,
             RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => {
                 matches!(event.item, TurnItem::McpToolCall(_))
@@ -311,7 +253,7 @@ impl Snapshot {
             )
         };
         self.truncation_policy == Some(policy)
-            || !self.history.items.iter().any(|item| match item {
+            || !self.native.history.items.iter().any(|item| match item {
                 RolloutItem::ResponseItem(message) => is_output(message),
                 RolloutItem::Compacted(compacted) => compacted
                     .replacement_history
@@ -323,161 +265,43 @@ impl Snapshot {
 
     // Match the last nonempty count Core uses to seed a resumed thread.
     pub(crate) fn initial_usage(&self) -> Option<TokenUsageInfo> {
-        self.history.items.iter().rev().find_map(|item| match item {
-            RolloutItem::EventMsg(EventMsg::TokenCount(event)) => event.info.clone(),
-            _ => None,
-        })
-    }
-
-    fn header(&self) -> NativeResult<&SessionMeta> {
-        match self.history.items.first() {
-            Some(RolloutItem::SessionMeta(line))
-                if self.version == VERSION && line.meta.id == self.history.thread_id =>
-            {
-                Ok(&line.meta)
-            }
-            _ => Err(invalid()),
-        }
-    }
-
-    fn live_boundary(&self) -> NativeResult<Option<&str>> {
-        self.header()?;
-        if self.history.items.len() == 1 {
-            return Ok(None);
-        }
-        self.boundary().map(Some)
-    }
-
-    // A live snapshot carries conversation history. The opener supplies today's tools,
-    // execution environment and grants, even when its current tool catalog is empty.
-    fn rebind_live(&mut self) -> NativeResult<()> {
-        let [RolloutItem::SessionMeta(line), tail @ ..] = self.history.items.as_mut_slice() else {
-            return Err(invalid());
-        };
-        if line.meta.session_id != line.meta.id.into()
-            || line.meta.source.is_non_root_agent()
-            || !matches!(
-                line.meta.thread_source,
-                None | Some(codex_protocol::protocol::ThreadSource::User)
-            )
-            || line.meta.parent_thread_id.is_some()
-            || tail
-                .iter()
-                .any(|item| matches!(item, RolloutItem::SessionMeta(_)))
-        {
-            return Err(invalid());
-        }
-        line.meta.dynamic_tools = None;
-        line.meta.selected_capability_roots.clear();
-        line.meta.runtime_workspace_roots = None;
-        line.meta.multi_agent_version = None;
-        self.history.items.retain_mut(|item| match item {
-            RolloutItem::DynamicToolsUpdated { .. } => false,
-            RolloutItem::TurnContext(context) => {
-                context.multi_agent_version = None;
-                true
-            }
-            RolloutItem::Compacted(compacted) => {
-                if let Some(metadata) = &mut compacted.resume_metadata {
-                    metadata.dynamic_tools = None;
-                    metadata.multi_agent_version = None;
-                }
-                true
-            }
-            _ => true,
-        });
-        Ok(())
-    }
-
-    // With no recorded version Core treats a resumed root as legacy V1. Use the
-    // opener's model in the active history, keeping the original prefix for export.
-    pub(crate) fn bind_live_model(
-        &mut self,
-        config: &Config,
-        version: Option<MultiAgentVersion>,
-    ) -> NativeResult<()> {
-        // Core already gives these current settings precedence over history.
-        if !config.agents_enabled || config.features.enabled(Feature::MultiAgentV2) {
-            return Ok(());
-        }
-        let Some(RolloutItem::SessionMeta(line)) = self.history.items.first_mut() else {
-            return Err(invalid());
-        };
-        line.meta.multi_agent_version = Some(version.unwrap_or_else(|| {
-            if config.features.enabled(Feature::Collab) {
-                MultiAgentVersion::V1
-            } else {
-                MultiAgentVersion::Disabled
-            }
-        }));
-        Ok(())
+        self.native
+            .history
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                RolloutItem::EventMsg(EventMsg::TokenCount(event)) => event.info.clone(),
+                _ => None,
+            })
     }
 
     fn boundary(&self) -> NativeResult<&str> {
-        self.header()?;
-        for item in self.history.items.iter().rev() {
-            match item {
-                RolloutItem::EventMsg(EventMsg::TurnComplete(event))
-                    if event.error.is_none() && !event.turn_id.is_empty() =>
-                {
-                    return Ok(&event.turn_id);
-                }
-                RolloutItem::EventMsg(EventMsg::TurnAborted(event))
-                    if event.reason == TurnAbortReason::Interrupted && event.error.is_none() =>
-                {
-                    return event
-                        .turn_id
-                        .as_deref()
-                        .filter(|id| !id.is_empty())
-                        .ok_or_else(invalid);
-                }
-                RolloutItem::EventMsg(
-                    EventMsg::TurnStarted(_) | EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_),
-                ) => return Err(invalid()),
-                _ => {}
-            }
-        }
-        Err(invalid())
+        let (_, turn) = self.native.validate().map_err(|_| invalid())?;
+        turn.filter(|id| !id.is_empty()).ok_or_else(invalid)
     }
 
     pub(crate) async fn restore(
-        self,
+        mut self,
         store: &InMemoryThreadStore,
         developer_instructions: Option<&str>,
-        base_instructions: Option<&str>,
     ) -> NativeResult<(InitialHistory, SavedPrefix)> {
-        let params = creation_params(self.header()?)?;
-        let StoredThreadHistory {
-            thread_id,
-            mut items,
-            ..
-        } = self.history;
-        // Keep a live thread's model-visible prefix, including its skill context and
-        // comparison baseline. Core emits changes from the current world on the next turn.
-        // A paired SDK restore instead rebuilds skills from the opener's configuration.
-        let refresh_skills = !self.live;
-        let live_base = self.live.then_some(base_instructions).flatten();
-        // Each compaction replacement is its own replay prefix.
+        let items = &mut self.native.history.items;
         let instructions = developer_instructions.filter(|value| !value.is_empty());
-        // A prepared session has no first turn yet. Core will create its opening context.
-        let mut pending = instructions.filter(|_| items.len() != 1);
+        let mut pending = instructions;
         items.retain_mut(|item| match item {
-            RolloutItem::ResponseItem(message) => {
-                refresh_context(message, &mut pending, refresh_skills, live_base)
-            }
+            RolloutItem::ResponseItem(message) => refresh_context(message, &mut pending),
             RolloutItem::Compacted(compacted) => {
                 if let Some(history) = &mut compacted.replacement_history {
                     let mut replacement = instructions;
-                    history.retain_mut(|message| {
-                        refresh_context(message, &mut replacement, refresh_skills, live_base)
-                    });
+                    history.retain_mut(|message| refresh_context(message, &mut replacement));
                     if let Some(text) = replacement {
                         history.insert(0, developer_message(text));
                     }
                 }
                 true
             }
-            RolloutItem::WorldState(world) if refresh_skills => {
+            RolloutItem::WorldState(world) => {
                 for section in ["skills", "host_skills", "cloud_skills"] {
                     world.state.remove(section);
                 }
@@ -491,34 +315,19 @@ impl Snapshot {
         let prefix = SavedPrefix {
             original: self.original,
             len: items.len(),
-            digest: digest(&items)?,
+            digest: digest(items)?,
         };
-        // Core needs both the creation record for metadata updates and the rollout for replay.
-        // create_thread already writes the header. Append only the remaining records.
-        store.create_thread(params).await.map_err(|_| invalid())?;
-        store
-            .append_items(AppendThreadItemsParams {
-                thread_id,
-                items: items[1..].to_vec(),
-            })
-            .await
-            .map_err(|_| invalid())?;
-        // Keep the original creation record in the store. For this attempt, let Core
-        // select the current configured instructions or the current model's default.
-        for item in &mut items {
+        let mut initial = self.native.restore(store).await.map_err(|_| invalid())?;
+        // Leave the stored creation record intact. The live view uses the current model's base.
+        let InitialHistory::Resumed(history) = &mut initial else {
+            return Err(invalid());
+        };
+        for item in Arc::make_mut(&mut history.history) {
             if let RolloutItem::SessionMeta(line) = item {
                 line.meta.base_instructions = None;
             }
         }
-        Ok((
-            InitialHistory::Resumed(ResumedHistory {
-                conversation_id: thread_id,
-                history: Arc::new(items),
-                history_revision: None,
-                rollout_path: None,
-            }),
-            prefix,
-        ))
+        Ok((initial, prefix))
     }
 }
 
@@ -582,12 +391,7 @@ fn developer_message(text: &str) -> ResponseItemEnvelope {
     .into()
 }
 
-fn refresh_context(
-    message: &mut ResponseItemEnvelope,
-    pending: &mut Option<&str>,
-    refresh_skills: bool,
-    live_base: Option<&str>,
-) -> bool {
+fn refresh_context(message: &mut ResponseItemEnvelope, pending: &mut Option<&str>) -> bool {
     if message
         .metadata
         .as_ref()
@@ -624,20 +428,7 @@ fn refresh_context(
             content[i] = input_text(text);
             continue;
         }
-        // A prior model switch can repeat a superseded agent prompt after the current
-        // base. Only discard Core's own obsolete notice, never a caller's literal text.
-        let stale_switch = live_base.is_some_and(|base| {
-            role == "developer"
-                && matches!(sources[i].provenance, ContentItemProvenance::Harness { hook: false })
-                && meta.content_item_kinds.as_ref().and_then(|k| k.get(i))
-                    .is_some_and(|k| k.as_str() == "model_switch.instructions")
-                && !matches!(&content[i], ContentItem::InputText { text }
-                    if text.split_once("\n\n").and_then(|(_, body)| body.strip_suffix("\n</model_switch>")) == Some(base))
-        });
-        if configured
-            || stale_switch
-            || (refresh_skills && matches!(sources[i].provenance, ContentItemProvenance::Skills))
-        {
+        if configured || matches!(sources[i].provenance, ContentItemProvenance::Skills) {
             content.remove(i);
             sources.remove(i);
             if let Some(kinds) = &mut meta.content_item_kinds
@@ -650,63 +441,13 @@ fn refresh_context(
     !content.is_empty()
 }
 
-fn creation_params(meta: &SessionMeta) -> NativeResult<CreateThreadParams> {
-    let roots = meta
-        .runtime_workspace_roots
-        .as_ref()
-        .map(|roots| {
-            roots
-                .iter()
-                .map(AbsolutePathBuf::from_absolute_path)
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()
-        .map_err(|_| invalid())?;
-    Ok(CreateThreadParams {
-        thread_id: meta.id,
-        session_id: meta.session_id,
-        originator: meta.originator.clone(),
-        source: meta.source.clone(),
-        thread_source: meta.thread_source.clone(),
-        parent_thread_id: meta.parent_thread_id,
-        forked_from_id: meta.forked_from_id,
-        attached_thread: meta.attached_thread,
-        creator_account_id: meta.creator_account_id.clone(),
-        creator_user_id: meta.creator_user_id.clone(),
-        extra_config: None,
-        base_instructions: meta.base_instructions.clone().ok_or_else(invalid)?,
-        dynamic_tools: meta.dynamic_tools.clone().unwrap_or_default(),
-        selected_capability_roots: meta.selected_capability_roots.clone(),
-        multi_agent_version: meta.multi_agent_version,
-        history_mode: meta.history_mode,
-        history_base: meta.history_base,
-        subagent_history_start_ordinal: meta.subagent_history_start_ordinal,
-        initial_window_id: meta
-            .context_window
-            .as_ref()
-            .ok_or_else(invalid)?
-            .window_id
-            .clone(),
-        runtime_workspace_roots: roots,
-        metadata: ThreadPersistenceMetadata {
-            cwd: Some(meta.cwd.clone()),
-            model_provider: meta.model_provider.clone().ok_or_else(invalid)?,
-            memory_mode: if meta.memory_mode.as_deref() == Some("disabled") {
-                ThreadMemoryMode::Disabled
-            } else {
-                ThreadMemoryMode::Enabled
-            },
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codex_protocol::ThreadId;
     use codex_protocol::models::BaseInstructions;
-    use codex_protocol::protocol::{SessionContextWindow, SessionMetaLine};
-    use codex_thread_store::LoadThreadHistoryParams;
+    use codex_protocol::protocol::{SessionContextWindow, SessionMeta, SessionMetaLine};
+    use codex_protocol::{ContextWindowId, ItemIdGenerator, ResponseItemId, ThreadId};
+    use codex_thread_store::{LoadThreadHistoryParams, ThreadStore};
     use serde_json::json;
 
     fn event(value: Value) -> RolloutItem {
@@ -723,193 +464,38 @@ mod tests {
                 text: "fixture".into(),
                 provenance: None,
             }),
-            context_window: Some(SessionContextWindow::new("window".into())),
+            context_window: Some(SessionContextWindow::new(ContextWindowId::new_uuid_v7())),
             ..Default::default()
         };
-        Snapshot {
-            original: String::new(),
-            live: false,
-            codex_revision: None,
+        let rollout = Rollout {
             version: VERSION,
             truncation_policy: None,
-            history: StoredThreadHistory {
-                thread_id: id,
-                items: vec![
-                    RolloutItem::SessionMeta(Box::new(SessionMetaLine { meta, git: None })),
-                    event(json!({"type":"task_complete","turn_id":"finished"})),
-                ],
-                revision: None,
-            },
-        }
+            thread_id: id,
+            items: vec![
+                RolloutItem::SessionMeta(Box::new(SessionMetaLine { meta, git: None })),
+                event(json!({"type":"task_complete","turn_id":"finished"})),
+            ],
+        };
+        serde_json::from_value(serde_json::to_value(rollout).unwrap()).unwrap()
     }
 
     fn decode(snapshot: &Snapshot) -> NativeResult<Option<Snapshot>> {
-        let mut settings = json!({"_thread_state":serde_json::to_string(snapshot).unwrap()});
+        let mut settings =
+            json!({"_thread_state":serde_json::to_string(&snapshot.rollout()).unwrap()});
         let result = take(&mut settings);
         assert!(settings["_thread_state"].is_null());
         result
     }
 
-    fn live_value(snapshot: &Snapshot) -> Value {
-        let mut value = serde_json::to_value(snapshot).unwrap();
-        value["codex_revision"] = json!(crate::CODEX_REVISION);
-        value
-    }
-
-    fn decode_live(value: Value) -> NativeResult<Snapshot> {
-        let mut settings = json!({"_live_session": {}, "_thread_state": value});
-        let state = take(&mut settings);
-        assert!(settings["_thread_state"].is_null());
-        state?.ok_or_else(invalid)
-    }
-
-    #[tokio::test]
-    async fn prepared_live_root_restores_without_manufacturing_a_turn() {
-        let mut state = completed();
-        state.history.items.truncate(1);
-        assert!(decode(&state).is_err());
-        for revision in [crate::CODEX_REVISION, LIVE_V1_REVISION] {
-            let mut value = live_value(&state);
-            value["codex_revision"] = json!(revision);
-            let restored = decode_live(value).unwrap();
-            let store = InMemoryThreadStore::default();
-            let (history, _) = restored
-                .restore(&store, Some("current instructions"), None)
-                .await
-                .unwrap();
-            assert_eq!(history.get_rollout_items().len(), 1);
-            assert!(matches!(
-                history.get_rollout_items()[0],
-                RolloutItem::SessionMeta(_)
-            ));
-        }
-    }
-
     #[test]
-    fn ordinary_reader_uses_paired_replay_for_live_state() {
-        let value = live_value(&completed());
+    fn ordinary_reader_replays_a_tagged_history_and_rejects_a_prepared_root() {
+        let mut value = serde_json::to_value(completed().rollout()).unwrap();
+        value["codex_revision"] = json!(crate::CODEX_REVISION);
         let mut settings = json!({"_thread_state":value.to_string()});
         assert!(take(&mut settings).unwrap().is_none());
-        assert!(settings["_thread_state"].is_null());
-        assert!(decode_live(value).is_ok());
-        assert!(decode(&completed()).unwrap().is_some());
-    }
-
-    #[test]
-    fn live_restore_validates_the_producer_and_settled_root() {
-        let value = live_value(&completed());
-        assert_eq!(
-            decode_live(Value::String(value.to_string()))
-                .unwrap()
-                .live_boundary()
-                .unwrap(),
-            Some("finished")
-        );
-        for (pointer, replacement) in [
-            ("/codex_revision", json!("unknown")),
-            ("/codex_revision", Value::Null),
-            ("/codex_revision", json!("")),
-            ("/version", json!(2)),
-            ("/thread_id", json!(ThreadId::new())),
-            ("/items/0/payload/session_id", json!(ThreadId::new())),
-            ("/items/1", value["items"][0].clone()),
-        ] {
-            let mut bad = value.clone();
-            *bad.pointer_mut(pointer).unwrap() = replacement;
-            assert!(decode_live(bad).is_err(), "accepted {pointer}");
-        }
-        let mut state = completed();
-        state
-            .history
-            .items
-            .push(event(json!({"type":"task_started","turn_id":"unfinished"})));
-        assert!(decode_live(live_value(&state)).is_err());
-        let mut bad = value.clone();
-        bad["items"][0]["payload"]["thread_source"] = json!("subagent");
-        assert!(decode_live(bad).is_err());
-    }
-
-    #[tokio::test]
-    async fn live_restore_leaves_tools_and_workspace_grants_to_the_opener() {
-        use codex_protocol::protocol::MultiAgentVersion;
-        let mut state = completed();
-        let RolloutItem::SessionMeta(line) = &mut state.history.items[0] else {
-            unreachable!()
-        };
-        let tools = serde_json::from_value(json!([{
-            "type":"function", "name":"previous", "description":"old", "inputSchema":{"type":"object"}
-        }])).unwrap();
-        line.meta.dynamic_tools = Some(tools);
-        line.meta.multi_agent_version = Some(MultiAgentVersion::V1);
-        line.meta.runtime_workspace_roots = Some(vec!["/previous".into()]);
-        line.meta.selected_capability_roots = serde_json::from_value(json!([{
-            "id":"previous", "location":{"type":"environment", "environmentId":"local", "path":"/previous"}
-        }])).unwrap();
-        let update = RolloutItem::DynamicToolsUpdated {
-            thread_id: state.history.thread_id,
-            tools: line.meta.dynamic_tools.clone().unwrap(),
-        };
-        state.history.items.insert(1, update);
-        // The original v1 writer had no producer field. Its recorded tool declarations
-        // belong in the archive even when the current session supplies no tools.
-        let mut original = serde_json::to_value(&state).unwrap();
-        original["items"][0]["payload"]["archived_field"] = json!("original value");
-        let restored = decode_live(original.clone()).unwrap();
-        let store = InMemoryThreadStore::default();
-        let (history, prefix) = restored.restore(&store, None, None).await.unwrap();
-        assert!(history.get_dynamic_tools().is_none());
-        assert!(history.get_selected_capability_roots().is_empty());
-        assert!(history.get_multi_agent_version().is_none());
-        assert!(
-            matches!(&history.get_rollout_items()[0], RolloutItem::SessionMeta(line) if line.meta.runtime_workspace_roots.is_none())
-        );
-        assert!(matches!(
-            &history.get_rollout_items()[1],
-            RolloutItem::EventMsg(EventMsg::TurnComplete(_))
-        ));
-
-        let mut current = completed();
-        current.history = store
-            .load_history(LoadThreadHistoryParams {
-                thread_id: state.history.thread_id,
-                include_archived: false,
-            })
-            .await
-            .unwrap();
-        current
-            .history
-            .items
-            .push(event(json!({"type":"task_complete","turn_id":"next"})));
-        let exported = current.for_live(Some("next"), Some(&prefix)).unwrap();
-        assert_eq!(exported["codex_revision"], crate::CODEX_REVISION);
-        let items = original["items"].as_array().unwrap();
-        assert_eq!(&exported["items"].as_array().unwrap()[..items.len()], items);
-        let again = decode_live(exported).unwrap();
-        let (active, _) = again
-            .restore(&InMemoryThreadStore::default(), None, None)
-            .await
-            .unwrap();
-        assert!(active.get_dynamic_tools().is_none());
-        assert!(active.get_selected_capability_roots().is_empty());
-        assert!(active.get_multi_agent_version().is_none());
-        current.history.items.remove(1);
-        assert!(current.for_live(Some("next"), Some(&prefix)).is_err());
-    }
-
-    #[test]
-    fn legacy_live_state_still_requires_a_valid_settled_history() {
-        let mut state = completed();
-        state
-            .history
-            .items
-            .push(event(json!({"type":"task_started","turn_id":"unfinished"})));
-        assert!(decode_live(serde_json::to_value(&state).unwrap()).is_err());
-        state.history.items.pop();
-        state.version += 1;
-        assert!(decode_live(serde_json::to_value(&state).unwrap()).is_err());
-        state.version = VERSION;
-        state.history.thread_id = ThreadId::new();
-        assert!(decode_live(serde_json::to_value(&state).unwrap()).is_err());
+        value["items"].as_array_mut().unwrap().truncate(1);
+        let mut settings = json!({"_thread_state":value.to_string()});
+        assert!(take(&mut settings).is_err());
     }
 
     #[test]
@@ -953,7 +539,7 @@ mod tests {
             ),
             (json!({"type":"task_started","turn_id":"in-progress"}), None),
         ] {
-            state.history.items.push(event(input));
+            state.native.history.items.push(event(input));
             assert_eq!(
                 decode(&state)
                     .ok()
@@ -962,9 +548,9 @@ mod tests {
                     .as_deref(),
                 expected
             );
-            state.history.items.pop();
+            state.native.history.items.pop();
         }
-        state.history.items.pop();
+        state.native.history.items.pop();
         assert!(decode(&state).is_err());
     }
 
@@ -980,7 +566,7 @@ mod tests {
                 "result": {"Ok": {"content": [], "_meta": {"private": true}}}
             }),
             json!({
-                "type": "item_completed", "thread_id": state.history.thread_id, "turn_id": "finished",
+                "type": "item_completed", "thread_id": state.native.history.thread_id, "turn_id": "finished",
                 "item": {
                     "type": "McpToolCall", "id": "call", "server": "local", "tool": "lookup",
                     "arguments": {}, "status": "completed",
@@ -988,11 +574,11 @@ mod tests {
                 }
             }),
         ] {
-            state.history.items.insert(1, event(msg));
+            state.native.history.items.insert(1, event(msg));
             assert!(state.for_sdk("wrong", None).is_err());
             assert!(state.for_sdk("finished", None).unwrap().is_none());
             assert!(decode(&state).unwrap().is_none());
-            state.history.items.remove(1);
+            state.native.history.items.remove(1);
         }
     }
 
@@ -1015,21 +601,21 @@ mod tests {
             ] {
                 let mut state = completed();
                 state
+                    .native
                     .history
                     .items
                     .insert(1, serde_json::from_value(record).unwrap());
                 assert!(state.for_sdk("wrong", None).is_err());
-                assert!(
-                    decode_live(live_value(&state))
-                        .unwrap()
-                        .requires_sdk_replay()
-                );
+                assert!(state.requires_sdk_replay());
                 assert!(state.for_sdk("finished", None).unwrap().is_none());
-                let mut settings = json!({"_thread_state":serde_json::to_string(&state).unwrap()});
+                let mut settings =
+                    json!({"_thread_state":serde_json::to_string(&state.rollout()).unwrap()});
                 assert!(take(&mut settings).unwrap().is_none());
                 assert!(settings["_thread_state"].is_null());
-                state.version += 1;
-                assert!(decode(&state).is_err());
+                let mut broken = serde_json::to_value(state.rollout()).unwrap();
+                broken["version"] = json!(VERSION + 1);
+                let mut settings = json!({"_thread_state":broken.to_string()});
+                assert!(take(&mut settings).is_err());
             }
         }
     }
@@ -1044,11 +630,15 @@ mod tests {
                 "content_item_metadata":[{"provenance":{"type":"tool"}}]
             }
         });
-        let stop = build_hook_prompt_message(&[HookPromptFragment {
-            text: "continue".into(),
-            hook_run_id: "run".into(),
-            metadata: ContentItemMetadata::tool(None),
-        }])
+        let ids: ItemIdGenerator = Arc::new(|kind| ResponseItemId::with_suffix(kind, "fixture"));
+        let stop = build_hook_prompt_message(
+            &[HookPromptFragment {
+                text: "continue".into(),
+                hook_run_id: "run".into(),
+                metadata: ContentItemMetadata::tool(None),
+            }],
+            &ids,
+        )
         .unwrap();
         for message in [additional, serde_json::to_value(stop).unwrap()] {
             for record in [
@@ -1057,6 +647,7 @@ mod tests {
             ] {
                 let mut state = completed();
                 state
+                    .native
                     .history
                     .items
                     .insert(1, serde_json::from_value(record).unwrap());
@@ -1079,6 +670,7 @@ mod tests {
             }
         });
         state
+            .native
             .history
             .items
             .insert(1, serde_json::from_value(record.clone()).unwrap());
@@ -1086,6 +678,7 @@ mod tests {
         record["payload"]["internal_chat_message_metadata_passthrough"]["content_item_metadata"]
             [0]["provenance"]["hook"] = json!(true);
         state
+            .native
             .history
             .items
             .insert(2, serde_json::from_value(record).unwrap());
@@ -1093,7 +686,7 @@ mod tests {
             ("developer", "generic.developer_instructions"),
             ("user", "unknown"),
         ] {
-            state.history.items.insert(1, serde_json::from_value(json!({
+            state.native.history.items.insert(1, serde_json::from_value(json!({
                 "type":"response_item","payload":{
                     "type":"message","role":role,"content":[{"type":"input_text","text":"ordinary tool context"}],
                     "internal_chat_message_metadata_passthrough":{
@@ -1126,12 +719,11 @@ mod tests {
                     "model_context_window": null
                 }
             }));
-            state
-                .history
-                .items
-                .insert(state.history.items.len() - 1, count);
+            let items = &mut state.native.history.items;
+            items.insert(items.len() - 1, count);
         }
         state
+            .native
             .history
             .items
             .push(event(json!({"type":"token_count","info":null})));
@@ -1179,7 +771,7 @@ mod tests {
         let mut state = completed();
         assert!(state.matches_truncation_policy(policy));
         let output = json!({"type":"custom_tool_call_output","call_id":"call","output":"result"});
-        state.history.items.insert(
+        state.native.history.items.insert(
             1,
             serde_json::from_value(json!({
                 "type":"compacted","payload":{"message":"summary","replacement_history":[output]}
@@ -1201,12 +793,13 @@ mod tests {
     #[test]
     fn version_and_session_identity_must_match() {
         let mut state = completed();
-        state.version += 1;
+        let mut broken = serde_json::to_value(state.rollout()).unwrap();
+        broken["version"] = json!(VERSION + 1);
+        let mut settings = json!({"_thread_state":broken.to_string()});
+        assert!(take(&mut settings).is_err());
+        state.native.history.thread_id = ThreadId::new();
         assert!(decode(&state).is_err());
-        state.version = VERSION;
-        state.history.thread_id = ThreadId::new();
-        assert!(decode(&state).is_err());
-        state.history.items.remove(0);
+        state.native.history.items.remove(0);
         assert!(decode(&state).is_err());
     }
 
@@ -1249,31 +842,19 @@ mod tests {
             json!({"type":"compacted","payload":{"message":"summary","replacement_history":[selected,user]}}),
         ];
         state
+            .native
             .history
             .items
             .splice(1..1, records.map(|v| serde_json::from_value(v).unwrap()));
-        // A live session resumes the recorded model prefix. Core compares its saved
-        // world state with the opener's current skills when the next turn begins.
-        let live = decode_live(live_value(&state)).unwrap();
-        let (history, _) = live
-            .restore(&InMemoryThreadStore::default(), None, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(&history.get_rollout_items()[1..]).unwrap(),
-            serde_json::to_value(&state.history.items[1..]).unwrap()
-        );
-
         // Core intentionally skips this host-only field when it reads history.
         // It must remain in the archived record without becoming live tool authority.
-        let mut original = serde_json::to_value(&state).unwrap();
+        let mut original = serde_json::to_value(state.rollout()).unwrap();
         original["items"][1]["payload"]["internal_chat_message_metadata_passthrough"]["cell_id"] =
             json!("archived-cell");
         let mut settings = json!({"_thread_state": original.to_string()});
         let state = take(&mut settings).unwrap().unwrap();
         let store = InMemoryThreadStore::default();
-        let (InitialHistory::Resumed(resumed), prefix) =
-            state.restore(&store, None, None).await.unwrap()
+        let (InitialHistory::Resumed(resumed), prefix) = state.restore(&store, None).await.unwrap()
         else {
             panic!("expected resumed history")
         };
@@ -1343,7 +924,7 @@ mod tests {
                 ]
             }
         });
-        state.history.items.insert(
+        state.native.history.items.insert(
             1,
             serde_json::from_value(json!({
                 "type":"compacted","payload":{"message":"summary","replacement_history":[message]}
@@ -1353,7 +934,7 @@ mod tests {
         let state = decode(&state).unwrap().unwrap();
         let store = InMemoryThreadStore::default();
         let (InitialHistory::Resumed(resumed), _) =
-            state.restore(&store, Some("current"), None).await.unwrap()
+            state.restore(&store, Some("current")).await.unwrap()
         else {
             panic!("expected resumed history")
         };
@@ -1375,10 +956,9 @@ mod tests {
     #[tokio::test]
     async fn restore_seeds_one_header_and_preserves_order_in_a_fresh_store() {
         let state = decode(&completed()).unwrap().unwrap();
-        let id = state.history.thread_id;
+        let id = state.native.history.thread_id;
         let store = InMemoryThreadStore::default();
-        let (InitialHistory::Resumed(resumed), _) =
-            state.restore(&store, None, None).await.unwrap()
+        let (InitialHistory::Resumed(resumed), _) = state.restore(&store, None).await.unwrap()
         else {
             panic!("expected a resumed thread")
         };

@@ -215,6 +215,16 @@ async def test_embedded_thread_identity_after_cold_restore(
             run_config=RunConfig(model_provider=first, tracing_disabled=True),
         )
     assert result.final_output == "done"
+
+    def saved_snapshot() -> dict[str, Any]:
+        revision = store.checkpoint(session.session_id)["revision"]
+        binding = json.loads(revision.split(":codex:", 1)[1])
+        snapshot = json.loads(binding["snapshot"])
+        assert isinstance(snapshot, dict)
+        return snapshot
+
+    before = saved_snapshot()
+    assert before["version"] == 1 and "codex_revision" not in before
     fresh = await ResumableSession.resume(store, session.session_id)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "fresh-home"))
     (tmp_path / "fresh-home").mkdir()
@@ -234,6 +244,10 @@ async def test_embedded_thread_identity_after_cold_restore(
             result = await Runner.run(agent, "next input", session=fresh, run_config=config)
             observed = result
     assert observed.final_output == "done"
+    after = saved_snapshot()
+    assert after["thread_id"] == before["thread_id"]
+    assert len(after["items"]) > len(before["items"])
+    assert after["items"][: len(before["items"])] == before["items"]
     used = observed.context_wrapper.usage
     assert (used.input_tokens, used.output_tokens, used.total_tokens) == (10, 2, 12)
     raw_usage = observed.raw_responses[0].raw_usage
