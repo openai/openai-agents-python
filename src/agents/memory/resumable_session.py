@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+from asyncio import CancelledError as _CancelledError
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -474,11 +475,16 @@ class ResumableSession:
             record["revision"] = snapshot.pack(checkpoint.revision)
             enriched = json.dumps(record, allow_nan=False, separators=(",", ":"))
             require_clean(enriched)
-            attached = await await_session_mutation(
-                self._store.save(self.session_id, enriched, expected=value)
-            )
+            attached = await await_session_mutation(self._attach(enriched, expected=value))
             if attached is True and self._serialized == value:
                 checkpoint._thread_state = snapshot
                 self._serialized = enriched
         except Exception:
             pass
+
+    async def _attach(self, value: str, *, expected: str) -> bool:
+        # Only store cancellation reaches this task. Caller cancellation stays with the waiter.
+        try:
+            return await self._store.save(self.session_id, value, expected=expected)
+        except _CancelledError:
+            return False

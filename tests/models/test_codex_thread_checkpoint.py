@@ -215,6 +215,83 @@ async def test_cancel_after_public_commit_leaves_recoverable_turn(tmp_path, thre
     assert [item["content"][0]["text"] for item in second.history] == ["hello", "one"]
 
 
+def _is_ready_update(expected: str | None, value: str) -> bool:
+    return (
+        expected is not None
+        and json.loads(expected)["status"] == "ready"
+        and json.loads(value)["status"] == "ready"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("after_write", [False, True], ids=["before", "after"])
+async def test_store_cancels_optional_save(tmp_path, threads, streamed, after_write):
+    class Store(MemoryStore):
+        wrote: bool | None = None
+
+        async def save(self, session_id: str, value: str, *, expected: str | None) -> bool:
+            if self.wrote is None and _is_ready_update(expected, value):
+                self.wrote = after_write and await super().save(
+                    session_id, value, expected=expected
+                )
+                ack: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+                ack.cancel()
+                return await ack
+            return await super().save(session_id, value, expected=expected)
+
+    queue, _ = threads
+    queue.extend([SnapshotThread("one"), SnapshotThread("two")])
+    agent = Agent(name="test")
+    store = Store()
+    session = await ResumableSession.create(store)
+    result = await run(agent, "hello", session, tmp_path, streamed)
+    assert store.wrote is after_write
+    assert result.final_output == "one"
+    assert store.checkpoint(session.session_id)["history"] == result.to_input_list()
+    continued = await run(agent, "again", session, tmp_path, streamed)
+    assert continued.final_output == "two"
+    history = result.to_input_list()
+    assert continued.to_input_list()[: len(history)] == history
+
+
+@pytest.mark.asyncio
+async def test_caller_cancel_waits_for_optional_save(tmp_path, threads):
+    saving = asyncio.Event()
+    release = asyncio.Event()
+    settled = asyncio.Event()
+
+    class Store(MemoryStore):
+        async def save(self, session_id: str, value: str, *, expected: str | None) -> bool:
+            if _is_ready_update(expected, value):
+                saving.set()
+                await release.wait()
+                written = await super().save(session_id, value, expected=expected)
+                assert written
+                settled.set()
+                return written
+            return await super().save(session_id, value, expected=expected)
+
+    queue, _ = threads
+    queue.append(SnapshotThread("one"))
+    session = await ResumableSession.create(Store())
+
+    async def run_once():
+        with pytest.raises(asyncio.CancelledError):
+            await run(Agent(name="test"), "hello", session, tmp_path, False)
+        assert settled.is_set()
+
+    first = asyncio.create_task(run_once())
+    try:
+        await asyncio.wait_for(saving.wait(), 5)
+        first.cancel()
+        await asyncio.sleep(0)
+        assert not first.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(first, 5)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cold", [False, True])
 async def test_next_claim_fits_exact_ready_byte_limit(tmp_path, threads, cold):
