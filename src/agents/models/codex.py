@@ -282,6 +282,8 @@ class CodexProvider(ModelProvider):
         """Join native attempts and release this provider's shared services."""
         if self._closed:
             await _join_close(self._close_done.wait())
+            if self._manager is not None:
+                await _join_close(self._manager.close())
             return
         self._closed = True
         # Retire every parked script before a continuation can take it back.

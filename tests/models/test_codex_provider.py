@@ -822,6 +822,41 @@ async def test_cancellation_closes_only_the_cancelled_thread(tmp_path, threads):
 
 
 @pytest.mark.asyncio
+async def test_provider_rejoins_native_close_failure(tmp_path, threads, monkeypatch):
+    threads[0].append(FakeThread())
+    provider = CodexProvider(cwd=tmp_path)
+    await Runner.run(
+        Agent(name="test"),
+        "Answer",
+        run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+    )
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    async def close():
+        closing.set()
+        await release.wait()
+        raise RuntimeError("native manager failed")
+
+    monkeypatch.setattr(provider._manager, "close", close)
+    first = asyncio.create_task(provider.aclose())
+    await asyncio.wait_for(closing.wait(), 2)
+    concurrent = asyncio.create_task(provider.aclose())
+    try:
+        await asyncio.sleep(0)
+        first.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        with pytest.raises(RuntimeError, match="native manager failed"):
+            await concurrent
+        with pytest.raises(RuntimeError, match="native manager failed"):
+            await provider.aclose()
+    finally:
+        release.set()
+        await asyncio.gather(first, concurrent, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_runner_structured_output_and_explicit_key(tmp_path, threads):
     queue, opened = threads
 
