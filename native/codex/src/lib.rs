@@ -124,6 +124,7 @@ impl ThreadRecord {
 struct ThreadLease {
     closing: watch::Receiver<()>,
     settings: serde_json::Value,
+    overrides_developer_instructions: bool,
     snapshot_policy: Option<state::SnapshotPolicy>,
     saved_prefix: Option<state::SavedPrefix>,
     initial_usage: Option<TokenUsageInfo>,
@@ -138,6 +139,20 @@ impl ThreadLease {
         let current = Box::pin(prepare_config(&self.services, &self.settings)).await?;
         let original = self.session.thread.config().await;
         if current.model != original.model
+            || current.base_instructions != original.base_instructions
+            || (!self.overrides_developer_instructions
+                && current
+                    .developer_instructions
+                    .as_deref()
+                    .unwrap_or_default()
+                    != original
+                        .developer_instructions
+                        .as_deref()
+                        .unwrap_or_default())
+            || current.include_permissions_instructions != original.include_permissions_instructions
+            || current.include_environment_context != original.include_environment_context
+            || current.include_collaboration_mode_instructions
+                != original.include_collaboration_mode_instructions
             || current.permissions != original.permissions
             || current.approvals_reviewer != original.approvals_reviewer
             || current.features != original.features
@@ -333,6 +348,7 @@ async fn start_thread(
     let lease = Arc::new(ThreadLease {
         closing: request.closing.clone(),
         settings: settings.clone(),
+        overrides_developer_instructions: request.instructions.is_some(),
         snapshot_policy,
         saved_prefix,
         initial_usage,

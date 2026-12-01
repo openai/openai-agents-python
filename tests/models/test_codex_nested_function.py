@@ -137,6 +137,72 @@ async def test_parked_script_rechecks_configuration_before_returning_result(
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
 @pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("change", ["replace", "remove", "same", "override", "base", "base-file"])
+async def test_parked_script_rechecks_effective_instructions(
+    tmp_path, model_endpoint, script_home, streamed, change
+):
+    _, requests, items = model_endpoint
+    config_file = script_home / "config.toml"
+    original = config_file.read_text()
+    first = "original-developer-instruction"
+    second = "updated-developer-instruction"
+    override = "explicit-agent-instruction" if change == "override" else None
+
+    if change == "base-file":
+        config_file.write_text('model_instructions_file = "base.txt"\n' + original)
+
+    def configure(value):
+        if change == "base-file":
+            (script_home / "base.txt").write_text(value)
+        else:
+            key = "instructions" if change == "base" else "developer_instructions"
+            setting = f'{key} = "{value}"\n' if value is not None else ""
+            config_file.write_text(setting + original)
+
+    def sent(request):
+        return [
+            line
+            for item in request["input"]
+            for part in item.get("content", [])
+            if isinstance(part, dict)
+            for line in part.get("text", "").splitlines()
+            if line in (first, second, "explicit-agent-instruction")
+        ]
+
+    new_value = None if change == "remove" else first if change == "same" else second
+    configure(first)
+    calls = []
+
+    @function_tool
+    async def welcome(name: str) -> str:
+        calls.append(name)
+        if name == "first":
+            configure(new_value)
+        return "function-result"
+
+    agent = Agent(name="test", instructions=override, tools=[welcome])
+    items.extend([script(), final_message()])
+    async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        if change in ("same", "override"):
+            result = await run(agent, config, streamed)
+            assert result.final_output == "done" and calls == ["first", "second"]
+            assert [sent(request) for request in requests] == [[override or first]] * 2
+            return
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            await run(agent, config, streamed)
+        assert calls == ["first"] and len(requests) == 1
+        assert sent(requests[0]) == [first]
+
+    async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as fresh:
+        result = await run(agent, RunConfig(model_provider=fresh, tracing_disabled=True), streamed)
+    assert result.final_output == "done" and len(requests) == 2
+    assert sent(requests[1]) == ([] if new_value is None else [new_value])
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
 @pytest.mark.parametrize("retarget", [False, True])
 async def test_parked_script_rechecks_executor_directory(
     tmp_path, model_endpoint, script_home, cli, streamed, retarget
