@@ -24,7 +24,7 @@ def _gateway(url: str, clean: dict[str, str], command: tuple[Path, ...]) -> None
         if not os.path.isabs(ca):
             raise ValueError("SSL_CERT_FILE must be an absolute path.")
         clean["SSL_CERT_FILE"] = ca
-    if os.name != "posix":
+    if sys.platform == "win32":
         run(command, url, clean[DIGEST_ENV], credential)
         return
     # Avoid leaving the registration bearer in the long-lived process's initial environment
@@ -79,7 +79,7 @@ def main() -> None:
         except (ValueError, OSError, RuntimeError) as error:
             parser.error(str(error))
         return
-    if os.name != "posix":
+    if sys.platform == "win32":
         from ._launcher import run
 
         try:

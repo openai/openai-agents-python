@@ -9,6 +9,7 @@ import os
 import random
 import secrets
 import signal
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -112,7 +113,7 @@ async def _run(command: tuple[Path, ...], url: str, hashed: str, credential: str
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     assert task is not None
-    if os.name == "posix":
+    if sys.platform != "win32":
         loop.add_signal_handler(signal.SIGTERM, task.cancel)
     try:
         listen = url if credential is None else "ws://127.0.0.1:0"
@@ -124,7 +125,7 @@ async def _run(command: tuple[Path, ...], url: str, hashed: str, credential: str
             else:
                 await until_first(_watch(process), _register(url, credential, local, hashed))
     finally:
-        if os.name == "posix":
+        if sys.platform != "win32":
             loop.remove_signal_handler(signal.SIGTERM)
 
 

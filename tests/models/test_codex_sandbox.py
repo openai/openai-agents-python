@@ -531,8 +531,11 @@ async def test_tls_failure_before_auth_or_inference(cli: Path, peer: Peer, tmp_p
 @pytest.mark.parametrize("origin", ["normal", "body", "cancel", "startup"])
 @pytest.mark.asyncio
 async def test_local_exit_joins_stop_and_preserves_outcome(
-    cli: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: str
 ) -> None:
+    if sys.platform == "win32" and origin == "startup":
+        pytest.skip("The malformed listener fixture is a shell script.")
+    _cli(monkeypatch)
     # Pause exactly before the real stop. A timer cannot prove what the caller saw at exit.
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -585,8 +588,9 @@ async def test_local_exit_joins_stop_and_preserves_outcome(
         result = await asyncio.wait_for(task, 10)
         await asyncio.wait_for(finished.wait(), 10)
     assert first_exit == [(True, True, True)]
-    with pytest.raises(ProcessLookupError):
-        os.killpg(process.pid, 0)
+    if sys.platform != "win32":
+        with pytest.raises(ProcessLookupError):
+            os.killpg(process.pid, 0)
     if origin == "body":
         assert result is error
     elif origin == "startup":
@@ -598,8 +602,9 @@ async def test_local_exit_joins_stop_and_preserves_outcome(
 
 @pytest.mark.asyncio
 async def test_local_cancel_while_acquiring_process(
-    cli: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _cli(monkeypatch)
     # Delay delivery of the real handle, the point at which cancellation can lose ownership.
     started = asyncio.Event()
     release = asyncio.Event()
@@ -633,8 +638,9 @@ async def test_local_cancel_while_acquiring_process(
             await asyncio.wait_for(task, 10)
         (process,) = processes
         assert process.returncode is not None and not home.exists()
-        with pytest.raises(ProcessLookupError):
-            os.killpg(process.pid, 0)
+        if sys.platform != "win32":
+            with pytest.raises(ProcessLookupError):
+                os.killpg(process.pid, 0)
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
@@ -648,7 +654,7 @@ async def test_local_cancel_while_acquiring_process(
 async def test_local_home_failure_preserves_primary(
     cli: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body_error: bool
 ) -> None:
-    if os.geteuid() == 0:
+    if sys.platform == "win32" or os.geteuid() == 0:
         pytest.skip("requires an unprivileged filesystem owner")
     parent = tmp_path / "homes"
     parent.mkdir()
@@ -754,6 +760,20 @@ def test_executor_session_binding(cwd: str, uri: str) -> None:
     assert box._params() == {"id": box.id, "url": box.url, "cwd": uri, "token": box.token}
     assert box.token not in repr(box)
     assert box.url not in repr(box)
+
+
+def test_session_binding_revalidates_caller_path() -> None:
+    class Directory:
+        path = "/work"
+
+        def __fspath__(self) -> str:
+            return self.path
+
+    directory = Directory()
+    box = Sandbox(id="box", url="wss://peer.example", cwd=directory, token="private")
+    directory.path = "/invalid\x00directory"
+    with pytest.raises(ValueError, match="absolute executor directory"):
+        box._params()
 
 
 async def test_generated_executor_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -550,10 +550,7 @@ async def test_portable_launcher_without_posix_groups(cli: Path, tmp_path: Path,
     program = """
 import types
 from agents.models._codex_sandbox import __main__, _launcher, _server
-portable = types.SimpleNamespace(**vars(__main__.os))
-portable.name = "nt"
-__main__.os = _launcher.os = portable
-_server.sys = types.SimpleNamespace(platform="win32")
+__main__.sys = _launcher.sys = _server.sys = types.SimpleNamespace(platform="win32")
 __main__.main()
 """
     token, registration = secrets.token_urlsafe(), secrets.token_urlsafe()
