@@ -89,6 +89,103 @@ class Parcel(BaseModel):
     count: int
 
 
+@pytest.mark.parametrize("single_byte", [True, False], ids=["latin-1", "surrogate-escape"])
+async def test_executor_uses_native_cwd_bytes(tmp_path, model_endpoint, single_byte):
+    import hashlib
+    import shutil
+    import subprocess
+    import sys
+    from importlib.util import find_spec
+    from pathlib import Path
+    from xml.etree import ElementTree
+
+    executor = shutil.which("codex-exec-server")
+    if sys.platform != "linux" or not executor or find_spec("agents.models._codex_native") is None:
+        pytest.skip("Requires Linux, the embedded extension, and a local Codex executor.")
+    env = dict(os.environ, LC_ALL="C.UTF-8")
+    env.pop("LOCPATH", None)
+    if single_byte:
+        localedef = shutil.which("localedef")
+        if not localedef or not Path("/usr/share/i18n/charmaps/ISO-8859-1.gz").exists():
+            pytest.skip("Requires localedef and ISO-8859-1 locale data.")
+        locale = "en_US.ISO-8859-1"
+        subprocess.run(
+            [localedef, "--no-archive", "-i", "en_US", "-f", "ISO-8859-1", str(tmp_path / locale)],
+            check=True,
+            timeout=30,
+        )
+        env.update(LOCPATH=str(tmp_path), LC_ALL=locale)
+    for alias, name in [(b"caf\xe9", "selected"), (b"caf\xc3\xa9", "other")]:
+        child = tmp_path / name / "child"
+        child.mkdir(parents=True)
+        (tmp_path / os.fsdecode(alias)).symlink_to(child, target_is_directory=True)
+
+    port, requests, items = model_endpoint
+    items.append(final_message())
+    token = "local-fixture"
+    process = await asyncio.create_subprocess_exec(
+        executor,
+        "--listen",
+        "ws://127.0.0.1:0",
+        "--ws-auth",
+        "capability-token",
+        "--ws-token-sha256",
+        hashlib.sha256(token.encode()).hexdigest(),
+        stdout=asyncio.subprocess.PIPE,
+        stdin=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        assert process.stdout is not None
+        url = (await asyncio.wait_for(process.stdout.readline(), 10)).decode().strip()
+        # Python chooses the filesystem encoding at startup.
+        script = (
+            "import asyncio; from tests.models.test_codex_live_runtime import _run_executor_cwd; "
+            "asyncio.run(_run_executor_cwd())"
+        )
+        await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-X", "utf8=0", "-c", script, str(tmp_path), str(port), url, token],
+            env=env,
+            check=True,
+            timeout=45,
+        )
+    finally:
+        if process.returncode is None:
+            process.terminate()
+        await asyncio.wait_for(process.communicate(), 10)
+
+    (request,) = requests
+    (context,) = (
+        ElementTree.fromstring(content["text"])
+        for item in request["input"]
+        for content in item.get("content", [])
+        if isinstance(content, dict) and content.get("text", "").startswith("<environment_context>")
+    )
+    expected = str((tmp_path / "selected").resolve())
+    assert context.findtext("cwd") == expected
+    assert [root.text for root in context.findall("filesystem/workspace_roots/root")] == [expected]
+
+
+async def _run_executor_cwd():
+    import sys
+    from pathlib import Path
+
+    from agents.models._codex_executor import Sandbox
+    from agents.models._codex_session import Session
+
+    root, port, url, token = sys.argv[1:]
+    alias = os.fsdecode(b"caf\xe9")
+    assert alias == ("caf\xe9" if "LOCPATH" in os.environ else "caf\udce9")
+    path = Path(root) / alias / ".."
+    box = Sandbox(id="box", url=url, cwd=path, token=token)
+    with pytest.MonkeyPatch.context() as mp:
+        async with (
+            aclosing(codex_fixture(Path(root), int(port), mp)) as provider,
+            Session(Agent(name="test"), provider, environment=box) as session,
+        ):
+            assert (await session.run("Identify the workspace")).final_output == "done"
+
+
 async def test_unavailable_executor_is_reported_on_open(open_session, model_endpoint):
     import socket
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections.abc as _abc
 import json
 import os
 import time
@@ -246,10 +247,15 @@ class CodexProvider(ModelProvider):
         self._manager: Any = None
         self._closed = False
         self._scripts: dict[object, _WaitingScript] = {}
+        self._releasing: set[asyncio.Future[None]] = set()
+        self._close_done = asyncio.Event()
 
-    def _native_manager(self) -> Any:
+    def _check_open(self) -> None:
         if self._closed:
             raise RuntimeError("CodexProvider is closed.")
+
+    def _native_manager(self) -> Any:
+        self._check_open()
         if self._manager is None:
             try:
                 native = import_module("agents.models._codex_native")
@@ -274,18 +280,46 @@ class CodexProvider(ModelProvider):
 
     async def aclose(self) -> None:
         """Join native attempts and release this provider's shared services."""
+        if self._closed:
+            await _join_close(self._close_done.wait())
+            return
         self._closed = True
+        # Retire every parked script before a continuation can take it back.
+        scripts = tuple(self._scripts.values())
+        self._scripts.clear()
+        failure: BaseException | None = None
+
+        async def finish(close: _abc.Callable[[], _abc.Awaitable[Any]]) -> None:
+            nonlocal failure
+            try:
+                await _join_close(close())
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+
         try:
-            for owner in list(self._scripts):
-                await self._close_script(owner)
-        finally:
+            for script in scripts:
+                await finish(script.close)
+            if self._releasing:
+                # A Runner may already be closing its own script. It owns any error.
+                await finish(lambda: asyncio.gather(*self._releasing))
             if self._manager is not None:
-                await _join_close(self._manager.close())
+                await finish(self._manager.close)
+        finally:
+            self._close_done.set()
+        if failure is not None:
+            raise failure
 
     async def _close_script(self, owner: object) -> None:
         script = self._scripts.pop(owner, None)
         if script is not None:
-            await _join_close(script.close())
+            done = asyncio.get_running_loop().create_future()
+            self._releasing.add(done)
+            try:
+                await _join_close(script.close())
+            finally:
+                done.set_result(None)
+                self._releasing.discard(done)
 
     def get_model(self, model_name: str | None) -> Model:
         return _CodexModel(model_name, self)
@@ -748,6 +782,7 @@ class _CodexModel(Model):
         interrupt_requested = False
         sequence = 0
         raw_usage: dict[str, Any] | None = None
+        resumed_tokens: dict[str, int] | None = None
         reasoning_summaries: list[str] = []
         usage = None
         failure: BaseException | None = None
@@ -1080,8 +1115,10 @@ class _CodexModel(Model):
                     if (
                         model_settings.preserve_raw_usage
                         and info is not None
-                        and (not resumed or sampled)
+                        and (not resumed or resumed_tokens is not None)
                     ):
+                        if resumed_tokens is not None:
+                            info = {**info, "total_token_usage": resumed_tokens.copy()}
                         if raw_usage is None:
                             raw_usage = {"responses": []}
                         raw_usage["token_count"] = info
@@ -1091,6 +1128,12 @@ class _CodexModel(Model):
                     # An SDK tool can interrupt before the next cumulative token count.
                     if message.get("token_usage") is not None:
                         usage = _add_sample_usage(usage, message["token_usage"])
+                        if resumed and model_settings.preserve_raw_usage:
+                            # Core's running total includes samples from before the SDK callback.
+                            if resumed_tokens is None:
+                                resumed_tokens = {}
+                            for key, value in message["token_usage"].items():
+                                resumed_tokens[key] = resumed_tokens.get(key, 0) + value
                     if (
                         model_settings.preserve_raw_usage
                         and message.get("usage_metadata") is not None
@@ -1324,6 +1367,7 @@ class _CodexModel(Model):
                 prefix = _ItemHelpers.input_to_new_input_list(input) + [
                     _output_item_to_input_item(i) for i in items
                 ]
+                provider._check_open()
                 provider._scripts[owner] = _WaitingScript(
                     thread,
                     turn_id,

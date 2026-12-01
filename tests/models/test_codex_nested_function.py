@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 
 import pytest
 
 from agents import (
     Agent,
     MaxTurnsExceeded,
+    ModelSettings,
     RunConfig,
     RunHooks,
     Runner,
@@ -103,6 +104,54 @@ async def test_script_continues_with_runner_function_results(
     assert result.context_wrapper.usage.requests == 2
     assert result.context_wrapper.usage.total_tokens == 20
     assert not any(i.get("type") == "function_call_output" for i in requests[1]["input"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("final_tokens", [None, 0, 10])
+async def test_script_raw_usage_only_counts_new_samples(
+    tmp_path, model_endpoint, monkeypatch, streamed, final_tokens
+):
+    port, requests, items = model_endpoint
+
+    @function_tool
+    async def welcome(name: str) -> str:
+        return name
+
+    first_usage = {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10}
+    final_usage = (
+        {"input_tokens": final_tokens, "output_tokens": 0, "total_tokens": final_tokens}
+        if final_tokens is not None
+        else None
+    )
+    items.extend([(script(), first_usage), (final_message(), final_usage)])
+    async with aclosing(
+        codex_fixture(tmp_path, port, monkeypatch, extra=["features.code_mode=true"])
+    ) as provider:
+        result = await run(
+            Agent(
+                name="test", tools=[welcome], model_settings=ModelSettings(preserve_raw_usage=True)
+            ),
+            RunConfig(model_provider=provider, tracing_disabled=True),
+            streamed,
+        )
+    assert result.final_output == "done" and len(requests) == 2
+    first, callback, final = result.raw_responses
+    assert first.usage.total_tokens == 10
+    assert first.raw_usage is not None
+    assert first.raw_usage["responses"][0]["metadata"] == first_usage
+    assert callback.usage.requests == 0 and callback.raw_usage is None
+    assert final.usage.total_tokens == (final_tokens or 0)
+    assert result.context_wrapper.usage.total_tokens == 10 + (final_tokens or 0)
+    if final_usage is None:
+        assert final.raw_usage is None
+    else:
+        assert final.raw_usage is not None
+        assert final.raw_usage["responses"][0]["metadata"] == final_usage
+        count = final.raw_usage["token_count"]
+        assert count["total_token_usage"]["total_tokens"] == final_tokens
+        assert count["last_token_usage"]["total_tokens"] == final_tokens
 
 
 @pytest.mark.asyncio
@@ -257,3 +306,122 @@ async def test_script_preserves_image_detail(
         assert image["image_url"] == image_url
         if detail is None:
             assert outputs[-1]["type"] == "custom_tool_call_output"
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("failure", ["error", "cancel"])
+async def test_provider_close_joins_both_parked_scripts(
+    tmp_path, model_endpoint, monkeypatch, failure
+):
+    from agents.models import _codex_tool_hooks
+    from agents.models._codex_hook_relay import serve_hook
+
+    port, requests, items = model_endpoint
+    entered = [asyncio.Event(), asyncio.Event()]
+    release_tools = [asyncio.Event(), asyncio.Event()]
+    closing, release_close = asyncio.Event(), asyncio.Event()
+    opened: list[int] = []
+    closed: list[int] = []
+
+    @asynccontextmanager
+    async def observed_hook(key, decision):
+        async with serve_hook(key, decision) as address:
+            index = len(opened)
+            opened.append(address)
+            yield address
+        if index == 0:
+            closing.set()
+            await release_close.wait()
+        closed.append(index)
+        if index == 0 and failure == "error":
+            raise OSError("first hook failed")
+        if index == 1:
+            raise OSError("second hook failed")
+
+    class Observer(RunHooks):
+        async def on_tool_start(self, context, agent, tool):
+            pass
+
+    @function_tool
+    async def welcome(name: str) -> str:
+        index = int(name)
+        entered[index].set()
+        await release_tools[index].wait()
+        return "done"
+
+    monkeypatch.setattr(_codex_tool_hooks, "serve_hook", observed_hook)
+    provider = codex_fixture(tmp_path, port, monkeypatch, extra=["features.code_mode=true"])
+    config = RunConfig(model_provider=provider, tracing_disabled=True)
+    tasks = []
+    try:
+        for index in range(2):
+            call = script()
+            call["input"] = f'text(await tools.welcome({{name:"{index}"}}))'
+            items.append(call)
+            tasks.append(
+                asyncio.create_task(
+                    run(Agent(name="test", tools=[welcome]), config, False, hooks=Observer())
+                )
+            )
+            await asyncio.wait_for(entered[index].wait(), 12)
+        close = asyncio.create_task(provider.aclose())
+        tasks.append(close)
+        await asyncio.wait_for(closing.wait(), 12)
+        if failure == "cancel":
+            close.cancel("initial cancellation")
+        release_close.set()
+        error = asyncio.CancelledError if failure == "cancel" else OSError
+        with pytest.raises(error, match="initial cancellation|first hook failed"):
+            await asyncio.wait_for(close, 12)
+        assert closed == [0, 1]
+        for address in opened:
+            with pytest.raises(ConnectionRefusedError):
+                await asyncio.open_connection("127.0.0.1", address)
+        assert len(requests) == 2
+    finally:
+        release_close.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(provider.aclose(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+async def test_provider_close_during_stream_cannot_park_a_late_script(
+    tmp_path, model_endpoint, monkeypatch
+):
+    port, requests, items = model_endpoint
+    items.append(script())
+    calls = []
+
+    @function_tool
+    async def welcome(name: str) -> str:
+        calls.append(name)
+        return name
+
+    async with aclosing(
+        codex_fixture(tmp_path, port, monkeypatch, extra=["features.code_mode=true"])
+    ) as provider:
+        # Timed streams pull events in their own task, so a reader can close the
+        # provider after the function is announced but before Runner admits it.
+        result = Runner.run_streamed(
+            Agent(name="test", tools=[welcome]),
+            "Run the script.",
+            run_config=RunConfig(
+                model_provider=provider,
+                model_settings=ModelSettings(timeout=30),
+                tracing_disabled=True,
+            ),
+        )
+        with pytest.raises(RuntimeError, match="CodexProvider is closed"):
+            async for event in result.stream_events():
+                if (
+                    event.type == "raw_response_event"
+                    and event.data.type == "response.output_item.added"
+                    and event.data.item.type == "function_call"
+                ):
+                    await provider.aclose()
+    assert calls == []
+    assert len(requests) == 1

@@ -636,27 +636,110 @@ async def test_locked_store_resume_busy_rollback_and_runner_isolation(
         assert await other.load(key) is None
 
 
+class SlowClaimStore(Store):
+    def __init__(self) -> None:
+        super().__init__()
+        self.pause = False
+        self.cancel_ack = False
+        self.claiming, self.release = asyncio.Event(), asyncio.Event()
+
+    async def save(self, session_id: str, value: str, *, expected: str | None) -> bool:
+        if self.pause and json.loads(value)["status"] == "active":
+            self.claiming.set()
+            await self.release.wait()
+            saved = await super().save(session_id, value, expected=expected)
+            if self.cancel_ack:
+                raise asyncio.CancelledError
+            return saved
+        return await super().save(session_id, value, expected=expected)
+
+
+@pytest.mark.parametrize("ack", ["normal", "lost", "cancelled"])
+async def test_cancelled_reopen_releases_its_claim(runtime: Runtime, ack: str) -> None:
+    store = SlowClaimStore()
+    provider = CodexProvider()
+    async with Session(None, provider, store=store) as original:
+        key, saved = original.id, original.snapshot()
+    before = store.rows[key]
+
+    async def reopen() -> None:
+        async with Session(None, provider, store=store, session_id=key):
+            pytest.fail("Cancelled open reached the caller")
+
+    store.pause = True
+    store.lose_ack = ack == "lost"
+    store.cancel_ack = ack == "cancelled"
+    opening = asyncio.create_task(reopen())
+    await asyncio.wait_for(store.claiming.wait(), 2)
+    if not store.cancel_ack:
+        opening.cancel()
+    store.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(opening, 2)
+    assert len(runtime.threads) == 1
+    assert store.rows[key] == before
+    store.pause = False
+    async with Session(None, provider, store=store, session_id=key) as resumed:
+        assert resumed.snapshot() == saved
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_failed_reopen_waits_for_manager_close_before_release(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    store, provider = Store(), CodexProvider()
+    async with Session(None, provider, store=store) as original:
+        key, saved = original.id, original.snapshot()
+    before = store.rows[key]
+    starting, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original_close = runtime.close
+
+    async def start(*args: Any) -> None:
+        starting.set()
+        if cancel:
+            await asyncio.Future()
+        raise ConnectionError("executor unavailable")
+
+    async def close() -> None:
+        closing.set()
+        await release.wait()
+        await original_close()
+
+    async def reopen() -> None:
+        async with Session(None, provider, store=store, session_id=key):
+            pytest.fail("Failed open reached the caller")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "start_thread", start)
+        patch.setattr(runtime, "close", close)
+        task = asyncio.create_task(reopen())
+        await asyncio.wait_for(starting.wait(), 2)
+        if cancel:
+            task.cancel()
+        try:
+            await asyncio.wait_for(closing.wait(), 2)
+            with pytest.raises(RunError) as busy:
+                await reopen()
+            assert busy.value.code == "conversation_busy"
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError if cancel else ConnectionError):
+                await asyncio.wait_for(task, 2)
+    assert store.rows[key] == before
+    async with Session(None, provider, store=store, session_id=key) as resumed:
+        assert resumed.snapshot() == saved
+
+
 async def test_cancel_during_claim_never_submits(runtime: Runtime) -> None:
-    claiming, release = asyncio.Event(), asyncio.Event()
-
-    class SlowStore(Store):
-        pause = False
-
-        async def save(self, session_id: str, value: str, *, expected: str | None) -> bool:
-            if self.pause and json.loads(value)["status"] == "active":
-                claiming.set()
-                await release.wait()
-            return await super().save(session_id, value, expected=expected)
-
-    store = SlowStore()
+    store = SlowClaimStore()
     async with Session(None, CodexProvider(), store=store) as session:
         saved = session.snapshot()
         store.pause = True
         run = asyncio.create_task(session.run("never submit"))
-        await asyncio.wait_for(claiming.wait(), 2)
+        await asyncio.wait_for(store.claiming.wait(), 2)
         run.cancel()
         # The caller's cancellation reaches the stream before the claim can finish.
-        release.set()
+        store.release.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(run, 2)
         assert not runtime.threads[0].starts

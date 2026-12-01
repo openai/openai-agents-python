@@ -27,7 +27,7 @@ from ...tool_context import ToolContext
 from ...util._approvals import evaluate_function_tool_approval
 from .._codex_executor import Sandbox
 from .._codex_inputs import prepare_dynamic_tools, sdk_tool_call
-from ..codex import CodexProvider, _CodexModel, _settings
+from ..codex import CodexProvider, _CodexModel, _remote_cwd_text, _settings
 from .events import RunError, ToolError
 
 
@@ -319,6 +319,7 @@ def bind(
         "subagents": subagents,
         "hooks": _hook_config(hooks),
     }
+    cwd_settings = provider._cwd_settings
     sandbox_id = directory = None
     if isinstance(environment, Sandbox):
         environment = {"sandbox": environment}
@@ -334,14 +335,28 @@ def bind(
                         raise ValueError("Supply a complete current sandbox binding.")
                     box = Sandbox(**box)
                 sandbox_id, directory = box.id, os.fspath(box.cwd)
+                # The explicit executor has its own cwd, independent of the provider's.
+                cwd_settings = {}
+                if os.name == "posix" and directory.startswith("/"):
+                    try:
+                        native = os.fsencode(directory)
+                    except UnicodeEncodeError:
+                        # A slash-prefixed UNC path can still be valid for a Windows executor.
+                        native = b""
+                    cwd_settings["requested_cwd"] = list(native)
                 environment = {
-                    "sandbox": {"id": box.id, "url": box.url, "cwd": directory, "token": box.token}
+                    "sandbox": {
+                        "id": box.id,
+                        "url": box.url,
+                        "cwd": _remote_cwd_text(directory),
+                        "token": box.token,
+                    }
                 }
             else:
                 raise ValueError("Expected a workspace, sandbox, or None.")
         live["environment"] = environment
     settings = {
-        **provider._cwd_settings,
+        **cwd_settings,
         "model": selected._name,
         "reasoning_effort": effort,
         "reasoning_summary": summary,

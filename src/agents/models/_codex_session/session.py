@@ -62,6 +62,7 @@ class _Store:
         self.store = store
         self.id = session_id
         self.raw: str | None = None
+        self._reopen: tuple[str, str] | None = None
 
     async def _load(self) -> str | None:
         try:
@@ -97,7 +98,14 @@ class _Store:
             pass
         raise RunError("Invalid live session record", code="invalid_state")
 
-    async def write(self, status: str, state: ConversationState | None) -> None:
+    async def release_reopen(self) -> None:
+        if self._reopen is not None:
+            previous, claim = self._reopen
+            await self.store.save(self.id, previous, expected=claim)
+
+    async def write(
+        self, status: str, state: ConversationState | None, *, reopening: bool = False
+    ) -> None:
         if self.record is not None and status == "active":
             # The transaction already excludes other writers, including on first creation.
             return
@@ -109,6 +117,9 @@ class _Store:
         if self.record is not None:
             self.record.value = value
             return
+        if reopening and self.raw is not None:
+            # The write may commit even if the caller never gets its acknowledgement.
+            self._reopen = (self.raw, value)
         committed = None
         try:
             committed = await await_session_mutation(
@@ -360,10 +371,16 @@ class Session:
         """Copy the last settled state without exposing the live runtime."""
         return deepcopy(self._state)
 
-    async def _discard(self) -> None:
+    async def _discard(self, store: _Store | None = None) -> None:
         self._bindings = None
+
+        async def close() -> None:
+            await self._resources.aclose()
+            if store is not None:
+                await store.release_reopen()
+
         with suppress(Exception):
-            await await_session_mutation(self._resources.aclose())
+            await await_session_mutation(close())
 
     @asynccontextmanager
     async def _claim(self) -> AsyncIterator[_Store | None]:
@@ -372,7 +389,7 @@ class Session:
                 yield store
             except BaseException:
                 # A failed native operation may still be running. Join it before releasing the ID.
-                await self._discard()
+                await self._discard(store)
                 raise
 
     async def __aenter__(self) -> Session:
@@ -422,7 +439,7 @@ class Session:
         )
         self._resources.push_async_callback(owner.aclose)
         if store is not None:
-            await store.write("active", state if self._resuming else None)
+            await store.write("active", state if self._resuming else None, reopening=self._resuming)
         manager = owner._native_manager()
         try:
             thread = await manager.start_thread(tools_json, bindings.instructions, settings_json)

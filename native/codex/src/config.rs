@@ -326,8 +326,8 @@ async fn live_environments(
                     .path_convention()
                     .unwrap_or_else(PathConvention::native);
                 let path = Path::new(&sandbox.cwd);
-                let (prefix, tail) =
-                    remote_cwd_parts(convention, path, path).map_err(|_| SandboxUnavailable)?;
+                let (prefix, tail) = remote_cwd_parts(convention, &services.requested_cwd, path)
+                    .map_err(|_| SandboxUnavailable)?;
                 let mut req = TurnEnvironmentRequest {
                     environment_id: sandbox.id.clone(),
                     workspace_roots: vec![prefix.clone()],
@@ -918,7 +918,10 @@ pub async fn build_services(
         _ => cwd,
     };
     let requested_cwd = match attempt.get("requested_cwd") {
-        None => cwd.clone(),
+        None => match selection {
+            Some(LiveEnvironment::Remote { sandbox }) => PathBuf::from(&sandbox.cwd),
+            _ => cwd.clone(),
+        },
         Some(Value::String(path)) => PathBuf::from(path),
         #[cfg(unix)]
         Some(bytes @ Value::Array(_)) => {
