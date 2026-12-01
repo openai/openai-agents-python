@@ -593,13 +593,13 @@ async def test_local_exit_joins_stop_and_preserves_outcome(
     processes: list[asyncio.subprocess.Process] = []
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
-    async def hold(process: asyncio.subprocess.Process) -> None:
+    async def hold(process: asyncio.subprocess.Process, *args: Any) -> None:
         processes.append(process)
         entered.set()
         try:
             await release.wait()
         finally:
-            await stop(process)
+            await stop(process, *args)
             finished.set()
 
     monkeypatch.setattr(_server, "_stop", hold)
@@ -732,8 +732,8 @@ async def test_local_stop_failure_preserves_primary(
     original = LookupError("body")
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
-    async def fail(process: asyncio.subprocess.Process) -> None:
-        await stop(process)
+    async def fail(process: asyncio.subprocess.Process, *args: Any) -> None:
+        await stop(process, *args)
         raise stop_error
 
     monkeypatch.setattr(_server, "_stop", fail)
@@ -852,3 +852,144 @@ async def test_bundled_cli_precedes_path_but_honors_override(
         assert box.url.startswith("ws://127.0.0.1:")
     monkeypatch.setenv("CODEX_PATH", str(other))
     assert _server.installed_cli() == other
+
+
+@pytest.mark.parametrize("outcome", ["normal", "startup", "cancel"])
+async def test_executor_wrapper_releases_listener(tmp_path: Path, outcome: str) -> None:
+    # Use the real OS process tree even when the npm distribution is not installed.
+    # The child's control connection stays open until it exits, including on failed startup.
+    control: asyncio.Future[asyncio.StreamReader] = asyncio.get_running_loop().create_future()
+    writers: list[asyncio.StreamWriter] = []
+
+    def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writers.append(writer)
+        control.set_result(reader)
+
+    child = (
+        "import socket, sys\n"
+        "with socket.create_connection(('127.0.0.1', int(sys.argv[1]))) as control:\n"
+        "    listener = socket.socket()\n"
+        "    listener.bind(('127.0.0.1', 0))\n"
+        "    listener.listen()\n"
+        "    url = 'ws://127.0.0.1:%d' % listener.getsockname()[1]\n"
+        "    print('invalid' if sys.argv[2] == 'startup' else url, flush=True)\n"
+        "    control.recv(1)\n"
+    )
+    wrapper = tmp_path / "wrapper.py"
+    wrapper.write_text(
+        "import subprocess, sys\n"
+        f"subprocess.run([sys.executable, '-I', '-S', '-c', {child!r}, *sys.argv[1:3]])\n"
+    )
+    ready = asyncio.Event()
+    async with await asyncio.start_server(connected, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+
+        async def use() -> None:
+            command = (Path(sys.executable), wrapper, Path(str(port)), Path(outcome))
+            async with _server.serve(command, "ws://127.0.0.1:0", "a" * 64, cwd=tmp_path):
+                ready.set()
+                if outcome == "cancel":
+                    await asyncio.Future()
+
+        task = asyncio.create_task(use())
+        try:
+            reader = await asyncio.wait_for(control, 15)
+            if outcome == "cancel":
+                await asyncio.wait_for(ready.wait(), 15)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 15)
+            elif outcome == "startup":
+                with pytest.raises(RuntimeError, match="did not announce"):
+                    await asyncio.wait_for(task, 15)
+            else:
+                await asyncio.wait_for(task, 15)
+                assert ready.is_set()
+            # Proactor can report an abrupt close as a reset instead of EOF.
+            try:
+                assert await asyncio.wait_for(reader.read(1), 2) == b""
+            except ConnectionResetError:
+                pass
+        finally:
+            for writer in writers:
+                writer.close()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("outcome", ["normal", "cancel"])
+async def test_windows_npm_wrapper_releases_native_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Exercises the installed Windows npm wrapper.")
+    import _winapi
+
+    # Use the actual installed JS entry point, including its platform-package selection.
+    candidates = [Path(os.environ.get("CODEX_PATH", ""))]
+    if shim := shutil.which("codex.cmd"):
+        candidates.append(Path(shim).parent / "node_modules/@openai/codex/bin/codex.js")
+    wrapper = next((p for p in candidates if p.name == "codex.js" and p.is_file()), None)
+    if wrapper is None or not shutil.which("node"):
+        pytest.skip("Install @openai/codex and Node, or set CODEX_PATH to npm's bin/codex.js.")
+    assert wrapper.read_bytes().startswith(b"#!/usr/bin/env node\n")
+    monkeypatch.setenv("CODEX_PATH", str(wrapper))
+    ready: asyncio.Future[Sandbox] = asyncio.get_running_loop().create_future()
+    leave = asyncio.Event()
+
+    async def use() -> None:
+        async with local_sandbox(tmp_path) as box:
+            ready.set_result(box)
+            await leave.wait()
+
+    async def reachable(port: int) -> None:
+        _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 3)
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0) as other:
+        other_port = other.sockets[0].getsockname()[1]
+        task = asyncio.create_task(use())
+        handle = None
+        try:
+            done, _ = await asyncio.wait(
+                (task, ready), timeout=30, return_when=asyncio.FIRST_COMPLETED
+            )
+            if task in done:
+                await task
+            assert ready in done
+            port = urlsplit(ready.result().url).port
+            assert port is not None
+            await reachable(port)
+            # Get the native listener's PID independently of the SDK's wrapper handle.
+            table = await asyncio.to_thread(
+                subprocess.check_output, ["netstat", "-ano", "-p", "tcp"]
+            )
+            (pid,) = [
+                int(fields[-1])
+                for line in table.splitlines()
+                if len(fields := line.split()) == 5
+                and fields[1] == f"127.0.0.1:{port}".encode()
+                and fields[2] == b"0.0.0.0:0"
+            ]
+            handle = _winapi.OpenProcess(0x00100001, False, pid)  # SYNCHRONIZE | PROCESS_TERMINATE.
+            assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+            if outcome == "cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 15)
+            else:
+                leave.set()
+                await asyncio.wait_for(task, 15)
+            assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
+            with pytest.raises(OSError):
+                await reachable(port)
+            await reachable(other_port)
+        finally:
+            leave.set()
+            if handle is not None:
+                if _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT:
+                    _winapi.TerminateProcess(handle, 1)
+                _winapi.CloseHandle(handle)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

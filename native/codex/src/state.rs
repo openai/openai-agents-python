@@ -36,13 +36,27 @@ struct ImagePolicy {
     safe_decoder: bool,
 }
 
-// Preserve the flat private wire format, including snapshots written before either limit was recorded.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EnvironmentPolicy {
+    Disabled,
+    Enabled {
+        include_time: bool,
+        utc_date: bool,
+        per_environment: bool,
+        deferred_executor: bool,
+    },
+}
+
+// Preserve the flat private wire format, including snapshots written before each policy was recorded.
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 pub(crate) struct SnapshotPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     truncation_policy: Option<TruncationPolicyConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_policy: Option<ImagePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    environment_policy: Option<EnvironmentPolicy>,
 }
 
 impl SnapshotPolicy {
@@ -54,6 +68,17 @@ impl SnapshotPolicy {
                 unified_budget: config.features.enabled(Feature::UnifiedImageBudget)
                     && (model.use_responses_lite || model.supports_image_detail_original),
                 safe_decoder: config.features.enabled(Feature::SafeImageDecoder),
+            }),
+            environment_policy: Some(if config.include_environment_context {
+                EnvironmentPolicy::Enabled {
+                    include_time: config.include_environment_context_time,
+                    utc_date: config.include_environment_context_time
+                        && config.features.enabled(Feature::UtcEnvironmentDate),
+                    per_environment: config.features.enabled(Feature::PerEnvironmentContext),
+                    deferred_executor: config.features.enabled(Feature::DeferredExecutor),
+                }
+            } else {
+                EnvironmentPolicy::Disabled
             }),
         }
     }
@@ -273,7 +298,77 @@ impl Snapshot {
         })
     }
 
+    // Incremental windows carry their base in history. Core appends changes, so replay
+    // the SDK transcript when the retained base is stale or cannot be identified.
+    pub(crate) fn matches_model_base(&self, config: &Config, model: &ModelInfo) -> bool {
+        let expected = config.base_instructions.clone().unwrap_or_else(|| {
+            let text = codex_prompts::render_model_instructions(model);
+            if !config.update_plan_enabled && config.model_catalog.is_none() {
+                codex_prompts::without_update_plan_instructions(&text)
+            } else {
+                text
+            }
+        });
+        let mut has_tools = false;
+        let mut has_base = false;
+        for item in &self.native.history.items {
+            let messages = match item {
+                RolloutItem::ResponseItem(message) => std::slice::from_ref(message),
+                RolloutItem::Compacted(compacted) => {
+                    let Some(history) = &compacted.replacement_history else {
+                        continue;
+                    };
+                    has_tools = false;
+                    has_base = false;
+                    history.as_slice()
+                }
+                _ => continue,
+            };
+            for message in messages {
+                if message.metadata.as_ref().is_some_and(|m| m.client_authored) {
+                    continue;
+                }
+                let ResponseItem::Message {
+                    role,
+                    content,
+                    internal_chat_message_metadata_passthrough: Some(meta),
+                    ..
+                } = &message.item
+                else {
+                    has_tools |= matches!(message.item, ResponseItem::AdditionalTools { .. });
+                    continue;
+                };
+                if role != "developer" {
+                    continue;
+                }
+                let kinds = meta.content_item_kinds.as_deref().unwrap_or_default();
+                for (i, kind) in kinds.iter().enumerate() {
+                    match kind.as_str() {
+                        "model.base_instructions" => {
+                            let Some(ContentItem::InputText { text }) = content.get(i) else {
+                                return false;
+                            };
+                            if text != &expected {
+                                return false;
+                            }
+                            has_base = true;
+                        }
+                        // An older worker may already have appended a replacement.
+                        "model.instructions" => return false,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        !has_tools || has_base
+    }
+
     pub(crate) fn matches_policy(&self, policy: SnapshotPolicy, sdk_images: bool) -> bool {
+        // Core retains earlier environment sections and only appends updates. Replay the SDK
+        // transcript when the current policy differs or an older snapshot cannot establish it.
+        if self.policy.environment_policy != policy.environment_policy {
+            return false;
+        }
         let same_limit = self.policy.truncation_policy == policy.truncation_policy;
         let same_images = self.policy.image_policy == policy.image_policy;
         if same_limit && same_images {

@@ -319,7 +319,7 @@ async fn start_thread(
         .transpose()?;
     let values = serde_json::from_str(&request.tools)
         .map_err(|_| "Invalid Codex dynamic tools.".to_owned())?;
-    let snapshot_policy = if services.snapshot_store.is_some()
+    let (snapshot, snapshot_policy) = if services.snapshot_store.is_some()
         && Box::pin(state::allows_snapshot(&services.manager, &config)).await?
     {
         let models = services.manager.models_manager_for_config(&config);
@@ -330,16 +330,18 @@ async fn start_thread(
         let info = models
             .get_model_info(model, &config.to_models_manager_config())
             .await;
-        Some(state::SnapshotPolicy::new(&config, &info))
+        let policy = state::SnapshotPolicy::new(&config, &info);
+        let sdk_images = settings["_sdk_history_images"] == true;
+        let snapshot = snapshot.filter(|s| {
+            s.matches_policy(policy, sdk_images) && s.matches_model_base(&config, &info)
+        });
+        (snapshot, Some(policy))
     } else {
-        None
+        (None, None)
     };
     if closed.load(Ordering::Acquire) || request.reply.is_closed() {
         return Err("The Codex startup was cancelled.".to_owned());
     }
-    let sdk_images = settings["_sdk_history_images"] == true;
-    let snapshot =
-        snapshot.filter(|s| snapshot_policy.is_some_and(|p| s.matches_policy(p, sdk_images)));
     // Core skips all persistence for ephemeral threads, including in-memory stores.
     if snapshot_policy.is_some() {
         config.ephemeral = false;

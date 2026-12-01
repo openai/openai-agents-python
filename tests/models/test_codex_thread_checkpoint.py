@@ -263,6 +263,123 @@ async def test_embedded_thread_identity_after_cold_restore(
 
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize(
+    ("before", "after", "legacy", "streamed", "reuse"),
+    [
+        pytest.param("on", "off", False, False, False, id="disable"),
+        pytest.param("on", "off", False, True, False, id="disable-streamed"),
+        pytest.param("off", "on", False, False, False, id="enable"),
+        pytest.param("on", "no-time", False, False, False, id="hide-time"),
+        pytest.param("no-time", "on", False, True, False, id="show-time"),
+        pytest.param("on", "per-environment", False, False, False, id="environment-format"),
+        pytest.param("on", "utc", False, False, False, id="utc-date"),
+        pytest.param("on", "deferred", False, False, False, id="environment-instructions"),
+        pytest.param("on", "on", False, False, True, id="unchanged"),
+        pytest.param("off", "off-no-time", False, True, True, id="masked-time"),
+        pytest.param("on", "off", True, False, False, id="legacy-disable"),
+    ],
+)
+async def test_resume_uses_current_environment_context(
+    tmp_path, monkeypatch, model_endpoint, session_ids, before, after, legacy, streamed, reuse
+):
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    port, requests, items = model_endpoint
+    items.extend([final_message() for _ in range(4)])
+    store, replay = MemoryStore(), MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test")
+    first = codex_fixture(tmp_path, port, monkeypatch)
+    literal = "<environment_context>\n  <cwd>/literal/caller</cwd>\n</environment_context>"
+
+    def configure(policy):
+        settings = {
+            "on": "include_environment_context = true",
+            "off": "include_environment_context = false",
+            "no-time": "include_environment_context_time = false",
+            "off-no-time": (
+                "include_environment_context = false\ninclude_environment_context_time = false"
+            ),
+            "per-environment": "features.per_environment_context = true",
+            "utc": "features.utc_environment_date = true",
+            "deferred": "features.deferred_executor = true",
+        }
+        (tmp_path / "codex" / "config.toml").write_text(settings[policy])
+
+    def snapshot():
+        revision = store.checkpoint(session.session_id)["revision"]
+        return json.loads(json.loads(revision.split(":codex:", 1)[1])["snapshot"])
+
+    async def resume(source, text):
+        fresh = await ResumableSession.resume(source, session.session_id)
+        provider = CodexProvider(
+            cwd=tmp_path, config_overrides=first._config_overrides, api_key="synthetic-fixture-key"
+        )
+        result = await run(agent, text, fresh, tmp_path, streamed, provider=provider)
+        assert result.final_output == "done"
+
+    configure(before)
+    result = await run(agent, literal, session, tmp_path, streamed, provider=first)
+    assert result.final_output == "done"
+    original = snapshot()
+    row = store.checkpoint(session.session_id)
+    nonce, saved = row["revision"].split(":codex:", 1)
+    # Replay the same SDK history without its optional native snapshot as the wire control.
+    replay.records[session.session_id] = json.dumps({**row, "revision": nonce})
+    if legacy:
+        binding = json.loads(saved)
+        older = json.loads(binding["snapshot"])
+        older.pop("environment_policy", None)
+        binding["snapshot"] = json.dumps(older)
+        row["revision"] = nonce + ":codex:" + json.dumps(binding)
+        store.records[session.session_id] = json.dumps(row)
+
+    configure(after)
+    await resume(store, "next")
+    second = snapshot()
+    await resume(replay, "next")
+    await resume(store, "last")
+    third = snapshot()
+
+    def dialogue(request):
+        return [
+            (item["role"], part["text"])
+            for item in request["input"]
+            if item.get("role") in ("user", "assistant")
+            for part in item["content"]
+        ]
+
+    assert len(requests) == 4
+    first_turn = dialogue(requests[0])
+    assert first_turn[-1] == ("user", literal)
+    assert len(first_turn) == (1 if before == "off" else 2)
+    expected = dialogue(requests[2])
+    assert expected[-3:] == [("user", literal), ("assistant", "done"), ("user", "next")]
+    if after in ("off", "off-no-time"):
+        assert len(expected) == 3
+    else:
+        assert len(expected) == 4 and "<environment_context>" in expected[0][1]
+        assert ("<current_date" in expected[0][1]) == (after != "no-time")
+    assert dialogue(requests[1]) == expected
+    assert dialogue(requests[3]) == [*expected, ("assistant", "done"), ("user", "last")]
+    assert session_ids[0] and (session_ids[0] == session_ids[1]) == reuse
+    assert session_ids[1] != session_ids[2] and session_ids[1] == session_ids[3]
+    assert (original["thread_id"] == second["thread_id"]) == reuse
+    if reuse:
+        assert second["items"][: len(original["items"])] == original["items"]
+    else:
+        # Fresh threads assign different item IDs to the same model input.
+        def without_ids(request):
+            return [{k: v for k, v in item.items() if k != "id"} for item in request["input"]]
+
+        assert without_ids(requests[1]) == without_ids(requests[2])
+    assert third["thread_id"] == second["thread_id"]
+    assert len(third["items"]) > len(second["items"])
+    assert third["items"][: len(second["items"])] == second["items"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
 async def test_declined_prefix_is_not_saved_after_sdk_replay(tmp_path, monkeypatch, model_endpoint):
     from .test_codex_mutable_tool_hooks import codex_fixture, final_message
     from .test_codex_session_start import _install_hook
