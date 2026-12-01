@@ -73,7 +73,7 @@ Use [`RunConfig.session_input_callback`][agents.run.RunConfig.session_input_call
 
 Return the final list of input items that should be sent to the model.
 
-The callback receives copies of both lists, so you can safely mutate them. The returned list controls the model input for that turn, but the SDK still persists only items that belong to the new turn. Reordering or filtering old history therefore does not cause old session items to be saved again as fresh input.
+The callback receives copies of both lists, so you can safely mutate them. The SDK uses the returned list to prepare the model input and separately identifies which items to append to the session. Reordering or filtering history does not save old items again.
 
 ```python
 from agents import Agent, RunConfig, Runner, SQLiteSession
@@ -95,7 +95,19 @@ result = await Runner.run(
 )
 ```
 
-Use this when you need custom pruning, reordering, or selective inclusion of history without changing how the session stores items. If you need a later final pass immediately before the model call, use [`call_model_input_filter`][agents.run.RunConfig.call_model_input_filter] from the [running agents guide](../running_agents.md).
+To rewrite current-turn items, edit them in place or replace them with fresh objects in `new_input`, then return those same objects. You can build a new list, as `keep_recent_history` does above. If you return a copy without putting it in `new_input`, the SDK can match it to a history item with the same fields and values, even one you omitted from the returned list. In that case, the model sees the rewrite, but the SDK does not append it to the session.
+
+In a conversation with just one user message and one assistant reply per turn, the last two history items are the previous exchange. The following callback keeps that exchange in the model input and trims whitespace from the new messages. It expects each item in `new_input` to be a user message dictionary with string `content`.
+
+```python
+def trim_user_messages(history, new_input):
+    new_input[:] = [{**item, "content": item["content"].strip()} for item in new_input]
+    return history[-2:] + new_input
+```
+
+The SDK saves the trimmed message as part of the new turn even if it matches an earlier message.
+
+If you need a later final pass immediately before the model call, use [`call_model_input_filter`][agents.run.RunConfig.call_model_input_filter] from the [running agents guide](../running_agents.md).
 
 ## Limiting retrieved history
 
