@@ -101,9 +101,7 @@ In a conversation with just one user message and one assistant reply per turn, t
 
 ```python
 def trim_user_messages(history, new_input):
-    new_input[:] = [
-        {**item, "content": item["content"].strip()} for item in new_input
-    ]
+    new_input[:] = [{**item, "content": item["content"].strip()} for item in new_input]
     return history[-2:] + new_input
 ```
 
