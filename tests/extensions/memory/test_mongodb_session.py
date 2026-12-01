@@ -793,7 +793,7 @@ async def test_non_string_message_data_is_skipped(session: MongoDBSession) -> No
 
 @pytest.mark.parametrize("message_data", ["not valid json {{{", "null"], ids=["malformed", "null"])
 async def test_get_items_limit_skips_corrupt_newest_docs(
-    session: MongoDBSession, message_data
+    session: MongoDBSession, message_data: str
 ) -> None:
     """limit counts valid items, expanding past corrupt newest documents."""
     await session.add_items(

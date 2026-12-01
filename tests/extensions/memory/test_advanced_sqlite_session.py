@@ -3359,17 +3359,16 @@ async def test_get_items_limit_skips_corrupt_newest_rows(message_data):
 
     limited = await session.get_items(limit=2)
     history = await session.get_items()
+    # The explicit-branch call resolves to the same rows.
+    limited_explicit = await session.get_items(limit=2, branch_id="main")
+    session.close()
+
     assert limited == [
         {"role": "assistant", "content": "valid 1"},
         {"role": "user", "content": "valid 2"},
     ]
     assert history == [{"role": "user", "content": "valid 0"}, *limited]
-
-    # The explicit-branch call resolves to the same rows.
-    limited_explicit = await session.get_items(limit=2, branch_id="main")
-    assert [item.get("content") for item in limited_explicit] == ["valid 1", "valid 2"]
-
-    session.close()
+    assert limited_explicit == limited
 
 
 async def test_get_items_limit_returns_fewer_when_history_exhausted():

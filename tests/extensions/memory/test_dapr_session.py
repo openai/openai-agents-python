@@ -399,7 +399,7 @@ async def test_pop_from_empty_session(fake_dapr_client: FakeDaprClient):
 
 @pytest.mark.parametrize("message_data", ["not valid json {{{", "null"], ids=["malformed", "null"])
 async def test_get_items_limit_skips_corrupt_newest_entries(
-    fake_dapr_client: FakeDaprClient, message_data
+    fake_dapr_client: FakeDaprClient, message_data: str
 ):
     """limit counts valid items, expanding past corrupt newest entries."""
     session = await _create_test_session(fake_dapr_client, "limit_corrupt")
