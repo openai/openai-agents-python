@@ -676,7 +676,7 @@ async def test_enabling_on_legacy_resume_protects_next_pause(streamed: bool) -> 
     state.approve(paused.interruptions[0])
     payload = state.to_json()
     assert "requires_handoff_input_guardrails" not in payload
-    payload["$schemaVersion"] = "1.22"
+    assert payload["$schemaVersion"] == "1.22"
     state = await RunState.from_json(agent, payload)
     config = RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True)
     again = await _run(agent, state, streamed, run_config=config)

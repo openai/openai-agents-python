@@ -245,11 +245,13 @@ def _default_run_state_validation_error(
 # 1. Keep schema versions shipped in releases readable.
 # 2. Unreleased schema versions may be renumbered or squashed before release when their
 #    intermediate snapshots are intentionally unsupported.
-# 3. to_json() always emits CURRENT_SCHEMA_VERSION.
+# 3. Write the current schema, except for 1.25 snapshots that 1.22 can represent.
 # 4. Forward compatibility is intentionally fail-fast (older SDKs reject newer or unsupported
 #    versions).
 # The released 1.0 alpha line already reads 1.23 and 1.24 with different meanings.
 CURRENT_SCHEMA_VERSION = "1.25"
+# Only this schema bump permits an older write format. Future bumps default to the new schema.
+DEFAULT_SCHEMA_VERSION = "1.22" if CURRENT_SCHEMA_VERSION == "1.25" else CURRENT_SCHEMA_VERSION
 _PROGRAMMATIC_TOOL_CALLING_MIN_SCHEMA_VERSION = "1.13"
 _HOSTED_MCP_APPROVALS_MIN_SCHEMA_VERSION = "1.14"
 _CURRENT_RESPONSE_OWNERSHIP_MIN_SCHEMA_VERSION = "1.17"
@@ -857,10 +859,11 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
-    Upgrade every process that reads checkpoints before upgrading writers. All new snapshots
-    use schema 1.25, including runs with the default configuration. This reader accepts stable
-    schemas 1.0 through 1.22. Versions 1.23 and 1.24 belong to a separate preview format.
-    Older stable and preview readers reject 1.25.
+    Snapshots use schema 1.22 unless this run or a saved nested run requires handoff input
+    guardrails. Those snapshots use 1.25 so older readers reject them before losing the
+    requirement. Upgrade readers before enabling the option for runs they may resume.
+    This reader accepts stable schemas 1.0 through 1.22. Versions 1.23 and 1.24 belong
+    to a separate preview format.
 
     A failed Session append after resumed tool work that continues to another model call remains
     pending across serialization.
@@ -1972,8 +1975,9 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        This method is used to serialize the run state to a dictionary that can be used to
-        resume the run later.
+        The writer uses schema 1.22 for ordinary snapshots, including rewrites of older stable
+        state. If this run or any saved nested run requires handoff input guardrails, the writer
+        uses 1.25 so an older reader cannot silently discard that requirement.
 
         Args:
             context_serializer: Optional function to serialize non-mapping context values.
@@ -2040,7 +2044,7 @@ class RunState(Generic[TContext, TAgent]):
         generated_items = self._merge_generated_items_with_processed()
 
         result = {
-            "$schemaVersion": CURRENT_SCHEMA_VERSION,
+            "$schemaVersion": DEFAULT_SCHEMA_VERSION,
             "current_turn": self._current_turn,
             "current_agent": current_agent_entry,
             "original_input": original_input_serialized,
@@ -2114,6 +2118,12 @@ class RunState(Generic[TContext, TAgent]):
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
         if self._requires_handoff_input_guardrails:
             result["requires_handoff_input_guardrails"] = True
+        # Each serialized child has already accounted for its own descendants.
+        if self._requires_handoff_input_guardrails or any(
+            child["$schemaVersion"] != DEFAULT_SCHEMA_VERSION
+            for child in _nested_run_states(result)
+        ):
+            result["$schemaVersion"] = CURRENT_SCHEMA_VERSION
         if self._terminal_unrecoverable or self._handoff_guardrails_pending:
             result["terminal_unrecoverable"] = True
         result["trace"] = self._serialize_trace_data(
@@ -4258,11 +4268,18 @@ def _marked_handoff_states(data: object) -> Iterator[Mapping[str, Any]]:
         return
     if "requires_handoff_input_guardrails" in data:
         yield data
+    for child in _nested_run_states(data):
+        yield from _marked_handoff_states(child)
+
+
+def _nested_run_states(data: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
     processed = data.get("last_processed_response")
     if isinstance(processed, Mapping) and isinstance(processed.get("functions"), list):
         for entry in processed["functions"]:
             if isinstance(entry, Mapping):
-                yield from _marked_handoff_states(entry.get("agent_run_state"))
+                child = entry.get("agent_run_state")
+                if isinstance(child, Mapping):
+                    yield child
 
 
 def _validate_run_state_schema_version(
@@ -4280,7 +4297,7 @@ def _validate_run_state_schema_version(
         raise validation_error_factory(
             "Run state schema version is not supported. "
             f"Supported versions are: {supported_versions}. "
-            f"New snapshots are written as version {CURRENT_SCHEMA_VERSION}.",
+            f"The latest supported version is {CURRENT_SCHEMA_VERSION}.",
             UserError,
         )
     return schema_version
@@ -5719,7 +5736,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         (
             "Run state schema version is not supported. "
             f"Supported versions are: {', '.join(sorted(SUPPORTED_SCHEMA_VERSIONS))}. "
-            f"New snapshots are written as version {CURRENT_SCHEMA_VERSION}."
+            f"The latest supported version is {CURRENT_SCHEMA_VERSION}."
         ),
         "Run state agent not found in agent map",
         (

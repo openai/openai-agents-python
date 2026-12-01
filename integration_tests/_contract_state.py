@@ -192,7 +192,7 @@ def _restore_agent(payload: dict[str, Any]) -> Any:
 
 async def validate_historical_run_state_fixture(path: Path) -> list[str]:
     from agents import RunState
-    from agents.run_state import CURRENT_SCHEMA_VERSION
+    from agents.run_state import DEFAULT_SCHEMA_VERSION
 
     errors: list[str] = []
     payload = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
@@ -202,18 +202,15 @@ async def validate_historical_run_state_fixture(path: Path) -> list[str]:
     restored = await RunState.from_json(agent, payload)
     canonical = restored.to_json()
 
-    if canonical.get("$schemaVersion") != CURRENT_SCHEMA_VERSION:
+    if canonical.get("$schemaVersion") != DEFAULT_SCHEMA_VERSION:
         errors.append(
             f"{path.name} rewrote as {canonical.get('$schemaVersion')!r}, "
-            f"expected {CURRENT_SCHEMA_VERSION!r}"
+            f"expected {DEFAULT_SCHEMA_VERSION!r}"
         )
-    expected = _normalized_durable_state(historical)
-    response = expected.get("last_processed_response") or {}
-    for action in response.get("functions", []):
-        nested = action.get("agent_run_state")
-        if nested is not None:
-            nested["$schemaVersion"] = CURRENT_SCHEMA_VERSION
-    semantic_errors = _find_subset_errors(expected, _normalized_durable_state(canonical))
+    semantic_errors = _find_subset_errors(
+        _normalized_durable_state(historical),
+        _normalized_durable_state(canonical),
+    )
     errors.extend(f"{path.name}: {error}" for error in semantic_errors)
 
     expected_canonical = deepcopy(canonical)
@@ -222,7 +219,7 @@ async def validate_historical_run_state_fixture(path: Path) -> list[str]:
     if recanonical != expected_canonical:
         errors.append(
             f"{path.name} was not idempotent after rewriting schema {original_version!r} "
-            f"to {CURRENT_SCHEMA_VERSION!r}"
+            f"to {DEFAULT_SCHEMA_VERSION!r}"
         )
     return errors
 
@@ -346,7 +343,7 @@ async def validate_legacy_credential_run_state_fixture(
     sentinels: Iterable[str],
 ) -> list[str]:
     from agents import RunState
-    from agents.run_state import CURRENT_SCHEMA_VERSION
+    from agents.run_state import DEFAULT_SCHEMA_VERSION
 
     errors: list[str] = []
     payload = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
@@ -355,10 +352,10 @@ async def validate_legacy_credential_run_state_fixture(
     restored = await RunState.from_json(agent, payload)
     canonical = restored.to_json()
 
-    if canonical.get("$schemaVersion") != CURRENT_SCHEMA_VERSION:
+    if canonical.get("$schemaVersion") != DEFAULT_SCHEMA_VERSION:
         errors.append(
             f"{path.name} rewrote as {canonical.get('$schemaVersion')!r}, "
-            f"expected {CURRENT_SCHEMA_VERSION!r}"
+            f"expected {DEFAULT_SCHEMA_VERSION!r}"
         )
     semantic_errors = _find_subset_errors(
         _normalized_durable_state(_normalize_legacy_mount_credentials(historical)),

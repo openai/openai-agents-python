@@ -7,7 +7,7 @@ import pytest
 
 from agents import Agent, AgentHooks, RunConfig, Runner, RunState, UserError, handoff
 from agents.decorators import tool
-from agents.run_state import CURRENT_SCHEMA_VERSION
+from agents.run_state import DEFAULT_SCHEMA_VERSION
 from agents.testing import ScriptedModel
 from tests.model_test_helpers import get_exact_output_stream_step
 from tests.test_responses import get_function_tool_call, get_text_message
@@ -116,7 +116,7 @@ async def test_legacy_hook_identity_restore_requires_unambiguous_names(
     state = first.to_state()
     state.approve(first.interruptions[0], always_approve=True)
     payload = state.to_json()
-    assert payload["$schemaVersion"] == CURRENT_SCHEMA_VERSION
+    assert payload["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
     payload["$schemaVersion"] = version
     root, _, y = build_graph(effects, restoring=True, streamed=False, unique=unique)
     if unique:

@@ -98,6 +98,7 @@ from agents.run_internal.run_loop import (
 )
 from agents.run_state import (
     CURRENT_SCHEMA_VERSION,
+    DEFAULT_SCHEMA_VERSION,
     SCHEMA_VERSION_SUMMARIES,
     SUPPORTED_SCHEMA_VERSIONS,
     RunState,
@@ -388,7 +389,7 @@ class TestRunState:
         state = make_state(agent, context=context, original_input="input1", max_turns=2)
 
         json_data = state.to_json()
-        assert json_data["$schemaVersion"] == CURRENT_SCHEMA_VERSION
+        assert json_data["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
         assert json_data["current_turn"] == 0
         assert json_data["current_agent"] == {"name": "Agent1"}
         assert json_data["original_input"] == "input1"
@@ -399,6 +400,15 @@ class TestRunState:
         str_data = state.to_string()
         assert isinstance(str_data, str)
         assert json.loads(str_data) == json_data
+
+    async def test_user_context_does_not_select_the_checkpoint_schema(self):
+        payload = {"$schemaVersion": "1.25", "requires_handoff_input_guardrails": True}
+        agent = Agent(name="Agent1")
+        state = make_state(agent, context=RunContextWrapper(context=payload))
+        saved = state.to_json()
+        assert saved["$schemaVersion"] == "1.22"
+        restored = await RunState.from_json(agent, saved)
+        assert restored.to_json()["$schemaVersion"] == "1.22"
 
     @pytest.mark.asyncio
     async def test_max_turns_none_round_trips(self):
@@ -526,7 +536,7 @@ class TestRunState:
             match=(
                 "Run state schema version is not supported. "
                 f"Supported versions are: {supported_versions}. "
-                f"New snapshots are written as version {CURRENT_SCHEMA_VERSION}."
+                f"The latest supported version is {CURRENT_SCHEMA_VERSION}."
             ),
         ):
             await RunState.from_string(agent, json.dumps(json_data))
@@ -982,7 +992,7 @@ class TestRunState:
         ]
 
         snapshot = json.loads(state.to_string())
-        assert snapshot["$schemaVersion"] == CURRENT_SCHEMA_VERSION
+        assert snapshot["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
         restored = await RunState.from_json(agent, snapshot)
         assert restored._last_processed_response is not None
         assert restored._last_processed_response.tool_output_guardrail_result_start == 0
@@ -2854,7 +2864,7 @@ class TestRunState:
             state.approve(approval("exception"))
 
         serialized = state.to_json()
-        assert serialized["$schemaVersion"] == CURRENT_SCHEMA_VERSION
+        assert serialized["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
 
         restored = await RunState.from_json(agent, serialized)
         assert restored._context is not None
@@ -4021,7 +4031,7 @@ class TestSerializationRoundTrip:
         serialized = json.loads(str_data)
         new_state = await RunState.from_string(agent, str_data)
 
-        assert serialized["$schemaVersion"] == CURRENT_SCHEMA_VERSION
+        assert serialized["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
         assert serialized["context"]["usage"]["input_tokens_details"] == [
             {"cached_tokens": 3, "cache_write_tokens": 7, "cache_write_tokens_details": None}
         ]
@@ -8650,7 +8660,7 @@ class TestRunStateSerializationEdgeCases:
         ]
 
         json_data = state.to_json()
-        assert json_data["$schemaVersion"] == CURRENT_SCHEMA_VERSION
+        assert json_data["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
 
         restored = await RunState.from_json(agent, json_data)
         assert isinstance(restored._model_responses[0].output[0], Program)
