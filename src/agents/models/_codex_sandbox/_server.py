@@ -1,4 +1,4 @@
-"""Launch the installed CLI with a digest and an isolated child environment."""
+"""Own an authenticated exec-server for the lifetime of its caller's scope."""
 
 from __future__ import annotations
 
@@ -20,10 +20,18 @@ from urllib.parse import urlsplit
 from ...logger import logger
 from ...memory.session import await_session_mutation
 
-DIGEST_ENV = "AGENTS_CODEX_SANDBOX_TOKEN_SHA256"
+SANDBOX_TOKEN_SHA256 = "AGENTS_CODEX_SANDBOX_TOKEN_SHA256"
+GATEWAY_TOKEN = "AGENTS_CODEX_GATEWAY_TOKEN"
 SHA256_HEX = re.compile("[a-f0-9]{64}")
+
+
+DIGEST_ENV = SANDBOX_TOKEN_SHA256
 _START_TIMEOUT = 15.0
 _STOP_TIMEOUT = 5.0
+
+
+def digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 def installed_cli() -> Path:
@@ -64,11 +72,9 @@ def cli_command(executable: Path | None = None) -> tuple[Path, ...]:
     return (executable,)
 
 
-def digest(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
 def server_args(listen: str, token_digest: str) -> list[str]:
+    if not listen.startswith("ws://"):
+        raise ValueError("exec-server requires a ws://IP:PORT listener")
     return [
         "exec-server",
         "--listen",
@@ -130,53 +136,54 @@ def _announcement(line: bytes, listen: str) -> str:
 
 
 @asynccontextmanager
+async def loopback_server(
+    token_digest: str, *, cwd: Path | None = None
+) -> AsyncIterator[tuple[asyncio.subprocess.Process, str]]:
+    command = await asyncio.to_thread(cli_command)
+    async with serve(command, "ws://127.0.0.1:0", token_digest, cwd=cwd) as server:
+        yield server
+
+
+@asynccontextmanager
 async def serve(
-    command: tuple[Path, ...], listen: str, digest: str, *, cwd: Path
+    command: tuple[Path, ...], listen: str, digest: str, *, cwd: Path | None
 ) -> AsyncIterator[tuple[asyncio.subprocess.Process, str]]:
     if not SHA256_HEX.fullmatch(digest):
-        raise ValueError(
-            f"Set {DIGEST_ENV} to the lowercase SHA-256 digest of the capability token."
-        )
-    # The stock listener takes only an IP address and a port. TLS ends at the remote proxy.
+        raise ValueError("Expected a lowercase SHA-256 digest.")
     _listener_address(listen)
     home = tempfile.TemporaryDirectory(prefix="agents-executor-")
     creation: asyncio.Task[asyncio.subprocess.Process] | None = None
+    close_job: Callable[[], Awaitable[None]] | None = None
+    errors: list[BaseException] = []
 
-    close_job = None
-
-    async def release() -> tuple[BaseException | None, bool]:
-        failure: BaseException | None = None
-        # The acquisition join has settled before release, even on caller cancellation.
+    async def release() -> None:
+        # Acquisition has settled even if the caller was cancelled while waiting for it.
         if creation is not None and not creation.cancelled() and creation.exception() is None:
             try:
                 await _stop(creation.result(), close_job)
-            except BaseException as exc:
-                failure = exc
+            except BaseException as error:
+                errors.append(error)
         try:
-            home.cleanup()
-        except BaseException as exc:
-            if failure is not None:
-                return failure, True
-            failure = exc
-        return failure, False
+            await asyncio.to_thread(home.cleanup)
+        except BaseException as error:
+            errors.append(error)
 
     completed = False
     try:
         codex_home = Path(home.name) / ".codex"
         await await_session_mutation(asyncio.to_thread(codex_home.mkdir, mode=0o700))
         env = {"HOME": home.name, "CODEX_HOME": str(codex_home), "PATH": os.defpath}
+        flags = 0
         if sys.platform == "win32":
             env["USERPROFILE"] = home.name
             if root := os.environ.get("SystemRoot"):
                 env["SystemRoot"] = root
+            if os.name == "nt":
+                from ._windows import CREATE_SUSPENDED
+
+                flags = CREATE_SUSPENDED
         else:
             env["SHELL"] = "/bin/bash"
-        creationflags = 0
-        if sys.platform == "win32" and os.name == "nt":
-            from ._windows import CREATE_SUSPENDED, Job
-
-            # Assign the wrapper before it can spawn a child outside our job.
-            creationflags = CREATE_SUSPENDED
         creation = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 *command,
@@ -187,35 +194,31 @@ async def serve(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=sys.platform != "win32",
-                creationflags=creationflags,
+                creationflags=flags,
             )
         )
         process = await await_session_mutation(creation)
         if sys.platform == "win32" and os.name == "nt":
+            from ._windows import Job
+
             job = Job()
             close_job = job.close
             job.start(process.pid)
         assert process.stdout is not None
         line = await asyncio.wait_for(process.stdout.readline(), _START_TIMEOUT)
-        url = _announcement(line, listen)
-        yield process, url
+        yield process, _announcement(line, listen)
         completed = True
     finally:
-        cleanup = asyncio.create_task(release())
-        cancellation: asyncio.CancelledError | None = None
+        cancelled = None
         try:
-            await await_session_mutation(cleanup)
-        except asyncio.CancelledError as exc:
-            cancellation = exc
-        failure, both_failed = cleanup.result()
-        if both_failed or (failure is not None and (not completed or cancellation is not None)):
-            try:
+            await await_session_mutation(release())
+        except asyncio.CancelledError as error:
+            cancelled = error
+        if errors and (not completed or cancelled is not None or len(errors) > 1):
+            with suppress(BaseException):
                 logger.warning("Local sandbox cleanup also failed. Could not confirm full release.")
-            except BaseException:
-                # Logging must not replace the original scope outcome.
-                pass
         if completed:
-            if cancellation is not None:
-                raise cancellation
-            if failure is not None:
-                raise failure
+            if cancelled is not None:
+                raise cancelled
+            if errors:
+                raise errors[0]

@@ -1,4 +1,4 @@
-"""Supervise the exec-server and its optional outbound gateway registration."""
+"""Sandbox side of the gateway, supervised alongside the loopback exec-server."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from urllib.parse import urlsplit
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus, WebSocketException
 
-from . import _BEARER, _validate_url
-from ._server import DIGEST_ENV, digest, serve
+from .._codex_executor import _validate_url as validate_url, validate_token
+from ._server import SANDBOX_TOKEN_SHA256, digest, serve
 from ._tunnel import (
     ATTACH_TIMEOUT,
     DIGEST_HEADER,
@@ -32,7 +32,7 @@ log = logging.getLogger(__name__)
 
 
 def validate_gateway(url: str) -> None:
-    _validate_url(url)
+    validate_url(url)
     path = ROUTE.fullmatch(urlsplit(url).path)
     if not path or path[2] or path[1] == "local" or "?" in url or "#" in url:
         raise ValueError("Expected a gateway URL ending in /sandboxes/ID")
@@ -78,8 +78,9 @@ async def _register(url: str, credential: str, local: str, hashed: str) -> None:
                 delay = 1
                 print(url, flush=True)
                 async for ticket in control:
-                    if not isinstance(ticket, str) or not _BEARER.fullmatch(ticket):
+                    if not isinstance(ticket, str):
                         raise ValueError("Invalid gateway ticket")
+                    validate_token(ticket)
                     if len(tasks) >= MAX_TUNNELS:
                         log.warning("Sandbox tunnel limit reached")
                         continue
@@ -88,11 +89,10 @@ async def _register(url: str, credential: str, local: str, hashed: str) -> None:
                     task.add_done_callback(tasks.discard)
         except InvalidStatus as error:
             status = error.response.status_code
-            if status >= 500 or status in (408, 409, 429):
-                log.warning("Gateway unavailable (HTTP %d)", status)
-            else:
-                # Raise outside the exception handler so the response is not retained.
+            if status < 500 and status not in (408, 409, 429):
                 refusal = status
+            else:
+                log.warning("Gateway unavailable (HTTP %d)", status)
         except (OSError, WebSocketException, asyncio.TimeoutError) as error:
             log.warning("Gateway disconnected (%s)", type(error).__name__)
         finally:
@@ -100,6 +100,7 @@ async def _register(url: str, credential: str, local: str, hashed: str) -> None:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         if refusal is not None:
+            # Keep the handshake response out of exception context.
             raise ValueError(f"Gateway refused registration (HTTP {refusal})")
         await asyncio.sleep(random.uniform(delay / 2, delay))
         delay = min(delay * 2, 30)
@@ -118,12 +119,12 @@ async def _run(command: tuple[Path, ...], url: str, hashed: str, credential: str
     try:
         listen = url if credential is None else "ws://127.0.0.1:0"
         async with serve(command, listen, hashed, cwd=Path.cwd()) as (process, local):
-            if credential is None:
+            if credential is not None:
+                await until_first(_watch(process), _register(url, credential, local, hashed))
+            else:
                 print(local, flush=True)
                 if await process.wait():
-                    raise RuntimeError("The executor exited unexpectedly.")
-            else:
-                await until_first(_watch(process), _register(url, credential, local, hashed))
+                    raise RuntimeError("exec-server exited unexpectedly")
     finally:
         if sys.platform != "win32":
             loop.remove_signal_handler(signal.SIGTERM)
@@ -133,27 +134,25 @@ def run(command: tuple[Path, ...], url: str, hashed: str, credential: str | None
     try:
         asyncio.run(_run(command, url, hashed, credential))
     except (asyncio.CancelledError, KeyboardInterrupt):
-        return
+        pass
 
 
 def main() -> None:
-    # Only the short-lived bootstrap passes this anonymous pipe across exec.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url")
     parser.add_argument("--gateway-fd", type=int)
     parser.add_argument("command", nargs="+", type=Path)
     args = parser.parse_args()
     try:
+        hashed = os.environ.get(SANDBOX_TOKEN_SHA256, "")
         credential = None
-        hashed = os.environ.get(DIGEST_ENV, "")
         if args.gateway_fd is not None:
-            with os.fdopen(args.gateway_fd, "r", encoding="ascii") as source:
-                credential = source.read()
+            with os.fdopen(args.gateway_fd, "r", encoding="ascii") as pipe:
+                credential = pipe.read()
             validate_gateway(args.url)
-            if not _BEARER.fullmatch(credential) or secrets.compare_digest(
-                digest(credential), hashed
-            ):
-                raise ValueError("Use distinct gateway and executor credentials.")
+            validate_token(credential)
+            if secrets.compare_digest(digest(credential), hashed):
+                raise ValueError("Use distinct sandbox and gateway tokens")
         run(tuple(args.command), args.url, hashed, credential)
     except (ValueError, OSError, RuntimeError) as error:
         parser.error(str(error))

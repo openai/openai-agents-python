@@ -1,7 +1,5 @@
 """Shared transport for one engine connection per outbound tunnel."""
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import re

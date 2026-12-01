@@ -1,41 +1,22 @@
-"""Serve a trusted, process-local gateway for outbound-only executors.
-
-Run ``python -m agents.models._codex_sandbox.gateway --credentials registrations.json``
-behind a TLS terminator, or pass an SSLContext to ``serve_gateway``. The JSON file maps
-each sandbox ID to the lowercase SHA-256 digest of its own random registration token.
-Route /sandboxes/ID, /register and /attach for that ID to one gateway process. It sees
-the executor bearer and all traffic. Do not log headers or frames at the TLS terminator.
-
-Start ``python -m agents.models._codex_sandbox
---gateway wss://gateway.example/sandboxes/ID`` in the executor directory. Give the launcher
-AGENTS_CODEX_GATEWAY_TOKEN and the digest of a different, random executor token in
-AGENTS_CODEX_SANDBOX_TOKEN_SHA256. For a private CA, set SSL_CERT_FILE to an absolute
-trusted bundle path on the launcher and install the CA in the worker's trust store.
-Give workers the same URL and the original executor token through Sandbox. Workers may
-come and go independently. Restart the launcher with a new digest to rotate that token.
-After a gateway restart, wait for the launcher to print the URL again before opening.
-"""
-
-from __future__ import annotations
+"""Embed with serve_gateway(), or run with python -m agents.models._codex_sandbox.gateway."""
 
 import argparse
 import asyncio
 import json
 import secrets
 from collections.abc import Mapping
-from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
 from ssl import SSLContext
 
-from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 from websockets.protocol import State
 
-from . import _BEARER
-from ._server import SHA256_HEX
+from .._codex_executor import _BEARER
+from ._server import SHA256_HEX, digest
 from ._tunnel import (
     ATTACH_TIMEOUT,
     DIGEST_HEADER,
@@ -43,7 +24,6 @@ from ._tunnel import (
     ROUTE,
     SOCKET_OPTIONS,
     bridge,
-    digest,
     until_first,
 )
 
@@ -202,12 +182,8 @@ def serve_gateway(
     host: str = "127.0.0.1",
     port: int = 8765,
     ssl: SSLContext | None = None,
-) -> AbstractAsyncContextManager[Server]:
-    """Serve the trusted gateway, directly with TLS or behind a trusted TLS terminator.
-
-    Route /sandboxes/ID and both subpaths to the same process. Its registrations and
-    single-use tickets are in memory. The gateway sees executor credentials and traffic.
-    """
+) -> serve:
+    """Serve authenticated WebSocket routes in the current event loop as an async context."""
     gateway = _Gateway(registration_digests)
     return serve(
         gateway.handle,

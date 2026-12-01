@@ -1,9 +1,11 @@
+"""An executor address and its private native binding."""
+
 from __future__ import annotations
 
 import ipaddress
-import os
 import re
 from dataclasses import dataclass, field
+from os import PathLike, fspath
 from pathlib import PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
@@ -41,28 +43,32 @@ def _validate_url(url: str) -> None:
     raise ValueError(invalid)
 
 
+def validate_token(token: str) -> None:
+    if not isinstance(token, str) or not _BEARER.fullmatch(token):
+        raise ValueError("Expected a non-empty bearer token")
+
+
 @dataclass(frozen=True, kw_only=True)
 class Sandbox:
-    """A caller-owned executor. Supply the current address and credential on every open."""
+    """An executor address. Supply it each time you open or restore a conversation."""
 
     id: str
     url: str = field(repr=False)
-    cwd: str | os.PathLike[str]
+    cwd: str | PathLike[str]
     token: str = field(repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id.strip() or self.id == "local":
-            raise ValueError("Expected a nonempty executor ID other than 'local'.")
+            raise ValueError("Sandbox requires a non-empty id other than Codex's reserved 'local'")
         if not isinstance(self.url, str):
             raise ValueError("Expected a WebSocket URL.")
         _validate_url(self.url)
-        if not isinstance(self.token, str) or not _BEARER.fullmatch(self.token):
-            raise ValueError("Expected a nonempty bearer token.")
+        validate_token(self.token)
         self._cwd_path()
 
     def _cwd_path(self) -> PurePosixPath | PureWindowsPath:
         # Interpret the executor's path without resolving it on the worker.
-        path = os.fspath(self.cwd)
+        path = fspath(self.cwd)
         cwd = PurePosixPath(path) if path.startswith("/") else PureWindowsPath(path)
         if "\x00" in path or not cwd.is_absolute():
             raise ValueError("Expected an absolute executor directory.")
