@@ -605,6 +605,15 @@ pub async fn create_manager(
     provider: Arc<ProviderServices>,
     capture: bool,
 ) -> Result<CoreServices> {
+    let catalog = provider.catalog.clone();
+    create_manager_with_catalog(provider, capture, catalog).await
+}
+
+async fn create_manager_with_catalog(
+    provider: Arc<ProviderServices>,
+    capture: bool,
+    catalog: Arc<dyn ModelCatalogFactory>,
+) -> Result<CoreServices> {
     let config = &provider.config;
     let children = &provider.children;
     let helpers = &provider.helpers;
@@ -614,7 +623,7 @@ pub async fn create_manager(
         config,
         auth.clone(),
         provider.installation_id.clone(),
-        provider.catalog.clone(),
+        catalog,
     );
     let snapshot_store =
         capture.then(|| Arc::new(codex_thread_store::InMemoryThreadStore::default()));
@@ -1233,6 +1242,43 @@ fn set_remote_cwd(request: &mut TurnEnvironmentRequest, cwd: PathUri) {
         }
     }
     request.cwd = cwd;
+}
+
+pub async fn services_for_tools(
+    services: Arc<CoreServices>,
+    config: &Config,
+    tools: &[codex_protocol::dynamic_tools::DynamicToolSpec],
+) -> Result<Arc<CoreServices>> {
+    use codex_protocol::dynamic_tools::DynamicToolSpec;
+
+    let feature = Feature::SendMessageToUserAsync;
+    let name = feature.key();
+    if services.children.is_some()
+        || config.model_catalog.is_some()
+        || config.model_provider.model_catalog_url.is_some()
+        || config.features.enabled(feature)
+        || !tools
+            .iter()
+            .any(|tool| matches!(tool, DynamicToolSpec::Function(f) if f.name == name))
+    {
+        return Ok(services);
+    }
+    let Some(model) = config.model.as_deref() else {
+        return Ok(services);
+    };
+    let catalog = crate::callback_catalog::for_model(
+        services.catalog.clone(),
+        services.manager.get_models_manager(),
+        model,
+    );
+    Ok(Arc::new(
+        create_manager_with_catalog(
+            services.provider.clone(),
+            services.snapshot_store.is_some(),
+            catalog,
+        )
+        .await?,
+    ))
 }
 
 pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<Config> {

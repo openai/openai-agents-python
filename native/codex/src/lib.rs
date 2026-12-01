@@ -1,5 +1,6 @@
 //! Private, asynchronous Core bindings for the opt-in Codex model provider.
 mod approval_files;
+mod callback_catalog;
 mod children;
 mod config;
 mod engine;
@@ -314,6 +315,9 @@ async fn start_thread(
         .transpose()?;
     let values = serde_json::from_str(&request.tools)
         .map_err(|_| "Invalid Codex dynamic tools.".to_owned())?;
+    let dynamic_tools = normalize_dynamic_tool_specs(values)
+        .map_err(|_| "Invalid Codex dynamic tools.".to_owned())?;
+    let services = config::services_for_tools(services, &config, &dynamic_tools).await?;
     let (mut options, checkpoint) = state::open(&services, config, snapshot, settings).await?;
     if let Some(key) = settings
         .get("prompt_cache_key")
@@ -330,8 +334,7 @@ async fn start_thread(
         _ = request.reply.closed() => return Err("The Codex startup was cancelled.".into()),
         result = config::thread_environments(&services, &options.config, settings) => result?,
     };
-    options.dynamic_tools = normalize_dynamic_tool_specs(values)
-        .map_err(|_| "Invalid Codex dynamic tools.".to_owned())?;
+    options.dynamic_tools = dynamic_tools;
     let mcp_results = if request.mcp_tools.is_empty() {
         None
     } else {
