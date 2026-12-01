@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use codex_agent_graph_store::{AgentGraphStore, ThreadSpawnEdgeStatus};
+use codex_core::config::Config;
 use codex_core_api::{AbsolutePathBuf, CodexThread, EventMsg, ThreadManager};
 use codex_history::{InitialHistory, ResumedHistory, RolloutItem};
 use codex_protocol::AgentPath;
@@ -90,32 +91,32 @@ impl ConversationState {
     }
 
     pub async fn restore(
-        self,
+        mut self,
         store: &InMemoryThreadStore,
         graph: &AgentGraph,
-        provider: &str,
+        config: &Config,
     ) -> Result<InitialHistory> {
         ensure!(
             self.version == STATE_VERSION,
             "unsupported state version {}",
             self.version
         );
-        let root = header(&self.history)?;
         ensure!(
             prepared(&self.history.items) || resumable_turn(&self.history.items).is_some(),
             "state must end at a completed or interrupted turn"
         );
+        let (root, items) = bind_history(&mut self.history, config)?;
         ensure!(
             self.children.is_empty() || root.multi_agent_version == Some(MultiAgentVersion::V2),
             "child histories require a V2 root"
         );
-        seed(store, &self.history, root).await?;
+        seed(store, root, items, config).await?;
         // The snapshot is in parent-before-child order. Check the identities
         // before Codex can reserve any names or open any of these threads.
         let mut paths = HashMap::from([(root.id, AgentPath::root())]);
         let mut names = HashSet::new();
-        for child in &self.children {
-            let meta = header(child)?;
+        for child in &mut self.children {
+            let (meta, items) = bind_history(child, config)?;
             let parent = meta
                 .source
                 .parent_thread_id()
@@ -138,7 +139,7 @@ impl ConversationState {
                 names.insert(path.clone()) && paths.insert(meta.id, path).is_none(),
                 "duplicate child identity"
             );
-            seed(store, child, meta).await?;
+            seed(store, meta, items, config).await?;
             // Codex reads the provider from the metadata index on lazy resume.
             // Bind it to the current worker, never to the saved header.
             store
@@ -146,7 +147,7 @@ impl ConversationState {
                     thread_id: meta.id,
                     include_archived: false,
                     patch: ThreadMetadataPatch {
-                        model_provider: Some(provider.to_owned()),
+                        model_provider: Some(config.model_provider_id.clone()),
                         ..Default::default()
                     },
                 })
@@ -164,8 +165,11 @@ impl ConversationState {
     }
 }
 
-fn header(history: &StoredThreadHistory) -> Result<&SessionMeta> {
-    let Some(RolloutItem::SessionMeta(header)) = history.items.first() else {
+fn bind_history<'a>(
+    history: &'a mut StoredThreadHistory,
+    config: &Config,
+) -> Result<(&'a SessionMeta, &'a [RolloutItem])> {
+    let Some((RolloutItem::SessionMeta(header), items)) = history.items.split_first_mut() else {
         bail!(
             "missing matching session metadata for thread {}",
             history.thread_id
@@ -175,20 +179,33 @@ fn header(history: &StoredThreadHistory) -> Result<&SessionMeta> {
         header.meta.id == history.thread_id,
         "thread ID does not match session metadata"
     );
-    Ok(&header.meta)
+    // Replay and the store must agree on the current host context. For a
+    // sandbox this is a scratch directory. Remote paths and permissions
+    // come from the live environment selection inherited by the child.
+    header.meta.cwd = config.cwd.to_path_buf();
+    header.meta.runtime_workspace_roots = Some(
+        config
+            .workspace_roots
+            .iter()
+            .map(AbsolutePathBuf::to_path_buf)
+            .collect(),
+    );
+    header.meta.model_provider = Some(config.model_provider_id.clone());
+    Ok((&header.meta, items))
 }
 
 async fn seed(
     store: &InMemoryThreadStore,
-    history: &StoredThreadHistory,
     meta: &SessionMeta,
+    items: &[RolloutItem],
+    config: &Config,
 ) -> Result<()> {
     // create_thread also seeds the rollout with its session header.
-    store.create_thread(creation_params(meta)?).await?;
+    store.create_thread(creation_params(meta, config)?).await?;
     store
         .append_items(AppendThreadItemsParams {
-            thread_id: history.thread_id,
-            items: history.items[1..].to_vec(),
+            thread_id: meta.id,
+            items: items.to_vec(),
         })
         .await?;
     Ok(())
@@ -218,17 +235,7 @@ fn resumable_turn(items: &[RolloutItem]) -> Option<&str> {
     None
 }
 
-fn creation_params(meta: &SessionMeta) -> Result<CreateThreadParams> {
-    let roots = meta
-        .runtime_workspace_roots
-        .as_ref()
-        .map(|roots| {
-            roots
-                .iter()
-                .map(AbsolutePathBuf::from_absolute_path)
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?;
+fn creation_params(meta: &SessionMeta, config: &Config) -> Result<CreateThreadParams> {
     Ok(CreateThreadParams {
         thread_id: meta.id,
         session_id: meta.session_id,
@@ -257,13 +264,10 @@ fn creation_params(meta: &SessionMeta) -> Result<CreateThreadParams> {
             .context("missing context window")?
             .window_id
             .clone(),
-        runtime_workspace_roots: roots,
+        runtime_workspace_roots: Some(config.workspace_roots.clone()),
         metadata: ThreadPersistenceMetadata {
-            cwd: Some(meta.cwd.clone()),
-            model_provider: meta
-                .model_provider
-                .clone()
-                .context("missing model provider")?,
+            cwd: Some(config.cwd.to_path_buf()),
+            model_provider: config.model_provider_id.clone(),
             memory_mode: if meta.memory_mode.as_deref() == Some("disabled") {
                 ThreadMemoryMode::Disabled
             } else {

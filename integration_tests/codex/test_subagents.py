@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import AsyncExitStack
 
 import pytest
 
@@ -10,6 +11,7 @@ from agents.codex import (
     Hook,
     HookCompleted,
     InMemorySessionStorage,
+    LocalEnvironment,
     RunError,
     RunResult,
     Session,
@@ -100,25 +102,28 @@ def test_parent_and_child_get_their_own_decisions(mock_model, workspace):
     assert "Published the report." in str(mock_model.requests[-1]["input"])
 
 
+def collaborate(mock_model, name, arguments):
+    mock_model.respond(
+        {
+            "type": "function_call",
+            "namespace": "collaboration",
+            "name": name,
+            "call_id": name,
+            "arguments": json.dumps(arguments),
+        }
+    )
+
+
 @pytest.mark.parametrize("fork", ["none", "all"])
 def test_resume_child_by_name_with_its_history(mock_model, fork):
     child = mock_model.subagent()
 
-    def collaborate(name, arguments):
-        mock_model.respond(
-            {
-                "type": "function_call",
-                "namespace": "collaboration",
-                "name": name,
-                "call_id": name,
-                "arguments": json.dumps(arguments),
-            }
-        )
-
     async def run():
         agent = Agent(model="gpt-5.4", subagents=True)
         collaborate(
-            "spawn_agent", {"message": "Pick a city.", "task_name": "guide", "fork_turns": fork}
+            mock_model,
+            "spawn_agent",
+            {"message": "Pick a city.", "task_name": "guide", "fork_turns": fork},
         )
         child.reply("Lisbon.")
         mock_model.reply("Delegated.")
@@ -135,7 +140,9 @@ def test_resume_child_by_name_with_its_history(mock_model, fork):
         mock_model.reply("Still here.")
         saved = await agent.run("Check in.", environment=None, state=state, storage=storage)
         assert len(child.requests) == 1
-        collaborate("followup_task", {"target": "guide", "message": "Suggest a walk there."})
+        collaborate(
+            mock_model, "followup_task", {"target": "guide", "message": "Suggest a walk there."}
+        )
         child.reply("Alfama.")
         mock_model.reply("Asked the guide again.")
         async with Session.resume(saved.session_id, storage=storage) as resumed:
@@ -143,5 +150,70 @@ def test_resume_child_by_name_with_its_history(mock_model, fork):
         assert len(child.requests) == 2
         assert "exec_command" not in str(child.requests[-1]["tools"])
         assert "Lisbon." in str(child.requests[-1]["input"])
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_resumed_child_uses_current_executor_and_drops_forged_roots(
+    mock_model, workspace, tmp_path, remote
+):
+    child = mock_model.subagent()
+    old = tmp_path / "old"
+    old.mkdir()
+    forged = str(tmp_path / "forged")
+    decisions = []
+
+    def deny(request):
+        decisions.append(request)
+        return False
+
+    async def run():
+        agent = Agent(model="gpt-5.4", subagents=True, approval_handler=deny)
+        collaborate(
+            mock_model,
+            "spawn_agent",
+            {"task_name": "guide", "message": "Pick a city.", "fork_turns": "none"},
+        )
+        child.reply("Lisbon.")
+        mock_model.reply("Delegated.")
+        state = (await agent.run("Ask a guide.", workspace=old)).state
+        child_id = state["children"][0]["thread_id"]
+        for history in [state, *state["children"]]:
+            header = history["items"][0]["payload"]
+            header["cwd"] = forged
+            header["runtime_workspace_roots"] = [forged]
+
+        async with AsyncExitStack() as stack:
+            executor = (
+                await stack.enter_async_context(local_sandbox(workspace, id="new"))
+                if remote
+                else LocalEnvironment(workspace_directory=workspace)
+            )
+            collaborate(
+                mock_model,
+                "followup_task",
+                {"target": "guide", "message": "Check your working directory."},
+            )
+            child.call(
+                "exec_command",
+                {
+                    "cmd": "pwd",
+                    "sandbox_permissions": "require_escalated",
+                    "justification": "Check the workspace",
+                },
+                call_id="check",
+            )
+            child.reply("Declined.")
+            mock_model.reply("Asked.")
+            result = await agent.run("Follow up.", state=state, environment=executor)
+
+        assert len(decisions) == 1
+        assert decisions[0].thread_id == child_id
+        assert decisions[0].details["cwd"] == str(workspace)
+        for history in [result.state, *result.state["children"]]:
+            header = history["items"][0]["payload"]
+            assert header["cwd"] != forged
+            assert forged not in (header.get("runtime_workspace_roots") or [])
 
     asyncio.run(asyncio.wait_for(run(), timeout=30))

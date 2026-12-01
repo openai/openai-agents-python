@@ -211,7 +211,7 @@ pub async fn open(
     let graph = Arc::new(AgentGraph::default());
     let initial_history = match params.state {
         Some(state) => state
-            .restore(&store, &graph, &config.model_provider_id)
+            .restore(&store, &graph, &config)
             .await
             .map_err(|e| RunFailure::new("invalid_state", format!("{e:#}")))?,
         None => InitialHistory::New,
