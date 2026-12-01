@@ -2474,7 +2474,7 @@ an <code>InputGuardrailTripwireTriggered</code> exception will be raised</p>
 </span><span id="__span-0-99"><a id="__codelineno-0-99" name="__codelineno-0-99"></a>
 </span><span id="__span-0-100"><a id="__codelineno-0-100" name="__codelineno-0-100"></a>    <span class="n">run_in_parallel</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
 </span><span id="__span-0-101"><a id="__codelineno-0-101" name="__codelineno-0-101"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Whether the guardrail runs concurrently with the agent (True, default) or before</span>
-</span><span id="__span-0-102"><a id="__codelineno-0-102" name="__codelineno-0-102"></a><span class="sd">    the agent starts (False).</span>
+</span><span id="__span-0-102"><a id="__codelineno-0-102" name="__codelineno-0-102"></a><span class="sd">    the agent starts (False). Handoff checks always block the destination model.</span>
 </span><span id="__span-0-103"><a id="__codelineno-0-103" name="__codelineno-0-103"></a><span class="sd">    &quot;&quot;&quot;</span>
 </span><span id="__span-0-104"><a id="__codelineno-0-104" name="__codelineno-0-104"></a>
 </span><span id="__span-0-105"><a id="__codelineno-0-105" name="__codelineno-0-105"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">get_name</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
@@ -2615,7 +2615,7 @@ function's name.</p>
     <div class="doc doc-contents ">
 
         <p>Whether the guardrail runs concurrently with the agent (True, default) or before
-the agent starts (False).</p>
+the agent starts (False). Handoff checks always block the destination model.</p>
 
     </div>
 
@@ -3009,7 +3009,7 @@ async def my_async_guardrail(...): ...
             <td>
               <div class="doc-md-description">
                 <p>Whether to run the guardrail concurrently with the agent (True, default)
-or before the agent starts (False).</p>
+or before the agent starts (False). Handoff checks always block the destination model.</p>
               </div>
             </td>
             <td>
@@ -3096,7 +3096,7 @@ or before the agent starts (False).</p>
 </span><span id="__span-0-255"><a id="__codelineno-0-255" name="__codelineno-0-255"></a><span class="sd">        func: The guardrail function to wrap.</span>
 </span><span id="__span-0-256"><a id="__codelineno-0-256" name="__codelineno-0-256"></a><span class="sd">        name: Optional name for the guardrail. If not provided, uses the function&#39;s name.</span>
 </span><span id="__span-0-257"><a id="__codelineno-0-257" name="__codelineno-0-257"></a><span class="sd">        run_in_parallel: Whether to run the guardrail concurrently with the agent (True, default)</span>
-</span><span id="__span-0-258"><a id="__codelineno-0-258" name="__codelineno-0-258"></a><span class="sd">            or before the agent starts (False).</span>
+</span><span id="__span-0-258"><a id="__codelineno-0-258" name="__codelineno-0-258"></a><span class="sd">            or before the agent starts (False). Handoff checks always block the destination model.</span>
 </span><span id="__span-0-259"><a id="__codelineno-0-259" name="__codelineno-0-259"></a><span class="sd">    &quot;&quot;&quot;</span>
 </span><span id="__span-0-260"><a id="__codelineno-0-260" name="__codelineno-0-260"></a>
 </span><span id="__span-0-261"><a id="__codelineno-0-261" name="__codelineno-0-261"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">decorator</span><span class="p">(</span>
