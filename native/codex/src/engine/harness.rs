@@ -239,11 +239,7 @@ pub(super) async fn open(
         Feature::RequestPermissionsTool,
         params.approval_policy != AskForApproval::Never,
     )?;
-    // The standalone session did not prompt to install skill dependencies unless
-    // the host explicitly selected an originator eligible for those prompts.
-    if std::env::var(codex_login::default_client::CODEX_INTERNAL_ORIGINATOR_OVERRIDE_ENV_VAR)
-        .is_err()
-    {
+    if !env.skill_install_eligible {
         config
             .features
             .set_enabled(Feature::SkillMcpDependencyInstall, false)?;
@@ -618,6 +614,7 @@ mod tests {
                 api_key: Some("test".into()),
                 base_url: None,
                 scratch_root: home.path().to_owned(),
+                skill_install_eligible: false,
             },
         )
         .await?;

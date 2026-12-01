@@ -1,5 +1,8 @@
 import asyncio
 import json
+import multiprocessing
+import os
+from concurrent.futures import ProcessPoolExecutor
 
 import pytest
 
@@ -22,7 +25,7 @@ def command(model, name):
     )
 
 
-def test_mentioned_skill_with_missing_server_reaches_model(mock_model, workspace):
+def _write_skill_with_missing_server(workspace):
     skill = workspace / ".agents" / "skills" / "local-probe"
     (skill / "agents").mkdir(parents=True)
     (skill / "SKILL.md").write_text(
@@ -34,11 +37,57 @@ def test_mentioned_skill_with_missing_server_reaches_model(mock_model, workspace
         "      transport: streamable_http\n      url: http://127.0.0.1:1/mcp\n",
         encoding="utf-8",
     )
+
+
+def test_mentioned_skill_with_missing_server_reaches_model(mock_model, workspace):
+    _write_skill_with_missing_server(workspace)
     mock_model.reply("done")
     agent = Agent(model="fixture", approval_policy="on-request")
     result = asyncio.run(agent.run("Use $local-probe.", workspace=workspace))
 
     assert result.final_output == "done"
+    assert "Silver maple." in json.dumps(mock_model.requests[0]["input"])
+
+
+def _run_skill_engines(workspace):
+    key = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"
+    agent = Agent(model="fixture", approval_policy="on-request")
+
+    async def run():
+        outcomes: list[str | None] = []
+        for initial, current in (
+            ("codex-tui", "codex-tui"),
+            ("fixture-private", "fixture-private"),
+            ("codex-tui", None),
+        ):
+            os.environ[key] = initial
+            async with Engine() as engine:
+                if current is None:
+                    os.environ.pop(key)
+                else:
+                    os.environ[key] = current
+                try:
+                    result = await engine.run(agent, "Use $local-probe.", workspace=workspace)
+                except RunError as exc:
+                    outcomes.append(exc.code)
+                else:
+                    outcomes.append(result.final_output)
+        return outcomes
+
+    return asyncio.run(run())
+
+
+def test_skill_prompt_uses_each_engines_startup_identity(mock_model, workspace):
+    _write_skill_with_missing_server(workspace)
+    mock_model.reply("done")
+    # Core caches the first explicit originator for the process. Keep that
+    # state out of the pytest worker and run all three engines in the same host.
+    with ProcessPoolExecutor(
+        max_workers=1, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        outcomes = pool.submit(_run_skill_engines, workspace).result(timeout=60)
+    assert outcomes == ["input_required", "done", "input_required"]
+    assert len(mock_model.requests) == 1
     assert "Silver maple." in json.dumps(mock_model.requests[0]["input"])
 
 

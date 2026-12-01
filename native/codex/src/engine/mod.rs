@@ -19,6 +19,7 @@ struct Environment {
     api_key: Option<String>,
     base_url: Option<String>,
     scratch_root: std::path::PathBuf,
+    skill_install_eligible: bool,
 }
 
 async fn serve(paths: Arg0DispatchPaths, mut input: Input, env: Environment) -> Result<()> {

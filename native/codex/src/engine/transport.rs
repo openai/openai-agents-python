@@ -3,6 +3,10 @@ use super::{Environment, serve};
 use crate::runtime;
 use anyhow::{Context, Result};
 use codex_core_api::Arg0DispatchPaths;
+use codex_login::default_client::{
+    CODEX_INTERNAL_ORIGINATOR_OVERRIDE_ENV_VAR, DEFAULT_ORIGINATOR, Originator,
+    is_first_party_originator,
+};
 use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
@@ -12,6 +16,23 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc, watch};
+
+// The standalone engine inherited its originator at startup. Core may further
+// restrict prompts, but a previous engine must never opt this one in.
+fn skill_install_eligible(originator_override: Option<String>) -> bool {
+    let Some(value) = originator_override else {
+        return false;
+    };
+    // Match Core's fallback for an override that is not a valid HTTP header.
+    let Ok(header_value) = value.parse() else {
+        return is_first_party_originator(DEFAULT_ORIGINATOR);
+    };
+    let originator = Originator {
+        value,
+        header_value,
+    };
+    is_first_party_originator(&originator.value)
+}
 
 pub(crate) struct Input {
     rx: mpsc::UnboundedReceiver<String>,
@@ -110,6 +131,9 @@ impl Transport {
                 api_key,
                 base_url,
                 scratch_root: std::path::absolute(std::env::temp_dir())?,
+                skill_install_eligible: skill_install_eligible(
+                    std::env::var(CODEX_INTERNAL_ORIGINATOR_OVERRIDE_ENV_VAR).ok(),
+                ),
             },
         );
         // Core starts background connections. Joining the request task alone
