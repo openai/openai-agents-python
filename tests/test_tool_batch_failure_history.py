@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+from contextlib import asynccontextmanager
 from typing import Any, cast
 
 import pytest
-from openai.types.responses import ResponseReasoningItem
+from openai.types.responses import (
+    ResponseCustomToolCall,
+    ResponseFunctionToolCall,
+    ResponseReasoningItem,
+)
+from openai.types.responses.response_function_tool_call import CallerProgram
+from openai.types.responses.response_output_item import Program
 
 from agents import (
     Agent,
     AgentsException,
+    CustomTool,
+    FunctionTool,
     GuardrailFunctionOutput,
     InputGuardrailTripwireTriggered,
     ModelSettings,
+    ProgrammaticToolCallingTool,
     RunHooks,
     Runner,
     RunState,
@@ -25,11 +37,15 @@ from agents import (
     ToolsToFinalOutputResult,
     UserError,
     input_guardrail,
+    output_guardrail,
     tool_input_guardrail,
     tool_output_guardrail,
 )
 from agents.decorators import tool
+from agents.exceptions import BaseExceptionGroup
 from agents.testing import ScriptedModel, assistant_message, function_call
+
+from .model_test_helpers import get_exact_output_stream_step
 
 
 def _shape(items: list[Any]) -> list[str]:
@@ -185,6 +201,1006 @@ async def test_completed_sibling_survives_tool_batch_failure(failure: str, strea
         ] == expected_reasoning
         assert effects == ["ticket"]
     finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", ["run", "timeout", "consumer", "immediate"])
+async def test_cancelled_batch_replays_only_checked_pairs_in_model_order(tmp_path, cancel):
+    responses = []
+    b_checked = asyncio.Event()
+    a_checked = asyncio.Event()
+    checking_x = asyncio.Event()
+    late_allow = asyncio.Event()
+    release = asyncio.Event()
+
+    @tool_output_guardrail
+    async def check(data):
+        if data.context.tool_call_id == "x":
+            await a_checked.wait()
+            checking_x.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                # The hook's live response can still change while cancelled children drain.
+                responses[0].output[0].id = "changed-reasoning"
+                responses[0].output[1].call_id = "changed-call"
+                late_allow.set()
+        if data.context.tool_call_id == "b":
+            return ToolGuardrailFunctionOutput.reject_content("withheld")
+        return ToolGuardrailFunctionOutput.allow()
+
+    @tool(tool_output_guardrails=[check])
+    async def write(key: str) -> str:
+        if key == "a":
+            await b_checked.wait()
+        return f"raw {key}"
+
+    class Hooks(RunHooks):
+        async def on_llm_end(self, context, agent, response):
+            responses.append(response)
+
+        async def on_tool_end(self, context, agent, tool, result):
+            if context.tool_call_id == "b":
+                b_checked.set()
+            elif context.tool_call_id == "a":
+                # The public response remains mutable after the tool has run.
+                responses[0].output[1].arguments = '{"key": "x"}'
+                a_checked.set()
+
+    calls = []
+    for key in ("a", "x", "b"):
+        calls.append(ResponseReasoningItem(id=f"rs_{key}", type="reasoning", summary=[]))
+        calls.append(function_call("write", {"key": key}, call_id=key))
+    model = ScriptedModel([calls, [assistant_message("done")]])
+    agent = Agent(name="support", model=model, tools=[write])
+    db = tmp_path / "history.db"
+    session = SQLiteSession("cancel", db)
+    stream = None
+    outputs = []
+    streamed_calls = {}
+    streamed_reasoning = []
+    if cancel in ("consumer", "immediate"):
+        stream = Runner.run_streamed(agent, "go", session=session, hooks=Hooks())
+
+        async def consume():
+            async for event in stream.stream_events():
+                if event.type != "run_item_stream_event":
+                    continue
+                if event.item.type == "tool_call_output_item":
+                    outputs.append(event.item.to_input_item())
+                elif event.item.type == "tool_call_item":
+                    streamed_calls[event.item.raw_item.call_id] = event.item
+                elif event.item.type == "reasoning_item":
+                    streamed_reasoning.append(event.item)
+
+        task = asyncio.create_task(consume())
+    else:
+        task = asyncio.create_task(Runner.run(agent, "go", session=session, hooks=Hooks()))
+    try:
+        await asyncio.wait_for(checking_x.wait(), 5)
+        # Public event wrappers can be edited after the sibling results are checked.
+        if cancel == "consumer":
+            pending = streamed_calls["x"]
+            pending.raw_item = pending.raw_item.model_copy(deep=True)
+        if cancel == "immediate":
+            assert stream is not None
+            a, b = streamed_calls["a"], streamed_calls["b"]
+            a.raw_item, b.raw_item = b.raw_item, a.raw_item
+            first, pending_reasoning = streamed_reasoning[:2]
+            first.raw_item, pending_reasoning.raw_item = pending_reasoning.raw_item, first.raw_item
+            stream.cancel(mode="immediate")
+            await asyncio.wait_for(task, 5)
+        elif cancel == "timeout":
+            # Expire the caller's timeout only after the checked siblings have finished.
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(task, 0)
+        else:
+            task.cancel("caller")
+            with pytest.raises(asyncio.CancelledError, match="caller"):
+                await asyncio.wait_for(task, 5)
+        if stream is not None:
+            assert stream.run_loop_task is not None
+            await asyncio.wait_for(asyncio.gather(stream.run_loop_task, return_exceptions=True), 5)
+            assert outputs == []
+            assert _shape(stream.to_input_list()) == ["user"]
+        await asyncio.wait_for(late_allow.wait(), 5)
+        session.close()
+        session = SQLiteSession("cancel", db)
+        history = await session.get_items()
+        assert _shape(history) == [
+            "user",
+            "reasoning",
+            "function_call:a",
+            "reasoning",
+            "function_call:b",
+            "function_call_output:a",
+            "function_call_output:b",
+        ]
+        assert [item["id"] for item in history if item.get("type") == "reasoning"] == [
+            "rs_a",
+            "rs_b",
+        ]
+        assert [
+            json.loads(item["arguments"]) for item in history if item.get("type") == "function_call"
+        ] == [{"key": "a"}, {"key": "b"}]
+        assert [
+            item["output"] for item in history if item.get("type") == "function_call_output"
+        ] == ["raw a", "withheld"]
+        await Runner.run(agent, "continue", session=session)
+        assert model.last_call is not None
+        assert model.last_call.input == [*history, {"role": "user", "content": "continue"}]
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if stream is not None and stream.run_loop_task is not None:
+            await asyncio.gather(stream.run_loop_task, return_exceptions=True)
+        session.close()
+
+
+@asynccontextmanager
+async def _cancel_run_on_exit(agent, session, hooks, streaming):
+    """Run until the test reaches its checkpoint, then cancel and settle the public runner."""
+    stream = None
+    if streaming:
+        stream = Runner.run_streamed(agent, "go", session=session, hooks=hooks)
+
+        async def drain():
+            async for _ in stream.stream_events():
+                pass
+
+        task = asyncio.create_task(drain())
+    else:
+        task = asyncio.create_task(Runner.run(agent, "go", session=session, hooks=hooks))
+    try:
+        yield
+        if stream is not None:
+            stream.cancel()
+            await asyncio.wait_for(task, 5)
+        else:
+            task.cancel("caller")
+            with pytest.raises(asyncio.CancelledError, match="caller"):
+                await asyncio.wait_for(task, 5)
+    finally:
+        if not task.done():
+            if stream is not None:
+                stream.cancel()
+            else:
+                task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+async def test_cancelled_batch_keeps_first_validated_occurrence(tmp_path, streaming, shared):
+    responses = []
+    checked = set()
+    ready = asyncio.Event()
+    pending = asyncio.Event()
+    effects = []
+
+    @tool
+    async def write(key: str) -> str:
+        effects.append(key)
+        if key == "x":
+            pending.set()
+            await asyncio.Future()
+        return key
+
+    class Hooks(RunHooks):
+        async def on_llm_end(self, context, agent, response):
+            responses.append(response)
+
+        async def on_tool_end(self, context, agent, tool, result):
+            checked.add(context.tool_call_id)
+            if {"a", "b"} <= checked:
+                ready.set()
+
+    def call(key):
+        return function_call("write", {"key": key}, call_id=key)
+
+    a = call("a")
+    current = []
+    for key in ("old", "a", "b", "x"):
+        current.append(ResponseReasoningItem(id=f"rs_{key}", type="reasoning", summary=[]))
+        current.append(a if key == "a" else call(key))
+    # A duplicate can be a new object or the very same call. Only the first "a" ran.
+    current.extend(
+        [
+            ResponseReasoningItem(id="rs_duplicate", type="reasoning", summary=[]),
+            a if shared else call("a"),
+        ]
+    )
+    model = ScriptedModel([[call("old")], current, [assistant_message("done")]])
+    agent = Agent(name="support", model=model, tools=[write])
+    db = tmp_path / "history.db"
+    session = SQLiteSession("cancel", db)
+    try:
+        async with _cancel_run_on_exit(agent, session, Hooks(), streaming):
+            await asyncio.wait_for(asyncio.gather(ready.wait(), pending.wait()), 5)
+            # The first call is already saved. A late edit cannot make a new call a duplicate.
+            old = responses[0].output[0]
+            old.call_id = "a"
+            old.arguments = call("a").arguments
+
+        session.close()
+        session = SQLiteSession("cancel", db)
+        history = await session.get_items()
+        assert _shape(history) == [
+            "user",
+            "function_call:old",
+            "function_call_output:old",
+            "reasoning",
+            "function_call:a",
+            "reasoning",
+            "function_call:b",
+            "function_call_output:a",
+            "function_call_output:b",
+        ]
+        assert [i["id"] for i in history if i.get("type") == "reasoning"] == ["rs_a", "rs_b"]
+        assert sorted(effects) == ["a", "b", "old", "x"]
+        await Runner.run(agent, "continue", session=session)
+        assert model.last_call is not None
+        assert model.last_call.input == [*history, {"role": "user", "content": "continue"}]
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+async def test_cancelled_mixed_batch_stays_excluded_with_duplicate_native_calls(
+    tmp_path, streaming, shared
+):
+    checked = asyncio.Event()
+    pending = asyncio.Event()
+    effects = []
+
+    @tool
+    async def write() -> str:
+        effects.append("write")
+        return "done"
+
+    async def native(context, value):
+        effects.append("native")
+        pending.set()
+        await asyncio.Future()
+
+    class Hooks(RunHooks):
+        async def on_tool_end(self, context, agent, tool, result):
+            if tool.name == "write":
+                checked.set()
+
+    n = ResponseCustomToolCall(type="custom_tool_call", name="native", call_id="n", input="text")
+    calls = [function_call("write", {}, call_id="a"), n, n if shared else n.model_copy(deep=True)]
+    model = ScriptedModel(
+        [
+            get_exact_output_stream_step(calls) if streaming else calls,
+            [assistant_message("done")],
+        ]
+    )
+    agent = Agent(
+        name="support",
+        model=model,
+        tools=[
+            write,
+            CustomTool(name="native", description="synthetic", on_invoke_tool=native),
+        ],
+    )
+    db = tmp_path / "mixed.db"
+    session = SQLiteSession("cancel", db)
+    try:
+        async with _cancel_run_on_exit(agent, session, Hooks(), streaming):
+            await asyncio.wait_for(asyncio.gather(checked.wait(), pending.wait()), 5)
+
+        session.close()
+        session = SQLiteSession("cancel", db)
+        history = await session.get_items()
+        assert sorted(effects) == ["native", "write"]
+        assert _shape(history) == ["user"]
+        await Runner.run(agent, "continue", session=session)
+        assert model.last_call is not None
+        assert model.last_call.input == [*history, {"role": "user", "content": "continue"}]
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_cancelled_batch_keeps_only_matching_program_children(tmp_path, streaming):
+    parent = CallerProgram(type="program", caller_id="p")
+    checked = set()
+    ready = asyncio.Event()
+    pending = asyncio.Event()
+
+    def child(key):
+        item = function_call("write", {"key": key}, call_id=key)
+        item.caller = parent.model_copy()
+        return item
+
+    class Hooks(RunHooks):
+        async def on_tool_start(self, context, agent, tool):
+            if context.tool_call_id in ("direct", "restored"):
+                context.tool_call.caller = None
+
+        async def on_tool_end(self, context, agent, tool, result):
+            checked.add(context.tool_call_id)
+            if {"ok", "direct", "restored", "relabeled"} <= checked:
+                ready.set()
+
+    async def write(context, arguments):
+        key = context.tool_call_id
+        if key == "x":
+            pending.set()
+            await asyncio.Future()
+        if key == "restored":
+            context.tool_call.caller = parent.model_copy()
+        if key == "relabeled":
+            context.tool_call.caller.caller_id = "other"
+        return key
+
+    program = Program(id="prog", type="program", call_id="p", code="write()", fingerprint="test")
+    first = [program, child("old")]
+    current = [child(k) for k in ("ok", "direct", "restored", "relabeled", "x")]
+    model = ScriptedModel(
+        [
+            get_exact_output_stream_step(first) if streaming else first,
+            current,
+            [assistant_message("done")],
+        ]
+    )
+    write_tool = FunctionTool(
+        name="write",
+        description="write",
+        params_json_schema={"type": "object"},
+        on_invoke_tool=write,
+        allowed_callers=["direct", "programmatic"],
+    )
+    agent = Agent(name="support", model=model, tools=[ProgrammaticToolCallingTool(), write_tool])
+    db = tmp_path / "history.db"
+    session = SQLiteSession("cancel", db)
+    try:
+        async with _cancel_run_on_exit(agent, session, Hooks(), streaming):
+            await asyncio.wait_for(asyncio.gather(ready.wait(), pending.wait()), 5)
+        session.close()
+        session = SQLiteSession("cancel", db)
+        saved = await session.get_items()
+        assert _shape(saved) == [
+            "user",
+            "program:p",
+            "function_call:old",
+            "function_call_output:old",
+            "function_call:ok",
+            "function_call_output:ok",
+        ]
+        assert all(item["caller"] == parent.model_dump() for item in saved[2:])
+        # The ordinary reader prunes the unfinished program as a unit. No orphan output.
+        await Runner.run(agent, "next", session=session)
+        assert model.last_call is not None
+        assert model.last_call.input == [saved[0], {"role": "user", "content": "next"}]
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "batch",
+    [
+        "accepted",
+        "timed",
+        "input_guarded",
+        "lone",
+        "terminal_guarded",
+        "changed_args",
+        "changed_id",
+    ],
+)
+async def test_cancel_from_tool_cleanup_preserves_caller_outcome(batch):
+    admitted = asyncio.Event()
+    checked = asyncio.Event()
+    blocked = asyncio.Event()
+    second_cancel = asyncio.Event()
+
+    @input_guardrail
+    async def admit(context, agent, value):
+        admitted.set()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    @output_guardrail
+    async def check_output(context, agent, value):
+        pytest.fail("The batch has not produced a final output.")
+
+    responses = []
+    seen = []
+
+    async def write(context, arguments):
+        key = json.loads(arguments)["key"]
+        seen.append(key)
+        if key == "a" and batch == "changed_id":
+            responses[0].output[0].call_id = "x"
+        if key == "x":
+            if batch != "lone":
+                await checked.wait()
+            if batch == "input_guarded":
+                await admitted.wait()
+            blocked.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                assert task.cancel("second")
+                second_cancel.set()
+                raise
+        return key
+
+    class Hooks(RunHooks):
+        async def on_llm_end(self, context, agent, response):
+            responses.append(response)
+
+        async def on_tool_start(self, context, agent, tool):
+            if context.tool_call_id == "a" and batch == "changed_args":
+                responses[0].output[0].arguments = '{"key":"other"}'
+
+        async def on_tool_end(self, context, agent, tool, result):
+            if batch == "changed_args":
+                responses[0].output[0].arguments = original_arguments
+            if batch == "changed_id":
+                responses[0].output[0].call_id = "a"
+            checked.set()
+
+    keys = ("x",) if batch == "lone" else ("a", "x")
+    calls = [function_call("write", {"key": k}, call_id=k) for k in keys]
+    original_arguments = calls[0].arguments
+    agent = Agent(
+        name="support",
+        model=ScriptedModel([calls]),
+        tools=[
+            FunctionTool(
+                name="write",
+                description="write",
+                params_json_schema={
+                    "type": "object",
+                    "properties": {"key": {"type": "string"}},
+                    "required": ["key"],
+                    "additionalProperties": False,
+                },
+                on_invoke_tool=write,
+                timeout_seconds=30 if batch == "timed" else None,
+            )
+        ],
+        input_guardrails=[admit] if batch == "input_guarded" else [],
+        output_guardrails=[check_output] if batch == "terminal_guarded" else [],
+        tool_use_behavior="stop_on_first_tool" if batch == "terminal_guarded" else "run_llm_again",
+    )
+    session = SQLiteSession("cancel-cleanup")
+    task = asyncio.create_task(Runner.run(agent, "go", session=session, hooks=Hooks()))
+    try:
+        await asyncio.wait_for(blocked.wait(), 5)
+        task.cancel("caller")
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await asyncio.wait_for(task, 5)
+        assert second_cancel.is_set()
+        if batch == "changed_args":
+            assert "other" in seen
+        if batch in ("lone", "terminal_guarded", "changed_args", "changed_id"):
+            # Without a recoverable pair, a second cancellation keeps its existing behavior.
+            assert caught.value.args == ("second",)
+            assert _shape(await session.get_items()) == ["user"]
+        else:
+            assert caught.value.args == ("caller",)
+            assert _shape(await session.get_items()) == [
+                "user",
+                "function_call:a",
+                "function_call_output:a",
+            ]
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("target", "field", "changed"),
+    [
+        ("context", "call_id", "other-id"),
+        ("context", "name", "other-name"),
+        ("context", "namespace", "other-namespace"),
+        ("context", "arguments", '{"key":"other"}'),
+        ("raw", "id", "other-item"),
+        ("raw", "call_id", "other-id"),
+        ("raw", "name", "other-name"),
+        ("raw", "namespace", "other-namespace"),
+        ("raw", "arguments", '{"key":"other"}'),
+        ("raw", "status", "completed"),
+    ],
+)
+async def test_cancelled_batch_matches_dispatch(streaming, target, field, changed):
+    checked = asyncio.Event()
+    calls = []
+    seen = []
+
+    class ById(ResponseFunctionToolCall):
+        def __eq__(self, other):
+            return isinstance(other, ResponseFunctionToolCall) and self.id == other.id
+
+    class Hooks(RunHooks):
+        async def on_llm_end(self, context, agent, response):
+            call = response.output[0]
+            calls.append((call, getattr(call, field, None)))
+            if target == "context" and field == "call_id":
+                call.call_id = changed
+
+        async def on_tool_start(self, context, agent, tool):
+            if context.tool_call_id != "a":
+                return
+            if target == "raw":
+                context.tool_call = context.tool_call.model_copy(update={field: changed})
+            elif field != "call_id":
+                setattr(calls[0][0], field, changed)
+                setattr(context, "tool_" + field, changed)
+
+        async def on_tool_end(self, context, agent, tool, result):
+            checked.set()
+
+    def write(context, arguments):
+        if context.tool_call_id == "x":
+            return asyncio.Future()
+        if target == "raw":
+            seen.append(getattr(context.tool_call, field))
+        elif field == "arguments":
+            seen.append(arguments)
+        else:
+            seen.append(getattr(context, "tool_" + field))
+        # Restore the public call after observing the actual handoff.
+        call, original = calls[0]
+        setattr(call, field, original)
+        return asyncio.sleep(0, result="done")
+
+    first = function_call("write", {"key": "a"}, call_id="a")
+    if target == "raw":
+        first = ById(**first.model_dump(exclude_unset=True, by_alias=True))
+    model = ScriptedModel(
+        [[first, function_call("write", {"key": "x"}, call_id="x")], [assistant_message("done")]]
+    )
+    agent = Agent(
+        name="support",
+        model=model,
+        tools=[
+            FunctionTool(
+                name="write",
+                description="write",
+                params_json_schema={
+                    "type": "object",
+                    "properties": {"key": {"type": "string"}},
+                    "required": ["key"],
+                    "additionalProperties": False,
+                },
+                on_invoke_tool=write,
+            )
+        ],
+    )
+    session = SQLiteSession("cancel-dispatch")
+    try:
+        async with _cancel_run_on_exit(agent, session, Hooks(), streaming):
+            await asyncio.wait_for(checked.wait(), 5)
+        assert seen == [changed]
+        saved = await session.get_items()
+        assert _shape(saved) == (
+            ["user", "function_call:a", "function_call_output:a"] if field == "status" else ["user"]
+        )
+        await Runner.run(agent, "next", session=session)
+        assert model.last_call is not None
+        assert model.last_call.input == [*saved, {"role": "user", "content": "next"}]
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_cancelled_batch_snapshot_failure_drains_sibling(streaming):
+    armed, checked, started, stopped, release = (asyncio.Event() for _ in range(5))
+    effects = []
+
+    class Call(ResponseFunctionToolCall):
+        def model_dump(self, **kwargs):
+            if armed.is_set():
+                raise GeneratorExit("snapshot")
+            return super().model_dump(**kwargs)
+
+    @tool
+    async def write(key: str) -> str:
+        if key == "x":
+            started.set()
+            try:
+                await release.wait()
+                effects.append(key)
+            finally:
+                stopped.set()
+        return key
+
+    class Hooks(RunHooks):
+        async def on_tool_end(self, context, agent, tool, result):
+            checked.set()
+
+    first = function_call("write", {"key": "a"}, call_id="a")
+    call = Call(**first.model_dump(exclude_unset=True, by_alias=True))
+    model = ScriptedModel([[call, function_call("write", {"key": "x"}, call_id="x")]])
+    agent = Agent(name="support", model=model, tools=[write])
+    session = SQLiteSession("snapshot")
+    try:
+        if streaming:
+            stream = Runner.run_streamed(agent, "go", session=session, hooks=Hooks())
+
+            async def drain():
+                async for _ in stream.stream_events():
+                    pass
+
+            task = asyncio.create_task(drain())
+        else:
+            task = asyncio.create_task(Runner.run(agent, "go", session=session, hooks=Hooks()))
+        await asyncio.wait_for(asyncio.gather(checked.wait(), started.wait()), 5)
+        armed.set()
+        if streaming:
+            stream.cancel(mode="immediate")
+        else:
+            task.cancel("caller")
+        with pytest.raises(GeneratorExit, match="snapshot"):
+            await asyncio.wait_for(task, 5)
+        assert stopped.is_set()
+        release.set()
+        assert effects == []
+        assert _shape(await session.get_items()) == ["user"]
+    finally:
+        armed.clear()
+        release.set()
+        await asyncio.wait_for(stopped.wait(), 5)
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "save"),
+    [
+        ("run", "slow"),
+        ("consumer", "slow"),
+        ("run", "cancel"),
+        ("run", "group"),
+        ("stream", "group"),
+        ("run", "exit"),
+        ("run", "unknown"),
+        ("run", "committed"),
+        ("run", "interrupt"),
+        ("guarded", "interrupt"),
+    ],
+)
+async def test_cancelled_batch_settles_one_session_write(mode, save):
+    checked = asyncio.Event()
+    saving = asyncio.Event()
+    release = asyncio.Event()
+    attempts = []
+
+    class BrokenHandler(logging.Handler):
+        def emit(self, record):
+            raise OSError("logging unavailable")
+
+    class HybridCancellation(asyncio.CancelledError, Exception):
+        pass
+
+    class Session(SQLiteSession):
+        async def add_items(self, items):
+            if any(item.get("type") == "function_call_output" for item in items):
+                attempts.append(_shape(items))
+                saving.set()
+                await release.wait()
+                if save == "cancel":
+                    raise asyncio.CancelledError("session")
+                if save in ("group", "exit", "unknown"):
+                    cause = {
+                        "group": OSError("save"),
+                        "exit": GeneratorExit(),
+                        "unknown": BaseException(),
+                    }[save]
+                    raise BaseExceptionGroup(
+                        "session",
+                        [
+                            cause,
+                            BaseExceptionGroup(
+                                "drain", [asyncio.CancelledError(), HybridCancellation()]
+                            ),
+                        ],
+                    )
+                await super().add_items(items)
+                if save == "committed":
+                    raise OSError("acknowledgement lost")
+                return
+            await super().add_items(items)
+
+    @tool
+    async def write(key: str) -> str:
+        if key == "x":
+            await asyncio.Future()
+        return key
+
+    class Hooks(RunHooks):
+        async def on_tool_end(self, context, agent, tool, result):
+            checked.set()
+
+    @input_guardrail
+    async def admit(context, agent, value):
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    agent = Agent(
+        name="support",
+        model=ScriptedModel([[function_call("write", {"key": k}, call_id=k) for k in ("a", "x")]]),
+        tools=[write],
+        input_guardrails=[admit] if mode == "guarded" else [],
+    )
+    session = Session("cancel-save")
+    logger = logging.getLogger("openai.agents")
+    handler = BrokenHandler(logging.WARNING)
+    stream = None
+
+    async def drain():
+        assert stream is not None
+        async for _ in stream.stream_events():
+            pass
+
+    if mode in ("consumer", "stream"):
+        stream = Runner.run_streamed(agent, "go", session=session, hooks=Hooks())
+        task = asyncio.create_task(drain())
+    else:
+        task = asyncio.create_task(Runner.run(agent, "go", session=session, hooks=Hooks()))
+    try:
+        await asyncio.wait_for(checked.wait(), 5)
+        if mode == "stream":
+            assert stream is not None
+            stream.cancel(mode="immediate")
+        else:
+            task.cancel("caller")
+        await asyncio.wait_for(saving.wait(), 5)
+        if mode == "consumer":
+            # A cancelled queue consumer can return before the producer finishes saving.
+            with pytest.raises(asyncio.CancelledError, match="caller"):
+                await asyncio.wait_for(task, 5)
+        else:
+            assert not task.done()
+        assert _shape(await session.get_items()) == ["user"]
+        if save == "group":
+            logger.addHandler(handler)
+        if save == "interrupt":
+            task.cancel("second")
+        release.set()
+        if mode == "consumer":
+            await asyncio.wait_for(drain(), 5)
+        elif mode == "stream":
+            await asyncio.wait_for(task, 5)
+        elif save in ("exit", "unknown"):
+            with pytest.raises(BaseExceptionGroup, match="session"):
+                await asyncio.wait_for(task, 5)
+        else:
+            with pytest.raises(asyncio.CancelledError, match="caller"):
+                await asyncio.wait_for(task, 5)
+        pair = ["function_call:a", "function_call_output:a"]
+        assert attempts == [pair]
+        assert _shape(await session.get_items()) == (
+            ["user"]
+            if save in ("cancel", "interrupt", "group", "exit", "unknown")
+            else ["user", *pair]
+        )
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if stream is not None and stream.run_loop_task is not None:
+            await asyncio.gather(stream.run_loop_task, return_exceptions=True)
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_cancelled_batch_uses_turn_settings_without_resolving_again(streaming):
+    responses = []
+    checked = asyncio.Event()
+    started = asyncio.Event()
+
+    class Settings(ModelSettings):
+        def resolve(self, override):
+            if started.is_set():
+                raise RuntimeError("Do not resolve settings again during cancellation")
+            return super().resolve(override)
+
+    @tool
+    async def write(key: str) -> str:
+        if key == "x":
+            await checked.wait()
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                responses[0].response_id = "changed-response"
+        return key
+
+    class Hooks(RunHooks):
+        async def on_llm_end(self, context, agent, response):
+            responses.append(response)
+
+        async def on_agent_start(self, context, agent):
+            agent.model_settings.store = False
+
+        async def on_tool_end(self, context, agent, tool, result):
+            agent.model_settings.store = True
+            checked.set()
+
+    model = ScriptedModel([[function_call("write", {"key": k}, call_id=k) for k in ("a", "x")]])
+    agent = Agent(
+        name="support",
+        model=model,
+        model_settings=Settings(store=True),
+        tools=[write],
+    )
+    deferred = []
+
+    class Session(SQLiteSession):
+        async def run_compaction(self, args):
+            pytest.fail("Compaction must be deferred for local tool outputs")
+
+        async def _defer_compaction(self, response_id, *, store):
+            deferred.append((response_id, store))
+
+    session = Session("cancel-settings")
+    try:
+        async with _cancel_run_on_exit(agent, session, Hooks(), streaming):
+            await asyncio.wait_for(started.wait(), 5)
+        assert model.last_call is not None
+        assert model.last_call.model_settings.store is False
+        assert deferred == [("resp-789", False)]
+        assert _shape(await session.get_items()) == [
+            "user",
+            "function_call:a",
+            "function_call_output:a",
+        ]
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_cancelled_batch_cannot_reverse_an_input_rejection(tmp_path, streaming):
+    checked = asyncio.Event()
+    pending = asyncio.Event()
+    rejected = asyncio.Event()
+    verdict = GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    @input_guardrail
+    async def admission(context, agent, value):
+        await checked.wait()
+        await pending.wait()
+        return verdict
+
+    @tool
+    async def write(key: str) -> str:
+        if key == "x":
+            pending.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # The tripwire has already fired and caused this tool's cancellation.
+                rejected.set()
+                verdict.tripwire_triggered = False
+                if stream is not None:
+                    stream.cancel()
+                else:
+                    task.cancel("caller")
+                raise
+        return key
+
+    class Hooks(RunHooks):
+        async def on_tool_end(self, context, agent, tool, result):
+            checked.set()
+
+    model = ScriptedModel(
+        [
+            [function_call("write", {"key": k}, call_id=k) for k in ("a", "x")],
+            [assistant_message("done")],
+        ]
+    )
+    agent = Agent(name="support", model=model, tools=[write], input_guardrails=[admission])
+    db = tmp_path / "rejected.db"
+    session = SQLiteSession("cancel", db)
+    stream = None
+    try:
+        if streaming:
+            stream = Runner.run_streamed(agent, "go", session=session, hooks=Hooks())
+
+            async def drain():
+                async for _ in stream.stream_events():
+                    pass
+
+            task = asyncio.create_task(drain())
+            await asyncio.wait_for(task, 5)
+        else:
+            task = asyncio.create_task(Runner.run(agent, "go", session=session, hooks=Hooks()))
+            with pytest.raises(asyncio.CancelledError, match="caller"):
+                await asyncio.wait_for(task, 5)
+        assert rejected.is_set()
+        session.close()
+        session = SQLiteSession("cancel", db)
+        history = await session.get_items()
+        assert _shape(history) == ["user"]
+        await Runner.run(Agent(name="next", model=model), "continue", session=session)
+        assert model.last_call is not None
+        assert model.last_call.input == [*history, {"role": "user", "content": "continue"}]
+    finally:
+        if stream is not None:
+            stream.cancel()
+            if stream.run_loop_task is not None:
+                await asyncio.gather(stream.run_loop_task, return_exceptions=True)
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["input_pending", "terminal", "nonterminal"])
+async def test_cancelled_batch_respects_agent_guardrails(gate):
+    checked = asyncio.Event()
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+
+    @input_guardrail
+    async def admission(context, agent, value):
+        if gate == "input_pending":
+            await release.wait()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    @output_guardrail
+    async def terminal_check(context, agent, value):
+        pytest.fail("The batch has not produced a final output.")
+
+    @tool
+    async def write(key: str) -> str:
+        if key == "x":
+            await checked.wait()
+            blocked.set()
+            await release.wait()
+        return key
+
+    class Hooks(RunHooks):
+        async def on_tool_end(self, context, agent, tool, result):
+            if context.tool_call_id == "a":
+                checked.set()
+
+    agent = Agent(
+        name="support",
+        model=ScriptedModel([[function_call("write", {"key": k}, call_id=k) for k in ("a", "x")]]),
+        tools=[write],
+        input_guardrails=[admission],
+        output_guardrails=[terminal_check],
+        tool_use_behavior="stop_on_first_tool" if gate == "terminal" else "run_llm_again",
+    )
+    session = SQLiteSession("cancel-guarded")
+    task = asyncio.create_task(Runner.run(agent, "go", session=session, hooks=Hooks()))
+    try:
+        await asyncio.wait_for(blocked.wait(), 5)
+        task.cancel("caller")
+        if gate == "nonterminal":
+            # Let X return in the same loop iteration as the parent's cancellation request.
+            release.set()
+        with pytest.raises(asyncio.CancelledError, match="caller"):
+            await asyncio.wait_for(task, 5)
+        expected = ["function_call:a", "function_call_output:a"] if gate == "nonterminal" else []
+        assert _shape(await session.get_items()) == ["user", *expected]
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         session.close()
 
 

@@ -16,7 +16,7 @@ from .._function_tool_arguments import FunctionToolApproval
 from ..agent import Agent, ToolsToFinalOutputResult
 from ..guardrail import OutputGuardrailResult
 from ..handoffs import Handoff
-from ..items import ModelResponse, RunItem, ToolApprovalItem, TResponseInputItem
+from ..items import ModelResponse, RunItem, ToolApprovalItem, ToolCallOutputItem, TResponseInputItem
 from ..tool import (
     ApplyPatchTool,
     ComputerTool,
@@ -67,10 +67,21 @@ class ToolRunHandoff:
 
 
 @dataclass
+class _CancelledFunctionCall:
+    """The validated call and, once checked, the output of this exact dispatch."""
+
+    call: ResponseFunctionToolCall
+    output: ToolCallOutputItem | None = None
+
+
+@dataclass
 class ToolRunFunction:
     tool_call: ResponseFunctionToolCall
     function_tool: FunctionTool
     _approval_evaluation: FunctionToolApproval | None = dataclasses.field(default=None, repr=False)
+    _cancelled_call: _CancelledFunctionCall | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 @dataclass

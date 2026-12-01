@@ -30,6 +30,7 @@ async def gather_with_cancel(
     /,
     *,
     on_child_failure: Callable[[BaseException], None] | None = None,
+    on_parent_cancel: Callable[[asyncio.CancelledError], None] | None = None,
     cancelled_children: set[asyncio.Task[Any]] | None = None,
     cancelled_children_timeout: float = 0.0,
 ) -> tuple[T1, T2]: ...
@@ -43,6 +44,7 @@ async def gather_with_cancel(
     /,
     *,
     on_child_failure: Callable[[BaseException], None] | None = None,
+    on_parent_cancel: Callable[[asyncio.CancelledError], None] | None = None,
     cancelled_children: set[asyncio.Task[Any]] | None = None,
     cancelled_children_timeout: float = 0.0,
 ) -> tuple[T1, T2, T3]: ...
@@ -57,6 +59,7 @@ async def gather_with_cancel(
     /,
     *,
     on_child_failure: Callable[[BaseException], None] | None = None,
+    on_parent_cancel: Callable[[asyncio.CancelledError], None] | None = None,
     cancelled_children: set[asyncio.Task[Any]] | None = None,
     cancelled_children_timeout: float = 0.0,
 ) -> tuple[T1, T2, T3, T4]: ...
@@ -72,6 +75,7 @@ async def gather_with_cancel(
     /,
     *,
     on_child_failure: Callable[[BaseException], None] | None = None,
+    on_parent_cancel: Callable[[asyncio.CancelledError], None] | None = None,
     cancelled_children: set[asyncio.Task[Any]] | None = None,
     cancelled_children_timeout: float = 0.0,
 ) -> tuple[T1, T2, T3, T4, T5]: ...
@@ -88,6 +92,7 @@ async def gather_with_cancel(
     /,
     *,
     on_child_failure: Callable[[BaseException], None] | None = None,
+    on_parent_cancel: Callable[[asyncio.CancelledError], None] | None = None,
     cancelled_children: set[asyncio.Task[Any]] | None = None,
     cancelled_children_timeout: float = 0.0,
 ) -> tuple[T1, T2, T3, T4, T5, T6]: ...
@@ -97,6 +102,7 @@ async def gather_with_cancel(
 async def gather_with_cancel(
     *awaitables: Awaitable[T],
     on_child_failure: Callable[[BaseException], None] | None = None,
+    on_parent_cancel: Callable[[asyncio.CancelledError], None] | None = None,
     cancelled_children: set[asyncio.Task[Any]] | None = None,
     cancelled_children_timeout: float = 0.0,
 ) -> tuple[T, ...]: ...
@@ -105,6 +111,7 @@ async def gather_with_cancel(
 async def gather_with_cancel(
     *awaitables: Awaitable[Any],
     on_child_failure: Callable[[BaseException], None] | None = None,
+    on_parent_cancel: Callable[[asyncio.CancelledError], None] | None = None,
     cancelled_children: set[asyncio.Task[Any]] | None = None,
     cancelled_children_timeout: float = 0.0,
 ) -> tuple[Any, ...]:
@@ -113,14 +120,20 @@ async def gather_with_cancel(
     ``cancelled_children`` records children whose cancellation cleanup is already
     owned by the caller. A sibling failure gives them ``cancelled_children_timeout``
     seconds to finish before cancelling again. Parent cancellation always cancels
-    all unfinished children without waiting for that grace period.
+    all unfinished children without waiting for that grace period. When provided,
+    ``on_parent_cancel`` runs synchronously before child teardown.
     """
     tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
     gather_future = asyncio.gather(*tasks)
     gather_future.add_done_callback(_consume_future_exception)
     child_failed = False
     try:
-        await asyncio.wait((gather_future,))
+        try:
+            await asyncio.wait((gather_future,))
+        except asyncio.CancelledError as error:
+            if on_parent_cancel is not None:
+                on_parent_cancel(error)
+            raise
         try:
             return tuple(gather_future.result())
         except BaseException as error:

@@ -2299,20 +2299,25 @@ async def _invoke_function_tool_with_metadata(
     function_tool: FunctionTool,
     context: ToolContext[Any],
     arguments: str,
+    on_dispatch: Callable[[], None] | None = None,
 ) -> _FunctionToolInvocationResult:
     """Invoke a function tool and identify default SDK-generated timeout outputs."""
     _consume_function_tool_default_failure(context)
     invoke_context = _get_function_tool_invoke_context(function_tool, context)
     timeout_seconds = function_tool.timeout_seconds
+    invoke = function_tool.on_invoke_tool
+    # Record the handoff before calling user code. A timed awaitable can start later.
+    if on_dispatch is not None:
+        on_dispatch()
     if timeout_seconds is None:
-        output = await function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+        output = await invoke(cast(Any, invoke_context), arguments)
         return _FunctionToolInvocationResult(
             output,
             is_sdk_generated_error=_consume_function_tool_default_failure(context),
         )
 
     tool_task: asyncio.Future[Any] = asyncio.ensure_future(
-        function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+        invoke(cast(Any, invoke_context), arguments)
     )
     try:
         output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)

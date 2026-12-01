@@ -11,14 +11,14 @@ import hashlib
 import inspect
 import json
 from collections import Counter, deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 from .. import _debug
 from .._tool_identity import get_hosted_mcp_approval_request_identity
 from .._tool_invocation import tool_output_identity
 from ..agent import Agent
-from ..exceptions import UserError
+from ..exceptions import BaseExceptionGroup, UserError, _is_cancelled_batch_recovery_error
 from ..items import (
     HandoffOutputItem,
     InputItem,
@@ -51,6 +51,7 @@ from ..memory.session import (
     _get_session_wrapper,
     _HistoryWindow,
 )
+from ..model_settings import ModelSettings
 from ..models.fake_id import FAKE_RESPONSES_ID
 from ..run_config import RunConfig
 from ..run_context import RunContextWrapper
@@ -803,6 +804,71 @@ async def _apply_post_write_compaction(
     finally:
         if wrapper is not None:
             wrapper._session_compaction_is_automatic = False  # type: ignore[attr-defined]
+
+
+class _CancelledToolBatch:
+    """One turn's session-only recovery, closed by the first owner to observe cancellation."""
+
+    def __init__(self, input_accepted: Callable[[], bool]):
+        self.input_accepted = input_accepted
+        self.snapshot: Callable[[], None] | None = None
+        self.error: asyncio.CancelledError | None = None
+        self.snapshot_error: BaseException | None = None
+        self.items: list[RunItem] = []
+        self.model_items: list[RunItem] = []
+        self.response_id: str | None = None
+        self.store: bool | None = None
+        self.settings_available = False
+
+    def request_settings(self, settings: ModelSettings) -> ModelSettings:
+        # Capture the scalar at dispatch. Hooks can mutate the same object later.
+        try:
+            self.store = settings.store
+            self.settings_available = True
+        except (Exception, asyncio.CancelledError, BaseExceptionGroup) as exc:
+            if not _is_cancelled_batch_recovery_error(exc):
+                raise
+            self.settings_available = False
+        return settings
+
+    def freeze(self, error: asyncio.CancelledError) -> None:
+        if self.error is not None:
+            return
+        self.error = error
+        try:
+            if self.snapshot is not None and self.settings_available and self.input_accepted():
+                self.snapshot()
+        except BaseException as exc:
+            # Nothing from this callback may interrupt the owner's child cleanup.
+            self.snapshot_error = exc
+
+    async def reraise_after_save(
+        self,
+        session: Session | None,
+        reasoning_item_id_policy: ReasoningItemIdPolicy | None,
+        wrapper: RunContextWrapper[Any],
+    ) -> None:
+        if self.snapshot_error is not None:
+            if not _is_cancelled_batch_recovery_error(self.snapshot_error):
+                raise self.snapshot_error
+            return
+        if not self.items or self.error is None:
+            return
+        try:
+            await save_result_to_session(
+                session,
+                [],
+                self.items,
+                response_id=self.response_id,
+                reasoning_item_id_policy=reasoning_item_id_policy,
+                store=self.store,
+                wrapper=wrapper,
+            )
+        except (Exception, asyncio.CancelledError, BaseExceptionGroup) as exc:
+            if not _is_cancelled_batch_recovery_error(exc):
+                raise
+        # A second cancellation during child drain or the append must not replace the first.
+        raise self.error
 
 
 async def save_result_to_session(

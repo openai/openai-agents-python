@@ -251,6 +251,29 @@ def _base_exception_group_exceptions(
     return cast(tuple[BaseException, ...], raw_exceptions)
 
 
+def _is_cancelled_batch_recovery_error(error: BaseException) -> bool:
+    """Best-effort batch recovery tolerates only ordinary errors and cancellation."""
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        kind = type(current)
+        if issubclass(kind, (GeneratorExit, KeyboardInterrupt, SystemExit)):
+            return False
+        if not issubclass(kind, BaseExceptionGroup):
+            if not issubclass(kind, (Exception, asyncio.CancelledError)):
+                return False
+            continue
+        if id(current) in seen:
+            continue
+        children = _base_exception_group_exceptions(current)
+        if children is None:
+            return False
+        seen.add(id(current))
+        pending.extend(children)
+    return True
+
+
 def _copy_data_redacted_process_control_error(
     error: BaseException,
 ) -> BaseException | None:

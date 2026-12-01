@@ -231,9 +231,7 @@ async def test_completed_history_at_failure_boundaries(streaming: bool, boundary
                 await asyncio.wait_for(task, 2)
             caught = exc.value
         expected = (
-            []
-            if boundary == "parent_cancel"
-            else ["web_search_call"]
+            ["web_search_call"]
             if boundary in ("provider", "provider_final_hook")
             else ["shell_call:shell", "shell_call_output:shell"]
             if boundary == "provider_shell"
@@ -244,16 +242,13 @@ async def test_completed_history_at_failure_boundaries(streaming: bool, boundary
             assert caught.run_data is not None
             assert _shape([item.to_input_item() for item in caught.run_data.new_items]) == expected
         if result is not None:
-            assert _shape(output_events) == [item for item in expected if "output:" in item]
-            assert _shape(result.to_input_list())[1:] == expected
-            if boundary != "parent_cancel":
-                restored = await RunState.from_json(agent, result.to_state().to_json())
-                assert (
-                    _shape([item.to_input_item() for item in restored._generated_items]) == expected
-                )
-        if boundary != "parent_cancel":
-            await Runner.run(agent, "continue", session=session)
-            assert _shape(model.calls[-1].input)[1:-1] == expected
+            visible = [] if boundary == "parent_cancel" else expected
+            assert _shape(output_events) == [item for item in visible if "output:" in item]
+            assert _shape(result.to_input_list())[1:] == visible
+            restored = await RunState.from_json(agent, result.to_state().to_json())
+            assert _shape([item.to_input_item() for item in restored._generated_items]) == visible
+        await Runner.run(agent, "continue", session=session)
+        assert _shape(model.calls[-1].input)[1:-1] == expected
         assert effects == (
             [] if boundary in ("provider", "provider_final_hook", "provider_shell") else ["ticket"]
         )

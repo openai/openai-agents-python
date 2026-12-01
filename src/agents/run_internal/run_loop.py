@@ -182,6 +182,7 @@ from .run_steps import (
     ToolRunShellCall,
 )
 from .session_persistence import (
+    _CancelledToolBatch,
     _session_get_items,
     admit_pending_input,
     commit_server_pending_input,
@@ -1321,6 +1322,24 @@ async def start_streaming(
                 ),
             )
 
+        def _can_save_cancelled_tools() -> bool:
+            # A streamed guard task can return normally after recording a tripwire.
+            # The consumer can also have selected a failure from the guardrail queue.
+            task = streamed_result._input_guardrails_task
+            return (
+                not streamed_result._tool_error_selected
+                and streamed_result._stored_exception is None
+                and streamed_result._triggered_input_guardrail_result is None
+                and (
+                    task is None
+                    or (task.done() and not task.cancelled() and task.exception() is None)
+                )
+                and not any(
+                    result.output.tripwire_triggered
+                    for result in streamed_result.input_guardrail_results
+                )
+            )
+
         async def _save_max_turns_items(
             items: list[RunItem], response_id: str | None, store_setting: bool | None
         ) -> None:
@@ -1989,6 +2008,12 @@ async def start_streaming(
                 if current_turn_span is not None:
                     current_turn_span.start(mark_as_current=True)
                 partial_tool_results: list[SingleStepResult] = []
+                cancelled_batch = (
+                    _CancelledToolBatch(_can_save_cancelled_tools)
+                    if session is not None and not is_resumed_state
+                    else None
+                )
+
                 try:
                     if (
                         session is not None
@@ -2019,8 +2044,16 @@ async def start_streaming(
                         on_response_hooks_started=_mark_response_hooks_started,
                         run_state=run_state,
                         on_tool_execution_error=partial_tool_results.append,
+                        cancelled_batch=cancelled_batch,
                     )
                 except (Exception, asyncio.CancelledError) as tool_error:
+                    if (
+                        isinstance(tool_error, asyncio.CancelledError)
+                        and cancelled_batch is not None
+                    ):
+                        await cancelled_batch.reraise_after_save(
+                            session, resolved_reasoning_item_id_policy, context_wrapper
+                        )
                     if not partial_tool_results:
                         raise
                     input_task = streamed_result._input_guardrails_task
@@ -2540,6 +2573,7 @@ async def run_single_turn_streamed(
     on_response_hooks_started: Callable[[], None] | None = None,
     run_state: RunState[Any] | None = None,
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
+    cancelled_batch: _CancelledToolBatch | None = None,
 ) -> SingleStepResult:
     """Run a single streamed turn and emit events as results arrive."""
     public_agent = bindings.public_agent
@@ -2764,7 +2798,9 @@ async def run_single_turn_streamed(
         return model.stream_response(
             filtered.instructions,
             filtered.input,
-            model_settings,
+            cancelled_batch.request_settings(model_settings)
+            if cancelled_batch is not None
+            else model_settings,
             all_tools,
             output_schema,
             handoffs,
@@ -2950,6 +2986,7 @@ async def run_single_turn_streamed(
         before_side_effects=check_input_guardrails_before_side_effects,
         run_state=run_state,
         on_tool_execution_error=on_tool_execution_error,
+        cancelled_batch=cancelled_batch,
         on_tool_error_selected=on_tool_error_selected,
     )
 
@@ -2987,6 +3024,7 @@ async def run_single_turn(
     on_response_hooks_started: Callable[[], None] | None = None,
     run_state: RunState[Any] | None = None,
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
+    cancelled_batch: _CancelledToolBatch | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
 ) -> SingleStepResult:
@@ -3062,6 +3100,7 @@ async def run_single_turn(
         tool_use_tracker,
         server_conversation_tracker,
         prompt_config,
+        cancelled_batch=cancelled_batch,
         session=session,
         session_items_to_rewind=session_items_to_rewind,
         prompt_cache_key_resolver=prompt_cache_key_resolver,
@@ -3110,6 +3149,7 @@ async def run_single_turn(
         after_invocation_validation=after_invocation_validation,
         run_state=run_state,
         on_tool_execution_error=on_tool_execution_error,
+        cancelled_batch=cancelled_batch,
         on_tool_error_selected=on_tool_error_selected,
     )
 
@@ -3133,6 +3173,7 @@ async def get_new_response(
     defer_llm_end_hooks: bool = False,
     reasoning_item_id_policy: ReasoningItemIdPolicy | None = None,
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
+    cancelled_batch: _CancelledToolBatch | None = None,
 ) -> ModelResponse:
     """Call the model and return the raw response, handling retries and hooks."""
     public_agent = bindings.public_agent
@@ -3235,7 +3276,11 @@ async def get_new_response(
             get_response=lambda: model.get_response(
                 system_instructions=filtered.instructions,
                 input=filtered.input,
-                model_settings=model_settings,
+                model_settings=(
+                    cancelled_batch.request_settings(model_settings)
+                    if cancelled_batch is not None
+                    else model_settings
+                ),
                 tools=all_tools,
                 output_schema=output_schema,
                 handoffs=handoffs,

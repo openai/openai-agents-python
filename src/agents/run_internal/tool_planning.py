@@ -998,6 +998,7 @@ async def _execute_tool_plan(
     parallel: bool = True,
     tool_output_committer: Callable[[RunItem], None] | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
+    on_parent_cancel: Callable[[asyncio.CancelledError], None] | None = None,
     tool_input_guardrail_results: list[ToolInputGuardrailResult] | None = None,
     tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None = None,
 ) -> tuple[
@@ -1159,6 +1160,7 @@ async def _execute_tool_plan(
                 )
             ),
             on_child_failure=on_category_failure,
+            on_parent_cancel=on_parent_cancel,
             cancelled_children=cancelled_native_tasks,
             # Preserve both the finalization wait and its cancellation-cleanup window.
             cancelled_children_timeout=2 * tool_execution._FUNCTION_TOOL_POST_INVOKE_WAIT_SECONDS,

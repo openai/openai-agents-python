@@ -144,6 +144,7 @@ from .run_internal.run_steps import (
     SingleStepResult,
 )
 from .run_internal.session_persistence import (
+    _CancelledToolBatch,
     _session_get_items,
     admit_pending_input,
     commit_server_pending_input,
@@ -315,6 +316,12 @@ class Runner:
         Note:
             By default, handoffs skip the destination's input guardrails. Set
             ``RunConfig.run_handoff_input_guardrails`` to run them before its first model call.
+
+        If cancellation interrupts a batch containing only function calls and optional
+        reasoning, a fresh run with a runner-managed session makes one best-effort save
+        of completed call/output pairs that passed the applicable checks. The runner
+        waits for that save, so a slow session can delay cancellation. A missing pair
+        does not tell you whether the tool had side effects. Check before retrying.
 
         Args:
             starting_agent: The starting agent to run.
@@ -528,6 +535,12 @@ class Runner:
         Note:
             By default, handoffs skip the destination's input guardrails. Set
             ``RunConfig.run_handoff_input_guardrails`` to run them before its first model call.
+
+        An interrupted function batch can save checked call/output pairs to the
+        session as described in ``Runner.run``, without adding them to the streamed
+        result or emitting extra events. Cancelling the task consuming the stream
+        can return before that save finishes. Drain ``result.stream_events()`` to
+        completion before reusing the session.
 
         Args:
             starting_agent: The starting agent to run.
@@ -1050,6 +1063,21 @@ class AgentRunner:
                 raise
 
             try:
+
+                def _can_save_cancelled_tools() -> bool:
+                    # A public result can change after a tripwire has already fired.
+                    # Parallel checks admit input only when their task actually succeeded.
+                    if parallel_guardrails and (
+                        guardrail_task is None
+                        or not guardrail_task.done()
+                        or guardrail_task.cancelled()
+                        or guardrail_task.exception() is not None
+                    ):
+                        return False
+                    return not tool_error_selected and not input_guardrails_triggered(
+                        _attempt_input_guardrail_results()
+                    )
+
                 while True:
                     validate_output_guardrails_with_server_managed_conversation(
                         current_agent,
@@ -1790,6 +1818,13 @@ class AgentRunner:
                     if current_turn_span is not None:
                         current_turn_span.start(mark_as_current=True)
                     partial_tool_results: list[SingleStepResult] = []
+                    guardrail_task: asyncio.Task[list[InputGuardrailResult]] | None = None
+
+                    cancelled_batch = (
+                        _CancelledToolBatch(_can_save_cancelled_tools)
+                        if session_persistence_enabled and not isinstance(input, RunState)
+                        else None
+                    )
                     tool_error_selected = False
 
                     def on_tool_error_selected() -> None:
@@ -1848,6 +1883,7 @@ class AgentRunner:
                                         on_response_hooks_started=_mark_response_hooks_started,
                                         run_state=run_state,
                                         on_tool_execution_error=partial_tool_results.append,
+                                        cancelled_batch=cancelled_batch,
                                         on_tool_error_selected=on_tool_error_selected,
                                     )
                                 )
@@ -1871,8 +1907,10 @@ class AgentRunner:
                                         # Waiting on the future separates cancellation of this
                                         # runner from a cancelled child reported by result().
                                         await asyncio.wait((guardrail_model_future,))
-                                    except asyncio.CancelledError:
+                                    except asyncio.CancelledError as error:
                                         parent_cancelled = True
+                                        if cancelled_batch is not None:
+                                            cancelled_batch.freeze(error)
                                         raise
                                     _, turn_result = guardrail_model_future.result()
                                 except InputGuardrailTripwireTriggered:
@@ -1967,11 +2005,17 @@ class AgentRunner:
                                 on_response_hooks_started=_mark_response_hooks_started,
                                 run_state=run_state,
                                 on_tool_execution_error=partial_tool_results.append,
+                                cancelled_batch=cancelled_batch,
+                                on_tool_error_selected=on_tool_error_selected,
                             )
                     except (Exception, asyncio.CancelledError) as error:
                         if isinstance(
                             error, asyncio.CancelledError
                         ) and not _is_tool_local_cancellation(error):
+                            if cancelled_batch is not None:
+                                await cancelled_batch.reraise_after_save(
+                                    session, resolved_reasoning_item_id_policy, context_wrapper
+                                )
                             raise
                         if not partial_tool_results:
                             if isinstance(error, _ToolTaskCancellation):

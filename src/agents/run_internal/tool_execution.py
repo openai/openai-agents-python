@@ -50,11 +50,13 @@ from ..agent_tool_state import (
 from ..editor import ApplyPatchOperation, ApplyPatchResult
 from ..exceptions import (
     AgentsException,
+    BaseExceptionGroup,
     InputGuardrailTripwireTriggered,
     ModelBehaviorError,
     ToolInputGuardrailTripwireTriggered,
     ToolOutputGuardrailTripwireTriggered,
     UserError,
+    _is_cancelled_batch_recovery_error,
     _mark_tool_local_cancellation,
 )
 from ..items import (
@@ -203,6 +205,37 @@ class _ToolOutputGuardrailExecutionResult:
 
     output: Any
     is_rejection: bool = False
+
+
+def _matches_function_dispatch(
+    expected: ResponseFunctionToolCall, context: ToolContext[Any], arguments: str
+) -> bool:
+    """Compare the validated call with the values handed to the function, before user code."""
+
+    try:
+        # Compare the actual dispatch fields. A provider model can define equality
+        # by item ID alone, and hooks can change the raw call or the context separately.
+        raw = context.tool_call
+        return (
+            isinstance(raw, ResponseFunctionToolCall)
+            and raw.type == expected.type == "function_call"
+            and expected.id == raw.id
+            and expected.call_id == raw.call_id == context.tool_call_id
+            and expected.name == raw.name == context.tool_name
+            and get_tool_call_namespace(expected)
+            == get_tool_call_namespace(raw)
+            == (context.tool_namespace or None)
+            and expected.arguments == raw.arguments == context.tool_arguments == arguments
+            and get_mapping_or_attr(expected.caller, "type")
+            == get_mapping_or_attr(raw.caller, "type")
+            and get_mapping_or_attr(expected.caller, "caller_id")
+            == get_mapping_or_attr(raw.caller, "caller_id")
+        )
+    except (Exception, asyncio.CancelledError, BaseExceptionGroup) as exc:
+        if not _is_cancelled_batch_recovery_error(exc):
+            raise
+        # An unreadable dispatch can only disqualify session recovery.
+        return False
 
 
 @dataclasses.dataclass
@@ -2125,11 +2158,23 @@ class _FunctionToolBatchExecutor:
     ) -> Any:
         bypass_output_schema = False
         raise_if_input_guardrail_rejected()
+        matched_call = None
         try:
+            arguments = tool_call.arguments
+            candidate = task_state.tool_run._cancelled_call
+
+            def record_dispatch() -> None:
+                nonlocal matched_call
+                if candidate is not None and _matches_function_dispatch(
+                    candidate.call, tool_context, arguments
+                ):
+                    matched_call = candidate
+
             invocation_result = await _invoke_function_tool_with_metadata(
                 function_tool=func_tool,
                 context=tool_context,
-                arguments=tool_call.arguments,
+                arguments=arguments,
+                on_dispatch=record_dispatch if candidate is not None else None,
             )
             real_result = invocation_result.output
             bypass_output_schema = invocation_result.is_sdk_generated_error
@@ -2212,6 +2257,8 @@ class _FunctionToolBatchExecutor:
             self.output_items_by_tool_run[id(task_state.tool_run)] = output_item
             if self.tool_output_committer is not None:
                 self.tool_output_committer(output_item)
+                if matched_call is not None:
+                    matched_call.output = output_item
         extractor = func_tool.custom_data_extractor
         extracted_custom_data = None
         if extractor is not None:

@@ -66,10 +66,12 @@ from ..agent_tool_state import (
 )
 from ..exceptions import (
     _DATA_REDACTED_ERROR_MESSAGE,
+    BaseExceptionGroup,
     ModelBehaviorError,
     ModelRefusalError,
     UserError,
     _detach_data_redacted_error_traceback,
+    _is_cancelled_batch_recovery_error,
     _is_error_data_redacted,
     _is_tool_local_cancellation,
     _mark_error_data_redacted,
@@ -167,8 +169,9 @@ from .run_steps import (
     ToolRunLocalShellCall,
     ToolRunMCPApprovalRequest,
     ToolRunShellCall,
+    _CancelledFunctionCall,
 )
-from .session_persistence import extend_held_session_write
+from .session_persistence import _CancelledToolBatch, extend_held_session_write
 from .tool_caller import ensure_programmatic_tool_call_parent, ensure_tool_caller_allowed
 from .tool_execution import (
     build_litellm_json_tool_call,
@@ -907,6 +910,37 @@ def _snapshot_tool_outputs(items: list[RunItem], live_outputs: list[RunItem]) ->
     return snapshots
 
 
+def _snapshot_validated_function_calls(
+    response_items: list[RunItem], processed: ProcessedResponse
+) -> list[RunItem]:
+    """Bind each validated run to its first model occurrence before exposing it to hooks."""
+    # A shared native call can still run even if deduplication removed both wrappers.
+    if not processed.functions or not all(
+        isinstance(item, ReasoningItem)
+        or (isinstance(item, ToolCallItem) and isinstance(item.raw_item, ResponseFunctionToolCall))
+        for item in response_items
+    ):
+        return []
+
+    runs = {id(run.tool_call): run for run in processed.functions}
+    originals: list[RunItem] = []
+    start = 0
+    for end, item in enumerate(response_items, 1):
+        if isinstance(item, ReasoningItem):
+            continue
+        run = runs.pop(id(item.raw_item), None)
+        if run is not None:
+            for original in response_items[start:end]:
+                snapshot = copy(original)
+                snapshot.raw_item = deepcopy(original.raw_item)
+                originals.append(snapshot)
+                if isinstance(snapshot.raw_item, ResponseFunctionToolCall):
+                    run._cancelled_call = _CancelledFunctionCall(snapshot.raw_item)
+        # Reasoning belongs only to the immediately following item.
+        start = end
+    return originals
+
+
 def _completed_tool_step_items(
     pre_step_items: list[RunItem], model_items: list[RunItem], outputs: list[RunItem]
 ) -> list[RunItem]:
@@ -988,6 +1022,7 @@ async def execute_tools_and_side_effects(
     precomputed_skipped_raw_item_ids: set[int] | None = None,
     run_state: RunState[Any] | None = None,
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
+    cancelled_batch: _CancelledToolBatch | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     """Run one turn of the loop, coordinating tools, approvals, guardrails, and handoffs."""
@@ -1096,6 +1131,40 @@ async def execute_tools_and_side_effects(
                     )
                 )
 
+    if cancelled_batch is not None and cancelled_batch.model_items:
+        # Either the plan or the outer parallel guardrail wait can observe cancellation first.
+        def _snapshot_cancelled_tools() -> None:
+            nonlocal accepting_outputs
+            accepting_outputs = False
+            checked: list[RunItem] = []
+            for run in plan.function_runs:
+                candidate = run._cancelled_call
+                if candidate is None or candidate.output is None:
+                    continue
+                try:
+                    raw = candidate.output.raw_item
+                    # Use the same caller representation as function output conversion.
+                    caller = ItemHelpers.copy_tool_call_caller(candidate.call, {}).get("caller")
+                    if tool_output_identity(raw) == (
+                        "function_call",
+                        candidate.call.call_id,
+                    ) and caller == get_mapping_or_attr(raw, "caller"):
+                        checked.append(candidate.output)
+                except (Exception, asyncio.CancelledError, BaseExceptionGroup) as exc:
+                    if not _is_cancelled_batch_recovery_error(exc):
+                        raise
+                    # An unreadable pair must not disqualify an independent sibling.
+                    continue
+            if not checked or _should_defer_interrupted_session_items(public_agent, run_config):
+                return
+            # Validation already removed repeated invocations and their reasoning.
+            # Each checked output has its own call here, so no live prior turn is needed.
+            cancelled_batch.items = _snapshot_tool_outputs(
+                _completed_tool_step_items([], cancelled_batch.model_items, checked), checked
+            )
+
+        cancelled_batch.snapshot = _snapshot_cancelled_tools
+
     try:
         (
             function_results,
@@ -1114,6 +1183,7 @@ async def execute_tools_and_side_effects(
             run_config=run_config,
             tool_output_committer=_commit_accepted_response_tool_output,
             on_tool_error_selected=on_tool_error_selected,
+            on_parent_cancel=cancelled_batch.freeze if cancelled_batch is not None else None,
             tool_input_guardrail_results=tool_input_guardrail_results,
             tool_output_guardrail_results=tool_output_guardrail_results,
         )
@@ -1121,6 +1191,11 @@ async def execute_tools_and_side_effects(
         if not isinstance(error, asyncio.CancelledError) or _is_tool_local_cancellation(error):
             _publish_completed_tools()
         raise
+    finally:
+        if cancelled_batch is not None:
+            cancelled_batch.snapshot = None
+            for run in plan.function_runs:
+                run._cancelled_call = None
 
     new_step_items.extend(
         _build_tool_result_items(
@@ -4064,6 +4139,7 @@ async def get_single_step_result_from_response(
     before_side_effects: Callable[[], Awaitable[None]] | None = None,
     run_state: RunState[Any] | None = None,
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
+    cancelled_batch: _CancelledToolBatch | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     item_agent = bindings.public_agent
@@ -4099,11 +4175,24 @@ async def get_single_step_result_from_response(
         pre_step_items,
         validate_invocations=False,
     )
+    # Deduplication replaces the item list and can drop both wrappers of a shared
+    # raw call. Keep the original order to locate each validated run's first occurrence.
+    response_items = processed_response.new_items if cancelled_batch is not None else []
     skipped_raw_item_ids = _dedupe_processed_response_invocations(
         processed_response,
         context_wrapper=context_wrapper,
         existing_items=pre_step_items,
     )
+
+    if cancelled_batch is not None and not server_manages_conversation:
+        try:
+            cancelled_batch.response_id = new_response.response_id
+            cancelled_batch.model_items = _snapshot_validated_function_calls(
+                response_items, processed_response
+            )
+        except (Exception, asyncio.CancelledError, BaseExceptionGroup) as exc:
+            if not _is_cancelled_batch_recovery_error(exc):
+                raise
 
     if after_invocation_validation is not None:
         await after_invocation_validation(processed_response)
@@ -4128,5 +4217,6 @@ async def get_single_step_result_from_response(
         precomputed_skipped_raw_item_ids=skipped_raw_item_ids,
         run_state=run_state,
         on_tool_execution_error=on_tool_execution_error,
+        cancelled_batch=cancelled_batch,
         on_tool_error_selected=on_tool_error_selected,
     )
