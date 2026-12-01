@@ -31,6 +31,9 @@ async def _run(executable: Path, listen: str) -> None:
 
 
 def _gateway(url: str, clean: dict[str, str]) -> None:
+    if sys.platform == "win32":
+        raise ValueError("The gateway launcher requires POSIX pipe support.")
+
     from ._launcher import validate_gateway
     from ._tunnel import digest
 
@@ -94,6 +97,8 @@ def main() -> None:
         except (ValueError, OSError) as error:
             parser.error(str(error))
         return
+    if sys.platform == "win32":
+        parser.error("The local executor supervisor requires POSIX process groups.")
     if dict(os.environ) != clean:
         os.execve(
             sys.executable,

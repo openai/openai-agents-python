@@ -7,6 +7,7 @@ import ipaddress
 import os
 import re
 import signal
+import sys
 import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -42,6 +43,8 @@ def installed_cli() -> Path:
 
 
 async def _stop(process: asyncio.subprocess.Process) -> None:
+    if sys.platform == "win32":
+        raise RuntimeError("The local executor supervisor requires POSIX process groups.")
     # A helper can outlive the group leader and retain its pipes.
     with suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGTERM)
