@@ -8,7 +8,7 @@ from openai import AsyncOpenAI
 
 from agents import Agent, Runner
 
-MODELS = {"fast": "gpt-6-luna", "powerful": "gpt-6-sol"}
+MODELS = {"fast": "gpt-6-luna", "powerful": "gpt-6.2-sol"}
 
 
 async def choose_model(client: AsyncOpenAI, request: str) -> str:

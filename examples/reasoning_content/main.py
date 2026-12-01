@@ -1,13 +1,13 @@
 """
 Example demonstrating how to access reasoning summaries when a model returns them.
 
-Some models, like gpt-5.6, provide reasoning summaries in addition to the regular content.
+Some models, like gpt-6.2-sol, provide reasoning summaries in addition to the regular content.
 This example shows how to access that content from both streaming and non-streaming responses,
 and verifies that the requested summary was returned.
 
 To run this example, you need to:
 1. Set your OPENAI_API_KEY environment variable
-2. Use a model that supports reasoning summaries (e.g., gpt-5.6)
+2. Use a model that supports reasoning summaries (e.g., gpt-6.2-sol)
 """
 
 import asyncio
@@ -25,7 +25,7 @@ from agents import ModelSettings
 from agents.models.interface import ModelTracing
 from agents.models.openai_provider import OpenAIProvider
 
-MODEL_NAME = os.getenv("REASONING_MODEL_NAME") or "gpt-5.6"
+MODEL_NAME = os.getenv("REASONING_MODEL_NAME") or "gpt-6.2-sol"
 
 
 async def stream_with_reasoning_content():

@@ -537,7 +537,7 @@ class AgentWorkflow:
 
         return AgentResponse()
 
-    def _build_agent(self, manifest: Manifest, model: str = "gpt-5.6-sol") -> SandboxAgent:
+    def _build_agent(self, manifest: Manifest, model: str = "gpt-6.2-sol") -> SandboxAgent:
         """Construct the SandboxAgent used by the workflow."""
         return SandboxAgent(
             name="Temporal Sandbox Agent",

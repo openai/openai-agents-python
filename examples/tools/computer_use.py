@@ -268,7 +268,7 @@ async def run_agent(
             instructions=AGENT_INSTRUCTIONS,
             tools=[ComputerTool(computer=computer_config)],
             # GPT-5.4 uses the built-in Responses API computer tool.
-            model="gpt-5.5",
+            model="gpt-6.2-sol",
             model_settings=ModelSettings(tool_choice="required"),
         )
         result = await Runner.run(agent, WEATHER_PROMPT)

@@ -42,7 +42,7 @@ guardrail_agent = Agent(
         "is simple enough to be understood by a ten year old."
     ),
     output_type=GuardrailOutput,
-    model="gpt-4o-mini",
+    model="gpt-6.2-sol",
 )
 
 
