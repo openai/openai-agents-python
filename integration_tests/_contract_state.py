@@ -90,6 +90,33 @@ def _deserialize_common_sandbox_session_state(payload: dict[str, object]) -> Any
 def _normalized_durable_state(payload: dict[str, Any]) -> dict[str, Any]:
     normalized = deepcopy(payload)
     normalized.pop("$schemaVersion", None)
+    processed = normalized.get("last_processed_response") or {}
+    for entry in processed.get("functions", []):
+        if "agent_run_state" in entry:
+            entry["agent_run_state"] = _normalized_durable_state(entry["agent_run_state"])
+    return normalized
+
+
+def _normalize_legacy_approval_records(payload: dict[str, Any]) -> dict[str, Any]:
+    """Translate historical sticky booleans while retaining exact decisions and reasons."""
+    normalized = deepcopy(payload)
+    if tuple(map(int, normalized["$schemaVersion"].split("."))) < (1, 23):
+        context = normalized.get("context", {})
+        records = list(context.get("approvals", {}).values())
+        records.extend(entry["decision"] for entry in context.get("hosted_mcp_approvals", []))
+        records.extend(entry["decision"] for entry in context.get("function_tool_approvals", []))
+        for record in records:
+            if record.get("approved") is True:
+                record["default_decision"] = True
+            elif record.get("rejected") is True:
+                record["default_decision"] = False
+            for field in ("approved", "rejected"):
+                if isinstance(record.get(field), bool):
+                    record[field] = []
+    processed = normalized.get("last_processed_response") or {}
+    for entry in processed.get("functions", []):
+        if "agent_run_state" in entry:
+            entry["agent_run_state"] = _normalize_legacy_approval_records(entry["agent_run_state"])
     return normalized
 
 
@@ -178,6 +205,23 @@ def _restore_agent(payload: dict[str, Any]) -> Any:
     if identity == f"{name}#2":
         duplicate = Agent(name=name)
         return Agent(name=name, handoffs=[handoff(duplicate)])
+    processed = payload.get("last_processed_response") or {}
+    if any(
+        entry.get("tool_call", {}).get("name") == "nested_agent"
+        and entry.get("agent_run_state", {}).get("current_agent", {}).get("name") == "compat-nested"
+        for entry in processed.get("functions", [])
+    ):
+        from agents.decorators import function_tool
+
+        @function_tool(needs_approval=True)
+        def needs_ok(text: str) -> str:
+            return text
+
+        nested = Agent(name="compat-nested", tools=[needs_ok])
+        return Agent(
+            name=name,
+            tools=[nested.as_tool(tool_name="nested_agent", tool_description="Run nested agent")],
+        )
     return Agent(name=name)
 
 
@@ -199,7 +243,7 @@ async def validate_historical_run_state_fixture(path: Path) -> list[str]:
             f"expected {CURRENT_SCHEMA_VERSION!r}"
         )
     semantic_errors = _find_subset_errors(
-        _normalized_durable_state(historical),
+        _normalized_durable_state(_normalize_legacy_approval_records(historical)),
         _normalized_durable_state(canonical),
     )
     errors.extend(f"{path.name}: {error}" for error in semantic_errors)

@@ -3,20 +3,33 @@ from __future__ import annotations
 from typing import Any, cast
 
 import pytest
+from openai.types.responses.response_output_item import McpApprovalRequest
 from pydantic import TypeAdapter
 
-from agents import Agent, RunConfig, RunContextWrapper, Runner, RunState, ShellTool, handoff
+from agents import (
+    Agent,
+    ApplyPatchTool,
+    HostedMCPTool,
+    RunConfig,
+    RunContextWrapper,
+    Runner,
+    RunState,
+    ShellTool,
+    handoff,
+)
 from agents.decorators import tool
-from agents.items import ToolApprovalItem, ToolCallOutputItem
-from agents.testing import ScriptedModel
+from agents.items import ToolApprovalItem, ToolCallOutputItem, TResponseOutputItem
+from agents.testing import ScriptedModel, function_call
 from tests.model_test_helpers import get_exact_output_stream_step
 from tests.test_responses import get_function_tool_call, get_text_message
-from tests.utils.hitl import make_shell_call
+from tests.utils.hitl import RecordingEditor, make_apply_patch_dict, make_shell_call
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streamed", [False, True])
-async def test_sticky_function_approval_preserves_another_calls_rejection(streamed: bool) -> None:
+@pytest.mark.parametrize("streamed, legacy", [(False, False), (True, False), (False, True)])
+async def test_sticky_function_approval_preserves_another_calls_rejection(
+    streamed: bool, legacy: bool
+) -> None:
     executed: list[str] = []
 
     @tool(needs_approval=True)
@@ -41,6 +54,12 @@ async def test_sticky_function_approval_preserves_another_calls_rejection(stream
     state = paused.to_state()
     state.reject(a, rejection_message="Skip a")
     state.reject(b, rejection_message="Skip b")
+    if legacy:
+        snapshot = state.to_json()
+        snapshot["$schemaVersion"] = "1.17"
+        (saved,) = snapshot["context"].pop("function_tool_approvals")
+        snapshot["context"]["approvals"] = {"record": saved["decision"]}
+        state = await RunState.from_json(agent, snapshot)
     state.approve(b, always_approve=True)
     state = await RunState.from_json(agent, state.to_json())
 
@@ -55,6 +74,143 @@ async def test_sticky_function_approval_preserves_another_calls_rejection(stream
     assert result.final_output == "done"
     outputs = [item.output for item in result.new_items if isinstance(item, ToolCallOutputItem)]
     assert outputs == ["Skip a", "b", "c"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approve_first", [True, False])
+async def test_changing_default_preserves_calls_decided_under_previous_default(
+    approve_first: bool,
+) -> None:
+    executed: list[str] = []
+
+    @tool(needs_approval=True)
+    async def record(value: str) -> str:
+        executed.append(value)
+        return value
+
+    def call(value: str) -> TResponseOutputItem:
+        return function_call("record", {"value": value}, call_id=value)
+
+    model = ScriptedModel(
+        [[call("a"), call("b"), call("c")], [call("d")], [get_text_message("done")]]
+    )
+    agent = Agent(name="agent", tools=[record], model=model)
+    config = RunConfig(tracing_disabled=True)
+    paused = await Runner.run(agent, "start", run_config=config)
+    a, b, c = paused.interruptions
+    state = paused.to_state()
+    if approve_first:
+        state.approve(a, always_approve=True)
+        state.approve(b)
+    else:
+        state.reject(a, always_reject=True, rejection_message="Skip a")
+        state.reject(b, rejection_message="Skip b")
+    state = await RunState.from_json(agent, state.to_json())
+    if approve_first:
+        state.reject(c, always_reject=True, rejection_message="Default denial")
+    else:
+        state.approve(c, always_approve=True)
+    result = await Runner.run(agent, state, run_config=config)
+
+    assert result.final_output == "done"
+    assert sorted(executed) == (["a", "b"] if approve_first else ["c", "d"])
+    outputs = [item.output for item in result.new_items if isinstance(item, ToolCallOutputItem)]
+    assert outputs == (
+        ["a", "b", "Default denial", "Default denial"]
+        if approve_first
+        else ["Skip a", "Skip b", "c", "d"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_native_tool_defaults_preserve_other_calls_denials() -> None:
+    shell_calls: list[str] = []
+
+    def execute_shell(request: Any) -> str:
+        shell_calls.append(request.data.call_id)
+        return "ok"
+
+    editor = RecordingEditor()
+    model = ScriptedModel(
+        [
+            [
+                make_shell_call("shell-a"),
+                make_shell_call("shell-b"),
+                make_apply_patch_dict("patch-a", diff="-old\n+a\n"),
+                make_apply_patch_dict("patch-b", diff="-old\n+b\n"),
+            ],
+            [get_text_message("done")],
+        ]
+    )
+    agent = Agent(
+        name="agent",
+        model=model,
+        tools=[
+            ShellTool(executor=execute_shell, needs_approval=True),
+            ApplyPatchTool(editor=editor, needs_approval=True),
+        ],
+    )
+    config = RunConfig(tracing_disabled=True)
+    paused = await Runner.run(agent, "start", run_config=config)
+    state = paused.to_state()
+    shell_a, shell_b, patch_a, patch_b = paused.interruptions
+    for denied, allowed in [(shell_a, shell_b), (patch_a, patch_b)]:
+        state.reject(denied)
+        state.approve(allowed, always_approve=True)
+    restored = await RunState.from_json(agent, state.to_json())
+    result = await Runner.run(agent, restored, run_config=config)
+
+    assert result.final_output == "done"
+    assert shell_calls == ["shell-b"]
+    assert [operation.diff for operation in editor.operations] == ["-old\n+b\n"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_hosted_mcp_default_preserves_outgoing_denial_for_other_request(legacy: bool) -> None:
+    requests = [
+        McpApprovalRequest(
+            id=request_id,
+            type="mcp_approval_request",
+            server_label="server",
+            name="record",
+            arguments="{}",
+        )
+        for request_id in ("a", "b")
+    ]
+    model = ScriptedModel([requests, [get_text_message("done")]])
+    hosted = HostedMCPTool(
+        tool_config={
+            "type": "mcp",
+            "server_label": "server",
+            "server_url": "https://server.example/mcp",
+        }
+    )
+    agent = Agent(name="agent", model=model, tools=[hosted])
+    config = RunConfig(tracing_disabled=True)
+    paused = await Runner.run(agent, "start", run_config=config)
+    a, b = paused.interruptions
+    state = paused.to_state()
+    state.reject(a, rejection_message="Skip a")
+    if legacy:
+        snapshot = state.to_json()
+        snapshot["$schemaVersion"] = "1.13"
+        snapshot["context"].pop("hosted_mcp_approvals")
+        snapshot["context"].pop("tool_invocations")
+        snapshot["context"]["approvals"] = {
+            "record": {"approved": [], "rejected": ["a"], "rejection_messages": {"a": "Skip a"}}
+        }
+        state = await RunState.from_json(agent, snapshot)
+    state.approve(b, always_approve=True)
+    result = await Runner.run(agent, state, run_config=config)
+
+    assert result.final_output == "done"
+    responses = [
+        (item["approval_request_id"], item["approve"], item.get("reason"))
+        for item in model.calls[-1].input
+        if item.get("type") == "mcp_approval_response"
+    ]
+    assert responses == [("a", False, "Skip a"), ("b", True, None)]
 
 
 @pytest.mark.asyncio
@@ -471,9 +627,11 @@ def test_context_converters_preserve_distinct_same_named_owners(converter: str) 
         else:
             context.reject_tool(approval, always_reject=True, rejection_message="Second owner")
     restored = _convert_approval_context(_convert_approval_context(context, converter), converter)
-    # Name-only inspection cannot choose between owners, even after transport.
-    assert restored.is_tool_approved("operate", "call-0") is None
-    assert restored.get_rejection_message("operate", "call-1") is None
+    # The reviewed IDs identify their owners. An undecided ID cannot choose a default.
+    assert restored.is_tool_approved("operate", "call-0") is True
+    assert restored.get_rejection_message("operate", "call-1") == "Second owner"
+    assert restored.is_tool_approved("operate", "future") is None
+    assert restored.get_rejection_message("operate", "future") is None
     assert len(restored._approvals) == 2
 
 

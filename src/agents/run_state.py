@@ -247,7 +247,7 @@ def _default_run_state_validation_error(
 # 3. to_json() always emits CURRENT_SCHEMA_VERSION.
 # 4. Forward compatibility is intentionally fail-fast (older SDKs reject newer or unsupported
 #    versions).
-CURRENT_SCHEMA_VERSION = "1.22"
+CURRENT_SCHEMA_VERSION = "1.23"
 _PROGRAMMATIC_TOOL_CALLING_MIN_SCHEMA_VERSION = "1.13"
 _HOSTED_MCP_APPROVALS_MIN_SCHEMA_VERSION = "1.14"
 _CURRENT_RESPONSE_OWNERSHIP_MIN_SCHEMA_VERSION = "1.17"
@@ -307,6 +307,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     ),
     "1.21": "Makes duplicate-agent identity independent of mutable hook instance state.",
     "1.22": "Records current-response ownership for approvals propagated from nested agent tools.",
+    "1.23": "Preserves exact tool decisions independently of the default for undecided calls.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -1437,13 +1438,11 @@ class RunState(Generic[TContext, TAgent]):
     @staticmethod
     def _serialize_approval_record(record: _ApprovalRecord) -> dict[str, Any]:
         decision: dict[str, Any] = {
-            "approved": record.approved
-            if isinstance(record.approved, bool)
-            else list(record.approved),
-            "rejected": record.rejected
-            if isinstance(record.rejected, bool)
-            else list(record.rejected),
+            "approved": list(record.approved),
+            "rejected": list(record.rejected),
         }
+        if record.default_decision is not None:
+            decision["default_decision"] = record.default_decision
         if record.rejection_messages:
             decision["rejection_messages"] = dict(record.rejection_messages)
         if record.sticky_rejection_message is not None:

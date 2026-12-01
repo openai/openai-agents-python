@@ -1,0 +1,652 @@
+{
+  "$schemaVersion": "1.22",
+  "auto_previous_response_id": false,
+  "context": {
+    "approvals": {},
+    "context": {},
+    "context_meta": {
+      "omitted": false,
+      "original_type": "mapping",
+      "requires_deserializer": false,
+      "serialized_via": "mapping"
+    },
+    "tool_invocations": {
+      "outer-122": {
+        "approval_scope": "96902415f907ecaf2a240d2dde65549e65c357255aa92ab595b5ca0731d6d7d2",
+        "completed": false,
+        "executed": true,
+        "fingerprint": "c4670aa906dc65d70d151b715fa0daeb4767b44b4b2db87b7f014e9545462a4b",
+        "type": "function_call"
+      }
+    },
+    "usage": {
+      "input_tokens": 0,
+      "input_tokens_details": [
+        {
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
+          "cached_tokens": 0
+        }
+      ],
+      "output_tokens": 0,
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ],
+      "request_usage_entries": [],
+      "requests": 2,
+      "total_tokens": 0
+    }
+  },
+  "conversation_id": null,
+  "current_agent": {
+    "name": "compat-agent"
+  },
+  "current_response_generated_item_ownership": {
+    "end": 1,
+    "interruptions": [
+      null
+    ],
+    "start": 0
+  },
+  "current_step": {
+    "data": {
+      "interruptions": [
+        {
+          "agent": {
+            "name": "compat-nested"
+          },
+          "raw_item": {
+            "arguments": "{\"text\":\"one\"}",
+            "call_id": "inner-122",
+            "id": "inner-122",
+            "name": "needs_ok",
+            "type": "function_call"
+          },
+          "tool_lookup_key": {
+            "kind": "bare",
+            "name": "needs_ok"
+          },
+          "tool_name": "needs_ok",
+          "tool_origin": {
+            "type": "function"
+          },
+          "type": "tool_approval_item"
+        }
+      ],
+      "llm_end_hooks_started": true,
+      "response_accepted": false
+    },
+    "type": "next_step_interruption"
+  },
+  "current_turn": 1,
+  "current_turn_persisted_item_count": 0,
+  "generated_items": [
+    {
+      "agent": {
+        "name": "compat-agent"
+      },
+      "description": "Run nested agent",
+      "raw_item": {
+        "arguments": "{\"input\":\"hi\"}",
+        "call_id": "outer-122",
+        "id": "outer-122",
+        "name": "nested_agent",
+        "type": "function_call"
+      },
+      "tool_name": "nested_agent",
+      "tool_origin": {
+        "agent_name": "compat-nested",
+        "agent_tool_name": "nested_agent",
+        "type": "agent_as_tool"
+      },
+      "type": "tool_call_item"
+    }
+  ],
+  "generated_prompt_cache_key": null,
+  "generated_session_item_indexes": [
+    0
+  ],
+  "input_guardrail_results": [],
+  "last_model_response": {
+    "output": [
+      {
+        "arguments": "{\"input\":\"hi\"}",
+        "call_id": "outer-122",
+        "id": "outer-122",
+        "name": "nested_agent",
+        "type": "function_call"
+      }
+    ],
+    "request_id": null,
+    "response_id": "resp-789",
+    "usage": {
+      "input_tokens": 0,
+      "input_tokens_details": [
+        {
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
+          "cached_tokens": 0
+        }
+      ],
+      "output_tokens": 0,
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ],
+      "request_usage_entries": [],
+      "requests": 1,
+      "total_tokens": 0
+    }
+  },
+  "last_processed_response": {
+    "apply_patch_actions": [],
+    "computer_actions": [],
+    "custom_tool_actions": [],
+    "functions": [
+      {
+        "agent_run_state": {
+          "$schemaVersion": "1.22",
+          "auto_previous_response_id": false,
+          "context": {
+            "approvals": {},
+            "context": {},
+            "context_meta": {
+              "omitted": false,
+              "original_type": "mapping",
+              "requires_deserializer": false,
+              "serialized_via": "mapping"
+            },
+            "tool_invocations": {
+              "inner-122": {
+                "approval_scope": "34c160db79d13de48500ea050cdf1b4d2a86f0e1e8cd3cfd92f2b47d13817047",
+                "completed": false,
+                "executed": false,
+                "fingerprint": "663f05316cebdb0b0dad06d6f5d7575f91725d0bf43b3f01638f0ea7fd3ba8ab",
+                "type": "function_call"
+              }
+            },
+            "usage": {
+              "input_tokens": 0,
+              "input_tokens_details": [
+                {
+                  "cache_write_tokens": 0,
+                  "cache_write_tokens_details": null,
+                  "cached_tokens": 0
+                }
+              ],
+              "output_tokens": 0,
+              "output_tokens_details": [
+                {
+                  "reasoning_tokens": 0
+                }
+              ],
+              "request_usage_entries": [],
+              "requests": 2,
+              "total_tokens": 0
+            }
+          },
+          "conversation_id": null,
+          "current_agent": {
+            "name": "compat-nested"
+          },
+          "current_response_generated_item_ownership": {
+            "end": 2,
+            "interruptions": [
+              1
+            ],
+            "start": 0
+          },
+          "current_step": {
+            "data": {
+              "interruptions": [
+                {
+                  "agent": {
+                    "name": "compat-nested"
+                  },
+                  "raw_item": {
+                    "arguments": "{\"text\":\"one\"}",
+                    "call_id": "inner-122",
+                    "id": "inner-122",
+                    "name": "needs_ok",
+                    "type": "function_call"
+                  },
+                  "tool_lookup_key": {
+                    "kind": "bare",
+                    "name": "needs_ok"
+                  },
+                  "tool_name": "needs_ok",
+                  "tool_origin": {
+                    "type": "function"
+                  },
+                  "type": "tool_approval_item"
+                }
+              ],
+              "llm_end_hooks_started": true,
+              "response_accepted": false
+            },
+            "type": "next_step_interruption"
+          },
+          "current_turn": 1,
+          "current_turn_persisted_item_count": 0,
+          "generated_items": [
+            {
+              "agent": {
+                "name": "compat-nested"
+              },
+              "description": "",
+              "raw_item": {
+                "arguments": "{\"text\":\"one\"}",
+                "call_id": "inner-122",
+                "id": "inner-122",
+                "name": "needs_ok",
+                "type": "function_call"
+              },
+              "tool_name": "needs_ok",
+              "tool_origin": {
+                "type": "function"
+              },
+              "type": "tool_call_item"
+            },
+            {
+              "agent": {
+                "name": "compat-nested"
+              },
+              "raw_item": {
+                "arguments": "{\"text\":\"one\"}",
+                "call_id": "inner-122",
+                "id": "inner-122",
+                "name": "needs_ok",
+                "type": "function_call"
+              },
+              "tool_lookup_key": {
+                "kind": "bare",
+                "name": "needs_ok"
+              },
+              "tool_name": "needs_ok",
+              "tool_origin": {
+                "type": "function"
+              },
+              "type": "tool_approval_item"
+            }
+          ],
+          "generated_prompt_cache_key": null,
+          "generated_session_item_indexes": [
+            0,
+            1
+          ],
+          "input_guardrail_results": [],
+          "last_model_response": {
+            "output": [
+              {
+                "arguments": "{\"text\":\"one\"}",
+                "call_id": "inner-122",
+                "id": "inner-122",
+                "name": "needs_ok",
+                "type": "function_call"
+              }
+            ],
+            "request_id": null,
+            "response_id": "resp-789",
+            "usage": {
+              "input_tokens": 0,
+              "input_tokens_details": [
+                {
+                  "cache_write_tokens": 0,
+                  "cache_write_tokens_details": null,
+                  "cached_tokens": 0
+                }
+              ],
+              "output_tokens": 0,
+              "output_tokens_details": [
+                {
+                  "reasoning_tokens": 0
+                }
+              ],
+              "request_usage_entries": [],
+              "requests": 1,
+              "total_tokens": 0
+            }
+          },
+          "last_processed_response": {
+            "apply_patch_actions": [],
+            "computer_actions": [],
+            "custom_tool_actions": [],
+            "functions": [
+              {
+                "tool": {
+                  "description": "",
+                  "lookupKey": {
+                    "kind": "bare",
+                    "name": "needs_ok"
+                  },
+                  "name": "needs_ok",
+                  "paramsJsonSchema": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "text": {
+                        "title": "Text",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "text"
+                    ],
+                    "title": "needs_ok_args",
+                    "type": "object"
+                  }
+                },
+                "tool_call": {
+                  "arguments": "{\"text\":\"one\"}",
+                  "call_id": "inner-122",
+                  "id": "inner-122",
+                  "name": "needs_ok",
+                  "type": "function_call"
+                }
+              }
+            ],
+            "handoffs": [],
+            "interruptions": [
+              {
+                "agent": {
+                  "name": "compat-nested"
+                },
+                "raw_item": {
+                  "arguments": "{\"text\":\"one\"}",
+                  "call_id": "inner-122",
+                  "id": "inner-122",
+                  "name": "needs_ok",
+                  "type": "function_call"
+                },
+                "tool_lookup_key": {
+                  "kind": "bare",
+                  "name": "needs_ok"
+                },
+                "tool_name": "needs_ok",
+                "tool_origin": {
+                  "type": "function"
+                },
+                "type": "tool_approval_item"
+              }
+            ],
+            "local_shell_actions": [],
+            "mcp_approval_requests": [],
+            "mcp_tool_bindings": {},
+            "new_items": [
+              {
+                "agent": {
+                  "name": "compat-nested"
+                },
+                "description": "",
+                "raw_item": {
+                  "arguments": "{\"text\":\"one\"}",
+                  "call_id": "inner-122",
+                  "id": "inner-122",
+                  "name": "needs_ok",
+                  "type": "function_call"
+                },
+                "tool_name": "needs_ok",
+                "tool_origin": {
+                  "type": "function"
+                },
+                "type": "tool_call_item"
+              }
+            ],
+            "shell_actions": [],
+            "tools_used": [
+              "needs_ok"
+            ]
+          },
+          "max_turns": 10,
+          "model_responses": [
+            {
+              "output": [
+                {
+                  "arguments": "{\"text\":\"one\"}",
+                  "call_id": "inner-122",
+                  "id": "inner-122",
+                  "name": "needs_ok",
+                  "type": "function_call"
+                }
+              ],
+              "request_id": null,
+              "response_id": "resp-789",
+              "usage": {
+                "input_tokens": 0,
+                "input_tokens_details": [
+                  {
+                    "cache_write_tokens": 0,
+                    "cache_write_tokens_details": null,
+                    "cached_tokens": 0
+                  }
+                ],
+                "output_tokens": 0,
+                "output_tokens_details": [
+                  {
+                    "reasoning_tokens": 0
+                  }
+                ],
+                "request_usage_entries": [],
+                "requests": 1,
+                "total_tokens": 0
+              }
+            }
+          ],
+          "nested_history_owned_session_item_refs": [],
+          "no_active_agent_run": true,
+          "original_input": "hi",
+          "output_guardrail_results": [],
+          "pending_input": [],
+          "previous_response_id": null,
+          "reasoning_item_id_policy": null,
+          "session_items": [
+            {
+              "agent": {
+                "name": "compat-nested"
+              },
+              "description": "",
+              "raw_item": {
+                "arguments": "{\"text\":\"one\"}",
+                "call_id": "inner-122",
+                "id": "inner-122",
+                "name": "needs_ok",
+                "type": "function_call"
+              },
+              "tool_name": "needs_ok",
+              "tool_origin": {
+                "type": "function"
+              },
+              "type": "tool_call_item"
+            },
+            {
+              "agent": {
+                "name": "compat-nested"
+              },
+              "raw_item": {
+                "arguments": "{\"text\":\"one\"}",
+                "call_id": "inner-122",
+                "id": "inner-122",
+                "name": "needs_ok",
+                "type": "function_call"
+              },
+              "tool_lookup_key": {
+                "kind": "bare",
+                "name": "needs_ok"
+              },
+              "tool_name": "needs_ok",
+              "tool_origin": {
+                "type": "function"
+              },
+              "type": "tool_approval_item"
+            }
+          ],
+          "tool_input_guardrail_results": [],
+          "tool_output_guardrail_results": [],
+          "tool_use_tracker": {
+            "compat-nested": [
+              "needs_ok"
+            ]
+          },
+          "trace": null
+        },
+        "tool": {
+          "description": "Run nested agent",
+          "lookupKey": {
+            "kind": "bare",
+            "name": "nested_agent"
+          },
+          "name": "nested_agent",
+          "paramsJsonSchema": {
+            "additionalProperties": false,
+            "description": "Default input schema for agent-as-tool calls.",
+            "properties": {
+              "input": {
+                "title": "Input",
+                "type": "string"
+              }
+            },
+            "required": [
+              "input"
+            ],
+            "title": "AgentAsToolInput",
+            "type": "object"
+          }
+        },
+        "tool_call": {
+          "arguments": "{\"input\":\"hi\"}",
+          "call_id": "outer-122",
+          "id": "outer-122",
+          "name": "nested_agent",
+          "type": "function_call"
+        }
+      }
+    ],
+    "handoffs": [],
+    "interruptions": [
+      {
+        "agent": {
+          "name": "compat-nested"
+        },
+        "raw_item": {
+          "arguments": "{\"text\":\"one\"}",
+          "call_id": "inner-122",
+          "id": "inner-122",
+          "name": "needs_ok",
+          "type": "function_call"
+        },
+        "tool_lookup_key": {
+          "kind": "bare",
+          "name": "needs_ok"
+        },
+        "tool_name": "needs_ok",
+        "tool_origin": {
+          "type": "function"
+        },
+        "type": "tool_approval_item"
+      }
+    ],
+    "local_shell_actions": [],
+    "mcp_approval_requests": [],
+    "mcp_tool_bindings": {},
+    "new_items": [
+      {
+        "agent": {
+          "name": "compat-agent"
+        },
+        "description": "Run nested agent",
+        "raw_item": {
+          "arguments": "{\"input\":\"hi\"}",
+          "call_id": "outer-122",
+          "id": "outer-122",
+          "name": "nested_agent",
+          "type": "function_call"
+        },
+        "tool_name": "nested_agent",
+        "tool_origin": {
+          "agent_name": "compat-nested",
+          "agent_tool_name": "nested_agent",
+          "type": "agent_as_tool"
+        },
+        "type": "tool_call_item"
+      }
+    ],
+    "shell_actions": [],
+    "tools_used": [
+      "nested_agent"
+    ]
+  },
+  "max_turns": 10,
+  "model_responses": [
+    {
+      "output": [
+        {
+          "arguments": "{\"input\":\"hi\"}",
+          "call_id": "outer-122",
+          "id": "outer-122",
+          "name": "nested_agent",
+          "type": "function_call"
+        }
+      ],
+      "request_id": null,
+      "response_id": "resp-789",
+      "usage": {
+        "input_tokens": 0,
+        "input_tokens_details": [
+          {
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
+            "cached_tokens": 0
+          }
+        ],
+        "output_tokens": 0,
+        "output_tokens_details": [
+          {
+            "reasoning_tokens": 0
+          }
+        ],
+        "request_usage_entries": [],
+        "requests": 1,
+        "total_tokens": 0
+      }
+    }
+  ],
+  "nested_history_owned_session_item_refs": [],
+  "no_active_agent_run": true,
+  "original_input": "historical input",
+  "output_guardrail_results": [],
+  "pending_input": [],
+  "previous_response_id": null,
+  "reasoning_item_id_policy": null,
+  "session_items": [
+    {
+      "agent": {
+        "name": "compat-agent"
+      },
+      "description": "Run nested agent",
+      "raw_item": {
+        "arguments": "{\"input\":\"hi\"}",
+        "call_id": "outer-122",
+        "id": "outer-122",
+        "name": "nested_agent",
+        "type": "function_call"
+      },
+      "tool_name": "nested_agent",
+      "tool_origin": {
+        "agent_name": "compat-nested",
+        "agent_tool_name": "nested_agent",
+        "type": "agent_as_tool"
+      },
+      "type": "tool_call_item"
+    }
+  ],
+  "tool_input_guardrail_results": [],
+  "tool_output_guardrail_results": [],
+  "tool_use_tracker": {
+    "compat-agent": [
+      "nested_agent"
+    ]
+  },
+  "trace": null
+}

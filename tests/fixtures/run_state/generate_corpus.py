@@ -43,6 +43,8 @@ state = RunState(
 # from main either.
 RELEASED_1_18_WRITER = "ce8ae9f368e7e3e2f495fc80a0c44137e88b78c4"
 HELD_WRITE_1_19_WRITER = "9303a8f8b8a528f572582ba09743b37b9fd0735c"
+# v0.25.0 is the first released writer for schema 1.22.
+RELEASED_1_22_WRITER = "0a74177ed23ffb0c2dba24eda3fb12fb58e3e09d"
 RELEASED_1_21_WRITER = "17d994bd3045dae71acda676a4ef4762ed8ecd94"
 GUARDRAIL_1_20_WRITER = "125efa029b4bfd84238bd2c4fd69c3406f802663"
 
@@ -567,6 +569,39 @@ agent.handoffs = [handoff(duplicate)]
 state._current_agent = duplicate
 """,
     ),
+    Scenario(
+        "1.22",
+        RELEASED_1_22_WRITER,
+        "nested_approval_current_response_ownership",
+        """
+import asyncio
+
+from agents import RunConfig, Runner
+from agents.decorators import function_tool
+from agents.testing import ScriptedModel, function_call
+
+@function_tool(needs_approval=True)
+def needs_ok(text: str) -> str:
+    return text
+
+nested = Agent(
+    name="compat-nested",
+    tools=[needs_ok],
+    model=ScriptedModel([[function_call("needs_ok", {"text": "one"}, call_id="inner-122")]]),
+)
+agent = Agent(
+    name="compat-agent",
+    tools=[nested.as_tool(tool_name="nested_agent", tool_description="Run nested agent")],
+    model=ScriptedModel([
+        [function_call("nested_agent", {"input": "hi"}, call_id="outer-122")]
+    ]),
+)
+result = asyncio.run(Runner.run(
+    agent, "historical input", context={}, run_config=RunConfig(tracing_disabled=True),
+))
+state = result.to_state()
+""",
+    ),
 )
 
 
@@ -613,6 +648,7 @@ MINIMAL_SCENARIOS = (
     ),
     Scenario("1.20", GUARDRAIL_1_20_WRITER, "minimal", ""),
     Scenario("1.21", RELEASED_1_21_WRITER, "minimal", ""),
+    Scenario("1.22", RELEASED_1_22_WRITER, "minimal", ""),
 )
 
 

@@ -2265,8 +2265,7 @@ async def test_agent_as_tool_deferred_legacy_nested_approval_requires_fresh_deci
             self.final_output = "approved"
 
     tool_context._approvals["get_weather.get_weather"] = _ApprovalRecord(
-        approved=True,
-        rejected=[],
+        default_decision=True,
     )
     tool_context._allow_legacy_approval_binding_reconstruction = True
     resume_state = make_state_with_interruptions(agent, [approval_item])

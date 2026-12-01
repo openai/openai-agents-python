@@ -4851,10 +4851,7 @@ class TestRunContextApprovals:
         """Test that approval takes precedence when both approved and rejected are True."""
         context: RunContextWrapper[dict[str, str]] = RunContextWrapper(context={})
 
-        # Manually set both approved and rejected to True (edge case)
-        context._approvals["test_tool"] = type(
-            "ApprovalEntry", (), {"approved": True, "rejected": True}
-        )()
+        context._rebuild_approvals({"test_tool": {"approved": True, "rejected": True}})
 
         # Should return True (approval takes precedence)
         result = context.is_tool_approved("test_tool", "call_id")
@@ -4865,9 +4862,9 @@ class TestRunContextApprovals:
         context: RunContextWrapper[dict[str, str]] = RunContextWrapper(context={})
 
         # Set both individual approval and rejection lists with same call_id
-        context._approvals["test_tool"] = type(
-            "ApprovalEntry", (), {"approved": ["call_123"], "rejected": ["call_123"]}
-        )()
+        context._rebuild_approvals(
+            {"test_tool": {"approved": ["call_123"], "rejected": ["call_123"]}}
+        )
 
         # Should return True (approval takes precedence)
         result = context.is_tool_approved("test_tool", "call_123")
@@ -4878,9 +4875,7 @@ class TestRunContextApprovals:
         context: RunContextWrapper[dict[str, str]] = RunContextWrapper(context={})
 
         # Tool exists but no approval/rejection
-        context._approvals["test_tool"] = type(
-            "ApprovalEntry", (), {"approved": [], "rejected": []}
-        )()
+        context._rebuild_approvals({"test_tool": {"approved": [], "rejected": []}})
 
         # Should return None (unknown status)
         result = context.is_tool_approved("test_tool", "call_456")
@@ -9053,6 +9048,7 @@ class TestRunStateSerializationEdgeCases:
                 "1.19",
                 "1.20",
                 "1.21",
+                "1.22",
                 CURRENT_SCHEMA_VERSION,
             }
         )
@@ -11788,7 +11784,8 @@ async def test_hosted_mcp_approval_round_trip_uses_typed_identity_records() -> N
         },
     ]
     server_decision = hosted_approvals[0]["decision"]
-    assert server_decision["approved"] is True
+    assert server_decision["default_decision"] is True
+    assert server_decision["approved"] == ["request-a"]
     assert server_decision["rejected"] == []
     assert isinstance(server_decision["sticky_scope"], str)
     server_binding = serialized["context"]["tool_invocations"]["request-a"]

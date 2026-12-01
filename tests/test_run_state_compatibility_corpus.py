@@ -24,6 +24,7 @@ from agents.sandbox.entries.mounts.patterns import FuseMountConfig
 from integration_tests._contract_state import (
     _deserialize_common_sandbox_session_state,
     _find_subset_errors,
+    _normalize_legacy_approval_records,
     _normalized_durable_state,
     _redaction_observables,
     validate_historical_resume_behavior,
@@ -160,6 +161,54 @@ def test_historical_state_comparison_preserves_json_scalar_types() -> None:
         "state.no_active_agent_run changed type from bool to int",
         "state.current_turn changed type from int to float",
     ]
+
+
+@pytest.mark.parametrize("field", ["default_decision", "rejected", "rejection_messages"])
+def test_historical_approval_comparison_preserves_decisions_and_reasons(field: str) -> None:
+    historical = {
+        "$schemaVersion": "1.22",
+        "context": {
+            "approvals": {
+                "sensitive_tool": {
+                    "approved": True,
+                    "rejected": ["exception-call"],
+                    "rejection_messages": {"exception-call": "Denied exactly"},
+                }
+            }
+        },
+    }
+    expected = _normalize_legacy_approval_records(historical)
+    assert expected["context"]["approvals"]["sensitive_tool"] == {
+        "approved": [],
+        "rejected": ["exception-call"],
+        "default_decision": True,
+        "rejection_messages": {"exception-call": "Denied exactly"},
+    }
+    canonical = json.loads(json.dumps(expected))
+    del canonical["context"]["approvals"]["sensitive_tool"][field]
+
+    assert _find_subset_errors(expected, canonical) == [
+        f"state.context.approvals.sensitive_tool.{field} was dropped"
+    ]
+
+
+def test_released_nested_approval_fixture_preserves_current_response_ownership() -> None:
+    fixture = FIXTURE_ROOT / "features" / "v1_22_nested_approval_current_response_ownership.json"
+    payload = json.loads(fixture.read_text(encoding="utf-8"))
+    child = payload["last_processed_response"]["functions"][0]["agent_run_state"]
+
+    assert payload["current_response_generated_item_ownership"] == {
+        "start": 0,
+        "end": 1,
+        "interruptions": [None],
+    }
+    assert child["current_response_generated_item_ownership"] == {
+        "start": 0,
+        "end": 2,
+        "interruptions": [1],
+    }
+    assert child["$schemaVersion"] == "1.22"
+    assert child["current_step"]["data"]["interruptions"][0]["raw_item"]["call_id"] == "inner-122"
 
 
 def test_historical_fixture_corpus_matches_supported_schema_versions() -> None:
