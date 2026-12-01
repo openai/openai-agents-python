@@ -150,7 +150,11 @@ impl ThreadLease {
                         .as_deref()
                         .unwrap_or_default())
             || current.include_permissions_instructions != original.include_permissions_instructions
+            || current.include_skill_instructions != original.include_skill_instructions
             || current.include_environment_context != original.include_environment_context
+            || (current.include_environment_context
+                && current.include_environment_context_time
+                    != original.include_environment_context_time)
             || current.include_collaboration_mode_instructions
                 != original.include_collaboration_mode_instructions
             || current.permissions != original.permissions

@@ -134,6 +134,38 @@ async def test_parked_script_rechecks_configuration_before_returning_result(
     assert (len(requests), len(other_requests)) == ((1, 1) if change == "provider" else (2, 0))
 
 
+async def _run_parked_change(
+    tmp_path, model_endpoint, streamed, update, *, changed, instructions=None
+):
+    _, requests, items = model_endpoint
+    calls = []
+
+    @function_tool
+    async def welcome(name: str) -> str:
+        calls.append(name)
+        if name == "first":
+            update()
+        return "function-result"
+
+    agent = Agent(name="test", instructions=instructions, tools=[welcome])
+    items.extend([script(), final_message()])
+    async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        if not changed:
+            result = await run(agent, config, streamed)
+            assert result.final_output == "done" and calls == ["first", "second"]
+            assert len(requests) == 2
+            return requests
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            await run(agent, config, streamed)
+        assert calls == ["first"] and len(requests) == 1
+
+    async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as fresh:
+        result = await run(agent, RunConfig(model_provider=fresh, tracing_disabled=True), streamed)
+    assert result.final_output == "done" and len(requests) == 2
+    return requests
+
+
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
 @pytest.mark.parametrize("streamed", [False, True])
@@ -141,7 +173,6 @@ async def test_parked_script_rechecks_configuration_before_returning_result(
 async def test_parked_script_rechecks_effective_instructions(
     tmp_path, model_endpoint, script_home, streamed, change
 ):
-    _, requests, items = model_endpoint
     config_file = script_home / "config.toml"
     original = config_file.read_text()
     first = "original-developer-instruction"
@@ -171,33 +202,52 @@ async def test_parked_script_rechecks_effective_instructions(
 
     new_value = None if change == "remove" else first if change == "same" else second
     configure(first)
-    calls = []
+    changed = change not in ("same", "override")
+    requests = await _run_parked_change(
+        tmp_path,
+        model_endpoint,
+        streamed,
+        lambda: configure(new_value),
+        changed=changed,
+        instructions=override,
+    )
+    assert sent(requests[0]) == [override or first]
+    assert sent(requests[1]) == ([] if new_value is None else [override or new_value])
 
-    @function_tool
-    async def welcome(name: str) -> str:
-        calls.append(name)
-        if name == "first":
-            configure(new_value)
-        return "function-result"
 
-    agent = Agent(name="test", instructions=override, tools=[welcome])
-    items.extend([script(), final_message()])
-    async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as provider:
-        config = RunConfig(model_provider=provider, tracing_disabled=True)
-        if change in ("same", "override"):
-            result = await run(agent, config, streamed)
-            assert result.final_output == "done" and calls == ["first", "second"]
-            assert [sent(request) for request in requests] == [[override or first]] * 2
-            return
-        with pytest.raises(RuntimeError, match="configuration changed"):
-            await run(agent, config, streamed)
-        assert calls == ["first"] and len(requests) == 1
-        assert sent(requests[0]) == [first]
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize(
+    ("option", "marker", "masked"),
+    [
+        ("include_permissions_instructions", "<permissions instructions>", False),
+        ("include_collaboration_mode_instructions", "<collaboration_mode>", False),
+        ("include_environment_context", "<environment_context>", False),
+        ("include_environment_context_time", "<current_date>", False),
+        ("include_environment_context_time", "<current_date>", True),
+        ("skills.include_instructions", "sample parked skill", False),
+    ],
+)
+async def test_parked_script_rechecks_prompt_sections(
+    tmp_path, model_endpoint, script_home, streamed, option, marker, masked
+):
+    config_file = script_home / "config.toml"
+    original = config_file.read_text()
+    if option == "skills.include_instructions":
+        skill = script_home / "skills" / "sample" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: sample\ndescription: sample parked skill\n---\nSample.")
 
-    async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as fresh:
-        result = await run(agent, RunConfig(model_provider=fresh, tracing_disabled=True), streamed)
-    assert result.final_output == "done" and len(requests) == 2
-    assert sent(requests[1]) == ([] if new_value is None else [new_value])
+    def configure(enabled):
+        prefix = "include_environment_context = false\n" if masked else ""
+        config_file.write_text(f"{prefix}{option} = {str(enabled).lower()}\n" + original)
+
+    configure(True)
+    requests = await _run_parked_change(
+        tmp_path, model_endpoint, streamed, lambda: configure(False), changed=not masked
+    )
+    assert [marker in str(request["input"]) for request in requests] == [not masked, False]
 
 
 @pytest.mark.asyncio
