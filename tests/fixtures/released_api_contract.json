@@ -1,6 +1,6 @@
 {
-  "baseline": "v0.26.1",
-  "baseline_commit": "36196ffbf053a839c26333715166d9f83c5a70bc",
+  "baseline": "v0.26.2",
+  "baseline_commit": "ccecbf8fbca8486e492ccce2cb64482ca7942b8b",
   "callables": {
     "Agent": {
       "dataclass_fields": [
@@ -1227,6 +1227,15 @@
           },
           "init": true,
           "name": "move_to"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "init": true,
+          "name": "call_id"
         }
       ],
       "kind": "class",
@@ -1272,6 +1281,15 @@
           },
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "move_to"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "call_id"
         }
       ]
     },
@@ -2849,6 +2867,15 @@
           },
           "kind": "KEYWORD_ONLY",
           "name": "_is_codex_tool"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "KEYWORD_ONLY",
+          "name": "_resolve_agent_tool_run_config"
         },
         {
           "default": {
@@ -6383,6 +6410,15 @@
           },
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "buffer_streamed_tool_calls"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.bool",
+            "value": false
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "recognize_extended_content_filter"
         }
       ]
     },
@@ -8136,6 +8172,15 @@
           },
           "init": true,
           "name": "output_guardrail_blocked_message"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.bool",
+            "value": false
+          },
+          "init": true,
+          "name": "run_handoff_input_guardrails"
         }
       ],
       "kind": "class",
@@ -8361,6 +8406,15 @@
           },
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "output_guardrail_blocked_message"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.bool",
+            "value": false
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "run_handoff_input_guardrails"
         }
       ]
     },
