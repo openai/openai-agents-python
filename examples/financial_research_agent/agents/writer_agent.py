@@ -39,6 +39,6 @@ class FinancialReportData(BaseModel):
 writer_agent = Agent(
     name="FinancialWriterAgent",
     instructions=WRITER_PROMPT,
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     output_type=FinancialReportData,
 )

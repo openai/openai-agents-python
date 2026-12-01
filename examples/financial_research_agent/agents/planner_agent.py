@@ -32,6 +32,6 @@ class FinancialSearchPlan(BaseModel):
 planner_agent = Agent(
     name="FinancialPlannerAgent",
     instructions=PROMPT,
-    model="o3-mini",
+    model="gpt-6.2-sol",
     output_type=FinancialSearchPlan,
 )

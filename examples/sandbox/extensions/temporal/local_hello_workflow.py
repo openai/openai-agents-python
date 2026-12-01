@@ -44,7 +44,7 @@ from examples.auto_mode import is_auto_mode
 
 TASK_QUEUE = "local-temporal-sandbox-agent"
 WORKFLOW_ID = "local-temporal-sandbox-agent-workflow"
-DEFAULT_MODEL = "gpt-5.4-mini"
+DEFAULT_MODEL = "gpt-6.2-sol"
 EXPECTED_GREETING = "Temporal sandbox says hello from a local file"
 TRACE_MODE_NONE = "none"
 TRACE_MODE_OPENAI = "openai"

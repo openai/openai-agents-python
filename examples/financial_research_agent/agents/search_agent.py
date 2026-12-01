@@ -19,7 +19,7 @@ class FinancialSearchSummary(BaseModel):
 
 search_agent = Agent(
     name="FinancialSearchAgent",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     instructions=INSTRUCTIONS,
     tools=[WebSearchTool()],
     model_settings=ModelSettings(response_include=["web_search_call.action.sources"]),

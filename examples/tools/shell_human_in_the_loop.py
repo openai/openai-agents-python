@@ -74,7 +74,7 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--model",
-        default="gpt-5.6-sol",
+        default="gpt-6.2-sol",
     )
     args = parser.parse_args()
     asyncio.run(main(args.prompt, args.model))

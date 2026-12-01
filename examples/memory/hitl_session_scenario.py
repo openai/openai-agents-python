@@ -89,9 +89,7 @@ async def run_scenario_step(
         ),
         tools=[approval_echo, approval_note],
         model=model,
-        model_settings=ModelSettings(
-            tool_choice=step.tool_name, reasoning=Reasoning(effort="none")
-        ),
+        model_settings=ModelSettings(tool_choice=step.tool_name, reasoning=Reasoning(effort="low")),
         tool_use_behavior="stop_on_first_tool",
     )
 
@@ -400,7 +398,7 @@ async def main() -> None:
         print("OPENAI_API_KEY must be set to run the HITL session scenario.")
         raise SystemExit(1)
 
-    model_override = os.environ.get("HITL_MODEL", "gpt-5.6-sol")
+    model_override = os.environ.get("HITL_MODEL", "gpt-6.2-sol")
     if model_override:
         print(f"Model: {model_override}")
 

@@ -74,7 +74,7 @@ spanish_agent = Agent(
     instructions=prompt_with_handoff_instructions(
         "You're speaking to a human, so be polite and concise. Speak in Spanish.",
     ),
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
 )
 
 agent = Agent(
@@ -82,7 +82,7 @@ agent = Agent(
     instructions=prompt_with_handoff_instructions(
         "You're speaking to a human, so be polite and concise. If the user speaks in Spanish, hand off to the Spanish agent.",
     ),
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     handoffs=[spanish_agent],
     tools=[get_weather],
 )
@@ -155,7 +155,7 @@ spanish_agent = Agent(
     instructions=prompt_with_handoff_instructions(
         "You're speaking to a human, so be polite and concise. Speak in Spanish.",
     ),
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
 )
 
 agent = Agent(
@@ -163,7 +163,7 @@ agent = Agent(
     instructions=prompt_with_handoff_instructions(
         "You're speaking to a human, so be polite and concise. If the user speaks in Spanish, hand off to the Spanish agent.",
     ),
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     handoffs=[spanish_agent],
     tools=[get_weather],
 )

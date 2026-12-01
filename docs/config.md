@@ -21,7 +21,7 @@ from agents import Agent
 
 agent = Agent(
     name="Assistant",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     model_settings={
         "reasoning": {"effort": "high"},
         "verbosity": "low",

@@ -150,7 +150,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--model",
-        default="gpt-5.4-mini",
+        default="gpt-6.2-sol",
         help="Model name to use.",
     )
     parser.add_argument(

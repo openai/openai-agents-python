@@ -46,6 +46,6 @@ class VerificationResult(BaseModel):
 verifier_agent = Agent(
     name="VerificationAgent",
     instructions=VERIFIER_PROMPT,
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     output_type=VerificationResult,
 )

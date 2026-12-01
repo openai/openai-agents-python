@@ -43,7 +43,7 @@ def build_agent() -> Agent[Any]:
             "Wait for both results, then return one concise comparison from the root agent."
         ),
         model=OpenAIHostedMultiAgentModel(
-            model="gpt-5.6-sol",
+            model="gpt-6.2-sol",
             config={"max_concurrent_subagents": 3},
         ),
         tools=[get_proposal],

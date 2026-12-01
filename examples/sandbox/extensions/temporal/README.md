@@ -13,7 +13,7 @@ example first:
 
 ```
 export OPENAI_API_KEY="sk-..."
-# Optional: export EXAMPLES_TEMPORAL_MODEL="gpt-5.4-mini"
+# Optional: export EXAMPLES_TEMPORAL_MODEL="gpt-6.2-sol"
 # Optional: export EXAMPLES_TEMPORAL_TRACE="openai"
 uv run --extra temporal python -m examples.sandbox.extensions.temporal.local_hello_workflow
 ```
