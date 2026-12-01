@@ -23,7 +23,7 @@ from pydantic import Field, PrivateAttr
 import agents.sandbox.sandboxes.docker as docker_sandbox
 from agents import Agent
 from agents.run_context import RunContextWrapper
-from agents.run_state import DEFAULT_SCHEMA_VERSION, RunState
+from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
 from agents.sandbox import SandboxPathGrant
 from agents.sandbox._mount_security import REDACTED_MOUNT_AUTHORITY_KEY
 from agents.sandbox.config import DEFAULT_PYTHON_SANDBOX_IMAGE
@@ -2010,7 +2010,7 @@ async def test_docker_labels_roundtrip_through_run_state() -> None:
     serialized = run_state.to_json()
     restored = await RunState.from_json(agent, serialized)
 
-    assert serialized["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
+    assert serialized["$schemaVersion"] == CURRENT_SCHEMA_VERSION
     assert restored._sandbox is not None
     restored_session_state = restored._sandbox["session_state"]
     assert isinstance(restored_session_state, dict)

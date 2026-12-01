@@ -394,7 +394,7 @@ async def test_a_held_checkpoint_loads_only_under_the_label_that_introduced_it(
     from agents import RunState, UserError
     from agents.run_state import (
         _HELD_PENDING_SESSION_WRITE_MIN_SCHEMA_VERSION,
-        DEFAULT_SCHEMA_VERSION,
+        CURRENT_SCHEMA_VERSION,
     )
 
     session = SimpleListSession()
@@ -404,7 +404,7 @@ async def test_a_held_checkpoint_loads_only_under_the_label_that_introduced_it(
 
     payload = first.to_state().to_json()
     assert payload["pending_session_write"]["held"] is True
-    assert payload["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
+    assert payload["$schemaVersion"] == CURRENT_SCHEMA_VERSION
     assert _HELD_PENDING_SESSION_WRITE_MIN_SCHEMA_VERSION == "1.19"
     await RunState.from_json(agent, json.loads(json.dumps(payload)))
 

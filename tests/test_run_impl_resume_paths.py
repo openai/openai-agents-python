@@ -56,7 +56,7 @@ from agents.run_internal.run_loop import (
     ProcessedResponse,
     SingleStepResult,
 )
-from agents.run_state import DEFAULT_SCHEMA_VERSION, RunState
+from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
 from agents.sandbox.runtime import SandboxRuntime
 from agents.testing import ScriptedModel
 from agents.tool import Tool
@@ -2926,7 +2926,7 @@ async def test_fresh_streamed_handoff_replays_deferred_compaction_after_resume(
 
     if round_trip:
         payload = state.to_json()
-        assert payload["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
+        assert payload["$schemaVersion"] == CURRENT_SCHEMA_VERSION
         state = await RunState.from_json(triage, payload)
 
     result = await _run_session_resume(triage, state, session, False)

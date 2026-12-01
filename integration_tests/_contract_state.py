@@ -95,7 +95,7 @@ def _normalized_durable_state(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _expected_historical_state(payload: dict[str, Any]) -> dict[str, Any]:
     """Keep historical fields while upgrading approval records and nested schema versions."""
-    from agents.run_state import _schema_version_for_write
+    from agents.run_state import CURRENT_SCHEMA_VERSION
 
     normalized = deepcopy(payload)
     if tuple(map(int, normalized["$schemaVersion"].split("."))) < (1, 26):
@@ -115,7 +115,7 @@ def _expected_historical_state(payload: dict[str, Any]) -> dict[str, Any]:
     for entry in processed.get("functions", []):
         if entry.get("agent_run_state") is not None:
             entry["agent_run_state"] = _expected_historical_state(entry["agent_run_state"])
-    normalized["$schemaVersion"] = _schema_version_for_write(normalized)
+    normalized["$schemaVersion"] = CURRENT_SCHEMA_VERSION
     return normalized
 
 
@@ -361,7 +361,7 @@ async def validate_legacy_credential_run_state_fixture(
     sentinels: Iterable[str],
 ) -> list[str]:
     from agents import RunState
-    from agents.run_state import DEFAULT_SCHEMA_VERSION
+    from agents.run_state import CURRENT_SCHEMA_VERSION
 
     errors: list[str] = []
     payload = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
@@ -370,10 +370,10 @@ async def validate_legacy_credential_run_state_fixture(
     restored = await RunState.from_json(agent, payload)
     canonical = restored.to_json()
 
-    if canonical.get("$schemaVersion") != DEFAULT_SCHEMA_VERSION:
+    if canonical.get("$schemaVersion") != CURRENT_SCHEMA_VERSION:
         errors.append(
             f"{path.name} rewrote as {canonical.get('$schemaVersion')!r}, "
-            f"expected {DEFAULT_SCHEMA_VERSION!r}"
+            f"expected {CURRENT_SCHEMA_VERSION!r}"
         )
     semantic_errors = _find_subset_errors(
         _normalized_durable_state(_normalize_legacy_mount_credentials(historical)),

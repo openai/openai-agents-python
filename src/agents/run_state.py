@@ -245,13 +245,11 @@ def _default_run_state_validation_error(
 # 1. Keep schema versions shipped in releases readable.
 # 2. Unreleased schema versions may be renumbered or squashed before release when their
 #    intermediate snapshots are intentionally unsupported.
-# 3. Write the current schema, except for 1.26 snapshots that 1.22 can represent.
+# 3. to_json() always emits CURRENT_SCHEMA_VERSION.
 # 4. Forward compatibility is intentionally fail-fast (older SDKs reject newer or unsupported
 #    versions).
 # The released 1.0 alpha line already reads 1.23 and 1.24 with different meanings.
 CURRENT_SCHEMA_VERSION = "1.26"
-# Only this schema bump permits an older write format. Future bumps default to the new schema.
-DEFAULT_SCHEMA_VERSION = "1.22" if CURRENT_SCHEMA_VERSION == "1.26" else CURRENT_SCHEMA_VERSION
 _PROGRAMMATIC_TOOL_CALLING_MIN_SCHEMA_VERSION = "1.13"
 _HOSTED_MCP_APPROVALS_MIN_SCHEMA_VERSION = "1.14"
 _CURRENT_RESPONSE_OWNERSHIP_MIN_SCHEMA_VERSION = "1.17"
@@ -860,11 +858,13 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
-    Ordinary runs use schema 1.22, including runs with only per-call approval decisions.
-    A run uses 1.26 if it or a saved child requires handoff input guardrails or stores
-    a tool approval default. This includes saving an older default again. Upgrade every
-    reader of those runs before upgrading their writers. This reader also accepts
-    schemas 1.0 through 1.22 and 1.25. Versions 1.23 and 1.24 are preview formats.
+    Every save uses schema 1.26, including nested runs and older runs saved again.
+    This SDK also reads schemas 1.0 through 1.22 and 1.25. It does not read the preview
+    schemas 1.23 and 1.24.
+
+    Older SDKs such as 0.26.1 cannot read 1.26. Before the first 1.26 save, drain workers
+    that cannot read it or route 1.26 snapshots to compatible workers. Keep compatible
+    workers available for pending snapshots, even during a rollback.
 
     A failed Session append after resumed tool work that continues to another model call remains
     pending across serialization.
@@ -1974,10 +1974,7 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        Ordinary snapshots use schema 1.22. Handoff input guardrails and stored
-        ``always_approve`` or ``always_reject`` decisions require 1.26, including
-        defaults restored from older snapshots. A parent also uses 1.26 if any
-        child in this snapshot requires it.
+        Every saved run, including each nested run, uses ``CURRENT_SCHEMA_VERSION``.
 
         Args:
             context_serializer: Optional function to serialize non-mapping context values.
@@ -2044,7 +2041,7 @@ class RunState(Generic[TContext, TAgent]):
         generated_items = self._merge_generated_items_with_processed()
 
         result = {
-            "$schemaVersion": DEFAULT_SCHEMA_VERSION,
+            "$schemaVersion": CURRENT_SCHEMA_VERSION,
             "current_turn": self._current_turn,
             "current_agent": current_agent_entry,
             "original_input": original_input_serialized,
@@ -2118,7 +2115,6 @@ class RunState(Generic[TContext, TAgent]):
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
         if self._requires_handoff_input_guardrails:
             result["requires_handoff_input_guardrails"] = True
-        result["$schemaVersion"] = _schema_version_for_write(result)
         if self._terminal_unrecoverable or self._handoff_guardrails_pending:
             result["terminal_unrecoverable"] = True
         result["trace"] = self._serialize_trace_data(
@@ -4283,19 +4279,6 @@ def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
             decision = entry.get("decision") if isinstance(entry, Mapping) else None
             if isinstance(decision, Mapping) and "default_decision" in decision:
                 yield decision["default_decision"]
-
-
-def _schema_version_for_write(data: Mapping[str, Any]) -> str:
-    # Each serialized child has already accounted for its own descendants.
-    if (
-        data.get("requires_handoff_input_guardrails") is True
-        or any(isinstance(default, bool) for default in _approval_defaults(data))
-        or any(
-            child["$schemaVersion"] != DEFAULT_SCHEMA_VERSION for child in _nested_run_states(data)
-        )
-    ):
-        return CURRENT_SCHEMA_VERSION
-    return DEFAULT_SCHEMA_VERSION
 
 
 def _validate_saved_run_state_versions(
