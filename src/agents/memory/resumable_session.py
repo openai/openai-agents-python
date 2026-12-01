@@ -175,6 +175,24 @@ def _parse_checkpoint(value: str) -> _Checkpoint:
     return checkpoint
 
 
+def _enrichment(stored: str, expected: str) -> _ThreadState | None:
+    """Recognize the one allowed change to the exact public checkpoint."""
+    try:
+        record = json.loads(stored)
+        if json.dumps(record, allow_nan=False, separators=(",", ":")) != stored:
+            return None
+        record["revision"], snapshot = _ThreadState.unpack(record["revision"])
+        if (
+            snapshot is not None
+            and json.dumps(record, allow_nan=False, separators=(",", ":")) == expected
+            and snapshot.matches(record["history"])
+        ):
+            return snapshot
+    except Exception:
+        pass
+    return None
+
+
 class ResumableSession:
     """Save a conversation and its pending tool approvals under one ID.
 
@@ -336,6 +354,7 @@ class ResumableSession:
         self, input: Any, tool_hooks: ModelToolHooks, tool_not_found_behavior: ToolNotFoundBehavior
     ) -> None:
         self._validate_run(input)
+        checkpoint, expected = self._checkpoint, self._serialized
         if current_redactor() is not None:
             require_clean(tool_hooks.context.context)
         if not self.is_paused:
@@ -360,14 +379,14 @@ class ResumableSession:
                 if tool_not_found_behavior == "raise_error":
                     _check_approved_functions(pending, tool_hooks.agent, tool_hooks.context)
             await validate_pending_text_transforms(input, tool_hooks.settings, tool_hooks.context)
-        active = self._checkpoint.model_copy(
+        active = checkpoint.model_copy(
             update={
-                "version": 2 if current_redactor() is not None else self._checkpoint.version,
+                "version": 2 if current_redactor() is not None else checkpoint.version,
                 "status": "active",
                 "revision": uuid4().hex,
             }
         )
-        await self._replace(active, expected=self._serialized)
+        await self._replace(active, expected=expected)
 
     async def _save_checkpoint(
         self,
@@ -404,32 +423,62 @@ class ResumableSession:
         try:
             record = checkpoint.model_dump()
             snapshot = checkpoint._thread_state
-            if snapshot is not None:
-                if current_redactor() is None and snapshot.matches(checkpoint.history):
-                    record["revision"] = snapshot.pack(checkpoint.revision)
-                else:
-                    checkpoint._thread_state = None
+            if snapshot is not None and (
+                current_redactor() is not None or not snapshot.matches(checkpoint.history)
+            ):
+                snapshot = None
+            checkpoint._thread_state = snapshot if checkpoint.status == "active" else None
             value = json.dumps(record, allow_nan=False, separators=(",", ":"))
         except Exception:
             pass
         if value is None:
             raise ResumableSessionError("malformed")
         require_clean(value)
-        committed = None
-        try:
-            committed = await await_session_mutation(
-                self._store.save(self.session_id, value, expected=expected)
-            )
-        except Exception:
-            pass
-        if committed is not True:
-            # A retry after a lost acknowledgment can report a conflict with our own write.
+        for attempt in range(2):
+            committed = None
+            try:
+                committed = await await_session_mutation(
+                    self._store.save(self.session_id, value, expected=expected)
+                )
+            except Exception:
+                pass
+            if committed is True:
+                break
             stored = await self._load(self._store, self.session_id)
-            if stored != value:
-                if committed is None:
-                    raise ResumableSessionError("unavailable")
-                if expected is not None and stored is None:
-                    raise ResumableSessionError("missing")
-                raise ResumableSessionError("conflict")
+            if stored == value:
+                break
+            if committed is None:
+                raise ResumableSessionError("unavailable")
+            if expected is not None and stored is None:
+                raise ResumableSessionError("missing")
+            # Only a rejected claim can switch to the enriched bytes of this exact row.
+            if (
+                committed is False
+                and attempt == 0
+                and checkpoint.status == "active"
+                and stored is not None
+                and expected is not None
+                and (prior := _enrichment(stored, expected)) is not None
+            ):
+                checkpoint._thread_state = prior if current_redactor() is None else None
+                expected = stored
+                continue
+            raise ResumableSessionError("conflict")
         self._checkpoint = checkpoint
         self._serialized = value
+
+        if checkpoint.status == "active" or snapshot is None:
+            return
+        # The complete public row is durable. Enrichment can only replace these exact bytes.
+        try:
+            record["revision"] = snapshot.pack(checkpoint.revision)
+            enriched = json.dumps(record, allow_nan=False, separators=(",", ":"))
+            require_clean(enriched)
+            attached = await await_session_mutation(
+                self._store.save(self.session_id, enriched, expected=value)
+            )
+            if attached is True and self._serialized == value:
+                checkpoint._thread_state = snapshot
+                self._serialized = enriched
+        except Exception:
+            pass

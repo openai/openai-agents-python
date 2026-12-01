@@ -91,6 +91,158 @@ async def test_native_prefix_across_fresh_provider(tmp_path, threads, streamed):
     assert second.captured == ["turn_1"] and first.closed and second.closed
 
 
+class PausedReadyStore(MemoryStore):
+    """Let a second worker read the first completed turn before its save returns."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ready = asyncio.Event()
+        self.ack = asyncio.Event()
+
+    async def save(self, session_id: str, value: str, *, expected: str | None) -> bool:
+        written = await super().save(session_id, value, expected=expected)
+        row = json.loads(value)
+        if written and row["status"] == "ready" and row["history"] and not self.ready.is_set():
+            self.ready.set()
+            await self.ack.wait()
+        return written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lose", ["public", "native"])
+@pytest.mark.parametrize("cold", [False, True])
+async def test_lost_ready_acknowledgment(tmp_path, threads, lose, cold):
+    class LostAckStore(MemoryStore):
+        lost = False
+
+        async def save(self, session_id: str, value: str, *, expected: str | None) -> bool:
+            written = await super().save(session_id, value, expected=expected)
+            if written and expected and json.loads(value)["status"] == "ready":
+                phase = "public" if json.loads(expected)["status"] == "active" else "native"
+                if not self.lost and phase == lose:
+                    self.lost = True
+                    raise TimeoutError("acknowledgment lost after commit")
+            return written
+
+    queue, _ = threads
+    first, second = SnapshotThread("one"), SnapshotThread("two")
+    queue.extend([first, second])
+    agent = Agent(name="test")
+    store = LostAckStore()
+    session = await ResumableSession.create(store)
+    assert (await run(agent, "hello", session, tmp_path, False)).final_output == "one"
+    assert store.lost
+    if cold:
+        session = await ResumableSession.resume(store, session.session_id)
+    result = await run(agent, "again", session, tmp_path, False)
+    assert result.final_output == "two"
+    assert not second.history
+    assert store.checkpoint(session.session_id)["history"] == result.to_input_list()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["reader", "writer", "reserialized"])
+async def test_public_checkpoint_visible_before_native_save(tmp_path, threads, race):
+    queue, _ = threads
+    second = SnapshotThread("two")
+    queue.extend([SnapshotThread("one"), second, SnapshotThread("three")])
+    agent = Agent(name="test")
+    store = PausedReadyStore()
+    session = await ResumableSession.create(store)
+    sid = session.session_id
+    first = asyncio.create_task(run(agent, "hello", session, tmp_path, False))
+    try:
+        await asyncio.wait_for(store.ready.wait(), 5)
+        other = await ResumableSession.resume(store, sid)
+        if race == "writer":
+            winner = await run(agent, "again", other, tmp_path, False)
+            winning_row = store.records[sid]
+    finally:
+        store.ack.set()
+        completed = await asyncio.wait_for(first, 5)
+    assert completed.final_output == "one"
+    if race == "reserialized":
+        # Even a semantically identical record is a different compare-and-swap value.
+        current = store.records[sid]
+        changed = current + "\n"
+        assert await store.save(sid, changed, expected=current)
+        with pytest.raises(ResumableSessionError) as stale:
+            await run(agent, "stale", other, tmp_path, False)
+        assert stale.value.reason == "conflict"
+        assert store.records[sid] == changed
+        return
+    if race == "writer":
+        assert [item["content"][0]["text"] for item in second.history] == ["hello", "one"]
+        assert store.records[sid] == winning_row
+        # The first handle cannot replace a different public revision.
+        with pytest.raises(ResumableSessionError) as stale:
+            await run(agent, "stale", session, tmp_path, False)
+        assert stale.value.reason == "conflict"
+        assert store.records[sid] == winning_row
+    else:
+        # A handle loaded before enrichment can still claim that same public revision.
+        winner = await run(agent, "again", other, tmp_path, False)
+    assert winner.final_output == "two"
+    history = winner.to_input_list()
+    assert history[: len(completed.to_input_list())] == completed.to_input_list()
+    assert store.checkpoint(sid)["history"] == history
+    fresh = await ResumableSession.resume(store, sid)
+    final = await run(agent, "last", fresh, tmp_path, False)
+    assert final.final_output == "three"
+    assert final.to_input_list()[: len(history)] == history
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_public_commit_leaves_recoverable_turn(tmp_path, threads):
+    queue, _ = threads
+    second = SnapshotThread("two")
+    queue.extend([SnapshotThread("one"), second])
+    agent = Agent(name="test")
+    store = PausedReadyStore()
+    session = await ResumableSession.create(store)
+    first = asyncio.create_task(run(agent, "hello", session, tmp_path, False))
+    try:
+        await asyncio.wait_for(store.ready.wait(), 5)
+        committed = store.records[session.session_id]
+        first.cancel()
+    finally:
+        store.ack.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, 5)
+    assert store.records[session.session_id] == committed
+    fresh = await ResumableSession.resume(store, session.session_id)
+    assert (await run(agent, "again", fresh, tmp_path, False)).final_output == "two"
+    assert [item["content"][0]["text"] for item in second.history] == ["hello", "one"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold", [False, True])
+async def test_next_claim_fits_exact_ready_byte_limit(tmp_path, threads, cold):
+    class LimitedStore(MemoryStore):
+        limit: int | None = None
+
+        async def save(self, session_id: str, value: str, *, expected: str | None) -> bool:
+            if self.limit is not None and len(value.encode()) > self.limit:
+                raise ValueError("checkpoint exceeds byte limit")
+            return await super().save(session_id, value, expected=expected)
+
+    queue, _ = threads
+    second = SnapshotThread("two")
+    queue.extend([SnapshotThread("one"), second])
+    agent = Agent(name="test")
+    store = LimitedStore()
+    session = await ResumableSession.create(store)
+    assert (await run(agent, "hello", session, tmp_path, False)).final_output == "one"
+    # An otherwise identical "active" row would be one byte larger than "ready".
+    store.limit = len(store.records[session.session_id].encode())
+    if cold:
+        session = await ResumableSession.resume(store, session.session_id)
+    result = await run(agent, "again", session, tmp_path, False)
+    assert result.final_output == "two"
+    assert not second.history
+    assert store.checkpoint(session.session_id)["history"] == result.to_input_list()
+
+
 @pytest.mark.asyncio
 async def test_changed_model_input_keeps_replay(tmp_path, threads):
     queue, _ = threads

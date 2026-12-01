@@ -515,6 +515,61 @@ async def test_script_continues_with_runner_function_results(
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
 @pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("roomy", [False, True], ids=["bounded", "roomy"])
+async def test_script_effect_survives_bounded_store(
+    tmp_path, model_endpoint, script_home, session_ids, streamed, roomy
+):
+    limit = 1024 * 1024 if roomy else 32 * 1024
+
+    class Store(MemoryStore):
+        async def save(self, session_id: str, value: str, *, expected: str | None) -> bool:
+            if len(value.encode("utf-8")) > limit:
+                raise ValueError("Checkpoint exceeds the store's byte limit.")
+            return await super().save(session_id, value, expected=expected)
+
+    marker = tmp_path / "effect.log"
+
+    @function_tool
+    def mark() -> str:
+        with marker.open("ab") as log:
+            log.write(b"marked\n")
+        return "recorded"
+
+    _, requests, items = model_endpoint
+    call = script()
+    call["input"] = "text(await tools.mark({}))"
+    items.extend([call, final_message(), final_message()])
+    agent = Agent(name="test", tools=[mark])
+    store = Store()
+    session = await ResumableSession.create(store)
+    sid = session.session_id
+    async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as first:
+        config = RunConfig(model_provider=first, tracing_disabled=True)
+        result = await run(agent, config, streamed, "mark once", session=session)
+    assert result.final_output == "done"
+    assert marker.read_bytes() == b"marked\n"
+    history = result.to_input_list()
+    assert store.checkpoint(sid)["history"] == history
+
+    fresh = await ResumableSession.resume(store, sid)
+    assert fresh.session_id == sid
+    async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as second:
+        config = RunConfig(model_provider=second, tracing_disabled=True)
+        result = await run(agent, config, streamed, "what happened?", session=fresh)
+    assert result.final_output == "done"
+    assert marker.read_bytes() == b"marked\n"
+    assert store.checkpoint(sid)["history"] == result.to_input_list()
+    assert result.to_input_list()[: len(history)] == history
+    assert [
+        item["type"] for item in requests[-1]["input"] if item.get("call_id") == call["call_id"]
+    ] == ["custom_tool_call", "custom_tool_call_output"]
+    if roomy:
+        assert session_ids[0] and session_ids[-1] == session_ids[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
 @pytest.mark.parametrize("final_tokens", [None, 0, 10])
 async def test_script_raw_usage_only_counts_new_samples(
     tmp_path, model_endpoint, monkeypatch, streamed, final_tokens
