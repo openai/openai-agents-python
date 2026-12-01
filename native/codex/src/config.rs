@@ -1,5 +1,6 @@
 //! Codex-owned configuration and provider-scoped serving authentication.
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use codex_config::{
@@ -26,7 +27,8 @@ use codex_protocol::permissions::{
     FileSystemAccessMode, FileSystemSandboxEntry, FileSystemSandboxPolicy,
     FileSystemSandboxPolicyContext,
 };
-use codex_protocol::protocol::SandboxPolicy;
+use codex_protocol::protocol::{SandboxPolicy, TurnEnvironmentRequest};
+use codex_utils_path_uri::{LegacyAppPathString, PathConvention, PathUri, Platform};
 use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, String>;
@@ -40,6 +42,8 @@ pub struct CoreServices {
     pub mcp_results: Arc<crate::mcp_results::Transform>,
     home: PathBuf,
     cwd: PathBuf,
+    requested_cwd: PathBuf,
+    config_scratch: Option<tempfile::TempDir>,
     overrides: Vec<(String, toml::Value)>,
     cloud: CloudConfigBundleLoader,
     network: NetworkPolicyController,
@@ -47,6 +51,17 @@ pub struct CoreServices {
     policy_auth: Arc<AuthManager>,
     policy_source_generation: u64,
     helpers: HelperPaths,
+}
+
+const INVALID_LOCAL_CWD: &str = "Codex cwd must name an existing directory";
+
+fn config_builder(use_scratch: bool) -> ConfigBuilder {
+    let builder = ConfigBuilder::default();
+    if use_scratch {
+        builder.without_project_context()
+    } else {
+        builder
+    }
 }
 
 struct HelperPaths {
@@ -196,6 +211,13 @@ fn destination_policy(application: Option<&ApplicationRequirementsToml>) -> Dest
     }
 }
 
+// Core still looks for an enclosing Git root when project layers are disabled.
+// An empty .git file ends that search without naming a repository or overriding
+// any user configuration. The private directory lives through every config refresh.
+fn isolate_scratch_project(cwd: &Path) -> std::io::Result<()> {
+    std::fs::File::create_new(cwd.join(".git")).map(drop)
+}
+
 fn parse_overrides(overrides: Vec<String>) -> Result<Vec<(String, toml::Value)>> {
     overrides
         .into_iter()
@@ -280,7 +302,7 @@ async fn refresh_shared_config(
 }
 
 fn shared_config_builder(services: &CoreServices) -> ConfigBuilder {
-    ConfigBuilder::default()
+    config_builder(services.config_scratch.is_some())
         .codex_home(services.home.clone())
         .cli_overrides(services.overrides.clone())
         .harness_overrides(services.helpers.overrides(&services.cwd))
@@ -306,7 +328,7 @@ fn validate_manager_config(services: &CoreServices, config: &Config) -> Result<(
 }
 
 pub async fn build_services(
-    cwd: String,
+    cwd: PathBuf,
     helper_executable: PathBuf,
     overrides: Vec<String>,
     api_key: Option<String>,
@@ -314,13 +336,41 @@ pub async fn build_services(
     attempt: &Value,
 ) -> Result<CoreServices> {
     codex_utils_rustls_provider::ensure_rustls_crypto_provider();
-    let cwd = PathBuf::from(cwd)
-        .canonicalize()
-        .map_err(|_| "Codex cwd must name an existing directory".to_owned())?;
-    if !cwd.is_dir() {
-        return Err("Codex cwd must name an existing directory".into());
+    let requested_cwd = match attempt.get("requested_cwd") {
+        None => cwd.clone(),
+        Some(Value::String(path)) => PathBuf::from(path),
+        #[cfg(unix)]
+        Some(bytes @ Value::Array(_)) => {
+            use std::os::unix::ffi::OsStringExt;
+            let bytes = serde_json::from_value(bytes.clone()).map_err(|_| INVALID_REMOTE_CWD)?;
+            PathBuf::from(std::ffi::OsString::from_vec(bytes))
+        }
+        _ => return Err(INVALID_REMOTE_CWD.into()),
+    };
+    let local_cwd = match cwd.canonicalize() {
+        Ok(path) => path.is_dir().then_some(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(INVALID_LOCAL_CWD.into()),
+    };
+    if local_cwd.is_none() && (children.is_some() || flag(attempt, "sdk_sandbox")) {
+        return Err(INVALID_LOCAL_CWD.into());
     }
     let home = find_codex_home().map_err(|e| e.to_string())?.to_path_buf();
+    let (cwd, config_scratch, prepared) = if let Some(local) = local_cwd {
+        (local, None, None)
+    } else {
+        // Discover once, without connecting until the effective network policy is known.
+        let prepared = EnvironmentManager::prepare_from_codex_home(&home)
+            .await
+            .map_err(|_| INVALID_LOCAL_CWD)?;
+        if !prepared.default_environment_is_remote() {
+            return Err(INVALID_LOCAL_CWD.into());
+        }
+        let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let local = scratch.path().canonicalize().map_err(|e| e.to_string())?;
+        isolate_scratch_project(&local).map_err(|e| e.to_string())?;
+        (local, Some(scratch), Some(prepared))
+    };
     let helpers = HelperPaths::prepare(helper_executable)?;
     let mut overrides = parse_overrides(overrides)?;
     if let Some(profile) = &children {
@@ -368,7 +418,7 @@ pub async fn build_services(
         codex_core_api::AbsolutePathBuf::from_absolute_path(&cwd).map_err(|e| e.to_string())?;
     let bootstrap = load_config_toml_with_layer_stack(
         &home,
-        Some(&absolute_cwd),
+        config_scratch.is_none().then_some(&absolute_cwd),
         overrides.clone(),
         ConfigLoadOptions {
             loader_overrides: loader,
@@ -418,7 +468,7 @@ pub async fn build_services(
         bootstrap.config_layer_stack.requirements_toml(),
     );
     let mut config = read_config(
-        ConfigBuilder::default()
+        config_builder(config_scratch.is_some())
             .codex_home(home.clone())
             .cli_overrides(overrides.clone())
             .harness_overrides(helpers.overrides(&cwd))
@@ -463,12 +513,25 @@ pub async fn build_services(
         codex_config::allowed_symlinked_codex_home(&config.config_layer_stack, &config.codex_home),
     );
     let environments = Arc::new(
-        EnvironmentManager::from_codex_home(
-            config.codex_home.clone(),
-            Some(paths),
-            config.http_client_factory(),
-        )
-        .await
+        match prepared {
+            Some(prepared) => {
+                let manager = prepared
+                    .build(Some(paths), config.http_client_factory())
+                    .map_err(|e| e.to_string())?;
+                if !only_remote_environments(&manager) {
+                    return Err(INVALID_LOCAL_CWD.into());
+                }
+                Ok(manager)
+            }
+            None => {
+                EnvironmentManager::from_codex_home(
+                    config.codex_home.clone(),
+                    Some(paths),
+                    config.http_client_factory(),
+                )
+                .await
+            }
+        }
         .map_err(|e| e.to_string())?,
     );
     let state_db = if children.is_some() {
@@ -580,6 +643,8 @@ pub async fn build_services(
         mcp_results,
         home,
         cwd,
+        requested_cwd,
+        config_scratch,
         overrides,
         cloud,
         network,
@@ -800,7 +865,278 @@ fn same_policy_source(auth: &AuthManager, generation: u64) -> bool {
     auth.auth_change_state_receiver().borrow().source_generation == generation
 }
 
+// A local attachment needs a real host workspace, even when the primary executor is remote.
+fn only_remote_environments(manager: &EnvironmentManager) -> bool {
+    let ids = manager.default_environment_ids();
+    !ids.is_empty()
+        && ids.iter().all(|id| {
+            manager
+                .get_environment(id)
+                .is_some_and(|env| env.is_remote())
+        })
+}
+
+/// Keep Core's configured attachment order and resolve the primary remote cwd on its owner.
+pub async fn thread_environments(
+    services: &CoreServices,
+    config: &Config,
+    attempt: &Value,
+) -> Result<Option<Vec<TurnEnvironmentRequest>>> {
+    if flag(attempt, "sdk_sandbox") || services.children.is_some() {
+        return Ok(Some(Vec::new()));
+    }
+    let environments = services.manager.environment_manager();
+    if !environments
+        .default_environment()
+        .is_some_and(|env| env.is_remote())
+    {
+        return if services.config_scratch.is_some() {
+            Err(INVALID_LOCAL_CWD.into())
+        } else {
+            Ok(None)
+        };
+    }
+    let mut requests = services
+        .manager
+        .default_environment_requests(&config.cwd, &config.workspace_roots);
+    if requests.first().map(|r| r.environment_id.as_str()) != environments.default_environment_id()
+    {
+        return Err("Missing default Codex environment.".into());
+    }
+    for request in &mut requests {
+        let remote = environments
+            .get_environment(&request.environment_id)
+            .filter(|env| env.is_remote())
+            .ok_or("Missing remote Codex environment.")?;
+        remote
+            .wait_until_ready()
+            .await
+            .map_err(|_| "Unable to connect to the configured Codex environment.")?;
+        let info = remote.info().await.map_err(|_| INVALID_REMOTE_CWD)?;
+        let convention = Platform::from_platform_os(info.platform_os.as_deref())
+            .path_convention()
+            .unwrap_or_else(PathConvention::native);
+        let original = attempt
+            .get("original_cwd")
+            .and_then(Value::as_str)
+            .map(Path::new)
+            .unwrap_or(&services.requested_cwd);
+        let parts = remote_cwd_parts(convention, &services.requested_cwd, original)?;
+        resolve_remote_cwd(remote.get_filesystem().as_ref(), request, parts).await?;
+        if services.config_scratch.is_none() {
+            break;
+        }
+    }
+    Ok(Some(requests))
+}
+
+const INVALID_REMOTE_CWD: &str =
+    "Codex cwd must name an existing directory on the remote executor.";
+
+async fn remote_directory(
+    fs: &dyn codex_exec_server::ExecutorFileSystem,
+    path: &PathUri,
+) -> Result<PathUri> {
+    let cwd = fs
+        .canonicalize(path, None)
+        .await
+        .map_err(|_| INVALID_REMOTE_CWD)?;
+    if cwd.infer_path_convention() != path.infer_path_convention() {
+        return Err(INVALID_REMOTE_CWD.into());
+    }
+    if !fs
+        .get_metadata(&cwd, Default::default(), None)
+        .await
+        .map_err(|_| INVALID_REMOTE_CWD)?
+        .is_directory
+    {
+        return Err(INVALID_REMOTE_CWD.into());
+    }
+    Ok(cwd)
+}
+
+// Stop before the first parent so the executor can resolve any symlink first.
+fn remote_cwd_parts<'a>(
+    executor: PathConvention,
+    anchored: &'a Path,
+    original: &'a Path,
+) -> Result<(PathUri, Vec<&'a OsStr>)> {
+    if executor == PathConvention::native() {
+        let mut parts = anchored.components().peekable();
+        let mut prefix = PathBuf::new();
+        while let Some(part) = parts.next_if(|part| *part != Component::ParentDir) {
+            prefix.push(part.as_os_str());
+        }
+        let path = PathUri::from_host_native_path(prefix).map_err(|_| INVALID_REMOTE_CWD)?;
+        return Ok((path, parts.map(|part| part.as_os_str()).collect()));
+    }
+
+    foreign_cwd_parts(executor, original.to_str().ok_or(INVALID_REMOTE_CWD)?)
+}
+
+fn foreign_cwd_parts(executor: PathConvention, requested: &str) -> Result<(PathUri, Vec<&OsStr>)> {
+    let mut parts = executor.path_segments(requested).peekable();
+    let mut end = 0;
+    while let Some(part) = parts.next_if(|part| *part != "..") {
+        end += part.len() + 1; // Both conventions use single-byte separators.
+    }
+    let prefix = &requested[..end.min(requested.len())];
+    let path = foreign_cwd_uri(executor, prefix)?;
+    Ok((path, parts.map(OsStr::new).collect()))
+}
+
+// Core keeps the original bytes when a native spelling needs an opaque URI. Its
+// filesystem decoder only accepts the normalized spelling it would itself produce.
+// The caller splits before each parent, so any parent here follows a resolved directory.
+fn foreign_cwd_uri(convention: PathConvention, text: &str) -> Result<PathUri> {
+    let encode = |s: &str| {
+        LegacyAppPathString::from_string(s)
+            .to_path_uri(convention)
+            .ok()
+            .filter(|uri| uri.infer_path_convention() == Some(convention))
+            .ok_or_else(|| INVALID_REMOTE_CWD.to_owned())
+    };
+    let uri = encode(text)?;
+    if !uri.is_opaque() {
+        return Ok(uri);
+    }
+    if convention == PathConvention::Windows {
+        let alias = codex_utils_absolute_path::normalize_windows_device_path(text);
+        let path = typed_path::Utf8WindowsPath::new(alias.as_deref().unwrap_or(text));
+        if !path.components().has_unc_prefix() {
+            return Ok(uri);
+        }
+        let mut normalized = path.normalize();
+        // Core materializes the implicit root separator of a bare UNC share.
+        if !normalized.components().has_physical_root() {
+            normalized.push(r"\");
+        }
+        return encode(normalized.as_str());
+    }
+    let mut components = Vec::new();
+    for part in convention.path_segments(text) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                components.pop();
+            }
+            name => components.push(name),
+        }
+    }
+    encode(&format!("/{}", components.join("/")))
+}
+
+fn remote_cwd_component(path: PathUri, part: &OsStr) -> Result<PathUri> {
+    let convention = path.infer_path_convention().ok_or(INVALID_REMOTE_CWD)?;
+    if part.as_encoded_bytes().contains(&0)
+        || (convention == PathConvention::Windows && part.as_encoded_bytes().contains(&b':'))
+    {
+        return Err(INVALID_REMOTE_CWD.into());
+    }
+    if convention == PathConvention::native() {
+        let native = path.to_abs_path().map_err(|_| INVALID_REMOTE_CWD)?;
+        return PathUri::from_host_native_path(native.as_path().join(part))
+            .map_err(|_| INVALID_REMOTE_CWD.into());
+    }
+    foreign_cwd_component(convention, path, part.to_str().ok_or(INVALID_REMOTE_CWD)?)
+}
+
+fn foreign_cwd_component(convention: PathConvention, path: PathUri, part: &str) -> Result<PathUri> {
+    // Ordinary URI operations preserve non-UTF-8 bytes. A legal child may itself
+    // need an opaque URI, e.g. the POSIX directory "C:" directly under "/".
+    if !path.is_opaque() {
+        if part == ".." {
+            return Ok(path.parent().unwrap_or(path));
+        }
+        match path.join_descendant(part) {
+            Ok(child) if child.infer_path_convention() == Some(convention) => return Ok(child),
+            _ if convention == PathConvention::Windows => return Err(INVALID_REMOTE_CWD.into()),
+            _ => {}
+        }
+    } else if convention == PathConvention::Posix {
+        return opaque_posix_component(&path, part);
+    }
+    let native =
+        LegacyAppPathString::from_path_uri(&path, convention).map_err(|_| INVALID_REMOTE_CWD)?;
+    if native.to_path_uri(convention).ok().as_ref() != Some(&path) {
+        return Err(INVALID_REMOTE_CWD.into());
+    }
+    let separator = if convention == PathConvention::Windows {
+        '\\'
+    } else {
+        '/'
+    };
+    foreign_cwd_uri(convention, &format!("{}{separator}{part}", native.as_str()))
+}
+
+// PathUri::from_abs_path stores the exact POSIX bytes in its opaque fallback.
+// The display path cannot distinguish a real replacement character from an invalid byte.
+fn opaque_posix_component(path: &PathUri, part: &str) -> Result<PathUri> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
+
+    const PREFIX: &str = "file:///%00/bad/path/";
+    let url = path.to_url();
+    let encoded = url
+        .as_str()
+        .strip_prefix(PREFIX)
+        .ok_or(INVALID_REMOTE_CWD)?;
+    let mut bytes = BASE64.decode(encoded).map_err(|_| INVALID_REMOTE_CWD)?;
+    let root = PathUri::parse("file:///").map_err(|_| INVALID_REMOTE_CWD)?;
+    let encode = |bytes: &[u8]| {
+        root.join_native_bytes(bytes)
+            .or_else(|_| PathUri::parse(&format!("{PREFIX}{}", BASE64.encode(bytes))))
+            .map_err(|_| INVALID_REMOTE_CWD.to_owned())
+    };
+    let tail = bytes.strip_prefix(b"/").ok_or(INVALID_REMOTE_CWD)?;
+    if bytes.contains(&0)
+        || tail
+            .split(|b| *b == b'/')
+            .any(|s| matches!(s, b"" | b"." | b".."))
+        || encode(&bytes)? != *path
+    {
+        return Err(INVALID_REMOTE_CWD.into());
+    }
+    if part == ".." {
+        let slash = bytes
+            .iter()
+            .rposition(|b| *b == b'/')
+            .ok_or(INVALID_REMOTE_CWD)?;
+        bytes.truncate(slash.max(1));
+    } else {
+        bytes.push(b'/');
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    encode(&bytes)
+}
+
+async fn resolve_remote_cwd(
+    fs: &dyn codex_exec_server::ExecutorFileSystem,
+    request: &mut TurnEnvironmentRequest,
+    (mut path, parts): (PathUri, Vec<&OsStr>),
+) -> Result<()> {
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            path = remote_directory(fs, &path).await?;
+        }
+        path = remote_cwd_component(path, part)?;
+    }
+    let cwd = remote_directory(fs, &path).await?;
+    for root in &mut request.workspace_roots {
+        if *root == request.cwd {
+            *root = cwd.clone();
+        }
+    }
+    request.cwd = cwd;
+    Ok(())
+}
+
 pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<Config> {
+    if services.config_scratch.is_some() && flag(attempt, "sdk_sandbox") {
+        return Err(INVALID_LOCAL_CWD.into());
+    }
     let mut overrides = services.overrides.clone();
     let sdk_sandbox = flag(attempt, "sdk_sandbox");
     let deferred = strings(attempt, "deferred_namespaces");
@@ -929,7 +1265,7 @@ pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<
     }
     // Reload the same serving source without changing scoped external credentials.
     services.manager.auth_manager().reload().await;
-    let request = ConfigBuilder::default()
+    let request = config_builder(services.config_scratch.is_some())
         .codex_home(services.home.clone())
         .cli_overrides(overrides)
         .harness_overrides(typed)
@@ -1055,6 +1391,370 @@ mod tests {
         (root, config)
     }
 
+    #[test]
+    fn remote_cwd_uses_the_executor_convention_before_resolving_parents() {
+        use PathConvention::{Posix, Windows};
+        for (executor, absolute, uri, tail) in [
+            (Windows, r"C:\work\repo", "file:///C:/work/repo", vec![]),
+            (Posix, "/work/repo", "file:///work/repo", vec![]),
+            (
+                Windows,
+                r"\\server\share\my dir\link\..\repo",
+                "file://server/share/my%20dir/link",
+                vec!["..", "repo"],
+            ),
+            (
+                Posix,
+                r"/work/a\b/link/../repo",
+                "file:///work/a%5Cb/link",
+                vec!["..", "repo"],
+            ),
+        ] {
+            let (anchored, original) = if executor == PathConvention::native() {
+                (absolute, "relative")
+            } else {
+                ("client-native-path", absolute)
+            };
+            let (path, rest) =
+                remote_cwd_parts(executor, Path::new(anchored), Path::new(original)).unwrap();
+            let expected = if executor != PathConvention::native() && !tail.is_empty() {
+                format!("{uri}/")
+            } else {
+                uri.to_string()
+            };
+            assert_eq!(path, PathUri::parse(&expected).unwrap());
+            assert_eq!(rest, tail);
+        }
+    }
+
+    #[tokio::test]
+    async fn scratch_preserves_project_validation_on_load_and_refresh() {
+        let home = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        isolate_scratch_project(scratch.path()).unwrap();
+        let builder = |overrides: &[&str]| {
+            fixture_builder(home.path(), overrides)
+                .without_project_context()
+                .harness_overrides(ConfigOverrides {
+                    cwd: Some(scratch.path().to_owned()),
+                    ..Default::default()
+                })
+        };
+        let file = home.path().join("config.toml");
+        std::fs::write(&file, "projects = 1\n").unwrap();
+        let expected = read_config(fixture_builder(home.path(), &[]))
+            .await
+            .err()
+            .unwrap();
+        assert!(expected.contains("expected a map"));
+        assert_eq!(read_config(builder(&[])).await.err().unwrap(), expected);
+
+        let controller = NetworkPolicyController::default();
+        std::fs::write(
+            &file,
+            "sandbox_mode = \"workspace-write\"\napproval_policy = \"never\"\n",
+        )
+        .unwrap();
+        let config = refresh_shared_config(builder(&[]), &controller)
+            .await
+            .unwrap();
+        assert!(matches!(
+            config.legacy_sandbox_policy(),
+            SandboxPolicy::WorkspaceWrite { .. }
+        ));
+        assert_eq!(
+            config.permissions.approval_policy.value(),
+            codex_protocol::protocol::AskForApproval::Never
+        );
+
+        std::fs::write(&file, "projects = 1\n").unwrap();
+        assert_eq!(
+            refresh_shared_config(builder(&[]), &controller)
+                .await
+                .err()
+                .unwrap(),
+            expected
+        );
+        // A real caller override keeps Core's normal precedence.
+        read_config(builder(&["projects={}"])).await.unwrap();
+        std::fs::write(&file, "").unwrap();
+        assert!(
+            read_config(builder(&["projects=1"]))
+                .await
+                .err()
+                .unwrap()
+                .contains("expected a map")
+        );
+        refresh_shared_config(builder(&[]), &controller)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scratch_defaults_ignore_enclosing_project_trust() {
+        use codex_protocol::protocol::AskForApproval;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let project = root.path().join("project.with.dots");
+        let scratch = project.join("temp.dir");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        let scratch = scratch.canonicalize().unwrap();
+        let project = project.canonicalize().unwrap();
+        let mut overrides = parse_overrides(vec![
+            r#"projects={ other = { trust_level = "trusted" } }"#.into(),
+        ])
+        .unwrap();
+        isolate_scratch_project(&scratch).unwrap();
+        let builder = |entries: Vec<(String, toml::Value)>| {
+            fixture_builder(&home, &[])
+                .without_project_context()
+                .harness_overrides(ConfigOverrides {
+                    cwd: Some(scratch.clone()),
+                    ..Default::default()
+                })
+                .cli_overrides(entries)
+        };
+
+        for trust in ["trusted", "untrusted"] {
+            std::fs::write(
+                home.join("config.toml"),
+                format!("[projects.{project:?}]\ntrust_level = \"{trust}\"\n"),
+            )
+            .unwrap();
+            let config = read_config(builder(overrides.clone())).await.unwrap();
+            assert_eq!(config.active_project.trust_level, None);
+            assert!(matches!(
+                config.legacy_sandbox_policy(),
+                SandboxPolicy::ReadOnly { .. }
+            ));
+            assert_eq!(
+                config.permissions.approval_policy.value(),
+                AskForApproval::OnRequest
+            );
+        }
+
+        overrides.extend(
+            parse_overrides(vec![
+                r#"sandbox_mode="workspace-write""#.into(),
+                r#"approval_policy="never""#.into(),
+            ])
+            .unwrap(),
+        );
+        let config = read_config(builder(overrides)).await.unwrap();
+        assert!(matches!(
+            config.legacy_sandbox_policy(),
+            SandboxPolicy::WorkspaceWrite { .. }
+        ));
+        assert_eq!(
+            config.permissions.approval_policy.value(),
+            AskForApproval::Never
+        );
+    }
+
+    #[test]
+    fn foreign_windows_opaque_unc_preserves_the_share_and_resolves_the_target_first() {
+        use PathConvention::Windows;
+
+        // Core's Windows encoder treats localhost UNC paths as opaque.
+        let uri = |s: &str| {
+            LegacyAppPathString::from_string(s)
+                .to_path_uri(Windows)
+                .unwrap()
+        };
+        let check = |actual: PathUri, expected: &str| {
+            assert_eq!(actual, uri(expected));
+            #[cfg(windows)]
+            assert_eq!(
+                actual.to_abs_path().unwrap().as_path(),
+                std::path::Path::new(expected)
+            );
+            actual
+        };
+        let (prefix, rest) =
+            foreign_cwd_parts(Windows, r"\\localhost\share\dir\..\sibling").unwrap();
+        assert!(prefix.is_opaque());
+        check(prefix, r"\\localhost\share\dir");
+        assert_eq!(rest, ["..", "sibling"]);
+
+        // The executor can resolve dir to a different directory before the parent step.
+        let canonical = uri(r"\\localhost\share\real\dir");
+        let parent = foreign_cwd_component(Windows, canonical, "..").unwrap();
+        let parent = check(parent, r"\\localhost\share\real");
+        check(
+            foreign_cwd_component(Windows, parent.clone(), "sibling").unwrap(),
+            r"\\localhost\share\real\sibling",
+        );
+        let root = foreign_cwd_component(Windows, parent, "..").unwrap();
+        let root = check(root, r"\\localhost\share\");
+        for spelling in [
+            r"\\localhost\share",
+            r"\\?\UNC\localhost\share",
+            r"\\.\UNC\localhost\share",
+        ] {
+            check(
+                foreign_cwd_uri(Windows, spelling).unwrap(),
+                r"\\localhost\share\",
+            );
+        }
+        check(
+            foreign_cwd_component(Windows, root, "..").unwrap(),
+            r"\\localhost\share\",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_posix_paths_round_trip_through_the_executor_decoder() {
+        use PathConvention::Posix;
+        let decoded = |path: &PathUri| path.to_abs_path().unwrap().to_path_buf();
+
+        // Use the foreign adapter even on Linux, then use the real POSIX decoder.
+        let (prefix, rest) = foreign_cwd_parts(Posix, "/C://project/./../sibling").unwrap();
+        assert_eq!(decoded(&prefix), Path::new("/C:/project"));
+        assert_eq!(rest, ["..", "sibling"]);
+        let (trailing, _) = foreign_cwd_parts(Posix, "/C:/project/").unwrap();
+        assert_eq!(trailing, prefix);
+
+        // The filesystem produces this canonical URI when an ordinary link targets /C:/project.
+        let canonical = PathUri::from_host_native_path("/C:/project").unwrap();
+        let parent = foreign_cwd_component(Posix, canonical, "..").unwrap();
+        assert_eq!(decoded(&parent), Path::new("/C:"));
+        let sibling = foreign_cwd_component(Posix, parent.clone(), "sibling").unwrap();
+        assert_eq!(decoded(&sibling), Path::new("/C:/sibling"));
+
+        let root = foreign_cwd_component(Posix, parent.clone(), "..").unwrap();
+        assert_eq!(decoded(&root), Path::new("/"));
+        assert_eq!(foreign_cwd_component(Posix, root, "C:").unwrap(), parent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_posix_components_preserve_canonical_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let uri = |bytes: &[u8]| PathUri::from_host_native_path(OsStr::from_bytes(bytes)).unwrap();
+        let step = |path, part| foreign_cwd_component(PathConvention::Posix, path, part).unwrap();
+        for base in [b"/raw-\xff".as_slice(), b"/C:/raw-\xff"] {
+            let child = step(uri(base), "child");
+            assert_eq!(child, uri(&[base, b"/child"].concat()));
+            assert_eq!(step(child, ".."), uri(base));
+        }
+
+        // A symlink can put a byte-named directory between an ASCII request and its destination.
+        let mut path = uri(b"/C:/raw-\xff/child");
+        for part in ["..", "..", "..", "project"] {
+            path = step(path, part);
+        }
+        assert_eq!(path, uri(b"/project"));
+
+        // A literal replacement character is data, even next to an invalid byte.
+        let parent = "/C:/literal-\u{fffd}";
+        let child = uri(&[parent.as_bytes(), b"/leaf-\xff"].concat());
+        assert_eq!(step(child, ".."), uri(parent.as_bytes()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_cwd_keeps_native_parents_and_children_of_opaque_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        // A drive-shaped first segment makes a POSIX canonical path opaque.
+        let uri = |path: &[u8]| {
+            PathUri::from_host_native_path(std::ffi::OsStr::from_bytes(path)).unwrap()
+        };
+        let dir = uri(b"/C:/project");
+        assert!(dir.is_opaque());
+        let parent = remote_cwd_component(dir, OsStr::new("..")).unwrap();
+        assert_eq!(parent, uri(b"/C:"));
+        assert_eq!(
+            remote_cwd_component(parent, OsStr::new("sibling")).unwrap(),
+            uri(b"/C:/sibling")
+        );
+        assert_eq!(
+            remote_cwd_component(uri(b"/C:/nonutf8-\xff/project"), OsStr::new("..")).unwrap(),
+            uri(b"/C:/nonutf8-\xff")
+        );
+    }
+
+    #[test]
+    fn remote_cwd_keeps_posix_drive_and_unc_roots() {
+        for root in ["file:///", "file:///C:/", "file://server/share"] {
+            let root = PathUri::parse(root).unwrap();
+            assert_eq!(
+                remote_cwd_component(root.clone(), OsStr::new("..")).unwrap(),
+                root
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_cwd_and_matching_root_use_the_executor_directory() {
+        use codex_protocol::protocol::EnvironmentConfigState;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().canonicalize().unwrap();
+        let alias = target.join("alias");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let uri = |path: &Path| {
+            PathUri::from_abs_path(
+                &codex_core_api::AbsolutePathBuf::from_absolute_path(path).unwrap(),
+            )
+        };
+        let extra = uri(&target.join("extra"));
+        let mut request = TurnEnvironmentRequest {
+            environment_id: "remote".into(),
+            cwd: uri(&target.join("local")),
+            workspace_roots: vec![uri(&target.join("local")), extra.clone()],
+            config: EnvironmentConfigState::FromThread,
+        };
+        fn parts(path: &Path) -> (PathUri, Vec<&OsStr>) {
+            remote_cwd_parts(PathConvention::Posix, path, path).unwrap()
+        }
+        let fs = codex_exec_server::LOCAL_FS.as_ref();
+        resolve_remote_cwd(fs, &mut request, parts(&alias))
+            .await
+            .unwrap();
+        assert_eq!(request.cwd, uri(&target));
+        assert_eq!(request.workspace_roots, vec![uri(&target), extra]);
+
+        use std::os::unix::ffi::OsStrExt;
+        let byte_alias = target.join(OsStr::from_bytes(b"alias-\xff"));
+        std::os::unix::fs::symlink(&target, &byte_alias).unwrap();
+        resolve_remote_cwd(fs, &mut request, parts(&byte_alias))
+            .await
+            .unwrap();
+        assert_eq!(request.cwd, uri(&target));
+
+        let file = target.join("file");
+        std::fs::write(&file, b"").unwrap();
+        let nested = target.join("other/child");
+        std::fs::create_dir_all(&nested).unwrap();
+        let link = target.join("link");
+        std::os::unix::fs::symlink(&nested, &link).unwrap();
+        resolve_remote_cwd(fs, &mut request, parts(&link.join("..")))
+            .await
+            .unwrap();
+        assert_eq!(request.cwd, uri(&target.join("other")));
+        assert!(
+            resolve_remote_cwd(fs, &mut request, parts(&file.join("..")))
+                .await
+                .is_err()
+        );
+        for invalid in [file, target.join("missing")] {
+            assert!(
+                resolve_remote_cwd(fs, &mut request, parts(&invalid))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn shell_environment_defaults_limit_inheritance_without_replacing_explicit_policy() {
         let (root, _) = fixture_config("", &[]).await;
@@ -1120,6 +1820,7 @@ mod tests {
             .await
             .unwrap();
             assert!(environments.default_environment().unwrap().is_remote());
+            assert_eq!(only_remote_environments(&environments), !include_local);
             assert_eq!(
                 validate_windows_native_tools(&environments, &config, false).is_err(),
                 include_local

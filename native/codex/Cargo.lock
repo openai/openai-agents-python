@@ -8033,6 +8033,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 name = "openai-agents-codex"
 version = "1.0.0-alpha.2"
 dependencies = [
+ "base64 0.22.1",
  "codex-arg0",
  "codex-backend-client",
  "codex-cloud-config",
@@ -8056,6 +8057,7 @@ dependencies = [
  "codex-sandboxing",
  "codex-skills-extension",
  "codex-thread-store",
+ "codex-utils-absolute-path",
  "codex-utils-path-uri",
  "codex-utils-rustls-provider",
  "codex-web-search-extension",
@@ -8069,6 +8071,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.9.11+spec-1.1.0",
+ "typed-path",
 ]
 
 [[package]]

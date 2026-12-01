@@ -138,6 +138,101 @@ def codex_fixture(tmp_path, port, monkeypatch, extra=(), **options):
 
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("blocked", ["fs/canonicalize", "fs/getMetadata"])
+@pytest.mark.parametrize("stop", ["cancel", "close"])
+async def test_remote_workspace_lookup_can_be_interrupted(
+    tmp_path, model_endpoint, monkeypatch, blocked, stop
+):
+    port, requests, items = model_endpoint
+    items.append(final_message())
+    provider = codex_fixture(tmp_path, port, monkeypatch)
+    held, release = tmp_path / "held", tmp_path / "release"
+    # Only an executor can hold a filesystem reply while the public provider is starting.
+    script = tmp_path / "executor.py"
+    script.write_text(
+        r"""
+import json, sys, threading, time
+from pathlib import Path
+
+blocked, held, release = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+
+def refuse(ident):
+    error = {"code": -32000, "message": "no workspace"}
+    print(json.dumps({"id": ident, "error": error}), flush=True)
+
+def delayed(ident):
+    held.touch()
+    while not release.exists():
+        time.sleep(0.01)
+    refuse(ident)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    ident, method = request["id"], request["method"]
+    if method == "initialize":
+        result = {"sessionId": "test", "environmentInfo": {
+            "shell": {"name": "sh", "path": "/bin/sh"},
+            "executorVersion": "0.0.0", "providerId": "test",
+            "platformOs": {"darwin": "macos", "win32": "windows"}.get(sys.platform, sys.platform),
+        }}
+    elif method == blocked and not held.exists():
+        threading.Thread(target=delayed, args=(ident,), daemon=True).start()
+        continue
+    elif method == "fs/canonicalize":
+        result = {"path": request["params"]["path"]}
+    else:
+        refuse(ident)
+        continue
+    print(json.dumps({"id": ident, "result": result}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    args = ["-I", "-u", str(script), blocked, str(held), str(release)]
+    (tmp_path / "codex" / "environments.toml").write_text(
+        'default="remote"\ninclude_local=false\n[[environments]]\nid="remote"\n'
+        f"program={json.dumps(sys.executable)}\nargs={json.dumps(args)}\n",
+        encoding="utf-8",
+    )
+    config = RunConfig(model_provider=provider, tracing_disabled=True)
+
+    async def wait_for_lookup():
+        while not held.exists():
+            if first.done():
+                await first
+            await asyncio.sleep(0.01)
+
+    first = asyncio.create_task(Runner.run(Agent(name="test"), "first", run_config=config))
+    pending = [first]
+    try:
+        await asyncio.wait_for(wait_for_lookup(), 10)
+        if stop == "cancel":
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            # A second lookup must reach the executor without closing the provider.
+            second = asyncio.create_task(Runner.run(Agent(name="test"), "next", run_config=config))
+            pending.append(second)
+            assert second in (await asyncio.wait([second], timeout=5))[0]
+            with pytest.raises(RuntimeError, match="remote executor"):
+                await second
+        else:
+            close = asyncio.create_task(provider.aclose())
+            pending.append(close)
+            assert close in (await asyncio.wait([close], timeout=5))[0]
+            await close
+            with pytest.raises(RuntimeError, match="closed"):
+                await first
+        assert not requests
+    finally:
+        release.touch()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
 async def test_codex_prompt_cache_key_is_per_request(
     tmp_path, model_endpoint, session_ids, monkeypatch
 ):

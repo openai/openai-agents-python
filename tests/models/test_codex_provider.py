@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sys
 from collections import deque
 from types import ModuleType
@@ -17,6 +18,8 @@ from agents import (
     tool_namespace,
 )
 from agents.models.codex import CodexProvider
+
+pytest_plugins = ["tests.models.test_codex_mutable_tool_hooks"]
 
 
 class FakeThread:
@@ -2250,3 +2253,160 @@ async def test_native_content_requires_explicit_policy_and_correlates_final_outp
         assert execution.span_data.input is execution.span_data.output is None
     assert execution.ended_at is not None and request.ended_at is not None
     assert execution.ended_at < request.ended_at
+
+
+@pytest.mark.asyncio
+async def test_provider_keeps_relative_workspace_spelling(tmp_path, threads, monkeypatch):
+    queue, opened = threads
+    thread = FakeThread()
+    queue.append(thread)
+    (tmp_path / "child").mkdir()
+    monkeypatch.chdir(tmp_path)
+    run_config = config("child/..")
+    monkeypatch.chdir(tmp_path.parent)
+
+    await Runner.run(Agent(name="test"), "Hello", run_config=run_config)
+
+    # Local policy uses the resolved directory. The executor must resolve its own symlinks.
+    assert opened[0][0] == str(tmp_path.resolve())
+    anchored = tmp_path.resolve() / "child" / ".."
+    expected = list(os.fsencode(anchored)) if os.name == "posix" else str(anchored)
+    assert thread.settings["requested_cwd"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cwd", [r"C:\work\link\..\repo", "/work/link/../repo", r"\\server\share\repo"]
+)
+async def test_provider_preserves_executor_absolute_spelling(tmp_path, threads, monkeypatch, cwd):
+    from pathlib import Path
+
+    queue, opened = threads
+    thread = FakeThread()
+    queue.append(thread)
+    monkeypatch.chdir(tmp_path)
+    run_config = config(cwd)
+    local = Path(cwd).resolve()
+    monkeypatch.chdir(tmp_path.parent)
+    assert not opened
+
+    await Runner.run(Agent(name="test"), "Hello", run_config=run_config)
+
+    assert opened[0][0] == str(local)
+    anchored = thread.settings.get("requested_cwd", opened[0][0])
+    assert thread.settings.get("original_cwd", anchored) == cwd
+
+
+@pytest.mark.asyncio
+async def test_provider_preserves_pathlib_components(tmp_path, threads, monkeypatch):
+    from pathlib import PureWindowsPath
+
+    queue, opened = threads
+    thread = FakeThread()
+    queue.append(thread)
+    workspace = tmp_path / "project" / "subdir"
+    workspace.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    run_config = config(PureWindowsPath("project/subdir"))
+
+    await Runner.run(Agent(name="test"), "Hello", run_config=run_config)
+
+    assert opened[0][0] == str(workspace.resolve())
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX filesystem byte names")
+async def test_provider_keeps_local_workspace_for_non_utf8_alias(tmp_path, threads, monkeypatch):
+    queue, opened = threads
+    thread = FakeThread()
+    queue.append(thread)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    alias = os.fsdecode(b"alias-\xff")
+    (tmp_path / alias).symlink_to(workspace, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+
+    await Runner.run(Agent(name="test"), "Hello", run_config=config(alias))
+
+    assert opened[0][0] == str(workspace.resolve())
+    assert bytes(thread.settings["requested_cwd"]) == os.fsencode(tmp_path / alias)
+    # The native JSON reader requires Unicode scalar values, including in optional settings.
+    json.dumps(thread.settings, ensure_ascii=False).encode("utf-8")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses a private glibc locale")
+@pytest.mark.parametrize("remote_alias", [False, True], ids=["local-directory", "executor-alias"])
+def test_provider_selects_the_filesystem_spelling(tmp_path, model_endpoint, remote_alias):
+    import shutil
+    import subprocess
+    from importlib.util import find_spec
+    from pathlib import Path
+
+    from .test_codex_mutable_tool_hooks import final_message
+
+    if find_spec("agents.models._codex_native") is None:
+        pytest.skip("Requires the embedded Codex extension.")
+    executor = shutil.which("codex-exec-server") if remote_alias else None
+    if remote_alias and executor is None:
+        pytest.skip("Requires a local Codex executor for the remote alias case.")
+    localedef = shutil.which("localedef")
+    if not localedef or not Path("/usr/share/i18n/charmaps/ISO-8859-1.gz").exists():
+        pytest.skip("Requires localedef and ISO-8859-1 locale data.")
+    locale = "en_US.ISO-8859-1"
+    subprocess.run(
+        [localedef, "--no-archive", "-i", "en_US", "-f", "ISO-8859-1", str(tmp_path / locale)],
+        check=True,
+        timeout=30,
+    )
+    for index, (name, marker) in enumerate(
+        [(b"caf\xe9", "latin-site"), (b"caf\xc3\xa9", "utf8-site")]
+    ):
+        entry = tmp_path / os.fsdecode(name)
+        target = tmp_path / f"target-{index}" if remote_alias else entry
+        target.mkdir()
+        (target / "AGENTS.md").write_text(marker, encoding="ascii")
+        if remote_alias:
+            entry.symlink_to(target, target_is_directory=True)
+
+    if executor:
+        (tmp_path / "environments.toml").write_text(
+            'default="remote"\ninclude_local=false\n[[environments]]\nid="remote"\n'
+            f'program={json.dumps(executor)}\nargs=["--listen", "stdio"]\n',
+            encoding="utf-8",
+        )
+    port, requests, items = model_endpoint
+    items.append(final_message())
+    # Python chooses its filesystem encoding at startup.
+    script = (
+        "import asyncio; from tests.models.test_codex_provider import _run_in_latin1; "
+        "asyncio.run(_run_in_latin1())"
+    )
+    subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-c", script, str(tmp_path), str(port)],
+        env={**os.environ, "LOCPATH": str(tmp_path), "LC_ALL": locale},
+        check=True,
+        timeout=45,
+    )
+    (request,) = requests
+    prompt = json.dumps(request["input"])
+    assert "latin-site" in prompt
+    assert "utf8-site" not in prompt
+
+
+async def _run_in_latin1():
+    from pathlib import Path
+
+    from .test_codex_mutable_tool_hooks import codex_fixture
+
+    assert os.fsencode("caf\xe9") == b"caf\xe9"
+    requested = Path(sys.argv[1]) / "caf\xe9"
+    with pytest.MonkeyPatch.context() as mp:
+        provider = codex_fixture(requested, int(sys.argv[2]), mp)
+        # Keep the configuration home independent of the spelling under test.
+        mp.setenv("CODEX_HOME", sys.argv[1])
+        try:
+            cfg = RunConfig(model_provider=provider, tracing_disabled=True)
+            result = await Runner.run(Agent(name="test"), "Hello", run_config=cfg)
+            assert result.final_output == "done"
+        finally:
+            await provider.aclose()

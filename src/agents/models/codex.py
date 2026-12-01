@@ -11,7 +11,7 @@ from dataclasses import fields
 from functools import partial
 from importlib import import_module
 from importlib.resources import files
-from pathlib import Path
+from pathlib import Path, PurePath as _PurePath
 from typing import Any, ClassVar
 
 from openai.types.responses import (
@@ -72,6 +72,15 @@ from .codex_children import (
     _delegation_error,
 )
 from .interface import Model, ModelProvider, ModelTracing
+
+
+def _remote_cwd_text(path: str) -> str:
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        # The private JSON settings cannot carry surrogate escapes.
+        return ""
+    return path
 
 
 class CodexProvider(ModelProvider):
@@ -145,7 +154,21 @@ class CodexProvider(ModelProvider):
         if children is not None and not isinstance(children, CodexChildren):
             raise TypeError("children must be a CodexChildren declaration.")
         self._children = children
-        self._cwd = str(Path(cwd).resolve() if cwd is not None else Path.cwd())
+        original = os.fspath(cwd) if cwd is not None else None
+        # Path preserves the components of a pathlib path from another platform.
+        local = cwd if isinstance(cwd, _PurePath) else original
+        requested = Path(local).absolute() if local is not None else Path.cwd()
+        self._cwd = str(requested.resolve()) if original is not None else str(requested)
+        # Keep the caller's spelling until the selected executor's path convention is known.
+        self._cwd_settings: dict[str, str | list[int]] = {
+            "original_cwd": _remote_cwd_text(original if original is not None else str(requested))
+        }
+        if str(requested) != self._cwd:
+            self._cwd_settings["requested_cwd"] = (
+                list(os.fsencode(requested))
+                if os.name == "posix"
+                else _remote_cwd_text(str(requested))
+            )
         self._config_overrides = tuple(config_overrides)
         self._api_key = api_key
         self._manager: Any = None
@@ -198,6 +221,7 @@ class CodexProvider(ModelProvider):
             raise UserError("This Codex approval belongs to a different workspace or SDK version.")
 
         settings: dict[str, Any] = {"model": checkpoint["model"]}
+        settings.update(self._cwd_settings)
         observations = CodexOperationTracing(set(), expect_model=False)
         resources = AsyncExitStack()
         watcher: asyncio.Task[None] | None = None
@@ -594,6 +618,7 @@ class _CodexModel(Model):
                 if isinstance(part, dict)
             ),
         }
+        settings.update(provider._cwd_settings)
         schema = (
             output_schema.json_schema()
             if output_schema is not None

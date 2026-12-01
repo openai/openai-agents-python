@@ -24,7 +24,8 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, join_all};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use tokio::sync::{mpsc, oneshot};
+use pyo3::types::PyString;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use config::{CoreServices, build_services, prepare_config};
 
@@ -145,7 +146,7 @@ impl Drop for ThreadLease {
 }
 
 struct Settings {
-    cwd: String,
+    cwd: PathBuf,
     helper: PathBuf,
     overrides: Vec<String>,
     api_key: Option<String>,
@@ -157,7 +158,8 @@ struct StartRequest {
     tools: String,
     instructions: Option<String>,
     settings: serde_json::Value,
-    reply: oneshot::Sender<NativeResult<Arc<ThreadLease>>>,
+    closing: watch::Receiver<()>,
+    reply: mpsc::UnboundedSender<NativeResult<Arc<ThreadLease>>>,
 }
 
 enum ManagerCommand {
@@ -210,14 +212,14 @@ async fn start_thread(
     {
         options.prompt_cache_key = codex_core_api::PromptCacheKey::Custom(key.to_owned());
     }
-    if settings
-        .get("sdk_sandbox")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-        || services.children.is_some()
-    {
-        options.environments = Some(Vec::new());
-    }
+    // Only the lookup can be dropped safely. Once Core starts, the actor owns its cleanup.
+    let mut closing = request.closing.clone();
+    options.environments = tokio::select! {
+        biased;
+        _ = closing.changed() => return Err("The Codex provider is closed.".into()),
+        _ = request.reply.closed() => return Err("The Codex startup was cancelled.".into()),
+        result = config::thread_environments(&services, &options.config, settings) => result?,
+    };
     options.dynamic_tools = normalize_dynamic_tool_specs(values)
         .map_err(|_| "Invalid Codex dynamic tools.".to_owned())?;
     let mcp_results = if request.mcp_tools.is_empty() {
@@ -233,6 +235,9 @@ async fn start_thread(
             });
         Some(tokio::sync::Mutex::new(receiver))
     };
+    if closing.has_changed().unwrap_or(true) || request.reply.is_closed() {
+        return Err("The Codex startup was cancelled.".into());
+    }
     let created = Box::pin(services.manager.start_thread(options))
         .await
         .map_err(|_| "Unable to start the Codex thread.".to_owned())?;
@@ -337,6 +342,7 @@ async fn manager_actor(
 struct ManagerState {
     commands: mpsc::UnboundedSender<ManagerCommand>,
     closed: Arc<AtomicBool>,
+    closing: watch::Sender<()>,
     cleanup: OnceLock<Cleanup>,
 }
 
@@ -345,6 +351,7 @@ impl ManagerState {
         self.cleanup
             .get_or_init(|| {
                 self.closed.store(true, Ordering::Release);
+                self.closing.send_replace(());
                 let (reply, result) = oneshot::channel();
                 let sent = self.commands.send(ManagerCommand::Close(reply)).is_ok();
                 async move {
@@ -378,12 +385,13 @@ impl Manager {
     #[new]
     #[pyo3(signature = (cwd, helper_executable, config_overrides, api_key=None, *, children=None))]
     fn new(
-        cwd: String,
+        cwd: &Bound<'_, PyString>,
         helper_executable: String,
         config_overrides: Vec<String>,
         api_key: Option<String>,
         children: Option<children::Children>,
-    ) -> Self {
+    ) -> PyResult<Self> {
+        let cwd = cwd.extract::<PathBuf>()?;
         let (commands, receiver) = mpsc::unbounded_channel();
         let closed = Arc::new(AtomicBool::new(false));
         runtime().spawn(manager_actor(
@@ -397,13 +405,14 @@ impl Manager {
             },
             closed.clone(),
         ));
-        Self {
+        Ok(Self {
             state: ManagerState {
                 commands,
                 closed,
+                closing: watch::channel(()).0,
                 cleanup: OnceLock::new(),
             },
-        }
+        })
     }
 
     #[pyo3(signature = (dynamic_tools_json, instructions, settings_json, *, mcp_tools=None))]
@@ -418,10 +427,11 @@ impl Manager {
         if self.state.closed.load(Ordering::Acquire) {
             return Err(py_error("The Codex provider is closed."));
         }
-        let (reply, result) = oneshot::channel();
+        let (reply, mut result) = mpsc::unbounded_channel();
         self.state
             .commands
             .send(ManagerCommand::Start(StartRequest {
+                closing: self.state.closing.subscribe(),
                 mcp_tools: mcp_tools.clone().unwrap_or_default(),
                 tools: dynamic_tools_json,
                 instructions,
@@ -432,8 +442,9 @@ impl Manager {
             .map_err(|_| py_error("The Codex manager stopped unexpectedly."))?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let lease = result
+                .recv()
                 .await
-                .map_err(|_| py_error("The Codex manager stopped unexpectedly."))?
+                .ok_or_else(|| py_error("The Codex manager stopped unexpectedly."))?
                 .map_err(py_error)?;
             if let Some(tools) = mcp_tools {
                 mcp_results::verify(&lease.thread, &tools).await?;
