@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
+from dataclasses import replace
 
 import pytest
 
-from agents import Agent, FunctionTool, Session, function_tool
+from agents import Agent, Allow, FunctionTool, NativeProvider, Session, function_tool
 from tests._asyncio import timeout
 from tests.native_fixtures import (
     assistant_output,
@@ -14,7 +16,7 @@ from tests.native_fixtures import (
     responses as responses,
     tool_output,
 )
-from tests.test_native_configured_agent_tool import fixture as configured_agents
+from tests.test_native_configured_agent_tool import MODEL, fixture as configured_agents, peer
 from tests.test_native_manual_tools import LookupArgs, next_request, provider
 
 
@@ -299,3 +301,265 @@ async def test_snapshot_does_not_wait_when_nothing_is_preparing(responses):
     agent = Agent(instructions="Delete files.", tools=[delete_file], provider=provider(responses))
     async with timeout(25), agent.session() as session:
         assert await asyncio.wait_for(session.pending_interactions(), 1) == ()
+
+
+async def suspend_child_requests(parent, context, count=1):
+    async with parent.session(context=context) as source:
+        await source.submit("begin")
+        stream = source.interactions()
+        calls = {(await anext(stream)).call_id for _ in range(count)}
+        await stream.aclose()
+        return calls, await source.suspend()
+
+
+def delay_child_join(monkeypatch, error=None):
+    entered, release = asyncio.Event(), asyncio.Event()
+    invoke = Session._invoke_configured_agent
+
+    async def delayed(self, state, *args):
+        if state.restored_pending:
+            entered.set()
+            await release.wait()
+            if error is not None:
+                raise error
+        return await invoke(self, state, *args)
+
+    monkeypatch.setattr(Session, "_invoke_configured_agent", delayed)
+    return entered, release
+
+
+async def assert_snapshot_returns(snapshot):
+    done, _ = await asyncio.wait({snapshot}, timeout=5)
+    assert done
+    # Stopping a restored agent tool can also break the Session.
+    with suppress(RuntimeError):
+        assert await snapshot == ()
+
+
+async def test_restored_snapshot_lists_child_approval():
+    async with timeout(25), configured_agents() as values:
+        parent, _, context, _, _, effects, _, _ = values
+        _, state = await suspend_child_requests(parent, context)
+        async with parent.session(context=context, state=state) as restored:
+            [child] = await restored.pending_interactions()
+            assert child.call_id == "child-approval-call"
+            await child.approve()
+            assert restored.restored_turn is not None
+            assert (await restored.restored_turn.get_result()).final_output == "parent complete"
+        assert effects == ["accepted-sibling", "child-effect"]
+
+
+async def test_restored_snapshot_lists_parent_and_child_approvals():
+    async with timeout(25), configured_agents(sibling_approval=True) as values:
+        parent, _, context, _, _, effects, _, _ = values
+        calls, state = await suspend_child_requests(parent, context, count=2)
+        assert calls == {"held-sibling-call", "child-approval-call"}
+        async with parent.session(context=context, state=state) as restored:
+            requests = await restored.pending_interactions()
+            assert [r.call_id for r in requests] == ["held-sibling-call", "child-approval-call"]
+            for request in requests:
+                await request.approve()
+            assert restored.restored_turn is not None
+            assert (await restored.restored_turn.get_result()).final_output == "parent complete"
+        assert effects == ["accepted-sibling", "child-effect"]
+
+
+async def test_restored_snapshot_waits_for_child_to_join(monkeypatch):
+    async with timeout(25), configured_agents() as values:
+        parent, _, context, _, _, _, _, _ = values
+        _, state = await suspend_child_requests(parent, context)
+        entered, release = delay_child_join(monkeypatch)
+        async with parent.session(context=context, state=state) as restored:
+            try:
+                await entered.wait()
+                snapshot = await start_snapshot(restored)
+                await asyncio.sleep(0.05)
+                assert not snapshot.done()
+            finally:
+                release.set()
+            [child] = await snapshot
+            assert child.call_id == "child-approval-call"
+            await child.approve()
+            assert restored.restored_turn is not None
+            assert (await restored.restored_turn.get_result()).final_output == "parent complete"
+
+
+def hold_child_call(monkeypatch, cancel):
+    invoke, start = Session._invoke_tool, Session._start_native_callback
+    child_calls = []
+
+    def invoke_tool(self, state, message):
+        callback = invoke(self, state, message)
+        if state.restored_pending and message["callId"] == "nested-parent-call":
+            child_calls.append(callback)
+        return callback
+
+    def start_callback(self, state, callback, *args, **kwargs):
+        if callback not in child_calls:
+            return start(self, state, callback, *args, **kwargs)
+        if cancel:
+            task = start(self, state, callback, *args, **kwargs)
+            task.cancel()
+            return task
+        # A stopping reader drops the request before any callback task exists.
+        callback.close()
+        return asyncio.get_running_loop().create_future()
+
+    monkeypatch.setattr(Session, "_invoke_tool", invoke_tool)
+    monkeypatch.setattr(Session, "_start_native_callback", start_callback)
+
+
+async def test_snapshot_returns_when_turn_stops_before_child_call_starts(monkeypatch):
+    async with timeout(25), configured_agents() as values:
+        parent, _, context, _, _, _, _, _ = values
+        _, state = await suspend_child_requests(parent, context)
+        hold_child_call(monkeypatch, cancel=False)
+        async with parent.session(context=context, state=state) as restored:
+            snapshot = await start_snapshot(restored)
+            await asyncio.sleep(0.05)
+            assert not snapshot.done()
+            await restored.cancel_all()
+            await assert_snapshot_returns(snapshot)
+
+
+async def test_snapshot_returns_when_child_fails_to_join(monkeypatch):
+    async with timeout(25), configured_agents() as values:
+        parent, _, context, _, _, _, _, _ = values
+        _, state = await suspend_child_requests(parent, context)
+        entered, release = delay_child_join(monkeypatch, RuntimeError("child failed"))
+        async with parent.session(context=context, state=state) as restored:
+            await entered.wait()
+            snapshot = await start_snapshot(restored)
+            await asyncio.sleep(0.05)
+            assert not snapshot.done()
+            release.set()
+            await assert_snapshot_returns(snapshot)
+
+
+def scripted_agent(name, server, tools):
+    provider = NativeProvider(base_url=server.url, api_key=f"synthetic-{name}")
+    return Agent(
+        name=name, instructions=f"Run {name}.", model=MODEL, provider=provider, tools=tools
+    )
+
+
+async def test_restored_snapshot_lists_nested_child_approval():
+    ran: list[str] = []
+
+    @function_tool(needs_approval=True)
+    async def delete_file(path: str) -> str:
+        ran.append(path)
+        return f"deleted {path}"
+
+    async with timeout(25), peer() as root, peer() as middle, peer() as leaf:
+        root.respond(function_call("middle", {"input": "clean"}, "root-call"))
+        root.respond(assistant_output("root done"))
+        middle.respond(function_call("leaf", {"input": "delete"}, "middle-call"))
+        middle.respond(assistant_output("middle done"))
+        leaf.respond(function_call("delete_file", {"path": "a.txt"}, "leaf-call"))
+        leaf.respond(assistant_output("leaf done"))
+        inner = scripted_agent("leaf", leaf, [delete_file])
+        outer = scripted_agent(
+            "middle", middle, [inner.as_tool(tool_name="leaf", tool_description="Leaf.")]
+        )
+        agent = scripted_agent(
+            "root", root, [outer.as_tool(tool_name="middle", tool_description="Middle.")]
+        )
+        _, state = await suspend_child_requests(agent, None)
+        async with agent.session(state=state) as restored:
+            [request] = await restored.pending_interactions()
+            assert request.call_id == "leaf-call"
+            await request.approve()
+            assert restored.restored_turn is not None
+            assert (await restored.restored_turn.get_result()).final_output == "root done"
+    assert ran == ["a.txt"]
+
+
+async def test_restored_snapshot_does_not_wait_for_child_slot():
+    ran: list[str] = []
+
+    @function_tool(needs_approval=True)
+    async def delete_file(path: str) -> str:
+        ran.append(path)
+        return f"deleted {path}"
+
+    async with timeout(25), peer() as root, peer() as first, peer() as second:
+        root.respond(
+            function_call("first", {"input": "a"}, "first-call"),
+            function_call("second", {"input": "b"}, "second-call"),
+        )
+        root.respond(assistant_output("root done"))
+        first.respond(function_call("delete_file", {"path": "a.txt"}, "first-approval"))
+        first.respond(assistant_output("first done"))
+        second.respond(function_call("delete_file", {"path": "b.txt"}, "second-approval"))
+        second.respond(assistant_output("second done"))
+        children = [
+            scripted_agent(name, server, [delete_file]).as_tool(
+                tool_name=name, tool_description=name
+            )
+            for name, server in (("first", first), ("second", second))
+        ]
+        agent = scripted_agent("root", root, children)
+        calls, state = await suspend_child_requests(agent, None, count=2)
+        assert calls == {"first-approval", "second-approval"}
+        async with agent.session(state=state, max_function_concurrency=1) as restored:
+            [request] = await restored.pending_interactions()
+            await request.approve()
+            stream = restored.interactions()
+            waiting = await anext(stream)
+            await stream.aclose()
+            assert {request.call_id, waiting.call_id} == calls
+            await waiting.approve()
+            assert restored.restored_turn is not None
+            assert (await restored.restored_turn.get_result()).final_output == "root done"
+    assert sorted(ran) == ["a.txt", "b.txt"]
+
+
+async def test_snapshot_returns_when_child_call_is_cancelled_before_it_starts(monkeypatch):
+    async with timeout(25), configured_agents(sibling_approval=True) as values:
+        parent, _, context, _, _, _, _, _ = values
+        _, state = await suspend_child_requests(parent, context, count=2)
+        hold_child_call(monkeypatch, cancel=True)
+        async with parent.session(context=context, state=state) as restored:
+            requests = await asyncio.wait_for(restored.pending_interactions(), 5)
+            assert [r.call_id for r in requests] == ["held-sibling-call"]
+            await restored.cancel_all()
+
+
+async def test_restored_snapshot_does_not_wait_for_child_before_hook():
+    restoring, entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def before(_context):
+        if restoring.is_set():
+            entered.set()
+            await release.wait()
+        return Allow()
+
+    @function_tool(needs_approval=True)
+    async def delete_file(path: str) -> str:
+        return f"deleted {path}"
+
+    async with timeout(25), peer() as root, peer() as child:
+        root.respond(function_call("child", {"input": "delete"}, "root-call"))
+        root.respond(assistant_output("root done"))
+        child.respond(function_call("delete_file", {"path": "a.txt"}, "child-approval"))
+        child.respond(assistant_output("child done"))
+        tool = scripted_agent("child", child, [delete_file]).as_tool(
+            tool_name="child", tool_description="Child."
+        )
+        agent = scripted_agent("root", root, [replace(tool, before=before)])
+        _, state = await suspend_child_requests(agent, None)
+        restoring.set()
+        async with agent.session(state=state) as restored:
+            try:
+                assert await restored.pending_interactions() == ()
+                assert entered.is_set()
+            finally:
+                release.set()
+            stream = restored.interactions()
+            request = await anext(stream)
+            await stream.aclose()
+            assert request.call_id == "child-approval"
+            await request.approve()
+            assert restored.restored_turn is not None
+            assert (await restored.restored_turn.get_result()).final_output == "root done"

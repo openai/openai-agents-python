@@ -7073,6 +7073,7 @@ class Session(Generic[ContextT, OutputT]):
         self._restored_approval_slots: dict[tuple[str | None, int, int], _RememberedApproval] = {}
         self._approval_preparations: set[int] = set()
         self._restored_approval_starts: set[asyncio.Event] = set()
+        self._restored_child_starts: dict[str, asyncio.Event] = {}
         self._approval_ready: dict[int, _ApprovalArguments] = {}
         self._max_function_concurrency = max_function_concurrency
         # MCP publication keeps this exact captured tuple; rebinding an idle
@@ -7407,6 +7408,12 @@ class Session(Generic[ContextT, OutputT]):
         self._register_request_observation(active, handle)
         active.accepted.set_result(handle)
         self._active = active
+        if saved.native_continuation is not None:
+            for pending in saved.native_continuation.pending_manual:
+                if pending.continuation is not None:
+                    self._restored_child_starts[pending.call_id] = asyncio.Event()
+        if self._restored_child_starts:
+            active.completion.add_done_callback(self._restored_children_settled)
         self._native._select_steps(
             bool(self._profiles)
             or bool(continuation.pending_input)
@@ -8384,20 +8391,25 @@ class Session(Generic[ContextT, OutputT]):
     async def pending_interactions(self) -> tuple[_tool_types.Interaction, ...]:
         """Read fresh, still-live requests from this Session and its children.
 
-        On restore, let scheduled approvals start preparation. An approval waiting
-        for a callback or a function slot is visible once ready. Use interactions()
-        to wait for future requests.
+        On restore, let scheduled approvals start preparation and restored agent
+        tools reattach their child Sessions. An approval waiting for a callback or a
+        function slot is visible once ready. Use interactions() to wait for future
+        requests.
         """
         self._check_open()
         self._check_callback_operation("read interactions from its own Session")
         # Finish all start waits before taking any handles. A parent request can
         # be answered while we let an attached child's preparation start.
-        for started in tuple(self._scheduled_approval_starts()):
-            await started.wait()
+        while starts := [
+            started for started in self._scheduled_approval_starts() if not started.is_set()
+        ]:
+            for started in starts:
+                await started.wait()
         return await self._pending_interactions()
 
     def _scheduled_approval_starts(self) -> Iterator[asyncio.Event]:
         yield from self._restored_approval_starts
+        yield from self._restored_child_starts.values()
         for child in tuple(self._configured_children):
             if self._configured_child_active(child):
                 yield from child.session._scheduled_approval_starts()
@@ -8413,6 +8425,15 @@ class Session(Generic[ContextT, OutputT]):
         requests.extend(cast("Iterator[Interaction]", self._pending_questions()))
         requests.extend(await self._configured_requests())
         return tuple(requests)
+
+    def _restored_child_started(self, call_id: str, _: asyncio.Task[None] | None = None) -> None:
+        if (started := self._restored_child_starts.pop(call_id, None)) is not None:
+            started.set()
+
+    def _restored_children_settled(self, _: asyncio.Future[Any]) -> None:
+        for started in self._restored_child_starts.values():
+            started.set()
+        self._restored_child_starts.clear()
 
     def _configured_child_active(self, child: _ConfiguredChild) -> bool:
         return (
@@ -19016,7 +19037,7 @@ class Session(Generic[ContextT, OutputT]):
                         self._invoke_tool(state, deepcopy(message)),
                         pending_callback,
                         native=event_native,
-                    )
+                    ).add_done_callback(partial(self._restored_child_started, call_id))
                     pending_callback = None
                 elif (
                     kind
@@ -19796,6 +19817,7 @@ class Session(Generic[ContextT, OutputT]):
                     parent_callback=deepcopy(message.get("_sdk_callback")),
                 )
                 self._configured_children.append(child)
+                self._restored_child_started(message["callId"])
                 relay: asyncio.Task[None] | None = None
                 try:
                     if declaration.observer is not None:
@@ -20196,6 +20218,8 @@ class Session(Generic[ContextT, OutputT]):
                 permit = state.function_admission
                 # This task is already owned by state.callbacks, including while
                 # queued. Native authority must be checked again after this wait.
+                if permit.locked():
+                    self._restored_child_started(message["callId"])
                 await permit.acquire()
                 acquired = True
             # Pydantic validators are application code too. Admit the original
@@ -20381,6 +20405,7 @@ class Session(Generic[ContextT, OutputT]):
             arguments_replaced = False
             if entry.before is not None:
                 assert context is not None
+                self._restored_child_started(message["callId"])
                 decision = await self._call_decision_callback(
                     state,
                     message,
