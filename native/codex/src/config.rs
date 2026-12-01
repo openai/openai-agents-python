@@ -35,12 +35,28 @@ use serde_json::{Value, json};
 type Result<T> = std::result::Result<T, String>;
 
 pub struct CoreServices {
+    provider: Arc<ProviderServices>,
     pub budget: Option<Arc<crate::children::Budget>>,
-    pub children: Option<Arc<crate::children::Children>>,
-    pub config: Config,
     pub manager: Arc<ThreadManager>,
     pub operations: Arc<crate::operation_tracing::Observers>,
     pub mcp_results: Arc<crate::mcp_results::Transform>,
+}
+
+impl std::ops::Deref for CoreServices {
+    type Target = ProviderServices;
+
+    fn deref(&self) -> &Self::Target {
+        &self.provider
+    }
+}
+
+pub struct ProviderServices {
+    pub children: Option<Arc<crate::children::Children>>,
+    pub config: Config,
+    auth: Arc<AuthManager>,
+    catalog: Arc<dyn ModelCatalogFactory>,
+    environments: Arc<EnvironmentManager>,
+    installation_id: String,
     home: PathBuf,
     cwd: PathBuf,
     requested_cwd: PathBuf,
@@ -507,19 +523,16 @@ pub async fn build_services(
     let installation_id = resolve_installation_id(&config.codex_home)
         .await
         .map_err(|e| e.to_string())?;
-    let mut startup = build_startup_models(
-        &config,
-        auth.clone(),
-        installation_id.clone(),
-        Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
-    );
+    let mut catalog: Arc<dyn ModelCatalogFactory> =
+        Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf()));
 
     if let Some(profile) = &children {
         profile.validate(&config)?;
         let name = attempt["model"]
             .as_str()
             .ok_or(crate::children::MODEL_REQUIRED)?;
-        let catalog = startup
+        let startup = build_startup_models(&config, auth.clone(), installation_id.clone(), catalog);
+        let raw = startup
             .models_manager()
             .raw_model_catalog(
                 codex_models_manager::manager::RefreshStrategy::OnlineIfUncached,
@@ -528,15 +541,10 @@ pub async fn build_services(
             .await;
         let models = Arc::new(codex_models_manager::manager::StaticModelsManager::new(
             Some(auth.clone()),
-            crate::children::catalog(catalog, name, &config)?,
+            crate::children::catalog(raw, name, &config)?,
             codex_models_manager::ModelOrigin::ExplicitConfig,
         ));
-        startup = build_startup_models(
-            &config,
-            auth.clone(),
-            installation_id,
-            Arc::new(ChildCatalog(models)),
-        );
+        catalog = Arc::new(ChildCatalog(models));
     }
     let paths = ExecServerRuntimeOptions::from_optional_paths(
         config.codex_self_exe.clone(),
@@ -565,10 +573,51 @@ pub async fn build_services(
         .await
         .map_err(|e| e.to_string())?,
     });
+    let policy_source_generation = policy_auth
+        .auth_change_state_receiver()
+        .borrow()
+        .source_generation;
+    let provider = Arc::new(ProviderServices {
+        children,
+        config,
+        auth,
+        catalog: catalog.clone(),
+        environments,
+        installation_id,
+        home,
+        cwd,
+        requested_cwd,
+        config_scratch,
+        overrides,
+        cloud,
+        network,
+        local_network,
+        policy_auth,
+        policy_source_generation,
+        helpers,
+    });
+    create_manager(provider, catalog).await
+}
+
+async fn create_manager(
+    provider: Arc<ProviderServices>,
+    catalog: Arc<dyn ModelCatalogFactory>,
+) -> Result<CoreServices> {
+    let config = &provider.config;
+    let children = &provider.children;
+    let helpers = &provider.helpers;
+    let auth = provider.auth.clone();
+    let environments = provider.environments.clone();
+    let startup = build_startup_models(
+        config,
+        auth.clone(),
+        provider.installation_id.clone(),
+        catalog,
+    );
     let state_db = if children.is_some() {
         None
     } else {
-        init_state_db(&config).await
+        init_state_db(config).await
     };
     let host = helpers
         .executable
@@ -626,7 +675,7 @@ pub async fn build_services(
             extensions.model_request_contributor(budget.clone());
         }
         let mut manager = ThreadManager::new(
-            &config,
+            config,
             startup,
             CodexAppsToolsCache::default(),
             SessionSource::Exec,
@@ -641,7 +690,7 @@ pub async fn build_services(
                 Arc::new(codex_thread_store::InMemoryThreadStore::default())
             } else {
                 let sqlite = config.sqlite_config().clone();
-                ThreadStoreBuilder::from_config(&config, state_db.clone())
+                ThreadStoreBuilder::from_config(config, state_db.clone())
                     .with_additional_cleanup(move |ids| {
                         let sqlite = sqlite.clone();
                         Box::pin(async move {
@@ -666,28 +715,12 @@ pub async fn build_services(
         }
         manager
     });
-    let policy_source_generation = policy_auth
-        .auth_change_state_receiver()
-        .borrow()
-        .source_generation;
     Ok(CoreServices {
+        provider,
         budget,
-        children,
-        config,
         manager,
         operations,
         mcp_results,
-        home,
-        cwd,
-        requested_cwd,
-        config_scratch,
-        overrides,
-        cloud,
-        network,
-        local_network,
-        policy_auth,
-        policy_source_generation,
-        helpers,
     })
 }
 
@@ -1205,6 +1238,38 @@ fn opaque_posix_component(path: &PathUri, part: &str) -> Result<PathUri> {
         bytes.extend_from_slice(part.as_bytes());
     }
     encode(&bytes)
+}
+
+pub async fn services_for_tools(
+    services: Arc<CoreServices>,
+    config: &Config,
+    tools: &[codex_protocol::dynamic_tools::DynamicToolSpec],
+) -> Result<Arc<CoreServices>> {
+    use codex_protocol::dynamic_tools::DynamicToolSpec;
+
+    let feature = Feature::SendMessageToUserAsync;
+    let name = feature.key();
+    if services.children.is_some()
+        || config.model_catalog.is_some()
+        || config.model_provider.model_catalog_url.is_some()
+        || config.features.enabled(feature)
+        || !tools
+            .iter()
+            .any(|tool| matches!(tool, DynamicToolSpec::Function(f) if f.name == name))
+    {
+        return Ok(services);
+    }
+    let Some(model) = config.model.as_deref() else {
+        return Ok(services);
+    };
+    let catalog = crate::callback_catalog::for_model(
+        services.catalog.clone(),
+        services.manager.get_models_manager(),
+        model,
+    );
+    Ok(Arc::new(
+        create_manager(services.provider.clone(), catalog).await?,
+    ))
 }
 
 pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<Config> {

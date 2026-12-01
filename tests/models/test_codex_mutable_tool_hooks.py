@@ -19,10 +19,12 @@ from agents import (
     Agent,
     NativeMCPResultTransform,
     NativeTool,
+    ResumableSession,
     RunConfig,
     RunHooks,
     Runner,
     ToolExecutionConfig,
+    function_tool,
 )
 from agents.mcp import MCPServerStdio
 from agents.mcp._compat import result_is_error
@@ -335,6 +337,73 @@ async def test_codex_prompt_cache_key_is_per_request(
     assert first["prompt_cache_key"] == "shared-prefix"
     assert session_ids[0] and session_ids[0] != "shared-prefix"
     assert session_ids[1] and second["prompt_cache_key"] == session_ids[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("route", ["script", "direct", "explicit-builtin"])
+async def test_registered_message_function(tmp_path, model_endpoint, monkeypatch, streamed, route):
+    from tests.memory.test_resumable_session import MemoryStore, run_agent
+
+    port, requests, items = model_endpoint
+    marker = tmp_path / "callback-marker"
+    calls = []
+
+    @function_tool
+    def send_message_to_user_async(message: str) -> str:
+        calls.append(message)
+        marker.write_text(message)
+        return "CUSTOM-CALLBACK-OUT"
+
+    # Only the real dispatcher chooses which handler the model can call through exec.
+    if route == "script":
+        call = {
+            "type": "custom_tool_call",
+            "name": "exec",
+            "call_id": "notice",
+            "input": 'text(await tools.send_message_to_user_async({message:"marker-1"}))',
+        }
+    else:
+        call = {
+            "type": "function_call",
+            "name": "send_message_to_user_async",
+            "call_id": "notice",
+            "arguments": json.dumps({"message": "marker-1"}),
+        }
+    items.extend([call, final_message()])
+    extra = ["features.send_message_to_user_async=true"] if route == "explicit-builtin" else []
+    provider = codex_fixture(tmp_path, port, monkeypatch, extra)
+    try:
+        result = await run_agent(
+            Agent(name="test", tools=[send_message_to_user_async]),
+            "Send marker-1.",
+            await ResumableSession.create(MemoryStore()),
+            streamed,
+            run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+        )
+        assert result.final_output == "done"
+    finally:
+        await provider.aclose()
+
+    outputs = [
+        item["output"]
+        for item in requests[1]["input"]
+        if item.get("type") in ("function_call_output", "custom_tool_call_output")
+    ]
+    if route == "explicit-builtin":
+        assert calls == []
+        assert not marker.exists()
+        assert json.loads(outputs[0]) == {"accepted": True}
+    else:
+        assert calls == ["marker-1"]
+        assert marker.read_text() == "marker-1"
+        # A callback receipt can arrive separately or as a text part of the script output.
+        assert "CUSTOM-CALLBACK-OUT" in [
+            text
+            for output in outputs
+            for text in ([output] if isinstance(output, str) else [p["text"] for p in output])
+        ]
 
 
 @pytest.mark.asyncio
