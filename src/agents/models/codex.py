@@ -260,7 +260,7 @@ class CodexProvider(ModelProvider):
         self._api_key = api_key
         self._manager: Any = None
         self._closed = False
-        self._held: dict[object, _HeldTurn] = {}
+        self._scripts: dict[object, _HeldTurn] = {}
         self._retiring: set[asyncio.Task[None]] = set()
         self._shutdown_task: asyncio.Task[None] | None = None
 
@@ -293,8 +293,8 @@ class CodexProvider(ModelProvider):
         """Join native attempts and release this provider's shared services."""
         if self._shutdown_task is None:
             self._closed = True
-            pending = list(self._held.values())
-            self._held.clear()
+            pending = list(self._scripts.values())
+            self._scripts.clear()
             self._shutdown_task = asyncio.create_task(self._shutdown(pending))
         await _join_close(self._shutdown_task)
 
@@ -563,7 +563,7 @@ class _CodexModel(Model):
         return await self._provider._run_approved_native_call(checkpoint, tracing, hooks)
 
     async def _cleanup_on_run_end(self, owner: object) -> None:
-        held = self._provider._held.pop(owner, None)
+        held = self._provider._scripts.pop(owner, None)
         if held is not None:
             await self._provider._retire(held)
 
@@ -875,7 +875,7 @@ class _CodexModel(Model):
             recover = bool(
                 bindings and bindings.resumable and not sdk_sandbox and not require_sdk_call
             )
-            held = provider._held.pop(owner, None) if owner is not None else None
+            held = provider._scripts.pop(owner, None) if owner is not None else None
             if held is not None:
                 # Own cleanup before inspecting caller input, which may itself fail conversion.
                 resources.push_async_callback(provider._retire, held)
@@ -1365,7 +1365,7 @@ class _CodexModel(Model):
                 prefix = _ItemHelpers.input_to_new_input_list(input) + [
                     _output_item_to_input_item(item) for item in items
                 ]
-                provider._held[owner] = _HeldTurn(
+                provider._scripts[owner] = _HeldTurn(
                     agent=bindings.agent,
                     request=key,
                     prefix=_digest(prefix),
