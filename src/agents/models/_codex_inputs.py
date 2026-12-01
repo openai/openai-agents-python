@@ -5,6 +5,7 @@ import json
 import mimetypes
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlparse
@@ -101,17 +102,19 @@ def prepare_codex_history(
     return _translate_history(ItemHelpers.input_to_new_input_list(input), tools)
 
 
-def _has_image(items: list[Any], *, local: bool = False) -> bool:
+def _content_parts(items: list[Any]) -> Iterator[dict[str, Any]]:
     for item in items:
         parts = item.get("content") or item.get("output")
-        if not isinstance(parts, list):
-            continue
-        for part in parts:
-            if not isinstance(part, dict) or part.get("type") != "input_image":
-                continue
-            if not local or not str(part.get("image_url")).startswith("data:"):
-                return True
-    return False
+        if isinstance(parts, list):
+            yield from (part for part in parts if isinstance(part, dict))
+
+
+def _has_image(items: list[Any], *, local: bool = False) -> bool:
+    return any(
+        part.get("type") == "input_image"
+        and (not local or not str(part.get("image_url")).startswith("data:"))
+        for part in _content_parts(items)
+    )
 
 
 def _translate_history(

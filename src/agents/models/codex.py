@@ -72,6 +72,7 @@ from ..usage import (
     _response_usage_to_usage,
 )
 from ._codex_inputs import (
+    _content_parts,
     _has_image,
     _translate_history,
     prepare_codex_history,
@@ -742,12 +743,7 @@ class _CodexModel(Model):
             "deferred_namespaces": sorted(deferred_namespaces),
             "web_search": web_request,
             "has_audio": any(part.get("type") == "audio" for part in turn_input)
-            or any(
-                part.get("type") == "input_audio"
-                for item in history
-                for part in (item.get("content") or item.get("output") or [])
-                if isinstance(part, dict)
-            ),
+            or any(part.get("type") == "input_audio" for part in _content_parts(history)),
         }
         settings.update(provider._paths)
         schema = (
@@ -762,6 +758,7 @@ class _CodexModel(Model):
         tools_json = json.dumps(dynamic_tools)
         identity = None
         candidate = None
+        pending_json = None
         next_state = None
         restored = False
         can_snapshot = len(sdk_input) - len(history) <= 1
@@ -791,6 +788,18 @@ class _CodexModel(Model):
             ):
                 candidate = prior
                 settings["_sdk_history_images"] = _has_image(history[: prior.count])
+                pending_history = history[prior.count :]
+                if pending_history:
+                    # These items enter Core before its pre-turn compaction check. The ASCII
+                    # wire size bounds text, including framing and per-item rounding. Images
+                    # can cost up to 10,000 tokens even when their data URL is small.
+                    pending_json = json.dumps(pending_history)
+                    pending_tokens = (len(pending_json) + 3) // 4
+                    for part in _content_parts(pending_history):
+                        if part.get("type") == "input_image":
+                            # Replace the encoded payload's allowance with the image cap.
+                            pending_tokens += 10_000 - len(str(part.get("image_url"))) // 4
+                    settings["_sdk_injected_tokens"] = pending_tokens
             settings["_thread_state"] = candidate.snapshot if candidate else None
         observations = CodexOperationTracing(identities, input)
         completed: Response | None = None
@@ -864,7 +873,13 @@ class _CodexModel(Model):
                     {
                         k: v
                         for k, v in settings.items()
-                        if k not in ("_thread_state", "_sdk_history_images", "sdk_tool_hooks")
+                        if k
+                        not in (
+                            "_thread_state",
+                            "_sdk_history_images",
+                            "_sdk_injected_tokens",
+                            "sdk_tool_hooks",
+                        )
                     },
                     tracing.value,
                     policy,
@@ -913,8 +928,9 @@ class _CodexModel(Model):
                     native_hooks.verify(thread)
                 if candidate is not None and thread._restored:
                     restored = True
-                    history = history[candidate.count :]
-                if history:
+                    if pending_json is not None:
+                        await thread.inject_items(pending_json)
+                elif history:
                     await thread.inject_items(json.dumps(history))
                 observations.bind(
                     thread, _approval_tracing(tracing, native_hooks) if recover else tracing

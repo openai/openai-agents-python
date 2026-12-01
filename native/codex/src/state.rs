@@ -252,8 +252,7 @@ pub(crate) struct Checkpoint {
 
 // Runner rejects native compaction after dispatch. Use SDK replay at the unbuffered
 // pre-turn limits. Core can subtract a restored prefix or reserve more space.
-fn reaches_compaction_limit(config: &Config, model: &ModelInfo, usage: &TokenUsageInfo) -> bool {
-    let current = usage.last_token_usage.total_tokens;
+fn reaches_compaction_limit(config: &Config, model: &ModelInfo, current: i64) -> bool {
     let limit = match config.model_auto_compact_token_limit_scope {
         AutoCompactTokenLimitScope::Total => model.auto_compact_token_limit(),
         AutoCompactTokenLimitScope::BodyAfterPrefix => config
@@ -298,10 +297,9 @@ pub(crate) async fn open(
         saved.and_then(|s| s.with_current_context(config.developer_instructions.as_deref()));
     let saved = saved.and_then(|snapshot| {
         let initial = snapshot.initial_usage();
-        if initial
-            .as_ref()
-            .is_some_and(|usage| reaches_compaction_limit(&config, &model, usage))
-        {
+        let pending = settings["_sdk_injected_tokens"].as_i64().unwrap_or(0);
+        let current = snapshot.resume_token_bound(initial.as_ref(), pending);
+        if reaches_compaction_limit(&config, &model, current) {
             return None;
         }
         Some((snapshot, initial))
@@ -574,6 +572,46 @@ impl Snapshot {
                 .is_some_and(|history| history.iter().any(incompatible)),
             _ => false,
         })
+    }
+
+    // Core can add retained reasoning from before the last user message. Bound its
+    // decoded size by the ciphertext length without duplicating Core's decoder estimate.
+    fn resume_token_bound(&self, usage: Option<&TokenUsageInfo>, pending: i64) -> i64 {
+        let mut tokens =
+            pending.saturating_add(usage.map_or(0, |u| u.last_token_usage.total_tokens));
+        if usage.is_some_and(|u| u.last_usage_includes_reasoning == Some(true)) {
+            return tokens;
+        }
+        // Pending history can itself contain a new user boundary.
+        let mut earlier = pending > 0;
+        let mut count = |message: &ResponseItemEnvelope| {
+            if message.item.is_user_message()
+                || matches!(message.item, ResponseItem::AgentMessage { .. })
+            {
+                earlier = true;
+            } else if earlier
+                && let ResponseItem::Reasoning {
+                    encrypted_content: Some(text),
+                    ..
+                } = &message.item
+            {
+                tokens = tokens
+                    .saturating_add(i64::try_from(text.len().div_ceil(4)).unwrap_or(i64::MAX));
+            }
+        };
+        for item in self.native.history.items.iter().rev() {
+            match item {
+                RolloutItem::ResponseItem(message) => count(message),
+                RolloutItem::Compacted(compacted) => {
+                    if let Some(history) = &compacted.replacement_history {
+                        history.iter().rev().for_each(&mut count);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        tokens
     }
 
     // Match the last nonempty count Core uses to seed a resumed thread.
@@ -987,20 +1025,15 @@ mod tests {
         model.context_window = Some(100_000);
         model.effective_context_window_percent = 95;
         model.auto_compact_token_limit = None;
-        let mut usage = TokenUsageInfo::full_context_window(300_000);
-        usage.last_token_usage.total_tokens = 89_999;
-        assert!(!reaches_compaction_limit(&config, &model, &usage));
-        usage.last_token_usage.total_tokens = 90_000;
-        assert!(reaches_compaction_limit(&config, &model, &usage));
+        assert!(!reaches_compaction_limit(&config, &model, 89_999));
+        assert!(reaches_compaction_limit(&config, &model, 90_000));
         model.auto_compact_token_limit = Some(50_000);
-        usage.last_token_usage.total_tokens = 50_000;
-        assert!(reaches_compaction_limit(&config, &model, &usage));
+        assert!(reaches_compaction_limit(&config, &model, 50_000));
         config.model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::BodyAfterPrefix;
-        assert!(reaches_compaction_limit(&config, &model, &usage));
+        assert!(reaches_compaction_limit(&config, &model, 50_000));
         config.model_auto_compact_token_limit = Some(120_000);
-        assert!(!reaches_compaction_limit(&config, &model, &usage));
-        usage.last_token_usage.total_tokens = 95_000;
-        assert!(reaches_compaction_limit(&config, &model, &usage));
+        assert!(!reaches_compaction_limit(&config, &model, 50_000));
+        assert!(reaches_compaction_limit(&config, &model, 95_000));
     }
 
     #[test]

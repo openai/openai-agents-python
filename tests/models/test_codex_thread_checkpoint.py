@@ -19,6 +19,7 @@ from agents.result import RunResult, RunResultStreaming
 from tests.memory.test_resumable_session import MemoryStore
 
 from .test_codex_mutable_tool_hooks import (
+    audio_model_endpoint as audio_model_endpoint,
     model_endpoint as model_endpoint,
     session_ids as session_ids,
 )
@@ -1143,32 +1144,57 @@ async def test_resume_uses_current_tool_output_limit(
 @pytest.mark.allow_call_model_methods
 @pytest.mark.parametrize("streamed", [False, True])
 @pytest.mark.parametrize(
-    ("scope", "second_input", "reuse"),
+    ("scope", "second_input", "prefill", "reuse"),
     [
-        pytest.param(None, 89_998, True, id="below"),
-        pytest.param(None, 89_999, False, id="at-limit"),
-        pytest.param(None, 190_000, False, id="above"),
-        pytest.param("body_after_prefix", 89_998, True, id="body-below"),
-        pytest.param("body_after_prefix", 190_000, False, id="body-above"),
+        pytest.param(None, 89_998, None, True, id="below"),
+        pytest.param(None, 89_999, None, False, id="at-limit"),
+        pytest.param(None, 190_000, None, False, id="above"),
+        pytest.param("body_after_prefix", 89_998, None, True, id="body-below"),
+        pytest.param("body_after_prefix", 190_000, None, False, id="body-above"),
+        pytest.param(None, 100, "developer", True, id="prefill-below"),
+        pytest.param(None, 89_998, "developer", False, id="prefill-crosses"),
+        pytest.param(None, 89_998, "reasoning-counted", True, id="reasoning-counted"),
+        pytest.param(None, 89_998, "reasoning-extra", False, id="reasoning-extra"),
     ],
 )
 async def test_cold_resume_at_auto_compact_limit(
-    tmp_path, monkeypatch, model_endpoint, session_ids, streamed, scope, second_input, reuse
+    tmp_path,
+    monkeypatch,
+    request,
+    session_ids,
+    streamed,
+    scope,
+    second_input,
+    prefill,
+    reuse,
 ):
-    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+    from .test_codex_mutable_tool_hooks import AUDIO_MODEL, codex_fixture, final_message
 
-    port, requests, items = model_endpoint
+    # The bundled model counts earlier reasoning in usage. The fixture catalog excludes it.
+    custom_catalog = prefill == "reasoning-extra"
+    port, requests, items = request.getfixturevalue(
+        "audio_model_endpoint" if custom_catalog else "model_endpoint"
+    )
     store = MemoryStore()
     session = await ResumableSession.create(store)
-    agent = Agent(name="test")
+    agent = Agent(name="test", model=AUDIO_MODEL) if custom_catalog else Agent(name="test")
     overrides = ["model_auto_compact_token_limit=90000"]
+    if custom_catalog:
+        overrides.append(
+            f'model_providers.fixture.model_catalog_url="http://127.0.0.1:{port}/catalog"'
+        )
     if scope is not None:
         overrides.append(f'model_auto_compact_token_limit_scope="{scope}"')
     first = codex_fixture(tmp_path, port, monkeypatch, extra=overrides)
-    # Even below the limit, adding both requests' usage would exceed it.
+    developer = "extra history for the next turn"
     dialogue: list[tuple[str, str]] = []
     for i, (text, tokens, stream) in enumerate(
-        [("first", 100, False), ("second", second_input, True), ("third", 10, streamed)]
+        [
+            ("first", 100, False),
+            ("second", second_input, True),
+            ("third", 10, streamed),
+            ("fourth", 10, False),
+        ]
     ):
         provider = first
         if i:
@@ -1181,8 +1207,25 @@ async def test_cold_resume_at_auto_compact_limit(
         answer = final_message()
         answer["content"][0]["text"] = f"answer {i}"
         usage = {"input_tokens": tokens, "output_tokens": 1, "total_tokens": tokens + 1}
-        items.append((answer, usage))
-        result = await run(agent, text, session, tmp_path, stream, provider=provider)
+        if i == 0 and prefill in ("reasoning-counted", "reasoning-extra"):
+            reasoning = {
+                "type": "reasoning",
+                "id": "rs_1",
+                "content": [],
+                "summary": [{"type": "summary_text", "text": "Summary"}],
+                "encrypted_content": "a" * 4096,
+            }
+            items.append(([reasoning, answer], usage))
+        else:
+            items.append((answer, usage))
+        value: str | list[dict[str, str]]
+        if prefill == "developer" and i == 2:
+            # Core counts injected history before it records the new user prompt.
+            value = [{"role": "developer", "content": developer}, {"role": "user", "content": text}]
+            dialogue.append(("developer", developer))
+        else:
+            value = text
+        result = await run(agent, value, session, tmp_path, stream, provider=provider)
         assert result.final_output == f"answer {i}"
         assert len(requests) == i + 1
         # Inline compaction uses the same endpoint as a user turn. Check the actual messages.
@@ -1190,11 +1233,15 @@ async def test_cold_resume_at_auto_compact_limit(
         assert [
             (item["role"], part["text"])
             for item in requests[-1]["input"]
-            if item.get("role") in ("user", "assistant")
+            if item.get("type") == "message"
             for part in item["content"]
+            if item.get("role") in ("user", "assistant")
+            or (item.get("role") == "developer" and part["text"] == developer)
             if not part["text"].startswith("<environment_context>")
         ] == dialogue
         dialogue.append(("assistant", f"answer {i}"))
 
     assert session_ids[0] and session_ids[0] == session_ids[1]
     assert (session_ids[2] == session_ids[1]) is reuse
+    if reuse:
+        assert session_ids[3] == session_ids[2]
