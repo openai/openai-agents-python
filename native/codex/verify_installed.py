@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import metadata
 from pathlib import Path
 
-EXPECTED_REVISION = "6ff1e1ca3b30fc8b914720681fcf5fe62e95f856"
+EXPECTED_REVISION = "3d86e43b075adeba2193ec5c22ac92f55afd82e6"
 
 
 def installed_package(pure):

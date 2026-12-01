@@ -4,7 +4,7 @@ use codex_extension_api::{
     ModelResponseError, ModelResponseInterceptor, ModelResponseStream, ResponseEvent,
     ToolLifecycleContributor, ToolLifecycleFuture,
 };
-use codex_mcp::{McpServerSource, McpSnapshotDetail};
+use codex_mcp::{McpServerKey, McpServerSource, McpSnapshotDetail};
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::ResponseItem;
 use futures::{StreamExt, stream};
@@ -19,6 +19,9 @@ pub struct Selection {
     pub tools: Vec<(String, String)>,
     pub requests: mpsc::UnboundedSender<PendingResult>,
 }
+
+// The SDK selects servers by name. Keep the exact registration Core verified.
+struct VerifiedServers(HashMap<String, McpServerKey>);
 
 // Core captures this process setting at root-thread startup, including an empty path.
 pub fn check_recording() -> Result<(), String> {
@@ -37,6 +40,7 @@ pub fn check_recording() -> Result<(), String> {
 pub async fn verify(thread: &codex_core::CodexThread, tools: &[(String, String)]) -> PyResult<()> {
     check_recording().map_err(super::py_error)?;
     let mut catalogs = std::collections::HashMap::new();
+    let mut verified = HashMap::new();
     for (index, (server, name)) in tools.iter().enumerate() {
         let unavailable = || {
             PyValueError::new_err(format!(
@@ -45,21 +49,26 @@ pub async fn verify(thread: &codex_core::CodexThread, tools: &[(String, String)]
         };
         if !catalogs.contains_key(server) {
             let (config, mut snapshot) = thread
-                .mcp_server_status_snapshot(server, McpSnapshotDetail::ToolsAndAuthOnly, None)
+                .mcp_server_status_snapshot(server, None, McpSnapshotDetail::ToolsAndAuthOnly, None)
                 .await
                 .map_err(|_| unavailable())?;
+            let key = config
+                .mcp_server_catalog
+                .resolve_server_name(server)
+                .ok_or_else(unavailable)?;
             let peer = config
                 .mcp_server_catalog
-                .server(server)
+                .server(key)
                 .ok_or_else(unavailable)?;
             if peer.source() != &McpServerSource::Config || !peer.config().enabled {
                 return Err(unavailable());
             }
+            verified.insert(server.clone(), key.clone());
             catalogs.insert(
                 server,
                 snapshot
                     .tools_by_server
-                    .remove(server)
+                    .remove(key)
                     .ok_or_else(unavailable)?,
             );
         }
@@ -67,6 +76,9 @@ pub async fn verify(thread: &codex_core::CodexThread, tools: &[(String, String)]
             return Err(unavailable());
         }
     }
+    thread
+        .thread_extension_data()
+        .insert(VerifiedServers(verified));
     Ok(())
 }
 
@@ -175,7 +187,7 @@ impl ToolLifecycleContributor for Transform {
             let tool = input.mcp_tool.tool_info();
             if input.mcp_tool.source() != &McpToolSource::Config
                 || !selection.tools.iter().any(|(server, name)| {
-                    server == &tool.server_name && name == tool.tool.name.as_ref()
+                    server == tool.server_name() && name == tool.tool.name.as_ref()
                 })
             {
                 return;
@@ -191,6 +203,15 @@ impl ToolLifecycleContributor for Transform {
                     meta: None,
                 },
             );
+            if !input
+                .thread_store
+                .get::<VerifiedServers>()
+                .is_some_and(|verified| {
+                    verified.0.get(tool.server_name()) == Some(tool.server_key())
+                })
+            {
+                return;
+            }
             let failed = original.is_error == Some(true);
             // Match McpHandler's PostToolUse name using Core's resolved callable parts.
             // Peer and replacement errors skip PostToolUse.
@@ -208,7 +229,7 @@ impl ToolLifecycleContributor for Transform {
             });
             let request = json!({
                 "turn_id": input.turn_id, "call_id": input.call_id,
-                "server": tool.server_name, "name": tool.tool.name,
+                "server": tool.server_name(), "name": tool.tool.name,
                 "arguments": input.arguments, "result": original,
             })
             .to_string();

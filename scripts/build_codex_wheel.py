@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "native/codex"
 MANIFEST = NATIVE / "Cargo.toml"
-RELEASE = "rust-v0.166.0"
+RELEASE = "rust-v0.172.0"
 TARGETS = {
     "x86_64-unknown-linux-gnu": "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-gnu": "aarch64-unknown-linux-musl",
@@ -158,7 +158,7 @@ def build_native(
     native = source / "native/codex"
     manifest = native / "Cargo.toml"
     target_dir = Path(metadata["target_directory"])
-    cache = target_dir / "codex-helper-assets"
+    cache = target_dir / "codex-helper-assets" / RELEASE
     cache.mkdir(parents=True, exist_ok=True)
     assets = json.loads((native / "helper_assets.json").read_text())[TARGETS[target]]
     suffix = ".exe" if "windows" in target else ""
@@ -178,6 +178,14 @@ def build_native(
             "--target",
             target,
         ]
+    staged = source / "src/agents/models/_codex_bin"
+    staged.mkdir(parents=True)
+    for asset in assets:
+        name = asset["name"].split("-" + TARGETS[target])[0] + suffix
+        path = staged / "codex-resources/bwrap" if name == "bwrap" else staged / name
+        stage_asset(asset, path, cache)
+        if name == "bwrap":
+            environment["CODEX_BWRAP_SHA256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     patch_codex_source(source, upstream, metadata)
     # Resolve local paths in the temporary lockfile without fetching different dependencies.
     subprocess.run(
@@ -198,15 +206,9 @@ def build_native(
     )
     binaries = target_dir / target if target_flags else target_dir
     binaries /= "release" if profile else "debug"
-    staged = source / "src/agents/models/_codex_bin"
-    staged.mkdir(parents=True)
     shutil.copy2(binaries / f"codex-sdk-runtime{suffix}", staged)
     if "linux" in target:
         shutil.copy2(staged / "codex-sdk-runtime", staged / "codex-linux-sandbox")
-    for asset in assets:
-        name = asset["name"].split("-" + TARGETS[target])[0] + suffix
-        path = staged / "codex-resources/bwrap" if name == "bwrap" else staged / name
-        stage_asset(asset, path, cache)
     licenses = staged / "licenses"
     licenses.mkdir()
     shutil.copytree(native / "patches", licenses / "codex-patches")

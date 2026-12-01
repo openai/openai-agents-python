@@ -13,9 +13,10 @@ use codex_core::config::{
 };
 use codex_core_api::{
     AuthManager, CodexAppsToolsCache, CodexHomeUserInstructionsProvider, EnvironmentManager,
-    ExecServerRuntimeOptions, ExtensionRegistryBuilder, SessionSource, ThreadManager,
-    build_models_manager, init_state_db, local_agent_graph_store_from_state_db,
-    passthrough_image_store, resolve_installation_id, thread_store_from_config,
+    ExecServerRuntimeOptions, ExtensionRegistryBuilder, ModelCatalogFactory, ModelCatalogSettings,
+    ModelsResponse, SessionSource, SharedModelProvider, SharedModelsManager, ThreadManager,
+    ThreadStoreBuilder, build_startup_models, init_state_db, local_agent_graph_store_from_state_db,
+    passthrough_image_store, resolve_installation_id,
 };
 use codex_features::Feature;
 use codex_http_client::{DestinationPolicy, NetworkPolicyController};
@@ -25,7 +26,7 @@ use codex_protocol::models::{PermissionProfile, SandboxEnforcement};
 use codex_protocol::openai_models::{InputModality, ModelInfo, WebSearchToolType};
 use codex_protocol::permissions::{
     FileSystemAccessMode, FileSystemSandboxEntry, FileSystemSandboxPolicy,
-    FileSystemSandboxPolicyContext,
+    FileSystemSandboxPolicyContext, compatibility_sandbox_policy_for_permission_profile,
 };
 use codex_protocol::protocol::{SandboxPolicy, TurnEnvironmentRequest};
 use codex_utils_path_uri::{LegacyAppPathString, PathConvention, PathUri, Platform};
@@ -51,6 +52,20 @@ pub struct CoreServices {
     policy_auth: Arc<AuthManager>,
     policy_source_generation: u64,
     helpers: HelperPaths,
+}
+
+// A child must not regain an unrestricted catalog when Core refreshes its provider.
+struct ChildCatalog(SharedModelsManager);
+
+impl ModelCatalogFactory for ChildCatalog {
+    fn build(
+        &self,
+        _: SharedModelProvider,
+        _: Option<ModelsResponse>,
+        _: bool,
+    ) -> SharedModelsManager {
+        self.0.clone()
+    }
 }
 
 const INVALID_LOCAL_CWD: &str = "Codex cwd must name an existing directory";
@@ -466,7 +481,8 @@ pub async fn build_services(
         home.clone(),
         auth_config.auth_route_config.http_client_factory().clone(),
         bootstrap.config_layer_stack.requirements_toml(),
-    );
+    )
+    .await;
     let mut config = read_config(
         config_builder(config_scratch.is_some())
             .codex_home(home.clone())
@@ -485,23 +501,38 @@ pub async fn build_services(
             .await
             .map_err(|e| e.to_string())?;
     }
-    let mut models = build_models_manager(&config, auth.clone());
+    let installation_id = resolve_installation_id(&config.codex_home)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut startup = build_startup_models(
+        &config,
+        auth.clone(),
+        installation_id.clone(),
+        Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
+    );
     if let Some(profile) = &children {
         profile.validate(&config)?;
         let name = attempt["model"]
             .as_str()
             .ok_or(crate::children::MODEL_REQUIRED)?;
-        let catalog = models
+        let catalog = startup
+            .models_manager()
             .raw_model_catalog(
                 codex_models_manager::manager::RefreshStrategy::OnlineIfUncached,
                 config.http_client_factory(),
             )
             .await;
-        models = Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+        let models = Arc::new(codex_models_manager::manager::StaticModelsManager::new(
             Some(auth.clone()),
             crate::children::catalog(catalog, name, &config)?,
             codex_models_manager::ModelOrigin::ExplicitConfig,
         ));
+        startup = build_startup_models(
+            &config,
+            auth.clone(),
+            installation_id,
+            Arc::new(ChildCatalog(models)),
+        );
     }
     let paths = ExecServerRuntimeOptions::from_optional_paths(
         config.codex_self_exe.clone(),
@@ -539,9 +570,6 @@ pub async fn build_services(
     } else {
         init_state_db(&config).await
     };
-    let installation_id = resolve_installation_id(&config.codex_home)
-        .await
-        .map_err(|e| e.to_string())?;
     let host = helpers
         .executable
         .parent()
@@ -564,7 +592,7 @@ pub async fn build_services(
         extensions.model_request_contributor(operations.clone());
         extensions.tool_lifecycle_contributor(operations.clone());
         codex_guardian_v2::install(&mut extensions, auth.clone(), weak.clone());
-        codex_core::install_agent_message_board(&mut extensions, weak.clone());
+        codex_agent_message_board_host::install_agent_message_board(&mut extensions, weak.clone());
         codex_mcp_extension::install(&mut extensions);
         codex_mcp_extension::install_plugins(&mut extensions, environments.clone());
         codex_web_search_extension::install(&mut extensions, auth.clone());
@@ -576,7 +604,6 @@ pub async fn build_services(
         let providers = codex_skills_extension::SkillProviders::new()
             .with_executor_provider(Arc::new(
                 codex_skills_extension::ExecutorSkillProvider::new_with_restriction_product(
-                    environments.clone(),
                     SessionSource::Exec.restriction_product(),
                 ),
             ))
@@ -600,8 +627,7 @@ pub async fn build_services(
         }
         let mut manager = ThreadManager::new(
             &config,
-            auth.clone(),
-            models,
+            startup,
             CodexAppsToolsCache::default(),
             SessionSource::Exec,
             environments,
@@ -614,10 +640,20 @@ pub async fn build_services(
             if children.is_some() {
                 Arc::new(codex_thread_store::InMemoryThreadStore::default())
             } else {
-                thread_store_from_config(&config, state_db.clone())
+                let sqlite = config.sqlite_config().clone();
+                ThreadStoreBuilder::from_config(&config, state_db.clone())
+                    .with_additional_cleanup(move |ids| {
+                        let sqlite = sqlite.clone();
+                        Box::pin(async move {
+                            codex_agent_message_board_host::delete_agent_message_boards(
+                                &sqlite, &ids,
+                            )
+                            .await
+                        })
+                    })
+                    .build()
             },
             local_agent_graph_store_from_state_db(state_db.as_ref()),
-            installation_id,
             None,
             None,
         );
@@ -625,7 +661,7 @@ pub async fn build_services(
             || config.code_mode.disable_in_process_fallback
         {
             manager = manager.with_code_mode_session_provider(Arc::new(
-                codex_code_mode::ProcessOwnedCodeModeSessionProvider::with_host_program(host),
+                codex_core::ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(host),
             ));
         }
         manager
@@ -736,6 +772,13 @@ fn configure_tools(
     Ok(())
 }
 
+fn legacy_sandbox_policy(config: &Config) -> codex_protocol::protocol::SandboxPolicy {
+    compatibility_sandbox_policy_for_permission_profile(
+        &config.permissions.effective_permission_profile(),
+        config.cwd.as_path(),
+    )
+}
+
 fn validate_web_config(config: &Config, web: &Value, model: &ModelInfo) -> Result<()> {
     if model.use_responses_lite {
         return Err(
@@ -764,7 +807,7 @@ fn validate_web_config(config: &Config, web: &Value, model: &ModelInfo) -> Resul
     }
     if cache_only
         && matches!(
-            config.legacy_sandbox_policy(),
+            legacy_sandbox_policy(config),
             SandboxPolicy::DangerFullAccess
         )
     {
@@ -1459,7 +1502,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            config.legacy_sandbox_policy(),
+            legacy_sandbox_policy(&config),
             SandboxPolicy::WorkspaceWrite { .. }
         ));
         assert_eq!(
@@ -1529,7 +1572,7 @@ mod tests {
             let config = read_config(builder(overrides.clone())).await.unwrap();
             assert_eq!(config.active_project.trust_level, None);
             assert!(matches!(
-                config.legacy_sandbox_policy(),
+                legacy_sandbox_policy(&config),
                 SandboxPolicy::ReadOnly { .. }
             ));
             assert_eq!(
@@ -1547,7 +1590,7 @@ mod tests {
         );
         let config = read_config(builder(overrides)).await.unwrap();
         assert!(matches!(
-            config.legacy_sandbox_policy(),
+            legacy_sandbox_policy(&config),
             SandboxPolicy::WorkspaceWrite { .. }
         ));
         assert_eq!(

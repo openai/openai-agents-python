@@ -1,21 +1,21 @@
 diff --git a/codex-rs/core/src/lib.rs b/codex-rs/core/src/lib.rs
-index 61400a1..f5aa8eb 100644
+index d9d87c6e3b280f0bf615a9abd4b9eec52c950d8c..bf79dfbaf9227bcbea70d87f736844a92597bd5f 100644
 --- a/codex-rs/core/src/lib.rs
 +++ b/codex-rs/core/src/lib.rs
-@@ -31,6 +31,7 @@ pub use codex_protocol::turn_input::TurnStartOptions;
- pub use responses_metadata::CodexResponsesMetadata;
- pub use turn_metadata::detached_memory_responses_metadata;
+@@ -35,6 +35,7 @@ pub use turn_metadata::detached_memory_responses_metadata;
  mod codex_thread;
+ mod thread_input;
+ pub use thread_input::InputWaitOutcome;
 +pub mod restore_tool_call;
  mod turn_extension_data;
  pub use turn_extension_data::WithTurnExtensionData;
  mod compact_model_fallback;
 diff --git a/codex-rs/core/src/restore_tool_call.rs b/codex-rs/core/src/restore_tool_call.rs
 new file mode 100644
-index 0000000..6479757
+index 0000000000000000000000000000000000000000..60311287d936e7a8b99469d4e4412847b54f07d4
 --- /dev/null
 +++ b/codex-rs/core/src/restore_tool_call.rs
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,178 @@
 +//! Resume one direct native tool through the ordinary user review and tool runtime.
 +
 +use std::collections::HashMap;
@@ -130,7 +130,9 @@ index 0000000..6479757
 +            .await;
 +        let step = session.capture_step_context(turn, &cancellation).await?;
 +        self.check(&session, &step, ApprovalStage::Prepare).await?;
-+        let call = crate::tools::router::ToolRouter::build_tool_call(item.clone())
++        let call = step
++            .tool_router
++            .build_tool_call(item.clone())
 +            .map_err(|_| refused())?
 +            .ok_or_else(refused)?;
 +        if !matches!(call.tool_name.name.as_str(), "exec_command" | "apply_patch")
@@ -193,10 +195,10 @@ index 0000000..6479757
 +    Ok(())
 +}
 diff --git a/codex-rs/core/src/tasks/regular.rs b/codex-rs/core/src/tasks/regular.rs
-index 6c6f3d1..eded760 100644
+index aafe10b854264a71c4ea7e3a0280ff9f572f74a2..3e4794a15de81fa36b1c7891dd4ccb313250bac8 100644
 --- a/codex-rs/core/src/tasks/regular.rs
 +++ b/codex-rs/core/src/tasks/regular.rs
-@@ -44,6 +44,9 @@ impl SessionTask for RegularTask {
+@@ -57,6 +57,9 @@ impl SessionTask for RegularTask {
          input: Vec<TurnInput>,
          cancellation_token: CancellationToken,
      ) -> SessionTaskResult {
@@ -207,10 +209,10 @@ index 6c6f3d1..eded760 100644
              .config
              .features
 diff --git a/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs b/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs
-index 6a81b62..7f50e89 100644
+index 042ec8ca8d0c5596bd97d25bb94369cc0855bb79..c51bc8cf0dc8fae4462a570174244a0d52f209be 100644
 --- a/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs
 +++ b/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs
-@@ -236,6 +236,19 @@ impl ExecCommandHandler {
+@@ -231,6 +231,19 @@ impl ExecCommandHandler {
              }
              None => manager.exec_command(request, &context).await,
          };
@@ -231,10 +233,10 @@ index 6a81b62..7f50e89 100644
              Ok(response) => Ok(boxed_tool_output(response)),
              Err(UnifiedExecError::SandboxDenied {
 diff --git a/codex-rs/core/src/tools/orchestrator.rs b/codex-rs/core/src/tools/orchestrator.rs
-index c5f8077..902532e 100644
+index 7a606ff394f3fc327f0eefb0d1b39535a6807cd4..fc4a7b6df2374a67fd8e73d22124760280f4df4c 100644
 --- a/codex-rs/core/src/tools/orchestrator.rs
 +++ b/codex-rs/core/src/tools/orchestrator.rs
-@@ -61,6 +61,9 @@ impl ToolOrchestrator {
+@@ -62,6 +62,9 @@ impl ToolOrchestrator {
      where
          T: ToolRuntime<Rq, Out>,
      {
@@ -244,16 +246,26 @@ index c5f8077..902532e 100644
          let network_approval = match begin_network_approval(
              &tool_ctx.session,
              &tool_ctx.step_context.turn,
-@@ -228,6 +231,7 @@ impl ToolOrchestrator {
+@@ -224,6 +227,17 @@ impl ToolOrchestrator {
                      retry_reason: None,
                      network_approval_context: None,
                  };
-+                let _lease = crate::restore_tool_call::capture(tool_ctx, &action).await;
++                // A fresh human decision is required for each human-only attempt.
++                let _lease = if human_once {
++                    if crate::restore_tool_call::restore(turn_ctx).is_some() {
++                        return Err(ToolError::Rejected(
++                            "Restored approval requires a fresh human decision.".into(),
++                        ));
++                    }
++                    None
++                } else {
++                    crate::restore_tool_call::capture(tool_ctx, &action).await
++                };
                  let approval = tool_ctx
                      .session
                      .request_approval(action, approval_ctx)
-@@ -502,6 +506,12 @@ impl ToolOrchestrator {
-                 let bypass_retry_approval = !strict_auto_review
+@@ -504,6 +518,12 @@ impl ToolOrchestrator {
+                     && !strict_auto_review
                      && tool.should_bypass_approval(approval_policy, retry_preapproved)
                      && network_approval_context.is_none();
 +                // A saved decision cannot authorize another command or a new escalation.
@@ -264,14 +276,14 @@ index c5f8077..902532e 100644
 +                }
                  if !bypass_retry_approval {
                      let approval_reason = match &requirement {
-                         ExecApprovalRequirement::NeedsApproval { reason, .. } => reason.clone(),
+                         ExecApprovalRequirement::NeedsApproval { reason, .. }
 diff --git a/codex-rs/core/src/tools/runtimes/apply_patch.rs b/codex-rs/core/src/tools/runtimes/apply_patch.rs
-index bb6dd3e..f269e5e 100644
+index abf616126728ecaeb332f5944c2698aec3c2d2fe..1e7fee22d4bd363feaadf58a451ad97636bfa921 100644
 --- a/codex-rs/core/src/tools/runtimes/apply_patch.rs
 +++ b/codex-rs/core/src/tools/runtimes/apply_patch.rs
-@@ -250,6 +250,12 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
-             if attempt.sandbox != SandboxType::None {
-                 record_filesystem_sandbox_violation(attempt.sandbox, &output);
+@@ -265,6 +265,12 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
+             if local_backend != SandboxType::None {
+                 record_filesystem_sandbox_violation(local_backend, &output);
              }
 +            // Even a no-op write is a committed edit. Never replay that prefix.
 +            if !self.committed_delta.is_empty()
@@ -283,7 +295,7 @@ index bb6dd3e..f269e5e 100644
                  output: Box::new(output),
                  network_policy_decision: None,
 diff --git a/codex-rs/exec-server/src/fs_helper.rs b/codex-rs/exec-server/src/fs_helper.rs
-index d307663..1494d68 100644
+index 75a04b77cee4e2414141c27a1e03d61c7d610de5..43c1863ece0274470f9f6fd53b683c714ef9db55 100644
 --- a/codex-rs/exec-server/src/fs_helper.rs
 +++ b/codex-rs/exec-server/src/fs_helper.rs
 @@ -20,6 +20,7 @@ use crate::WriteFileOptions;
@@ -294,7 +306,7 @@ index d307663..1494d68 100644
  use crate::protocol::CAPABILITY_ROOTS_DISCOVER_METHOD;
  use crate::protocol::FS_CANONICALIZE_METHOD;
  use crate::protocol::FS_COPY_METHOD;
-@@ -71,6 +72,12 @@ pub(crate) enum FsHelperRequest {
+@@ -74,6 +75,12 @@ pub(crate) enum FsHelperRequest {
      Open(FsHelperOpenParams),
      #[serde(rename = "fs/readFile")]
      ReadFile(FsReadFileParams),
@@ -307,7 +319,7 @@ index d307663..1494d68 100644
      #[serde(rename = "fs/writeFile")]
      WriteFile(FsWriteFileParams),
      #[serde(rename = "fs/createDirectory")]
-@@ -311,6 +318,18 @@ pub(crate) async fn run_direct_request(
+@@ -331,6 +338,18 @@ pub(crate) async fn run_direct_request(
                  data_base64: STANDARD.encode(data),
              }))
          }
@@ -327,7 +339,7 @@ index d307663..1494d68 100644
              let bytes = STANDARD.decode(params.data_base64).map_err(|err| {
                  invalid_request(format!(
 diff --git a/codex-rs/exec-server/src/local_file_system.rs b/codex-rs/exec-server/src/local_file_system.rs
-index abe2a0a..ec776c8 100644
+index fc7f710f54bb12e3f70d7bcefcc3d57f511ed6ef..f0e4660b8a9acd9da8a1936178f450f67bb94f0d 100644
 --- a/codex-rs/exec-server/src/local_file_system.rs
 +++ b/codex-rs/exec-server/src/local_file_system.rs
 @@ -42,6 +42,7 @@ use crate::WalkError;
@@ -341,7 +353,7 @@ index abe2a0a..ec776c8 100644
 @@ -50,6 +51,15 @@ use crate::sandboxed_file_system::SandboxedFileSystem;
  pub static LOCAL_FS: LazyLock<Arc<dyn ExecutorFileSystem>> =
      LazyLock::new(|| -> Arc<dyn ExecutorFileSystem> { Arc::new(LocalFileSystem::unsandboxed()) });
-
+ 
 +/// Used only after direct read routing, or inside an already-entered filesystem sandbox.
 +pub(crate) async fn read_file_bounded(
 +    path: &PathUri,
@@ -353,11 +365,11 @@ index abe2a0a..ec776c8 100644
 +
  #[derive(Clone, Default)]
  pub(crate) struct DirectFileSystem;
-
+ 
 @@ -304,6 +314,24 @@ impl ExecutorFileSystem for LocalFileSystem {
          Box::pin(LocalFileSystem::read_file(self, path, options, sandbox))
      }
-
+ 
 +    fn read_file_bounded<'a>(
 +        &'a self,
 +        path: &'a PathUri,
@@ -379,26 +391,26 @@ index abe2a0a..ec776c8 100644
      fn read_file_stream<'a>(
          &'a self,
          path: &'a PathUri,
-@@ -638,7 +666,7 @@ impl DirectFileSystem {
+@@ -650,7 +678,7 @@ impl DirectFileSystem {
      ) -> FileSystemResult<Vec<u8>> {
          reject_sandbox_context(sandbox)?;
          let path = path.to_abs_path()?;
 -        crate::local_file_system_read::read_file(path, options).await
 +        crate::local_file_system_read::read_file(path, options, MAX_READ_FILE_BYTES).await
      }
-
+ 
      async fn read_file_stream(
 diff --git a/codex-rs/exec-server/src/local_file_system_read.rs b/codex-rs/exec-server/src/local_file_system_read.rs
-index e9bd05e..f849b49 100644
+index e9bd05e85ca67b11e26f00fb0500d07500645f37..f849b49d07600153a2594067c11b37ea0de77663 100644
 --- a/codex-rs/exec-server/src/local_file_system_read.rs
 +++ b/codex-rs/exec-server/src/local_file_system_read.rs
 @@ -10,12 +10,14 @@ use std::io;
  use std::io::Read;
  use tokio_util::sync::CancellationToken;
-
+ 
 -const MAX_READ_FILE_BYTES: u64 = 512 * 1024 * 1024;
 +pub(super) const MAX_READ_FILE_BYTES: u64 = 512 * 1024 * 1024;
-
+ 
  pub(super) async fn read_file(
      path: AbsolutePathBuf,
      options: ReadFileOptions,
@@ -434,7 +446,7 @@ index e9bd05e..f849b49 100644
 @@ -62,10 +64,10 @@ impl<R: Read> Read for CancellableReader<R> {
      }
  }
-
+ 
 -fn file_too_large_error() -> io::Error {
 +fn file_too_large_error(max_bytes: u64) -> io::Error {
      io::Error::new(
@@ -443,15 +455,15 @@ index e9bd05e..f849b49 100644
 +        format!("file is too large to read: limit is {max_bytes} bytes"),
      )
  }
-
+ 
 diff --git a/codex-rs/exec-server/src/sandboxed_file_system.rs b/codex-rs/exec-server/src/sandboxed_file_system.rs
-index f592edf..8762595 100644
+index a3c3e22dd440e8f53074c2e4be3e0006a3867701..a246a07600332dcea6cdab3cf3426d199990ce2a 100644
 --- a/codex-rs/exec-server/src/sandboxed_file_system.rs
 +++ b/codex-rs/exec-server/src/sandboxed_file_system.rs
-@@ -139,10 +139,11 @@ impl SandboxedFileSystem {
+@@ -141,10 +141,11 @@ impl SandboxedFileSystem {
          Ok(response.path)
      }
-
+ 
 -    async fn read_file(
 +    async fn read_file_with_limit(
          &self,
@@ -461,7 +473,7 @@ index f592edf..8762595 100644
          sandbox: Option<&FileSystemSandboxContext>,
      ) -> FileSystemResult<Vec<u8>> {
          let sandbox = require_platform_sandbox(sandbox)?;
-@@ -150,11 +151,18 @@ impl SandboxedFileSystem {
+@@ -152,11 +153,18 @@ impl SandboxedFileSystem {
          let response = self
              .run_sandboxed(
                  sandbox,
@@ -485,7 +497,7 @@ index f592edf..8762595 100644
              )
              .await?
              .expect_read_file()
-@@ -361,7 +369,17 @@ impl ExecutorFileSystem for SandboxedFileSystem {
+@@ -363,7 +371,17 @@ impl ExecutorFileSystem for SandboxedFileSystem {
          options: ReadFileOptions,
          sandbox: Option<&'a FileSystemSandboxContext>,
      ) -> ExecutorFileSystemFuture<'a, Vec<u8>> {
@@ -502,16 +514,16 @@ index f592edf..8762595 100644
 +    ) -> ExecutorFileSystemFuture<'a, Vec<u8>> {
 +        Box::pin(self.read_file_with_limit(path, options, Some(max_bytes), sandbox))
      }
-
+ 
      fn read_file_stream<'a>(
 diff --git a/codex-rs/file-system/src/environment_accessor.rs b/codex-rs/file-system/src/environment_accessor.rs
-index 06f63ed..7513616 100644
+index e0f54d7e743a0f17b65b8600481574cbf3275e57..2e5d74509fe0d9c523805307b1989f3921b250c7 100644
 --- a/codex-rs/file-system/src/environment_accessor.rs
 +++ b/codex-rs/file-system/src/environment_accessor.rs
-@@ -40,6 +40,18 @@ pub trait EnvironmentAccess: Send + Sync {
+@@ -50,6 +50,18 @@ pub trait EnvironmentAccess: Send + Sync {
          options: ReadFileOptions,
      ) -> ExecutorFileSystemFuture<'a, Vec<u8>>;
-
+ 
 +    /// Reads a file with a hard byte limit, preserving this accessor's permissions.
 +    fn read_file_bounded<'a>(
 +        &'a self,
@@ -527,10 +539,10 @@ index 06f63ed..7513616 100644
      /// Opens an owned stream; subsequent reads do not borrow or reauthorize through the accessor.
      fn read_file_stream<'a>(
          &'a self,
-@@ -212,6 +224,16 @@ impl EnvironmentAccess for FileSystemEnvironmentAccessor<'_> {
+@@ -256,6 +268,16 @@ impl EnvironmentAccess for FileSystemEnvironmentAccessor<'_> {
              .read_file(path, options, self.key.sandbox.as_deref())
      }
-
+ 
 +    fn read_file_bounded<'a>(
 +        &'a self,
 +        path: &'a PathUri,
@@ -545,13 +557,13 @@ index 06f63ed..7513616 100644
          &'a self,
          path: &'a PathUri,
 diff --git a/codex-rs/file-system/src/lib.rs b/codex-rs/file-system/src/lib.rs
-index 9e032e5..991a900 100644
+index a0b0e29fd9866c7b2bf286c0c8544b4ea1e5f0c7..b733e0928fc913cde0f8b6dcde5dca04860be391 100644
 --- a/codex-rs/file-system/src/lib.rs
 +++ b/codex-rs/file-system/src/lib.rs
-@@ -667,6 +667,18 @@ pub trait ExecutorFileSystem: Send + Sync {
+@@ -650,6 +650,18 @@ pub trait ExecutorFileSystem: Send + Sync {
          sandbox: Option<&'a FileSystemSandboxContext>,
      ) -> ExecutorFileSystemFuture<'a, Vec<u8>>;
-
+ 
 +    /// Reads at most `max_bytes + 1` bytes, rejecting files larger than `max_bytes`.
 +    /// Backends must enforce the bound during I/O rather than truncate a full read.
 +    fn read_file_bounded<'a>(

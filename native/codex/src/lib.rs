@@ -682,8 +682,8 @@ impl Thread {
 
 #[pymodule]
 fn _codex_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("CODEX_VERSION", "0.166.0")?;
-    m.add("CODEX_REVISION", "6ff1e1ca3b30fc8b914720681fcf5fe62e95f856")?;
+    m.add("CODEX_VERSION", "0.172.0")?;
+    m.add("CODEX_REVISION", "3d86e43b075adeba2193ec5c22ac92f55afd82e6")?;
     m.add_class::<Manager>()?;
     m.add_class::<Thread>()
 }

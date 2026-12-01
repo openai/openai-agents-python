@@ -512,6 +512,8 @@ mod tests {
             tools: None,
             stream_options: None,
             prompt_cache_key: None,
+            prompt_cache_options: None,
+            request_country: Default::default(),
             text: None,
             client_metadata: None,
             access_programs: None,
@@ -548,6 +550,7 @@ mod tests {
                 response_id: "private-response-id".into(),
                 token_usage: Some(usage),
                 usage_metadata: None,
+                reasoning_removals: None,
                 end_turn: Some(true),
             }),
         ])));

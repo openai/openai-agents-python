@@ -106,7 +106,7 @@ jobs:
         shell: bash
     env:
       CARGO_INCREMENTAL: '0'
-      RUSTUP_TOOLCHAIN: '1.95.0'
+      RUSTUP_TOOLCHAIN: '1.99.1'
       MACOSX_DEPLOYMENT_TARGET: '11.0'
       WHEEL_TARGET: ${{ matrix.target }}
       WHEEL_PLATFORM: ${{ matrix.platform }}
@@ -154,7 +154,7 @@ jobs:
           bash .github/scripts/install-codex-preview-tools.sh
       # Codex selects Cargo.lock's checksum-pinned vendored protoc on every platform.
       - name: Select the pinned toolchain
-        run: rustup toolchain install 1.95.0 --profile minimal --no-self-update
+        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
       - name: Install hash-pinned Python build tools
         run: |
           uv venv --python 3.12 --no-python-downloads "$UV_PROJECT_ENVIRONMENT"

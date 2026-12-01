@@ -1,8 +1,8 @@
 {
-  "CODEX_LICENSE": "https://github.com/openai/codex/blob/6ff1e1ca3b30fc8b914720681fcf5fe62e95f856/LICENSE",
-  "CODEX_NOTICE": "https://github.com/openai/codex/blob/6ff1e1ca3b30fc8b914720681fcf5fe62e95f856/NOTICE",
-  "BUBBLEWRAP_COPYING": "https://github.com/openai/codex/blob/6ff1e1ca3b30fc8b914720681fcf5fe62e95f856/codex-rs/vendor/bubblewrap/COPYING",
-  "BUBBLEWRAP_SOURCE": "https://github.com/openai/codex/tree/6ff1e1ca3b30fc8b914720681fcf5fe62e95f856/codex-rs/vendor/bubblewrap",
-  "RUSTY_V8_LICENSE": "https://github.com/seanh-oai/rusty_v8/blob/350c5a859a9b3c84ab8701b3ad51e3b7699b30c0/LICENSE",
+  "CODEX_LICENSE": "https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/LICENSE",
+  "CODEX_NOTICE": "https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/NOTICE",
+  "BUBBLEWRAP_COPYING": "https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/vendor/bubblewrap/COPYING",
+  "BUBBLEWRAP_SOURCE": "https://github.com/openai/codex/tree/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/vendor/bubblewrap",
+  "RUSTY_V8_LICENSE": "https://github.com/openai-oss-forks/rusty_v8/blob/90a65f887a0c0f048f3784afbcb320b373c8a2e0/LICENSE",
   "V8_LICENSE": "https://github.com/denoland/v8/blob/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/LICENSE"
 }
