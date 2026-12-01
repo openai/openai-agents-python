@@ -1245,7 +1245,8 @@ pub async fn services_for_tools(
     config: &Config,
     tools: &[codex_protocol::dynamic_tools::DynamicToolSpec],
 ) -> Result<Arc<CoreServices>> {
-    use codex_protocol::dynamic_tools::DynamicToolSpec;
+    use codex_protocol::ToolName;
+    use codex_protocol::dynamic_tools::{DynamicToolNamespaceTool, DynamicToolSpec};
 
     let feature = Feature::SendMessageToUserAsync;
     let name = feature.key();
@@ -1253,9 +1254,16 @@ pub async fn services_for_tools(
         || config.model_catalog.is_some()
         || config.model_provider.model_catalog_url.is_some()
         || config.features.enabled(feature)
-        || !tools
-            .iter()
-            .any(|tool| matches!(tool, DynamicToolSpec::Function(f) if f.name == name))
+        || !tools.iter().any(|tool| match tool {
+            DynamicToolSpec::Function(f) => f.name == name,
+            DynamicToolSpec::Namespace(ns) => {
+                ToolName::namespaced(&ns.name, name).is_default_namespace()
+                    && ns.tools.iter().any(|tool| {
+                        let DynamicToolNamespaceTool::Function(f) = tool;
+                        f.name == name
+                    })
+            }
+        })
     {
         return Ok(services);
     }
