@@ -327,7 +327,14 @@ def bind(
         if environment is not None:
             if set(environment) == {"workspace"}:
                 directory = str(Path(environment["workspace"]).resolve())
-                environment = {"workspace": directory}
+                # Core reads JSON paths as UTF-8. Keep the caller's spelling for rebind.
+                workspace = directory
+                if os.name == "posix":
+                    try:
+                        workspace = os.fsencode(directory).decode("utf-8")
+                    except UnicodeError:
+                        raise ValueError("Local workspace path is not valid UTF-8.") from None
+                environment = {"workspace": workspace}
             elif set(environment) == {"sandbox"}:
                 box = environment["sandbox"]
                 if not isinstance(box, Sandbox):

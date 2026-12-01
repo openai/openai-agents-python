@@ -89,19 +89,11 @@ class Parcel(BaseModel):
     count: int
 
 
-@pytest.mark.parametrize("single_byte", [True, False], ids=["latin-1", "surrogate-escape"])
-async def test_executor_uses_native_cwd_bytes(tmp_path, model_endpoint, single_byte):
-    import hashlib
+def _cwd_environment(tmp_path, single_byte):
     import shutil
     import subprocess
-    import sys
-    from importlib.util import find_spec
     from pathlib import Path
-    from xml.etree import ElementTree
 
-    executor = shutil.which("codex-exec-server")
-    if sys.platform != "linux" or not executor or find_spec("agents.models._codex_native") is None:
-        pytest.skip("Requires Linux, the embedded extension, and a local Codex executor.")
     env = dict(os.environ, LC_ALL="C.UTF-8")
     env.pop("LOCPATH", None)
     if single_byte:
@@ -115,6 +107,88 @@ async def test_executor_uses_native_cwd_bytes(tmp_path, model_endpoint, single_b
             timeout=30,
         )
         env.update(LOCPATH=str(tmp_path), LC_ALL=locale)
+    return env
+
+
+def test_local_workspace_and_matching_provider_use_the_same_directory(tmp_path, model_endpoint):
+    import subprocess
+    import sys
+    from importlib.util import find_spec
+
+    if sys.platform != "linux" or find_spec("agents.models._codex_native") is None:
+        pytest.skip("Requires Linux and the embedded extension.")
+    env = _cwd_environment(tmp_path, single_byte=True)
+    intended = tmp_path / os.fsdecode(b"caf\xc3\xa9")
+    sibling = tmp_path / os.fsdecode(b"caf\xc3\x83\xc2\xa9")
+    for directory, marker in [(intended, "selected-site"), (sibling, "other-site")]:
+        directory.mkdir()
+        (directory / "AGENTS.md").write_text(marker, encoding="ascii")
+    (tmp_path / os.fsdecode(b"alias-\xe9")).symlink_to(intended, target_is_directory=True)
+    (tmp_path / os.fsdecode(b"bad-\xe9")).mkdir()
+    (tmp_path / os.fsdecode(b"bad-\xc3\xa9")).mkdir()
+    port, requests, items = model_endpoint
+    items.extend([final_message(), final_message()])
+    script = (
+        "import asyncio; from tests.models.test_codex_live_runtime import _run_local_cwd; "
+        "asyncio.run(_run_local_cwd())"
+    )
+    subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-c", script, str(tmp_path), str(port)],
+        env=env,
+        check=True,
+        timeout=45,
+    )
+    assert len(requests) == 2
+    for request in requests:
+        prompt = json.dumps(request["input"])
+        assert "selected-site" in prompt
+        assert "other-site" not in prompt
+
+
+async def _run_local_cwd():
+    import sys
+    from pathlib import Path
+
+    from agents.memory._checkpoint_stores import SQLiteSessionStore
+    from agents.models._codex_session import Session
+
+    root = Path(sys.argv[1])
+    assert os.fsencode("caf\xc3\xa9") == b"caf\xc3\xa9"
+    target = root / "caf\xc3\xa9"
+    agent = Agent(name="test")
+    store = SQLiteSessionStore(root / "sessions.db")
+    with pytest.MonkeyPatch.context() as mp:
+        async with aclosing(codex_fixture(target, int(sys.argv[2]), mp)) as provider:
+            async with Session(
+                agent, provider, environment={"workspace": root / "alias-\xe9"}, store=store
+            ) as session:
+                await session.run("First turn")
+                sid = session.id
+                state = session.snapshot()
+                assert state is not None
+                assert state["sdk_settings"]["workspace_directory"] == str(target)
+                context = next(i["payload"] for i in state["items"] if i["type"] == "turn_context")
+                assert context["cwd"] == os.fsencode(target).decode("utf-8")
+            async with Session(agent, provider, session_id=sid, store=store) as resumed:
+                await resumed.run("Second turn")
+            with pytest.raises(ValueError, match="UTF-8"):
+                async with Session(agent, provider, environment={"workspace": root / "bad-\xe9"}):
+                    pytest.fail("Opened an unrepresentable local workspace")
+
+
+@pytest.mark.parametrize("single_byte", [True, False], ids=["latin-1", "surrogate-escape"])
+async def test_executor_uses_native_cwd_bytes(tmp_path, model_endpoint, single_byte):
+    import hashlib
+    import shutil
+    import subprocess
+    import sys
+    from importlib.util import find_spec
+    from xml.etree import ElementTree
+
+    executor = shutil.which("codex-exec-server")
+    if sys.platform != "linux" or not executor or find_spec("agents.models._codex_native") is None:
+        pytest.skip("Requires Linux, the embedded extension, and a local Codex executor.")
+    env = _cwd_environment(tmp_path, single_byte)
     for alias, name in [(b"caf\xe9", "selected"), (b"caf\xc3\xa9", "other")]:
         child = tmp_path / name / "child"
         child.mkdir(parents=True)
