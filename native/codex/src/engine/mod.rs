@@ -48,41 +48,40 @@ async fn requests(
             _ => bail!("expected a request"),
         };
         let params = request.params.unwrap_or_default();
-        let result =
-            match (request.method.as_str(), session.as_ref()) {
-                ("initialize", _) if !initialized => {
-                    initialized = true;
-                    Ok(json!({"protocol_version": 8, "codex_version": client_version_to_whole()}))
-                }
-                ("open", None) if initialized => harness::open(params, paths, env, input)
-                    .await
-                    .map(|opened| {
-                        let result = json!({"thread_id": opened.thread_id});
-                        *session = Some(opened);
-                        result
-                    }),
-                ("prepare", Some(opened)) => opened.prepare().await,
-                ("run", Some(opened)) => {
-                    let result = harness::run_turn(opened, &request.id, params, input).await;
-                    if result.is_err() {
-                        // A failed exchange may have left pending events on this thread.
-                        session
-                            .take()
-                            .unwrap()
-                            .close()
-                            .await
-                            .context("shut down Codex threads")?;
-                    }
+        let result = match (request.method.as_str(), session.as_ref()) {
+            ("initialize", _) if !initialized => {
+                initialized = true;
+                Ok(json!({"protocol_version": 8, "codex_version": client_version_to_whole()}))
+            }
+            ("open", None) if initialized => harness::open_private(params, paths, env, input)
+                .await
+                .map(|opened| {
+                    let result = json!({"thread_id": opened.thread_id});
+                    *session = Some(opened);
                     result
+                }),
+            ("prepare", Some(opened)) => opened.prepare().await,
+            ("run", Some(opened)) => {
+                let result = harness::run_private(opened, &request.id, params, input).await;
+                if result.is_err() {
+                    // A failed exchange may have left pending events on this thread.
+                    session
+                        .take()
+                        .unwrap()
+                        .close()
+                        .await
+                        .context("shut down Codex threads")?;
                 }
-                ("close", _) if initialized => {
-                    if let Some(opened) = session.take() {
-                        opened.close().await.context("shut down Codex threads")?;
-                    }
-                    Ok(Value::Null)
+                result
+            }
+            ("close", _) if initialized => {
+                if let Some(opened) = session.take() {
+                    opened.close().await.context("shut down Codex threads")?;
                 }
-                _ => Err(anyhow::anyhow!("unexpected method {}", request.method)),
-            };
+                Ok(Value::Null)
+            }
+            _ => Err(anyhow::anyhow!("unexpected method {}", request.method)),
+        };
         let reply = match result {
             Ok(result) => json!({"id": request.id, "result": result}),
             Err(error) => json!({"id": request.id, "error": {

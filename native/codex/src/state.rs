@@ -1,12 +1,12 @@
 //! Runner's replay compatibility rules around the engine's conversation state.
 //! The engine owns the rollout, validation, store restoration and checkpoint I/O.
 use crate::config::CoreServices;
-use codex_core_api::StartThreadOptions;
+use crate::engine::harness::{Restore, Session};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use codex_core::config::Config;
-use codex_core_api::{CodexThread, ThreadManager};
+use codex_core_api::ThreadManager;
 use codex_features::Feature;
 use codex_history::{InitialHistory, ResponseItemEnvelope, RolloutItem};
 use codex_hooks::{
@@ -31,7 +31,7 @@ use crate::NativeResult;
 use crate::engine::state::ConversationState;
 
 const VERSION: u32 = 1;
-fn invalid() -> String {
+pub(crate) fn invalid() -> String {
     "Invalid saved Codex thread state.".to_owned()
 }
 
@@ -295,19 +295,18 @@ fn reaches_compaction_limit(config: &Config, model: &ModelInfo, current: i64) ->
             .is_some_and(|limit| current >= limit)
 }
 
-// Use the same StartThreadOptions and in-memory restore as the private engine.
 // The SDK alone decides whether a saved prefix still describes the current request.
-pub(crate) async fn open(
+pub(crate) async fn prepare(
     services: &CoreServices,
     mut config: Config,
     saved: Option<Snapshot>,
     settings: &Value,
-) -> NativeResult<(StartThreadOptions, Option<Checkpoint>)> {
-    let Some(store) = services.snapshot_store.as_deref() else {
-        return Ok((StartThreadOptions::new(config), None));
+) -> NativeResult<(Config, Option<Restore>, Option<Checkpoint>)> {
+    let Some(store) = &services.snapshot_store else {
+        return Ok((config, None, None));
     };
     if !Box::pin(allows_snapshot(&services.manager, &config)).await? {
-        return Ok((StartThreadOptions::new(config), None));
+        return Ok((config, None, None));
     }
     let name = config
         .model
@@ -340,23 +339,33 @@ pub(crate) async fn open(
     });
     // Core skips in-memory rollout persistence for ephemeral roots.
     config.ephemeral = false;
-    let mut options = StartThreadOptions::new(config);
-    let (prefix, initial_usage) = match saved {
-        None => (None, None),
+    let (restore, prefix, initial_usage) = match saved {
+        None => (None, None, None),
         Some((saved, initial)) => {
-            let (history, prefix) = saved.restore(store).await?;
-            options.initial_history = history;
-            (Some(prefix), initial)
+            let (restore, prefix) = saved.into_restore(Arc::clone(store))?;
+            (Some(restore), Some(prefix), initial)
         }
     };
     Ok((
-        options,
+        config,
+        restore,
         Some(Checkpoint {
             policy,
             prefix,
             initial_usage,
         }),
     ))
+}
+
+// The store keeps the creation metadata. The live view takes its base from the current model.
+pub(crate) fn use_current_base(initial: &mut InitialHistory) {
+    if let InitialHistory::Resumed(history) = initial {
+        for item in Arc::make_mut(&mut history.history) {
+            if let RolloutItem::SessionMeta(meta) = item {
+                meta.meta.base_instructions = None;
+            }
+        }
+    }
 }
 
 impl Checkpoint {
@@ -366,10 +375,11 @@ impl Checkpoint {
 
     pub(crate) async fn capture(
         &self,
-        thread: &CodexThread,
+        session: &Session,
         turn_id: &str,
     ) -> NativeResult<Option<String>> {
-        let native = ConversationState::capture(thread, Some(turn_id))
+        let native = session
+            .capture(Some(turn_id))
             .await
             .map_err(|_| invalid())?;
         let snapshot = Snapshot {
@@ -456,27 +466,21 @@ impl Snapshot {
         (compatible && pending.is_none()).then_some(self)
     }
 
-    async fn restore(
-        self,
-        store: &InMemoryThreadStore,
-    ) -> NativeResult<(InitialHistory, SavedPrefix)> {
+    fn into_restore(self, store: Arc<InMemoryThreadStore>) -> NativeResult<(Restore, SavedPrefix)> {
         let items = &self.native.history.items;
         let prefix = SavedPrefix {
             source: self.original,
             count: items.len(),
             fingerprint: fingerprint(items)?,
         };
-        let mut initial = self.native.restore(store).await.map_err(|_| invalid())?;
-        let InitialHistory::Resumed(history) = &mut initial else {
-            return Err(invalid());
-        };
-        // The store keeps the creation metadata. The live view takes its base from the current model.
-        for item in Arc::make_mut(&mut history.history) {
-            if let RolloutItem::SessionMeta(meta) = item {
-                meta.meta.base_instructions = None;
-            }
-        }
-        Ok((initial, prefix))
+        Ok((
+            Restore {
+                state: self.native,
+                store,
+                clear_tools: false,
+            },
+            prefix,
+        ))
     }
 
     // Hook context and MCP metadata can survive in Core but be absent from the SDK
@@ -1233,6 +1237,17 @@ mod tests {
         assert!(decode(&state).is_err());
     }
 
+    async fn restore(
+        state: Snapshot,
+        store: &Arc<InMemoryThreadStore>,
+    ) -> (InitialHistory, SavedPrefix) {
+        let (restore, prefix) = state.into_restore(Arc::clone(store)).unwrap();
+        let opening = crate::engine::harness::open(Some(restore)).await.unwrap();
+        let mut initial = opening.initial_history;
+        use_current_base(&mut initial);
+        (initial, prefix)
+    }
+
     #[tokio::test]
     async fn restore_preserves_skill_history_and_world_state() {
         let mut state = completed();
@@ -1287,13 +1302,9 @@ mod tests {
             json!("archived-cell");
         let mut settings = json!({"_thread_state": original.to_string()});
         let state = take(&mut settings).unwrap().unwrap();
-        let store = InMemoryThreadStore::default();
-        let (InitialHistory::Resumed(resumed), prefix) = state
-            .with_current_context(None)
-            .unwrap()
-            .restore(&store)
-            .await
-            .unwrap()
+        let store = Arc::new(InMemoryThreadStore::default());
+        let (InitialHistory::Resumed(resumed), prefix) =
+            restore(state.with_current_context(None).unwrap(), &store).await
         else {
             panic!("expected resumed history")
         };
@@ -1382,13 +1393,9 @@ mod tests {
         compacted.replacement_history.as_mut().unwrap().clear();
         assert!(missing.with_current_context(Some("current")).is_none());
         let state = decode(&state).unwrap().unwrap();
-        let store = InMemoryThreadStore::default();
-        let (InitialHistory::Resumed(resumed), _) = state
-            .with_current_context(Some("current"))
-            .unwrap()
-            .restore(&store)
-            .await
-            .unwrap()
+        let store = Arc::new(InMemoryThreadStore::default());
+        let (InitialHistory::Resumed(resumed), _) =
+            restore(state.with_current_context(Some("current")).unwrap(), &store).await
         else {
             panic!("expected resumed history")
         };
@@ -1411,13 +1418,9 @@ mod tests {
     async fn restore_seeds_one_header_and_preserves_order_in_a_fresh_store() {
         let state = decode(&completed()).unwrap().unwrap();
         let id = state.native.history.thread_id;
-        let store = InMemoryThreadStore::default();
-        let (InitialHistory::Resumed(resumed), _) = state
-            .with_current_context(None)
-            .unwrap()
-            .restore(&store)
-            .await
-            .unwrap()
+        let store = Arc::new(InMemoryThreadStore::default());
+        let (InitialHistory::Resumed(resumed), _) =
+            restore(state.with_current_context(None).unwrap(), &store).await
         else {
             panic!("expected a resumed thread")
         };

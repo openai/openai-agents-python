@@ -16,6 +16,7 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::engine::harness::{Delivery, EventKind};
 use crate::{NativeResult, approval_files};
 
 struct Pending {
@@ -311,7 +312,7 @@ pub(super) async fn resolve(
         hooks,
     });
     let request = WithTurnExtensionData::new(TurnInputRequest::user_input(Vec::new()), init);
-    let StartIfIdleSubmission::Started { turn_id, .. } = Box::pin(session.start_turn(request))
+    let StartIfIdleSubmission::Started { turn_id, .. } = Box::pin(session.run_turn(request))
         .await
         .map_err(|_| "Could not restore the pending Codex approval.")?
     else {
@@ -322,31 +323,27 @@ pub(super) async fn resolve(
     let mut finished = false;
     let mut result = None;
     loop {
-        let event = session
+        let Delivery { event, kind } = session
             .next_event()
             .await
             .map_err(|_| "The restored Codex turn ended unexpectedly.")?;
         if event.id != turn_id {
             continue;
         }
-        let decision = match event.msg {
-            mut review @ (EventMsg::ExecApprovalRequest(_)
-            | EventMsg::ApplyPatchApprovalRequest(_)) => checks
+        let decision = match (kind, event.msg) {
+            (EventKind::ExecApproval | EventKind::PatchApproval, mut review) => checks
                 .decision(&mut review, &turn_id)
                 .ok_or("The fresh Codex approval does not match the saved call.")?,
-            EventMsg::RequestPermissions(_)
-            | EventMsg::RequestUserInput(_)
-            | EventMsg::ElicitationRequest(_)
-            | EventMsg::DynamicToolCallRequest(_) => {
+            (EventKind::Permissions | EventKind::Interactive | EventKind::DynamicTool, _) => {
                 return Err("Codex requested another decision while restoring the call.".into());
             }
-            EventMsg::PatchApplyEnd(end)
+            (_, EventMsg::PatchApplyEnd(end))
                 if answered && patch && end.call_id == call_id && end.turn_id == turn_id =>
             {
                 finished = end.success;
                 continue;
             }
-            EventMsg::RawResponseItem(item) => {
+            (_, EventMsg::RawResponseItem(item)) => {
                 operations.observe_item(&item.item);
                 let output = match item.item {
                     ResponseItem::FunctionCallOutput {
@@ -374,13 +371,13 @@ pub(super) async fn resolve(
                 result = output.body.to_text();
                 continue;
             }
-            EventMsg::TurnComplete(_) => {
+            (EventKind::Complete, _) => {
                 if !finished {
                     return Err("Codex could not confirm that the approved call finished.".into());
                 }
                 return result.ok_or_else(|| "Codex did not complete the approved call.".into());
             }
-            EventMsg::TurnAborted(_) | EventMsg::Error(_) | EventMsg::ShutdownComplete => {
+            (EventKind::Aborted, _) | (_, EventMsg::Error(_) | EventMsg::ShutdownComplete) => {
                 if answered {
                     return Err("Codex could not confirm that the approved call finished.".into());
                 }
@@ -391,7 +388,6 @@ pub(super) async fn resolve(
             _ => continue,
         };
         session
-            .thread
             .submit(decision)
             .await
             .map_err(|_| "Could not submit the saved approval to Codex.")?;

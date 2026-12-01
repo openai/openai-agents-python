@@ -31,8 +31,10 @@ use codex_thread_store::InMemoryThreadStore;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::{Mutex, broadcast};
 
 use super::callbacks::Callbacks;
+pub(crate) use super::callbacks::EventKind;
 use super::children::Children;
 use super::events::{RunFailure, TurnEvents};
 use super::{Input, state::ConversationState};
@@ -50,12 +52,12 @@ struct OpenParams {
     guardian: bool,
     subagents: Option<bool>,
     workspace: Option<PathBuf>,
-    sandbox: Option<Sandbox>,
+    sandbox: Option<SandboxParams>,
     state: Option<ConversationState>,
 }
 
 #[derive(Deserialize)]
-struct Sandbox {
+struct SandboxParams {
     id: String,
     url: String,
     cwd: Value,
@@ -63,7 +65,7 @@ struct Sandbox {
     token: String,
 }
 
-impl Sandbox {
+impl SandboxParams {
     async fn connect(
         self,
         config: &Config,
@@ -78,61 +80,28 @@ impl Sandbox {
             },
             Default::default(),
         )?;
-        let cwd = if let Some(original) = self.original_cwd {
+        let sandbox = crate::sandbox::Sandbox {
+            manager: &manager,
+            id: &self.id,
+        };
+        let selection = if let Some(original) = self.original_cwd {
             let anchored = crate::config::remote_cwd_path(&self.cwd).map_err(anyhow::Error::msg)?;
-            crate::config::resolve_remote_environment(&manager, &self.id, &anchored, &original)
+            sandbox
+                .connect(
+                    async |env| crate::sandbox::requested_cwd(env, &anchored, &original).await,
+                    None,
+                )
                 .await
-                .map_err(anyhow::Error::msg)?
         } else {
             // The original protocol sends a PathUri without a separate host path.
             let requested: PathUri = serde_json::from_value(self.cwd)?;
-            ready_remote(&manager, &self.id).await?;
-            let environment = manager
-                .get_environment(&self.id)
-                .context("missing sandbox")?;
-            remote_directory(environment.get_filesystem().as_ref(), &requested).await?
-        };
-        let selection = TurnEnvironmentRequest {
-            environment_id: self.id,
-            workspace_roots: vec![cwd.clone()],
-            cwd,
-            config: EnvironmentConfigState::FromThread,
-        };
+            sandbox
+                .connect(async move |_| Ok((requested, Vec::new())), None)
+                .await
+        }
+        .map_err(anyhow::Error::msg)?;
         Ok((manager, selection))
     }
-}
-
-pub(crate) async fn ready_remote(manager: &EnvironmentManager, id: &str) -> Result<()> {
-    let environment = manager
-        .get_environment(id)
-        .filter(|environment| environment.is_remote())
-        .context("missing sandbox")?;
-    environment
-        .wait_until_ready()
-        .await
-        .context("connect to sandbox")?;
-    Ok(())
-}
-
-pub(crate) async fn remote_directory(
-    fs: &dyn codex_exec_server::ExecutorFileSystem,
-    path: &PathUri,
-) -> Result<PathUri> {
-    let cwd = fs
-        .canonicalize(path, None)
-        .await
-        .context("resolve sandbox cwd")?;
-    ensure!(
-        cwd.infer_path_convention() == path.infer_path_convention(),
-        "sandbox cwd changed path convention"
-    );
-    ensure!(
-        fs.get_metadata(&cwd, Default::default(), None)
-            .await?
-            .is_directory,
-        "sandbox cwd must be a directory"
-    );
-    Ok(cwd)
 }
 
 pub(crate) struct Session {
@@ -141,38 +110,117 @@ pub(crate) struct Session {
     pub(crate) model: String,
     pub(crate) manager: Arc<ThreadManager>,
     _scratch: Option<tempfile::TempDir>,
+    turn: std::sync::Mutex<Turn>,
+    reader: Mutex<Reader>,
 }
 
-impl Session {
+pub(crate) struct Restore {
+    pub(crate) state: ConversationState,
+    pub(crate) store: Arc<InMemoryThreadStore>,
+    pub(crate) clear_tools: bool,
+}
+
+pub(crate) struct Opening {
+    pub(crate) initial_history: InitialHistory,
+}
+
+pub(crate) struct Open {
+    pub(crate) manager: Arc<ThreadManager>,
+    pub(crate) config: Config,
+    pub(crate) environments: Option<Vec<TurnEnvironmentRequest>>,
+    pub(crate) dynamic_tools: Vec<DynamicToolSpec>,
+    pub(crate) scratch: Option<tempfile::TempDir>,
+}
+
+// Restore before connecting to an executor. An invalid saved conversation must
+// fail at the original boundary, before startup has any external side effects.
+pub(crate) async fn open(restore: Option<Restore>) -> Result<Opening> {
+    let initial_history = match restore {
+        Some(Restore {
+            state,
+            store,
+            clear_tools: true,
+        }) => state.restore_with_tool_reset(&store, true).await?,
+        Some(Restore { state, store, .. }) => state.restore(&store).await?,
+        None => InitialHistory::New,
+    };
+    Ok(Opening { initial_history })
+}
+
+impl Opening {
     pub(crate) async fn start(
-        manager: Arc<ThreadManager>,
-        options: StartThreadOptions,
-        scratch: Option<tempfile::TempDir>,
-    ) -> CodexResult<Self> {
+        self,
+        request: Open,
+        configure: impl FnOnce(&mut StartThreadOptions) -> Result<()>,
+    ) -> Result<Session> {
+        let mut options = StartThreadOptions::new(request.config);
+        options.initial_history = self.initial_history;
+        options.environments = request.environments;
+        options.dynamic_tools = request.dynamic_tools;
+        configure(&mut options)?;
+        let manager = request.manager;
         let session = Box::pin(manager.start_thread(options)).await?;
-        Ok(Self {
+        let reader = Mutex::new(Reader {
+            created: manager.subscribe_thread_created(),
+            children: Children::new(manager.clone(), session.thread_id),
+            refresh: true,
+        });
+        Ok(Session {
+            turn: std::sync::Mutex::new(Turn::default()),
+            reader,
             thread: session.thread,
             thread_id: session.thread_id,
             model: session.session_configured.model,
             manager,
-            _scratch: scratch,
+            _scratch: request.scratch,
         })
     }
+}
 
-    pub(crate) async fn start_turn(
-        &self,
-        request: WithTurnExtensionData<TurnInputRequest>,
-    ) -> CodexResult<StartIfIdleSubmission> {
-        Box::pin(self.thread.start_turn_if_idle(request)).await
+impl Session {
+    pub(crate) async fn capture(&self, turn_id: Option<&str>) -> Result<ConversationState> {
+        if let Some(id) = turn_id {
+            let turn = self.turn.lock().unwrap();
+            ensure!(
+                turn.completed && turn.id.as_deref() == Some(id),
+                "missing matching completed turn"
+            );
+        }
+        ConversationState::capture(&self.thread, turn_id).await
     }
 
-    pub(crate) async fn next_event(&self) -> CodexResult<Event> {
-        self.thread.next_event().await
+    pub(crate) async fn run_turn(
+        &self,
+        request: WithTurnExtensionData<TurnInputRequest>,
+    ) -> Result<StartIfIdleSubmission> {
+        let submission = Box::pin(self.thread.start_turn_if_idle(request)).await?;
+        if let StartIfIdleSubmission::Started { turn_id, .. } = &submission {
+            let mut turn = self.turn.lock().unwrap();
+            turn.begin(turn_id);
+        }
+        Ok(submission)
+    }
+
+    // Control must stay available while the single reader is blocked on Core.
+    pub(crate) async fn submit(&self, op: Op) -> Result<()> {
+        if matches!(op, Op::Interrupt) {
+            self.turn.lock().unwrap().stopping = true;
+            self.thread.submit(op).await?;
+            return Ok(());
+        }
+        let target = self.turn.lock().unwrap().callbacks.native_reply(&op)?;
+        target.respond_native(op).await
+    }
+
+    pub(crate) async fn next_event(&self) -> Result<Delivery> {
+        self.drive(&mut Output::Raw)
+            .await?
+            .context("missing root event")
     }
 
     pub async fn prepare(&self) -> Result<Value> {
         self.thread.checkpoint_preparation().await?;
-        Ok(json!(ConversationState::capture(&self.thread, None).await?))
+        Ok(json!(self.capture(None).await?))
     }
 
     pub(crate) async fn close(&self) -> CodexResult<()> {
@@ -190,7 +238,7 @@ impl Session {
     }
 }
 
-pub(super) async fn open(
+pub(super) async fn open_private(
     params: Value,
     paths: &Arg0DispatchPaths,
     env: &super::Environment,
@@ -222,13 +270,13 @@ pub(super) async fn open(
         }
     };
     let store = Arc::new(InMemoryThreadStore::default());
-    let initial_history = match params.state {
-        Some(state) => state
-            .restore_with_tool_reset(&store, params.dynamic_tools.is_empty())
-            .await
-            .map_err(|e| RunFailure::new("invalid_state", format!("{e:#}")))?,
-        None => InitialHistory::New,
-    };
+    let opening = open(params.state.map(|state| Restore {
+        state,
+        store: store.clone(),
+        clear_tools: params.dynamic_tools.is_empty(),
+    }))
+    .await
+    .map_err(|e| RunFailure::new("invalid_state", format!("{e:#}")))?;
 
     let search = if params.web_search {
         "live"
@@ -386,18 +434,26 @@ pub(super) async fn open(
     let tool_policy = selection
         .is_none()
         .then(|| conversation_tools(&config, &params.dynamic_tools));
-    let mut options = StartThreadOptions::new(config);
-    if let Some(policy) = tool_policy {
-        options.thread_extension_init.insert(policy);
-    }
-    options.environments = Some(selection.into_iter().collect());
-    options.thread_source = Some(ThreadSource::User);
-    options.dynamic_tools = params.dynamic_tools;
-    options.initial_history = initial_history;
     // After startup begins, keep ownership of its result. The outer request
     // loop closes any resulting thread before acknowledging shutdown.
     ensure!(!input.is_closed(), "engine closed before thread startup");
-    Session::start(manager, options, Some(scratch))
+    opening
+        .start(
+            Open {
+                manager,
+                config,
+                environments: Some(selection.into_iter().collect()),
+                dynamic_tools: params.dynamic_tools,
+                scratch: Some(scratch),
+            },
+            |options| {
+                if let Some(policy) = tool_policy {
+                    options.thread_extension_init.insert(policy);
+                }
+                options.thread_source = Some(ThreadSource::User);
+                Ok(())
+            },
+        )
         .await
         .context("start Codex thread")
 }
@@ -502,15 +558,225 @@ async fn thread_manager(
     }))
 }
 
-pub(super) async fn run_turn(
+#[derive(Default)]
+struct Turn {
+    id: Option<String>,
+    stopping: bool,
+    completed: bool,
+    callbacks: Callbacks,
+}
+
+impl Turn {
+    fn begin(&mut self, id: &str) {
+        if self.id.as_deref() != Some(id) {
+            *self = Self {
+                id: Some(id.to_owned()),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn observe_terminal(&mut self, msg: &EventMsg) -> bool {
+        let id = match msg {
+            EventMsg::TurnComplete(end) if end.error.is_none() => &end.turn_id,
+            EventMsg::TurnAborted(end)
+                if end.reason == TurnAbortReason::Interrupted && end.error.is_none() =>
+            {
+                let Some(id) = &end.turn_id else { return false };
+                id
+            }
+            _ => return false,
+        };
+        if self.id.as_ref() != Some(id) {
+            return false;
+        }
+        self.completed = true;
+        true
+    }
+}
+
+pub(crate) struct Delivery {
+    pub(crate) event: Event,
+    pub(crate) kind: EventKind,
+}
+
+struct Reader {
+    created: broadcast::Receiver<ThreadId>,
+    children: Children,
+    refresh: bool,
+}
+
+enum Output<'a> {
+    Raw,
+    Protocol {
+        request_id: &'a RequestId,
+        input: &'a mut Input,
+        events: TurnEvents,
+        completed: Option<Value>,
+    },
+}
+
+impl Output<'_> {
+    async fn next_line(&mut self) -> Result<String> {
+        match self {
+            Self::Raw => futures::future::pending().await,
+            Self::Protocol { input, .. } => input
+                .next_line()
+                .await?
+                .context("client disconnected during turn"),
+        }
+    }
+}
+
+impl Session {
+    // The protocol drives this loop to settlement. A raw consumer returns at
+    // the first root event and resumes at precisely the same point on demand.
+    async fn drive(&self, output: &mut Output<'_>) -> Result<Option<Delivery>> {
+        let mut reader = self.reader.lock().await;
+        let reader = &mut *reader;
+        let protocol = matches!(output, Output::Protocol { .. });
+        loop {
+            let (stopping, settling) = {
+                let turn = self.turn.lock().unwrap();
+                (turn.stopping, turn.completed)
+            };
+            if protocol && reader.refresh {
+                reader.children.refresh(stopping).await?;
+                reader.refresh = false;
+            }
+            let (id, source, event) = tokio::select! {
+                _ = reader.created.recv(), if protocol => {
+                    reader.refresh = true;
+                    continue;
+                }
+                event = self.thread.next_event(), if !protocol || !settling =>
+                    (self.thread_id, self.thread.clone(), event?),
+                child = reader.children.next(settling), if protocol => {
+                    match child {
+                        Some(event) => event,
+                        None if !reader.created.is_empty() => continue,
+                        None => return Ok(None),
+                    }
+                }
+                line = output.next_line() => {
+                    let Output::Protocol { request_id, events, .. } = output else { unreachable!() };
+                    match serde_json::from_str(&line?)? {
+                        JSONRPCMessage::Notification(n) if n.method == "interrupt" => {
+                            if !stopping && n.params.unwrap_or_default()["request_id"] == json!(request_id) {
+                                self.submit(Op::Interrupt).await?;
+                                reader.refresh = true;
+                            }
+                        }
+                        JSONRPCMessage::Response(reply) => {
+                            if !stopping {
+                                let pending = self.turn.lock().unwrap().callbacks.protocol_reply(reply.id);
+                                if let Some(pending) = pending {
+                                    pending.respond(reply.result, events).await?;
+                                }
+                            }
+                        }
+                        _ => bail!("unexpected message during turn"),
+                    }
+                    continue;
+                }
+            };
+            let root = id == self.thread_id;
+            let wire = match &*output {
+                Output::Raw => None,
+                Output::Protocol {
+                    request_id, events, ..
+                } => {
+                    let live = match &event.msg {
+                        EventMsg::DynamicToolCallRequest(e) => Some(&e.turn_id),
+                        EventMsg::ExecApprovalRequest(e) => Some(&e.turn_id),
+                        EventMsg::ApplyPatchApprovalRequest(e) => Some(&e.turn_id),
+                        EventMsg::RequestPermissions(e) => Some(&e.turn_id),
+                        _ => None,
+                    };
+                    let live = if let Some(turn) = live {
+                        !stopping && source.current_turn_id().await.as_ref() == Some(turn)
+                    } else {
+                        false
+                    };
+                    Some((*request_id, events, live))
+                }
+            };
+            let (kind, terminal) = {
+                let mut turn = self.turn.lock().unwrap();
+                let kind = turn
+                    .callbacks
+                    .dispatch(&event.msg, id, &source, root, wire)?;
+                let terminal = root && turn.observe_terminal(&event.msg);
+                if terminal {
+                    reader.refresh = true;
+                }
+                (kind, terminal)
+            };
+            // Never await between receiving an SDK event and handing it back.
+            // Its lease owns child shutdown and its caller handles approvals.
+            let Output::Protocol {
+                events, completed, ..
+            } = output
+            else {
+                return Ok(Some(Delivery { event, kind }));
+            };
+            if matches!(
+                kind,
+                EventKind::DynamicTool
+                    | EventKind::ExecApproval
+                    | EventKind::PatchApproval
+                    | EventKind::Permissions
+            ) {
+                continue;
+            }
+            match event.msg {
+                EventMsg::RequestUserInput(_) | EventMsg::ElicitationRequest(_) => {
+                    return Err(RunFailure::new(
+                        "input_required",
+                        "turn requires interactive input",
+                    )
+                    .into());
+                }
+                EventMsg::TurnStarted(_) if !root && stopping => {
+                    source.submit(Op::Interrupt).await?;
+                }
+                EventMsg::TurnComplete(event) if root => {
+                    if let Some(error) = event.error {
+                        return Err(RunFailure::from(error).into());
+                    }
+                    ensure!(
+                        events.turn_id.as_ref() == Some(&event.turn_id) && terminal,
+                        "unexpected completed turn"
+                    );
+                    *completed = Some(json!({"final_output": event.last_agent_message}));
+                }
+                EventMsg::Error(error) if root => return Err(RunFailure::from(error).into()),
+                EventMsg::TurnAborted(event) if root => {
+                    if stopping
+                        && event.reason == TurnAbortReason::Interrupted
+                        && event.error.is_none()
+                    {
+                        ensure!(terminal, "unexpected interrupted turn");
+                        *completed = Some(json!({"interrupted": true}));
+                        continue;
+                    }
+                    let error = event.error.map(RunFailure::from).unwrap_or_else(|| {
+                        RunFailure::new("turn_aborted", format!("turn aborted: {:?}", event.reason))
+                    });
+                    return Err(error.into());
+                }
+                msg => events.publish(msg, &id.to_string(), root)?,
+            }
+        }
+    }
+}
+
+pub(super) async fn run_private(
     session: &Session,
     request_id: &RequestId,
     params: Value,
     input: &mut Input,
 ) -> Result<Value> {
-    let thread = &session.thread;
-    let mut created = session.manager.subscribe_thread_created();
-    let mut children = Children::new(&session.manager, session.thread_id).await?;
     let text = params["text"]
         .as_str()
         .filter(|text| !text.trim().is_empty())
@@ -520,103 +786,27 @@ pub(super) async fn run_turn(
         text,
         text_elements: Vec::new(),
     }]);
-    let submission = session.start_turn(request.into()).await?;
-    let turn_id = match submission {
+    let turn_id = match session.run_turn(request.into()).await? {
         StartIfIdleSubmission::Started { turn_id, .. } => turn_id,
         StartIfIdleSubmission::NotSubmitted { reason } => bail!("turn rejected: {reason:?}"),
     };
-
-    let mut events = TurnEvents::default();
-    let mut callbacks = Callbacks::new(request_id);
-    let mut completed = None;
-    let mut stopping = false;
-    loop {
-        let (id, source, msg) = tokio::select! {
-            _ = created.recv() => {
-                children.refresh(stopping).await?;
-                continue;
-            }
-            event = session.next_event(), if completed.is_none() => (session.thread_id, thread.clone(), event?.msg),
-            child = children.next(completed.is_some()) => {
-                match child {
-                    Some(event) => event,
-                    None if !created.is_empty() => continue,
-                    None => break,
-                }
-            }
-            line = input.next_line() => {
-                let line = line?.context("client disconnected during turn")?;
-                match serde_json::from_str(&line)? {
-                    JSONRPCMessage::Notification(n) if n.method == "interrupt" => {
-                        if !stopping && n.params.unwrap_or_default()["request_id"] == json!(request_id) {
-                            stopping = true;
-                            thread.submit(Op::Interrupt).await?;
-                            children.refresh(true).await?;
-                        }
-                    }
-                    JSONRPCMessage::Response(reply) => {
-                        if !stopping {
-                            callbacks.respond(reply.id, reply.result, &events).await?;
-                        }
-                    }
-                    _ => bail!("unexpected message during turn"),
-                }
-                continue;
-            }
-        };
-        let root = id == session.thread_id;
-        if callbacks
-            .handle(&msg, id, &source, root.then_some(&events), stopping)
-            .await?
-        {
-            continue;
-        }
-        match msg {
-            EventMsg::RequestUserInput(_) | EventMsg::ElicitationRequest(_) => {
-                return Err(
-                    RunFailure::new("input_required", "turn requires interactive input").into(),
-                );
-            }
-            EventMsg::TurnStarted(_) if !root && stopping => {
-                source.submit(Op::Interrupt).await?;
-            }
-            EventMsg::TurnComplete(event) if root => {
-                if let Some(error) = event.error {
-                    return Err(RunFailure::from(error).into());
-                }
-                ensure!(
-                    events.turn_id.as_ref() == Some(&event.turn_id) && event.turn_id == turn_id,
-                    "unexpected completed turn"
-                );
-                completed = Some(json!({"final_output": event.last_agent_message}));
-                children.refresh(stopping).await?;
-            }
-            EventMsg::Error(error) if root => return Err(RunFailure::from(error).into()),
-            EventMsg::TurnAborted(event) if root => {
-                if stopping && event.reason == TurnAbortReason::Interrupted && event.error.is_none()
-                {
-                    ensure!(
-                        event.turn_id.as_ref() == Some(&turn_id),
-                        "unexpected interrupted turn"
-                    );
-                    completed = Some(json!({"interrupted": true}));
-                    children.refresh(true).await?;
-                    continue;
-                }
-                let error = event.error.map(RunFailure::from).unwrap_or_else(|| {
-                    RunFailure::new("turn_aborted", format!("turn aborted: {:?}", event.reason))
-                });
-                return Err(error.into());
-            }
-            msg => events.publish(msg, &id.to_string(), root)?,
-        }
-    }
-    let state = ConversationState::capture(thread, Some(&turn_id)).await?;
+    let mut output = Output::Protocol {
+        request_id,
+        input,
+        events: TurnEvents::default(),
+        completed: None,
+    };
+    session.drive(&mut output).await?;
+    let Output::Protocol { completed, .. } = output else {
+        unreachable!()
+    };
+    let state = session.capture(Some(&turn_id)).await?;
     let mut result = completed.context("missing terminal event")?;
     result["turn_id"] = json!(turn_id);
     result["thread_usage"] = json!(state.thread_usage());
     result["model_context_window"] = json!(
-        thread
+        session
+            .thread
             .token_usage_info()
             .await
             .and_then(|info| info.model_context_window)
@@ -663,19 +853,22 @@ mod tests {
             },
         )
         .await?;
-        let mut options = StartThreadOptions::new(config.clone());
-        options.environments = Some(vec![]);
-        let first = Session::start(manager.clone(), options, None).await?;
-        let mut options = StartThreadOptions::new(config);
-        options.environments = Some(vec![]);
-        let second = Session::start(manager.clone(), options, None).await?;
+        let request = || Open {
+            manager: manager.clone(),
+            config: config.clone(),
+            environments: Some(vec![]),
+            dynamic_tools: vec![],
+            scratch: None,
+        };
+        let first = open(None).await?.start(request(), |_| Ok(())).await?;
+        let second = open(None).await?.start(request(), |_| Ok(())).await?;
 
         // This local catalog request queues a real event without a model call.
         let id = second
             .thread
             .submit(Op::RealtimeConversationListVoices)
             .await?;
-        let mut children = Children::new(&manager, first.thread_id).await?;
+        let mut children = Children::new(manager.clone(), first.thread_id);
         children.refresh(true).await?;
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while second.thread.queued_event_count() == 0 {
@@ -683,7 +876,7 @@ mod tests {
             }
             assert!(children.next(true).await.is_none());
             loop {
-                let event = second.next_event().await?;
+                let event = second.next_event().await?.event;
                 if event.id == id {
                     assert!(matches!(
                         event.msg,

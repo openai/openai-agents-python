@@ -840,6 +840,8 @@ async def test_restored_sdk_tool_keeps_prepared_arguments_and_output(
     tmp_path, monkeypatch, model_endpoint, session_ids
 ):
     from agents import ToolExecutionConfig
+    from agents.models import _codex_session
+    from agents.models._codex_session.testing import mock_responses
 
     from .test_codex_mutable_tool_hooks import codex_fixture, final_message
 
@@ -903,11 +905,23 @@ async def test_restored_sdk_tool_keeps_prepared_arguments_and_output(
         )
     assert result.final_output == "done" and effects == ["reviewed"]
     assert len(requests) == 3 and session_ids[0] and len(set(session_ids)) == 1
-    calls = [x for x in requests[-1]["input"] if x.get("call_id") == "record_1"]
-    assert len(calls) == 2
-    assert json.loads(calls[0]["arguments"]) == {"value": "reviewed"}
-    assert calls[1]["output"] == "published"
     assert "private result" not in store.records[session.session_id]
+
+    # Continue the Runner checkpoint in a fresh private session after both providers close.
+    _, saved = saved_thread_state(store.checkpoint(session.session_id)["revision"])
+    state = _codex_session.ConversationState.from_json(saved.snapshot)
+    private = _codex_session.Agent(model=requests[0]["model"])
+    with mock_responses(tmp_path) as model:
+        model.reply("continued")
+        resumed = await private.run("continue", workspace=tmp_path, state=state)
+    assert resumed.final_output == "continued" and resumed.state.thread_id == state.thread_id
+    assert effects == ["reviewed"] and len(model.requests) == 1
+
+    for request in (requests[-1], model.requests[0]):
+        calls = [x for x in request["input"] if x.get("call_id") == "record_1"]
+        assert len(calls) == 2
+        assert json.loads(calls[0]["arguments"]) == {"value": "reviewed"}
+        assert calls[1]["output"] == "published"
 
 
 _PNG = (

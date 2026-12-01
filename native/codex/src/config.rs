@@ -29,8 +29,12 @@ use codex_protocol::permissions::{
     FileSystemSandboxPolicyContext, compatibility_sandbox_policy_for_permission_profile,
 };
 use codex_protocol::protocol::{SandboxPolicy, TurnEnvironmentRequest};
-use codex_utils_path_uri::{LegacyAppPathString, PathConvention, PathUri, Platform};
+use codex_utils_path_uri::{LegacyAppPathString, PathConvention, PathUri};
 use serde_json::{Value, json};
+
+use crate::sandbox::{Sandbox, requested_cwd};
+#[cfg(test)]
+use crate::sandbox::{resolve_remote_cwd, set_remote_cwd};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -1003,14 +1007,16 @@ pub async fn thread_environments(
         .map(Path::new)
         .unwrap_or(&services.requested_cwd);
     for request in &mut requests {
-        let cwd = resolve_remote_environment(
-            &environments,
-            &request.environment_id,
-            &services.requested_cwd,
-            original,
-        )
-        .await?;
-        set_remote_cwd(request, cwd);
+        let sandbox = Sandbox {
+            manager: &environments,
+            id: &request.environment_id,
+        };
+        *request = sandbox
+            .connect(
+                async |env| requested_cwd(env, &services.requested_cwd, original).await,
+                Some(request),
+            )
+            .await?;
         if services.config_scratch.is_none() {
             break;
         }
@@ -1031,42 +1037,10 @@ pub(crate) fn remote_cwd_path(value: &Value) -> Result<PathBuf> {
     }
 }
 
-/// Resolve the selected directory on its owner, before normalizing any parents.
-pub(crate) async fn resolve_remote_environment(
-    environments: &EnvironmentManager,
-    environment_id: &str,
-    anchored: &Path,
-    original: &Path,
-) -> Result<PathUri> {
-    let remote = environments
-        .get_environment(environment_id)
-        .filter(|env| env.is_remote())
-        .ok_or("Missing remote Codex environment.")?;
-    crate::engine::harness::ready_remote(environments, environment_id)
-        .await
-        .map_err(|_| "Unable to connect to the configured Codex environment.")?;
-    let info = remote.info().await.map_err(|_| INVALID_REMOTE_CWD)?;
-    let convention = Platform::from_platform_os(info.platform_os.as_deref())
-        .path_convention()
-        .unwrap_or_else(PathConvention::native);
-    let parts = remote_cwd_parts(convention, anchored, original)?;
-    resolve_remote_cwd(remote.get_filesystem().as_ref(), parts).await
-}
-
-const INVALID_REMOTE_CWD: &str =
+pub(crate) const INVALID_REMOTE_CWD: &str =
     "Codex cwd must name an existing directory on the remote executor.";
 
-async fn remote_directory(
-    fs: &dyn codex_exec_server::ExecutorFileSystem,
-    path: &PathUri,
-) -> Result<PathUri> {
-    crate::engine::harness::remote_directory(fs, path)
-        .await
-        .map_err(|_| INVALID_REMOTE_CWD.to_owned())
-}
-
-// Stop before the first parent so the executor can resolve any symlink first.
-fn remote_cwd_parts<'a>(
+pub(crate) fn remote_cwd_parts<'a>(
     executor: PathConvention,
     anchored: &'a Path,
     original: &'a Path,
@@ -1136,7 +1110,7 @@ fn foreign_cwd_uri(convention: PathConvention, text: &str) -> Result<PathUri> {
     encode(&format!("/{}", components.join("/")))
 }
 
-fn remote_cwd_component(path: PathUri, part: &OsStr) -> Result<PathUri> {
+pub(crate) fn remote_cwd_component(path: PathUri, part: &OsStr) -> Result<PathUri> {
     let convention = path.infer_path_convention().ok_or(INVALID_REMOTE_CWD)?;
     if part.as_encoded_bytes().contains(&0)
         || (convention == PathConvention::Windows && part.as_encoded_bytes().contains(&b':'))
@@ -1217,31 +1191,6 @@ fn opaque_posix_component(path: &PathUri, part: &str) -> Result<PathUri> {
         bytes.extend_from_slice(part.as_bytes());
     }
     encode(&bytes)
-}
-
-async fn resolve_remote_cwd(
-    fs: &dyn codex_exec_server::ExecutorFileSystem,
-    (mut path, parts): (PathUri, Vec<&OsStr>),
-) -> Result<PathUri> {
-    for part in parts {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        if part == ".." {
-            path = remote_directory(fs, &path).await?;
-        }
-        path = remote_cwd_component(path, part)?;
-    }
-    remote_directory(fs, &path).await
-}
-
-fn set_remote_cwd(request: &mut TurnEnvironmentRequest, cwd: PathUri) {
-    for root in &mut request.workspace_roots {
-        if *root == request.cwd {
-            *root = cwd.clone();
-        }
-    }
-    request.cwd = cwd;
 }
 
 pub async fn services_for_tools(

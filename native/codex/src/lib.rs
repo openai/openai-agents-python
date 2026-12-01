@@ -8,6 +8,7 @@ mod mcp_results;
 mod native_approval;
 mod nested;
 mod operation_tracing;
+mod sandbox;
 mod state;
 mod tool_hooks;
 
@@ -23,7 +24,7 @@ use codex_protocol::dynamic_tools::normalize_dynamic_tool_specs;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::{EventMsg, Op, TurnEnvironmentSelection};
 use codex_protocol::user_input::UserInput;
-use engine::harness::Session;
+use engine::harness::{self, Delivery, EventKind, Open, Session};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, join_all};
 use pyo3::exceptions::PyRuntimeError;
@@ -318,42 +319,60 @@ async fn start_thread(
     let dynamic_tools = normalize_dynamic_tool_specs(values)
         .map_err(|_| "Invalid Codex dynamic tools.".to_owned())?;
     let services = config::services_for_tools(services, &config, &dynamic_tools).await?;
-    let (mut options, checkpoint) = state::open(&services, config, snapshot, settings).await?;
-    if let Some(key) = settings
-        .get("prompt_cache_key")
-        .and_then(serde_json::Value::as_str)
-    {
-        options.prompt_cache_key = codex_core_api::PromptCacheKey::Custom(key.to_owned());
-    }
+    let (config, restore, checkpoint) =
+        state::prepare(&services, config, snapshot, settings).await?;
+    let opening = harness::open(restore).await.map_err(|_| state::invalid())?;
     // Dropping a pending lookup is safe. Once the root starts, the actor owns
     // its result until the lease has been handed off or closed.
     let mut closing = request.closing.clone();
-    options.environments = tokio::select! {
+    let environments = tokio::select! {
         biased;
         _ = closing.wait_for(|closed| *closed) => return Err("The Codex provider is closed.".into()),
         _ = request.reply.closed() => return Err("The Codex startup was cancelled.".into()),
-        result = config::thread_environments(&services, &options.config, settings) => result?,
+        result = config::thread_environments(&services, &config, settings) => result?,
     };
-    options.dynamic_tools = dynamic_tools;
-    let mcp_results = if request.mcp_tools.is_empty() {
-        None
+    let (selection, mcp_results) = if request.mcp_tools.is_empty() {
+        (None, None)
     } else {
         mcp_results::check_recording()?;
         let (requests, receiver) = mpsc::unbounded_channel();
-        options
-            .thread_extension_init
-            .insert(mcp_results::Selection {
+        (
+            Some(mcp_results::Selection {
                 tools: request.mcp_tools.clone(),
                 requests,
-            });
-        Some(tokio::sync::Mutex::new(receiver))
+            }),
+            Some(tokio::sync::Mutex::new(receiver)),
+        )
     };
-    if request.cancelled() {
-        return Err("The Codex startup was cancelled.".into());
-    }
-    let created = Box::pin(Session::start(services.manager.clone(), options, None))
-        .await
-        .map_err(|_| "Unable to start the Codex thread.".to_owned())?;
+    let mut startup_error = "Unable to start the Codex thread.";
+    let created = Box::pin(opening.start(
+        Open {
+            manager: services.manager.clone(),
+            config,
+            environments,
+            dynamic_tools,
+            scratch: None,
+        },
+        |options| {
+            state::use_current_base(&mut options.initial_history);
+            if let Some(key) = settings
+                .get("prompt_cache_key")
+                .and_then(serde_json::Value::as_str)
+            {
+                options.prompt_cache_key = codex_core_api::PromptCacheKey::Custom(key.to_owned());
+            }
+            if let Some(selection) = selection {
+                options.thread_extension_init.insert(selection);
+            }
+            if request.cancelled() {
+                startup_error = "The Codex startup was cancelled.";
+                anyhow::bail!(startup_error);
+            }
+            Ok(())
+        },
+    ))
+    .await
+    .map_err(|_| startup_error.to_owned())?;
     let operations = services.operations.root(created.thread_id.to_string());
     if mcp_results.is_some() && settings["sdk_tool_hooks"]["prepare_tool_output"] == true {
         services
@@ -702,7 +721,7 @@ impl Thread {
                 } else {
                     WithTurnExtensionData::from(request)
                 };
-                match Box::pin(lease.session.start_turn(request))
+                match Box::pin(lease.session.run_turn(request))
                     .await
                     .map_err(|_| "Unable to start the Codex turn.".to_owned())?
                 {
@@ -736,7 +755,7 @@ impl Thread {
                 return Ok(None);
             };
             let saved = checkpoint
-                .capture(&lease.session.thread, &turn_id)
+                .capture(&lease.session, &turn_id)
                 .await
                 .map_err(py_error)?;
             lease.ensure_open().map_err(py_error)?;
@@ -749,7 +768,7 @@ impl Thread {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             lease.ensure_open().map_err(py_error)?;
             let next = lease.session.next_event();
-            let mut event = if let Some(requests) = &lease.mcp_results {
+            let Delivery { mut event, kind } = if let Some(requests) = &lease.mcp_results {
                 let mut receiver = requests.lock().await;
                 tokio::select! {
                     Some(request) = receiver.recv() => {
@@ -766,8 +785,8 @@ impl Thread {
             if let Some(checkpoint) = &lease.checkpoint {
                 checkpoint.adjust_usage(&mut event.msg, &lease.observed_usage);
             }
-            match &event.msg {
-                EventMsg::ExecApprovalRequest(_) | EventMsg::ApplyPatchApprovalRequest(_) => {
+            match kind {
+                EventKind::ExecApproval | EventKind::PatchApproval => {
                     let (preconditions, input_hash) = native_approval::checkpoint(&lease.session.thread, &mut event)
                         .await.ok_or_else(|| py_error(
                             "Cannot save this Codex approval. Use session=ResumableSession with a supported local command or file edit."
@@ -780,15 +799,16 @@ impl Thread {
                         .to_string(),
                     );
                 }
-                EventMsg::RequestPermissions(_)
-                | EventMsg::RequestUserInput(_)
-                | EventMsg::ElicitationRequest(_) => {
+                EventKind::Permissions | EventKind::Interactive => {
                     return Err(py_error(
                         "Codex requested an unsupported kind of interactive approval.",
                     ));
                 }
-                EventMsg::RawResponseItem(raw) => lease.operations.observe_item(&raw.item),
-                _ => {}
+                _ => {
+                    if let EventMsg::RawResponseItem(raw) = &event.msg {
+                        lease.operations.observe_item(&raw.item);
+                    }
+                }
             }
             encode(
                 serde_json::to_string(&event)
@@ -826,13 +846,11 @@ impl Thread {
             lease.ensure_open().map_err(py_error)?;
             lease
                 .session
-                .thread
                 .submit(Op::DynamicToolResponse {
                     id: call_id,
                     response,
                 })
                 .await
-                .map(|_| ())
                 .map_err(|_| py_error("Unable to return the Codex tool result."))
         })
     }
@@ -873,10 +891,8 @@ impl Thread {
                 lease.ensure_open()?;
                 lease
                     .session
-                    .thread
                     .submit(Op::Interrupt)
                     .await
-                    .map(|_| ())
                     .map_err(|_| "Unable to interrupt the Codex turn.".to_owned())
             }
             .await;

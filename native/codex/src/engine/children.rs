@@ -2,27 +2,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use codex_core_api::{CodexThread, EventMsg, Op, ThreadManager};
+use codex_core_api::{CodexThread, Op, ThreadManager};
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::Event;
 use futures::stream::{FuturesUnordered, StreamExt};
 
 // Only public threads are returned by the manager. Guardian owns its private
 // reviewer's event reader.
-pub struct Children<'a> {
-    manager: &'a ThreadManager,
+pub struct Children {
+    manager: Arc<ThreadManager>,
     root: ThreadId,
     threads: Vec<(ThreadId, Arc<CodexThread>)>,
 }
 
-impl<'a> Children<'a> {
-    pub async fn new(manager: &'a ThreadManager, root: ThreadId) -> Result<Self> {
-        let mut children = Self {
+impl Children {
+    pub fn new(manager: Arc<ThreadManager>, root: ThreadId) -> Self {
+        Self {
             manager,
             root,
             threads: Vec::new(),
-        };
-        children.refresh(false).await?;
-        Ok(children)
+        }
     }
 
     pub async fn refresh(&mut self, interrupt: bool) -> Result<()> {
@@ -46,7 +45,7 @@ impl<'a> Children<'a> {
         Ok(())
     }
 
-    pub async fn next(&mut self, settling: bool) -> Option<(ThreadId, Arc<CodexThread>, EventMsg)> {
+    pub async fn next(&mut self, settling: bool) -> Option<(ThreadId, Arc<CodexThread>, Event)> {
         loop {
             let mut reads: FuturesUnordered<_> = self
                 .threads
@@ -60,7 +59,7 @@ impl<'a> Children<'a> {
             tokio::select! {
                 biased;
                 Some((id, thread, event)) = reads.next() => match event {
-                    Ok(event) => return Some((id, thread, event.msg)),
+                    Ok(event) => return Some((id, thread, event)),
                     Err(_) => self.threads.retain(|(other, _)| *other != id),
                 },
                 // Drain queued events first. Core releases the active slot
