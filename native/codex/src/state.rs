@@ -14,9 +14,7 @@ use codex_hooks::{
 };
 use codex_protocol::items::{TurnItem, parse_hook_prompt_message};
 use codex_protocol::models::{
-    ContentItem, ContentItemKind, ContentItemMetadata, ContentItemProvenance,
-    FunctionCallOutputContentItem, InternalChatMessageMetadataPassthrough, ResponseItem,
-    input_text,
+    ContentItem, ContentItemProvenance, FunctionCallOutputContentItem, ResponseItem, input_text,
 };
 use codex_protocol::openai_models::{ModelInfo, TruncationPolicyConfig};
 use codex_protocol::protocol::{EventMsg, HookEventName, TokenUsage, TokenUsageInfo};
@@ -52,6 +50,12 @@ enum EnvironmentPolicy {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+struct InstructionPolicy {
+    permissions: bool,
+    collaboration_mode: bool,
+}
+
 // Preserve the flat private wire format, including snapshots written before each policy was recorded.
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 pub(crate) struct SnapshotPolicy {
@@ -61,6 +65,8 @@ pub(crate) struct SnapshotPolicy {
     image_policy: Option<ImagePolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     environment_policy: Option<EnvironmentPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instruction_policy: Option<InstructionPolicy>,
 }
 
 impl SnapshotPolicy {
@@ -72,6 +78,10 @@ impl SnapshotPolicy {
                 unified_budget: config.features.enabled(Feature::UnifiedImageBudget)
                     && (model.use_responses_lite || model.supports_image_detail_original),
                 safe_decoder: config.features.enabled(Feature::SafeImageDecoder),
+            }),
+            instruction_policy: Some(InstructionPolicy {
+                permissions: config.include_permissions_instructions,
+                collaboration_mode: config.include_collaboration_mode_instructions,
             }),
             environment_policy: Some(if config.include_environment_context {
                 EnvironmentPolicy::Enabled {
@@ -267,6 +277,8 @@ pub(crate) async fn open(
         s.matches_policy(policy, settings["_sdk_history_images"] == true)
             && s.matches_model_base(&config, &model)
     });
+    let saved =
+        saved.and_then(|s| s.with_current_context(config.developer_instructions.as_deref()));
     // Core skips in-memory rollout persistence for ephemeral roots.
     config.ephemeral = false;
     let mut options = StartThreadOptions::new(config);
@@ -274,9 +286,7 @@ pub(crate) async fn open(
     let prefix = match saved {
         None => None,
         Some(saved) => {
-            let (history, prefix) = saved
-                .restore(store, options.config.developer_instructions.as_deref())
-                .await?;
+            let (history, prefix) = saved.restore(store).await?;
             options.initial_history = history;
             Some(prefix)
         }
@@ -366,13 +376,12 @@ impl Snapshot {
         }
     }
 
-    async fn restore(
-        mut self,
-        store: &InMemoryThreadStore,
-        instructions: Option<&str>,
-    ) -> NativeResult<(InitialHistory, SavedPrefix)> {
+    // Only Core knows where to group a newly configured fragment among the model
+    // prefix and other instructions. Replay the SDK transcript if any window lacks its slot.
+    fn with_current_context(mut self, instructions: Option<&str>) -> Option<Self> {
         let instructions = instructions.filter(|s| !s.is_empty());
         let mut pending = instructions;
+        let mut compatible = true;
         let items = &mut self.native.history.items;
         items.retain_mut(|item| match item {
             RolloutItem::ResponseItem(message) => refresh_context(message, &mut pending),
@@ -380,9 +389,7 @@ impl Snapshot {
                 if let Some(history) = compaction.replacement_history.as_mut() {
                     let mut pending = instructions;
                     history.retain_mut(|message| refresh_context(message, &mut pending));
-                    if let Some(text) = pending {
-                        history.insert(0, developer_message(text));
-                    }
+                    compatible &= pending.is_none();
                 }
                 true
             }
@@ -394,9 +401,14 @@ impl Snapshot {
             }
             _ => true,
         });
-        if let Some(text) = pending {
-            items.insert(1, RolloutItem::ResponseItem(developer_message(text)));
-        }
+        (compatible && pending.is_none()).then_some(self)
+    }
+
+    async fn restore(
+        self,
+        store: &InMemoryThreadStore,
+    ) -> NativeResult<(InitialHistory, SavedPrefix)> {
+        let items = &self.native.history.items;
         let prefix = SavedPrefix {
             source: self.original,
             count: items.len(),
@@ -498,9 +510,11 @@ impl Snapshot {
     }
 
     pub(crate) fn matches_policy(&self, policy: SnapshotPolicy, sdk_images: bool) -> bool {
-        // Core retains earlier environment sections and only appends updates. Replay the SDK
-        // transcript when the current policy differs or an older snapshot cannot establish it.
-        if self.policy.environment_policy != policy.environment_policy {
+        // Core appends context updates and retains earlier sections. Replay the SDK transcript
+        // when the current policy differs or an older snapshot cannot establish it.
+        if self.policy.environment_policy != policy.environment_policy
+            || self.policy.instruction_policy != policy.instruction_policy
+        {
             return false;
         }
         let same_limit = self.policy.truncation_policy == policy.truncation_policy;
@@ -596,26 +610,6 @@ fn has_hook_context(message: &ResponseItemEnvelope) -> bool {
         })
 }
 
-// No slot exists when the previous worker had no configured instructions.
-fn developer_message(text: &str) -> ResponseItemEnvelope {
-    ResponseItem::Message {
-        role: "developer".into(),
-        content: vec![input_text(text)],
-        internal_chat_message_metadata_passthrough: Some(InternalChatMessageMetadataPassthrough {
-            content_item_kinds: Some(vec![ContentItemKind(
-                "generic.developer_instructions".into(),
-            )]),
-            content_item_metadata: Some(vec![ContentItemMetadata::developer_instructions(false)]),
-            ..Default::default()
-        }),
-        encrypted_content: None,
-        status: None,
-        id: None,
-        phase: None,
-    }
-    .into()
-}
-
 fn refresh_context(message: &mut ResponseItemEnvelope, pending: &mut Option<&str>) -> bool {
     if message
         .metadata
@@ -669,7 +663,7 @@ fn refresh_context(message: &mut ResponseItemEnvelope, pending: &mut Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codex_protocol::models::BaseInstructions;
+    use codex_protocol::models::{BaseInstructions, ContentItemMetadata};
     use codex_protocol::protocol::{SessionContextWindow, SessionMeta, SessionMetaLine};
     use codex_protocol::{ContextWindowId, ItemIdGenerator, ResponseItemId, ThreadId};
     use codex_thread_store::{LoadThreadHistoryParams, ThreadStore};
@@ -1120,7 +1114,12 @@ mod tests {
         let mut settings = json!({"_thread_state": original.to_string()});
         let state = take(&mut settings).unwrap().unwrap();
         let store = InMemoryThreadStore::default();
-        let (InitialHistory::Resumed(resumed), prefix) = state.restore(&store, None).await.unwrap()
+        let (InitialHistory::Resumed(resumed), prefix) = state
+            .with_current_context(None)
+            .unwrap()
+            .restore(&store)
+            .await
+            .unwrap()
         else {
             panic!("expected resumed history")
         };
@@ -1210,10 +1209,32 @@ mod tests {
             }))
             .unwrap(),
         );
+        // A missing slot in either the rollout or its replacement requires fresh assembly.
+        assert!(
+            decode(&state)
+                .unwrap()
+                .unwrap()
+                .with_current_context(Some("current"))
+                .is_none()
+        );
+        state.native.history.items.insert(
+            1,
+            serde_json::from_value(json!({"type":"response_item","payload":message})).unwrap(),
+        );
+        let mut missing = decode(&state).unwrap().unwrap();
+        let RolloutItem::Compacted(compacted) = &mut missing.native.history.items[2] else {
+            unreachable!()
+        };
+        compacted.replacement_history.as_mut().unwrap().clear();
+        assert!(missing.with_current_context(Some("current")).is_none());
         let state = decode(&state).unwrap().unwrap();
         let store = InMemoryThreadStore::default();
-        let (InitialHistory::Resumed(resumed), _) =
-            state.restore(&store, Some("current")).await.unwrap()
+        let (InitialHistory::Resumed(resumed), _) = state
+            .with_current_context(Some("current"))
+            .unwrap()
+            .restore(&store)
+            .await
+            .unwrap()
         else {
             panic!("expected resumed history")
         };
@@ -1237,7 +1258,12 @@ mod tests {
         let state = decode(&completed()).unwrap().unwrap();
         let id = state.native.history.thread_id;
         let store = InMemoryThreadStore::default();
-        let (InitialHistory::Resumed(resumed), _) = state.restore(&store, None).await.unwrap()
+        let (InitialHistory::Resumed(resumed), _) = state
+            .with_current_context(None)
+            .unwrap()
+            .restore(&store)
+            .await
+            .unwrap()
         else {
             panic!("expected a resumed thread")
         };

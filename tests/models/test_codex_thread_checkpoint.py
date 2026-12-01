@@ -380,6 +380,87 @@ async def test_resume_uses_current_environment_context(
 
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize(
+    "flag", ["include_permissions_instructions", "include_collaboration_mode_instructions"]
+)
+@pytest.mark.parametrize(
+    ("before", "after", "legacy", "streamed"),
+    [
+        pytest.param(True, False, False, False, id="disable"),
+        pytest.param(True, False, False, True, id="disable-streamed"),
+        pytest.param(False, True, False, False, id="enable"),
+        pytest.param(False, True, False, True, id="enable-streamed"),
+        pytest.param(True, True, True, False, id="legacy"),
+        pytest.param(True, False, True, True, id="legacy-disable-streamed"),
+    ],
+)
+async def test_resume_uses_current_instruction_sections(
+    tmp_path, monkeypatch, model_endpoint, session_ids, flag, before, after, legacy, streamed
+):
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    port, requests, items = model_endpoint
+    items.extend(final_message() for _ in range(4))
+    store, replay = MemoryStore(), MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test")
+    first = codex_fixture(tmp_path, port, monkeypatch)
+    config = tmp_path / "codex" / "config.toml"
+    literal = (
+        "<permissions instructions>literal</permissions instructions>"
+        "<collaboration_mode>literal</collaboration_mode>"
+    )
+
+    async def resume(source, text):
+        fresh = await ResumableSession.resume(source, session.session_id)
+        provider = CodexProvider(
+            cwd=tmp_path, config_overrides=first._config_overrides, api_key="synthetic-fixture-key"
+        )
+        result = await run(agent, text, fresh, tmp_path, streamed, provider=provider)
+        assert result.final_output == "done"
+
+    config.write_text(f"{flag} = {json.dumps(before)}\ninclude_environment_context = false\n")
+    result = await run(agent, literal, session, tmp_path, streamed, provider=first)
+    assert result.final_output == "done"
+    row = store.checkpoint(session.session_id)
+    nonce, saved = row["revision"].split(":codex:", 1)
+    replay.records[session.session_id] = json.dumps({**row, "revision": nonce})
+    if legacy:
+        binding = json.loads(saved)
+        snapshot = json.loads(binding["snapshot"])
+        snapshot.pop("instruction_policy", None)
+        binding["snapshot"] = json.dumps(snapshot)
+        row["revision"] = nonce + ":codex:" + json.dumps(binding)
+        store.records[session.session_id] = json.dumps(row)
+
+    config.write_text(f"{flag} = {json.dumps(after)}\ninclude_environment_context = false\n")
+    await resume(store, "next")
+    await resume(replay, "next")
+    await resume(store, "last")
+
+    def model_request(request):
+        # Each fresh thread assigns its own request and item IDs.
+        result = {
+            k: v for k, v in request.items() if k not in ("client_metadata", "prompt_cache_key")
+        }
+        result["input"] = [
+            {k: v for k, v in item.items() if k != "id"} for item in request["input"]
+        ]
+        return result
+
+    assert len(requests) == 4
+    assert model_request(requests[1]) == model_request(requests[2])
+    assert [
+        part["text"]
+        for item in requests[3]["input"]
+        if item.get("role") == "user"
+        for part in item["content"]
+    ] == [literal, "next", "last"]
+    assert session_ids[0] != session_ids[1] == session_ids[3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
 async def test_declined_prefix_is_not_saved_after_sdk_replay(tmp_path, monkeypatch, model_endpoint):
     from .test_codex_mutable_tool_hooks import codex_fixture, final_message
     from .test_codex_session_start import _install_hook

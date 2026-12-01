@@ -1,6 +1,7 @@
 """Exercise the embedded engine's ownership of startup, configuration and scratch."""
 
 import asyncio
+import json
 import os
 import threading
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from agents.models._codex_session.hooks import Hook
 from agents.models._codex_session.store import InMemorySessionStorage
 from agents.models._codex_session.testing import mock_responses
 from agents.models._codex_session.tool import function_tool
+from tests.fixtures.codex_session._model import DIRECT_MODEL
 
 
 @asynccontextmanager
@@ -444,3 +446,106 @@ async def test_callback_can_close_its_own_engine(mock_model):
                 release.set()
                 turn.cancel()
                 await asyncio.gather(turn, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancel_final_callback_join_holds_conversation(mock_model):
+    approving = asyncio.Event()
+    cleaning = asyncio.Event()
+    release_callback = asyncio.Event()
+    replied = asyncio.Event()
+
+    @function_tool(needs_approval=True)
+    async def protected() -> str:
+        raise AssertionError("The interrupted child must never run its tool")
+
+    async def approve(request):
+        approving.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaning.set()
+            await release_callback.wait()
+
+    @function_tool
+    async def wait_for_approval() -> str:
+        await approving.wait()
+        return "ready"
+
+    def collaborate(name, **args):
+        mock_model.respond(
+            {
+                "type": "function_call",
+                "namespace": "collaboration",
+                "name": name,
+                "call_id": name,
+                "arguments": json.dumps(args),
+            }
+        )
+
+    # Observe the real success frame. The reader runs on to the callback join before we wake.
+    receive = engine._receive
+
+    async def observe(transport):
+        reply = await receive(transport)
+        if (reply.get("result") or {}).get("final_output") == "discarded":
+            replied.set()
+        return reply
+
+    agent = Agent(
+        model=DIRECT_MODEL,
+        subagents=True,
+        tools=[protected, wait_for_approval],
+        approval_handler=approve,
+    )
+    store = InMemorySessionStorage()
+    options = {"store": store, "conversation_id": "key", "environment": None}
+    runtime = Engine()
+    async with runtime:
+        mock_model.reply("saved")
+        saved = await runtime.run(agent, "first", **options)
+        # The parent can finish while the interrupted child's approval is still unwinding.
+        collaborate(
+            "spawn_agent", message="Ask for approval.", task_name="worker", fork_turns="none"
+        )
+        mock_model.subagent().call("protected", {})
+        mock_model.call("wait_for_approval", {})
+        collaborate("interrupt_agent", target="worker")
+        mock_model.reply("discarded")
+        with patch.object(engine, "_receive", observe):
+            async with hold_native_join(runtime) as (joining, release):
+                native = runtime._transport._native
+                stream = runtime.stream(agent, "second", **options)
+                turn = asyncio.create_task(stream.get_final_result())
+                join_started = asyncio.create_task(joining.wait())
+                try:
+                    await asyncio.wait_for(asyncio.gather(cleaning.wait(), replied.wait()), 10)
+                    turn.cancel()
+                    done, _ = await asyncio.wait(
+                        {join_started, turn}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    with pytest.raises(RunError) as busy:
+                        async with store.lock("key"):
+                            pytest.fail("The conversation was released before native shutdown")
+                    assert busy.value.code == "conversation_busy"
+                    assert join_started in done and not turn.done()
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(turn, 10)
+                    with pytest.raises(EngineError, match="before the result"):
+                        await stream.get_final_result()
+                    async with store.lock("key") as record:
+                        assert record.state == saved.state
+                finally:
+                    release_callback.set()
+                    release.set()
+                    turn.cancel()
+                    join_started.cancel()
+                    await asyncio.gather(turn, join_started, return_exceptions=True)
+    native.request_close.assert_called_once_with()
+    native.wait_closed.assert_called_once_with()
+    async with runtime:
+        mock_model.reply("retried")
+        retry = await runtime.run(agent, "retry", **options)
+        assert retry.final_output == "retried"
+        assert retry.state.thread_id == saved.state.thread_id

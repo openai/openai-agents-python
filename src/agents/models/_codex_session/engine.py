@@ -329,14 +329,19 @@ class Engine:
             async with _lock_conversation(store, conversation_id, state) as conversation:
                 target = _resolve_environment(environment, workspace, sandbox)
                 callbacks = await self._open_session(agent, target, conversation.state)
-                async with aclosing(self._stream_turn(text, callbacks)) as events:
-                    async for event in events:
-                        if isinstance(event, RunResult):
-                            result = event
-                            break
-                        yield event
-                    else:
-                        raise EngineError("Stream ended before the result")
+                try:
+                    async with aclosing(self._stream_turn(text, callbacks)) as events:
+                        async for event in events:
+                            if isinstance(event, RunResult):
+                                result = event
+                                break
+                            yield event
+                        else:
+                            raise EngineError("Stream ended before the result")
+                except asyncio.CancelledError:
+                    # A successful run reply can precede the last callback's cleanup.
+                    await self._close()
+                    raise
                 await self._request("close", {})
                 conversation.state = result.state
                 if conversation_id is not None:

@@ -23,7 +23,7 @@ from .test_codex_mutable_tool_hooks import (
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
 @pytest.mark.parametrize(
-    "rules", [("home-one-rule", "home-two-rule", None), (None, "home-one-rule")]
+    "rules", [("home-one-rule", "home-two-rule", None), (None, "home-one-rule", "home-one-rule")]
 )
 async def test_cold_restore_uses_current_developer_instructions(
     tmp_path, monkeypatch, model_endpoint, session_ids, rules
@@ -35,6 +35,7 @@ async def test_cold_restore_uses_current_developer_instructions(
     first = codex_fixture(tmp_path, port, monkeypatch)
     literal = "<developer_instructions>user literal</developer_instructions>"
     previous = []
+    replay = MemoryStore()
     for index, rule in enumerate(rules):
         if index == 0:
             provider = first
@@ -65,7 +66,10 @@ async def test_cold_restore_uses_current_developer_instructions(
                 run_config=RunConfig(model_provider=provider, tracing_disabled=True),
             )
         assert len(requests) == index + 1
-        assert session_ids[index] == session_ids[0] and session_ids[0]
+        added = index > 0 and rules[index - 1] is None and rule is not None
+        assert session_ids[index]
+        if index and not added:
+            assert session_ids[index] == session_ids[index - 1]
         parts = [
             (message.get("role"), part.get("text"))
             for message in requests[-1]["input"]
@@ -79,9 +83,40 @@ async def test_cold_restore_uses_current_developer_instructions(
         revision = json.loads(store.records[session.session_id])["revision"]
         snapshot = json.loads(json.loads(revision.partition(":codex:")[2])["snapshot"])
         saved = snapshot["items"]
-        assert saved[: len(previous)] == previous
-        assert len(saved) > len(previous)
+        if not added:
+            assert saved[: len(previous)] == previous
+            assert len(saved) > len(previous)
         previous = saved
+        if index == 0 and rule is None:
+            # Replay the identical SDK transcript without the optional native checkpoint.
+            row = store.checkpoint(session.session_id)
+            replay.records[session.session_id] = json.dumps(
+                {**row, "revision": row["revision"].split(":codex:", 1)[0]}
+            )
+
+    if rules[0] is None:
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home-1"))
+        session = await ResumableSession.resume(replay, session.session_id)
+        items.append(final_message())
+        async with aclosing(
+            CodexProvider(
+                cwd=tmp_path,
+                config_overrides=first._config_overrides,
+                api_key="synthetic-fixture-key",
+            )
+        ) as provider:
+            await Runner.run(
+                agent,
+                "next input 1",
+                session=session,
+                run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+            )
+
+        def ordered_input(request):
+            return [{k: v for k, v in item.items() if k != "id"} for item in request["input"]]
+
+        assert ordered_input(requests[1]) == ordered_input(requests[-1])
+        assert session_ids[1] != session_ids[0]
 
 
 @pytest.mark.asyncio
