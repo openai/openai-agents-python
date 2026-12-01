@@ -58,7 +58,8 @@ struct OpenParams {
 struct Sandbox {
     id: String,
     url: String,
-    cwd: PathUri,
+    cwd: Value,
+    original_cwd: PathBuf,
     token: String,
 }
 
@@ -77,15 +78,21 @@ impl Sandbox {
             },
             Default::default(),
         )?;
-        let mut selection = TurnEnvironmentRequest {
+        let path = crate::config::remote_cwd_path(&self.cwd).map_err(anyhow::Error::msg)?;
+        let cwd = crate::config::resolve_remote_environment(
+            &manager,
+            &self.id,
+            &path,
+            &self.original_cwd,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        let selection = TurnEnvironmentRequest {
             environment_id: self.id,
-            workspace_roots: vec![self.cwd.clone()],
-            cwd: self.cwd,
+            workspace_roots: vec![cwd.clone()],
+            cwd,
             config: EnvironmentConfigState::FromThread,
         };
-        crate::config::resolve_remote_environment(&manager, &mut selection, None)
-            .await
-            .map_err(anyhow::Error::msg)?;
         Ok((manager, selection))
     }
 }
@@ -179,7 +186,7 @@ pub(super) async fn open(
     let store = Arc::new(InMemoryThreadStore::default());
     let initial_history = match params.state {
         Some(state) => state
-            .restore(&store)
+            .restore_with_tool_reset(&store, params.dynamic_tools.is_empty())
             .await
             .map_err(|e| RunFailure::new("invalid_state", format!("{e:#}")))?,
         None => InitialHistory::New,

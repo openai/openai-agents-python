@@ -179,6 +179,73 @@ def test_direct_authenticates_on_open_and_uses_sandbox_cwd(mock_model, workspace
     assert "The mascot is a guppy." in str(mock_model.requests[0])
 
 
+@pytest.mark.usefixtures("native_runtime")
+@pytest.mark.parametrize("name", ["link", b"link-\xff"])
+async def test_sandbox_resolves_parent_on_each_open(
+    mock_model, workspace, tmp_path, monkeypatch, name
+):
+    from tests.models.test_codex_sandbox import _cli
+
+    if isinstance(name, bytes):
+        if os.name != "posix":
+            pytest.skip("Byte names require a POSIX filesystem.")
+        name = os.fsdecode(name)
+    _cli(monkeypatch)
+    # The worker and executor have different working directories on Linux.
+    base = Path("/proc/self/cwd") if sys.platform == "linux" else workspace
+    requested = base / name / ".."
+    link = workspace / name
+    (workspace / "AGENTS.md").write_text("Lexical sibling")
+    agent = Agent(model="fixture")
+    state = None
+    async with local_sandbox(workspace) as box:
+        for turn in ("first", "second"):
+            target = tmp_path / turn
+            (target / "child").mkdir(parents=True)
+            (target / "AGENTS.md").write_text(f"Physical sibling {turn}")
+            link.unlink(missing_ok=True)
+            try:
+                link.symlink_to(target / "child", target_is_directory=True)
+            except OSError as exc:
+                if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+                    pytest.skip("Creating symlinks requires additional privileges on Windows.")
+                raise
+            mock_model.reply("Done.")
+            async with Engine() as engine:
+                result = await engine.run(
+                    agent, turn, environment=replace(box, cwd=requested), state=state
+                )
+            if state is not None:
+                assert result.state.thread_id == state.thread_id
+            state = ConversationState.from_json(result.state.to_json())
+            lines = [
+                line
+                for item in mock_model.requests[-1]["input"]
+                for part in item.get("content", [])
+                for line in part.get("text", "").splitlines()
+            ]
+            assert f"Physical sibling {turn}" in lines
+            assert "Lexical sibling" not in lines
+            assert [line.strip() for line in lines if "<cwd>" in line][-1] == (
+                f"<cwd>{target.resolve()}</cwd>"
+            )
+            roots = [line for line in lines if "writable root" in line][-1]
+            assert f"`{target.resolve()}`" in roots
+            assert f"`{workspace.resolve()}`" not in roots
+
+
+@pytest.mark.usefixtures("native_runtime", "cli")
+async def test_sandbox_rejects_parent_after_file(mock_model, workspace):
+    child = workspace / "file"
+    child.write_text("not a directory")
+    async with local_sandbox(workspace) as box:
+        with pytest.raises(RunError) as exc:
+            async with Agent(model="fixture").session(environment=replace(box, cwd=child / "..")):
+                pytest.fail("Executor accepted a file as a directory")
+    assert exc.value.code == "sandbox_unavailable"
+    assert not mock_model.requests
+
+
 @pytest.mark.usefixtures("native_runtime", "cli")
 def test_gateway_supports_independent_live_sessions(mock_model, workspace):
     token = secrets.token_urlsafe(32)

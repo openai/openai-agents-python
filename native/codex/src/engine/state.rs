@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use codex_core_api::{AbsolutePathBuf, CodexThread, EventMsg};
-use codex_history::{InitialHistory, ResumedHistory, RolloutItem};
+use codex_history::{InitialHistory, ResumedHistory, RolloutItem, latest_dynamic_tools};
 use codex_protocol::protocol::{SessionMeta, ThreadMemoryMode, TokenUsage, TurnAbortReason};
 use codex_thread_store::{
     AppendThreadItemsParams, CreateThreadParams, InMemoryThreadStore, StoredThreadHistory,
@@ -77,11 +77,29 @@ impl ConversationState {
     }
 
     pub async fn restore(self, store: &InMemoryThreadStore) -> Result<InitialHistory> {
+        self.restore_with_tool_reset(store, false).await
+    }
+
+    pub(super) async fn restore_with_tool_reset(
+        self,
+        store: &InMemoryThreadStore,
+        clear_tools: bool,
+    ) -> Result<InitialHistory> {
         let (meta, _) = self.validate()?;
         let params = creation_params(meta)?;
         let StoredThreadHistory {
-            thread_id, items, ..
+            thread_id,
+            mut items,
+            ..
         } = self.history;
+        // Core falls back to the saved catalog when the current one is empty. Record
+        // the explicit clear after the validated prefix, before Core can prewarm a request.
+        if clear_tools && latest_dynamic_tools(&items).is_some_and(|tools| !tools.is_empty()) {
+            items.push(RolloutItem::DynamicToolsUpdated {
+                thread_id,
+                tools: Vec::new(),
+            });
+        }
         // InMemoryThreadStore keeps a creation record for metadata writes, and a
         // rollout for replay. create_thread seeds the rollout with the session header.
         store.create_thread(params).await?;

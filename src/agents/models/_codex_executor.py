@@ -60,18 +60,34 @@ class Sandbox:
             raise ValueError("Expected a nonempty bearer token.")
         self._cwd_path()
 
-    def _cwd_path(self) -> PurePosixPath | PureWindowsPath:
+    def _cwd_path(self) -> str:
         # Interpret the executor's path without resolving it on the worker.
         path = os.fspath(self.cwd)
         cwd = PurePosixPath(path) if path.startswith("/") else PureWindowsPath(path)
         if "\x00" in path or not cwd.is_absolute():
             raise ValueError("Expected an absolute executor directory.")
-        return cwd
+        return path
 
-    def _params(self) -> dict[str, str]:
+    def _params(self) -> dict[str, str | list[int]]:
+        # A file URI can fold link/.. before the executor follows the link.
+        # Send the path spelling, just as the provider does for a remote cwd.
+        original = self._cwd_path()
+        cwd: str | list[int] = original
+        if os.name == "posix" and original.startswith("/"):
+            # A //server/share spelling can be native or foreign. Keep both until
+            # the executor reports its convention. An unencodable form cannot bind.
+            try:
+                cwd = list(os.fsencode(original))
+            except UnicodeEncodeError:
+                cwd = []
+            try:
+                original.encode("utf-8")
+            except UnicodeEncodeError:
+                original = ""
         return {
             "id": self.id,
             "url": self.url,
-            "cwd": self._cwd_path().as_uri(),
+            "cwd": cwd,
+            "original_cwd": original,
             "token": self.token,
         }

@@ -793,19 +793,21 @@ async def test_local_cancel_before_spawn(
 
 
 @pytest.mark.parametrize(
-    ("cwd", "uri"),
-    [
-        ("/work/a b/link/../repo", "file:///work/a%20b/link/../repo"),
-        (r"C:\work\a b", "file:///C:/work/a%20b"),
-        (r"\\server\share\repo", "file://server/share/repo"),
-    ],
+    "cwd", ["/work/a b/link/../repo", r"C:\work\a b", r"\\server\share\repo", "//server/share/café"]
 )
-def test_executor_session_binding(cwd: str, uri: str) -> None:
+def test_executor_session_binding(cwd: str) -> None:
     from agents.models._codex_executor import Sandbox as BoundSandbox
 
     box = Sandbox(id="box", url="wss://peer.example", cwd=cwd, token="private")
     assert isinstance(box, BoundSandbox)
-    assert box._params() == {"id": box.id, "url": box.url, "cwd": uri, "token": box.token}
+    params = box._params()
+    bound = params.pop("cwd")
+    if bound == []:
+        with pytest.raises(UnicodeEncodeError):
+            os.fsencode(cwd)
+    else:
+        assert (os.fsdecode(bytes(bound)) if isinstance(bound, list) else bound) == cwd
+    assert params == {"id": box.id, "url": box.url, "original_cwd": cwd, "token": box.token}
     assert box.token not in repr(box)
     assert box.url not in repr(box)
 
@@ -831,7 +833,10 @@ async def test_generated_executor_identity(tmp_path: Path, monkeypatch: pytest.M
 
     async with local_sandbox(tmp_path) as box:
         assert re.fullmatch(r"sandbox-[0-9a-f]{16}", box.id)
-        assert box._params()["cwd"] == tmp_path.resolve().as_uri()
+        cwd = box._params()["cwd"]
+        assert (os.fsdecode(bytes(cwd)) if isinstance(cwd, list) else cwd) == str(
+            tmp_path.resolve()
+        )
 
 
 async def test_bundled_cli_precedes_path_but_honors_override(

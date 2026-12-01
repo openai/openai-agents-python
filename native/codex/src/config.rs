@@ -379,14 +379,7 @@ pub async fn build_services(
     codex_utils_rustls_provider::ensure_rustls_crypto_provider();
     let requested_cwd = match attempt.get("requested_cwd") {
         None => cwd.clone(),
-        Some(Value::String(path)) => PathBuf::from(path),
-        #[cfg(unix)]
-        Some(bytes @ Value::Array(_)) => {
-            use std::os::unix::ffi::OsStringExt;
-            let bytes = serde_json::from_value(bytes.clone()).map_err(|_| INVALID_REMOTE_CWD)?;
-            PathBuf::from(std::ffi::OsString::from_vec(bytes))
-        }
-        _ => return Err(INVALID_REMOTE_CWD.into()),
+        Some(value) => remote_cwd_path(value)?,
     };
     let local_cwd = match cwd.canonicalize() {
         Ok(path) => path.is_dir().then_some(path),
@@ -1001,12 +994,14 @@ pub async fn thread_environments(
         .map(Path::new)
         .unwrap_or(&services.requested_cwd);
     for request in &mut requests {
-        resolve_remote_environment(
+        let cwd = resolve_remote_environment(
             &environments,
-            request,
-            Some((&services.requested_cwd, original)),
+            &request.environment_id,
+            &services.requested_cwd,
+            original,
         )
         .await?;
+        set_remote_cwd(request, cwd);
         if services.config_scratch.is_none() {
             break;
         }
@@ -1014,30 +1009,40 @@ pub async fn thread_environments(
     Ok(Some(requests))
 }
 
-/// Resolve the selected directory on its owner. A typed URI needs no host path conversion.
+pub(crate) fn remote_cwd_path(value: &Value) -> Result<PathBuf> {
+    match value {
+        Value::String(path) => Ok(PathBuf::from(path)),
+        #[cfg(unix)]
+        Value::Array(_) => {
+            use std::os::unix::ffi::OsStringExt;
+            let bytes = serde_json::from_value(value.clone()).map_err(|_| INVALID_REMOTE_CWD)?;
+            Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+        }
+        _ => Err(INVALID_REMOTE_CWD.into()),
+    }
+}
+
+/// Resolve the selected directory on its owner, before normalizing any parents.
 pub(crate) async fn resolve_remote_environment(
     environments: &EnvironmentManager,
-    request: &mut TurnEnvironmentRequest,
-    paths: Option<(&Path, &Path)>,
-) -> Result<()> {
+    environment_id: &str,
+    anchored: &Path,
+    original: &Path,
+) -> Result<PathUri> {
     let remote = environments
-        .get_environment(&request.environment_id)
+        .get_environment(environment_id)
         .filter(|env| env.is_remote())
         .ok_or("Missing remote Codex environment.")?;
     remote
         .wait_until_ready()
         .await
         .map_err(|_| "Unable to connect to the configured Codex environment.")?;
-    let parts = if let Some((anchored, original)) = paths {
-        let info = remote.info().await.map_err(|_| INVALID_REMOTE_CWD)?;
-        let convention = Platform::from_platform_os(info.platform_os.as_deref())
-            .path_convention()
-            .unwrap_or_else(PathConvention::native);
-        remote_cwd_parts(convention, anchored, original)?
-    } else {
-        (request.cwd.clone(), Vec::new())
-    };
-    resolve_remote_cwd(remote.get_filesystem().as_ref(), request, parts).await
+    let info = remote.info().await.map_err(|_| INVALID_REMOTE_CWD)?;
+    let convention = Platform::from_platform_os(info.platform_os.as_deref())
+        .path_convention()
+        .unwrap_or_else(PathConvention::native);
+    let parts = remote_cwd_parts(convention, anchored, original)?;
+    resolve_remote_cwd(remote.get_filesystem().as_ref(), parts).await
 }
 
 const INVALID_REMOTE_CWD: &str =
@@ -1221,9 +1226,8 @@ fn opaque_posix_component(path: &PathUri, part: &str) -> Result<PathUri> {
 
 async fn resolve_remote_cwd(
     fs: &dyn codex_exec_server::ExecutorFileSystem,
-    request: &mut TurnEnvironmentRequest,
     (mut path, parts): (PathUri, Vec<&OsStr>),
-) -> Result<()> {
+) -> Result<PathUri> {
     for part in parts {
         if part.is_empty() || part == "." {
             continue;
@@ -1233,14 +1237,16 @@ async fn resolve_remote_cwd(
         }
         path = remote_cwd_component(path, part)?;
     }
-    let cwd = remote_directory(fs, &path).await?;
+    remote_directory(fs, &path).await
+}
+
+fn set_remote_cwd(request: &mut TurnEnvironmentRequest, cwd: PathUri) {
     for root in &mut request.workspace_roots {
         if *root == request.cwd {
             *root = cwd.clone();
         }
     }
     request.cwd = cwd;
-    Ok(())
 }
 
 pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<Config> {
@@ -1827,19 +1833,16 @@ mod tests {
             remote_cwd_parts(PathConvention::Posix, path, path).unwrap()
         }
         let fs = codex_exec_server::LOCAL_FS.as_ref();
-        resolve_remote_cwd(fs, &mut request, parts(&alias))
-            .await
-            .unwrap();
+        let cwd = resolve_remote_cwd(fs, parts(&alias)).await.unwrap();
+        set_remote_cwd(&mut request, cwd);
         assert_eq!(request.cwd, uri(&target));
         assert_eq!(request.workspace_roots, vec![uri(&target), extra]);
 
         use std::os::unix::ffi::OsStrExt;
         let byte_alias = target.join(OsStr::from_bytes(b"alias-\xff"));
         std::os::unix::fs::symlink(&target, &byte_alias).unwrap();
-        resolve_remote_cwd(fs, &mut request, parts(&byte_alias))
-            .await
-            .unwrap();
-        assert_eq!(request.cwd, uri(&target));
+        let cwd = resolve_remote_cwd(fs, parts(&byte_alias)).await.unwrap();
+        assert_eq!(cwd, uri(&target));
 
         let file = target.join("file");
         std::fs::write(&file, b"").unwrap();
@@ -1847,21 +1850,17 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         let link = target.join("link");
         std::os::unix::fs::symlink(&nested, &link).unwrap();
-        resolve_remote_cwd(fs, &mut request, parts(&link.join("..")))
+        let cwd = resolve_remote_cwd(fs, parts(&link.join("..")))
             .await
             .unwrap();
-        assert_eq!(request.cwd, uri(&target.join("other")));
+        assert_eq!(cwd, uri(&target.join("other")));
         assert!(
-            resolve_remote_cwd(fs, &mut request, parts(&file.join("..")))
+            resolve_remote_cwd(fs, parts(&file.join("..")))
                 .await
                 .is_err()
         );
         for invalid in [file, target.join("missing")] {
-            assert!(
-                resolve_remote_cwd(fs, &mut request, parts(&invalid))
-                    .await
-                    .is_err()
-            );
+            assert!(resolve_remote_cwd(fs, parts(&invalid)).await.is_err());
         }
     }
 
