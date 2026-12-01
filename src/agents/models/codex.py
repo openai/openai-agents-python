@@ -903,10 +903,23 @@ class _CodexModel(Model):
             if not resumed:
                 if native_hooks is not None:
                     settings["sdk_tool_hooks"] = await native_hooks.configure(resources)
+                start_settings = settings
+                if saved_count:
+                    # An omitted image may already be plain text in the native rollout.
+                    start_settings = {
+                        **settings,
+                        "_sdk_history_images": any(
+                            part.get("type") == "input_image"
+                            for item in history[:saved_count]
+                            if isinstance(parts := item.get("content") or item.get("output"), list)
+                            for part in parts
+                            if isinstance(part, dict)
+                        ),
+                    }
                 thread = await provider._native_manager().start_thread(
                     tools_json,
                     system_instructions,
-                    json.dumps(settings),
+                    json.dumps(start_settings),
                     **({"mcp_tools": list(transforms)} if transforms else {}),
                 )
                 resources.push_async_callback(thread.close)

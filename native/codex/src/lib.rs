@@ -20,7 +20,6 @@ use codex_core_api::{
 };
 use codex_protocol::dynamic_tools::normalize_dynamic_tool_specs;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::openai_models::TruncationPolicyConfig;
 use codex_protocol::protocol::{EventMsg, Op, TokenUsageInfo};
 use codex_protocol::user_input::UserInput;
 use futures::FutureExt;
@@ -123,7 +122,7 @@ impl ThreadRecord {
 /// Dropping a cancelled startup result therefore closes the thread, while manager
 /// shutdown can still wait for the detached cleanup task to finish.
 struct ThreadLease {
-    snapshot_policy: Option<TruncationPolicyConfig>,
+    snapshot_policy: Option<state::SnapshotPolicy>,
     saved_prefix: Option<state::SavedPrefix>,
     initial_usage: Option<TokenUsageInfo>,
     observed_usage: AtomicBool,
@@ -217,15 +216,16 @@ async fn start_thread(
         let info = models
             .get_model_info(model, &config.to_models_manager_config())
             .await;
-        Some(info.truncation_policy)
+        Some(state::SnapshotPolicy::new(&config, &info))
     } else {
         None
     };
     if closed.load(Ordering::Acquire) || request.reply.is_closed() {
         return Err("The Codex startup was cancelled.".to_owned());
     }
+    let sdk_images = settings["_sdk_history_images"] == true;
     let snapshot =
-        snapshot.filter(|s| snapshot_policy.is_some_and(|p| s.matches_truncation_policy(p)));
+        snapshot.filter(|s| snapshot_policy.is_some_and(|p| s.matches_policy(p, sdk_images)));
     // Core skips all persistence for ephemeral threads, including in-memory stores.
     if snapshot_policy.is_some() {
         config.ephemeral = false;

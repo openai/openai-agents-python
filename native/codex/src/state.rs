@@ -10,10 +10,11 @@ use codex_hooks::{
 };
 use codex_protocol::items::{TurnItem, parse_hook_prompt_message};
 use codex_protocol::models::{
-    ContentItemKind, ContentItemMetadata, ContentItemProvenance,
-    InternalChatMessageMetadataPassthrough, ResponseItem, input_text,
+    ContentItem, ContentItemKind, ContentItemMetadata, ContentItemProvenance,
+    FunctionCallOutputContentItem, InternalChatMessageMetadataPassthrough, ResponseItem,
+    input_text,
 };
-use codex_protocol::openai_models::TruncationPolicyConfig;
+use codex_protocol::openai_models::{ModelInfo, TruncationPolicyConfig};
 use codex_protocol::protocol::{EventMsg, HookEventName, TokenUsage, TokenUsageInfo};
 use codex_thread_store::{InMemoryThreadStore, StoredThreadHistory};
 use serde::{Deserialize, Serialize};
@@ -29,24 +30,53 @@ fn invalid() -> String {
     "Invalid saved Codex thread state.".to_owned()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+struct ImagePolicy {
+    unified_budget: bool,
+    safe_decoder: bool,
+}
+
+// Preserve the flat private wire format, including snapshots written before either limit was recorded.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub(crate) struct SnapshotPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    truncation_policy: Option<TruncationPolicyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_policy: Option<ImagePolicy>,
+}
+
+impl SnapshotPolicy {
+    pub(crate) fn new(config: &Config, model: &ModelInfo) -> Self {
+        // Match Core's effective budget after model resolution and managed feature constraints.
+        Self {
+            truncation_policy: Some(model.truncation_policy),
+            image_policy: Some(ImagePolicy {
+                unified_budget: config.features.enabled(Feature::UnifiedImageBudget)
+                    && (model.use_responses_lite || model.supports_image_detail_original),
+                safe_decoder: config.features.enabled(Feature::SafeImageDecoder),
+            }),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Snapshot {
     #[serde(default)]
     codex_revision: Option<String>,
-    #[serde(default)]
-    truncation_policy: Option<TruncationPolicyConfig>,
+    #[serde(flatten)]
+    policy: SnapshotPolicy,
     #[serde(flatten)]
     native: ConversationState,
     #[serde(skip)]
     original: String,
 }
 
-// Runner pairs its untagged native prefix with SDK history and the applicable tool output limit.
+// Runner pairs its untagged native prefix with SDK history and the limits that shaped it.
 #[derive(Deserialize, Serialize)]
 struct Rollout<I> {
     version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    truncation_policy: Option<TruncationPolicyConfig>,
+    #[serde(flatten)]
+    policy: SnapshotPolicy,
     thread_id: codex_protocol::ThreadId,
     items: I,
 }
@@ -69,7 +99,7 @@ impl SavedPrefix {
     fn export(
         &self,
         current: &StoredThreadHistory,
-        policy: Option<TruncationPolicyConfig>,
+        policy: SnapshotPolicy,
     ) -> NativeResult<Option<String>> {
         let Some(prefix) = current.items.get(..self.len) else {
             return Ok(None);
@@ -82,7 +112,7 @@ impl SavedPrefix {
         if saved.thread_id != current.thread_id {
             return Ok(None);
         }
-        saved.truncation_policy = policy;
+        saved.policy = policy;
         for item in &current.items[self.len..] {
             saved.items.push(to_raw_value(item).map_err(|_| invalid())?);
         }
@@ -168,7 +198,7 @@ pub(crate) async fn capture(
     thread: &CodexThread,
     turn_id: &str,
     prefix: Option<&SavedPrefix>,
-    policy: TruncationPolicyConfig,
+    policy: SnapshotPolicy,
 ) -> NativeResult<Option<String>> {
     let state = ConversationState::capture(thread, Some(turn_id))
         .await
@@ -176,7 +206,7 @@ pub(crate) async fn capture(
     Snapshot {
         native: state,
         codex_revision: None,
-        truncation_policy: Some(policy),
+        policy,
         original: String::new(),
     }
     .for_sdk(turn_id, prefix)
@@ -205,7 +235,7 @@ impl Snapshot {
         let history = &self.native.history;
         Rollout {
             version: VERSION,
-            truncation_policy: self.truncation_policy,
+            policy: self.policy,
             thread_id: history.thread_id,
             items: &history.items,
         }
@@ -219,7 +249,7 @@ impl Snapshot {
             return Ok(None);
         }
         if let Some(prefix) = prefix {
-            return prefix.export(&self.native.history, self.truncation_policy);
+            return prefix.export(&self.native.history, self.policy);
         }
         serde_json::to_string(&self.rollout())
             .map(Some)
@@ -243,24 +273,44 @@ impl Snapshot {
         })
     }
 
-    // Core saves both the model default and tool-specific allowances in the same field.
-    // Replay the SDK history when the default changed or an older snapshot cannot prove a match.
-    pub(crate) fn matches_truncation_policy(&self, policy: TruncationPolicyConfig) -> bool {
-        let is_output = |message: &ResponseItemEnvelope| {
-            matches!(
-                message.item,
-                ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. }
-            )
+    pub(crate) fn matches_policy(&self, policy: SnapshotPolicy, sdk_images: bool) -> bool {
+        let same_limit = self.policy.truncation_policy == policy.truncation_policy;
+        let same_images = self.policy.image_policy == policy.image_policy;
+        if same_limit && same_images {
+            return true;
+        }
+        // Core can replace an image with plain text. Only the original SDK input can still
+        // distinguish an omitted tool image from an ordinary text result.
+        if !same_images && sdk_images {
+            return false;
+        }
+        let incompatible = |message: &ResponseItemEnvelope| match &message.item {
+            ResponseItem::Message { content, .. } => {
+                !same_images
+                    && content
+                        .iter()
+                        .any(|item| matches!(item, ContentItem::InputImage { .. }))
+            }
+            ResponseItem::FunctionCallOutput { output, .. }
+            | ResponseItem::CustomToolCallOutput { output, .. } => {
+                !same_limit
+                    || (!same_images
+                        && output.content_items().is_some_and(|content| {
+                            content.iter().any(|item| {
+                                matches!(item, FunctionCallOutputContentItem::InputImage { .. })
+                            })
+                        }))
+            }
+            _ => false,
         };
-        self.truncation_policy == Some(policy)
-            || !self.native.history.items.iter().any(|item| match item {
-                RolloutItem::ResponseItem(message) => is_output(message),
-                RolloutItem::Compacted(compacted) => compacted
-                    .replacement_history
-                    .as_ref()
-                    .is_some_and(|history| history.iter().any(is_output)),
-                _ => false,
-            })
+        !self.native.history.items.iter().any(|item| match item {
+            RolloutItem::ResponseItem(message) => incompatible(message),
+            RolloutItem::Compacted(compacted) => compacted
+                .replacement_history
+                .as_ref()
+                .is_some_and(|history| history.iter().any(incompatible)),
+            _ => false,
+        })
     }
 
     // Match the last nonempty count Core uses to seed a resumed thread.
@@ -469,7 +519,7 @@ mod tests {
         };
         let rollout = Rollout {
             version: VERSION,
-            truncation_policy: None,
+            policy: SnapshotPolicy::default(),
             thread_id: id,
             items: vec![
                 RolloutItem::SessionMeta(Box::new(SessionMetaLine { meta, git: None })),
@@ -767,9 +817,12 @@ mod tests {
 
     #[test]
     fn tool_outputs_need_a_matching_policy_even_in_compaction_replacements() {
-        let policy = TruncationPolicyConfig::tokens(100);
+        let policy = SnapshotPolicy {
+            truncation_policy: Some(TruncationPolicyConfig::tokens(100)),
+            ..Default::default()
+        };
         let mut state = completed();
-        assert!(state.matches_truncation_policy(policy));
+        assert!(state.matches_policy(policy, false));
         let output = json!({"type":"custom_tool_call_output","call_id":"call","output":"result"});
         state.native.history.items.insert(
             1,
@@ -778,16 +831,54 @@ mod tests {
             }))
             .unwrap(),
         );
-        assert!(!state.matches_truncation_policy(policy));
-        state.truncation_policy = Some(TruncationPolicyConfig::bytes(100));
-        assert!(!state.matches_truncation_policy(policy));
-        state.truncation_policy = Some(policy);
+        assert!(!state.matches_policy(policy, false));
+        state.policy.truncation_policy = Some(TruncationPolicyConfig::bytes(100));
+        assert!(!state.matches_policy(policy, false));
+        state.policy.truncation_policy = policy.truncation_policy;
         assert!(
             decode(&state)
                 .unwrap()
                 .unwrap()
-                .matches_truncation_policy(policy)
+                .matches_policy(policy, false)
         );
+    }
+
+    #[test]
+    fn compacted_images_need_the_same_budget_even_when_absent_from_sdk_input() {
+        let policy = SnapshotPolicy {
+            image_policy: Some(ImagePolicy {
+                unified_budget: false,
+                safe_decoder: false,
+            }),
+            ..Default::default()
+        };
+        let image = json!({"type":"input_image","image_url":"data:image/png;base64,AA=="});
+        for item in [
+            json!({"type":"message","role":"user","content":[image]}),
+            json!({"type":"function_call_output","call_id":"call","output":[image]}),
+        ] {
+            let mut state = completed();
+            state.native.history.items.insert(
+                1,
+                serde_json::from_value(json!({
+                    "type":"compacted","payload":{"message":"summary","replacement_history":[item]}
+                }))
+                .unwrap(),
+            );
+            assert!(!state.matches_policy(policy, false));
+            state.policy.image_policy = Some(ImagePolicy {
+                unified_budget: true,
+                safe_decoder: false,
+            });
+            assert!(!state.matches_policy(policy, false));
+            state.policy = policy;
+            assert!(
+                decode(&state)
+                    .unwrap()
+                    .unwrap()
+                    .matches_policy(policy, false)
+            );
+        }
     }
 
     #[test]
@@ -896,13 +987,26 @@ mod tests {
             .unwrap()
             .push(serde_json::to_value(&next).unwrap());
         saved.items.push(next);
-        let exported = prefix.export(&saved, None).unwrap().unwrap();
+        let exported = prefix
+            .export(&saved, SnapshotPolicy::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(serde_json::from_str::<Value>(&exported).unwrap(), original);
 
         saved.items.swap(1, 2);
-        assert!(prefix.export(&saved, None).unwrap().is_none());
+        assert!(
+            prefix
+                .export(&saved, SnapshotPolicy::default())
+                .unwrap()
+                .is_none()
+        );
         saved.items.truncate(1);
-        assert!(prefix.export(&saved, None).unwrap().is_none());
+        assert!(
+            prefix
+                .export(&saved, SnapshotPolicy::default())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

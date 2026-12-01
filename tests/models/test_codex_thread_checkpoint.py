@@ -35,8 +35,8 @@ class SnapshotThread(FakeThread):
         return json.dumps({"private": self.text, "native_only": "rollout marker"})
 
 
-async def run(agent, value, session, cwd, streamed, **config):
-    async with aclosing(CodexProvider(cwd=cwd)) as provider:
+async def run(agent, value, session, cwd, streamed, *, provider=None, **config):
+    async with aclosing(provider or CodexProvider(cwd=cwd)) as provider:
         settings = RunConfig(model_provider=provider, tracing_disabled=True, **config)
         if streamed:
             result = Runner.run_streamed(agent, value, session=session, run_config=settings)
@@ -439,6 +439,98 @@ async def test_restored_sdk_tool_keeps_prepared_arguments_and_output(
     assert "private result" not in store.records[session.session_id]
 
 
+_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize(
+    ("feature", "before", "after", "legacy", "streamed"),
+    [
+        ("unified_image_budget", True, None, False, False),
+        ("unified_image_budget", None, True, False, True),
+        ("unified_image_budget", True, False, False, True),
+        ("unified_image_budget", True, True, True, False),
+        ("safe_image_decoder", True, False, False, False),
+        ("safe_image_decoder", False, True, False, True),
+    ],
+)
+async def test_resume_uses_current_image_policy(
+    tmp_path, monkeypatch, model_endpoint, session_ids, feature, before, after, legacy, streamed
+):
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    port, requests, items = model_endpoint
+    items.extend([final_message() for _ in range(4)])
+    store, replay = MemoryStore(), MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test")
+    first = codex_fixture(tmp_path, port, monkeypatch)
+    config = tmp_path / "codex" / "config.toml"
+    image = {
+        "type": "input_image",
+        "image_url": "data:image/png;base64," + _PNG,
+        "detail": "low" if feature == "unified_image_budget" else "auto",
+    }
+    for index, (enabled, source) in enumerate(
+        [(before, store), (after, store), (bool(after), store), (after, replay)]
+    ):
+        config.write_text(
+            "" if enabled is None else f"[features]\n{feature} = {str(enabled).lower()}\n"
+        )
+        provider = first
+        if index:
+            session = await ResumableSession.resume(source, session.session_id)
+            provider = CodexProvider(
+                cwd=tmp_path,
+                config_overrides=first._config_overrides,
+                api_key="synthetic-fixture-key",
+            )
+        result = await run(
+            agent,
+            "next" if index else [{"role": "user", "content": [image]}],
+            session,
+            tmp_path,
+            streamed,
+            provider=provider,
+        )
+        assert result.final_output == "done"
+        if index == 0:
+            row = store.checkpoint(session.session_id)
+            nonce, saved = row["revision"].split(":codex:")
+            # Replay the exact SDK prefix without the optional native state as a wire control.
+            replay.records[session.session_id] = json.dumps({**row, "revision": nonce})
+            if legacy:
+                state = json.loads(saved)
+                snapshot = json.loads(state["snapshot"])
+                snapshot.pop("image_policy", None)
+                state["snapshot"] = json.dumps(snapshot)
+                row["revision"] = nonce + ":codex:" + json.dumps(state)
+                store.records[session.session_id] = json.dumps(row)
+
+    def projected_image(request):
+        [part] = [
+            part
+            for item in request["input"]
+            for part in item.get("content", [])
+            if isinstance(part, dict)
+            and (
+                part.get("type") == "input_image"
+                or part.get("text", "").startswith("image content omitted")
+            )
+        ]
+        return part
+
+    assert len(requests) == 4
+    assert (
+        projected_image(requests[1]) == projected_image(requests[2]) == projected_image(requests[3])
+    )
+    assert session_ids[0] != session_ids[1] == session_ids[2]
+    assert session_ids[1] != session_ids[3]
+
+
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
 @pytest.mark.parametrize("source", ["path", "file_uri", "inline"])
@@ -449,16 +541,12 @@ async def test_local_image_stays_a_reference(
 
     from .test_codex_mutable_tool_hooks import codex_fixture, final_message
 
-    png = (
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1Pe"
-        "AAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
-    )
     image = tmp_path / "one.png"
-    image.write_bytes(base64.b64decode(png))
+    image.write_bytes(base64.b64decode(_PNG))
     image_url = {
         "path": str(image),
         "file_uri": image.as_uri(),
-        "inline": "data:image/png;base64," + png,
+        "inline": "data:image/png;base64," + _PNG,
     }[source]
     port, requests, items = model_endpoint
     items.extend([final_message(), final_message()])
@@ -482,7 +570,7 @@ async def test_local_image_stays_a_reference(
             run_config=config,
         )
         assert len(requests) == 1
-        assert (png in store.records[session.session_id]) == (source == "inline")
+        assert (_PNG in store.records[session.session_id]) == (source == "inline")
         await Runner.run(agent, "again", session=session, run_config=config)
     assert len(requests) == 2
     assert (session_ids[0] == session_ids[1]) == (source == "inline")
