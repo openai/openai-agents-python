@@ -444,7 +444,7 @@ def _prepare_session(
         policy = "on-request" if agent.guardian or agent.approval_handler is not None else "never"
     if policy not in ("never", "on-request", "untrusted"):
         raise ValueError(f"Unknown approval policy {policy!r}")
-    params = {
+    params: dict[str, Any] = {
         "approval_policy": policy,
         "hooks": _hook_config(agent.hooks),
         "guardian": agent.guardian,

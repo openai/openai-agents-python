@@ -17,7 +17,7 @@ from agents.models._codex_session.events import ItemCompleted
 from agents.models._codex_session.result import ConversationState, RunResult
 from agents.models._codex_session.tool import function_tool
 
-pytest.importorskip("psycopg")
+pytest.importorskip("psycopg", exc_type=ImportError)
 from agents.models._codex_session.postgres import PostgresConversationStore
 
 
