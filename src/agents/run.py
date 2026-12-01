@@ -2613,18 +2613,19 @@ class AgentRunner:
                 "AgentRunner.run_sync() cannot be called when an event loop is already running."
             )
 
-        policy = asyncio.get_event_loop_policy()
         with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
+            # Older Python versions warn when looking up a loop from synchronous code.
+            warnings.filterwarnings(
+                "ignore", message="There is no current event loop$", category=DeprecationWarning
+            )
             try:
-                default_loop = policy.get_event_loop()
+                default_loop = asyncio.get_event_loop()
             except RuntimeError:
-                default_loop = policy.new_event_loop()
-                policy.set_event_loop(default_loop)
+                default_loop = None
 
-        if default_loop.is_closed():
-            default_loop = policy.new_event_loop()
-            policy.set_event_loop(default_loop)
+        if default_loop is None or default_loop.is_closed():
+            default_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(default_loop)
 
         # We intentionally leave the default loop open even if we had to create one above. Session
         # instances and other helpers stash loop-bound primitives between calls and expect to find

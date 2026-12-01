@@ -1,11 +1,12 @@
 import asyncio
+import warnings
 from collections.abc import Generator
 from typing import Any, Protocol
 
 import pytest
 
 from agents.agent import Agent
-from agents.run import AgentRunner
+from agents.run import AgentRunner, Runner
 
 
 class _EventLoopPolicy(Protocol):
@@ -26,7 +27,6 @@ def fresh_event_loop_policy() -> Generator[_EventLoopPolicy, None, None]:
 
 
 def test_run_sync_reuses_existing_default_loop(monkeypatch, fresh_event_loop_policy):
-    runner = AgentRunner()
     observed_loops: list[asyncio.AbstractEventLoop] = []
 
     async def fake_run(self, *_args, **_kwargs):
@@ -39,7 +39,9 @@ def test_run_sync_reuses_existing_default_loop(monkeypatch, fresh_event_loop_pol
     fresh_event_loop_policy.set_event_loop(test_loop)
 
     try:
-        runner.run_sync(Agent(name="test-agent"), "input")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            Runner.run_sync(Agent(name="test-agent"), "input")
         assert observed_loops and observed_loops[0] is test_loop
     finally:
         fresh_event_loop_policy.set_event_loop(None)
