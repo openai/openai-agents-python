@@ -481,7 +481,8 @@ class AdvancedSQLiteSession(SQLiteSession):
             for (message_data,) in rows:
                 try:
                     item = json.loads(message_data)
-                    items.append(item)
+                    if item is not None:
+                        items.append(item)
                 except json.JSONDecodeError:
                     continue
             return items

@@ -335,7 +335,9 @@ class MongoDBSession(SessionABC):
                 raw_items = raw if isinstance(raw, list) else [raw]
                 for raw_item in raw_items:
                     try:
-                        items.append(await self._deserialize_item(raw_item))
+                        item = await self._deserialize_item(raw_item)
+                        if item is not None:
+                            items.append(item)
                     except (json.JSONDecodeError, TypeError):
                         # Skip corrupted or malformed entries, including legacy non-string values.
                         continue

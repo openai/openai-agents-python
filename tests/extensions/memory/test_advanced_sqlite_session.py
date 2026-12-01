@@ -3325,7 +3325,8 @@ async def test_get_items_explicit_limit_overrides_session_settings():
     session.close()
 
 
-async def test_get_items_limit_skips_corrupt_newest_rows():
+@pytest.mark.parametrize("message_data", ["not valid json {{{", "null"], ids=["malformed", "null"])
+async def test_get_items_limit_skips_corrupt_newest_rows(message_data):
     """limit counts valid items, expanding past corrupt newest rows."""
     session = AdvancedSQLiteSession(session_id="limit_corrupt_test", create_tables=True)
 
@@ -3341,7 +3342,7 @@ async def test_get_items_limit_skips_corrupt_newest_rows():
     conn = session._get_connection()
     cursor = conn.execute(
         f"INSERT INTO {session.messages_table} (session_id, message_data) VALUES (?, ?)",
-        (session.session_id, "not valid json {{{"),
+        (session.session_id, message_data),
     )
     next_sequence = conn.execute(
         "SELECT COALESCE(MAX(sequence_number), 0) + 1 FROM message_structure "
@@ -3357,7 +3358,12 @@ async def test_get_items_limit_skips_corrupt_newest_rows():
     conn.commit()
 
     limited = await session.get_items(limit=2)
-    assert [item.get("content") for item in limited] == ["valid 1", "valid 2"]
+    history = await session.get_items()
+    assert limited == [
+        {"role": "assistant", "content": "valid 1"},
+        {"role": "user", "content": "valid 2"},
+    ]
+    assert history == [{"role": "user", "content": "valid 0"}, *limited]
 
     # The explicit-branch call resolves to the same rows.
     limited_explicit = await session.get_items(limit=2, branch_id="main")

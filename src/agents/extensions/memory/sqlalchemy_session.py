@@ -365,7 +365,9 @@ class SQLAlchemySession(SessionABC):
             items: list[TResponseInputItem] = []
             for raw in rows:
                 try:
-                    items.append(await self._deserialize_item(raw))
+                    item = await self._deserialize_item(raw)
+                    if item is not None:
+                        items.append(item)
                 except json.JSONDecodeError:
                     # Skip corrupted rows
                     continue

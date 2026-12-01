@@ -668,7 +668,8 @@ class RedisSession(SessionABC):
                     else:
                         msg_str = raw_msg  # Already a string
                     item = await self._deserialize_item(msg_str)
-                    items.append(item)
+                    if item is not None:
+                        items.append(item)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     # Skip corrupted messages
                     continue

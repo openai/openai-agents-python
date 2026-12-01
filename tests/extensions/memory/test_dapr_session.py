@@ -397,7 +397,10 @@ async def test_pop_from_empty_session(fake_dapr_client: FakeDaprClient):
         await session.close()
 
 
-async def test_get_items_limit_skips_corrupt_newest_entries(fake_dapr_client: FakeDaprClient):
+@pytest.mark.parametrize("message_data", ["not valid json {{{", "null"], ids=["malformed", "null"])
+async def test_get_items_limit_skips_corrupt_newest_entries(
+    fake_dapr_client: FakeDaprClient, message_data
+):
     """limit counts valid items, expanding past corrupt newest entries."""
     session = await _create_test_session(fake_dapr_client, "limit_corrupt")
 
@@ -406,14 +409,19 @@ async def test_get_items_limit_skips_corrupt_newest_entries(fake_dapr_client: Fa
             await session._serialize_item({"role": "user", "content": "valid 0"}),
             await session._serialize_item({"role": "assistant", "content": "valid 1"}),
             await session._serialize_item({"role": "user", "content": "valid 2"}),
-            "not valid json {{{",
+            message_data,
         ]
         fake_dapr_client._state[session._messages_key] = json.dumps(
             serialized, separators=(",", ":")
         ).encode("utf-8")
 
         limited = await session.get_items(limit=2)
-        assert [item.get("content") for item in limited] == ["valid 1", "valid 2"]
+        history = await session.get_items()
+        assert limited == [
+            {"role": "assistant", "content": "valid 1"},
+            {"role": "user", "content": "valid 2"},
+        ]
+        assert history == [{"role": "user", "content": "valid 0"}, *limited]
     finally:
         await session.close()
 

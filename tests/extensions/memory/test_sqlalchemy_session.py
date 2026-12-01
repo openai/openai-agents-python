@@ -548,7 +548,8 @@ async def test_pop_item_skips_corrupt_most_recent():
     assert await session.get_items() == []
 
 
-async def test_get_items_limit_skips_corrupt_newest_rows():
+@pytest.mark.parametrize("message_data", ["not valid json {{{", "null"], ids=["malformed", "null"])
+async def test_get_items_limit_skips_corrupt_newest_rows(message_data):
     """limit counts valid items, expanding past corrupt newest rows."""
     session = SQLAlchemySession.from_url("limit_corrupt", url=DB_URL, create_tables=True)
 
@@ -565,12 +566,17 @@ async def test_get_items_limit_skips_corrupt_newest_rows():
         async with sess.begin():
             await sess.execute(
                 insert(session._messages).values(
-                    {"session_id": session.session_id, "message_data": "not valid json {{{"}
+                    {"session_id": session.session_id, "message_data": message_data}
                 )
             )
 
     limited = await session.get_items(limit=2)
-    assert [item.get("content") for item in limited] == ["valid 1", "valid 2"]
+    history = await session.get_items()
+    assert limited == [
+        {"role": "assistant", "content": "valid 1"},
+        {"role": "user", "content": "valid 2"},
+    ]
+    assert history == [{"role": "user", "content": "valid 0"}, *limited]
 
 
 async def test_get_items_limit_returns_fewer_when_history_exhausted():

@@ -791,7 +791,10 @@ async def test_non_string_message_data_is_skipped(session: MongoDBSession) -> No
     assert items[0].get("content") == "valid"
 
 
-async def test_get_items_limit_skips_corrupt_newest_docs(session: MongoDBSession) -> None:
+@pytest.mark.parametrize("message_data", ["not valid json {{{", "null"], ids=["malformed", "null"])
+async def test_get_items_limit_skips_corrupt_newest_docs(
+    session: MongoDBSession, message_data
+) -> None:
     """limit counts valid items, expanding past corrupt newest documents."""
     await session.add_items(
         [
@@ -806,12 +809,17 @@ async def test_get_items_limit_skips_corrupt_newest_docs(session: MongoDBSession
         "_id": FakeObjectId(),
         "session_id": session.session_id,
         "seq": 999,
-        "message_data": "not valid json {{{",
+        "message_data": message_data,
     }
     session._messages._docs[id(bad_doc["_id"])] = bad_doc
 
     limited = await session.get_items(limit=2)
-    assert [item.get("content") for item in limited] == ["valid 1", "valid 2"]
+    history = await session.get_items()
+    assert limited == [
+        {"role": "assistant", "content": "valid 1"},
+        {"role": "user", "content": "valid 2"},
+    ]
+    assert history == [{"role": "user", "content": "valid 0"}, *limited]
 
 
 async def test_get_items_limit_returns_fewer_when_history_exhausted(
