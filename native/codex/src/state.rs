@@ -18,7 +18,9 @@ use codex_protocol::models::{
     ContentItem, ContentItemProvenance, FunctionCallOutputContentItem, ResponseItem, input_text,
 };
 use codex_protocol::openai_models::{ModelInfo, TruncationPolicyConfig};
-use codex_protocol::protocol::{EventMsg, HookEventName, TokenUsage, TokenUsageInfo};
+use codex_protocol::protocol::{
+    EventMsg, HookEventName, InterAgentCommunication, TokenUsage, TokenUsageInfo,
+};
 use codex_thread_store::{InMemoryThreadStore, StoredThreadHistory};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -585,8 +587,11 @@ impl Snapshot {
         // Pending history can itself contain a new user boundary.
         let mut earlier = pending > 0;
         let mut count = |message: &ResponseItemEnvelope| {
-            if message.item.is_user_message()
-                || matches!(message.item, ResponseItem::AgentMessage { .. })
+            if !earlier
+                && (message.item.is_user_message()
+                    || matches!(message.item, ResponseItem::AgentMessage { .. })
+                    || matches!(&message.item, ResponseItem::Message { role, content, .. }
+                    if role == "assistant" && InterAgentCommunication::is_message_content(content)))
             {
                 earlier = true;
             } else if earlier

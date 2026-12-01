@@ -732,7 +732,7 @@ class _CodexModel(Model):
                 "user_location": location,
                 "search_content_types": web.search_content_types,
             }
-        settings = {
+        settings: dict[str, object] = {
             "model": self._name,
             "reasoning_effort": effort,
             "reasoning_summary": summary,

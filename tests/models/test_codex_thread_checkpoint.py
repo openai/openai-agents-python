@@ -1155,6 +1155,8 @@ async def test_resume_uses_current_tool_output_limit(
         pytest.param(None, 89_998, "developer", False, id="prefill-crosses"),
         pytest.param(None, 89_998, "reasoning-counted", True, id="reasoning-counted"),
         pytest.param(None, 89_998, "reasoning-extra", False, id="reasoning-extra"),
+        pytest.param(None, 89_998, "last-reasoning", True, id="ordinary-assistant"),
+        pytest.param(None, 89_998, "mail", False, id="inter-agent-boundary"),
     ],
 )
 async def test_cold_resume_at_auto_compact_limit(
@@ -1171,7 +1173,7 @@ async def test_cold_resume_at_auto_compact_limit(
     from .test_codex_mutable_tool_hooks import AUDIO_MODEL, codex_fixture, final_message
 
     # The bundled model counts earlier reasoning in usage. The fixture catalog excludes it.
-    custom_catalog = prefill == "reasoning-extra"
+    custom_catalog = prefill in ("reasoning-extra", "last-reasoning", "mail")
     port, requests, items = request.getfixturevalue(
         "audio_model_endpoint" if custom_catalog else "model_endpoint"
     )
@@ -1205,9 +1207,16 @@ async def test_cold_resume_at_auto_compact_limit(
                 api_key="synthetic-fixture-key",
             )
         answer = final_message()
-        answer["content"][0]["text"] = f"answer {i}"
+        answer_text = f"answer {i}"
+        if i == 1 and prefill == "mail":
+            answer_text = (
+                '{"author":"/root","recipient":"/root/peer","content":"x","trigger_turn":false}'
+            )
+        answer["content"][0]["text"] = answer_text
         usage = {"input_tokens": tokens, "output_tokens": 1, "total_tokens": tokens + 1}
-        if i == 0 and prefill in ("reasoning-counted", "reasoning-extra"):
+        if (i == 0 and prefill in ("reasoning-counted", "reasoning-extra")) or (
+            i == 1 and prefill in ("last-reasoning", "mail")
+        ):
             reasoning = {
                 "type": "reasoning",
                 "id": "rs_1",
@@ -1226,7 +1235,7 @@ async def test_cold_resume_at_auto_compact_limit(
         else:
             value = text
         result = await run(agent, value, session, tmp_path, stream, provider=provider)
-        assert result.final_output == f"answer {i}"
+        assert result.final_output == answer_text
         assert len(requests) == i + 1
         # Inline compaction uses the same endpoint as a user turn. Check the actual messages.
         dialogue.append(("user", text))
@@ -1239,7 +1248,7 @@ async def test_cold_resume_at_auto_compact_limit(
             or (item.get("role") == "developer" and part["text"] == developer)
             if not part["text"].startswith("<environment_context>")
         ] == dialogue
-        dialogue.append(("assistant", f"answer {i}"))
+        dialogue.append(("assistant", answer_text))
 
     assert session_ids[0] and session_ids[0] == session_ids[1]
     assert (session_ids[2] == session_ids[1]) is reuse
