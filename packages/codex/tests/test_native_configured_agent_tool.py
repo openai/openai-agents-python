@@ -715,14 +715,14 @@ async def test_retired_configured_child_has_been_losing_snapshot_authority(monke
             if operation == "poll":
                 entered = asyncio.Event()
                 release = asyncio.Event()
-                original = child_session.pending_interactions
+                original = child_session._pending_interactions
 
                 async def held_snapshot():
                     entered.set()
                     await release.wait()
                     return await original()
 
-                monkeypatch.setattr(child_session, "pending_interactions", held_snapshot)
+                monkeypatch.setattr(child_session, "_pending_interactions", held_snapshot)
                 polling = asyncio.create_task(session.pending_interactions())
                 try:
                     await entered.wait()
@@ -749,15 +749,15 @@ async def test_active_configured_child_has_been_preserving_snapshot_errors(monke
             request = boundary.requests[0]
             child_session = request._session()
             assert child_session is not None
-            original = child_session.pending_interactions
+            original = child_session._pending_interactions
 
             async def failed_snapshot():
                 raise RuntimeError("active snapshot failure")
 
-            monkeypatch.setattr(child_session, "pending_interactions", failed_snapshot)
+            monkeypatch.setattr(child_session, "_pending_interactions", failed_snapshot)
             with pytest.raises(RuntimeError, match="active snapshot failure"):
                 await session.pending_interactions()
-            monkeypatch.setattr(child_session, "pending_interactions", original)
+            monkeypatch.setattr(child_session, "_pending_interactions", original)
             await session.respond(request.reply(True))
             assert (await turn.get_result()).final_output == "parent complete"
             assert effects == ["accepted-sibling", "child-effect"]

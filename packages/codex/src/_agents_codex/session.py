@@ -7072,6 +7072,7 @@ class Session(Generic[ContextT, OutputT]):
         self._remembered_approvals: dict[tuple[str | None, str, str], _RememberedApproval] = {}
         self._restored_approval_slots: dict[tuple[str | None, int, int], _RememberedApproval] = {}
         self._approval_preparations: set[int] = set()
+        self._restored_approval_starts: set[asyncio.Event] = set()
         self._approval_ready: dict[int, _ApprovalArguments] = {}
         self._max_function_concurrency = max_function_concurrency
         # MCP publication keeps this exact captured tuple; rebinding an idle
@@ -8381,7 +8382,27 @@ class Session(Generic[ContextT, OutputT]):
             await request.respond(reply._value)
 
     async def pending_interactions(self) -> tuple[_tool_types.Interaction, ...]:
-        """Read fresh, still-live requests from this Session and its children."""
+        """Read fresh, still-live requests from this Session and its children.
+
+        On restore, let scheduled approvals start preparation. An approval waiting
+        for a callback or a function slot is visible once ready. Use interactions()
+        to wait for future requests.
+        """
+        self._check_open()
+        self._check_callback_operation("read interactions from its own Session")
+        # Finish all start waits before taking any handles. A parent request can
+        # be answered while we let an attached child's preparation start.
+        for started in tuple(self._scheduled_approval_starts()):
+            await started.wait()
+        return await self._pending_interactions()
+
+    def _scheduled_approval_starts(self) -> Iterator[asyncio.Event]:
+        yield from self._restored_approval_starts
+        for child in tuple(self._configured_children):
+            if self._configured_child_active(child):
+                yield from child.session._scheduled_approval_starts()
+
+    async def _pending_interactions(self) -> tuple[_tool_types.Interaction, ...]:
         self._check_open()
         self._check_callback_operation("read interactions from its own Session")
         seen: set[int] = set()
@@ -8457,7 +8478,7 @@ class Session(Generic[ContextT, OutputT]):
             if not self._configured_child_active(child):
                 continue
             try:
-                captured = await child.session.pending_interactions()
+                captured = await child.session._pending_interactions()
             except Exception:
                 if not self._configured_child_active(child):
                     continue
@@ -9570,11 +9591,27 @@ class Session(Generic[ContextT, OutputT]):
                     if invocation not in self._approval_ready:
                         if invocation not in self._approval_preparations:
                             self._approval_preparations.add(invocation)
+                            started = (
+                                asyncio.Event()
+                                if isinstance(state, _Submission) and state.restored_pending
+                                else None
+                            )
                             preparation = _create_task(
                                 self._prepare_managed_approval(
-                                    state, entry, request, deepcopy(message)
+                                    state, entry, request, deepcopy(message), started
                                 )
                             )
+                            if started is not None and not started.is_set():
+                                self._restored_approval_starts.add(started)
+
+                                # Cancellation can retire a task before its coroutine starts.
+                                def signal_start(
+                                    _: asyncio.Future[None], signal: asyncio.Event = started
+                                ) -> None:
+                                    signal.set()
+                                    self._restored_approval_starts.discard(signal)
+
+                                preparation.add_done_callback(signal_start)
                             state.add_callback(preparation)
                         continue
                 if new_input:
@@ -9824,7 +9861,13 @@ class Session(Generic[ContextT, OutputT]):
         entry: _tool_types._CapturedApproval,
         request: _tool_types.FunctionToolApprovalRequest[Any],
         message: dict[str, Any],
+        started: asyncio.Event | None,
     ) -> None:
+        # Setting the event schedules readers. This task keeps running until
+        # it publishes the saved approval or first suspends (e.g. on a slot).
+        if started is not None:
+            started.set()
+            self._restored_approval_starts.discard(started)
         scope = _Invocation(self)
         token = _invocation.set(scope)
         permit: asyncio.Semaphore | None = None
