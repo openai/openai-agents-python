@@ -157,8 +157,9 @@ class CodexProvider(ModelProvider):
         original = os.fspath(cwd) if cwd is not None else None
         # Path preserves the components of a pathlib path from another platform.
         local = cwd if isinstance(cwd, _PurePath) else original
-        requested = Path(local).absolute() if local is not None else Path.cwd()
-        self._cwd = str(requested.resolve()) if original is not None else str(requested)
+        path = Path(local) if local is not None else Path.cwd()
+        self._cwd = str(path.resolve() if original is not None else path)
+        requested = path.absolute()
         # Keep the caller's spelling until the selected executor's path convention is known.
         self._cwd_settings: dict[str, str | list[int]] = {
             "original_cwd": _remote_cwd_text(original if original is not None else str(requested))

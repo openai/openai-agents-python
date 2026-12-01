@@ -2275,6 +2275,41 @@ async def test_provider_keeps_relative_workspace_spelling(tmp_path, threads, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX directory search permissions")
+async def test_provider_resolves_relative_alias_from_current_directory(
+    tmp_path, threads, monkeypatch
+):
+    from pathlib import Path
+    from stat import S_IMODE
+
+    root = tmp_path.resolve()
+    parent = root / "parent"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    target = root / "workspace"
+    target.mkdir()
+    alias = child / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+    monkeypatch.chdir(child)
+    mode = S_IMODE(parent.stat().st_mode)
+    try:
+        parent.chmod(0o600)
+        if os.access(parent, os.X_OK) or Path("alias").resolve() != target:
+            pytest.skip("Requires relative symlink resolution without search access to the parent")
+        run_config = config("alias")
+    finally:
+        parent.chmod(mode)
+
+    queue, opened = threads
+    thread = FakeThread()
+    queue.append(thread)
+    await Runner.run(Agent(name="test"), "Hello", run_config=run_config)
+
+    assert opened[0][0] == str(target)
+    assert bytes(thread.settings["requested_cwd"]) == os.fsencode(alias)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "cwd", [r"C:\work\link\..\repo", "/work/link/../repo", r"\\server\share\repo"]
 )
