@@ -936,7 +936,18 @@ async def test_one_shot_reports_shutdown_failure_before_result(
 
 
 async def test_one_shot_rejects_ambiguous_storage_before_open(runtime: Runtime) -> None:
+    from agents.memory._checkpoint_stores import InMemorySessionStore
+
     provider = CodexProvider()
+    store = InMemorySessionStore()
+    async with store.lock("key"):
+        for mixed in ({"storage": store}, {"session_id": "id"}):
+            with pytest.raises(ValueError):
+                await anext(
+                    live.stream_conversation(
+                        None, provider, "turn", store=store, conversation_id="key", **mixed
+                    )
+                )
     for options in (
         {"store": Store()},
         {"conversation_id": "key"},
@@ -945,3 +956,44 @@ async def test_one_shot_rejects_ambiguous_storage_before_open(runtime: Runtime) 
         with pytest.raises(ValueError):
             await anext(live.stream_conversation(None, provider, "turn", **options))
     assert not runtime.threads
+
+
+async def test_explicit_one_shot_preserves_commit_when_close_fails(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from agents.memory._checkpoint_stores import SQLiteSessionStore
+    from agents.models._codex_session.events import TurnStream
+
+    provider = CodexProvider()
+    storage = SQLiteSessionStore(tmp_path / "sessions")
+    seed = {"version": 1, "thread_id": "root", "items": ["seed"]}
+
+    def run(text: str, **options: Any) -> TurnStream:
+        return TurnStream(
+            live.stream_conversation(None, provider, text, storage=storage, **options)
+        )
+
+    async with run("first", state=seed) as first:
+        await anext(first)
+        runtime.threads[-1].finish()
+        saved = await first.get_final_result()
+        assert saved.state["items"] == ["seed", "first"]
+
+    close = Thread.close
+
+    async def fail_after_close(thread: Thread) -> None:
+        await close(thread)
+        raise OSError("shutdown failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Thread, "close", fail_after_close)
+        async with run("second", session_id=saved.session_id) as second:
+            await anext(second)
+            runtime.threads[-1].finish()
+            with pytest.raises(OSError, match="shutdown failed"):
+                await anext(second)
+            with pytest.raises(EngineError, match="before the result"):
+                await second.get_final_result()
+
+    async with Session(None, provider, store=storage, session_id=saved.session_id) as resumed:
+        assert snapshot(resumed)["items"] == ["seed", "first", "second"]

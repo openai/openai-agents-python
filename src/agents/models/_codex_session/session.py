@@ -595,11 +595,14 @@ async def stream_conversation(
     input: str,
     *,
     state: dict[str, Any] | None = None,
+    storage: ResumableSessionStore | None = None,
     store: ResumableSessionStore | None = None,
     conversation_id: str | None = None,
     **bindings: Any,
 ) -> AsyncGenerator[RunEvent, None]:
     """Run one turn and release its root before publishing the result."""
+    if store is not None and (storage is not None or bindings.get("session_id") is not None):
+        raise ValueError("Pass either store or explicit session storage")
     if (store is None) != (conversation_id is None):
         raise ValueError("Pass store and conversation_id together")
     if store is not None:
@@ -616,7 +619,7 @@ async def stream_conversation(
         resources = AsyncExitStack()
         try:
             session = await resources.enter_async_context(
-                Session(agent, provider, state=state, **bindings)
+                Session(agent, provider, state=state, store=storage, **bindings)
             )
             async with session.stream(input) as events:
                 async for event in events:
