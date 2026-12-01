@@ -159,16 +159,19 @@ class CodexProvider(ModelProvider):
         local = cwd if isinstance(cwd, _PurePath) else original
         path = Path(local) if local is not None else Path.cwd()
         self._cwd = str(path.resolve() if original is not None else path)
-        requested = path.absolute()
+        try:
+            requested = str(path.absolute())
+        except OSError:
+            # Local resolution can succeed even when the cwd no longer has a name.
+            # An empty spelling fails only if the executor needs the missing anchor.
+            requested = ""
         # Keep the caller's spelling until the selected executor's path convention is known.
         self._cwd_settings: dict[str, str | list[int]] = {
-            "original_cwd": _remote_cwd_text(original if original is not None else str(requested))
+            "original_cwd": _remote_cwd_text(original if original is not None else requested)
         }
-        if str(requested) != self._cwd:
+        if requested != self._cwd:
             self._cwd_settings["requested_cwd"] = (
-                list(os.fsencode(requested))
-                if os.name == "posix"
-                else _remote_cwd_text(str(requested))
+                list(os.fsencode(requested)) if os.name == "posix" else _remote_cwd_text(requested)
             )
         self._config_overrides = tuple(config_overrides)
         self._api_key = api_key

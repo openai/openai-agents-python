@@ -2309,6 +2309,69 @@ async def test_provider_resolves_relative_alias_from_current_directory(
     assert bytes(thread.settings["requested_cwd"]) == os.fsencode(alias)
 
 
+def _from_removed_cwd(tmp_path, monkeypatch, create):
+    from pathlib import Path
+
+    target = tmp_path / "workspace"
+    target.mkdir()
+    (tmp_path / "alias").symlink_to(target, target_is_directory=True)
+    child = tmp_path / "child"
+    child.mkdir()
+    with monkeypatch.context() as mp:
+        mp.chdir(child)
+        child.rmdir()
+        alias = Path("../alias")
+        try:
+            alias.resolve()
+        except FileNotFoundError:
+            pytest.skip("Path.resolve() requires the removed working directory on this platform")
+        return create(alias)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="Requires removing the current directory")
+async def test_provider_resolves_local_alias_after_cwd_removal(tmp_path, threads, monkeypatch):
+    run_config = _from_removed_cwd(tmp_path, monkeypatch, config)
+    queue, opened = threads
+    queue.append(FakeThread())
+    await Runner.run(Agent(name="test"), "Hello", run_config=run_config)
+    assert opened[0][0] == str((tmp_path / "workspace").resolve())
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.skipif(os.name != "posix", reason="Requires removing the current directory")
+async def test_provider_refuses_unanchored_executor_cwd(tmp_path, model_endpoint, monkeypatch):
+    import shutil
+
+    from .test_codex_mutable_tool_hooks import codex_fixture
+
+    executor = shutil.which("codex-exec-server")
+    if executor is None:
+        pytest.skip("Requires a local Codex executor")
+    port, requests, _ = model_endpoint
+    provider = _from_removed_cwd(
+        tmp_path, monkeypatch, lambda cwd: codex_fixture(cwd, port, monkeypatch)
+    )
+    try:
+        later = tmp_path / "later"
+        later.mkdir()
+        monkeypatch.chdir(later)
+        home = tmp_path / "workspace" / "codex"
+        monkeypatch.setenv("CODEX_HOME", str(home))
+        (home / "environments.toml").write_text(
+            'default="remote"\ninclude_local=false\n[[environments]]\nid="remote"\n'
+            f'program={json.dumps(executor)}\nargs=["--listen", "stdio"]\n',
+            encoding="utf-8",
+        )
+        cfg = RunConfig(model_provider=provider, tracing_disabled=True)
+        with pytest.raises(RuntimeError, match="existing directory on the remote executor"):
+            await Runner.run(Agent(name="test"), "Hello", run_config=cfg)
+        assert not requests
+    finally:
+        await provider.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "cwd", [r"C:\work\link\..\repo", "/work/link/../repo", r"\\server\share\repo"]
