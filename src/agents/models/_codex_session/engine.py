@@ -55,6 +55,7 @@ class _NativeTransport(Protocol):
 class _Transport:
     def __init__(self, native: _NativeTransport) -> None:
         self._native = native
+        self.closing = False
         # A pending read must leave the application's default executor free for callbacks.
         self._worker = ThreadPoolExecutor(max_workers=1)
         self._reader = asyncio.Lock()
@@ -79,6 +80,8 @@ class _Transport:
             return received.result()
 
     def close(self) -> asyncio.Future[None]:
+        # Stop admitting callbacks before waking the reader. Buffered events can still drain.
+        self.closing = True
         # Wake a blocked read or full output channel before queuing the join behind it.
         self._native.request_close()
         return asyncio.get_running_loop().run_in_executor(self._worker, self._native.wait_closed)
@@ -153,8 +156,13 @@ class _TurnControl:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
+    def _can_respond(self, key: str) -> bool:
+        assert self._writer is not None
+        return key in self._pending and not self._writer.closing
+
     def dispatch(self, callbacks: _Callbacks, reply: dict[str, Any]) -> None:
-        if self.stopping:
+        assert self._writer is not None
+        if self.stopping or self._writer.closing:
             return
         key = reply["id"]
         request = ApprovalRequest(**reply["params"])
@@ -172,13 +180,18 @@ class _TurnControl:
             if request.kind == "function_tool":
                 # Keep function invocations ordered within each Codex thread.
                 async with self._tool_locks.setdefault(request.thread_id, asyncio.Lock()):
+                    if not self._can_respond(key):
+                        return
                     output = await self._invoke(key, callbacks, request)
             else:
+                if not self._can_respond(key):
+                    return
                 output = await _approve(callbacks.approve, request)
-            if key in self._pending:
+            if self._can_respond(key):
                 _write(self._writer, {"id": key, "result": output})
         except (Exception, asyncio.CancelledError) as error:
-            if self._pending.pop(key, None) is not None:
+            if self._can_respond(key):
+                self._pending.pop(key)
                 self.failure = error
                 self.interrupt()
         finally:
@@ -193,7 +206,7 @@ class _TurnControl:
             raise EngineError(f"Unknown function tool {call['tool']!r}")
         if tool.needs_approval:
             approved = await _approve(callbacks.approve, deepcopy(request))
-            if not approved or key not in self._pending:
+            if not approved or not self._can_respond(key):
                 return {
                     "success": False,
                     "contentItems": [{"type": "inputText", "text": "Rejected by application"}],

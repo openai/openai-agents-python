@@ -2,9 +2,10 @@
 
 import asyncio
 import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -12,7 +13,7 @@ from agents.models._codex_sandbox import Sandbox
 from agents.models._codex_session import engine
 from agents.models._codex_session.agent import Agent
 from agents.models._codex_session.engine import Engine
-from agents.models._codex_session.errors import RunError
+from agents.models._codex_session.errors import EngineError, RunError
 from agents.models._codex_session.hooks import Hook
 from agents.models._codex_session.store import InMemorySessionStorage
 from agents.models._codex_session.testing import mock_responses
@@ -309,3 +310,137 @@ async def test_second_cancel_during_callback_cleanup_still_closes_engine(mock_mo
             release.set()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+@asynccontextmanager
+async def hold_native_join(runtime):
+    # Hold the real transport worker at the join while the event loop continues.
+    transport = runtime._transport
+    native = transport._native
+    loop = asyncio.get_running_loop()
+    joining = asyncio.Event()
+    release = threading.Event()
+
+    def wait_closed():
+        loop.call_soon_threadsafe(joining.set)
+        assert release.wait(15)
+        native.wait_closed()
+
+    gated = Mock(wraps=native)
+    gated.wait_closed.side_effect = wait_closed
+    with patch.object(transport, "_native", gated):
+        try:
+            yield joining, release
+        finally:
+            release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["received", "scheduled", "approving"])
+async def test_close_prevents_new_callback_effects(mock_model, stage):
+    ready = asyncio.Event()
+    resume = asyncio.Event()
+    calls = []
+
+    @function_tool(needs_approval=stage == "approving")
+    async def act() -> str:
+        calls.append("act")
+        return "unexpected"
+
+    async def approve(request):
+        ready.set()
+        await resume.wait()
+        return True
+
+    @function_tool
+    async def other() -> str:
+        calls.append("other")
+        return "ok"
+
+    mock_model.call("act", {})
+    mock_model.call("other", {})
+    mock_model.reply("unaffected")
+    receive = engine._receive
+
+    async def deliver(transport):
+        reply = await receive(transport)
+        if (
+            reply.get("method") == "callback/request"
+            and not ready.is_set()
+            and stage != "approving"
+        ):
+            # Wake the owner so close runs between dispatch and handler entry.
+            ready.set()
+            if stage == "received":
+                await resume.wait()
+        return reply
+
+    runtime = Engine()
+    agent = Agent(model="fixture", tools=[act], approval_handler=approve)
+    async with runtime:
+        async with hold_native_join(runtime) as (joining, release):
+
+            async def exit_when_ready():
+                await ready.wait()
+                resume.set()
+                await runtime.__aexit__(None, None, None)
+
+            with patch.object(engine, "_receive", deliver):
+                closer = asyncio.create_task(exit_when_ready())
+                turn = asyncio.create_task(runtime.run(agent, "act", environment=None))
+                try:
+                    await asyncio.wait_for(joining.wait(), 10)
+                    async with Engine() as second:
+                        result = await asyncio.wait_for(
+                            second.run(
+                                Agent(model="fixture", tools=[other]), "other", environment=None
+                            ),
+                            10,
+                        )
+                    assert result.final_output == "unaffected"
+                    assert not closer.done()
+                    release.set()
+                    await asyncio.wait_for(closer, 10)
+                    with pytest.raises(EngineError):
+                        await asyncio.wait_for(turn, 10)
+                    assert calls == ["other"]
+                finally:
+                    resume.set()
+                    release.set()
+                    turn.cancel()
+                    closer.cancel()
+                    await asyncio.gather(turn, closer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_callback_can_close_its_own_engine(mock_model):
+    entered = asyncio.Event()
+    cleaned = asyncio.Event()
+    runtime = Engine()
+
+    @function_tool
+    async def close_engine() -> str:
+        entered.set()
+        try:
+            await runtime.__aexit__(None, None, None)
+        finally:
+            cleaned.set()
+        return "unused"
+
+    mock_model.call("close_engine", {})
+    async with runtime:
+        async with hold_native_join(runtime) as (joining, release):
+            turn = asyncio.create_task(
+                runtime.run(Agent(model="fixture", tools=[close_engine]), "close", environment=None)
+            )
+            try:
+                await asyncio.wait_for(joining.wait(), 10)
+                assert entered.is_set() and not cleaned.is_set()
+                release.set()
+                with pytest.raises(EngineError):
+                    await asyncio.wait_for(turn, 10)
+                assert cleaned.is_set()
+            finally:
+                release.set()
+                turn.cancel()
+                await asyncio.gather(turn, return_exceptions=True)

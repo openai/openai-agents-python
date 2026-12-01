@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 
 import pytest
+from openai.types.shared import Reasoning
 
 from agents import (
     Agent,
@@ -135,7 +137,7 @@ async def test_parked_script_rechecks_configuration_before_returning_result(
 
 
 async def _run_parked_change(
-    tmp_path, model_endpoint, streamed, update, *, changed, instructions=None
+    tmp_path, model_endpoint, streamed, update, *, changed, instructions=None, model_settings=None
 ):
     _, requests, items = model_endpoint
     calls = []
@@ -148,6 +150,8 @@ async def _run_parked_change(
         return "function-result"
 
     agent = Agent(name="test", instructions=instructions, tools=[welcome])
+    if model_settings is not None:
+        agent.model_settings = model_settings
     items.extend([script(), final_message()])
     async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as provider:
         config = RunConfig(model_provider=provider, tracing_disabled=True)
@@ -164,6 +168,99 @@ async def _run_parked_change(
         result = await run(agent, RunConfig(model_provider=fresh, tracing_disabled=True), streamed)
     assert result.final_output == "done" and len(requests) == 2
     return requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize(
+    "option, before, after, override, capable, expected",
+    [
+        ("model_verbosity", "low", "high", None, True, ["low", "high"]),
+        ("model_verbosity", "low", "low", None, True, ["low", "low"]),
+        ("model_verbosity", None, "low", None, True, ["low", "low"]),
+        ("model_verbosity", "low", "high", "medium", True, ["medium", "medium"]),
+        ("model_verbosity", "low", "high", None, False, [None, None]),
+        ("model_reasoning_effort", "low", "high", None, True, ["low", "high"]),
+        ("model_reasoning_effort", None, "medium", None, True, ["medium", "medium"]),
+        ("model_reasoning_effort", "low", "high", "medium", True, ["medium", "medium"]),
+        ("model_reasoning_summary", "auto", "detailed", None, True, ["auto", "detailed"]),
+        ("model_reasoning_summary", None, "none", None, True, [None, None]),
+        ("model_reasoning_summary", "auto", "detailed", "concise", True, ["concise", "concise"]),
+        ("model_reasoning_summary", "auto", "detailed", None, False, [None, None]),
+        ("service_tier", "default", "flex", None, True, [None, "flex"]),
+        ("service_tier", "default", "priority", None, False, [None, None]),
+    ],
+)
+async def test_parked_script_rechecks_effective_request_settings(
+    tmp_path,
+    model_endpoint,
+    script_home,
+    streamed,
+    option,
+    before,
+    after,
+    override,
+    capable,
+    expected,
+):
+    catalog = script_home / "catalog.json"
+    model = {
+        "slug": "fixture",
+        "display_name": "Fixture",
+        "base_instructions": "Use the available tools.",
+        "shell_type": "unified_exec",
+        "tool_mode": "code_mode_only",
+        "supported_reasoning_levels": [],
+        "visibility": "list",
+        "supported_in_api": True,
+        "support_verbosity": capable,
+        "default_verbosity": "low",
+        "default_reasoning_level": "medium",
+        "default_reasoning_summary": "none",
+        "supports_reasoning_summary_parameter": capable,
+        "experimental_supported_tools": [],
+        "priority": 0,
+        "truncation_policy": {"mode": "tokens", "limit": 10000},
+    }
+    catalog.write_text(json.dumps({"models": [model]}))
+    config_file = script_home / "config.toml"
+    original = (
+        f'model = "fixture"\nmodel_catalog_json = {json.dumps(str(catalog))}\n'
+        + config_file.read_text()
+    )
+
+    def configure(value):
+        setting = f'{option} = "{value}"\n' if value is not None else ""
+        config_file.write_text(setting + original)
+
+    settings = None
+    if override is not None:
+        if option == "model_verbosity":
+            settings = ModelSettings(verbosity=override)
+        elif option == "model_reasoning_effort":
+            settings = ModelSettings(reasoning=Reasoning(effort=override))
+        else:
+            settings = ModelSettings(reasoning=Reasoning(summary=override))
+
+    def sent(request):
+        return {
+            "model_verbosity": (request.get("text") or {}).get("verbosity"),
+            "model_reasoning_effort": request["reasoning"].get("effort"),
+            "model_reasoning_summary": request["reasoning"].get("summary"),
+            "service_tier": request.get("service_tier"),
+        }[option]
+
+    configure(before)
+    requests = await _run_parked_change(
+        tmp_path,
+        model_endpoint,
+        streamed,
+        lambda: configure(after),
+        changed=expected[0] != expected[1],
+        model_settings=settings,
+    )
+    assert [sent(request) for request in requests] == expected
 
 
 @pytest.mark.asyncio
@@ -303,13 +400,18 @@ async def test_parked_script_rechecks_executor_directory(
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
 @pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("change", ["feature", "verbosity"])
 async def test_parked_configuration_failure_joins_cleanup(
-    tmp_path, model_endpoint, script_home, monkeypatch, streamed
+    tmp_path, model_endpoint, script_home, monkeypatch, streamed, change
 ):
     from agents.models import _codex_tool_hooks
     from agents.models._codex_hook_relay import serve_hook
 
     port, requests, items = model_endpoint
+    config_file = script_home / "config.toml"
+    original = config_file.read_text()
+    if change == "verbosity":
+        config_file.write_text('model_verbosity = "low"\n' + original)
     closing, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     threads = []
 
@@ -330,7 +432,10 @@ async def test_parked_configuration_failure_joins_cleanup(
     async def welcome(name: str) -> str:
         # Hold the native thread so garbage collection cannot make the close assertion pass.
         threads.append(next(iter(provider._scripts.values())).thread)
-        configure_script(script_home, port, code_mode=False)
+        if change == "verbosity":
+            config_file.write_text('model_verbosity = "high"\n' + original)
+        else:
+            configure_script(script_home, port, code_mode=False)
         return "function-result"
 
     monkeypatch.setattr(_codex_tool_hooks, "serve_hook", observed_hook)

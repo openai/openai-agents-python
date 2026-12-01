@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 
+use codex_core::config::Config;
 use codex_core_api::{
     StartIfIdleSubmission, StartThreadOptions, TurnInputRequest, TurnStartOptions,
     WithTurnExtensionData,
@@ -134,11 +135,64 @@ struct ThreadLease {
 }
 
 impl ThreadLease {
+    // A parked script keeps the same model client and turn settings. Only reject
+    // edits that would change what Core sends on the next sample.
+    async fn request_settings_changed(&self, current: &Config, original: &Config) -> bool {
+        if current.model_verbosity == original.model_verbosity
+            && current.model_reasoning_effort == original.model_reasoning_effort
+            && current.model_reasoning_summary == original.model_reasoning_summary
+            && current.service_tier == original.service_tier
+        {
+            return false;
+        }
+
+        let model = self.session.thread.selected_model_info().await;
+        let effort = |config: &Config| {
+            config
+                .model_reasoning_effort
+                .as_ref()
+                .or(model.default_reasoning_level.as_ref())
+                .map(|effort| model.resolve_reasoning_effort(effort.clone()))
+        };
+        let summary = |config: &Config| {
+            config
+                .model_reasoning_summary
+                .unwrap_or(model.default_reasoning_summary)
+        };
+        let tier = |config: &Config| {
+            model
+                .service_tier_for_request(config.service_tier.clone())
+                .filter(|tier| {
+                    config.features.service_tier_enabled(tier)
+                        && (!config.model_provider.is_amazon_bedrock()
+                            || model
+                                .service_tiers
+                                .iter()
+                                .any(|supported| supported.id == *tier))
+                })
+        };
+
+        (model.support_verbosity
+            && current.model_verbosity.or(model.default_verbosity)
+                != original.model_verbosity.or(model.default_verbosity))
+            || effort(current) != effort(original)
+            || (summary(current) != summary(original)
+                && model.supports_reasoning_summary_parameter
+                && codex_model_provider::create_model_provider(
+                    current.model_provider.clone(),
+                    None,
+                )
+                .capabilities()
+                .reasoning_summaries)
+            || tier(current) != tier(original)
+    }
+
     // The Runner callback can change the provider, policy or workspace while the script waits.
     async fn check_continuation(&self) -> NativeResult<()> {
         let current = Box::pin(prepare_config(&self.services, &self.settings)).await?;
         let original = self.session.thread.config().await;
         if current.model != original.model
+            || self.request_settings_changed(&current, &original).await
             || current.base_instructions != original.base_instructions
             || (!self.overrides_developer_instructions
                 && current
