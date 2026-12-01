@@ -106,8 +106,16 @@ async def _register(url: str, credential: str, local: str, hashed: str) -> None:
         delay = min(delay * 2, 30)
 
 
+async def _exit_status(process: asyncio.subprocess.Process) -> int:
+    # An already pending wait() can depend on pipe EOF. A helper may keep stdout
+    # open until serve() sees the exit and shuts down the process group or job.
+    while (status := process.returncode) is None:  # noqa: ASYNC110
+        await asyncio.sleep(0.1)
+    return status
+
+
 async def _watch(process: asyncio.subprocess.Process) -> None:
-    raise RuntimeError(f"exec-server exited (status {await process.wait()})")
+    raise RuntimeError(f"exec-server exited (status {await _exit_status(process)})")
 
 
 async def _run(command: tuple[Path, ...], url: str, hashed: str, credential: str | None) -> None:
@@ -123,7 +131,7 @@ async def _run(command: tuple[Path, ...], url: str, hashed: str, credential: str
                 await until_first(_watch(process), _register(url, credential, local, hashed))
             else:
                 print(local, flush=True)
-                if await process.wait():
+                if await _exit_status(process):
                     raise RuntimeError("exec-server exited unexpectedly")
     finally:
         if sys.platform != "win32":

@@ -540,6 +540,68 @@ async def test_executor_exit_withdraws_registration(cli: Path, tmp_path: Path) -
 
 
 @pytest.mark.skipif(
+    sys.platform != "linux", reason="Inspect the helper and its stdout through procfs."
+)
+@pytest.mark.parametrize("mode", ["--listen", "--gateway"])
+async def test_launcher_observes_exit_while_helper_holds_stdout(
+    cli: Path, tmp_path: Path, mode: str
+) -> None:
+    import shlex
+    import signal
+
+    # The real executor replaces the wrapper. Its helper keeps the announcement pipe open.
+    wrapper = tmp_path / "with-helper"
+    wrapper.write_text(
+        f'#!/bin/sh\nsleep 120 &\necho "$$ $!" > executor.pids\nexec {shlex.quote(str(cli))} "$@"\n'
+    )
+    wrapper.chmod(0o700)
+    reg, token = secrets.token_urlsafe(), secrets.token_urlsafe()
+    async with gateway.serve_gateway({"box": digest(reg)}, port=0) as server:
+        url = address(server) if mode == "--gateway" else "ws://127.0.0.1:0"
+        async with launch(wrapper, tmp_path, url, reg, token, mode=mode) as child:
+            assert child.stdout is not None
+            announced = (await asyncio.wait_for(child.stdout.readline(), 35)).decode().strip()
+            async with dial(announced, token) as ws:
+                await ws.send(
+                    json.dumps(
+                        {
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {"clientName": "test", "resumeSessionId": None},
+                        }
+                    )
+                )
+                reply = json.loads(await asyncio.wait_for(ws.recv(), 10))
+                assert reply["id"] == 1 and "result" in reply
+                executor_pid, helper_pid = map(
+                    int, (tmp_path / "executor.pids").read_text().split()
+                )
+                helper = Path(f"/proc/{helper_pid}")
+                assert (helper / "fd/1").readlink() == Path(f"/proc/{executor_pid}/fd/1").readlink()
+                os.kill(executor_pid, signal.SIGTERM)
+                await asyncio.wait_for(ws.wait_closed(), 15)
+            status = await asyncio.wait_for(child.wait(), 15)
+            # A stopped orphan may remain a zombie until the system reaps it.
+            for _ in range(100):
+                try:
+                    state = (helper / "stat").read_text().rsplit(")", 1)[1].split()[0]
+                except (FileNotFoundError, ProcessLookupError):
+                    break
+                if state == "Z":
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                pytest.fail("The stdout-holding helper survived launcher exit.")
+            if mode == "--gateway":
+                assert status != 0
+                await denied(dial(url, token))
+            else:
+                assert status == 0
+                with pytest.raises(OSError):
+                    await dial(announced, token)
+
+
+@pytest.mark.skipif(
     os.name != "posix", reason="Uses SIGINT to stop the simulated Windows launcher."
 )
 @pytest.mark.parametrize("mode", ["--listen", "--gateway"])
