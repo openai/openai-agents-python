@@ -2,13 +2,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 
+import pytest
 from pydantic import BaseModel
 
 from agents.models._codex_session.agent import Agent
 from agents.models._codex_session.items import ToolCallOutputItem
 from agents.models._codex_session.tool import function_tool, tool
 from tests.fixtures.codex_session._model import CODE_MODEL, DIRECT_MODEL
+
+
+def test_missing_docstring_parser_explains_install(monkeypatch):
+    monkeypatch.setitem(sys.modules, "docstring_parser", None)
+
+    def greet(name: str) -> str:
+        return f"Hello, {name}!"
+
+    with pytest.raises(ModuleNotFoundError) as exc:
+        function_tool(greet)
+    assert exc.value.name == "docstring_parser"
+    assert 'uv pip install "docstring-parser>=0.16"' in str(exc.value)
 
 
 class LineItem(BaseModel):

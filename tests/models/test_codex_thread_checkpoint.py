@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import zlib
 from contextlib import aclosing
 from typing import Any
 
@@ -11,6 +13,7 @@ import pytest
 
 from agents import Agent, AgentHooks, RunConfig, Runner, function_tool
 from agents.memory.resumable_session import ResumableSession, ResumableSessionError
+from agents.models._codex_state import _ThreadState
 from agents.models.codex import CodexProvider
 from agents.result import RunResult, RunResultStreaming
 from tests.memory.test_resumable_session import MemoryStore
@@ -20,6 +23,18 @@ from .test_codex_mutable_tool_hooks import (
     session_ids as session_ids,
 )
 from .test_codex_provider import FakeThread, threads as threads
+
+
+def saved_thread_state(revision: str) -> tuple[str, _ThreadState]:
+    nonce, state = _ThreadState.unpack(revision)
+    assert state is not None
+    return nonce, state
+
+
+def without_policy(nonce: str, state: _ThreadState, key: str) -> str:
+    snapshot = json.loads(state.snapshot)
+    snapshot.pop(key, None)
+    return state.model_copy(update={"snapshot": json.dumps(snapshot)}).pack(nonce)
 
 
 class SnapshotThread(FakeThread):
@@ -187,12 +202,47 @@ async def test_failed_save_does_not_publish_native_success(tmp_path, threads):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["base64", "truncated", "trailing", "checksum", "json"])
+async def test_malformed_compact_checkpoint(damage):
+    raw = b'{"count":1,"sdk_digest":"digest","identity":"id","snapshot":"{}"}'
+    compressed = zlib.compress(raw)
+    if damage == "truncated":
+        compressed = compressed[:-1]
+    elif damage == "trailing":
+        compressed += b"extra"
+    elif damage == "checksum":
+        compressed = compressed[:-1] + bytes([compressed[-1] ^ 1])
+    elif damage == "json":
+        compressed = zlib.compress(b"not json")
+    payload = base64.b64encode(compressed).decode("ascii")
+    if damage == "base64":
+        payload += "!"
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    row = store.checkpoint(session.session_id)
+    row["revision"] += ":codex-z1:" + payload
+    store.records[session.session_id] = json.dumps(row)
+    with pytest.raises(ResumableSessionError) as error:
+        await ResumableSession.resume(store, session.session_id)
+    assert error.value.reason == "malformed"
+
+
+@pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
-@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize(
+    ("streamed", "legacy"),
+    [pytest.param(False, False, id="False"), pytest.param(True, False, id="True"), (False, True)],
+)
 async def test_embedded_thread_identity_after_cold_restore(
-    tmp_path, monkeypatch, model_endpoint, session_ids, streamed
+    tmp_path, monkeypatch, model_endpoint, session_ids, streamed, legacy
 ):
     from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    class LimitedStore(MemoryStore):
+        async def save(self, session_id: str, value: str, *, expected: str | None) -> bool:
+            if len(value.encode("utf-8")) > 65_535:
+                raise ValueError("Checkpoint exceeds the store's byte limit.")
+            return await super().save(session_id, value, expected=expected)
 
     port, requests, items = model_endpoint
     usage = {
@@ -203,7 +253,7 @@ async def test_embedded_thread_identity_after_cold_restore(
         "output_tokens_details": {"reasoning_tokens": 1},
     }
     items.extend([(final_message(), usage), (final_message(), usage)])
-    store = MemoryStore()
+    store = LimitedStore()
     session = await ResumableSession.create(store)
     agent = Agent(name="test", model_settings={"preserve_raw_usage": True})
     first = codex_fixture(tmp_path, port, monkeypatch)
@@ -216,15 +266,15 @@ async def test_embedded_thread_identity_after_cold_restore(
         )
     assert result.final_output == "done"
 
-    def saved_snapshot() -> dict[str, Any]:
-        revision = store.checkpoint(session.session_id)["revision"]
-        binding = json.loads(revision.split(":codex:", 1)[1])
-        snapshot = json.loads(binding["snapshot"])
-        assert isinstance(snapshot, dict)
-        return snapshot
-
-    before = saved_snapshot()
+    # Check the stored format independently of the reader and reconstruct the old plain JSON.
+    row = store.checkpoint(session.session_id)
+    nonce, encoded = row["revision"].split(":codex-z1:")
+    payload = zlib.decompress(base64.b64decode(encoded, validate=True)).decode("utf-8")
+    before = json.loads(json.loads(payload)["snapshot"])
     assert before["version"] == 1 and "codex_revision" not in before
+    if legacy:
+        row["revision"] = nonce + ":codex:" + payload
+        store.records[session.session_id] = json.dumps(row)
     fresh = await ResumableSession.resume(store, session.session_id)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "fresh-home"))
     (tmp_path / "fresh-home").mkdir()
@@ -244,7 +294,8 @@ async def test_embedded_thread_identity_after_cold_restore(
             result = await Runner.run(agent, "next input", session=fresh, run_config=config)
             observed = result
     assert observed.final_output == "done"
-    after = saved_snapshot()
+    _, saved = saved_thread_state(store.checkpoint(session.session_id)["revision"])
+    after = json.loads(saved.snapshot)
     assert after["thread_id"] == before["thread_id"]
     assert len(after["items"]) > len(before["items"])
     assert after["items"][: len(before["items"])] == before["items"]
@@ -308,7 +359,7 @@ async def test_resume_uses_current_environment_context(
 
     def snapshot():
         revision = store.checkpoint(session.session_id)["revision"]
-        return json.loads(json.loads(revision.split(":codex:", 1)[1])["snapshot"])
+        return json.loads(saved_thread_state(revision)[1].snapshot)
 
     async def resume(source, text):
         fresh = await ResumableSession.resume(source, session.session_id)
@@ -323,15 +374,11 @@ async def test_resume_uses_current_environment_context(
     assert result.final_output == "done"
     original = snapshot()
     row = store.checkpoint(session.session_id)
-    nonce, saved = row["revision"].split(":codex:", 1)
+    nonce, saved = saved_thread_state(row["revision"])
     # Replay the same SDK history without its optional native snapshot as the wire control.
     replay.records[session.session_id] = json.dumps({**row, "revision": nonce})
     if legacy:
-        binding = json.loads(saved)
-        older = json.loads(binding["snapshot"])
-        older.pop("environment_policy", None)
-        binding["snapshot"] = json.dumps(older)
-        row["revision"] = nonce + ":codex:" + json.dumps(binding)
+        row["revision"] = without_policy(nonce, saved, "environment_policy")
         store.records[session.session_id] = json.dumps(row)
 
     configure(after)
@@ -423,14 +470,10 @@ async def test_resume_uses_current_instruction_sections(
     result = await run(agent, literal, session, tmp_path, streamed, provider=first)
     assert result.final_output == "done"
     row = store.checkpoint(session.session_id)
-    nonce, saved = row["revision"].split(":codex:", 1)
+    nonce, saved = saved_thread_state(row["revision"])
     replay.records[session.session_id] = json.dumps({**row, "revision": nonce})
     if legacy:
-        binding = json.loads(saved)
-        snapshot = json.loads(binding["snapshot"])
-        snapshot.pop("instruction_policy", None)
-        binding["snapshot"] = json.dumps(snapshot)
-        row["revision"] = nonce + ":codex:" + json.dumps(binding)
+        row["revision"] = without_policy(nonce, saved, "instruction_policy")
         store.records[session.session_id] = json.dumps(row)
 
     config.write_text(f"{flag} = {json.dumps(after)}\ninclude_environment_context = false\n")
@@ -474,7 +517,7 @@ async def test_declined_prefix_is_not_saved_after_sdk_replay(tmp_path, monkeypat
     async with aclosing(first):
         config = RunConfig(model_provider=first, tracing_disabled=True)
         await Runner.run(agent, "first input", session=session, run_config=config)
-    assert ":codex:" in json.loads(store.records[session.session_id])["revision"]
+    assert _ThreadState.unpack(store.checkpoint(session.session_id)["revision"])[1] is not None
 
     _install_hook(tmp_path / "codex", "SessionStart", matcher="startup", block=False)
     fresh = await ResumableSession.resume(store, session.session_id)
@@ -489,8 +532,7 @@ async def test_declined_prefix_is_not_saved_after_sdk_replay(tmp_path, monkeypat
     text = json.dumps(requests[-1]["input"])
     assert text.count("first input") == text.count("next input") == 1
     assert "fixture-start-1" in text
-    has_snapshot = ":codex:" in json.loads(store.records[session.session_id])["revision"]
-    assert not has_snapshot
+    assert _ThreadState.unpack(store.checkpoint(session.session_id)["revision"])[1] is None
 
 
 @pytest.mark.asyncio
@@ -697,15 +739,11 @@ async def test_resume_uses_current_image_policy(
         assert result.final_output == "done"
         if index == 0:
             row = store.checkpoint(session.session_id)
-            nonce, saved = row["revision"].split(":codex:")
+            nonce, saved = saved_thread_state(row["revision"])
             # Replay the exact SDK prefix without the optional native state as a wire control.
             replay.records[session.session_id] = json.dumps({**row, "revision": nonce})
             if legacy:
-                state = json.loads(saved)
-                snapshot = json.loads(state["snapshot"])
-                snapshot.pop("image_policy", None)
-                state["snapshot"] = json.dumps(snapshot)
-                row["revision"] = nonce + ":codex:" + json.dumps(state)
+                row["revision"] = without_policy(nonce, saved, "image_policy")
                 store.records[session.session_id] = json.dumps(row)
 
     def projected_image(request):
@@ -1058,13 +1096,9 @@ async def test_resume_uses_current_tool_output_limit(
             run_config=RunConfig(model_provider=first, tracing_disabled=True),
         )
     row = store.checkpoint(session.session_id)
-    nonce, saved = row["revision"].split(":codex:")
+    nonce, saved = saved_thread_state(row["revision"])
     if legacy:
-        state = json.loads(saved)
-        snapshot = json.loads(state["snapshot"])
-        snapshot.pop("truncation_policy", None)
-        state["snapshot"] = json.dumps(snapshot)
-        row["revision"] = nonce + ":codex:" + json.dumps(state)
+        row["revision"] = without_policy(nonce, saved, "truncation_policy")
         store.records[session.session_id] = json.dumps(row)
     # Replay the exact same SDK history without its optional native snapshot as the control.
     replay = MemoryStore()

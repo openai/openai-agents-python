@@ -69,7 +69,16 @@ def function_tool(
     """Turn a sync or async function into a tool using its signature and docstring."""
 
     def decorate(fn: _Function) -> FunctionTool:
-        import docstring_parser
+        try:
+            import docstring_parser
+        except ModuleNotFoundError as exc:
+            if exc.name != "docstring_parser":
+                raise
+            raise ModuleNotFoundError(
+                "Install docstring-parser for private function tools with "
+                '`uv pip install "docstring-parser>=0.16"`.',
+                name=exc.name,
+            ) from exc
 
         name = fn.__name__ if name_override is None else name_override
         doc = docstring_parser.parse(inspect.getdoc(fn) or "")

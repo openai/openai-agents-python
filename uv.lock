@@ -2879,7 +2879,6 @@ version = "0.25.0"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
-    { name = "docstring-parser" },
     { name = "griffelib" },
     { name = "httpx2" },
     { name = "mcp" },
@@ -2995,6 +2994,7 @@ dev = [
     { name = "coverage" },
     { name = "cryptography" },
     { name = "dapr" },
+    { name = "docstring-parser" },
     { name = "eval-type-backport" },
     { name = "fakeredis" },
     { name = "fastapi" },
@@ -3053,7 +3053,6 @@ requires-dist = [
     { name = "e2b-code-interpreter", marker = "extra == 'e2b'", specifier = "==2.8.1" },
     { name = "filelock", marker = "extra == 'litellm'", specifier = ">=3.20.3" },
     { name = "graphviz", marker = "extra == 'viz'", specifier = ">=0.17" },
-    { name = "docstring-parser", specifier = ">=0.16" },
     { name = "griffelib", specifier = ">=2,<3" },
     { name = "grpcio", marker = "extra == 'dapr'", specifier = ">=1.60.0" },
     { name = "h2", marker = "extra == 'e2b'", specifier = ">=4.4.1" },
@@ -3101,6 +3100,7 @@ dev = [
     { name = "coverage", specifier = ">=7.6.12" },
     { name = "cryptography", specifier = ">=45.0,<51" },
     { name = "dapr", specifier = ">=1.14.0" },
+    { name = "docstring-parser", specifier = ">=0.16" },
     { name = "eval-type-backport", specifier = ">=0.2.2" },
     { name = "fakeredis", specifier = ">=2.31.3" },
     { name = "fastapi", specifier = ">=0.110.0,<1" },

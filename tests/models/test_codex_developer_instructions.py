@@ -18,6 +18,7 @@ from .test_codex_mutable_tool_hooks import (
     model_endpoint as model_endpoint,
     session_ids as session_ids,
 )
+from .test_codex_thread_checkpoint import saved_thread_state
 
 
 @pytest.mark.asyncio
@@ -80,8 +81,8 @@ async def test_cold_restore_uses_current_developer_instructions(
         assert [text for role, text in parts if role == "developer" and text in rules and text] == (
             [rule] if rule else []
         )
-        revision = json.loads(store.records[session.session_id])["revision"]
-        snapshot = json.loads(json.loads(revision.partition(":codex:")[2])["snapshot"])
+        nonce, state = saved_thread_state(store.checkpoint(session.session_id)["revision"])
+        snapshot = json.loads(state.snapshot)
         saved = snapshot["items"]
         if not added:
             assert saved[: len(previous)] == previous
@@ -90,9 +91,7 @@ async def test_cold_restore_uses_current_developer_instructions(
         if index == 0 and rule is None:
             # Replay the identical SDK transcript without the optional native checkpoint.
             row = store.checkpoint(session.session_id)
-            replay.records[session.session_id] = json.dumps(
-                {**row, "revision": row["revision"].split(":codex:", 1)[0]}
-            )
+            replay.records[session.session_id] = json.dumps({**row, "revision": nonce})
 
     if rules[0] is None:
         monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home-1"))
@@ -164,7 +163,7 @@ async def test_cold_restore_uses_current_model_base(
 
     def snapshot():
         revision = store.checkpoint(sid)["revision"]
-        return json.loads(revision.split(":codex:", 1)[1])["snapshot"]
+        return saved_thread_state(revision)[1].snapshot
 
     configure(old)
     await turn(
@@ -177,15 +176,13 @@ async def test_cold_restore_uses_current_model_base(
     # Replay the same SDK transcript without its optional native prefix.
     row = store.checkpoint(sid)
     replay = MemoryStore()
-    replay.records[sid] = json.dumps({**row, "revision": row["revision"].split(":codex:", 1)[0]})
+    nonce, saved = saved_thread_state(row["revision"])
+    replay.records[sid] = json.dumps({**row, "revision": nonce})
     if change == "unknown":
         # An older incremental window may lack the kind identifying its saved base.
-        nonce, saved = row["revision"].split(":codex:", 1)
-        binding = json.loads(saved)
-        binding["snapshot"] = original.replace('"model.base_instructions"', '"unknown"')
-        store.records[sid] = json.dumps(
-            {**row, "revision": nonce + ":codex:" + json.dumps(binding)}
-        )
+        changed = original.replace('"model.base_instructions"', '"unknown"')
+        revision = saved.model_copy(update={"snapshot": changed}).pack(nonce)
+        store.records[sid] = json.dumps({**row, "revision": revision})
     configure({"same": old, "unknown": old, "replace": new, "remove": None}[change])
 
     async def resume(source_store, value):

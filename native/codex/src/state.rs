@@ -384,18 +384,12 @@ impl Snapshot {
         let mut compatible = true;
         let items = &mut self.native.history.items;
         items.retain_mut(|item| match item {
-            RolloutItem::ResponseItem(message) => refresh_context(message, &mut pending),
+            RolloutItem::ResponseItem(message) => refresh_instructions(message, &mut pending),
             RolloutItem::Compacted(compaction) => {
                 if let Some(history) = compaction.replacement_history.as_mut() {
                     let mut pending = instructions;
-                    history.retain_mut(|message| refresh_context(message, &mut pending));
+                    history.retain_mut(|message| refresh_instructions(message, &mut pending));
                     compatible &= pending.is_none();
-                }
-                true
-            }
-            RolloutItem::WorldState(world) => {
-                for key in ["skills", "host_skills", "cloud_skills"] {
-                    world.state.remove(key);
                 }
                 true
             }
@@ -610,7 +604,7 @@ fn has_hook_context(message: &ResponseItemEnvelope) -> bool {
         })
 }
 
-fn refresh_context(message: &mut ResponseItemEnvelope, pending: &mut Option<&str>) -> bool {
+fn refresh_instructions(message: &mut ResponseItemEnvelope, pending: &mut Option<&str>) -> bool {
     if message
         .metadata
         .as_ref()
@@ -627,7 +621,7 @@ fn refresh_context(message: &mut ResponseItemEnvelope, pending: &mut Option<&str
     else {
         return true;
     };
-    if !matches!(role.as_str(), "developer" | "user") || content.is_empty() {
+    if role != "developer" || content.is_empty() {
         return true;
     }
     let Some(sources) = &mut meta.content_item_metadata else {
@@ -636,25 +630,24 @@ fn refresh_context(message: &mut ResponseItemEnvelope, pending: &mut Option<&str
     // Core groups multiple context fragments in one message. Its two metadata
     // arrays describe positions in content, including any permissions alongside skills.
     for i in (0..sources.len().min(content.len())).rev() {
-        let configured = role == "developer"
-            && matches!(
-                sources[i].provenance,
-                ContentItemProvenance::DeveloperInstructions {
-                    from_additional_requirements: false
-                }
-            );
-        if configured && let Some(text) = pending.take() {
+        if !matches!(
+            sources[i].provenance,
+            ContentItemProvenance::DeveloperInstructions {
+                from_additional_requirements: false
+            }
+        ) {
+            continue;
+        }
+        if let Some(text) = pending.take() {
             content[i] = input_text(text);
             continue;
         }
-        if configured || matches!(sources[i].provenance, ContentItemProvenance::Skills) {
-            content.remove(i);
-            sources.remove(i);
-            if let Some(kinds) = &mut meta.content_item_kinds
-                && i < kinds.len()
-            {
-                kinds.remove(i);
-            }
+        content.remove(i);
+        sources.remove(i);
+        if let Some(kinds) = &mut meta.content_item_kinds
+            && i < kinds.len()
+        {
+            kinds.remove(i);
         }
     }
     !content.is_empty()
@@ -1064,7 +1057,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restore_refreshes_only_core_skill_context() {
+    async fn restore_preserves_skill_history_and_world_state() {
         let mut state = completed();
         let mixed = json!({
             "type": "message", "role": "developer",
@@ -1099,13 +1092,17 @@ mod tests {
             json!({"type":"world_state","payload":{"full":true,"state":{
                 "host_skills":{}, "skills":{}, "cloud_skills":{}, "agents_md":{"text":"workspace"}
             }}}),
-            json!({"type":"compacted","payload":{"message":"summary","replacement_history":[selected,user]}}),
+            json!({"type":"world_state","payload":{"full":false,"state":{
+                "host_skills":{"body":"updated catalog"}
+            }}}),
+            json!({"type":"compacted","payload":{"message":"summary","replacement_history":[mixed,selected,user]}}),
         ];
         state
             .native
             .history
             .items
             .splice(1..1, records.map(|v| serde_json::from_value(v).unwrap()));
+        let expected = serde_json::to_value(&state.native.history.items[1..]).unwrap();
         // Core intentionally skips this host-only field when it reads history.
         // It must remain in the archived record without becoming live tool authority.
         let mut original = serde_json::to_value(state.rollout()).unwrap();
@@ -1123,30 +1120,10 @@ mod tests {
         else {
             panic!("expected resumed history")
         };
-        let items = serde_json::to_value(&*resumed.history).unwrap();
-        assert_eq!(items.as_array().unwrap().len(), 7);
-        let message = &items[1]["payload"];
         assert_eq!(
-            message["content"],
-            json!([{"type":"input_text","text":"permissions"}])
+            serde_json::to_value(&resumed.history[1..]).unwrap(),
+            expected
         );
-        let meta = &message["internal_chat_message_metadata_passthrough"];
-        assert_eq!(
-            meta["content_item_kinds"],
-            json!(["permissions.instructions"])
-        );
-        assert_eq!(
-            meta["content_item_metadata"],
-            json!([{"provenance":{"type":"harness","hook":false}}])
-        );
-        assert_eq!(items[2]["payload"], user);
-        assert_eq!(items[3]["payload"], mixed);
-        assert_eq!(
-            items[4]["payload"]["state"],
-            json!({"agents_md":{"text":"workspace"}})
-        );
-        assert_eq!(items[5]["payload"]["replacement_history"], json!([user]));
-        assert!(meta.get("cell_id").is_none());
 
         let mut saved = store
             .load_history(LoadThreadHistoryParams {
