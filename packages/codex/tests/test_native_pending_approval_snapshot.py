@@ -563,3 +563,229 @@ async def test_restored_snapshot_does_not_wait_for_child_before_hook():
             await request.approve()
             assert restored.restored_turn is not None
             assert (await restored.restored_turn.get_result()).final_output == "root done"
+
+
+async def test_restored_snapshot_waits_through_inline_child_before_hook():
+    async def before(_context):
+        return Allow()
+
+    async with timeout(25), configured_agents() as values:
+        parent, _, context, _, _, effects, _, _ = values
+        tool, sibling = parent.tools
+        parent = replace(parent, tools=[replace(tool, before=before), sibling])
+        _, state = await suspend_child_requests(parent, context)
+        async with parent.session(context=context, state=state) as restored:
+            [request] = await restored.pending_interactions()
+            assert request.call_id == "child-approval-call"
+            await request.approve()
+            assert restored.restored_turn is not None
+            assert (await restored.restored_turn.get_result()).final_output == "parent complete"
+        assert effects == ["accepted-sibling", "child-effect"]
+
+
+async def approve_sibling_then_child(restored):
+    [sibling] = await asyncio.wait_for(restored.pending_interactions(), 5)
+    assert sibling.call_id == "held-sibling-call"
+    await sibling.approve()
+    await approve_child_and_finish(restored)
+
+
+async def approve_child_and_finish(restored):
+    stream = restored.interactions()
+    request = await anext(stream)
+    await stream.aclose()
+    assert request.call_id == "child-approval-call"
+    await request.approve()
+    assert restored.restored_turn is not None
+    assert (await restored.restored_turn.get_result()).final_output == "parent complete"
+
+
+async def test_restored_snapshot_does_not_wait_for_child_credentials(monkeypatch):
+    from agents import SignInWithChatGPT
+    from tests.test_native_sign_in_with_chatgpt import (
+        MODEL as PLAN_MODEL,
+        access_token,
+        plan_credentials,
+        set_endpoint,
+    )
+
+    restoring, entered = asyncio.Event(), asyncio.Event()
+    async with timeout(25), configured_agents(sibling_approval=True) as values:
+        parent, child, context, _, child_model, effects, _, sibling_done = values
+
+        async def credentials():
+            if restoring.is_set():
+                entered.set()
+                await sibling_done.wait()
+            return plan_credentials(access_token())
+
+        set_endpoint(monkeypatch, child_model.url)
+        async with NativeProvider(auth=SignInWithChatGPT(get_credentials=credentials)) as auth:
+            child = replace(child, model=PLAN_MODEL, provider=auth)
+            parent = replace(parent, tools=[child.as_tool("nested_child"), parent.tools[1]])
+            _, state = await suspend_child_requests(parent, context, count=2)
+            restoring.set()
+            async with parent.session(context=context, state=state) as restored:
+                try:
+                    await entered.wait()
+                    await approve_sibling_then_child(restored)
+                finally:
+                    sibling_done.set()
+        assert effects == ["accepted-sibling", "child-effect"]
+
+
+async def test_restored_snapshot_does_not_wait_for_failed_child_error_formatter():
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def format_error(_context, error):
+        assert isinstance(error, ValueError)
+        entered.set()
+        await release.wait()
+        return "Child unavailable"
+
+    async with timeout(25), configured_agents(sibling_approval=True) as values:
+        parent, child, context, _, _, effects, _, _ = values
+
+        def configure(agent):
+            tool = replace(agent.as_tool("nested_child"), error_function=format_error)
+            return replace(parent, tools=[tool, parent.tools[1]])
+
+        _, state = await suspend_child_requests(configure(child), context, count=2)
+        changed = configure(replace(child, instructions="Changed since suspension."))
+        async with changed.session(context=context, state=state) as restored:
+            try:
+                await entered.wait()
+                [sibling] = await asyncio.wait_for(restored.pending_interactions(), 5)
+                assert sibling.call_id == "held-sibling-call"
+                await sibling.approve()
+            finally:
+                release.set()
+            assert restored.restored_turn is not None
+            assert (await restored.restored_turn.get_result()).final_output == "parent complete"
+        assert effects == ["accepted-sibling"]
+
+
+@pytest.mark.parametrize("in_profile", [False, True])
+async def test_restored_snapshot_does_not_wait_for_child_mcp_startup(in_profile):
+    from agents import HttpMCP
+    from tests.test_native_mcp_tools import Peer
+
+    mcp = Peer()
+    async with timeout(25), configured_agents(sibling_approval=True) as values, mcp.serve() as url:
+        parent, child, context, _, _, effects, _, sibling_done = values
+        server = HttpMCP(name="records", url=url, tools=["search"], approval_mode="preapproved")
+        if in_profile:
+            target = Agent(
+                name="other",
+                instructions="Read records.",
+                model=child.model,
+                provider=child.provider,
+                tools=[server],
+            )
+            child = replace(child, handoffs=[target])
+        else:
+            child = replace(child, tools=[*child.tools, server])
+        parent = replace(parent, tools=[child.as_tool("nested_child"), parent.tools[1]])
+        _, state = await suspend_child_requests(parent, context, count=2)
+        mcp.ready_entered.clear()
+        mcp.release_ready = sibling_done
+        async with parent.session(context=context, state=state) as restored:
+            try:
+                await mcp.ready_entered.wait()
+                await approve_sibling_then_child(restored)
+            finally:
+                sibling_done.set()
+        assert effects == ["accepted-sibling", "child-effect"]
+
+
+async def test_restored_snapshot_does_not_wait_for_child_model_catalog(tmp_path, monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from agents import CodexLogin
+    from tests.test_native_codex_login import disable_model_request_compression, saved_login
+
+    disable_model_request_compression(monkeypatch)
+    restoring, entered = asyncio.Event(), asyncio.Event()
+    async with timeout(25), configured_agents(sibling_approval=True) as values:
+        parent, child, context, _, child_model, effects, _, sibling_done = values
+
+        async def catalog(_request):
+            if restoring.is_set():
+                entered.set()
+                await sibling_done.wait()
+            raise web.HTTPNotFound()
+
+        app = web.Application()
+        app.router.add_get("/v1/models", catalog)
+        app.router.add_post("/v1/responses", child_model.handle)
+        login = CodexLogin(codex_home=saved_login(tmp_path / "codex"))
+        async with TestServer(app) as server, NativeProvider(auth=login) as provider:
+            monkeypatch.setattr(
+                "_agents_codex.session._CODEX_RESPONSES_BASE_URL", str(server.make_url("/v1"))
+            )
+            child = replace(child, model="gpt-5.1-codex", provider=provider)
+            parent = replace(parent, tools=[child.as_tool("nested_child"), parent.tools[1]])
+            _, state = await suspend_child_requests(parent, context, count=2)
+            restoring.set()
+            async with parent.session(context=context, state=state) as restored:
+                try:
+                    await entered.wait()
+                    await approve_sibling_then_child(restored)
+                finally:
+                    sibling_done.set()
+        assert effects == ["accepted-sibling", "child-effect"]
+
+
+async def test_restored_snapshot_does_not_wait_for_child_storage():
+    import threading
+    from contextlib import asynccontextmanager
+
+    from agents import CustomStorage
+    from tests.native_storage_fixtures import MemorySessionStore
+
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+
+    class Store(MemorySessionStore):
+        restoring = False
+
+        def acquire(self, session_id):
+            if self.restoring:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(15)
+            return super().acquire(session_id)
+
+    store = Store()
+
+    class StoredAgent(Agent):
+        @asynccontextmanager
+        async def session(self, **kwargs):
+            async with super().session(storage=CustomStorage(store), **kwargs) as session:
+                yield session
+
+    async with timeout(25), configured_agents(sibling_approval=True) as values, peer() as middle:
+        parent, child, context, _, _, effects, _, _ = values
+        middle.respond(function_call("inner", {"input": "go"}, "middle-call"))
+        middle.respond(assistant_output("middle done"))
+        async with NativeProvider(base_url=middle.url, api_key="synthetic-middle") as provider:
+            stored = StoredAgent(
+                name="middle",
+                instructions="Run inner.",
+                model=MODEL,
+                provider=provider,
+                tools=[child.as_tool("inner")],
+            )
+            parent = replace(parent, tools=[stored.as_tool("nested_child"), parent.tools[1]])
+            _, state = await suspend_child_requests(parent, context, count=2)
+            store.restoring = True
+            async with parent.session(context=context, state=state) as restored:
+                try:
+                    await entered.wait()
+                    [sibling] = await asyncio.wait_for(restored.pending_interactions(), 5)
+                    assert sibling.call_id == "held-sibling-call"
+                    await sibling.approve()
+                finally:
+                    release.set()
+                await approve_child_and_finish(restored)
+        assert effects == ["accepted-sibling", "child-effect"]

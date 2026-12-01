@@ -1537,6 +1537,7 @@ class _ConfiguredOpening:
     on_tool_lifecycle: _ToolLifecycleCallback[Any] | None = field(default=None, repr=False)
     sandbox_lease: _EnvironmentLease | None = field(default=None, repr=False)
     checkpoint_prefix: _ProducedPrefix = field(default_factory=_ProducedPrefix)
+    snapshot_ready: asyncio.Event | None = field(default=None, repr=False)
 
 
 @_sdk_dataclass
@@ -3445,9 +3446,15 @@ def _borrow_configured_opening(
     str | None,
     _OperationObserver | None,
     _EnvironmentLease | None,
+    asyncio.Event | None,
 ]:
     invocation = _invocation.get()
     configured_opening = invocation.configured_opening if invocation is not None else None
+    snapshot_ready = (
+        configured_opening.snapshot_ready
+        if configured_opening is not None and configured_opening.agent is policy_agent
+        else None
+    )
     if (
         on_tool_lifecycle is None
         and invocation is not None
@@ -3506,6 +3513,7 @@ def _borrow_configured_opening(
         inherited_workspace,
         inherited_sandbox_observer,
         borrowed_sandbox,
+        snapshot_ready,
     )
 
 
@@ -5489,6 +5497,35 @@ def _opening_has_host_mcp(
     )
 
 
+def _release_restore_snapshot(ready: asyncio.Event | None) -> None:
+    if ready is not None:
+        ready.set()
+
+
+def _hold_local_restore_snapshot(
+    ready: asyncio.Event | None,
+    manual_restore: bool,
+    provider: NativeProvider,
+    storage: _state_types.LocalStorage | CustomStorage | None,
+    executor: Environment[Any] | None,
+    profiles: Sequence[_AgentProfile],
+    allowed_mcp: Sequence[_tool_types._MCP[Any]],
+) -> None:
+    # Wait only for the plain in-memory restore, where the SDK can attach
+    # the child on its own. Other openings may need a reply to a ready sibling.
+    if (
+        ready is not None
+        and manual_restore
+        and provider.auth is None
+        and provider.model_backend is None
+        and storage is None
+        and executor is None
+        and not profiles
+        and not allowed_mcp
+    ):
+        ready.clear()
+
+
 class Session(Generic[ContextT, OutputT]):
     """Own a native thread, its readers, and at most one active submission.
 
@@ -5961,6 +5998,7 @@ class Session(Generic[ContextT, OutputT]):
                 inherited_workspace,
                 inherited_sandbox_observer,
                 borrowed_sandbox,
+                snapshot_ready,
             ) = _borrow_configured_opening(
                 policy_agent,
                 executor,
@@ -6493,6 +6531,15 @@ class Session(Generic[ContextT, OutputT]):
                         acquired = handoff.scope
                     engine, thread, home = acquired
                 else:
+                    _hold_local_restore_snapshot(
+                        snapshot_ready,
+                        manual_restore,
+                        provider,
+                        storage,
+                        executor,
+                        profiles,
+                        allowed_mcp,
+                    )
                     engine = await _initialize_session_engine(
                         opening,
                         native,
@@ -6715,8 +6762,10 @@ class Session(Generic[ContextT, OutputT]):
                     or scoped_workspace_guidance
                     or inherited_workspace is not None
                 )
+                _release_restore_snapshot(snapshot_ready)
                 return session
             except BaseException as error:
+                _release_restore_snapshot(snapshot_ready)
                 _normalize_opening_error(error, opening.api_key)
                 opening.api_key = None
                 if opening.lease is not None:
@@ -8391,10 +8440,12 @@ class Session(Generic[ContextT, OutputT]):
     async def pending_interactions(self) -> tuple[_tool_types.Interaction, ...]:
         """Read fresh, still-live requests from this Session and its children.
 
-        On restore, let scheduled approvals start preparation and restored agent
-        tools reattach their child Sessions. An approval waiting for a callback or a
-        function slot is visible once ready. Use interactions() to wait for future
-        requests.
+        On restore, let scheduled approvals start preparation. For a plain
+        in-memory API-key session, also let runnable agent tools reattach their
+        children. A busy slot, a suspended callback or additional child setup
+        (such as storage, an environment, handoffs or MCP) can leave the child
+        unattached at the time of this read. Use interactions() to wait for
+        requests that become ready later.
         """
         self._check_open()
         self._check_callback_operation("read interactions from its own Session")
@@ -8426,9 +8477,13 @@ class Session(Generic[ContextT, OutputT]):
         requests.extend(await self._configured_requests())
         return tuple(requests)
 
+    def _release_child_snapshot(self, state: _CallbackState, call_id: str) -> asyncio.Event | None:
+        ready = self._restored_child_starts.get(call_id) if state is self._active else None
+        _release_restore_snapshot(ready)
+        return ready
+
     def _restored_child_started(self, call_id: str, _: asyncio.Task[None] | None = None) -> None:
-        if (started := self._restored_child_starts.pop(call_id, None)) is not None:
-            started.set()
+        _release_restore_snapshot(self._restored_child_starts.pop(call_id, None))
 
     def _restored_children_settled(self, _: asyncio.Future[Any]) -> None:
         for started in self._restored_child_starts.values():
@@ -19032,12 +19087,15 @@ class Session(Generic[ContextT, OutputT]):
                             )
                         continue
                     state.calls.add(call_id)
-                    self._start_native_callback(
+                    task = self._start_native_callback(
                         state,
                         self._invoke_tool(state, deepcopy(message)),
                         pending_callback,
                         native=event_native,
-                    ).add_done_callback(partial(self._restored_child_started, call_id))
+                    )
+                    if state is self._active and call_id in self._restored_child_starts:
+                        task.add_done_callback(partial(self._restored_child_started, call_id))
+                    del task
                     pending_callback = None
                 elif (
                     kind
@@ -19679,6 +19737,9 @@ class Session(Generic[ContextT, OutputT]):
         context: ToolContext[Any],
         input: str,
     ) -> str:
+        # Opening the child can run application code. If it reaches native
+        # restore inline, that phase holds the snapshot again before readers run.
+        snapshot_ready = self._release_child_snapshot(state, message["callId"])
         request = json.dumps(message)
 
         def admitted() -> bool:
@@ -19749,6 +19810,7 @@ class Session(Generic[ContextT, OutputT]):
             declaration.return_items,
             on_tool_lifecycle=self._on_tool_lifecycle,
             sandbox_lease=sandbox_lease,
+            snapshot_ready=snapshot_ready,
         )
         handler = self._interaction_handler
 
@@ -19817,7 +19879,8 @@ class Session(Generic[ContextT, OutputT]):
                     parent_callback=deepcopy(message.get("_sdk_callback")),
                 )
                 self._configured_children.append(child)
-                self._restored_child_started(message["callId"])
+                if snapshot_ready is not None:
+                    self._restored_child_started(message["callId"])
                 relay: asyncio.Task[None] | None = None
                 try:
                     if declaration.observer is not None:
@@ -20157,6 +20220,9 @@ class Session(Generic[ContextT, OutputT]):
     ) -> None:
         scope = _Invocation(self)
         token = _invocation.set(scope)
+        # A slot or before hook may need an application reply. A reader woken
+        # here rescans the events, so inline setup still waits for child dispatch.
+        snapshot_ready = self._release_child_snapshot(state, message["callId"])
         started: ToolStarted | None = None
         permit: asyncio.Semaphore | None = None
         acquired = False
@@ -20218,8 +20284,6 @@ class Session(Generic[ContextT, OutputT]):
                 permit = state.function_admission
                 # This task is already owned by state.callbacks, including while
                 # queued. Native authority must be checked again after this wait.
-                if permit.locked():
-                    self._restored_child_started(message["callId"])
                 await permit.acquire()
                 acquired = True
             # Pydantic validators are application code too. Admit the original
@@ -20405,7 +20469,6 @@ class Session(Generic[ContextT, OutputT]):
             arguments_replaced = False
             if entry.before is not None:
                 assert context is not None
-                self._restored_child_started(message["callId"])
                 decision = await self._call_decision_callback(
                     state,
                     message,
@@ -20567,6 +20630,8 @@ class Session(Generic[ContextT, OutputT]):
                     if entered_media_owner is not None:
                         entered_media_owner._tool_body_ended()
 
+            if snapshot_ready is not None:
+                snapshot_ready.clear()
             try:
                 if TYPE_CHECKING or type(entry) is not _CapturedFunction:
                     from ._hosted_mcp_binding import _CapturedHostedMCPApproval
@@ -20663,6 +20728,7 @@ class Session(Generic[ContextT, OutputT]):
                             raise
                     finally:
                         timer.cancel()
+                        _release_restore_snapshot(snapshot_ready)
                     if not self._admit_tool(state, request):
                         if body_error is not None and not isinstance(
                             body_error, asyncio.CancelledError
