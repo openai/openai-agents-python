@@ -8,6 +8,7 @@ from os import PathLike
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from ...memory.session import await_session_mutation
 from .._codex_sandbox import Sandbox
 from .engine import Engine, _Callbacks, _Interrupted, _TurnControl
 from .environment import (
@@ -146,7 +147,8 @@ class Session:
         return self._storage.lock(self.id)
 
     async def __aexit__(self, *exc: object) -> None:
-        await self.close()
+        # The enclosing Agent may hold a conversation lock until this context exits.
+        await await_session_mutation(self._start_shutdown())
 
     @property
     def id(self) -> str:
@@ -239,9 +241,12 @@ class Session:
 
     async def close(self) -> None:
         """Stop active work and shut down the session. Safe to call more than once."""
+        await asyncio.shield(self._start_shutdown())
+
+    def _start_shutdown(self) -> asyncio.Task[None]:
         if self._closing is None:
             self._closing = asyncio.create_task(self._shutdown())
-        await asyncio.shield(self._closing)
+        return self._closing
 
     async def _shutdown(self) -> None:
         async with self._lifecycle:

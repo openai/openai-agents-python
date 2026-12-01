@@ -413,10 +413,12 @@ class Engine:
         except (KeyError, TypeError, ValueError, OSError) as error:
             raise EngineError(f"Engine exchange failed: {error}") from error
         finally:
-            if control is not None:
-                await control.finish()
-            if not finished:
-                await self._close()
+            try:
+                if control is not None:
+                    await control.finish()
+            finally:
+                if not finished:
+                    await self._close()
         yield result
 
 
@@ -466,7 +468,15 @@ def _prepare_session(
         "state": state,
     }
     if isinstance(environment, LocalEnvironment):
-        params["workspace"] = str(Path(environment.workspace_directory).resolve())
+        workspace = Path(environment.workspace_directory).resolve()
+        if os.name == "posix":
+            # Rust reads the JSON path as UTF-8. Send the resolved filesystem bytes losslessly.
+            try:
+                params["workspace"] = os.fsencode(workspace).decode("utf-8")
+            except UnicodeError:
+                raise ValueError("Local workspace path is not valid UTF-8.") from None
+        else:
+            params["workspace"] = str(workspace)
     elif isinstance(environment, Sandbox):
         params["sandbox"] = environment._params()
     elif environment is not None:

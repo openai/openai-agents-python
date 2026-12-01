@@ -124,3 +124,77 @@ def test_resume_reattaches_app_code_and_sandbox(mock_model, workspace):
 
     asyncio.run(run())
     assert "Lisbon" in str(mock_model.requests[1]["input"])
+
+
+def test_local_workspace_keeps_filesystem_spelling_on_resume(mock_model, tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    localedef = shutil.which("localedef")
+    if (
+        sys.platform != "linux"
+        or not localedef
+        or not Path("/usr/share/i18n/charmaps/ISO-8859-1.gz").exists()
+    ):
+        pytest.skip("Requires Linux, localedef and ISO-8859-1 locale data.")
+    locale = "en_US.ISO-8859-1"
+    subprocess.run(
+        [localedef, "--no-archive", "-i", "en_US", "-f", "ISO-8859-1", str(tmp_path / locale)],
+        check=True,
+        timeout=30,
+    )
+    mock_model.reply("First.")
+    mock_model.reply("Second.")
+    script = (
+        "import asyncio; "
+        "from tests.models.codex_reference.test_storage import _run_local_workspace; "
+        "asyncio.run(_run_local_workspace())"
+    )
+    subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-c", script, str(tmp_path)],
+        env={**os.environ, "LOCPATH": str(tmp_path), "LC_ALL": locale},
+        check=True,
+        timeout=45,
+    )
+    assert len(mock_model.requests) == 2
+    assert "selected-site" in str(mock_model.requests[0]["input"])
+    assert "selected-after-reopen" in str(mock_model.requests[1]["input"])
+    assert all("other-site" not in str(request["input"]) for request in mock_model.requests)
+
+
+async def _run_local_workspace():
+    import os
+    import sys
+    from pathlib import Path
+
+    root = Path(sys.argv[1])
+    target = root / "caf\xc3\xa9"
+    assert os.fsencode(target.name) == b"caf\xc3\xa9"
+    sibling = root / os.fsdecode(target.name.encode("utf-8"))
+    for path, marker in ((target, "selected-site"), (sibling, "other-site")):
+        path.mkdir()
+        (path / "AGENTS.md").write_text(marker, encoding="ascii")
+    alias = root / "alias-\xe9"
+    alias.symlink_to(target, target_is_directory=True)
+    storage = InMemorySessionStorage()
+    agent = Agent(model="fixture")
+    async with agent.session(workspace=alias, storage=storage) as first:
+        await first.run("First turn")
+        key = first.id
+        state = first.snapshot()
+        assert state is not None
+        assert state["sdk_settings"]["workspace_directory"] == str(target)
+    # A fresh marker distinguishes a new read from replayed instructions.
+    (target / "AGENTS.md").write_text("selected-after-reopen", encoding="ascii")
+    async with Session.resume(key, storage=storage) as reopened:
+        await reopened.run("Second turn")
+
+    invalid = root / "bad-\xe9"
+    invalid.mkdir()
+    (root / os.fsdecode(invalid.name.encode("utf-8"))).mkdir()
+    with pytest.raises(ValueError, match="UTF-8"):
+        async with agent.session(workspace=invalid):
+            pytest.fail("Opened a different workspace")

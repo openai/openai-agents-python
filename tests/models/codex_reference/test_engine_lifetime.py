@@ -12,6 +12,8 @@ from agents.models._codex_sandbox import Sandbox
 from agents.models._codex_session import engine
 from agents.models._codex_session.agent import Agent
 from agents.models._codex_session.engine import Engine
+from agents.models._codex_session.errors import RunError
+from agents.models._codex_session.hooks import Hook
 from agents.models._codex_session.store import InMemorySessionStorage
 from agents.models._codex_session.testing import mock_responses
 from agents.models._codex_session.tool import function_tool
@@ -155,3 +157,101 @@ async def test_engines_keep_their_own_scratch_and_model_endpoint(tmp_path, nativ
                             task.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
                 assert len(first.requests) == len(second.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="The end hook uses a POSIX shell.")
+async def test_cancel_during_session_end_keeps_store_locked(mock_model, workspace):
+    store = InMemorySessionStorage()
+    options = {"store": store, "conversation_id": "key", "workspace": workspace}
+    plain = Agent(model="fixture")
+    mock_model.reply("saved")
+    saved = await plain.run("first", **options)
+    entered = workspace / "entered"
+    release = workspace / "release"
+    finished = workspace / "finished"
+    hook = Hook(
+        event="SessionEnd",
+        command="touch entered; while [ ! -f release ]; do sleep 0.02; done; touch finished",
+        timeout=15,
+    )
+    mock_model.reply("discarded")
+    task = asyncio.create_task(Agent(model="fixture", hooks=[hook]).run("second", **options))
+
+    async def wait_for_hook():
+        while not entered.exists():
+            await asyncio.sleep(0.01)
+
+    try:
+        await asyncio.wait_for(wait_for_hook(), 10)
+        for reason in ("first cancellation", "second cancellation"):
+            task.cancel(reason)
+            await asyncio.sleep(0)
+            with pytest.raises(RunError) as busy:
+                async with store.lock("key"):
+                    pytest.fail("A second owner entered before the end hook finished")
+            assert busy.value.code == "conversation_busy"
+            assert not task.done()
+    finally:
+        release.touch()
+        assert task in (await asyncio.wait({task}, timeout=10))[0]
+    with pytest.raises(asyncio.CancelledError, match="first cancellation"):
+        await task
+    assert finished.exists()
+    async with store.lock("key") as record:
+        assert record.state == saved.state
+    mock_model.reply("replacement")
+    result = await plain.run("retry", **options)
+    assert result.final_output == "replacement"
+    assert result.state.thread_id == saved.state.thread_id
+
+
+@pytest.mark.asyncio
+async def test_second_cancel_during_callback_cleanup_still_closes_engine(mock_model):
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+
+    @function_tool
+    async def hold() -> str:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaning.set()
+            await release.wait()
+        return "unused"
+
+    store = InMemorySessionStorage()
+    scratch = Path(os.environ["TMPDIR"])
+    before = set(scratch.iterdir())
+    mock_model.call("hold", {})
+    async with local_engine() as runtime:
+        task = asyncio.create_task(
+            runtime.run(
+                Agent(model="fixture", tools=[hold]),
+                "wait",
+                store=store,
+                conversation_id="key",
+                environment=None,
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 10)
+            task.cancel()
+            await asyncio.wait_for(cleaning.wait(), 10)
+            assert set(scratch.iterdir()) - before
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            assert task in (await asyncio.wait({task}, timeout=10))[0]
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            # The caller still owns the Engine context. Cancellation itself must join Core.
+            assert set(scratch.iterdir()) == before
+            async with store.lock("key") as record:
+                assert record.state is None
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
