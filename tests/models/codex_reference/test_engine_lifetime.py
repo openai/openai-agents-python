@@ -514,6 +514,7 @@ async def test_cancel_final_callback_join_holds_conversation(mock_model):
         mock_model.reply("discarded")
         with patch.object(engine, "_receive", observe):
             async with hold_native_join(runtime) as (joining, release):
+                assert runtime._transport is not None
                 native = runtime._transport._native
                 stream = runtime.stream(agent, "second", **options)
                 turn = asyncio.create_task(stream.get_final_result())
