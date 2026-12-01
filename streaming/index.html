@@ -5239,7 +5239,7 @@
   
       class-attribute
       instance-attribute
-  " href="../ref/run/#agents.run.RunConfig.session_input_callback"><code>RunConfig.session_input_callback</code></a> to customize how retrieved session history and the new user input are merged before the next model call. If you rewrite new-turn items there, the rewritten version is what gets persisted for that turn.</li>
+  " href="../ref/run/#agents.run.RunConfig.session_input_callback"><code>RunConfig.session_input_callback</code></a> to customize how retrieved session history and the new user input are merged before the next model call. See <a href="../sessions/#control-how-history-and-new-input-merge">Control how history and new input merge</a> for an example that saves repeated messages after rewriting them.</li>
 </ul>
 <h3 id="stop-when-your-event-consumer-exits-early">Stop when your event consumer exits early</h3>
 <p>The background run and the event consumer have separate lifetimes. If your application breaks out of the <code>async for</code> loop over events, raises an exception while handling an event, or cancels the consumer while it is handling an event, the run can continue making model and tool calls. Closing the event iterator with <code>aclose()</code> alone waits for the run to finish; it does not request cancellation. Cancellation while the consumer is awaiting the next event does request cancellation of the run, so do not rely on where cancellation happens to stop unwanted work.</p>
