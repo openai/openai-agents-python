@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any, cast
 
 import pytest
@@ -61,7 +62,9 @@ async def test_sticky_function_approval_preserves_another_calls_rejection(
         snapshot["context"]["approvals"] = {"record": saved["decision"]}
         state = await RunState.from_json(agent, snapshot)
     state.approve(b, always_approve=True)
-    state = await RunState.from_json(agent, state.to_json())
+    snapshot = state.to_json()
+    assert snapshot["$schemaVersion"] == "1.26"
+    state = await RunState.from_json(agent, snapshot)
 
     if streamed:
         result = Runner.run_streamed(agent, state, run_config=config)
@@ -78,18 +81,21 @@ async def test_sticky_function_approval_preserves_another_calls_rejection(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("approve_first", [True, False])
+@pytest.mark.parametrize("deferred", [False, True])
 async def test_changing_default_preserves_calls_decided_under_previous_default(
-    approve_first: bool,
+    approve_first: bool, deferred: bool
 ) -> None:
     executed: list[str] = []
 
-    @tool(needs_approval=True)
+    @tool(needs_approval=True, defer_loading=deferred)
     async def record(value: str) -> str:
         executed.append(value)
         return value
 
     def call(value: str) -> TResponseOutputItem:
-        return function_call("record", {"value": value}, call_id=value)
+        return function_call(
+            "record", {"value": value}, call_id=value, namespace="record" if deferred else None
+        )
 
     model = ScriptedModel(
         [[call("a"), call("b"), call("c")], [call("d")], [get_text_message("done")]]
@@ -100,9 +106,11 @@ async def test_changing_default_preserves_calls_decided_under_previous_default(
     a, b, c = paused.interruptions
     state = paused.to_state()
     if approve_first:
+        state.reject(a, rejection_message="Superseded denial")
         state.approve(a, always_approve=True)
         state.approve(b)
     else:
+        state.approve(a)
         state.reject(a, always_reject=True, rejection_message="Skip a")
         state.reject(b, rejection_message="Skip b")
     state = await RunState.from_json(agent, state.to_json())
@@ -110,9 +118,15 @@ async def test_changing_default_preserves_calls_decided_under_previous_default(
         state.reject(c, always_reject=True, rejection_message="Default denial")
     else:
         state.approve(c, always_approve=True)
+    state = await RunState.from_json(agent, state.to_json())
     result = await Runner.run(agent, state, run_config=config)
 
     assert result.final_output == "done"
+    context = result.context_wrapper
+    assert context.is_tool_approved("record", "a") is approve_first
+    assert context.get_rejection_message("record", "a") == (None if approve_first else "Skip a")
+    if deferred:
+        assert context.is_tool_approved("record", "future") is None
     assert sorted(executed) == (["a", "b"] if approve_first else ["c", "d"])
     outputs = [item.output for item in result.new_items if isinstance(item, ToolCallOutputItem)]
     assert outputs == (
@@ -157,7 +171,9 @@ async def test_native_tool_defaults_preserve_other_calls_denials() -> None:
     for denied, allowed in [(shell_a, shell_b), (patch_a, patch_b)]:
         state.reject(denied)
         state.approve(allowed, always_approve=True)
-    restored = await RunState.from_json(agent, state.to_json())
+    snapshot = state.to_json()
+    assert snapshot["$schemaVersion"] == "1.26"
+    restored = await RunState.from_json(agent, snapshot)
     result = await Runner.run(agent, restored, run_config=config)
 
     assert result.final_output == "done"
@@ -913,7 +929,9 @@ async def test_reused_context_snapshots_only_current_graph_approvals() -> None:
     assert len(result.interruptions) == 1
     state = result.to_state()
     state.reject(result.interruptions[0], rejection_message="Second denied")
-    restored = await RunState.from_string(second, state.to_string())
+    snapshot = state.to_string()
+    assert json.loads(snapshot)["$schemaVersion"] == "1.22"
+    restored = await RunState.from_string(second, snapshot)
     assert (
         cast(RunContextWrapper[dict[str, str]], restored._context).get_rejection_message(
             "operate", "second"

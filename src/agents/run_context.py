@@ -158,7 +158,7 @@ class _ToolInvocationRecord:
 
 
 def _normalize_approval_record(value: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Through schema 1.22, a boolean replaced the list on the default's side."""
+    """Convert older boolean defaults while preserving the remaining per-call decisions."""
     approved = value.get("approved")
     rejected = value.get("rejected")
     if not isinstance(approved, bool) and not isinstance(rejected, bool):
@@ -1256,14 +1256,14 @@ class RunContextWrapper(Generic[TContext]):
         else:
             approval_keys = self._resolve_approval_keys(approval_item) or ("unknown_tool",)
             exact_approval_key = self._resolve_approval_key(approval_item)
-            decision_keys = (exact_approval_key,) if always or call_id is None else approval_keys
+            decision_keys = (exact_approval_key,) if call_id is None else approval_keys
             approval_entries = tuple(
                 (
                     self._get_or_create_approval_entry(
                         self._function_approval_key(approval_key, approval_item) or approval_key,
                         approval_scope=scope_identity[1] if scope_identity is not None else None,
                     ),
-                    always,
+                    always and approval_key == exact_approval_key,
                 )
                 for approval_key in decision_keys
             )

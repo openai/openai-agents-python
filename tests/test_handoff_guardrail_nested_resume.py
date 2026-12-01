@@ -269,7 +269,18 @@ async def test_cancelled_child_resume_checks_config_after_approved_output(stream
     assert len(inner_model.calls) == 3
 
 
-async def test_nested_config_error_reaches_caller_across_agent_tools() -> None:
+@pytest.mark.parametrize(
+    "protected,versions",
+    [
+        pytest.param("leaf", None, id="live"),
+        pytest.param(None, ("1.22", "1.22", "1.22"), id="plain"),
+        pytest.param("outer", ("1.26", "1.22", "1.22"), id="protected-outer"),
+        pytest.param("leaf", ("1.26", "1.26", "1.26"), id="protected-leaf"),
+    ],
+)
+async def test_nested_config_error_reaches_caller_across_agent_tools(
+    protected: str | None, versions: tuple[str, str, str] | None
+) -> None:
     events: list[str] = []
 
     @tool(needs_approval=True)
@@ -289,7 +300,7 @@ async def test_nested_config_error_reaches_caller_across_agent_tools() -> None:
             ]
         )
 
-    config = RunConfig(run_handoff_input_guardrails=True)
+    outer_config = RunConfig(run_handoff_input_guardrails=True) if protected == "outer" else None
     leaf = Agent(
         name="Leaf",
         tools=[read],
@@ -300,25 +311,46 @@ async def test_nested_config_error_reaches_caller_across_agent_tools() -> None:
             ]
         ),
     )
+    leaf_tool = leaf.as_tool(
+        "leaf", "Read", run_config=RunConfig(run_handoff_input_guardrails=protected == "leaf")
+    )
     middle = Agent(
         name="Middle",
-        tools=[leaf.as_tool("leaf", "Read", run_config=config)],
+        tools=[leaf_tool],
         model=model("leaf"),
     )
     outer = Agent(
         name="Outer",
-        tools=[middle.as_tool("middle", "Delegate", failure_error_function=format_error)],
+        tools=[
+            middle.as_tool(
+                "middle", "Delegate", run_config=RunConfig(), failure_error_function=format_error
+            )
+        ],
         model=model("middle"),
     )
-    paused = await Runner.run(outer, "go")
+    paused = await Runner.run(outer, "go", run_config=outer_config)
     state = paused.to_state()
+    if versions is not None:
+        saved = json.loads(state.to_string())
+        middle_state = saved["last_processed_response"]["functions"][0]["agent_run_state"]
+        leaf_state = middle_state["last_processed_response"]["functions"][0]["agent_run_state"]
+        nodes = (saved, middle_state, leaf_state)
+        assert tuple(node["$schemaVersion"] for node in nodes) == versions
+        for name, node in zip(("outer", "middle", "leaf"), nodes, strict=True):
+            if name == protected:
+                assert node["requires_handoff_input_guardrails"] is True
+            else:
+                assert "requires_handoff_input_guardrails" not in node
+        state = await RunState.from_json(outer, saved)
     state.approve(state.get_interruptions()[0])
-    config.run_handoff_input_guardrails = False
-    with pytest.raises(UserError, match="run_handoff_input_guardrails"):
-        await Runner.run(outer, state)
-    assert events == []
+    if protected == "leaf":
+        middle.tools = [leaf.as_tool("leaf", "Read")]
+    if protected:
+        with pytest.raises(UserError, match="run_handoff_input_guardrails"):
+            await Runner.run(outer, state)
+        assert events == []
 
-    config.run_handoff_input_guardrails = True
-    resumed = await Runner.run(outer, state)
+    middle.tools = [leaf_tool]
+    resumed = await Runner.run(outer, state, run_config=outer_config)
     assert resumed.final_output == "done"
     assert events == ["read"]

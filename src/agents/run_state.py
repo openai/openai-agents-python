@@ -245,11 +245,13 @@ def _default_run_state_validation_error(
 # 1. Keep schema versions shipped in releases readable.
 # 2. Unreleased schema versions may be renumbered or squashed before release when their
 #    intermediate snapshots are intentionally unsupported.
-# 3. to_json() always emits CURRENT_SCHEMA_VERSION.
+# 3. Write the current schema, except for 1.26 snapshots that 1.22 can represent.
 # 4. Forward compatibility is intentionally fail-fast (older SDKs reject newer or unsupported
 #    versions).
 # The released 1.0 alpha line already reads 1.23 and 1.24 with different meanings.
 CURRENT_SCHEMA_VERSION = "1.26"
+# Only this schema bump permits an older write format. Future bumps default to the new schema.
+DEFAULT_SCHEMA_VERSION = "1.22" if CURRENT_SCHEMA_VERSION == "1.26" else CURRENT_SCHEMA_VERSION
 _PROGRAMMATIC_TOOL_CALLING_MIN_SCHEMA_VERSION = "1.13"
 _HOSTED_MCP_APPROVALS_MIN_SCHEMA_VERSION = "1.14"
 _CURRENT_RESPONSE_OWNERSHIP_MIN_SCHEMA_VERSION = "1.17"
@@ -858,10 +860,11 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
-    Upgrade every process that reads checkpoints before upgrading writers. All new snapshots
-    use schema 1.26, including runs with the default configuration. This reader also accepts
-    schemas 1.0 through 1.22 and 1.25. Versions 1.23 and 1.24 belong to a separate preview
-    format. Older stable and preview readers reject 1.26.
+    Ordinary runs use schema 1.22, including runs with only per-call approval decisions.
+    A run uses 1.26 if it or a saved child requires handoff input guardrails or stores
+    a tool approval default. This includes saving an older default again. Upgrade every
+    reader of those runs before upgrading their writers. This reader also accepts
+    schemas 1.0 through 1.22 and 1.25. Versions 1.23 and 1.24 are preview formats.
 
     A failed Session append after resumed tool work that continues to another model call remains
     pending across serialization.
@@ -1971,8 +1974,10 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        This method is used to serialize the run state to a dictionary that can be used to
-        resume the run later.
+        Ordinary snapshots use schema 1.22. Handoff input guardrails and stored
+        ``always_approve`` or ``always_reject`` decisions require 1.26, including
+        defaults restored from older snapshots. A parent also uses 1.26 if any
+        child in this snapshot requires it.
 
         Args:
             context_serializer: Optional function to serialize non-mapping context values.
@@ -2039,7 +2044,7 @@ class RunState(Generic[TContext, TAgent]):
         generated_items = self._merge_generated_items_with_processed()
 
         result = {
-            "$schemaVersion": CURRENT_SCHEMA_VERSION,
+            "$schemaVersion": DEFAULT_SCHEMA_VERSION,
             "current_turn": self._current_turn,
             "current_agent": current_agent_entry,
             "original_input": original_input_serialized,
@@ -2113,6 +2118,7 @@ class RunState(Generic[TContext, TAgent]):
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
         if self._requires_handoff_input_guardrails:
             result["requires_handoff_input_guardrails"] = True
+        result["$schemaVersion"] = _schema_version_for_write(result)
         if self._terminal_unrecoverable or self._handoff_guardrails_pending:
             result["terminal_unrecoverable"] = True
         result["trace"] = self._serialize_trace_data(
@@ -2553,23 +2559,7 @@ class RunState(Generic[TContext, TAgent]):
 
             _validate_run_state_json_value(state_json)
 
-            _validate_run_state_schema_version(
-                state_json,
-                validation_error_factory=validation_error_factory,
-            )
-
-            # Validate nested markers before best-effort child restoration can discard an error.
-            for marked in _marked_handoff_states(state_json):
-                version = _validate_run_state_schema_version(
-                    marked, validation_error_factory=validation_error_factory
-                )
-                if (
-                    tuple(int(part) for part in version.split(".")) < (1, 25)
-                    or marked["requires_handoff_input_guardrails"] is not True
-                ):
-                    raise validation_error_factory(
-                        "Run state handoff input guardrail marker is invalid", UserError
-                    )
+            _validate_saved_run_state_versions(state_json, validation_error_factory)
             from .sandbox._mount_security import sanitize_run_state_sandbox_mount_authority
 
             if "sandbox" in state_json:
@@ -4253,15 +4243,88 @@ def _deserialize_tool_output_guardrail_results(
 
 
 def _marked_handoff_states(data: object) -> Iterator[Mapping[str, Any]]:
+    for saved in _saved_run_states(data):
+        if "requires_handoff_input_guardrails" in saved:
+            yield saved
+
+
+def _saved_run_states(data: object) -> Iterator[Mapping[str, Any]]:
     if not isinstance(data, Mapping):
         return
-    if "requires_handoff_input_guardrails" in data:
-        yield data
+    yield data
+    for child in _nested_run_states(data):
+        yield from _saved_run_states(child)
+
+
+def _nested_run_states(data: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
     processed = data.get("last_processed_response")
     if isinstance(processed, Mapping) and isinstance(processed.get("functions"), list):
         for entry in processed["functions"]:
             if isinstance(entry, Mapping):
-                yield from _marked_handoff_states(entry.get("agent_run_state"))
+                child = entry.get("agent_run_state")
+                if isinstance(child, Mapping):
+                    yield child
+
+
+def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
+    context = data.get("context")
+    if not isinstance(context, Mapping):
+        return
+    approvals = context.get("approvals")
+    if isinstance(approvals, Mapping):
+        for record in approvals.values():
+            if isinstance(record, Mapping) and "default_decision" in record:
+                yield record["default_decision"]
+    for key in ("hosted_mcp_approvals", "function_tool_approvals"):
+        entries = context.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            decision = entry.get("decision") if isinstance(entry, Mapping) else None
+            if isinstance(decision, Mapping) and "default_decision" in decision:
+                yield decision["default_decision"]
+
+
+def _schema_version_for_write(data: Mapping[str, Any]) -> str:
+    # Each serialized child has already accounted for its own descendants.
+    if (
+        data.get("requires_handoff_input_guardrails") is True
+        or any(isinstance(default, bool) for default in _approval_defaults(data))
+        or any(
+            child["$schemaVersion"] != DEFAULT_SCHEMA_VERSION for child in _nested_run_states(data)
+        )
+    ):
+        return CURRENT_SCHEMA_VERSION
+    return DEFAULT_SCHEMA_VERSION
+
+
+def _validate_saved_run_state_versions(
+    state_json: Mapping[str, Any], validation_error_factory: RunStateValidationErrorFactory
+) -> None:
+    # Check these fields before best-effort child restoration, outside the redacted error frame.
+    for saved in _saved_run_states(state_json):
+        has_guardrail_marker = "requires_handoff_input_guardrails" in saved
+        defaults = list(_approval_defaults(saved))
+        if saved is not state_json and not has_guardrail_marker and not defaults:
+            continue
+        version = _validate_run_state_schema_version(
+            saved, validation_error_factory=validation_error_factory
+        )
+        schema = tuple(int(part) for part in version.split("."))
+        if has_guardrail_marker and (
+            schema < (1, 25) or saved["requires_handoff_input_guardrails"] is not True
+        ):
+            raise validation_error_factory(
+                "Run state handoff input guardrail marker is invalid", UserError
+            )
+        if defaults and schema < (1, 26):
+            raise validation_error_factory(
+                "Run state approval default requires schema 1.26 or later.", UserError
+            )
+        if any(not isinstance(default, bool) for default in defaults):
+            raise validation_error_factory(
+                "Run state approval default must be a boolean.", UserError
+            )
 
 
 def _validate_run_state_schema_version(
@@ -4279,7 +4342,7 @@ def _validate_run_state_schema_version(
         raise validation_error_factory(
             "Run state schema version is not supported. "
             f"Supported versions are: {supported_versions}. "
-            f"New snapshots are written as version {CURRENT_SCHEMA_VERSION}.",
+            f"The latest supported version is {CURRENT_SCHEMA_VERSION}.",
             UserError,
         )
     return schema_version
@@ -5712,13 +5775,15 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         "Run state JSON must be an object",
         "Run state is missing schema version",
         "Run state handoff input guardrail marker is invalid",
+        "Run state approval default requires schema 1.26 or later.",
+        "Run state approval default must be a boolean.",
         "Cannot restore a protected nested agent tool. Provide the matching "
         "tool on the parent when loading the state, or retry the original in-memory state.",
         "Run state schema version has an invalid type",
         (
             "Run state schema version is not supported. "
             f"Supported versions are: {', '.join(sorted(SUPPORTED_SCHEMA_VERSIONS))}. "
-            f"New snapshots are written as version {CURRENT_SCHEMA_VERSION}."
+            f"The latest supported version is {CURRENT_SCHEMA_VERSION}."
         ),
         "Run state agent not found in agent map",
         (

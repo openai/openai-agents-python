@@ -22,7 +22,6 @@ from agents import (
 )
 from agents.decorators import input_guardrail, tool
 from agents.run_config import CallModelData, ModelInputData
-from agents.run_state import CURRENT_SCHEMA_VERSION
 from agents.testing import ScriptedModel
 from tests.test_responses import get_function_tool_call, get_handoff_tool_call, get_text_message
 
@@ -677,7 +676,7 @@ async def test_enabling_on_legacy_resume_protects_next_pause(streamed: bool) -> 
     state.approve(paused.interruptions[0])
     payload = state.to_json()
     assert "requires_handoff_input_guardrails" not in payload
-    payload["$schemaVersion"] = "1.22"
+    assert payload["$schemaVersion"] == "1.22"
     state = await RunState.from_json(agent, payload)
     config = RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True)
     again = await _run(agent, state, streamed, run_config=config)
@@ -701,8 +700,10 @@ async def test_protected_marker_requires_its_schema_before_restore() -> None:
     )
     assert result.final_output == "done"
     payload = result.to_state().to_json()
-    assert payload["$schemaVersion"] == CURRENT_SCHEMA_VERSION
+    assert payload["$schemaVersion"] == "1.26"
     assert payload["requires_handoff_input_guardrails"] is True
+    legacy = await RunState.from_json(agent, {**payload, "$schemaVersion": "1.25"})
+    assert legacy.to_json()["$schemaVersion"] == "1.26"
     for change in (
         {"$schemaVersion": "1.22"},
         {"requires_handoff_input_guardrails": 1},

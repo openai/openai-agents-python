@@ -170,6 +170,7 @@ async def test_historical_approval_comparison_preserves_decisions_and_reasons(fi
     expected = _expected_historical_state(historical)
     state = await RunState.from_json(Agent(name="compat-agent"), historical)
     canonical = state.to_json()
+    assert canonical["$schemaVersion"] == "1.26"
     assert canonical["requires_handoff_input_guardrails"] is True
     decision = canonical["context"]["approvals"]["shell_call"]
     assert decision["default_decision"] is True
@@ -180,6 +181,17 @@ async def test_historical_approval_comparison_preserves_decisions_and_reasons(fi
     assert _find_subset_errors(expected, canonical) == [
         f"state.context.approvals.shell_call.{field} was dropped"
     ]
+
+
+async def test_invalid_approval_default_is_absent_from_restore_errors() -> None:
+    sentinel = "RUNSTATE_INVALID_APPROVAL_DEFAULT_42"
+    payload = {
+        "$schemaVersion": "1.26",
+        "context": {"approvals": {"shell_call": {"default_decision": sentinel}}},
+    }
+    with pytest.raises(UserError, match="approval default must be a boolean") as exc_info:
+        await RunState.from_json(Agent(name="compat-agent"), payload)
+    assert sentinel not in _redaction_observables(exc_info.value, [])
 
 
 def test_historical_fixture_corpus_matches_supported_schema_versions() -> None:

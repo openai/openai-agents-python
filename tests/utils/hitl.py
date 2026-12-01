@@ -16,6 +16,13 @@ from agents.testing import ScriptedModel
 HITL_REJECTION_MSG = "Tool execution was not approved."
 
 
+def encode_legacy_approval_default(decision: dict[str, Any]) -> None:
+    """Use the boolean approval or rejection field that held the default through schema 1.25."""
+    if "default_decision" in decision:
+        field = "approved" if decision.pop("default_decision") else "rejected"
+        decision[field] = True
+
+
 @dataclass
 class ApprovalScenario:
     """Container for approval-driven tool scenarios."""
