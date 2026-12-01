@@ -48,18 +48,35 @@ async def test_executor_selection_keeps_python_functions(
         effects.append(value)
         return "tool-receipt"
 
-    items.extend(
-        [
-            {
-                "type": "function_call",
-                "id": "item_record",
-                "name": "record",
-                "call_id": "call_record",
-                "arguments": json.dumps({"value": "once"}),
-            },
-            final_message(),
-        ]
+    items.append(
+        {
+            "type": "function_call",
+            "id": "item_record",
+            "name": "record",
+            "call_id": "call_record",
+            "arguments": json.dumps({"value": "once"}),
+        }
     )
+    if not local:
+        if editor:
+            items.append(
+                {
+                    "type": "custom_tool_call",
+                    "name": "apply_patch",
+                    "call_id": "workspace",
+                    "input": "*** Begin Patch\n*** Add File: marker\n+edited\n*** End Patch",
+                }
+            )
+        else:
+            items.append(
+                {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "workspace",
+                    "arguments": json.dumps({"cmd": "echo shell > marker"}),
+                }
+            )
+    items.append(final_message())
     try:
         result = await asyncio.wait_for(
             Runner.run(
@@ -73,7 +90,11 @@ async def test_executor_selection_keeps_python_functions(
             ),
             45,
         )
-        assert result.final_output == "done" and effects == ["once"] and len(requests) == 2
+        assert (
+            result.final_output == "done"
+            and effects == ["once"]
+            and len(requests) == (2 if local else 3)
+        )
         names = {
             member.get("name") or member.get("type")
             for spec in requests[0]["tools"]
@@ -89,7 +110,6 @@ async def test_executor_selection_keeps_python_functions(
         } <= names
         if not editor:
             assert "web_search" in names
-        assert ("apply_patch" in names) == (local and editor)
         workspace = {
             "exec_command",
             "write_stdin",
@@ -98,10 +118,21 @@ async def test_executor_selection_keeps_python_functions(
             "apply_patch",
             "view_image",
         }
-        assert bool(names & workspace) == local
+        # Runner advertises the same workspace tools with and without a selected executor.
+        expected = {"exec_command", "write_stdin", "view_image"}
+        if editor:
+            expected.add("apply_patch")
+        assert names & workspace == expected
         assert any(
             i.get("call_id") == "call_record" and "tool-receipt" in str(i.get("output"))
             for i in requests[1]["input"]
         )
+        if not local:
+            assert any(
+                i.get("call_id") == "workspace"
+                and "No usable execution environment" in str(i.get("output"))
+                for i in requests[2]["input"]
+            )
+            assert not (tmp_path / "marker").exists()
     finally:
         await provider.aclose()
