@@ -126,7 +126,7 @@ Sessions share a Tokio runtime and keep separate histories and callbacks. A nati
 
 ## Choose where to run commands
 
-**Omitting `environment` on a new session grants access to the worker's current directory.** Choose explicitly when running on an application server.
+New sessions start without shell or file access. To grant access to the worker's current directory, pass `environment=LocalEnvironment()`. On resume by ID, supply the executor again or pass `environment=None` to disable it.
 
 | Argument | Execution |
 | --- | --- |

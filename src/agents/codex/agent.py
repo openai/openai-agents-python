@@ -4,11 +4,10 @@ from dataclasses import dataclass, field
 from os import PathLike
 from typing import Literal
 
+from openai import NOT_GIVEN, NotGiven
+
 from agents.codex.approvals import ApprovalHandler, ApprovalPolicy
-from agents.codex.environment import (
-    _DEFAULT_ENVIRONMENT,
-    Environment,
-)
+from agents.codex.environment import Environment
 from agents.codex.errors import EngineError
 from agents.codex.events import RunEvent, _drain, _turn_input
 from agents.codex.hooks import Hook
@@ -65,7 +64,7 @@ class Agent:
     def session(
         self,
         *,
-        environment: Environment = _DEFAULT_ENVIRONMENT,
+        environment: Environment | NotGiven = NOT_GIVEN,
         workspace: str | PathLike[str] | None = None,
         sandbox: Sandbox | None = None,
         state: ConversationState | None = None,
@@ -88,7 +87,7 @@ class Agent:
         input: str | None = None,
         *,
         text: str | None = None,
-        environment: Environment = _DEFAULT_ENVIRONMENT,
+        environment: Environment | NotGiven = NOT_GIVEN,
         workspace: str | PathLike[str] | None = None,
         sandbox: Sandbox | None = None,
         state: ConversationState | None = None,
@@ -119,7 +118,7 @@ class Agent:
         input: str | None = None,
         *,
         text: str | None = None,
-        environment: Environment = _DEFAULT_ENVIRONMENT,
+        environment: Environment | NotGiven = NOT_GIVEN,
         workspace: str | PathLike[str] | None = None,
         sandbox: Sandbox | None = None,
         state: ConversationState | None = None,

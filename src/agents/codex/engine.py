@@ -13,14 +13,11 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Protocol
 
+from openai import NOT_GIVEN, NotGiven
+
 from agents.codex._threads import run_sync
 from agents.codex.approvals import ApprovalHandler, ApprovalRequest, _approve
-from agents.codex.environment import (
-    _DEFAULT_ENVIRONMENT,
-    Environment,
-    LocalEnvironment,
-    _resolve_environment,
-)
+from agents.codex.environment import Environment, LocalEnvironment, _resolve_environment
 from agents.codex.errors import EngineError, RunError, ToolError, _error_info
 from agents.codex.events import (
     ItemCompleted,
@@ -205,7 +202,7 @@ class Engine:
         input: str | None = None,
         *,
         text: str | None = None,
-        environment: Environment = _DEFAULT_ENVIRONMENT,
+        environment: Environment | NotGiven = NOT_GIVEN,
         workspace: str | os.PathLike[str] | None = None,
         sandbox: Sandbox | None = None,
         state: ConversationState | None = None,
@@ -234,7 +231,7 @@ class Engine:
         input: str | None = None,
         *,
         text: str | None = None,
-        environment: Environment = _DEFAULT_ENVIRONMENT,
+        environment: Environment | NotGiven = NOT_GIVEN,
         workspace: str | os.PathLike[str] | None = None,
         sandbox: Sandbox | None = None,
         state: ConversationState | None = None,
@@ -269,11 +266,14 @@ class Engine:
     async def _open_session(
         self,
         agent: Agent,
-        environment: Environment,
+        environment: Environment | NotGiven,
         state: ConversationState | None,
         *,
         save_settings: bool = False,
     ) -> _Callbacks:
+        # Keep omission distinct from explicit None until resume checks have run.
+        if isinstance(environment, NotGiven):
+            environment = None
         params, functions = _prepare_session(agent, environment, state)
         self._settings = None
         if save_settings or (state is not None and "sdk_settings" in state):

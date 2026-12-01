@@ -8,12 +8,10 @@ from os import PathLike
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from openai import NOT_GIVEN, NotGiven
+
 from agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
-from agents.codex.environment import (
-    _DEFAULT_ENVIRONMENT,
-    Environment,
-    _resolve_environment,
-)
+from agents.codex.environment import Environment, _resolve_environment
 from agents.codex.errors import EngineError, RunError
 from agents.codex.events import RunEvent, _drain, _turn_input
 from agents.codex.result import ConversationState, RunResult
@@ -49,7 +47,7 @@ class Session:
         self,
         agent: Agent | None,
         *,
-        environment: Environment = _DEFAULT_ENVIRONMENT,
+        environment: Environment | NotGiven = NOT_GIVEN,
         workspace: str | PathLike[str] | None = None,
         sandbox: Sandbox | None = None,
         state: ConversationState | None = None,
@@ -81,7 +79,7 @@ class Session:
         session_id: str,
         *,
         storage: SessionStorage,
-        environment: Environment = _DEFAULT_ENVIRONMENT,
+        environment: Environment | NotGiven = NOT_GIVEN,
     ) -> Session:
         """Resume without an executor. Use agent.session() for current tools and permissions."""
         _validate_id(session_id)
@@ -92,7 +90,7 @@ class Session:
             from agents.codex._settings import SessionSettings
 
             settings = SessionSettings.read(self._state["sdk_settings"])
-            if self._environment is _DEFAULT_ENVIRONMENT:
+            if isinstance(self._environment, NotGiven):
                 settings.require_no_executor()
                 self._environment = None
             agent = settings.bind(self._agent)
@@ -104,7 +102,7 @@ class Session:
             return agent
         if self._agent is None:
             raise RunError("Supply an agent with agent.session()", code="session_bindings_required")
-        if self._resuming and self._environment is _DEFAULT_ENVIRONMENT:
+        if self._resuming and isinstance(self._environment, NotGiven):
             raise RunError(
                 "Supply environment= to resume this session", code="session_bindings_required"
             )

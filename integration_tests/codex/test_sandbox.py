@@ -65,7 +65,8 @@ async def denied(url, token=None, **extra):
     assert exc.value.response.status_code == 401
 
 
-def test_conversation_only_environment_can_call_python_tools(mock_model):
+@pytest.mark.parametrize("entrypoint", ["explicit_none", "agent", "engine"])
+def test_conversation_only_environment_can_call_python_tools(mock_model, entrypoint):
     from agents.codex import function_tool
 
     @function_tool
@@ -75,7 +76,18 @@ def test_conversation_only_environment_can_call_python_tools(mock_model):
     mock_model.call("destination", {})
     mock_model.reply("Done.")
     agent = Agent(model="gpt-5.4", tools=[destination])
-    asyncio.run(agent.run("Look up the destination.", environment=None))
+
+    async def run():
+        prompt = "Look up the destination."
+        if entrypoint == "explicit_none":
+            await agent.run(prompt, environment=None)
+        elif entrypoint == "agent":
+            await agent.run(prompt)
+        else:
+            async with Engine() as engine:
+                await engine.run(agent, prompt)
+
+    asyncio.run(run())
     tools = str(mock_model.requests[0]["tools"])
     assert "exec_command" not in tools
     assert "apply_patch" not in tools
