@@ -272,3 +272,70 @@ def test_resume_unmarked_local_workspace(mock_model, tmp_path, ambiguous):
         assert list(tmp_path.glob("*/reopened")) == [target / "reopened"]
 
     asyncio.run(run())
+
+
+def test_resume_preserves_workspace_bytes_under_big5(mock_model, tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    localedef = shutil.which("localedef")
+    if (
+        sys.platform != "linux"
+        or not localedef
+        or not Path("/usr/share/i18n/charmaps/BIG5.gz").exists()
+        or not Path("/usr/share/i18n/locales/zh_TW").exists()
+    ):
+        pytest.skip("Requires Linux, localedef and Big5 locale data.")
+    locale = "zh_TW.BIG5"
+    subprocess.run(
+        [localedef, "--no-archive", "-i", "zh_TW", "-f", "BIG5", str(tmp_path / locale)],
+        check=True,
+        timeout=30,
+    )
+    # Both names are valid UTF-8. Decoding the first with Big5 and encoding it
+    # again selects the second, so check the writes using byte paths throughout.
+    target = os.fsencode(tmp_path) + b"/path-\xe1\x80\xa2\x40"
+    sibling = os.fsencode(tmp_path) + b"/path-\xe1\x80\xa2\x42"
+    os.mkdir(target)
+    os.mkdir(sibling)
+    script = (
+        "import asyncio; "
+        "from tests.models.codex_reference.test_storage import _run_big5_workspace; "
+        "asyncio.run(_run_big5_workspace())"
+    )
+    for encoding, mode, marker in (("C.UTF-8", "1", "created"), (locale, "0", "resumed")):
+        mock_model.call("exec_command", {"cmd": f"touch {marker}"})
+        mock_model.reply("Done.")
+        subprocess.run(
+            [sys.executable, "-X", f"utf8={mode}", "-c", script, str(tmp_path), marker],
+            env={**os.environ, "LOCPATH": str(tmp_path), "LC_ALL": encoding},
+            check=True,
+            timeout=45,
+        )
+        assert not os.path.exists(os.path.join(sibling, marker.encode("ascii")))
+        assert os.path.isfile(os.path.join(target, marker.encode("ascii")))
+
+
+async def _run_big5_workspace():
+    import os
+    import sys
+    from pathlib import Path
+
+    root = Path(sys.argv[1])
+    storage = SQLiteSessionStorage(root / "sessions.db")
+    key = root / "session-id"
+    name = b"path-\xe1\x80\xa2\x40"
+    if sys.argv[2] == "created":
+        session = Agent(model="fixture").session(
+            workspace=root / os.fsdecode(name), storage=storage
+        )
+    else:
+        assert os.fsencode(os.fsdecode(name)) == b"path-\xe1\x80\xa2\x42"
+        session = Session.resume(key.read_text(encoding="ascii"), storage=storage)
+    async with session:
+        await session.run("Write the marker.")
+        if sys.argv[2] == "created":
+            key.write_text(session.id, encoding="ascii")

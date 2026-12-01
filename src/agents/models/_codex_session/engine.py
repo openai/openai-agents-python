@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import inspect
 import json
 import os
+import sys
 from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
@@ -481,6 +483,34 @@ class Engine:
         yield result
 
 
+def _resolved_workspace(path: Path) -> Path | bytes:
+    if sys.getfilesystemencoding() in ("utf-8", "ascii"):
+        return path.resolve()
+
+    raw = os.fsencode(path)
+    if sys.version_info >= (3, 13):
+        # realpath keeps bytes throughout the walk starting with Python 3.13.
+        return os.path.realpath(raw)
+
+    # Use the same non-strict symlink walk as realpath. Its final abspath calls
+    # normpath(bytes), which can change the target by round-tripping the locale.
+    join_realpath = getattr(os.path, "_joinrealpath", None)
+    if join_realpath is None:
+        raise ValueError("Cannot resolve a local workspace safely with this filesystem codec.")
+    resolved: bytes
+    resolved, _ = join_realpath(b"", raw, False, {})
+    if not os.path.isabs(resolved):
+        resolved = os.path.join(os.getcwdb(), resolved)
+    # Latin-1 is a one-to-one spelling for lexical normalization only.
+    result = os.path.normpath(resolved.decode("latin-1")).encode("latin-1")
+    try:
+        os.stat(result)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise RuntimeError(f"Symlink loop from {os.fsdecode(result)!r}") from error
+    return result
+
+
 def _prepare_session(
     agent: Agent,
     environment: Environment,
@@ -527,15 +557,16 @@ def _prepare_session(
         "state": state,
     }
     if isinstance(environment, LocalEnvironment):
-        workspace = Path(environment.workspace_directory).resolve()
+        workspace = Path(environment.workspace_directory)
         if os.name == "posix":
+            resolved = _resolved_workspace(workspace)
             # Preserve the actual filesystem bytes when Rust decodes the JSON path as UTF-8.
             try:
-                params["workspace"] = os.fsencode(workspace).decode("utf-8")
+                params["workspace"] = os.fsencode(resolved).decode("utf-8")
             except UnicodeError:
                 raise ValueError("Local workspace path is not valid UTF-8.") from None
         else:
-            params["workspace"] = str(workspace)
+            params["workspace"] = str(workspace.resolve())
     elif isinstance(environment, Sandbox):
         params["sandbox"] = environment._params()
     elif environment is not None:

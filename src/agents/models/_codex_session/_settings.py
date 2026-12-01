@@ -62,12 +62,35 @@ class SessionSettings:
                     "Supply environment= to confirm the local workspace for this session",
                     code="session_bindings_required",
                 )
-            directory = os.fsdecode(directory.encode("utf-8"))
+            directory = _local_workspace_path(directory)
         return LocalEnvironment(workspace_directory=directory)
 
     @staticmethod
     def read(value: Any) -> "SessionSettings":
         return _settings.validate_python(value)
+
+
+def _local_workspace_path(directory: str) -> str:
+    raw = directory.encode("utf-8")
+    try:
+        path = os.fsdecode(raw)
+        if os.fsencode(path) == raw:
+            return path
+    except UnicodeError:
+        pass
+
+    # Some filesystem codecs decode multiple byte sequences to the same text.
+    # Escape the non-ASCII bytes individually and verify the path before binding.
+    path = raw.decode("ascii", "surrogateescape")
+    try:
+        if os.fsencode(path) == raw:
+            return path
+    except UnicodeError:
+        pass
+    raise RunError(
+        "Supply environment= to bind the local workspace on this filesystem",
+        code="session_bindings_required",
+    )
 
 
 def settings_for(agent: Agent, environment: Environment, workspace: str | None) -> dict[str, Any]:
