@@ -74,7 +74,13 @@ from ._tool_identity import (
 )
 from .computer import AsyncComputer, Computer
 from .editor import ApplyPatchEditor, ApplyPatchOperation
-from .exceptions import MCPToolCancellationError, ModelBehaviorError, ToolTimeoutError, UserError
+from .exceptions import (
+    MCPToolCancellationError,
+    ModelBehaviorError,
+    ToolTimeoutError,
+    UserError,
+    _HandoffGuardrailConfigError,
+)
 from .function_schema import (
     DocstringStyle,
     _build_function_schema,
@@ -97,6 +103,7 @@ if TYPE_CHECKING:
 
     from .agent import Agent, AgentBase
     from .items import RunItem, ToolApprovalItem
+    from .run_config import RunConfig
 
 
 ToolParams = ParamSpec("ToolParams")
@@ -578,6 +585,9 @@ class FunctionTool:
     _is_codex_tool: bool = field(default=False, kw_only=True, repr=False)
     """Internal flag indicating if this tool is a Codex tool wrapper."""
 
+    _resolve_agent_tool_run_config: Callable[[RunConfig | None], RunConfig | None] | None = field(
+        default=None, kw_only=True, repr=False
+    )
     _agent_instance: Any = field(default=None, kw_only=True, repr=False)
     """Internal reference to the agent instance if this is an agent-as-tool."""
 
@@ -703,6 +713,9 @@ class _FailureHandlingFunctionToolInvoker:
     async def __call__(self, ctx: ToolContext[Any], input: str) -> Any:
         try:
             return await self._invoke_tool_impl(ctx, input)
+        except _HandoffGuardrailConfigError:
+            # Only the application can correct a nested resume's configuration.
+            raise
         except Exception as e:
             assert self._function_tool is not None
             result = await maybe_invoke_function_tool_failure_error_function(

@@ -375,8 +375,9 @@ class Agent(AgentBase, Generic[TContext]):
     """
 
     input_guardrails: list[InputGuardrail[TContext]] = field(default_factory=list)
-    """A list of checks that run in parallel to the agent's execution, before generating a
-    response. Runs only if the agent is the first agent in the chain.
+    """Checks on initial or newly staged input. By default, a handoff skips these checks.
+    Set ``RunConfig.run_handoff_input_guardrails`` to check the destination's input before
+    its first model call after each handoff.
     """
 
     output_guardrails: list[OutputGuardrail[TContext]] = field(default_factory=list)
@@ -720,6 +721,9 @@ class Agent(AgentBase, Generic[TContext]):
 
             run_config = _coerce_run_config(run_config)
 
+        def resolve_run_config(parent: RunConfig | None) -> RunConfig | None:
+            return run_config if run_config is not None else parent
+
         def _is_supported_parameters(value: Any) -> bool:
             if not isinstance(value, type):
                 return False
@@ -794,9 +798,9 @@ class Agent(AgentBase, Generic[TContext]):
                 raise ModelBehaviorError("Agent tool called with invalid input")
 
             resolved_max_turns = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
-            resolved_run_config = run_config
-            if resolved_run_config is None and isinstance(context, ToolContext):
-                resolved_run_config = context.run_config
+            resolved_run_config = resolve_run_config(
+                context.run_config if isinstance(context, ToolContext) else None
+            )
             tool_state_scope_id = get_agent_tool_state_scope(context)
             if isinstance(context, ToolContext):
                 # Use a fresh ToolContext to avoid sharing approval state with parent runs.
@@ -1164,6 +1168,7 @@ class Agent(AgentBase, Generic[TContext]):
         if not tool_name:
             run_agent_tool._agent_tool_default_identity = (self.name, tool_name_resolved)
         run_agent_tool._agent_instance = self
+        run_agent_tool._resolve_agent_tool_run_config = resolve_run_config
 
         return run_agent_tool
 

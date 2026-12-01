@@ -44,6 +44,7 @@ state = RunState(
 RELEASED_1_18_WRITER = "ce8ae9f368e7e3e2f495fc80a0c44137e88b78c4"
 HELD_WRITE_1_19_WRITER = "9303a8f8b8a528f572582ba09743b37b9fd0735c"
 RELEASED_1_21_WRITER = "17d994bd3045dae71acda676a4ef4762ed8ecd94"
+RELEASED_1_22_WRITER = "a1e3ff23802b4bc707b0fc8ed4b3171edd132bc4"
 GUARDRAIL_1_20_WRITER = "125efa029b4bfd84238bd2c4fd69c3406f802663"
 
 LEGACY_CANONICAL_COMPATIBILITY_NOTE = (
@@ -567,6 +568,44 @@ agent.handoffs = [handoff(duplicate)]
 state._current_agent = duplicate
 """,
     ),
+    Scenario(
+        "1.22",
+        RELEASED_1_22_WRITER,
+        "nested_approval_ownership",
+        r"""
+import asyncio
+
+from agents import Runner, RunConfig, function_tool
+from agents.testing import ScriptedModel
+from openai.types.responses import ResponseFunctionToolCall
+
+@function_tool(needs_approval=True)
+def check() -> str:
+    return "approved"
+
+async def produce_nested_approval():
+    child_model = ScriptedModel()
+    child_model.enqueue([ResponseFunctionToolCall(
+        type="function_call", name="check", arguments="{}", call_id="child-call",
+    )])
+    child = Agent(name="child", model=child_model, tools=[check])
+    parent_model = ScriptedModel()
+    parent_model.enqueue([ResponseFunctionToolCall(
+        type="function_call", name="ask", arguments='{"input":"check"}', call_id="parent-call",
+    )])
+    parent = Agent(
+        name="nested-approval-parent", model=parent_model,
+        tools=[child.as_tool(tool_name="ask", tool_description="Check")],
+    )
+    result = await Runner.run(
+        parent, "historical input", run_config=RunConfig(tracing_disabled=True),
+    )
+    assert len(result.interruptions) == 1
+    return result.to_state()
+
+state = asyncio.run(produce_nested_approval())
+""",
+    ),
 )
 
 
@@ -613,6 +652,7 @@ MINIMAL_SCENARIOS = (
     ),
     Scenario("1.20", GUARDRAIL_1_20_WRITER, "minimal", ""),
     Scenario("1.21", RELEASED_1_21_WRITER, "minimal", ""),
+    Scenario("1.22", RELEASED_1_22_WRITER, "minimal", ""),
 )
 
 
