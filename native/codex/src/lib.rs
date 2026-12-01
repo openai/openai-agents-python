@@ -20,7 +20,7 @@ use codex_core_api::{
 };
 use codex_protocol::dynamic_tools::normalize_dynamic_tool_specs;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::{EventMsg, Op, TokenUsageInfo};
+use codex_protocol::protocol::{EventMsg, Op, TokenUsageInfo, TurnEnvironmentSelection};
 use codex_protocol::user_input::UserInput;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, join_all};
@@ -122,12 +122,53 @@ impl ThreadRecord {
 /// Dropping a cancelled startup result therefore closes the thread, while manager
 /// shutdown can still wait for the detached cleanup task to finish.
 struct ThreadLease {
+    closing: watch::Receiver<()>,
+    settings: serde_json::Value,
     snapshot_policy: Option<state::SnapshotPolicy>,
     saved_prefix: Option<state::SavedPrefix>,
     initial_usage: Option<TokenUsageInfo>,
     observed_usage: AtomicBool,
     mcp_results: Option<tokio::sync::Mutex<mpsc::UnboundedReceiver<mcp_results::PendingResult>>>,
     record: Arc<ThreadRecord>,
+}
+
+impl ThreadLease {
+    // The Runner callback can change the provider, policy or workspace while the script waits.
+    async fn check_continuation(&self) -> NativeResult<()> {
+        let current = Box::pin(prepare_config(&self.services, &self.settings)).await?;
+        let original = self.session.thread.config().await;
+        if current.model != original.model
+            || current.permissions != original.permissions
+            || current.approvals_reviewer != original.approvals_reviewer
+            || current.features != original.features
+            || current.code_mode != original.code_mode
+            || current.mcp_servers != original.mcp_servers
+            || current.config_layer_stack.effective_config().get("hooks")
+                != original.config_layer_stack.effective_config().get("hooks")
+            || current.config_layer_stack.requirements_toml()
+                != original.config_layer_stack.requirements_toml()
+        {
+            return Err("Codex configuration changed while the script was waiting.".into());
+        }
+        if let Some(requests) =
+            config::thread_environments(&self.services, &current, &self.settings).await?
+        {
+            let selected = self
+                .session
+                .thread
+                .active_turn_environment_selections()
+                .await
+                .ok_or("The Codex thread is no longer running.")?;
+            if selected.len() != requests.len()
+                || !selected.iter().zip(requests).all(|(active, request)| {
+                    active.has_same_workspace(&TurnEnvironmentSelection::new(request, &[]))
+                })
+            {
+                return Err("Codex workspace changed while the script was waiting.".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 impl std::ops::Deref for ThreadLease {
@@ -290,6 +331,8 @@ async fn start_thread(
     let snapshot_policy =
         snapshot_policy.filter(|_| !state::has_session_start(created.thread.list_hooks()));
     let lease = Arc::new(ThreadLease {
+        closing: request.closing.clone(),
+        settings: settings.clone(),
         snapshot_policy,
         saved_prefix,
         initial_usage,
@@ -771,6 +814,13 @@ impl Thread {
             lease.ensure_open().map_err(py_error)?;
             let response = serde_json::from_str(&response_json)
                 .map_err(|_| py_error("Invalid Codex tool result."))?;
+            let mut closing = lease.closing.clone();
+            tokio::select! {
+                biased;
+                _ = closing.changed() => return Err(py_error("The Codex provider is closed.")),
+                result = lease.check_continuation() => result.map_err(py_error)?,
+            }
+            lease.ensure_open().map_err(py_error)?;
             lease
                 .session
                 .thread

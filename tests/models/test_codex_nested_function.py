@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing, asynccontextmanager
+from dataclasses import replace
 
 import pytest
 
@@ -20,16 +21,19 @@ from agents import (
     function_tool,
 )
 from agents.memory.resumable_session import ResumableSession
+from agents.models.codex import CodexProvider
 from agents.tool import ToolOutputImage
 from agents.tool_guardrails import tool_input_guardrail, tool_output_guardrail
 from tests.memory.test_resumable_session import MemoryStore
 
 from .test_codex_mutable_tool_hooks import (
+    _model_endpoint,
     codex_fixture,
     final_message,
     model_endpoint as model_endpoint,
     session_ids as session_ids,
 )
+from .test_codex_sandbox import cli as cli, provider_for
 
 
 def script():
@@ -52,6 +56,186 @@ async def run(agent, config, streamed, value="Run the script.", **kwargs):
             pass
         return result
     return await Runner.run(agent, value, run_config=config, **kwargs)
+
+
+@pytest.fixture
+def other_endpoint():
+    yield from _model_endpoint([])
+
+
+def configure_script(home, port, *, code_mode=True, sandbox_mode="read-only"):
+    (home / "config.toml").write_text(
+        'model_provider = "fixture"\n'
+        f'sandbox_mode = "{sandbox_mode}"\n'
+        '[model_providers.fixture]\nname = "fixture"\n'
+        f'base_url = "http://127.0.0.1:{port}/v1"\n'
+        'wire_api = "responses"\nrequires_openai_auth = true\nsupports_websockets = false\n'
+        f"[features]\ncode_mode = {str(code_mode).lower()}\n"
+    )
+
+
+@pytest.fixture
+def script_home(tmp_path, model_endpoint, monkeypatch):
+    pytest.importorskip("agents.models._codex_native")
+    home = tmp_path / "codex"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    configure_script(home, model_endpoint[0])
+    return home
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("change", ["provider", "feature", "permissions", "display"])
+async def test_parked_script_rechecks_configuration_before_returning_result(
+    tmp_path, model_endpoint, other_endpoint, script_home, streamed, change
+):
+    port, requests, items = model_endpoint
+    other_port, other_requests, other_items = other_endpoint
+    calls = []
+
+    @function_tool
+    async def welcome(name: str) -> str:
+        calls.append(name)
+        if name == "first":
+            if change == "provider":
+                configure_script(script_home, other_port)
+            elif change == "feature":
+                configure_script(script_home, port, code_mode=False)
+            elif change == "permissions":
+                configure_script(script_home, port, sandbox_mode="workspace-write")
+            else:
+                with (script_home / "config.toml").open("a") as config_file:
+                    config_file.write("[tui]\nanimations = false\n")
+        return "function-result"
+
+    agent = Agent(name="test", tools=[welcome])
+    items.extend([script(), final_message()])
+    other_items.append(final_message())
+    async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        if change == "display":
+            result = await run(agent, config, streamed)
+            assert result.final_output == "done" and calls == ["first", "second"]
+            assert len(requests) == 2 and not other_requests
+            assert 'finished:["function-result","function-result"]' in str(requests[1]["input"])
+            return
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            await run(agent, config, streamed)
+        assert calls == ["first"]
+        assert len(requests) == 1 and not other_requests
+
+    async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as fresh:
+        result = await run(agent, RunConfig(model_provider=fresh, tracing_disabled=True), streamed)
+    assert result.final_output == "done"
+    assert (len(requests), len(other_requests)) == ((1, 1) if change == "provider" else (2, 0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("retarget", [False, True])
+async def test_parked_script_rechecks_executor_directory(
+    tmp_path, model_endpoint, script_home, cli, streamed, retarget
+):
+    from agents.models._codex_sandbox import local_sandbox
+
+    _, requests, items = model_endpoint
+    first, second, alias = tmp_path / "first", tmp_path / "second", tmp_path / "alias"
+    for directory, rule in ((first, "original-workspace-rule"), (second, "new-workspace-rule")):
+        directory.mkdir()
+        (directory / "AGENTS.md").write_text(rule)
+    alias.symlink_to(first, target_is_directory=True)
+    calls = []
+
+    @function_tool
+    async def welcome(name: str) -> str:
+        calls.append(name)
+        if name == "first" and retarget:
+            alias.unlink()
+            alias.symlink_to(second, target_is_directory=True)
+        return "function-result"
+
+    agent = Agent(name="test", tools=[welcome])
+    items.extend([script(), final_message()])
+    async with local_sandbox(first, id="fixture") as original:
+        box = replace(original, cwd=str(alias))
+        async with provider_for(box) as provider:
+            config = RunConfig(model_provider=provider, tracing_disabled=True)
+            if retarget:
+                with pytest.raises(RuntimeError, match="workspace changed"):
+                    await run(agent, config, streamed)
+                assert calls == ["first"] and len(requests) == 1
+            else:
+                result = await run(agent, config, streamed)
+                assert result.final_output == "done" and calls == ["first", "second"]
+                assert len(requests) == 2
+            assert "original-workspace-rule" in str(requests[0]["input"])
+            assert "new-workspace-rule" not in str(requests[0]["input"])
+        if retarget:
+            async with provider_for(box) as fresh:
+                config = RunConfig(model_provider=fresh, tracing_disabled=True)
+                result = await run(agent, config, streamed)
+                assert result.final_output == "done" and len(requests) == 2
+                assert "new-workspace-rule" in str(requests[1]["input"])
+                assert "original-workspace-rule" not in str(requests[1]["input"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_parked_configuration_failure_joins_cleanup(
+    tmp_path, model_endpoint, script_home, monkeypatch, streamed
+):
+    from agents.models import _codex_tool_hooks
+    from agents.models._codex_hook_relay import serve_hook
+
+    port, requests, items = model_endpoint
+    closing, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    threads = []
+
+    @asynccontextmanager
+    async def observed_hook(key, decision):
+        async with serve_hook(key, decision) as address:
+            yield address
+        closing.set()
+        await release.wait()
+        closed.set()
+        raise OSError("secondary cleanup failure")
+
+    class Observer(RunHooks):
+        async def on_tool_start(self, context, agent, tool):
+            pass
+
+    @function_tool
+    async def welcome(name: str) -> str:
+        # Hold the native thread so garbage collection cannot make the close assertion pass.
+        threads.append(next(iter(provider._scripts.values())).thread)
+        configure_script(script_home, port, code_mode=False)
+        return "function-result"
+
+    monkeypatch.setattr(_codex_tool_hooks, "serve_hook", observed_hook)
+    items.extend([script(), final_message()])
+    async with aclosing(CodexProvider(cwd=tmp_path, api_key="synthetic-fixture-key")) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        task = asyncio.create_task(
+            run(Agent(name="test", tools=[welcome]), config, streamed, hooks=Observer())
+        )
+        try:
+            await asyncio.wait_for(closing.wait(), 15)
+            assert not task.done() and len(requests) == 1
+            release.set()
+            with pytest.raises(RuntimeError, match="configuration changed"):
+                await asyncio.wait_for(task, 15)
+            assert closed.is_set() and len(threads) == 1
+            with pytest.raises(RuntimeError, match="thread is closed"):
+                await threads[0].interrupt()
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
