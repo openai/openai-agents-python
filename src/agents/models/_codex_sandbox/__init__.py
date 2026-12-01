@@ -9,7 +9,6 @@ changes a worker's environment or writes its connection settings.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import os
 import secrets
 from collections.abc import AsyncIterator
@@ -17,7 +16,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .._codex_executor import _BEARER as _BEARER, Sandbox, _validate_url as _validate_url
-from ._server import cli_command, serve
+from ._server import cli_command, digest, serve
 
 __all__ = ["Sandbox", "local_sandbox"]
 
@@ -34,10 +33,9 @@ async def local_sandbox(
     if not await asyncio.to_thread(directory.is_dir):
         raise ValueError("Expected an executor directory.")
     token = secrets.token_urlsafe(32)
-    digest = hashlib.sha256(token.encode()).hexdigest()
-    async with serve(command, "ws://127.0.0.1:0", digest, cwd=directory) as (_, url):
+    async with serve(command, "ws://127.0.0.1:0", digest(token), cwd=directory) as (_, url):
         yield Sandbox(
-            id=id if id is not None else secrets.token_hex(16),
+            id=id if id is not None else f"sandbox-{secrets.token_hex(8)}",
             url=url,
             cwd=str(directory),
             token=token,

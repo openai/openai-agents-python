@@ -256,3 +256,13 @@ async def test_body_error_survives_cancelled_and_failed_cleanup(
     assert service.calls[-2:] == ["terminate", "detach"]
     assert "Could not confirm" in caplog.text
     assert "secondary" not in caplog.text
+
+
+async def test_guest_cli_matches_installed_core(
+    service: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "agents.models._codex_native", SimpleNamespace(CODEX_VERSION="0.173.0")
+    )
+    async with modal_sandbox():
+        assert service.packages[-1] == "openai-codex-cli-bin==0.173.0"

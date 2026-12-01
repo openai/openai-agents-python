@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import os
 import re
@@ -60,16 +61,38 @@ def cli_command(executable: Path | None = None) -> tuple[Path, ...]:
     return (executable,)
 
 
+def digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def server_args(listen: str, token_digest: str) -> list[str]:
+    return [
+        "exec-server",
+        "--listen",
+        listen,
+        "--ws-auth",
+        "capability-token",
+        "--ws-token-sha256",
+        token_digest,
+    ]
+
+
 async def _stop(process: asyncio.subprocess.Process) -> None:
-    if sys.platform == "win32":
-        raise RuntimeError("The local executor supervisor requires POSIX process groups.")
     # A helper can outlive the group leader and retain its pipes.
     with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
+        if sys.platform == "win32":
+            if process.returncode is None:
+                process.terminate()
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
     with suppress(asyncio.TimeoutError):
         await asyncio.wait_for(process.wait(), _STOP_TIMEOUT)
     with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
+        if sys.platform == "win32":
+            if process.returncode is None:
+                process.kill()
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
     await asyncio.wait_for(process.wait(), _STOP_TIMEOUT)
 
 
@@ -102,8 +125,6 @@ def _announcement(line: bytes, listen: str) -> str:
 async def serve(
     command: tuple[Path, ...], listen: str, digest: str, *, cwd: Path
 ) -> AsyncIterator[tuple[asyncio.subprocess.Process, str]]:
-    if os.name != "posix":
-        raise RuntimeError("The local executor supervisor requires POSIX process groups.")
     if not SHA256_HEX.fullmatch(digest):
         raise ValueError(
             f"Set {DIGEST_ENV} to the lowercase SHA-256 digest of the capability token."
@@ -133,27 +154,23 @@ async def serve(
     try:
         codex_home = Path(home.name) / ".codex"
         await await_session_mutation(asyncio.to_thread(codex_home.mkdir, mode=0o700))
+        env = {"HOME": home.name, "CODEX_HOME": str(codex_home), "PATH": os.defpath}
+        if sys.platform == "win32":
+            env["USERPROFILE"] = home.name
+            if root := os.environ.get("SystemRoot"):
+                env["SystemRoot"] = root
+        else:
+            env["SHELL"] = "/bin/bash"
         creation = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 *command,
-                "exec-server",
-                "--listen",
-                listen,
-                "--ws-auth",
-                "capability-token",
-                "--ws-token-sha256",
-                digest,
+                *server_args(listen, digest),
                 cwd=cwd,
-                env={
-                    "HOME": home.name,
-                    "CODEX_HOME": str(codex_home),
-                    "PATH": os.defpath,
-                    "SHELL": "/bin/bash",
-                },
+                env=env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
-                start_new_session=True,
+                start_new_session=sys.platform != "win32",
             )
         )
         process = await await_session_mutation(creation)

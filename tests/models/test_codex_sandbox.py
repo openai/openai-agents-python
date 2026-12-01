@@ -43,7 +43,11 @@ Json = dict[str, Any]
 @pytest.fixture
 def cli(monkeypatch: pytest.MonkeyPatch) -> Path:
     if os.name != "posix":
-        pytest.skip("The local executor supervisor requires POSIX process groups.")
+        pytest.skip("These process checks use POSIX facilities.")
+    return _cli(monkeypatch)
+
+
+def _cli(monkeypatch: pytest.MonkeyPatch) -> Path:
     try:
         path = _server.installed_cli()
     except FileNotFoundError:
@@ -732,3 +736,31 @@ async def test_local_cancel_before_spawn(
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10)
     assert not children and not home.exists()
+
+
+@pytest.mark.parametrize(
+    ("cwd", "uri"),
+    [
+        ("/work/a b/link/../repo", "file:///work/a%20b/link/../repo"),
+        (r"C:\work\a b", "file:///C:/work/a%20b"),
+        (r"\\server\share\repo", "file://server/share/repo"),
+    ],
+)
+def test_executor_session_binding(cwd: str, uri: str) -> None:
+    from agents.models._codex_executor import Sandbox as BoundSandbox
+
+    box = Sandbox(id="box", url="wss://peer.example", cwd=cwd, token="private")
+    assert isinstance(box, BoundSandbox)
+    assert box._params() == {"id": box.id, "url": box.url, "cwd": uri, "token": box.token}
+    assert box.token not in repr(box)
+    assert box.url not in repr(box)
+
+
+async def test_generated_executor_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+
+    _cli(monkeypatch)
+
+    async with local_sandbox(tmp_path) as box:
+        assert re.fullmatch(r"sandbox-[0-9a-f]{16}", box.id)
+        assert box._params()["cwd"] == tmp_path.resolve().as_uri()

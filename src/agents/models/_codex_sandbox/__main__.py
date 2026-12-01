@@ -3,19 +3,16 @@
 import argparse
 import os
 import sys
+from pathlib import Path
 
 from . import _BEARER
-from ._server import DIGEST_ENV, SHA256_HEX, cli_command
+from ._server import DIGEST_ENV, SHA256_HEX, cli_command, digest
 
 GATEWAY_ENV = "AGENTS_CODEX_GATEWAY_TOKEN"
 
 
-def _gateway(url: str, clean: dict[str, str], command: list[str]) -> None:
-    if sys.platform == "win32":
-        raise ValueError("The gateway launcher requires POSIX pipe support.")
-
-    from ._launcher import validate_gateway
-    from ._tunnel import digest
+def _gateway(url: str, clean: dict[str, str], command: tuple[Path, ...]) -> None:
+    from ._launcher import run, validate_gateway
 
     validate_gateway(url)
     credential = os.environ.pop(GATEWAY_ENV, "")
@@ -27,6 +24,9 @@ def _gateway(url: str, clean: dict[str, str], command: list[str]) -> None:
         if not os.path.isabs(ca):
             raise ValueError("SSL_CERT_FILE must be an absolute path.")
         clean["SSL_CERT_FILE"] = ca
+    if os.name != "posix":
+        run(command, url, clean[DIGEST_ENV], credential)
+        return
     # Avoid leaving the registration bearer in the long-lived process's initial environment
     # or argv. Only this anonymous pipe crosses exec; the local server never inherits it.
     reader, writer = os.pipe()
@@ -46,7 +46,7 @@ def _gateway(url: str, clean: dict[str, str], command: list[str]) -> None:
                 url,
                 "--gateway-fd",
                 str(reader),
-                *command,
+                *map(str, command),
             ],
             clean,
         )
@@ -70,17 +70,23 @@ def main() -> None:
         )
     clean = {"PATH": os.defpath, "LC_ALL": "C.UTF-8", DIGEST_ENV: hashed}
     try:
-        command = [str(part) for part in cli_command()]
+        command = cli_command()
     except (OSError, RuntimeError) as error:
         parser.error(str(error))
     if args.gateway is not None:
         try:
             _gateway(args.gateway, clean, command)
-        except (ValueError, OSError) as error:
+        except (ValueError, OSError, RuntimeError) as error:
             parser.error(str(error))
         return
-    if sys.platform == "win32":
-        parser.error("The local executor supervisor requires POSIX process groups.")
+    if os.name != "posix":
+        from ._launcher import run
+
+        try:
+            run(command, args.listen, hashed, None)
+        except (ValueError, OSError, RuntimeError) as error:
+            parser.error(str(error))
+        return
     os.execve(
         sys.executable,
         [
@@ -89,7 +95,7 @@ def main() -> None:
             "-m",
             "agents.models._codex_sandbox._launcher",
             args.listen,
-            *command,
+            *map(str, command),
         ],
         clean,
     )

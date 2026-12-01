@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import re
 from collections.abc import Coroutine
 from typing import Any
 
 from websockets.asyncio.connection import Connection
+
+from ._server import digest as digest
 
 ROUTE = re.compile(r"/sandboxes/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)(?:/(register|attach))?")
 DIGEST_HEADER = "Sandbox-Token-SHA256"
@@ -24,10 +25,6 @@ SOCKET_OPTIONS: dict[str, Any] = {
     "max_queue": 4,
     "close_timeout": 2,
 }
-
-
-def digest(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()
 
 
 async def until_first(*jobs: Coroutine[Any, Any, Any]) -> None:

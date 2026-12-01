@@ -16,7 +16,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus, WebSocketException
 
 from . import _BEARER, _validate_url
-from ._server import DIGEST_ENV, serve
+from ._server import DIGEST_ENV, digest, serve
 from ._tunnel import (
     ATTACH_TIMEOUT,
     DIGEST_HEADER,
@@ -24,7 +24,6 @@ from ._tunnel import (
     ROUTE,
     SOCKET_OPTIONS,
     bridge,
-    digest,
     until_first,
 )
 
@@ -113,7 +112,8 @@ async def _run(command: tuple[Path, ...], url: str, hashed: str, credential: str
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     assert task is not None
-    loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    if os.name == "posix":
+        loop.add_signal_handler(signal.SIGTERM, task.cancel)
     try:
         listen = url if credential is None else "ws://127.0.0.1:0"
         async with serve(command, listen, hashed, cwd=Path.cwd()) as (process, local):
@@ -124,7 +124,15 @@ async def _run(command: tuple[Path, ...], url: str, hashed: str, credential: str
             else:
                 await until_first(_watch(process), _register(url, credential, local, hashed))
     finally:
-        loop.remove_signal_handler(signal.SIGTERM)
+        if os.name == "posix":
+            loop.remove_signal_handler(signal.SIGTERM)
+
+
+def run(command: tuple[Path, ...], url: str, hashed: str, credential: str | None) -> None:
+    try:
+        asyncio.run(_run(command, url, hashed, credential))
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        return
 
 
 def main() -> None:
@@ -145,9 +153,7 @@ def main() -> None:
                 digest(credential), hashed
             ):
                 raise ValueError("Use distinct gateway and executor credentials.")
-        asyncio.run(_run(tuple(args.command), args.url, hashed, credential))
-    except (asyncio.CancelledError, KeyboardInterrupt):
-        return
+        run(tuple(args.command), args.url, hashed, credential)
     except (ValueError, OSError, RuntimeError) as error:
         parser.error(str(error))
 

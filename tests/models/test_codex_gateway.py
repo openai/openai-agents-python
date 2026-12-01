@@ -215,6 +215,7 @@ async def launch(
     mode: str = "--gateway",
     token_digest: str | None = None,
     path: str = os.defpath,
+    entrypoint: tuple[str, str] = ("-m", "agents.models._codex_sandbox"),
 ) -> AsyncIterator[asyncio.subprocess.Process]:
     env = {
         "PATH": path,
@@ -227,8 +228,7 @@ async def launch(
     child = await asyncio.create_subprocess_exec(
         sys.executable,
         "-I",
-        "-m",
-        "agents.models._codex_sandbox",
+        *entrypoint,
         mode,
         url,
         cwd=cwd,
@@ -536,3 +536,57 @@ async def test_executor_exit_withdraws_registration(cli: Path, tmp_path: Path) -
             os.kill(int(children[0]), signal.SIGTERM)
             assert await asyncio.wait_for(child.wait(), 15) != 0
             await denied(dial(url, token))
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="Uses SIGINT to stop the simulated Windows launcher."
+)
+@pytest.mark.parametrize("mode", ["--listen", "--gateway"])
+async def test_portable_launcher_without_posix_groups(cli: Path, tmp_path: Path, mode: str) -> None:
+    import signal
+
+    # Select the portable branches only in the launcher. The real executable,
+    # event loop, filesystem and both network endpoints still run on the host.
+    program = """
+import types
+from agents.models._codex_sandbox import __main__, _launcher, _server
+portable = types.SimpleNamespace(**vars(__main__.os))
+portable.name = "nt"
+__main__.os = _launcher.os = portable
+_server.sys = types.SimpleNamespace(platform="win32")
+__main__.main()
+"""
+    token, registration = secrets.token_urlsafe(), secrets.token_urlsafe()
+    async with AsyncExitStack() as stack:
+        url = "ws://127.0.0.1:0"
+        if mode == "--gateway":
+            server = await stack.enter_async_context(
+                gateway.serve_gateway({"box": digest(registration)}, port=0)
+            )
+            url = address(server)
+        async with launch(
+            cli, tmp_path, url, registration, token, mode=mode, entrypoint=("-c", program)
+        ) as child:
+            assert child.stdout is not None
+            announced = (await asyncio.wait_for(child.stdout.readline(), 30)).decode().strip()
+            assert announced.startswith("ws://127.0.0.1:")
+            if mode == "--gateway":
+                assert announced == url
+            async with dial(announced, token) as ws:
+                await ws.send(
+                    json.dumps(
+                        {
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {"clientName": "test", "resumeSessionId": None},
+                        }
+                    )
+                )
+                reply = json.loads(await asyncio.wait_for(ws.recv(), 10))
+                assert reply["id"] == 1 and "result" in reply
+            child.send_signal(signal.SIGINT)
+            await asyncio.wait_for(child.wait(), 15)
+        assert child.returncode == 0
+        if mode == "--listen":
+            with pytest.raises(OSError):
+                await dial(announced, token)

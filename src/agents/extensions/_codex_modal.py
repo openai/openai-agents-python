@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 import re
 import secrets
@@ -26,6 +25,17 @@ import codex_cli_bin
 path = str(codex_cli_bin.bundled_codex_path())
 os.execv(path, [path, *sys.argv[1:]])
 """
+
+
+def _codex_version() -> str:
+    try:
+        native = import_module("agents.models._codex_native")
+    except ModuleNotFoundError as exc:
+        if exc.name != "agents.models._codex_native":
+            raise
+        # A separate provisioner can run without the embedded provider wheel.
+        return "0.172.0"
+    return str(native.CODEX_VERSION)
 
 
 def _warn_cleanup() -> None:
@@ -57,7 +67,7 @@ async def modal_sandbox(
     """Yield a fresh executor for the scope, using the caller's normal Modal configuration.
 
     The launcher needs a VM-capable Modal client (>=1.6,<2). The guest runs a standalone
-    exec-server, so its CLI version is independent of the host's embedded Codex Core.
+    exec-server matching the installed Core, or the pinned CLI on a Python-only host.
     Use the sandbox ID with Modal's file APIs. Close clients using the peer before leaving
     the scope, which terminates the VM and detaches the handle.
     """
@@ -77,11 +87,12 @@ async def modal_sandbox(
         ) from None
     probe = import_module("modal.sandbox").Probe
     from ..models._codex_sandbox import Sandbox
+    from ..models._codex_sandbox._server import digest, server_args
 
     image = (
         modal.Image.debian_slim(python_version="3.12")
         .apt_install("bubblewrap", "ripgrep")
-        .pip_install("openai-codex-cli-bin==0.172.0")
+        .pip_install(f"openai-codex-cli-bin=={_codex_version()}")
         .workdir(_WORKSPACE)
     )
     app = await modal.App.lookup.aio(app_name, create_if_missing=True)
@@ -92,13 +103,7 @@ async def modal_sandbox(
             "-I",
             "-c",
             _ENTRYPOINT,
-            "exec-server",
-            "--listen",
-            f"ws://0.0.0.0:{_PORT}",
-            "--ws-auth",
-            "capability-token",
-            "--ws-token-sha256",
-            hashlib.sha256(token.encode()).hexdigest(),
+            *server_args(f"ws://0.0.0.0:{_PORT}", digest(token)),
             app=app,
             image=image,
             runtime="vm",
