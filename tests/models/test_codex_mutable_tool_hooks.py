@@ -40,7 +40,12 @@ def session_ids():
 
 
 @pytest.fixture
-def model_endpoint(session_ids):
+def endpoint_models():
+    return []
+
+
+@pytest.fixture
+def model_endpoint(session_ids, endpoint_models):
     # A loopback model exposes the tools offered by Codex and the exact inputs to its next turn.
     requests = []
     items = []
@@ -48,6 +53,17 @@ def model_endpoint(session_ids):
     class Responses(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
+
+        def do_GET(self):
+            if self.path.partition("?")[0] != "/catalog" or not endpoint_models:
+                self.send_error(404)
+                return
+            body = json.dumps({"models": endpoint_models}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_POST(self):
             if self.path != "/v1/responses" or not items:
@@ -134,6 +150,69 @@ def codex_fixture(tmp_path, port, monkeypatch, extra=(), **options):
         ],
         **options,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+async def test_audio_uses_current_model_catalog(
+    tmp_path, model_endpoint, endpoint_models, monkeypatch
+):
+    import base64
+    import io
+    import wave
+    from typing import cast
+
+    from agents.items import TResponseInputItem
+
+    port, requests, items = model_endpoint
+    slug = "fixture-audio"
+    endpoint_models.append(
+        {
+            "slug": slug,
+            "display_name": slug,
+            "base_instructions": "Answer briefly.",
+            "supported_reasoning_levels": [],
+            "shell_type": "unified_exec",
+            "visibility": "list",
+            "supported_in_api": True,
+            "priority": 1,
+            "support_verbosity": False,
+            "truncation_policy": {"mode": "tokens", "limit": 10000},
+            "experimental_supported_tools": [],
+            "input_modalities": ["text", "audio"],
+        }
+    )
+    provider = codex_fixture(
+        tmp_path,
+        port,
+        monkeypatch,
+        extra=[f'model_providers.fixture.model_catalog_url="http://127.0.0.1:{port}/catalog"'],
+    )
+    data = io.BytesIO()
+    with wave.open(data, "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(b"\x00\x00" * 160)
+    encoded = base64.b64encode(data.getvalue()).decode()
+    part = {"type": "input_audio", "input_audio": {"data": encoded, "format": "wav"}}
+    prompt = cast(list[TResponseInputItem], [{"role": "user", "content": [part]}])
+    agent = Agent(name="test", model=slug)
+    config = RunConfig(model_provider=provider, tracing_disabled=True)
+    settings = tmp_path / "codex" / "config.toml"
+    items.extend([final_message(), final_message()])
+    try:
+        settings.write_text("[features]\napi_key_model_discovery = true\n")
+        await Runner.run(agent, prompt, run_config=config)
+        assert any(
+            part.get("audio_url") == f"data:audio/wav;base64,{encoded}"
+            for message in requests[0]["input"]
+            for part in message.get("content", [])
+        )
+        settings.write_text("[features]\napi_key_model_discovery = false\n")
+        with pytest.raises(RuntimeError, match="does not support audio input"):
+            await Runner.run(agent, prompt, run_config=config)
+        assert len(requests) == 1
+    finally:
+        await provider.aclose()
 
 
 @pytest.mark.asyncio

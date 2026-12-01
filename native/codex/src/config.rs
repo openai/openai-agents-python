@@ -1368,7 +1368,7 @@ pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<
     if !sdk_sandbox {
         services.helpers.protect(&mut config)?;
     }
-    let models = services.manager.get_models_manager();
+    let models = services.manager.models_manager_for_config(&config);
     let model = models
         .get_default_model(
             &config.model,

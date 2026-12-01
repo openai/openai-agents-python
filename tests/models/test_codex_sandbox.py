@@ -784,3 +784,18 @@ async def test_generated_executor_identity(tmp_path: Path, monkeypatch: pytest.M
     async with local_sandbox(tmp_path) as box:
         assert re.fullmatch(r"sandbox-[0-9a-f]{16}", box.id)
         assert box._params()["cwd"] == tmp_path.resolve().as_uri()
+
+
+async def test_bundled_cli_precedes_path_but_honors_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("codex_cli_bin")
+    other = tmp_path / ("codex.exe" if sys.platform == "win32" else "codex")
+    other.write_bytes(b"not the packaged executable")
+    other.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("CODEX_PATH", raising=False)
+    async with local_sandbox(tmp_path) as box:
+        assert box.url.startswith("ws://127.0.0.1:")
+    monkeypatch.setenv("CODEX_PATH", str(other))
+    assert _server.installed_cli() == other

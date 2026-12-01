@@ -285,6 +285,7 @@ async def test_private_node_on_path(
     cli.symlink_to(wrapper)
     if mode == "local":
         monkeypatch.delenv("CODEX_PATH", raising=False)
+        monkeypatch.setitem(sys.modules, "codex_cli_bin", None)
         monkeypatch.setenv("PATH", str(private_bin))
         async with local_sandbox(tmp_path) as box:
             assert box.url == "ws://127.0.0.1:12345"
