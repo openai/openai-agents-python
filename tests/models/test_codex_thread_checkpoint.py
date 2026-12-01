@@ -1137,3 +1137,64 @@ async def test_resume_uses_current_tool_output_limit(
     assert output(requests[2]) == output(requests[3])
     if before == after and not legacy:
         assert session_ids[1] and session_ids[1] == session_ids[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize(
+    ("scope", "second_input", "reuse"),
+    [
+        pytest.param(None, 89_998, True, id="below"),
+        pytest.param(None, 89_999, False, id="at-limit"),
+        pytest.param(None, 190_000, False, id="above"),
+        pytest.param("body_after_prefix", 89_998, True, id="body-below"),
+        pytest.param("body_after_prefix", 190_000, False, id="body-above"),
+    ],
+)
+async def test_cold_resume_at_auto_compact_limit(
+    tmp_path, monkeypatch, model_endpoint, session_ids, streamed, scope, second_input, reuse
+):
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    port, requests, items = model_endpoint
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test")
+    overrides = ["model_auto_compact_token_limit=90000"]
+    if scope is not None:
+        overrides.append(f'model_auto_compact_token_limit_scope="{scope}"')
+    first = codex_fixture(tmp_path, port, monkeypatch, extra=overrides)
+    # Even below the limit, adding both requests' usage would exceed it.
+    dialogue: list[tuple[str, str]] = []
+    for i, (text, tokens, stream) in enumerate(
+        [("first", 100, False), ("second", second_input, True), ("third", 10, streamed)]
+    ):
+        provider = first
+        if i:
+            session = await ResumableSession.resume(store, session.session_id)
+            provider = CodexProvider(
+                cwd=tmp_path,
+                config_overrides=first._config_overrides,
+                api_key="synthetic-fixture-key",
+            )
+        answer = final_message()
+        answer["content"][0]["text"] = f"answer {i}"
+        usage = {"input_tokens": tokens, "output_tokens": 1, "total_tokens": tokens + 1}
+        items.append((answer, usage))
+        result = await run(agent, text, session, tmp_path, stream, provider=provider)
+        assert result.final_output == f"answer {i}"
+        assert len(requests) == i + 1
+        # Inline compaction uses the same endpoint as a user turn. Check the actual messages.
+        dialogue.append(("user", text))
+        assert [
+            (item["role"], part["text"])
+            for item in requests[-1]["input"]
+            if item.get("role") in ("user", "assistant")
+            for part in item["content"]
+            if not part["text"].startswith("<environment_context>")
+        ] == dialogue
+        dialogue.append(("assistant", f"answer {i}"))
+
+    assert session_ids[0] and session_ids[0] == session_ids[1]
+    assert (session_ids[2] == session_ids[1]) is reuse

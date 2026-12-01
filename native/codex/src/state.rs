@@ -12,6 +12,7 @@ use codex_history::{InitialHistory, ResponseItemEnvelope, RolloutItem};
 use codex_hooks::{
     HookListOutcome, HooksConfig, hook_states_from_stack, list_hooks, plugin_hook_declarations,
 };
+use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::items::{TurnItem, parse_hook_prompt_message};
 use codex_protocol::models::{
     ContentItem, ContentItemProvenance, FunctionCallOutputContentItem, ResponseItem, input_text,
@@ -249,6 +250,22 @@ pub(crate) struct Checkpoint {
     initial_usage: Option<TokenUsageInfo>,
 }
 
+// Runner rejects native compaction after dispatch. Use SDK replay at the unbuffered
+// pre-turn limits. Core can subtract a restored prefix or reserve more space.
+fn reaches_compaction_limit(config: &Config, model: &ModelInfo, usage: &TokenUsageInfo) -> bool {
+    let current = usage.last_token_usage.total_tokens;
+    let limit = match config.model_auto_compact_token_limit_scope {
+        AutoCompactTokenLimitScope::Total => model.auto_compact_token_limit(),
+        AutoCompactTokenLimitScope::BodyAfterPrefix => config
+            .model_auto_compact_token_limit
+            .or_else(|| model.auto_compact_token_limit()),
+    };
+    limit.is_some_and(|limit| current >= limit)
+        || model
+            .usable_context_window()
+            .is_some_and(|limit| current >= limit)
+}
+
 // Use the same StartThreadOptions and in-memory restore as the private engine.
 // The SDK alone decides whether a saved prefix still describes the current request.
 pub(crate) async fn open(
@@ -279,16 +296,25 @@ pub(crate) async fn open(
     });
     let saved =
         saved.and_then(|s| s.with_current_context(config.developer_instructions.as_deref()));
+    let saved = saved.and_then(|snapshot| {
+        let initial = snapshot.initial_usage();
+        if initial
+            .as_ref()
+            .is_some_and(|usage| reaches_compaction_limit(&config, &model, usage))
+        {
+            return None;
+        }
+        Some((snapshot, initial))
+    });
     // Core skips in-memory rollout persistence for ephemeral roots.
     config.ephemeral = false;
     let mut options = StartThreadOptions::new(config);
-    let initial_usage = saved.as_ref().and_then(Snapshot::initial_usage);
-    let prefix = match saved {
-        None => None,
-        Some(saved) => {
+    let (prefix, initial_usage) = match saved {
+        None => (None, None),
+        Some((saved, initial)) => {
             let (history, prefix) = saved.restore(store).await?;
             options.initial_history = history;
-            Some(prefix)
+            (Some(prefix), initial)
         }
     };
     Ok((
@@ -947,6 +973,34 @@ mod tests {
                 .input_tokens,
             23
         );
+    }
+
+    #[tokio::test]
+    async fn resume_compaction_uses_the_current_window_and_resolved_limits() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = codex_core::config::ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .build()
+            .await
+            .unwrap();
+        let mut model = codex_models_manager::model_info::model_info_from_slug("fixture");
+        model.context_window = Some(100_000);
+        model.effective_context_window_percent = 95;
+        model.auto_compact_token_limit = None;
+        let mut usage = TokenUsageInfo::full_context_window(300_000);
+        usage.last_token_usage.total_tokens = 89_999;
+        assert!(!reaches_compaction_limit(&config, &model, &usage));
+        usage.last_token_usage.total_tokens = 90_000;
+        assert!(reaches_compaction_limit(&config, &model, &usage));
+        model.auto_compact_token_limit = Some(50_000);
+        usage.last_token_usage.total_tokens = 50_000;
+        assert!(reaches_compaction_limit(&config, &model, &usage));
+        config.model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::BodyAfterPrefix;
+        assert!(reaches_compaction_limit(&config, &model, &usage));
+        config.model_auto_compact_token_limit = Some(120_000);
+        assert!(!reaches_compaction_limit(&config, &model, &usage));
+        usage.last_token_usage.total_tokens = 95_000;
+        assert!(reaches_compaction_limit(&config, &model, &usage));
     }
 
     #[test]
