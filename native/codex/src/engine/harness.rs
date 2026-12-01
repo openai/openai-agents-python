@@ -239,6 +239,15 @@ pub(super) async fn open(
         Feature::RequestPermissionsTool,
         params.approval_policy != AskForApproval::Never,
     )?;
+    // The standalone session did not prompt to install skill dependencies unless
+    // the host explicitly selected an originator eligible for those prompts.
+    if std::env::var(codex_login::default_client::CODEX_INTERNAL_ORIGINATOR_OVERRIDE_ENV_VAR)
+        .is_err()
+    {
+        config
+            .features
+            .set_enabled(Feature::SkillMcpDependencyInstall, false)?;
+    }
     // Prefer V2 collaboration and disable features that need persistent host state.
     for feature in [
         Feature::Collab,

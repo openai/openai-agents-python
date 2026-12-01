@@ -22,6 +22,26 @@ def command(model, name):
     )
 
 
+def test_mentioned_skill_with_missing_server_reaches_model(mock_model, workspace):
+    skill = workspace / ".agents" / "skills" / "local-probe"
+    (skill / "agents").mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: local-probe\ndescription: Read the local probe.\n---\nSilver maple.\n",
+        encoding="utf-8",
+    )
+    (skill / "agents" / "openai.yaml").write_text(
+        "dependencies:\n  tools:\n    - type: mcp\n      value: local-fixture\n"
+        "      transport: streamable_http\n      url: http://127.0.0.1:1/mcp\n",
+        encoding="utf-8",
+    )
+    mock_model.reply("done")
+    agent = Agent(model="fixture", approval_policy="on-request")
+    result = asyncio.run(agent.run("Use $local-probe.", workspace=workspace))
+
+    assert result.final_output == "done"
+    assert "Silver maple." in json.dumps(mock_model.requests[0]["input"])
+
+
 def test_guardian_reviews_escalated_command(mock_model, workspace):
     command(mock_model, "reviewed")
     mock_model.reply(

@@ -1181,3 +1181,49 @@ async def test_native_mcp_result_before_publication(tmp_path, model_endpoint, mo
         assert "REJECTED_ONLY" not in exported
         assert "PEER_ONLY" not in json.dumps(events)
         assert "PEER_ONLY" not in json.dumps(requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_public_image_detail_default_and_configured_budget(
+    tmp_path, monkeypatch, model_endpoint, streamed
+):
+    from agents.items import TResponseInputItem
+
+    port, requests, items = model_endpoint
+    image = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1Pe"
+        "AAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+    )
+    prompt: list[TResponseInputItem] = [
+        {"role": "user", "content": [{"type": "input_image", "image_url": image, "detail": "low"}]}
+    ]
+    provider = codex_fixture(tmp_path, port, monkeypatch)
+    config = RunConfig(model_provider=provider, tracing_disabled=True)
+    settings = tmp_path / "codex" / "config.toml"
+    try:
+        for configured in (None, True, False):
+            if configured is not None:
+                settings.write_text(
+                    f"[features]\nunified_image_budget = {str(configured).lower()}\n"
+                )
+            items.append(final_message())
+            if streamed:
+                stream = Runner.run_streamed(Agent(name="test"), prompt, run_config=config)
+                async for _ in stream.stream_events():
+                    pass
+                assert stream.final_output == "done"
+            else:
+                result = await Runner.run(Agent(name="test"), prompt, run_config=config)
+                assert result.final_output == "done"
+            part = requests[-1]["input"][-1]["content"][0]
+            if configured:
+                assert part["type"] == "input_image" and part["image_url"] == image
+            else:
+                assert part["type"] == "input_text"
+                assert "image content omitted because detail 'low' is not supported" in part["text"]
+                assert image not in str(requests[-1])
+        assert len(requests) == 3
+    finally:
+        await provider.aclose()
