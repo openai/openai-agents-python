@@ -1,8 +1,7 @@
 """Portable settings saved alongside the Codex thread history."""
 
+import os
 from dataclasses import dataclass, replace
-from os import fspath
-from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import TypeAdapter
@@ -22,6 +21,7 @@ class SessionSettings:
     needs_hooks: bool
     sandbox_id: str | None
     workspace_directory: str | None
+    workspace_encoding: Literal["utf-8"] | None = None
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
@@ -53,24 +53,33 @@ class SessionSettings:
             )
         if self.workspace_directory is None:
             return None
-        return LocalEnvironment(workspace_directory=self.workspace_directory)
+        directory = self.workspace_directory
+        if os.name == "posix":
+            # Older writers saved either the native path or the filesystem display
+            # string. For non-ASCII names these can refer to different directories.
+            if self.workspace_encoding is None and not directory.isascii():
+                raise RunError(
+                    "Supply environment= to confirm the local workspace for this session",
+                    code="session_bindings_required",
+                )
+            directory = os.fsdecode(directory.encode("utf-8"))
+        return LocalEnvironment(workspace_directory=directory)
 
     @staticmethod
     def read(value: Any) -> "SessionSettings":
         return _settings.validate_python(value)
 
 
-def settings_for(agent: Agent, environment: Environment) -> dict[str, Any]:
+def settings_for(agent: Agent, environment: Environment, workspace: str | None) -> dict[str, Any]:
     tools = [
         replace(tool, handler=None) if isinstance(tool, FunctionTool) else tool
         for tool in agent.tools
     ]
-    sandbox_id = directory = None
-    if isinstance(environment, LocalEnvironment):
-        directory = str(Path(environment.workspace_directory).resolve())
-    elif isinstance(environment, Sandbox):
+    sandbox_id = None
+    directory = workspace
+    if isinstance(environment, Sandbox):
         sandbox_id = environment.id
-        directory = fspath(environment.cwd)
+        directory = os.fspath(environment.cwd)
     settings = SessionSettings(
         version=1,
         agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
@@ -80,6 +89,10 @@ def settings_for(agent: Agent, environment: Environment) -> dict[str, Any]:
         workspace_directory=directory,
     )
     saved: dict[str, Any] = _settings.dump_python(settings, mode="json")
+    if os.name == "posix" and workspace is not None and not workspace.isascii():
+        saved["workspace_encoding"] = "utf-8"
+    else:
+        saved.pop("workspace_encoding")
     return saved
 
 

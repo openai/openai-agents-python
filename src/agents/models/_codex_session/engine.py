@@ -358,7 +358,7 @@ class Engine:
         if save_settings or (state is not None and "sdk_settings" in state):
             from ._settings import settings_for
 
-            self._settings = settings_for(agent, environment)
+            self._settings = settings_for(agent, environment, params.get("workspace"))
         callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
         record: dict[str, Any] = state or {}

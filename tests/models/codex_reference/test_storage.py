@@ -154,16 +154,30 @@ def test_local_workspace_keeps_filesystem_spelling_on_resume(mock_model, tmp_pat
         "from tests.models.codex_reference.test_storage import _run_local_workspace; "
         "asyncio.run(_run_local_workspace())"
     )
-    subprocess.run(
+    writer = subprocess.run(
         [sys.executable, "-X", "utf8=0", "-c", script, str(tmp_path)],
         env={**os.environ, "LOCPATH": str(tmp_path), "LC_ALL": locale},
         check=True,
+        stdout=subprocess.PIPE,
+        text=True,
         timeout=45,
     )
     assert len(mock_model.requests) == 2
     assert "selected-site" in str(mock_model.requests[0]["input"])
     assert "selected-after-reopen" in str(mock_model.requests[1]["input"])
     assert all("other-site" not in str(request["input"]) for request in mock_model.requests)
+
+    # A new write identifies the current working directory even if the input replays old markers.
+    mock_model.call("exec_command", {"cmd": "touch restored-here"})
+    mock_model.reply("Third.")
+    subprocess.run(
+        [sys.executable, "-X", "utf8=1", "-c", script, str(tmp_path), writer.stdout.strip()],
+        env={**os.environ, "LC_ALL": "C.UTF-8"},
+        check=True,
+        timeout=45,
+    )
+    target = tmp_path / os.fsdecode(b"caf\xc3\xa9")
+    assert list(tmp_path.glob("*/restored-here")) == [target / "restored-here"]
 
 
 async def _run_local_workspace():
@@ -172,6 +186,13 @@ async def _run_local_workspace():
     from pathlib import Path
 
     root = Path(sys.argv[1])
+    storage = SQLiteSessionStorage(root / "sessions.db")
+    if len(sys.argv) == 3:
+        assert sys.getfilesystemencoding() == "utf-8"
+        async with Session.resume(sys.argv[2], storage=storage) as reopened:
+            await reopened.run("Third turn")
+        return
+
     target = root / "caf\xc3\xa9"
     assert os.fsencode(target.name) == b"caf\xc3\xa9"
     sibling = root / os.fsdecode(target.name.encode("utf-8"))
@@ -180,14 +201,14 @@ async def _run_local_workspace():
         (path / "AGENTS.md").write_text(marker, encoding="ascii")
     alias = root / "alias-\xe9"
     alias.symlink_to(target, target_is_directory=True)
-    storage = InMemorySessionStorage()
     agent = Agent(model="fixture")
     async with agent.session(workspace=alias, storage=storage) as first:
         await first.run("First turn")
         key = first.id
         state = first.snapshot()
         assert state is not None
-        assert state["sdk_settings"]["workspace_directory"] == str(target)
+    # Reopening must still reach the resolved directory after its alias disappears.
+    alias.unlink()
     # A fresh marker distinguishes a new read from replayed instructions.
     (target / "AGENTS.md").write_text("selected-after-reopen", encoding="ascii")
     async with Session.resume(key, storage=storage) as reopened:
@@ -199,3 +220,55 @@ async def _run_local_workspace():
     with pytest.raises(ValueError, match="UTF-8"):
         async with agent.session(workspace=invalid):
             pytest.fail("Opened a different workspace")
+    print(key)
+
+
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["ascii", "ambiguous"])
+def test_resume_unmarked_local_workspace(mock_model, tmp_path, ambiguous):
+    import os
+
+    from agents.models._codex_session.environment import LocalEnvironment
+
+    if os.name != "posix":
+        pytest.skip("POSIX filesystem paths")
+
+    original = tmp_path / (os.fsdecode(b"caf\xc3\x83\xc2\xa9") if ambiguous else "ordinary")
+    original.mkdir()
+    storage = SQLiteSessionStorage(tmp_path / "sessions.db")
+
+    async def run():
+        async with Agent(model="fixture").session(workspace=original, storage=storage) as first:
+            key = first.id
+        # Reproduce a pre-marker row while retaining its real native history.
+        async with storage.lock(key) as record:
+            assert record.state is not None
+            record.state["sdk_settings"].pop("workspace_encoding", None)
+            before = record.state.to_json()
+
+        target = original
+        if ambiguous:
+            target = tmp_path / os.fsdecode(b"caf\xc3\xa9")
+            target.mkdir()
+            mock_model.call("exec_command", {"cmd": "touch confirmed"})
+            mock_model.reply("Confirmed.")
+            with pytest.raises(RunError) as error:
+                async with Session.resume(key, storage=storage) as unconfirmed:
+                    await unconfirmed.run("Write a marker.")
+            assert error.value.code == "session_bindings_required"
+            assert not mock_model.requests
+            assert not list(tmp_path.glob("*/confirmed"))
+            async with storage.lock(key) as record:
+                assert record.state is not None and record.state.to_json() == before
+
+            environment = LocalEnvironment(workspace_directory=target)
+            async with Session.resume(key, storage=storage, environment=environment) as confirmed:
+                await confirmed.run("Write a marker.")
+            assert list(tmp_path.glob("*/confirmed")) == [target / "confirmed"]
+
+        mock_model.call("exec_command", {"cmd": "touch reopened"})
+        mock_model.reply("Reopened.")
+        async with Session.resume(key, storage=storage) as reopened:
+            await reopened.run("Write a new marker.")
+        assert list(tmp_path.glob("*/reopened")) == [target / "reopened"]
+
+    asyncio.run(run())
