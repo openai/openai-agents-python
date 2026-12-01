@@ -10,6 +10,7 @@ import os
 import secrets
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -315,7 +316,9 @@ async def test_ipv6_listener(cli: Path, tmp_path: Path, host: str) -> None:
 
     token = secrets.token_urlsafe(32)
     digest = hashlib.sha256(token.encode()).hexdigest()
-    async with _server.serve(cli, f"ws://[{host}]:0", digest, cwd=tmp_path) as (_, url):
+    async with _server.serve(
+        _server.cli_command(cli), f"ws://[{host}]:0", digest, cwd=tmp_path
+    ) as (_, url):
         headers = {"Authorization": f"Bearer {token}"}
         async with connect(url, additional_headers=headers, proxy=None):
             pass
@@ -421,35 +424,37 @@ async def test_direct_launcher_digest_and_clean_child(
         await asyncio.open_connection(address.hostname, address.port)
 
 
-@pytest.mark.asyncio
+def launcher_env(tmp_path: Path) -> dict[str, str]:
+    env = {"PATH": os.defpath, "HOME": str(tmp_path)}
+    if sys.platform == "win32":
+        env["SystemRoot"] = os.environ["SystemRoot"]
+    return env
+
+
 @pytest.mark.parametrize("digest", ["", "not-a-digest"])
-async def test_launcher_requires_digest(tmp_path: Path, digest: str) -> None:
+def test_launcher_requires_digest(tmp_path: Path, digest: str) -> None:
     legacy = secrets.token_urlsafe()
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-I",
-        "-m",
-        "agents.models._codex_sandbox",
-        "--listen",
-        "ws://127.0.0.1:0",
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "agents.models._codex_sandbox",
+            "--listen",
+            "ws://127.0.0.1:0",
+        ],
         cwd=tmp_path,
         env={
-            "PATH": os.defpath,
-            "HOME": str(tmp_path),
+            **launcher_env(tmp_path),
             "AGENTS_CODEX_SANDBOX_TOKEN": legacy,
             **({_server.DIGEST_ENV: digest} if digest else {}),
         },
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        capture_output=True,
+        timeout=20,
+        check=False,
     )
-    try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), 20)
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
-    assert process.returncode != 0 and not stdout
-    assert _server.DIGEST_ENV.encode() in stderr and legacy.encode() not in stderr
+    assert process.returncode != 0 and not process.stdout
+    assert _server.DIGEST_ENV.encode() in process.stderr and legacy.encode() not in process.stderr
 
 
 def _fixture_cli(root: Path, script: str, monkeypatch: pytest.MonkeyPatch) -> Path:

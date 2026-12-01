@@ -1,36 +1,16 @@
 """Run the installed exec-server directly or register it with a trusted gateway."""
 
 import argparse
-import asyncio
 import os
-import signal
 import sys
-from pathlib import Path
 
 from . import _BEARER
-from ._server import DIGEST_ENV, SHA256_HEX, installed_cli, serve
+from ._server import DIGEST_ENV, SHA256_HEX, cli_command
 
 GATEWAY_ENV = "AGENTS_CODEX_GATEWAY_TOKEN"
 
 
-async def _run(executable: Path, listen: str) -> None:
-    loop = asyncio.get_running_loop()
-    task = asyncio.current_task()
-    assert task is not None
-    loop.add_signal_handler(signal.SIGTERM, task.cancel)
-    try:
-        async with serve(executable, listen, os.environ.get(DIGEST_ENV, ""), cwd=Path.cwd()) as (
-            process,
-            url,
-        ):
-            print(url, flush=True)
-            if await process.wait():
-                raise RuntimeError("The executor exited unexpectedly.")
-    finally:
-        loop.remove_signal_handler(signal.SIGTERM)
-
-
-def _gateway(url: str, clean: dict[str, str]) -> None:
+def _gateway(url: str, clean: dict[str, str], command: list[str]) -> None:
     if sys.platform == "win32":
         raise ValueError("The gateway launcher requires POSIX pipe support.")
 
@@ -64,7 +44,9 @@ def _gateway(url: str, clean: dict[str, str]) -> None:
                 "-m",
                 "agents.models._codex_sandbox._launcher",
                 url,
+                "--gateway-fd",
                 str(reader),
+                *command,
             ],
             clean,
         )
@@ -88,29 +70,29 @@ def main() -> None:
         )
     clean = {"PATH": os.defpath, "LC_ALL": "C.UTF-8", DIGEST_ENV: hashed}
     try:
-        clean["CODEX_PATH"] = str(installed_cli())
+        command = [str(part) for part in cli_command()]
     except (OSError, RuntimeError) as error:
         parser.error(str(error))
     if args.gateway is not None:
         try:
-            _gateway(args.gateway, clean)
+            _gateway(args.gateway, clean, command)
         except (ValueError, OSError) as error:
             parser.error(str(error))
         return
     if sys.platform == "win32":
         parser.error("The local executor supervisor requires POSIX process groups.")
-    if dict(os.environ) != clean:
-        os.execve(
+    os.execve(
+        sys.executable,
+        [
             sys.executable,
-            [sys.executable, "-I", "-m", "agents.models._codex_sandbox", *sys.argv[1:]],
-            clean,
-        )
-    try:
-        asyncio.run(_run(Path(clean["CODEX_PATH"]), args.listen))
-    except (asyncio.CancelledError, KeyboardInterrupt):
-        return
-    except (ValueError, OSError, RuntimeError) as error:
-        parser.error(str(error))
+            "-I",
+            "-m",
+            "agents.models._codex_sandbox._launcher",
+            args.listen,
+            *command,
+        ],
+        clean,
+    )
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .._codex_executor import _BEARER as _BEARER, Sandbox, _validate_url as _validate_url
-from ._server import installed_cli, serve
+from ._server import cli_command, serve
 
 __all__ = ["Sandbox", "local_sandbox"]
 
@@ -29,13 +29,13 @@ async def local_sandbox(
     id: str | None = None,
 ) -> AsyncIterator[Sandbox]:
     """Supervise the installed exec-server on a private loopback port for this scope."""
-    cli = await asyncio.to_thread(installed_cli)
+    command = await asyncio.to_thread(cli_command)
     directory = await asyncio.to_thread(Path(cwd).resolve, strict=True)
     if not await asyncio.to_thread(directory.is_dir):
         raise ValueError("Expected an executor directory.")
     token = secrets.token_urlsafe(32)
     digest = hashlib.sha256(token.encode()).hexdigest()
-    async with serve(cli, "ws://127.0.0.1:0", digest, cwd=directory) as (_, url):
+    async with serve(command, "ws://127.0.0.1:0", digest, cwd=directory) as (_, url):
         yield Sandbox(
             id=id if id is not None else secrets.token_hex(16),
             url=url,

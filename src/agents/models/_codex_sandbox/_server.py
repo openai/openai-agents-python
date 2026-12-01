@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import os
 import re
+import shutil
 import signal
 import sys
 import tempfile
@@ -40,6 +41,23 @@ def installed_cli() -> Path:
     if not path.is_file() or not os.access(path, os.X_OK):
         raise FileNotFoundError("Install a Codex CLI with exec-server support or set CODEX_PATH.")
     return path
+
+
+def cli_command(executable: Path | None = None) -> tuple[Path, ...]:
+    if executable is None:
+        executable = installed_cli()
+    # The npm wrapper delegates platform and package selection to Node. Resolve its
+    # interpreter while the caller's PATH is available, without passing that PATH on.
+    shebang = b"#!/usr/bin/env node\n"
+    try:
+        with executable.open("rb") as source:
+            uses_node = source.read(len(shebang)) == shebang
+    except PermissionError:
+        # A native executable may be executable but not readable.
+        uses_node = False
+    if uses_node and (node := shutil.which("node")):
+        return Path(node).absolute(), executable
+    return (executable,)
 
 
 async def _stop(process: asyncio.subprocess.Process) -> None:
@@ -82,7 +100,7 @@ def _announcement(line: bytes, listen: str) -> str:
 
 @asynccontextmanager
 async def serve(
-    executable: Path, listen: str, digest: str, *, cwd: Path
+    command: tuple[Path, ...], listen: str, digest: str, *, cwd: Path
 ) -> AsyncIterator[tuple[asyncio.subprocess.Process, str]]:
     if os.name != "posix":
         raise RuntimeError("The local executor supervisor requires POSIX process groups.")
@@ -117,7 +135,7 @@ async def serve(
         await await_session_mutation(asyncio.to_thread(codex_home.mkdir, mode=0o700))
         creation = asyncio.create_task(
             asyncio.create_subprocess_exec(
-                executable,
+                *command,
                 "exec-server",
                 "--listen",
                 listen,

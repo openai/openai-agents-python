@@ -1,4 +1,4 @@
-"""Sandbox side of the gateway, supervised alongside the loopback exec-server."""
+"""Supervise the exec-server and its optional outbound gateway registration."""
 
 from __future__ import annotations
 
@@ -109,17 +109,20 @@ async def _watch(process: asyncio.subprocess.Process) -> None:
     raise RuntimeError(f"exec-server exited (status {await process.wait()})")
 
 
-async def _run(executable: Path, url: str, hashed: str, credential: str) -> None:
+async def _run(command: tuple[Path, ...], url: str, hashed: str, credential: str | None) -> None:
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     assert task is not None
     loop.add_signal_handler(signal.SIGTERM, task.cancel)
     try:
-        async with serve(executable, "ws://127.0.0.1:0", hashed, cwd=Path.cwd()) as (
-            process,
-            local,
-        ):
-            await until_first(_watch(process), _register(url, credential, local, hashed))
+        listen = url if credential is None else "ws://127.0.0.1:0"
+        async with serve(command, listen, hashed, cwd=Path.cwd()) as (process, local):
+            if credential is None:
+                print(local, flush=True)
+                if await process.wait():
+                    raise RuntimeError("The executor exited unexpectedly.")
+            else:
+                await until_first(_watch(process), _register(url, credential, local, hashed))
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
 
@@ -128,16 +131,21 @@ def main() -> None:
     # Only the short-lived bootstrap passes this anonymous pipe across exec.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url")
-    parser.add_argument("fd", type=int)
+    parser.add_argument("--gateway-fd", type=int)
+    parser.add_argument("command", nargs="+", type=Path)
     args = parser.parse_args()
     try:
-        with os.fdopen(args.fd, "r", encoding="ascii") as source:
-            credential = source.read()
-        validate_gateway(args.url)
+        credential = None
         hashed = os.environ.get(DIGEST_ENV, "")
-        if not _BEARER.fullmatch(credential) or secrets.compare_digest(digest(credential), hashed):
-            raise ValueError("Use distinct gateway and executor credentials.")
-        asyncio.run(_run(Path(os.environ["CODEX_PATH"]), args.url, hashed, credential))
+        if args.gateway_fd is not None:
+            with os.fdopen(args.gateway_fd, "r", encoding="ascii") as source:
+                credential = source.read()
+            validate_gateway(args.url)
+            if not _BEARER.fullmatch(credential) or secrets.compare_digest(
+                digest(credential), hashed
+            ):
+                raise ValueError("Use distinct gateway and executor credentials.")
+        asyncio.run(_run(tuple(args.command), args.url, hashed, credential))
     except (asyncio.CancelledError, KeyboardInterrupt):
         return
     except (ValueError, OSError, RuntimeError) as error:

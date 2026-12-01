@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import socket
+import subprocess
 import sys
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -22,7 +23,14 @@ from agents import Agent, RunConfig, Runner
 from agents.models._codex_sandbox import Sandbox, _launcher, gateway
 from agents.models._codex_sandbox._server import DIGEST_ENV
 from agents.models._codex_sandbox._tunnel import DIGEST_HEADER, digest
-from tests.models.test_codex_sandbox import Peer, cli as cli, peer as peer, provider_for, run
+from tests.models.test_codex_sandbox import (
+    Peer,
+    cli as cli,
+    launcher_env,
+    peer as peer,
+    provider_for,
+    run,
+)
 
 from .test_codex_mutable_tool_hooks import (
     model_endpoint as model_endpoint,
@@ -206,9 +214,10 @@ async def launch(
     *,
     mode: str = "--gateway",
     token_digest: str | None = None,
+    path: str = os.defpath,
 ) -> AsyncIterator[asyncio.subprocess.Process]:
     env = {
-        "PATH": os.defpath,
+        "PATH": path,
         "CODEX_PATH": str(cli),
         "HOME": str(cwd),
         DIGEST_ENV: digest(token) if token_digest is None else token_digest,
@@ -247,6 +256,61 @@ async def launch(
 async def ready(child: asyncio.subprocess.Process, url: str) -> None:
     assert child.stdout is not None
     assert (await asyncio.wait_for(child.stdout.readline(), 35)).decode().strip() == url
+
+
+@pytest.mark.skipif(os.name != "posix", reason="The launcher requires POSIX process groups.")
+@pytest.mark.parametrize("mode", ["--listen", "--gateway", "local"])
+async def test_private_node_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from agents.models._codex_sandbox import local_sandbox
+
+    # Stand in for Node with a known interpreter so the test needs no npm installation.
+    private_bin = tmp_path / "private bin"
+    private_bin.mkdir()
+    (private_bin / "node").symlink_to(sys.executable)
+    wrapper = tmp_path / "codex.js"
+    wrapper.write_text(
+        "#!/usr/bin/env node\n"
+        "import os, sys, time\n"
+        "assert sys.argv[1] == 'exec-server'\n"
+        "assert os.environ['PATH'] == os.defpath\n"
+        "assert 'OPENAI_API_KEY' not in os.environ\n"
+        "assert 'AGENTS_CODEX_GATEWAY_TOKEN' not in os.environ\n"
+        "print('ws://127.0.0.1:12345', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    wrapper.chmod(0o700)
+    cli = private_bin / "codex"
+    cli.symlink_to(wrapper)
+    if mode == "local":
+        monkeypatch.delenv("CODEX_PATH", raising=False)
+        monkeypatch.setenv("PATH", str(private_bin))
+        async with local_sandbox(tmp_path) as box:
+            assert box.url == "ws://127.0.0.1:12345"
+        return
+
+    registration = "private-registration"
+    async with AsyncExitStack() as stack:
+        url = "ws://127.0.0.1:0"
+        expected = "ws://127.0.0.1:12345"
+        if mode == "--gateway":
+            server = await stack.enter_async_context(
+                gateway.serve_gateway({"box": digest(registration)}, port=0)
+            )
+            url = expected = address(server)
+        child = await stack.enter_async_context(
+            launch(
+                cli,
+                tmp_path,
+                url,
+                registration,
+                "private-executor",
+                mode=mode,
+                path=str(private_bin),
+            )
+        )
+        await ready(child, expected)
 
 
 @pytest.mark.parametrize("mode", ["--listen", "--gateway"])
@@ -353,21 +417,23 @@ async def test_standalone_gateway_cli(tmp_path: Path) -> None:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-I",
-        "-m",
-        "agents.models._codex_sandbox.gateway",
-        "--credentials",
-        str(credentials),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "agents.models._codex_sandbox.gateway",
+            "--credentials",
+            str(credentials),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ],
         cwd=tmp_path,
-        env={"PATH": os.defpath, "HOME": str(tmp_path)},
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
+        env=launcher_env(tmp_path),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     url = f"ws://127.0.0.1:{port}/sandboxes/box"
     try:
@@ -387,9 +453,18 @@ async def test_standalone_gateway_cli(tmp_path: Path) -> None:
         finally:
             await control.close()
     finally:
-        if process.returncode is None:
-            process.terminate()
-        await asyncio.wait_for(process.wait(), 10)
+
+        def stop() -> None:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+                raise
+
+        await asyncio.to_thread(stop)
 
 
 async def test_refused_registration_reaps_server_and_hides_credentials(
