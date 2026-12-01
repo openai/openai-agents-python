@@ -917,22 +917,28 @@ async def test_executor_wrapper_releases_listener(tmp_path: Path, outcome: str) 
             await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.parametrize("entrypoint", ["codex.js", "codex.cmd"])
 @pytest.mark.parametrize("outcome", ["normal", "cancel"])
 async def test_windows_npm_wrapper_releases_native_listener(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str, outcome: str
 ) -> None:
     if sys.platform != "win32":
         pytest.skip("Exercises the installed Windows npm wrapper.")
     import _winapi
+    import ctypes
+    import struct
 
-    # Use the actual installed JS entry point, including its platform-package selection.
+    # Exercise both the direct JS entry point and npm's installed command shim.
     candidates = [Path(os.environ.get("CODEX_PATH", ""))]
     if shim := shutil.which("codex.cmd"):
-        candidates.append(Path(shim).parent / "node_modules/@openai/codex/bin/codex.js")
-    wrapper = next((p for p in candidates if p.name == "codex.js" and p.is_file()), None)
+        candidates.extend(
+            [Path(shim), Path(shim).parent / "node_modules/@openai/codex/bin/codex.js"]
+        )
+    wrapper = next((p for p in candidates if p.name == entrypoint and p.is_file()), None)
     if wrapper is None or not shutil.which("node"):
         pytest.skip("Install @openai/codex and Node, or set CODEX_PATH to npm's bin/codex.js.")
-    assert wrapper.read_bytes().startswith(b"#!/usr/bin/env node\n")
+    if entrypoint == "codex.js":
+        assert wrapper.read_bytes().startswith(b"#!/usr/bin/env node\n")
     monkeypatch.setenv("CODEX_PATH", str(wrapper))
     ready: asyncio.Future[Sandbox] = asyncio.get_running_loop().create_future()
     leave = asyncio.Event()
@@ -941,6 +947,25 @@ async def test_windows_npm_wrapper_releases_native_listener(
         async with local_sandbox(tmp_path) as box:
             ready.set_result(box)
             await leave.wait()
+
+    def listeners() -> dict[int, int]:
+        # Read the IPv4 listener owner table, independently of the SDK's process handle.
+        table = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+        size = ctypes.c_ulong()
+        buf = ctypes.create_string_buffer(0)
+        while (status := table(buf, ctypes.byref(size), False, socket.AF_INET, 3, 0)) == 122:
+            # ERROR_INSUFFICIENT_BUFFER also covers growth between the two calls.
+            buf = ctypes.create_string_buffer(size.value)
+        if status:
+            raise ctypes.WinError(status)
+        count = struct.unpack_from("=I", buf)[0]
+        result = {}
+        for i in range(count):
+            # MIB_TCPROW_OWNER_PID contains six DWORDs, with the port in network order.
+            _, address, port, _, _, pid = struct.unpack_from("=6I", buf, 4 + 24 * i)
+            if socket.inet_ntoa(struct.pack("=I", address)) == "127.0.0.1":
+                result[socket.ntohs(port & 0xFFFF)] = pid
+        return result
 
     async def reachable(port: int) -> None:
         _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 3)
@@ -961,17 +986,7 @@ async def test_windows_npm_wrapper_releases_native_listener(
             port = urlsplit(ready.result().url).port
             assert port is not None
             await reachable(port)
-            # Get the native listener's PID independently of the SDK's wrapper handle.
-            table = await asyncio.to_thread(
-                subprocess.check_output, ["netstat", "-ano", "-p", "tcp"]
-            )
-            (pid,) = [
-                int(fields[-1])
-                for line in table.splitlines()
-                if len(fields := line.split()) == 5
-                and fields[1] == f"127.0.0.1:{port}".encode()
-                and fields[2] == b"0.0.0.0:0"
-            ]
+            pid = listeners()[port]
             handle = _winapi.OpenProcess(0x00100001, False, pid)  # SYNCHRONIZE | PROCESS_TERMINATE.
             assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
             if outcome == "cancel":
@@ -982,8 +997,9 @@ async def test_windows_npm_wrapper_releases_native_listener(
                 leave.set()
                 await asyncio.wait_for(task, 15)
             assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
-            with pytest.raises(OSError):
-                await reachable(port)
+            remaining = listeners()
+            assert port not in remaining
+            assert remaining[other_port] == os.getpid()
             await reachable(other_port)
         finally:
             leave.set()
