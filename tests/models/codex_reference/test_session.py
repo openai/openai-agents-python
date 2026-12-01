@@ -9,13 +9,14 @@ from agents.models._codex_session.items import ToolCallItem
 from agents.models._codex_session.result import ConversationState, RunResult
 from agents.models._codex_session.store import InMemorySessionStorage
 from agents.models._codex_session.tool import function_tool
+from tests.fixtures.codex_session._model import DIRECT_MODEL
 
 
 def test_run_then_stream_and_hand_off(mock_model, workspace):
     mock_model.reply("Café Luna.")
     mock_model.reply("Thursday.")
     mock_model.reply("Booked.")
-    agent = Agent(model="gpt-5.4")
+    agent = Agent(model=DIRECT_MODEL)
 
     async def chat():
         async with agent.session(workspace=workspace) as session:
@@ -71,7 +72,7 @@ def test_interrupt_pending_tool_and_continue_here_or_elsewhere(mock_model, works
                 cancelled.set()
             return "Done"
 
-        agent = Agent(model="gpt-5.4", tools=[wait])
+        agent = Agent(model=DIRECT_MODEL, tools=[wait])
         storage = InMemorySessionStorage()
         async with agent.session(workspace=workspace, storage=storage) as session:
             run = asyncio.create_task(session.run("Wait for the courier."))
@@ -113,7 +114,9 @@ def test_close_paused_stream_then_start_another_turn(mock_model, workspace):
     mock_model.reply("Cancelled.")
 
     async def chat():
-        async with Agent(model="gpt-5.4", tools=[confirm]).session(workspace=workspace) as session:
+        async with Agent(model=DIRECT_MODEL, tools=[confirm]).session(
+            workspace=workspace
+        ) as session:
             events = session.stream("Confirm the reservation.")
             async for event in events:
                 if isinstance(event, ItemCompleted) and isinstance(event.item, ToolCallItem):
@@ -127,7 +130,7 @@ def test_close_paused_stream_then_start_another_turn(mock_model, workspace):
 def test_collect_result_after_partial_or_complete_stream(mock_model):
     mock_model.reply("Alfama.")
     mock_model.reply("Hotel A.")
-    agent = Agent(model="gpt-5.4")
+    agent = Agent(model=DIRECT_MODEL)
     storage = InMemorySessionStorage()
 
     async def run():

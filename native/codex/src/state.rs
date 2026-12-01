@@ -1,5 +1,9 @@
-//! Private snapshots of the in-memory Core rollout at a matched turn boundary.
+//! Runner's replay compatibility rules around the engine's conversation state.
+//! The engine owns the rollout, validation, store restoration and checkpoint I/O.
+use crate::config::CoreServices;
+use codex_core_api::StartThreadOptions;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use codex_core::config::Config;
 use codex_core_api::{CodexThread, ThreadManager};
@@ -83,70 +87,6 @@ impl SnapshotPolicy {
         }
     }
 }
-
-#[derive(Deserialize)]
-pub(crate) struct Snapshot {
-    #[serde(default)]
-    codex_revision: Option<String>,
-    #[serde(flatten)]
-    policy: SnapshotPolicy,
-    #[serde(flatten)]
-    native: ConversationState,
-    #[serde(skip)]
-    original: String,
-}
-
-// Runner pairs its untagged native prefix with SDK history and the limits that shaped it.
-#[derive(Deserialize, Serialize)]
-struct Rollout<I> {
-    version: u32,
-    #[serde(flatten)]
-    policy: SnapshotPolicy,
-    thread_id: codex_protocol::ThreadId,
-    items: I,
-}
-
-// Core reopens the history in its store, so the store must contain the live projection.
-// Retain the original bytes only for export, including fields Core deliberately ignores on read.
-pub(crate) struct SavedPrefix {
-    original: String,
-    len: usize,
-    digest: [u8; 32],
-}
-
-fn digest(items: &[RolloutItem]) -> NativeResult<[u8; 32]> {
-    let mut hash = Sha256::new();
-    serde_json::to_writer(&mut hash, items).map_err(|_| invalid())?;
-    Ok(hash.finalize().into())
-}
-
-impl SavedPrefix {
-    fn export(
-        &self,
-        current: &StoredThreadHistory,
-        policy: SnapshotPolicy,
-    ) -> NativeResult<Option<String>> {
-        let Some(prefix) = current.items.get(..self.len) else {
-            return Ok(None);
-        };
-        if digest(prefix)? != self.digest {
-            return Ok(None);
-        }
-        let mut saved: Rollout<Vec<Box<RawValue>>> =
-            serde_json::from_str(&self.original).map_err(|_| invalid())?;
-        if saved.thread_id != current.thread_id {
-            return Ok(None);
-        }
-        saved.policy = policy;
-        for item in &current.items[self.len..] {
-            saved.items.push(to_raw_value(item).map_err(|_| invalid())?);
-        }
-        serde_json::to_string(&saved)
-            .map(Some)
-            .map_err(|_| invalid())
-    }
-}
-
 pub(crate) fn has_session_start(list: HookListOutcome) -> bool {
     list.hooks
         .iter()
@@ -197,48 +137,6 @@ pub(crate) async fn allows_snapshot(
     .await
     .map_err(|_| "Unable to check Codex session hooks.".to_owned())
 }
-
-// Remove the payload before forwarding settings to any configuration or tracing code.
-// The null placeholder still selects the private in-memory store for this attempt.
-pub(crate) fn take(settings: &mut Value) -> NativeResult<Option<Snapshot>> {
-    let Some(value) = settings.get_mut("_thread_state") else {
-        return Ok(None);
-    };
-    let original = match value.take() {
-        Value::Null => return Ok(None),
-        Value::String(original) => original,
-        _ => return Err(invalid()),
-    };
-    let mut snapshot: Snapshot = serde_json::from_str(&original).map_err(|_| invalid())?;
-    snapshot.boundary()?;
-    // A direct engine history can contain private context or an earlier tool catalog.
-    if snapshot.codex_revision.is_some() || snapshot.requires_sdk_replay() {
-        return Ok(None);
-    }
-    snapshot.original = original;
-    Ok(Some(snapshot))
-}
-
-pub(crate) async fn capture(
-    thread: &CodexThread,
-    turn_id: &str,
-    prefix: Option<&SavedPrefix>,
-    policy: SnapshotPolicy,
-) -> NativeResult<Option<String>> {
-    let state = ConversationState::capture(thread, Some(turn_id))
-        .await
-        .map_err(|_| invalid())?;
-    Snapshot {
-        native: state,
-        codex_revision: None,
-        policy,
-        original: String::new(),
-    }
-    .for_sdk(turn_id, prefix)
-}
-
-// The SDK reports usage per attempt. Core keeps cumulative counts for the whole thread.
-// Adjust only the copy sent to Python, leaving the live thread and its next snapshot intact.
 pub(crate) fn rebase_usage(total: &mut TokenUsage, initial: &TokenUsage) {
     let delta = |end: i64, start: i64| end.saturating_sub(start).max(0);
     total.input_tokens = delta(total.input_tokens, initial.input_tokens);
@@ -255,17 +153,204 @@ pub(crate) fn rebase_usage(total: &mut TokenUsage, initial: &TokenUsage) {
     total.total_tokens = delta(total.total_tokens, initial.total_tokens);
 }
 
+// The SDK stores the original untagged, flat record. A tagged private-session
+// record must use SDK replay because its context can include another tool set.
+#[derive(Deserialize)]
+pub(crate) struct Snapshot {
+    #[serde(default)]
+    codex_revision: Option<String>,
+    #[serde(flatten)]
+    policy: SnapshotPolicy,
+    #[serde(flatten)]
+    native: ConversationState,
+    #[serde(skip)]
+    original: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Rollout<I> {
+    version: u32,
+    #[serde(flatten)]
+    policy: SnapshotPolicy,
+    thread_id: codex_protocol::ThreadId,
+    items: I,
+}
+
+// Only the SDK projection needs the original bytes. Core can discard fields
+// it does not consume and the current instructions can change the live prefix.
+pub(crate) struct SavedPrefix {
+    source: String,
+    count: usize,
+    fingerprint: [u8; 32],
+}
+
+fn fingerprint(items: &[RolloutItem]) -> NativeResult<[u8; 32]> {
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, items).map_err(|_| invalid())?;
+    Ok(digest.finalize().into())
+}
+
+impl SavedPrefix {
+    fn export(
+        &self,
+        history: &StoredThreadHistory,
+        policy: SnapshotPolicy,
+    ) -> NativeResult<Option<String>> {
+        let Some((prefix, suffix)) = history.items.split_at_checked(self.count) else {
+            return Ok(None);
+        };
+        if fingerprint(prefix)? != self.fingerprint {
+            return Ok(None);
+        }
+        let mut wire: Rollout<Vec<Box<RawValue>>> =
+            serde_json::from_str(&self.source).map_err(|_| invalid())?;
+        if wire.thread_id != history.thread_id {
+            return Ok(None);
+        }
+        wire.policy = policy;
+        for item in suffix {
+            wire.items.push(to_raw_value(item).map_err(|_| invalid())?);
+        }
+        serde_json::to_string(&wire)
+            .map(Some)
+            .map_err(|_| invalid())
+    }
+}
+
+pub(crate) fn take(settings: &mut Value) -> NativeResult<Option<Snapshot>> {
+    // Keep the null slot to select an isolated in-memory store even on replay.
+    let original = match settings.get_mut("_thread_state").map(Value::take) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => s,
+        _ => return Err(invalid()),
+    };
+    let mut saved: Snapshot = serde_json::from_str(&original).map_err(|_| invalid())?;
+    saved.boundary()?;
+    if saved.codex_revision.is_some() || saved.requires_sdk_replay() {
+        return Ok(None);
+    }
+    saved.original = original;
+    Ok(Some(saved))
+}
+
+pub(crate) struct Checkpoint {
+    policy: SnapshotPolicy,
+    prefix: Option<SavedPrefix>,
+    initial_usage: Option<TokenUsageInfo>,
+}
+
+// Use the same StartThreadOptions and in-memory restore as the private engine.
+// The SDK alone decides whether a saved prefix still describes the current request.
+pub(crate) async fn open(
+    services: &CoreServices,
+    mut config: Config,
+    saved: Option<Snapshot>,
+    settings: &Value,
+) -> NativeResult<(StartThreadOptions, Option<Checkpoint>)> {
+    let Some(store) = services.snapshot_store.as_deref() else {
+        return Ok((StartThreadOptions::new(config), None));
+    };
+    if !Box::pin(allows_snapshot(&services.manager, &config)).await? {
+        return Ok((StartThreadOptions::new(config), None));
+    }
+    let name = config
+        .model
+        .as_deref()
+        .ok_or("Missing configured Codex model.")?;
+    let model = services
+        .manager
+        .models_manager_for_config(&config)
+        .get_model_info(name, &config.to_models_manager_config())
+        .await;
+    let policy = SnapshotPolicy::new(&config, &model);
+    let saved = saved.filter(|s| {
+        s.matches_policy(policy, settings["_sdk_history_images"] == true)
+            && s.matches_model_base(&config, &model)
+    });
+    // Core skips in-memory rollout persistence for ephemeral roots.
+    config.ephemeral = false;
+    let mut options = StartThreadOptions::new(config);
+    let initial_usage = saved.as_ref().and_then(Snapshot::initial_usage);
+    let prefix = match saved {
+        None => None,
+        Some(saved) => {
+            let (history, prefix) = saved
+                .restore(store, options.config.developer_instructions.as_deref())
+                .await?;
+            options.initial_history = history;
+            Some(prefix)
+        }
+    };
+    Ok((
+        options,
+        Some(Checkpoint {
+            policy,
+            prefix,
+            initial_usage,
+        }),
+    ))
+}
+
+impl Checkpoint {
+    pub(crate) fn restored(&self) -> bool {
+        self.prefix.is_some()
+    }
+
+    pub(crate) async fn capture(
+        &self,
+        thread: &CodexThread,
+        turn_id: &str,
+    ) -> NativeResult<Option<String>> {
+        let native = ConversationState::capture(thread, Some(turn_id))
+            .await
+            .map_err(|_| invalid())?;
+        let snapshot = Snapshot {
+            native,
+            policy: self.policy,
+            codex_revision: None,
+            original: String::new(),
+        };
+        snapshot.for_sdk(turn_id, self.prefix.as_ref())
+    }
+
+    pub(crate) fn adjust_usage(&self, msg: &mut EventMsg, observed: &AtomicBool) {
+        let Some(initial) = &self.initial_usage else {
+            return;
+        };
+        match msg {
+            EventMsg::RawResponseCompleted(response) if response.token_usage.is_some() => {
+                observed.store(true, Ordering::Relaxed);
+            }
+            EventMsg::TokenCount(count) => {
+                let Some(info) = &mut count.info else { return };
+                if !observed.load(Ordering::Relaxed) && info == initial {
+                    count.info = None;
+                } else {
+                    rebase_usage(&mut info.total_token_usage, &initial.total_token_usage);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Snapshot {
     fn rollout(&self) -> Rollout<&[RolloutItem]> {
-        let history = &self.native.history;
         Rollout {
             version: VERSION,
             policy: self.policy,
-            thread_id: history.thread_id,
-            items: &history.items,
+            thread_id: self.native.history.thread_id,
+            items: &self.native.history.items,
         }
     }
-
+    fn boundary(&self) -> NativeResult<&str> {
+        self.native
+            .validate()
+            .map_err(|_| invalid())?
+            .1
+            .filter(|id| !id.is_empty())
+            .ok_or_else(invalid)
+    }
     fn for_sdk(&self, turn_id: &str, prefix: Option<&SavedPrefix>) -> NativeResult<Option<String>> {
         if self.boundary()? != turn_id {
             return Err(invalid());
@@ -273,12 +358,61 @@ impl Snapshot {
         if self.requires_sdk_replay() {
             return Ok(None);
         }
-        if let Some(prefix) = prefix {
-            return prefix.export(&self.native.history, self.policy);
+        match prefix {
+            Some(prefix) => prefix.export(&self.native.history, self.policy),
+            None => serde_json::to_string(&self.rollout())
+                .map(Some)
+                .map_err(|_| invalid()),
         }
-        serde_json::to_string(&self.rollout())
-            .map(Some)
-            .map_err(|_| invalid())
+    }
+
+    async fn restore(
+        mut self,
+        store: &InMemoryThreadStore,
+        instructions: Option<&str>,
+    ) -> NativeResult<(InitialHistory, SavedPrefix)> {
+        let instructions = instructions.filter(|s| !s.is_empty());
+        let mut pending = instructions;
+        let items = &mut self.native.history.items;
+        items.retain_mut(|item| match item {
+            RolloutItem::ResponseItem(message) => refresh_context(message, &mut pending),
+            RolloutItem::Compacted(compaction) => {
+                if let Some(history) = compaction.replacement_history.as_mut() {
+                    let mut pending = instructions;
+                    history.retain_mut(|message| refresh_context(message, &mut pending));
+                    if let Some(text) = pending {
+                        history.insert(0, developer_message(text));
+                    }
+                }
+                true
+            }
+            RolloutItem::WorldState(world) => {
+                for key in ["skills", "host_skills", "cloud_skills"] {
+                    world.state.remove(key);
+                }
+                true
+            }
+            _ => true,
+        });
+        if let Some(text) = pending {
+            items.insert(1, RolloutItem::ResponseItem(developer_message(text)));
+        }
+        let prefix = SavedPrefix {
+            source: self.original,
+            count: items.len(),
+            fingerprint: fingerprint(items)?,
+        };
+        let mut initial = self.native.restore(store).await.map_err(|_| invalid())?;
+        let InitialHistory::Resumed(history) = &mut initial else {
+            return Err(invalid());
+        };
+        // The store keeps the creation metadata. The live view takes its base from the current model.
+        for item in Arc::make_mut(&mut history.history) {
+            if let RolloutItem::SessionMeta(meta) = item {
+                meta.meta.base_instructions = None;
+            }
+        }
+        Ok((initial, prefix))
     }
 
     // Hook context and MCP metadata can survive in Core but be absent from the SDK
@@ -419,60 +553,6 @@ impl Snapshot {
                 RolloutItem::EventMsg(EventMsg::TokenCount(event)) => event.info.clone(),
                 _ => None,
             })
-    }
-
-    fn boundary(&self) -> NativeResult<&str> {
-        let (_, turn) = self.native.validate().map_err(|_| invalid())?;
-        turn.filter(|id| !id.is_empty()).ok_or_else(invalid)
-    }
-
-    pub(crate) async fn restore(
-        mut self,
-        store: &InMemoryThreadStore,
-        developer_instructions: Option<&str>,
-    ) -> NativeResult<(InitialHistory, SavedPrefix)> {
-        let items = &mut self.native.history.items;
-        let instructions = developer_instructions.filter(|value| !value.is_empty());
-        let mut pending = instructions;
-        items.retain_mut(|item| match item {
-            RolloutItem::ResponseItem(message) => refresh_context(message, &mut pending),
-            RolloutItem::Compacted(compacted) => {
-                if let Some(history) = &mut compacted.replacement_history {
-                    let mut replacement = instructions;
-                    history.retain_mut(|message| refresh_context(message, &mut replacement));
-                    if let Some(text) = replacement {
-                        history.insert(0, developer_message(text));
-                    }
-                }
-                true
-            }
-            RolloutItem::WorldState(world) => {
-                for section in ["skills", "host_skills", "cloud_skills"] {
-                    world.state.remove(section);
-                }
-                true
-            }
-            _ => true,
-        });
-        if let Some(text) = pending {
-            items.insert(1, RolloutItem::ResponseItem(developer_message(text)));
-        }
-        let prefix = SavedPrefix {
-            original: self.original,
-            len: items.len(),
-            digest: digest(items)?,
-        };
-        let mut initial = self.native.restore(store).await.map_err(|_| invalid())?;
-        // Leave the stored creation record intact. The live view uses the current model's base.
-        let InitialHistory::Resumed(history) = &mut initial else {
-            return Err(invalid());
-        };
-        for item in Arc::make_mut(&mut history.history) {
-            if let RolloutItem::SessionMeta(line) = item {
-                line.meta.base_instructions = None;
-            }
-        }
-        Ok((initial, prefix))
     }
 }
 

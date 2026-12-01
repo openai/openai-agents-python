@@ -11,29 +11,27 @@ mod state;
 mod tool_hooks;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Once, OnceLock};
 
 use codex_core::config::Config;
 use codex_core_api::{
-    StartIfIdleSubmission, StartThreadOptions, TurnInputRequest, TurnStartOptions,
-    WithTurnExtensionData,
+    StartIfIdleSubmission, TurnInputRequest, TurnStartOptions, WithTurnExtensionData,
 };
 use codex_protocol::dynamic_tools::normalize_dynamic_tool_specs;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::{EventMsg, Op, TokenUsageInfo, TurnEnvironmentSelection};
+use codex_protocol::protocol::{EventMsg, Op, TurnEnvironmentSelection};
 use codex_protocol::user_input::UserInput;
+use engine::harness::Session;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, join_all};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use config::{CoreServices, build_services, create_manager, prepare_config};
-use engine::harness::Session;
+use config::{CoreServices, ProviderServices, build_services, create_manager, prepare_config};
 
-const CODEX_REVISION: &str = "3d86e43b075adeba2193ec5c22ac92f55afd82e6";
+const CODEX_REVISION: &str = env!("CODEX_REVISION");
 
 type NativeResult<T> = Result<T, String>;
 type Cleanup = Shared<BoxFuture<'static, NativeResult<()>>>;
@@ -123,12 +121,10 @@ impl ThreadRecord {
 /// Dropping a cancelled startup result therefore closes the thread, while manager
 /// shutdown can still wait for the detached cleanup task to finish.
 struct ThreadLease {
-    closing: watch::Receiver<()>,
+    closing: watch::Receiver<bool>,
     settings: serde_json::Value,
     overrides_developer_instructions: bool,
-    snapshot_policy: Option<state::SnapshotPolicy>,
-    saved_prefix: Option<state::SavedPrefix>,
-    initial_usage: Option<TokenUsageInfo>,
+    checkpoint: Option<state::Checkpoint>,
     observed_usage: AtomicBool,
     mcp_results: Option<tokio::sync::Mutex<mpsc::UnboundedReceiver<mcp_results::PendingResult>>>,
     record: Arc<ThreadRecord>,
@@ -270,7 +266,7 @@ struct StartRequest {
     tools: String,
     instructions: Option<String>,
     settings: serde_json::Value,
-    closing: watch::Receiver<()>,
+    closing: watch::Receiver<bool>,
     reply: mpsc::UnboundedSender<NativeResult<Arc<ThreadLease>>>,
 }
 
@@ -305,7 +301,6 @@ async fn start_thread(
     services: Arc<CoreServices>,
     request: &StartRequest,
     snapshot: Option<state::Snapshot>,
-    closed: &AtomicBool,
 ) -> NativeResult<Arc<ThreadLease>> {
     let settings = &request.settings;
     let mut config = prepare_config(&services, settings).await?;
@@ -319,60 +314,20 @@ async fn start_thread(
         .transpose()?;
     let values = serde_json::from_str(&request.tools)
         .map_err(|_| "Invalid Codex dynamic tools.".to_owned())?;
-    let (snapshot, snapshot_policy) = if services.snapshot_store.is_some()
-        && Box::pin(state::allows_snapshot(&services.manager, &config)).await?
-    {
-        let models = services.manager.models_manager_for_config(&config);
-        let model = config
-            .model
-            .as_deref()
-            .ok_or("Missing configured Codex model.")?;
-        let info = models
-            .get_model_info(model, &config.to_models_manager_config())
-            .await;
-        let policy = state::SnapshotPolicy::new(&config, &info);
-        let sdk_images = settings["_sdk_history_images"] == true;
-        let snapshot = snapshot.filter(|s| {
-            s.matches_policy(policy, sdk_images) && s.matches_model_base(&config, &info)
-        });
-        (snapshot, Some(policy))
-    } else {
-        (None, None)
-    };
-    if closed.load(Ordering::Acquire) || request.reply.is_closed() {
-        return Err("The Codex startup was cancelled.".to_owned());
-    }
-    // Core skips all persistence for ephemeral threads, including in-memory stores.
-    if snapshot_policy.is_some() {
-        config.ephemeral = false;
-    }
-    let mut options = StartThreadOptions::new(config);
-    let initial_usage = snapshot.as_ref().and_then(state::Snapshot::initial_usage);
-    let saved_prefix = if let Some(snapshot) = snapshot {
-        let store = services
-            .snapshot_store
-            .as_deref()
-            .ok_or("Missing Codex snapshot store.")?;
-        let (history, prefix) = snapshot
-            .restore(store, options.config.developer_instructions.as_deref())
-            .await?;
-        options.initial_history = history;
-        Some(prefix)
-    } else {
-        None
-    };
+    let (mut options, checkpoint) = state::open(&services, config, snapshot, settings).await?;
     if let Some(key) = settings
         .get("prompt_cache_key")
         .and_then(serde_json::Value::as_str)
     {
         options.prompt_cache_key = codex_core_api::PromptCacheKey::Custom(key.to_owned());
     }
-    // Only the lookup can be dropped safely. Once Core starts, the actor owns its cleanup.
+    // Dropping a pending lookup is safe. Once the root starts, the actor owns
+    // its result until the lease has been handed off or closed.
     let mut closing = request.closing.clone();
     options.environments = tokio::select! {
         biased;
-        _ = closing.changed() => return Err("The Codex provider is closed.".to_owned()),
-        _ = request.reply.closed() => return Err("The Codex startup was cancelled.".to_owned()),
+        _ = closing.wait_for(|closed| *closed) => return Err("The Codex provider is closed.".into()),
+        _ = request.reply.closed() => return Err("The Codex startup was cancelled.".into()),
         result = config::thread_environments(&services, &options.config, settings) => result?,
     };
     options.dynamic_tools = normalize_dynamic_tool_specs(values)
@@ -390,8 +345,8 @@ async fn start_thread(
             });
         Some(tokio::sync::Mutex::new(receiver))
     };
-    if closing.has_changed().unwrap_or(true) || request.reply.is_closed() {
-        return Err("The Codex startup was cancelled.".to_owned());
+    if request.cancelled() {
+        return Err("The Codex startup was cancelled.".into());
     }
     let created = Box::pin(Session::start(services.manager.clone(), options, None))
         .await
@@ -402,16 +357,13 @@ async fn start_thread(
             .mcp_results
             .guard_calls(created.thread_id.to_string());
     }
-    // Check the hooks Core actually loaded, including its selected environments.
-    let snapshot_policy =
-        snapshot_policy.filter(|_| !state::has_session_start(created.thread.list_hooks()));
+    let restored = checkpoint.as_ref().is_some_and(state::Checkpoint::restored);
+    let checkpoint = checkpoint.filter(|_| !state::has_session_start(created.thread.list_hooks()));
     let lease = Arc::new(ThreadLease {
         closing: request.closing.clone(),
-        settings: settings.clone(),
+        settings: request.settings.clone(),
         overrides_developer_instructions: request.instructions.is_some(),
-        snapshot_policy,
-        saved_prefix,
-        initial_usage,
+        checkpoint,
         observed_usage: AtomicBool::new(false),
         mcp_results,
         record: Arc::new(ThreadRecord {
@@ -426,39 +378,43 @@ async fn start_thread(
             cleanup: OnceLock::new(),
         }),
     });
-    if lease.saved_prefix.is_some() && snapshot_policy.is_none() {
+    if restored && lease.checkpoint.is_none() {
         lease.begin_close().await?;
         return Err("Codex session hooks changed during startup.".into());
     }
     Ok(lease)
 }
 
-async fn manager_actor(
-    mut commands: mpsc::UnboundedReceiver<ManagerCommand>,
-    settings: Settings,
-    closed: Arc<AtomicBool>,
-) {
-    let mut provider = None;
-    let mut services: Option<Arc<CoreServices>> = None;
-    let mut threads = ActorThreads::default();
-    while let Some(command) = commands.recv().await {
-        match command {
-            ManagerCommand::Start(mut request) => {
-                if closed.load(Ordering::Acquire) || request.reply.is_closed() {
-                    let _ = request
-                        .reply
-                        .send(Err("The Codex provider is closed.".to_owned()));
-                    continue;
-                }
-                let snapshot = match state::take(&mut request.settings) {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        let _ = request.reply.send(Err(error));
-                        continue;
-                    }
-                };
-                if provider.is_none() {
-                    match build_services(
+impl StartRequest {
+    fn cancelled(&self) -> bool {
+        *self.closing.borrow() || self.reply.is_closed()
+    }
+}
+
+// Reuse the provider's authentication and policy. A restored thread can have
+// the same ID as a live thread, so its registry and in-memory store are private.
+#[derive(Default)]
+struct Managers {
+    provider: Option<Arc<ProviderServices>>,
+    shared: Option<Arc<CoreServices>>,
+}
+
+impl Managers {
+    async fn open(
+        &mut self,
+        settings: &Settings,
+        request: &mut StartRequest,
+    ) -> NativeResult<Arc<ThreadLease>> {
+        if request.cancelled() {
+            return Err("The Codex provider is closed.".into());
+        }
+        let snapshot = state::take(&mut request.settings)?;
+        let capture = request.settings.get("_thread_state").is_some();
+        let provider = match &self.provider {
+            Some(provider) => provider.clone(),
+            None => {
+                let provider = Arc::new(
+                    build_services(
                         settings.cwd.clone(),
                         settings.helper.clone(),
                         settings.overrides.clone(),
@@ -466,51 +422,38 @@ async fn manager_actor(
                         settings.children.clone(),
                         &request.settings,
                     )
-                    .await
-                    {
-                        Ok(host) => provider = Some(Arc::new(host)),
-                        Err(error) => {
-                            let _ = request.reply.send(Err(error));
-                            continue;
-                        }
-                    }
+                    .await?,
+                );
+                // A child tree can address every thread in its manager.
+                if settings.children.is_none() {
+                    self.provider = Some(provider.clone());
                 }
-                // V1 owns a fresh provider per tree. Snapshots isolate only the thread registry.
-                let owner = if settings.children.is_some() {
-                    provider.take()
-                } else {
-                    provider.clone()
-                };
-                let capture = request.settings.get("_thread_state").is_some();
-                let mut private = None;
-                let slot = if settings.children.is_some() || capture {
-                    &mut private
-                } else {
-                    &mut services
-                };
-                if slot.is_none() {
-                    match create_manager(owner.expect("initialized provider"), capture).await {
-                        Ok(host) => *slot = Some(Arc::new(host)),
-                        Err(error) => {
-                            let _ = request.reply.send(Err(error));
-                            continue;
-                        }
-                    }
-                }
-                let host = slot.clone();
-                if closed.load(Ordering::Acquire) || request.reply.is_closed() {
-                    let _ = request
-                        .reply
-                        .send(Err("The Codex provider is closed.".to_owned()));
-                    continue;
-                }
-                let result = start_thread(
-                    host.expect("initialized services"),
-                    &request,
-                    snapshot,
-                    &closed,
-                )
-                .await;
+                provider
+            }
+        };
+        let services = if capture || settings.children.is_some() {
+            Arc::new(create_manager(provider, capture).await?)
+        } else if let Some(shared) = &self.shared {
+            shared.clone()
+        } else {
+            let shared = Arc::new(create_manager(provider, false).await?);
+            self.shared = Some(shared.clone());
+            shared
+        };
+        if request.cancelled() {
+            return Err("The Codex provider is closed.".into());
+        }
+        start_thread(services, request, snapshot).await
+    }
+}
+
+async fn manager_actor(mut commands: mpsc::UnboundedReceiver<ManagerCommand>, settings: Settings) {
+    let mut managers = Managers::default();
+    let mut threads = ActorThreads::default();
+    while let Some(command) = commands.recv().await {
+        match command {
+            ManagerCommand::Start(mut request) => {
+                let result = managers.open(&settings, &mut request).await;
                 if let Ok(thread) = &result {
                     threads.0.retain(|entry| {
                         entry.cleanup.get().is_none_or(|cleanup| {
@@ -518,7 +461,7 @@ async fn manager_actor(
                         })
                     });
                     threads.0.push(thread.record.clone());
-                    if closed.load(Ordering::Acquire) || request.reply.is_closed() {
+                    if request.cancelled() {
                         let _ = thread.begin_close().await;
                         let _ = request
                             .reply
@@ -540,8 +483,7 @@ async fn manager_actor(
 
 struct ManagerState {
     commands: mpsc::UnboundedSender<ManagerCommand>,
-    closed: Arc<AtomicBool>,
-    closing: watch::Sender<()>,
+    closing: watch::Sender<bool>,
     cleanup: OnceLock<Cleanup>,
 }
 
@@ -549,8 +491,7 @@ impl ManagerState {
     fn begin_close(&self) -> Cleanup {
         self.cleanup
             .get_or_init(|| {
-                self.closed.store(true, Ordering::Release);
-                self.closing.send_replace(());
+                self.closing.send_replace(true);
                 let (reply, result) = oneshot::channel();
                 let sent = self.commands.send(ManagerCommand::Close(reply)).is_ok();
                 async move {
@@ -584,7 +525,7 @@ impl Manager {
     #[new]
     #[pyo3(signature = (cwd, helper_executable, config_overrides, api_key=None, *, children=None))]
     fn new(
-        cwd: &Bound<'_, PyString>,
+        cwd: &Bound<'_, pyo3::types::PyString>,
         helper_executable: String,
         config_overrides: Vec<String>,
         api_key: Option<String>,
@@ -592,7 +533,6 @@ impl Manager {
     ) -> PyResult<Self> {
         let cwd = cwd.extract::<PathBuf>()?;
         let (commands, receiver) = mpsc::unbounded_channel();
-        let closed = Arc::new(AtomicBool::new(false));
         runtime().spawn(manager_actor(
             receiver,
             Settings {
@@ -602,13 +542,11 @@ impl Manager {
                 api_key,
                 children: children.map(Arc::new),
             },
-            closed.clone(),
         ));
         Ok(Self {
             state: ManagerState {
                 commands,
-                closed,
-                closing: watch::channel(()).0,
+                closing: watch::channel(false).0,
                 cleanup: OnceLock::new(),
             },
         })
@@ -623,7 +561,7 @@ impl Manager {
         settings_json: String,
         mcp_tools: Option<Vec<(String, String)>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        if self.state.closed.load(Ordering::Acquire) {
+        if *self.state.closing.borrow() {
             return Err(py_error("The Codex provider is closed."));
         }
         let (reply, mut result) = mpsc::unbounded_channel();
@@ -694,11 +632,6 @@ impl Thread {
     fn drain_operations(&self) -> Option<String> {
         // Draining a closed lease is intentional: shutdown can finish or cancel observations.
         self.lease.operations.buffer.drain()
-    }
-
-    #[getter]
-    fn _restored(&self) -> bool {
-        self.lease.saved_prefix.is_some()
     }
 
     #[getter]
@@ -780,6 +713,14 @@ impl Thread {
         })
     }
 
+    #[getter]
+    fn _restored(&self) -> bool {
+        self.lease
+            .checkpoint
+            .as_ref()
+            .is_some_and(state::Checkpoint::restored)
+    }
+
     fn _snapshot<'py>(&self, py: Python<'py>, turn_id: String) -> PyResult<Bound<'py, PyAny>> {
         let lease = self.lease.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -787,19 +728,15 @@ impl Thread {
             if lease.services.snapshot_store.is_none() {
                 return Err(py_error("This Codex thread does not capture state."));
             }
-            let Some(policy) = lease.snapshot_policy else {
+            let Some(checkpoint) = &lease.checkpoint else {
                 return Ok(None);
             };
-            let state = state::capture(
-                &lease.session.thread,
-                &turn_id,
-                lease.saved_prefix.as_ref(),
-                policy,
-            )
-            .await
-            .map_err(py_error)?;
+            let saved = checkpoint
+                .capture(&lease.session.thread, &turn_id)
+                .await
+                .map_err(py_error)?;
             lease.ensure_open().map_err(py_error)?;
-            Ok(state)
+            Ok(saved)
         })
     }
 
@@ -822,24 +759,10 @@ impl Thread {
             .map_err(|_| py_error("The Codex event stream ended unexpectedly."))?;
             let encode =
                 |text: String| Python::attach(|py| pyo3::IntoPyObjectExt::into_py_any(text, py));
-            match &mut event.msg {
-                EventMsg::RawResponseCompleted(response) if response.token_usage.is_some() => {
-                    // A reported zero is still a measurement, even if the count did not change.
-                    lease.observed_usage.store(true, Ordering::Relaxed);
-                }
-                EventMsg::TokenCount(count) => {
-                    if let (Some(info), Some(initial)) = (&mut count.info, &lease.initial_usage) {
-                        // Core also emits the previous count when this response omitted usage.
-                        if !lease.observed_usage.load(Ordering::Relaxed) && info == initial {
-                            count.info = None;
-                        } else {
-                            state::rebase_usage(
-                                &mut info.total_token_usage,
-                                &initial.total_token_usage,
-                            );
-                        }
-                    }
-                }
+            if let Some(checkpoint) = &lease.checkpoint {
+                checkpoint.adjust_usage(&mut event.msg, &lease.observed_usage);
+            }
+            match &event.msg {
                 EventMsg::ExecApprovalRequest(_) | EventMsg::ApplyPatchApprovalRequest(_) => {
                     let (preconditions, input_hash) = native_approval::checkpoint(&lease.session.thread, &mut event)
                         .await.ok_or_else(|| py_error(
@@ -893,7 +816,7 @@ impl Thread {
             let mut closing = lease.closing.clone();
             tokio::select! {
                 biased;
-                _ = closing.changed() => return Err(py_error("The Codex provider is closed.")),
+                _ = closing.wait_for(|closed| *closed) => return Err(py_error("The Codex provider is closed.")),
                 result = lease.check_continuation() => result.map_err(py_error)?,
             }
             lease.ensure_open().map_err(py_error)?;
@@ -968,7 +891,10 @@ impl Thread {
 
 #[pymodule]
 fn _codex_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("CODEX_VERSION", "0.172.0")?;
+    m.add(
+        "CODEX_VERSION",
+        codex_models_manager::client_version_to_whole(),
+    )?;
     m.add("CODEX_REVISION", CODEX_REVISION)?;
     m.add_class::<engine::Transport>()?;
     m.add_class::<Manager>()?;

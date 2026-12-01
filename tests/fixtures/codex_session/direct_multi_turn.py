@@ -1,6 +1,7 @@
 """Inspect then clean a CSV in one session on a direct exec server.
 
-Private fixture. Run with the matching native wheel and pinned CLI installed.
+Set OPENAI_API_KEY and run from the SDK root in the native wheel environment.
+    python tests/fixtures/codex_session/direct_multi_turn.py
 """
 
 import asyncio
@@ -17,7 +18,9 @@ from tempfile import TemporaryDirectory
 from _model import model_name
 
 from agents.models._codex_sandbox import Sandbox
-from agents.models._codex_session import Agent, ItemCompleted, MessageItem, TextDelta
+from agents.models._codex_session.agent import Agent
+from agents.models._codex_session.events import ItemCompleted, TextDelta
+from agents.models._codex_session.items import MessageItem
 
 ORDERS = """order_id,item
 A12,tea

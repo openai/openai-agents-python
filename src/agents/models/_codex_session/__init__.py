@@ -1,4 +1,4 @@
-"""Private session implementation for the embedded Codex runtime."""
+"""Private Python sessions for the embedded Codex harness."""
 
 from .._codex_sandbox import Sandbox, local_sandbox
 from .agent import Agent, Reasoning

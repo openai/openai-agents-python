@@ -9,13 +9,14 @@ from agents.models._codex_session.errors import RunError
 from agents.models._codex_session.session import Session
 from agents.models._codex_session.sqlite import SQLiteSessionStorage
 from agents.models._codex_session.store import InMemorySessionStorage, SessionNotFound
+from tests.fixtures.codex_session._model import DIRECT_MODEL
 
 
 def test_resume_empty_session_then_hand_off_between_storage_and_state(mock_model):
     mock_model.reply("Alfama.")
     mock_model.reply("Hotel A.")
     mock_model.reply("Booked.")
-    agent = Agent(model="gpt-5.4")
+    agent = Agent(model=DIRECT_MODEL)
     storage = InMemorySessionStorage()
 
     async def chat():
@@ -47,7 +48,7 @@ def _follow_up(database, key):
             session = (
                 Session.resume(key, storage=storage)
                 if key
-                else Agent(model="gpt-5.4").session(storage=storage)
+                else Agent(model=DIRECT_MODEL).session(storage=storage)
             )
             async with session:
                 return (await session.run("Find a hotel there.")).session_id
@@ -65,7 +66,7 @@ def test_sqlite_resumes_in_another_process(mock_model, tmp_path):
 
     async def chat(pool):
         storage = SQLiteSessionStorage(database)
-        agent = Agent(model="gpt-5.4", instructions="Prefer waterfront hotels.")
+        agent = Agent(model=DIRECT_MODEL, instructions="Prefer waterfront hotels.")
         first = await agent.run("Pick a neighborhood.", storage=storage, environment=None)
 
         async def follow_up(key):
@@ -102,7 +103,7 @@ def test_resume_reattaches_app_code_and_sandbox(mock_model, workspace):
     def destination() -> str:
         return "Lisbon"
 
-    agent = Agent(model="gpt-5.4", tools=[destination])
+    agent = Agent(model=DIRECT_MODEL, tools=[destination])
     storage = InMemorySessionStorage()
     mock_model.call("destination", {})
     mock_model.reply("Done.")

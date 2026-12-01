@@ -1,6 +1,7 @@
 """Fix a shipping bug in a temporary local sandbox.
 
-Private fixture. Run with the matching native wheel and pinned CLI installed.
+Set OPENAI_API_KEY and run from the SDK root in the native wheel environment.
+    python tests/fixtures/codex_session/local_single_turn.py
 """
 
 import asyncio
@@ -15,7 +16,7 @@ from _model import model_name
 from codex_cli_bin import bundled_codex_path
 
 from agents.models._codex_sandbox import local_sandbox
-from agents.models._codex_session import Agent
+from agents.models._codex_session.agent import Agent
 
 PROJECT = Path(__file__).with_name("shipping")
 

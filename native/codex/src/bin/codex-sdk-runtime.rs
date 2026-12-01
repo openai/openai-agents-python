@@ -1,5 +1,6 @@
 //! Companion executable for Codex's sandbox, filesystem, apply-patch and SDK hook helpers.
 
+use codex_models_manager::client_version_to_whole;
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
@@ -33,7 +34,12 @@ fn relay_stdio(port: u16) -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
-    if args.next().as_deref() == Some(OsStr::new("--sdk-hook-stdio")) {
+    let command = args.next();
+    if command.as_deref() == Some(OsStr::new("--version")) {
+        println!("{}", client_version_to_whole());
+        return Ok(());
+    }
+    if command.as_deref() == Some(OsStr::new("--sdk-hook-stdio")) {
         let port = args
             .next()
             .and_then(|arg| arg.into_string().ok())

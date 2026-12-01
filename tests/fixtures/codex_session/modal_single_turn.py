@@ -1,6 +1,8 @@
 """Fix the same shipping bug as local_single_turn.py on a fresh Modal VM.
 
-Private fixture. Run with the matching native wheel and pinned CLI installed.
+Install modal>=1.6,<2 in the native wheel environment. Set OPENAI_API_KEY,
+MODAL_TOKEN_ID and MODAL_TOKEN_SECRET, then run from the SDK root.
+    python tests/fixtures/codex_session/modal_single_turn.py
 """
 
 import asyncio
@@ -10,7 +12,7 @@ import modal
 from _model import model_name
 
 from agents.extensions._codex_modal import modal_sandbox
-from agents.models._codex_session import Agent
+from agents.models._codex_session.agent import Agent
 
 PROJECT = Path(__file__).with_name("shipping")
 

@@ -11,6 +11,7 @@ from agents.models._codex_session.engine import Engine
 from agents.models._codex_session.errors import RunError
 from agents.models._codex_session.events import GuardianAssessment
 from agents.models._codex_session.tool import function_tool
+from tests.fixtures.codex_session._model import DIRECT_MODEL
 
 
 def command(model, name):
@@ -109,7 +110,7 @@ def test_guardian_reviews_escalated_command(mock_model, workspace):
         raise AssertionError(request)
 
     async def run():
-        agent = Agent(model="gpt-5.4", guardian=True, approval_handler=unexpected)
+        agent = Agent(model=DIRECT_MODEL, guardian=True, approval_handler=unexpected)
         return [e async for e in agent.stream("Create reviewed.", workspace=workspace)]
 
     events = asyncio.run(run())
@@ -136,7 +137,7 @@ def test_interrupt_approval_then_request_again(mock_model, workspace):
                     cancelled.set()
             return True
 
-        agent = Agent(model="gpt-5.4", approval_handler=approve)
+        agent = Agent(model=DIRECT_MODEL, approval_handler=approve)
         async with agent.session(workspace=workspace) as session:
             task = asyncio.create_task(session.run("Create first."))
             await waiting.wait()
@@ -173,7 +174,7 @@ def test_engine_handles_permissions_and_patch_requests(mock_model, workspace):
         return request.kind == "permissions"
 
     async def run():
-        agent = Agent(model="gpt-5.4", approval_handler=approve, approval_policy="untrusted")
+        agent = Agent(model=DIRECT_MODEL, approval_handler=approve, approval_policy="untrusted")
         async with Engine() as engine:
             await engine.run(agent, "Request access and edit notes.", workspace=workspace)
 
@@ -206,6 +207,6 @@ def test_python_tool_runs_only_after_approval(mock_model, workspace):
         assert request.kind == "function_tool"
         return request.details["arguments"]["report"] == "public"
 
-    agent = Agent(model="gpt-5.4", tools=[publish], approval_handler=review)
+    agent = Agent(model=DIRECT_MODEL, tools=[publish], approval_handler=review)
     asyncio.run(agent.run("Publish the reports.", workspace=workspace))
     assert published == ["public"]

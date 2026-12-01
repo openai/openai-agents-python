@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import collections.abc as _abc
 import json
 import os
 import time
@@ -73,8 +72,8 @@ from ..usage import (
     _response_usage_to_usage,
 )
 from ._codex_inputs import (
-    _has_local_image,
-    _prepare_codex_items,
+    _has_image,
+    _translate_history,
     prepare_codex_history,
     prepare_dynamic_tools,
     sdk_tool_call,
@@ -85,14 +84,14 @@ from ._codex_items import (
     CodexPendingCustomCall,
     CodexPendingFunctionCall,
 )
-from ._codex_state import CodexThreadState as _CodexThreadState, history_digest as _history_digest
+from ._codex_state import _digest, _ThreadState
 from ._codex_tool_hooks import CodexToolHooks
 from ._codex_tracing import CodexOperationTracing
 from ._codex_usage import _add_sample_usage, _usage
 from ._run_context import (
     ModelToolHooks,
-    _get_model_session,
-    get_model_run_owner as _get_model_run_owner,
+    _model_session,
+    get_model_run_owner as _run_owner,
     get_model_tool_hooks,
 )
 from .codex_children import (
@@ -104,52 +103,67 @@ from .codex_children import (
 from .interface import Model, ModelProvider, ModelTracing
 
 
-def _remote_cwd_text(path: str) -> str:
-    try:
-        path.encode("utf-8")
-    except UnicodeEncodeError:
-        # The private JSON settings cannot carry surrogate escapes.
-        return ""
-    return path
-
-
-def _script_result(value: Any) -> str | None:
-    if isinstance(value, str):
-        value = [{"type": "input_text", "text": value}]
-    parts = []
-    for part in value:
-        if part["type"] == "input_text":
-            parts.append({"type": "inputText", "text": part["text"]})
-        elif part["type"] == "input_image":
-            if "detail" in part:
-                # The live reply cannot carry detail. Let Core apply it through history.
-                return None
-            parts.append({"type": "inputImage", "imageUrl": part["image_url"]})
-        else:
-            parts.append({"type": "inputAudio", "audioUrl": part["audio_url"]})
-    return json.dumps({"contentItems": parts, "success": True})
-
-
 @_dataclass
-class _WaitingScript:
-    """A single live script waiting for the owning Runner to admit its next step."""
+class _HeldTurn:
+    """Keep a live script and its resources with the Runner that admitted its function."""
 
+    agent: Any
+    request: str
+    prefix: str
+    call_id: str
+    outer: ResponseCustomToolCall
     thread: Any
     turn_id: str
-    outer: ResponseCustomToolCall
-    call_id: str
-    agent: Any
-    identity: str
-    prefix: str
     resources: AsyncExitStack
-    observations: CodexOperationTracing
+    tracing: CodexOperationTracing
     hooks: CodexToolHooks | None
 
     async def close(self) -> None:
         try:
             await self.resources.aclose()
         finally:
-            self.observations.close()
+            self.tracing.close()
+
+    def reply(
+        self,
+        agent: Any,
+        request: str,
+        items: list[TResponseInputItem],
+        history: list[dict[str, Any]],
+    ) -> str | None:
+        if self.agent is not agent or request != self.request or not history:
+            return None
+        last = history[-1]
+        if (
+            last.get("type") != "function_call_output"
+            or last.get("call_id") != self.call_id
+            or _digest(items[:-1]) != self.prefix
+        ):
+            return None
+        output = last["output"]
+        if isinstance(output, str):
+            output = [{"type": "input_text", "text": output}]
+        parts = []
+        for part in output:
+            if part["type"] == "input_text":
+                parts.append({"type": "inputText", "text": part["text"]})
+            elif part["type"] == "input_image" and "detail" not in part:
+                parts.append({"type": "inputImage", "imageUrl": part["image_url"]})
+            elif part["type"] == "input_audio":
+                parts.append({"type": "inputAudio", "audioUrl": part["audio_url"]})
+            else:
+                # History replay preserves details that a live callback cannot represent.
+                return None
+        return json.dumps({"contentItems": parts, "success": True})
+
+
+def _wire_path(path: str) -> str:
+    # A non-UTF-8 POSIX path is carried separately as filesystem bytes.
+    try:
+        path.encode()
+    except UnicodeEncodeError:
+        return ""
+    return path
 
 
 class CodexProvider(ModelProvider):
@@ -223,39 +237,36 @@ class CodexProvider(ModelProvider):
         if children is not None and not isinstance(children, CodexChildren):
             raise TypeError("children must be a CodexChildren declaration.")
         self._children = children
-        original = os.fspath(cwd) if cwd is not None else None
-        # Path preserves the components of a pathlib path from another platform.
-        local = cwd if isinstance(cwd, _PurePath) else original
-        path = Path(local) if local is not None else Path.cwd()
-        self._cwd = str(path.resolve() if original is not None else path)
+        spelling = os.fspath(cwd) if cwd is not None else None
+        path = (
+            Path(cwd if isinstance(cwd, _PurePath) else spelling)
+            if spelling is not None
+            else Path.cwd()
+        )
+        self._cwd = str(path.resolve() if spelling is not None else path)
         try:
-            requested = str(path.absolute())
+            anchor = str(path.absolute())
         except OSError:
-            # Local resolution can succeed even when the cwd no longer has a name.
-            # An empty spelling fails only if the executor needs the missing anchor.
-            requested = ""
-        # Keep the caller's spelling until the selected executor's path convention is known.
-        self._cwd_settings: dict[str, str | list[int]] = {
-            "original_cwd": _remote_cwd_text(original if original is not None else requested)
+            # A removed working directory may still allow local symlink resolution.
+            anchor = ""
+        self._paths: dict[str, str | list[int]] = {
+            "original_cwd": _wire_path(spelling if spelling is not None else anchor),
         }
-        if requested != self._cwd:
-            self._cwd_settings["requested_cwd"] = (
-                list(os.fsencode(requested)) if os.name == "posix" else _remote_cwd_text(requested)
+        if anchor != self._cwd:
+            self._paths["requested_cwd"] = (
+                list(os.fsencode(anchor)) if os.name == "posix" else _wire_path(anchor)
             )
         self._config_overrides = tuple(config_overrides)
         self._api_key = api_key
         self._manager: Any = None
         self._closed = False
-        self._scripts: dict[object, _WaitingScript] = {}
-        self._releasing: set[asyncio.Future[None]] = set()
-        self._close_done = asyncio.Event()
-
-    def _check_open(self) -> None:
-        if self._closed:
-            raise RuntimeError("CodexProvider is closed.")
+        self._held: dict[object, _HeldTurn] = {}
+        self._retiring: set[asyncio.Task[None]] = set()
+        self._shutdown_task: asyncio.Task[None] | None = None
 
     def _native_manager(self) -> Any:
-        self._check_open()
+        if self._closed:
+            raise RuntimeError("CodexProvider is closed.")
         if self._manager is None:
             try:
                 native = import_module("agents.models._codex_native")
@@ -280,48 +291,39 @@ class CodexProvider(ModelProvider):
 
     async def aclose(self) -> None:
         """Join native attempts and release this provider's shared services."""
-        if self._closed:
-            await _join_close(self._close_done.wait())
-            if self._manager is not None:
-                await _join_close(self._manager.close())
-            return
-        self._closed = True
-        # Retire every parked script before a continuation can take it back.
-        scripts = tuple(self._scripts.values())
-        self._scripts.clear()
-        failure: BaseException | None = None
+        if self._shutdown_task is None:
+            self._closed = True
+            pending = list(self._held.values())
+            self._held.clear()
+            self._shutdown_task = asyncio.create_task(self._shutdown(pending))
+        await _join_close(self._shutdown_task)
 
-        async def finish(close: _abc.Callable[[], _abc.Awaitable[Any]]) -> None:
-            nonlocal failure
+    async def _shutdown(self, pending: list[_HeldTurn]) -> None:
+        failure: BaseException | None = None
+        for held in pending:
             try:
-                await _join_close(close())
+                await held.close()
             except BaseException as error:
                 if failure is None:
                     failure = error
-
-        try:
-            for script in scripts:
-                await finish(script.close)
-            if self._releasing:
-                # A Runner may already be closing its own script. It owns any error.
-                await finish(lambda: asyncio.gather(*self._releasing))
-            if self._manager is not None:
-                await finish(self._manager.close)
-        finally:
-            self._close_done.set()
+        if self._retiring:
+            await asyncio.gather(*self._retiring, return_exceptions=True)
+        if self._manager is not None:
+            try:
+                await self._manager.close()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
         if failure is not None:
             raise failure
 
-    async def _close_script(self, owner: object) -> None:
-        script = self._scripts.pop(owner, None)
-        if script is not None:
-            done = asyncio.get_running_loop().create_future()
-            self._releasing.add(done)
-            try:
-                await _join_close(script.close())
-            finally:
-                done.set_result(None)
-                self._releasing.discard(done)
+    async def _retire(self, held: _HeldTurn) -> None:
+        task = asyncio.create_task(held.close())
+        self._retiring.add(task)
+        try:
+            await _join_close(task)
+        finally:
+            self._retiring.discard(task)
 
     def get_model(self, model_name: str | None) -> Model:
         return _CodexModel(model_name, self)
@@ -338,8 +340,7 @@ class CodexProvider(ModelProvider):
         if checkpoint.get("cwd") != self._cwd:
             raise UserError("This Codex approval belongs to a different workspace or SDK version.")
 
-        settings: dict[str, Any] = {"model": checkpoint["model"]}
-        settings.update(self._cwd_settings)
+        settings: dict[str, Any] = {"model": checkpoint["model"], **self._paths}
         observations = CodexOperationTracing(set(), expect_model=False)
         resources = AsyncExitStack()
         watcher: asyncio.Task[None] | None = None
@@ -555,14 +556,16 @@ class _CodexModel(Model):
     def get_default_model_settings(self) -> ModelSettings:
         return ModelSettings()
 
-    async def _cleanup_on_run_end(self, owner: object) -> None:
-        await self._provider._close_script(owner)
-
     async def _run_approved_native_call(
         self, checkpoint: dict[str, Any], *, tools: list[Tool], tracing: ModelTracing
     ) -> str:
         hooks = _validate_native_restore(tools, get_model_tool_hooks(), checkpoint)
         return await self._provider._run_approved_native_call(checkpoint, tracing, hooks)
+
+    async def _cleanup_on_run_end(self, owner: object) -> None:
+        held = self._provider._held.pop(owner, None)
+        if held is not None:
+            await self._provider._retire(held)
 
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice:
         # A retry would grant a fresh allowance and expose the refusal to policy callbacks.
@@ -632,14 +635,12 @@ class _CodexModel(Model):
         if previous_response_id is not None or conversation_id is not None or prompt is not None:
             raise UserError("CodexProvider does not support Responses API state or prompt IDs.")
         effort, summary = _settings(model_settings)
-        bindings = get_model_tool_hooks()
-        session = _get_model_session()
+        session = _model_session()
+        sdk_input = _ItemHelpers.input_to_new_input_list(input) if session is not None else []
         if session is None:
-            sdk_input = []
             history, turn_input = prepare_codex_history(input, tools)
         else:
-            sdk_input = _ItemHelpers.input_to_new_input_list(input)
-            history, turn_input = _prepare_codex_items(sdk_input, tools)
+            history, turn_input = _translate_history(sdk_input, tools)
         dynamic_tools, identities = prepare_dynamic_tools(tools, handoffs)
         require_sdk_call = model_settings.tool_choice == "required"
         if require_sdk_call:
@@ -677,6 +678,7 @@ class _CodexModel(Model):
                 )
             )
         provider = self._provider
+        bindings = get_model_tool_hooks()
         sdk_sandbox = _uses_sdk_workspace(tools, bindings)
         tool_execution = bindings.settings if bindings is not None else None
         transforms = tool_execution._native_mcp_editors() if tool_execution else {}
@@ -747,7 +749,7 @@ class _CodexModel(Model):
                 if isinstance(part, dict)
             ),
         }
-        settings.update(provider._cwd_settings)
+        settings.update(provider._paths)
         schema = (
             output_schema.json_schema()
             if output_schema is not None
@@ -755,19 +757,41 @@ class _CodexModel(Model):
             and output_schema.is_strict_json_schema()
             else None
         )
-        # Raw native history cannot stand in for redacted or hook-rewritten SDK items.
-        capture = (
+        # Keep the engine snapshot opaque. Only the Runner knows which SDK items
+        # survived projection, callbacks, and checkpoint commit.
+        tools_json = json.dumps(dynamic_tools)
+        identity = None
+        candidate = None
+        next_state = None
+        restored = False
+        can_snapshot = len(sdk_input) - len(history) <= 1
+        if (
             session is not None
             and _current_redactor() is None
             and native_hooks is None
             and not transforms
             and children is None
-            and not _has_local_image(sdk_input)
-        )
-        identity = None
-        saved_count = 0
-        next_state = None
-        separate_users = len(sdk_input) - len(history) > 1
+            and not _has_image(sdk_input, local=True)
+        ):
+            identity = _digest(
+                (
+                    provider._cwd,
+                    provider._config_overrides,
+                    system_instructions,
+                    tools_json,
+                    settings,
+                )
+            )
+            prior = session._thread_state
+            if (
+                prior is not None
+                and prior.identity == identity
+                and prior.count <= len(history)
+                and prior.matches(sdk_input)
+            ):
+                candidate = prior
+                settings["_sdk_history_images"] = _has_image(history[: prior.count])
+            settings["_thread_state"] = candidate.snapshot if candidate else None
         observations = CodexOperationTracing(identities, input)
         completed: Response | None = None
         resources = AsyncExitStack()
@@ -784,26 +808,33 @@ class _CodexModel(Model):
         interrupt_requested = False
         sequence = 0
         raw_usage: dict[str, Any] | None = None
-        resumed_tokens: dict[str, int] | None = None
         reasoning_summaries: list[str] = []
         usage = None
         failure: BaseException | None = None
 
-        owner = _get_model_run_owner()
+        owner = _run_owner()
+        held_outer = None
+        parked = False
+        continuing = False
+        sampled = False
+        segment_tokens: dict[str, int] | None = None
 
-        def can_continue() -> bool:
-            # A durable approval can save the call, but not a suspended JavaScript stack.
-            return (
-                owner is not None
-                and bindings is not None
-                and (
-                    bindings.run_config is None
-                    or bindings.run_config.call_model_input_filter is None
+        def continuation_key() -> str | None:
+            # A suspended script cannot move to another Runner, wait for durable approval,
+            # or bypass a filter that can change what the next model request sees.
+            if (
+                owner is None
+                or bindings is None
+                or require_sdk_call
+                or handoffs
+                or sdk_sandbox
+                or transforms
+                or _current_redactor() is not None
+                or (
+                    bindings.run_config is not None
+                    and bindings.run_config.call_model_input_filter is not None
                 )
-                and not require_sdk_call
-                and not handoffs
-                and not sdk_sandbox
-                and not (
+                or (
                     native_hooks
                     and bindings.settings
                     and (
@@ -811,129 +842,80 @@ class _CodexModel(Model):
                         or bindings.settings.prepare_tool_output
                     )
                 )
-                and not transforms
-                and _current_redactor() is None
-                and all(
-                    isinstance(t, WebSearchTool)
-                    or (isinstance(t, _FunctionTool) and t.needs_approval is False)
+                or any(
+                    not isinstance(t, WebSearchTool)
+                    and not (isinstance(t, _FunctionTool) and t.needs_approval is False)
                     for t in tools
+                )
+            ):
+                return None
+            policy = None
+            if native_hooks is not None:
+                policy = (
+                    native_hooks.required,
+                    id(native_hooks.bindings.context),
+                    [id(o) for o in native_hooks.observers],
+                )
+            return _digest(
+                (
+                    system_instructions,
+                    tools_json,
+                    schema,
+                    {
+                        k: v
+                        for k, v in settings.items()
+                        if k not in ("_thread_state", "_sdk_history_images", "sdk_tool_hooks")
+                    },
+                    tracing.value,
+                    policy,
                 )
             )
 
-        waiting_outer = None
-        resumed = False
-        parked = False
-        sampled = False
-
         try:
-            tools_json = json.dumps(dynamic_tools)
-            if capture and session is not None:
-                identity = _history_digest(
-                    (
-                        provider._cwd,
-                        provider._config_overrides,
-                        system_instructions,
-                        tools_json,
-                        settings,
+            recover = bool(
+                bindings and bindings.resumable and not sdk_sandbox and not require_sdk_call
+            )
+            held = provider._held.pop(owner, None) if owner is not None else None
+            if held is not None:
+                # Own cleanup before inspecting caller input, which may itself fail conversion.
+                resources.push_async_callback(provider._retire, held)
+                key = continuation_key()
+                reply = None
+                if key is not None and bindings is not None and not turn_input:
+                    reply = held.reply(
+                        bindings.agent, key, _ItemHelpers.input_to_new_input_list(input), history
                     )
-                )
-                prior = session.thread_state
-                settings["_thread_state"] = None
-                if (
-                    prior is not None
-                    and prior.identity == identity
-                    and prior.count <= len(history)
-                    and prior.matches_sdk(sdk_input)
-                ):
-                    settings["_thread_state"] = prior.snapshot
-                    saved_count = prior.count
-
-            def script_identity() -> str:
-                return _history_digest(
-                    (
-                        system_instructions,
-                        tools_json,
-                        schema,
-                        {
-                            k: v
-                            for k, v in settings.items()
-                            if k not in ("_thread_state", "sdk_tool_hooks")
-                        },
-                        tracing.value,
-                        (
-                            native_hooks.required,
-                            id(native_hooks.bindings.context),
-                            [id(hook) for hook in native_hooks.observers],
-                        )
-                        if native_hooks
-                        else None,
-                    )
-                )
-
-            waiting = provider._scripts.pop(owner, None) if owner is not None else None
-            if waiting is not None:
-                resources.push_async_callback(waiting.close)
-                actual = _ItemHelpers.input_to_new_input_list(input)
-                last = history[-1] if history and not turn_input else {}
-                if (
-                    can_continue()
-                    and bindings is not None
-                    and waiting.agent is bindings.agent
-                    and last.get("type") == "function_call_output"
-                    and last.get("call_id") == waiting.call_id
-                    and waiting.identity == script_identity()
-                    and waiting.prefix == _history_digest(actual[:-1])
-                    and (answer := _script_result(last["output"])) is not None
-                ):
-                    resumed = True
-                    resources = waiting.resources
-                    native_hooks = waiting.hooks
-                    observations = waiting.observations
-                    thread = waiting.thread
-                    turn_id = waiting.turn_id
-                    outer = waiting.outer
+                if reply is None:
+                    await _join_close(resources.aclose())
+                else:
+                    continuing = True
+                    resources.pop_all()
+                    resources = held.resources
+                    thread, turn_id = held.thread, held.turn_id
+                    observations, native_hooks = held.tracing, held.hooks
+                    outer = held.outer
                     item_id = outer.id or outer.call_id
                     output[item_id] = outer
                     indices[item_id] = 0
                     native_pending[outer.call_id] = (item_id, outer.type)
-                    await thread._respond_tool(waiting.call_id, answer)
-                else:
-                    await _join_close(resources.aclose())
-            restored = False
-            if not resumed:
+                    await thread._respond_tool(held.call_id, reply)
+            if not continuing:
                 if native_hooks is not None:
                     settings["sdk_tool_hooks"] = await native_hooks.configure(resources)
-                start_settings = settings
-                if saved_count:
-                    # An omitted image may already be plain text in the native rollout.
-                    start_settings = {
-                        **settings,
-                        "_sdk_history_images": any(
-                            part.get("type") == "input_image"
-                            for item in history[:saved_count]
-                            if isinstance(parts := item.get("content") or item.get("output"), list)
-                            for part in parts
-                            if isinstance(part, dict)
-                        ),
-                    }
                 thread = await provider._native_manager().start_thread(
                     tools_json,
                     system_instructions,
-                    json.dumps(start_settings),
+                    json.dumps(settings),
                     **({"mcp_tools": list(transforms)} if transforms else {}),
                 )
                 resources.push_async_callback(thread.close)
-                restored = saved_count > 0 and thread._restored
-                if restored:
-                    history = history[saved_count:]
                 if native_hooks is not None:
                     native_hooks.verify(thread)
+                if candidate is not None and thread._restored:
+                    restored = True
+                    history = history[candidate.count :]
                 if history:
                     await thread.inject_items(json.dumps(history))
-            recover = bool(
-                bindings and bindings.resumable and not sdk_sandbox and not require_sdk_call
-            )
-            if not resumed:
                 observations.bind(
                     thread, _approval_tracing(tracing, native_hooks) if recover else tracing
                 )
@@ -957,11 +939,12 @@ class _CodexModel(Model):
             sequence += 1
             while True:
                 if sdk_calls and not sampling_pending and not interrupt_requested:
-                    if waiting_outer is not None and len(native_pending) == len(sdk_calls) == 1:
-                        output.pop(waiting_outer.id or waiting_outer.call_id)
+                    if held_outer is not None and len(sdk_calls) == len(native_pending) == 1:
+                        # The outer item completes after the Runner returns the result.
+                        output.pop(held_outer.id or held_outer.call_id)
                         native_pending.clear()
                         break
-                    waiting_outer = None
+                    held_outer = None
                     await thread.interrupt()
                     interrupt_requested = True
                 if pending_approval is not None and not sampling_pending:
@@ -1065,8 +1048,8 @@ class _CodexModel(Model):
                     indices.setdefault(call_id, len(indices))
                     if (
                         pending is None
-                        and len(native_pending) == len(sdk_calls) == 1
-                        and can_continue()
+                        and len(sdk_calls) == len(native_pending) == 1
+                        and continuation_key() is not None
                     ):
                         outer_id, (item_id, _) = next(iter(native_pending.items()))
                         outer = output[item_id]
@@ -1075,10 +1058,8 @@ class _CodexModel(Model):
                             and outer.name in ("exec", "wait")
                             and thread._hold_tool(outer_id, call_id)
                         ):
-                            # The wrapper has not emitted an item yet. Its result belongs
-                            # to the later response that actually finishes the script.
-                            waiting_outer = outer
-                            indices[call_id], indices[item_id] = indices[item_id], indices[call_id]
+                            held_outer = outer
+                            indices[item_id], indices[call_id] = indices[call_id], indices[item_id]
                     changes: dict[str, Any] = {"status": "in_progress"}
                     if call.type == "function_call":
                         changes["arguments"] = ""
@@ -1125,30 +1106,29 @@ class _CodexModel(Model):
                 if kind == "token_count":
                     info = message.get("info")
                     total = (info or {}).get("total_token_usage")
-                    if total is not None and not resumed:
+                    if total is not None and not continuing:
                         usage = _usage(total)
                     if (
                         model_settings.preserve_raw_usage
                         and info is not None
-                        and (not resumed or resumed_tokens is not None)
+                        and (not continuing or segment_tokens is not None)
                     ):
-                        if resumed_tokens is not None:
-                            info = {**info, "total_token_usage": resumed_tokens.copy()}
+                        if segment_tokens is not None:
+                            info = dict(info, total_token_usage=segment_tokens.copy())
                         if raw_usage is None:
                             raw_usage = {"responses": []}
                         raw_usage["token_count"] = info
                     continue
                 if kind == "raw_response_completed":
-                    sampled = True
                     # An SDK tool can interrupt before the next cumulative token count.
                     if message.get("token_usage") is not None:
                         usage = _add_sample_usage(usage, message["token_usage"])
-                        if resumed and model_settings.preserve_raw_usage:
-                            # Core's running total includes samples from before the SDK callback.
-                            if resumed_tokens is None:
-                                resumed_tokens = {}
-                            for key, value in message["token_usage"].items():
-                                resumed_tokens[key] = resumed_tokens.get(key, 0) + value
+                        if continuing and model_settings.preserve_raw_usage:
+                            if segment_tokens is None:
+                                segment_tokens = {}
+                            for name, count in message["token_usage"].items():
+                                segment_tokens[name] = segment_tokens.get(name, 0) + count
+                    sampled = True
                     if (
                         model_settings.preserve_raw_usage
                         and message.get("usage_metadata") is not None
@@ -1372,45 +1352,42 @@ class _CodexModel(Model):
             completed = response.model_copy(
                 update={"output": items, "status": "completed", "usage": usage}
             )
-            if resumed and not sampled:
-                # A second function in the same script did not issue a model request.
-                object.__setattr__(completed, "_codex_callback_only", True)
             if raw_usage is not None:
                 _attach_raw_usage_snapshot(completed, raw_usage)
-            if waiting_outer is not None:
-                assert owner is not None and bindings is not None
+            if continuing and not sampled:
+                object.__setattr__(completed, "_codex_callback_only", True)
+            if held_outer is not None:
+                key = continuation_key()
+                if provider._closed:
+                    raise RuntimeError("CodexProvider is closed.")
+                if key is None or owner is None or bindings is None:
+                    raise RuntimeError("Codex lost the owner of a pending script.")
                 prefix = _ItemHelpers.input_to_new_input_list(input) + [
-                    _output_item_to_input_item(i) for i in items
+                    _output_item_to_input_item(item) for item in items
                 ]
-                provider._check_open()
-                provider._scripts[owner] = _WaitingScript(
-                    thread,
-                    turn_id,
-                    waiting_outer,
-                    next(iter(sdk_calls)),
-                    bindings.agent,
-                    script_identity(),
-                    _history_digest(prefix),
-                    resources.pop_all(),
-                    observations,
-                    native_hooks,
+                provider._held[owner] = _HeldTurn(
+                    agent=bindings.agent,
+                    request=key,
+                    prefix=_digest(prefix),
+                    call_id=next(iter(sdk_calls)),
+                    outer=held_outer,
+                    thread=thread,
+                    turn_id=turn_id,
+                    resources=resources.pop_all(),
+                    tracing=observations,
+                    hooks=native_hooks,
                 )
                 parked = True
             elif (
                 identity is not None
-                and not separate_users
+                and can_snapshot
                 and pending_approval is None
                 and not interrupt_requested
             ):
                 snapshot = await thread._snapshot(turn_id)
                 if snapshot is not None:
-                    sdk_output = [_output_item_to_input_item(item) for item in items]
-                    next_state = _CodexThreadState(
-                        count=len(sdk_input) + len(sdk_output),
-                        sdk_digest=_history_digest(sdk_input + sdk_output),
-                        identity=identity,
-                        snapshot=snapshot,
-                    )
+                    prefix = sdk_input + [_output_item_to_input_item(item) for item in items]
+                    next_state = _ThreadState.for_history(prefix, identity, snapshot)
         except BaseException as error:
             failure = error
             raise
@@ -1453,8 +1430,10 @@ class _CodexModel(Model):
                 type="response.output_item.done",
             )
             sequence += 1
-        if session is not None and (next_state is not None or (saved_count > 0 and not restored)):
-            session.thread_state = next_state
+        if session is not None and (
+            next_state is not None or (candidate is not None and not restored)
+        ):
+            session._thread_state = next_state
         yield ResponseCompletedEvent(
             response=completed, sequence_number=sequence, type="response.completed"
         )

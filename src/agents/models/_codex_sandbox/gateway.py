@@ -5,12 +5,13 @@ import asyncio
 import json
 import secrets
 from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
 from ssl import SSLContext
 
-from websockets.asyncio.server import ServerConnection, serve
+from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 from websockets.protocol import State
@@ -182,7 +183,7 @@ def serve_gateway(
     host: str = "127.0.0.1",
     port: int = 8765,
     ssl: SSLContext | None = None,
-) -> serve:
+) -> AbstractAsyncContextManager[Server]:
     """Serve authenticated WebSocket routes in the current event loop as an async context."""
     gateway = _Gateway(registration_digests)
     return serve(

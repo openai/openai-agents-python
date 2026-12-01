@@ -16,7 +16,6 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::engine::harness::Session;
 use crate::{NativeResult, approval_files};
 
 struct Pending {
@@ -261,7 +260,7 @@ pub(super) async fn checkpoint(
 }
 
 pub(super) async fn resolve(
-    session: &Session,
+    session: &crate::engine::harness::Session,
     call: ResponseItem,
     expected: EventMsg,
     checkpoint: Value,

@@ -16,6 +16,7 @@ from agents.models._codex_session.errors import RunError
 from agents.models._codex_session.events import ItemCompleted
 from agents.models._codex_session.result import ConversationState, RunResult
 from agents.models._codex_session.tool import function_tool
+from tests.fixtures.codex_session._model import DIRECT_MODEL
 
 pytest.importorskip("psycopg", exc_type=ImportError)
 from agents.models._codex_session.postgres import PostgresConversationStore
@@ -96,7 +97,7 @@ def _worker_turn(postgres, workspace, key, text):
         async with Engine() as engine:
             try:
                 result = await engine.run(
-                    Agent(model="gpt-5.4"),
+                    Agent(model=DIRECT_MODEL),
                     text,
                     workspace=workspace,
                     store=store,
@@ -123,7 +124,7 @@ def test_workers_share_a_conversation_one_turn_at_a_time(postgres, mock_model, w
                 pool, _worker_turn, postgres, workspace, key, text
             )
 
-        agent = Agent(model="gpt-5.4")
+        agent = Agent(model=DIRECT_MODEL)
         store = PostgresConversationStore(postgres)
         await store.initialize()
         stream = agent.stream(
@@ -176,7 +177,7 @@ def test_cancelled_turn_releases_key_at_previous_snapshot(postgres, mock_model, 
             await asyncio.Future()
             return "Done"
 
-        agent = Agent(model="gpt-5.4", tools=[wait])
+        agent = Agent(model=DIRECT_MODEL, tools=[wait])
         store = PostgresConversationStore(postgres)
         await store.initialize()
 

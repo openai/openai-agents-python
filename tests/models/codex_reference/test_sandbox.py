@@ -18,6 +18,7 @@ from agents.models._codex_session.agent import Agent
 from agents.models._codex_session.engine import Engine
 from agents.models._codex_session.errors import RunError
 from agents.models._codex_session.result import ConversationState
+from tests.fixtures.codex_session._model import DIRECT_MODEL
 
 
 def sha(token):
@@ -78,7 +79,7 @@ def test_conversation_only_environment_can_call_python_tools(mock_model):
 
     mock_model.call("destination", {})
     mock_model.reply("Done.")
-    agent = Agent(model="gpt-5.4", tools=[destination])
+    agent = Agent(model=DIRECT_MODEL, tools=[destination])
     asyncio.run(agent.run("Look up the destination.", environment=None))
     tools = str(mock_model.requests[0]["tools"])
     assert "exec_command" not in tools
@@ -93,7 +94,7 @@ def test_remote_sandbox_requires_tls():
 
 @pytest.mark.usefixtures("native_runtime", "cli")
 def test_snapshot_moves_to_fresh_sandbox(mock_model, workspace, tmp_path):
-    agent = Agent(model="gpt-5.4")
+    agent = Agent(model=DIRECT_MODEL)
     other = tmp_path / "second sandbox"
     other.mkdir()
     shell(mock_model, "echo first > note")
@@ -149,7 +150,7 @@ def test_launcher_requires_digest_even_if_old_token_is_set(hashed):
 @pytest.mark.usefixtures("native_runtime", "cli")
 def test_direct_authenticates_on_open_and_uses_sandbox_cwd(mock_model, workspace):
     token = secrets.token_urlsafe(32)
-    agent = Agent(model="gpt-5.4")
+    agent = Agent(model=DIRECT_MODEL)
     shell(
         mock_model,
         'test -z "$AGENTS_CODEX_SANDBOX_TOKEN$AGENTS_CODEX_SANDBOX_TOKEN_SHA256" && pwd > where',
@@ -250,7 +251,7 @@ async def test_sandbox_rejects_parent_after_file(mock_model, workspace):
 def test_gateway_supports_independent_live_sessions(mock_model, workspace):
     token = secrets.token_urlsafe(32)
     registration = secrets.token_urlsafe(32)
-    agent = Agent(model="gpt-5.4")
+    agent = Agent(model=DIRECT_MODEL)
     other = workspace / "other"
     other.mkdir()
     shell(mock_model, "echo outer > note")

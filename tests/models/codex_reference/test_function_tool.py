@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from agents.models._codex_session.agent import Agent
 from agents.models._codex_session.items import ToolCallOutputItem
 from agents.models._codex_session.tool import function_tool, tool
+from tests.fixtures.codex_session._model import CODE_MODEL, DIRECT_MODEL
 
 
 class LineItem(BaseModel):
@@ -27,7 +28,7 @@ def test_model_sees_the_signature_and_receives_the_result(mock_model, workspace)
 
     mock_model.call("quote", {"items": [{"price": 10, "quantity": 2}]})
     mock_model.reply("It costs 25.")
-    agent = Agent(model="gpt-5.4", tools=[quote])
+    agent = Agent(model=DIRECT_MODEL, tools=[quote])
     asyncio.run(agent.run("Price my cart.", workspace=workspace))
 
     first, second = mock_model.requests
@@ -56,7 +57,7 @@ def test_code_mode_can_call_an_async_tool_by_its_public_name(mock_model, workspa
         }
     )
     mock_model.reply("Done.")
-    agent = Agent(model="gpt-6-sol", tools=[greet])
+    agent = Agent(model=CODE_MODEL, tools=[greet])
     result = asyncio.run(agent.run("Welcome Jo.", workspace=workspace))
     assert any(
         isinstance(item, ToolCallOutputItem) and item.output == "Hello, Jo!"

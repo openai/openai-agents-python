@@ -10,6 +10,7 @@ from agents.models._codex_session.events import HookCompleted
 from agents.models._codex_session.hooks import Hook
 from agents.models._codex_session.result import RunResult
 from agents.models._codex_session.tool import function_tool
+from tests.fixtures.codex_session._model import DIRECT_MODEL
 
 
 @pytest.mark.usefixtures("native_runtime", "cli")
@@ -72,7 +73,7 @@ def test_parent_and_child_get_their_own_decisions(mock_model, workspace):
             return cmd == "touch report.txt"
 
         agent = Agent(
-            model="gpt-5.4",
+            model=DIRECT_MODEL,
             subagents=True,
             tools=[publish],
             approval_handler=approve,

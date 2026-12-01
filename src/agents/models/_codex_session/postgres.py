@@ -8,8 +8,6 @@ from typing import Any
 from .result import ConversationState
 from .store import StoredConversation, _busy, _validate_id
 
-_psycopg = import_module("psycopg")
-
 
 class PostgresConversationStore:
     """Share snapshots across workers using one database transaction per lock."""
@@ -19,10 +17,11 @@ class PostgresConversationStore:
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[Any]:
-        connection = await _psycopg.AsyncConnection.connect(self._conninfo, autocommit=True)
+        psycopg = import_module("psycopg")
+        connection = await psycopg.AsyncConnection.connect(self._conninfo, autocommit=True)
         try:
             # Read the snapshot in a fresh statement *after* acquiring ownership.
-            await connection.set_isolation_level(_psycopg.IsolationLevel.READ_COMMITTED)
+            await connection.set_isolation_level(psycopg.IsolationLevel.READ_COMMITTED)
             async with connection.transaction():
                 yield connection
         finally:

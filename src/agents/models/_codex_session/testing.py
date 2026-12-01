@@ -85,7 +85,7 @@ class MockModel:
         self._sequence += 1
 
     def assert_finished(self) -> None:
-        if self._child is not None:
+        if self._child:
             self._child.assert_finished()
         if self._errors:
             raise AssertionError("; ".join(self._errors))
@@ -153,7 +153,7 @@ def _handler(model: MockModel) -> type[BaseHTTPRequestHandler]:
 
 @contextmanager
 def mock_responses(root: Path) -> Iterator[MockModel]:
-    """Route engine subprocesses started in this scope to an isolated model script."""
+    """Route engines opened in this scope to an isolated model script."""
     root = root.resolve()
     user_dir = root / "user"
     codex_dir = user_dir / ".codex"

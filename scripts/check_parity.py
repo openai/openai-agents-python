@@ -15,7 +15,8 @@ from tempfile import TemporaryDirectory
 
 from codex_cli_bin import bundled_codex_path
 
-from agents.models._codex_session import Agent, codex_version
+from agents.models._codex_session.agent import Agent
+from agents.models._codex_session.engine import codex_version
 from agents.models._codex_session.testing import JsonObject, MockModel, mock_responses
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "codex_session"

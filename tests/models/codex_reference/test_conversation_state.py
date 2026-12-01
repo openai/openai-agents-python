@@ -10,13 +10,14 @@ from agents.models._codex_session.agent import Agent
 from agents.models._codex_session.result import ConversationState, RunResult
 from agents.models._codex_session.store import StoredConversation
 from agents.models._codex_session.testing import mock_responses
+from tests.fixtures.codex_session._model import DIRECT_MODEL
 
 
 @pytest.mark.usefixtures("native_runtime")
 def test_fresh_engine_resumes_serialized_conversation(tmp_path):
     with TemporaryDirectory() as root, mock_responses(Path(root)) as model:
         model.reply("Let's meet at Café Luna.")
-        first = asyncio.run(Agent(model="gpt-5.4").run("Pick a café.", workspace=root))
+        first = asyncio.run(Agent(model=DIRECT_MODEL).run("Pick a café.", workspace=root))
         saved = first.state.to_json()
 
     state = ConversationState.from_json(saved)
@@ -26,7 +27,7 @@ def test_fresh_engine_resumes_serialized_conversation(tmp_path):
     with mock_responses(tmp_path) as model:
         model.reply("Café Luna.")
         second = asyncio.run(
-            Agent(model="gpt-5.4").run("Which one?", workspace=tmp_path, state=state)
+            Agent(model=DIRECT_MODEL).run("Which one?", workspace=tmp_path, state=state)
         )
 
     assert second.state.thread_id == first.state.thread_id
@@ -54,7 +55,7 @@ def test_stream_reports_a_store_failure_before_delivering_result(mock_model, wor
             raise OSError("Save failed")
 
     async def run():
-        agent = Agent(model="gpt-5.4")
+        agent = Agent(model=DIRECT_MODEL)
         async for event in agent.stream(
             "Pick a café.", workspace=workspace, store=FailingStore(), conversation_id="booking"
         ):

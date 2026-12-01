@@ -274,7 +274,6 @@ class Engine:
             if closing.done() and not closing.cancelled() and self._closing is closing:
                 self._transport = None
                 self._closing = None
-                # A stream can still read buffered events until we detach this transport.
                 transport.release()
         if cancelled is not None:
             raise cancelled
@@ -525,7 +524,7 @@ def _prepare_session(
     if isinstance(environment, LocalEnvironment):
         workspace = Path(environment.workspace_directory).resolve()
         if os.name == "posix":
-            # Rust reads the JSON path as UTF-8. Send the resolved filesystem bytes losslessly.
+            # Preserve the actual filesystem bytes when Rust decodes the JSON path as UTF-8.
             try:
                 params["workspace"] = os.fsencode(workspace).decode("utf-8")
             except UnicodeError:

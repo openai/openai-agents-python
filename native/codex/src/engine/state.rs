@@ -73,6 +73,7 @@ impl ConversationState {
             prepared(items) || turn.is_some(),
             "state must end at a completed or interrupted turn"
         );
+
         Ok((&header.meta, turn))
     }
 
@@ -92,8 +93,7 @@ impl ConversationState {
             mut items,
             ..
         } = self.history;
-        // Core falls back to the saved catalog when the current one is empty. Record
-        // the explicit clear after the validated prefix, before Core can prewarm a request.
+        // An empty catalog otherwise inherits the saved tools on resume.
         if clear_tools && latest_dynamic_tools(&items).is_some_and(|tools| !tools.is_empty()) {
             items.push(RolloutItem::DynamicToolsUpdated {
                 thread_id,

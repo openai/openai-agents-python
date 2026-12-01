@@ -1,6 +1,7 @@
 """Hand a conversation from one Python worker to another through a JSON file.
 
-Private fixture. Run with the matching native wheel and pinned CLI installed.
+Set OPENAI_API_KEY and run from the SDK root in the native wheel environment.
+    python tests/fixtures/codex_session/resume_after_shutdown.py
 """
 
 import asyncio
@@ -12,7 +13,8 @@ from tempfile import TemporaryDirectory
 from _model import model_name
 
 from agents.models._codex_sandbox import local_sandbox
-from agents.models._codex_session import Agent, ConversationState
+from agents.models._codex_session.agent import Agent
+from agents.models._codex_session.result import ConversationState
 
 
 async def save(state_file: Path) -> None:

@@ -59,7 +59,7 @@ struct Sandbox {
     id: String,
     url: String,
     cwd: Value,
-    original_cwd: PathBuf,
+    original_cwd: Option<PathBuf>,
     token: String,
 }
 
@@ -78,15 +78,20 @@ impl Sandbox {
             },
             Default::default(),
         )?;
-        let path = crate::config::remote_cwd_path(&self.cwd).map_err(anyhow::Error::msg)?;
-        let cwd = crate::config::resolve_remote_environment(
-            &manager,
-            &self.id,
-            &path,
-            &self.original_cwd,
-        )
-        .await
-        .map_err(anyhow::Error::msg)?;
+        let cwd = if let Some(original) = self.original_cwd {
+            let anchored = crate::config::remote_cwd_path(&self.cwd).map_err(anyhow::Error::msg)?;
+            crate::config::resolve_remote_environment(&manager, &self.id, &anchored, &original)
+                .await
+                .map_err(anyhow::Error::msg)?
+        } else {
+            // The original protocol sends a PathUri without a separate host path.
+            let requested: PathUri = serde_json::from_value(self.cwd)?;
+            ready_remote(&manager, &self.id).await?;
+            let environment = manager
+                .get_environment(&self.id)
+                .context("missing sandbox")?;
+            remote_directory(environment.get_filesystem().as_ref(), &requested).await?
+        };
         let selection = TurnEnvironmentRequest {
             environment_id: self.id,
             workspace_roots: vec![cwd.clone()],
@@ -95,6 +100,39 @@ impl Sandbox {
         };
         Ok((manager, selection))
     }
+}
+
+pub(crate) async fn ready_remote(manager: &EnvironmentManager, id: &str) -> Result<()> {
+    let environment = manager
+        .get_environment(id)
+        .filter(|environment| environment.is_remote())
+        .context("missing sandbox")?;
+    environment
+        .wait_until_ready()
+        .await
+        .context("connect to sandbox")?;
+    Ok(())
+}
+
+pub(crate) async fn remote_directory(
+    fs: &dyn codex_exec_server::ExecutorFileSystem,
+    path: &PathUri,
+) -> Result<PathUri> {
+    let cwd = fs
+        .canonicalize(path, None)
+        .await
+        .context("resolve sandbox cwd")?;
+    ensure!(
+        cwd.infer_path_convention() == path.infer_path_convention(),
+        "sandbox cwd changed path convention"
+    );
+    ensure!(
+        fs.get_metadata(&cwd, Default::default(), None)
+            .await?
+            .is_directory,
+        "sandbox cwd must be a directory"
+    );
+    Ok(cwd)
 }
 
 pub(crate) struct Session {
@@ -111,11 +149,11 @@ impl Session {
         options: StartThreadOptions,
         scratch: Option<tempfile::TempDir>,
     ) -> CodexResult<Self> {
-        let created = Box::pin(manager.start_thread(options)).await?;
+        let session = Box::pin(manager.start_thread(options)).await?;
         Ok(Self {
-            thread: created.thread,
-            thread_id: created.thread_id,
-            model: created.session_configured.model,
+            thread: session.thread,
+            thread_id: session.thread_id,
+            model: session.session_configured.model,
             manager,
             _scratch: scratch,
         })

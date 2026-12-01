@@ -26,7 +26,7 @@ from ..exceptions import (
     _mark_error_data_redacted,
 )
 from ..items import TResponseInputItem
-from ..models._codex_state import CodexThreadState as _CodexThreadState
+from ..models._codex_state import _ThreadState
 from .session import await_session_mutation
 
 if TYPE_CHECKING:
@@ -119,8 +119,7 @@ class _Checkpoint(BaseModel):
     status: Literal["ready", "paused", "active"]
     history: list[Any]
     run_state: str | None
-
-    _thread_state: _CodexThreadState | None = _PrivateAttr(default=None)
+    _thread_state: _ThreadState | None = _PrivateAttr(default=None)
 
     @field_validator("history")
     @classmethod
@@ -157,10 +156,10 @@ def _parse_checkpoint(value: str) -> _Checkpoint:
     checkpoint = None
     try:
         parsed = _Checkpoint.model_validate_json(value)
-        nonce, marker, saved = parsed.revision.partition(":codex:")
-        if marker and len(nonce) == 32 and all(c in "0123456789abcdef" for c in nonce):
-            parsed = parsed.model_copy(update={"revision": nonce})
-            parsed._thread_state = _CodexThreadState.model_validate_json(saved)
+        revision, snapshot = _ThreadState.unpack(parsed.revision)
+        if snapshot is not None:
+            parsed = parsed.model_copy(update={"revision": revision})
+            parsed._thread_state = snapshot
         checkpoint = parsed
     except ValidationError as error:
         if any(
@@ -375,7 +374,7 @@ class ResumableSession:
         history: list[TResponseInputItem],
         state: RunState[Any, Any] | None,
         *,
-        thread_state: _CodexThreadState | None = None,
+        thread_state: _ThreadState | None = None,
     ) -> _ResumableSessionBinding:
         if self._checkpoint.status != "active":
             raise ResumableSessionError("conflict")
@@ -404,11 +403,10 @@ class ResumableSession:
         value = None
         try:
             record = checkpoint.model_dump()
-            saved = checkpoint._thread_state
-            if saved is not None:
-                if current_redactor() is None and saved.matches_sdk(checkpoint.history):
-                    # Old readers compare the complete wire string, then replay the SDK items.
-                    record["revision"] += ":codex:" + saved.model_dump_json()
+            snapshot = checkpoint._thread_state
+            if snapshot is not None:
+                if current_redactor() is None and snapshot.matches(checkpoint.history):
+                    record["revision"] = snapshot.pack(checkpoint.revision)
                 else:
                     checkpoint._thread_state = None
             value = json.dumps(record, allow_nan=False, separators=(",", ":"))

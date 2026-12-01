@@ -91,6 +91,8 @@ def main() -> None:
     parser.add_argument("--profile", choices=("dev", "release"), default="release")
     args = parser.parse_args()
     environment = os.environ.copy()
+    environment.setdefault("RUSTY_V8_MIRROR", "https://github.com/openai/codex/releases/download")
+    environment.setdefault("RUSTY_V8_MIRROR_TAG", "rusty-v8-v152.2.0")
     for name in ("CARGO_HOME", "CARGO_TARGET_DIR", "UV_CACHE_DIR"):
         if name in environment:
             environment[name] = str(Path(environment[name]).resolve())
@@ -163,11 +165,9 @@ def build_native(
     assets = json.loads((native / "helper_assets.json").read_text())[TARGETS[target]]
     suffix = ".exe" if "windows" in target else ""
     profile = ["--release"] if args.profile == "release" else []
-    upstream = next(
-        Path(package["manifest_path"]).parent.parent.parent
-        for package in metadata["packages"]
-        if package["name"] == "codex-core"
-    )
+    core = next(package for package in metadata["packages"] if package["name"] == "codex-core")
+    upstream = Path(core["manifest_path"]).parent.parent.parent
+    environment["AGENTS_CODEX_BUILD_REVISION"] = core["source"].rsplit("#", 1)[1]
     target_flags = (
         ["--target", target] if target != host or "CARGO_BUILD_TARGET" in environment else []
     )

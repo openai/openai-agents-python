@@ -1033,8 +1033,7 @@ pub(crate) async fn resolve_remote_environment(
         .get_environment(environment_id)
         .filter(|env| env.is_remote())
         .ok_or("Missing remote Codex environment.")?;
-    remote
-        .wait_until_ready()
+    crate::engine::harness::ready_remote(environments, environment_id)
         .await
         .map_err(|_| "Unable to connect to the configured Codex environment.")?;
     let info = remote.info().await.map_err(|_| INVALID_REMOTE_CWD)?;
@@ -1052,22 +1051,9 @@ async fn remote_directory(
     fs: &dyn codex_exec_server::ExecutorFileSystem,
     path: &PathUri,
 ) -> Result<PathUri> {
-    let cwd = fs
-        .canonicalize(path, None)
+    crate::engine::harness::remote_directory(fs, path)
         .await
-        .map_err(|_| INVALID_REMOTE_CWD)?;
-    if cwd.infer_path_convention() != path.infer_path_convention() {
-        return Err(INVALID_REMOTE_CWD.into());
-    }
-    if !fs
-        .get_metadata(&cwd, Default::default(), None)
-        .await
-        .map_err(|_| INVALID_REMOTE_CWD)?
-        .is_directory
-    {
-        return Err(INVALID_REMOTE_CWD.into());
-    }
-    Ok(cwd)
+        .map_err(|_| INVALID_REMOTE_CWD.to_owned())
 }
 
 // Stop before the first parent so the executor can resolve any symlink first.

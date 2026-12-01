@@ -16,23 +16,6 @@ use serde_json::Value;
 use std::path::PathBuf;
 use tokio::sync::{Mutex, mpsc, watch};
 
-// The standalone engine inherited its originator at startup. Core may further
-// restrict prompts, but a previous engine must never opt this one in.
-fn skill_install_eligible(originator_override: Option<String>) -> bool {
-    let Some(value) = originator_override else {
-        return false;
-    };
-    // Match Core's fallback for an override that is not a valid HTTP header.
-    let Ok(header_value) = value.parse() else {
-        return is_first_party_originator(DEFAULT_ORIGINATOR);
-    };
-    let originator = Originator {
-        value,
-        header_value,
-    };
-    is_first_party_originator(&originator.value)
-}
-
 pub(crate) struct Input {
     rx: mpsc::UnboundedReceiver<String>,
     closing: watch::Receiver<bool>,
@@ -90,6 +73,22 @@ pub(crate) fn send(message: Value) -> Result<()> {
         .context("outside engine request task")?
 }
 
+// Core's process-wide originator may belong to a previous session. Only an
+// explicit first-party override can enable dependency installation prompts.
+fn skill_install_eligible() -> bool {
+    let Ok(value) = std::env::var(CODEX_INTERNAL_ORIGINATOR_OVERRIDE_ENV_VAR) else {
+        return false;
+    };
+    let Ok(header_value) = value.parse() else {
+        return is_first_party_originator(DEFAULT_ORIGINATOR);
+    };
+    let originator = Originator {
+        value,
+        header_value,
+    };
+    is_first_party_originator(&originator.value)
+}
+
 type Done = Shared<BoxFuture<'static, std::result::Result<(), String>>>;
 
 #[pyclass(frozen, name = "_Transport", module = "agents.models._codex_native")]
@@ -130,9 +129,7 @@ impl Transport {
                 api_key,
                 base_url,
                 scratch_root: std::path::absolute(std::env::temp_dir())?,
-                skill_install_eligible: skill_install_eligible(
-                    std::env::var(CODEX_INTERNAL_ORIGINATOR_OVERRIDE_ENV_VAR).ok(),
-                ),
+                skill_install_eligible: skill_install_eligible(),
             },
         );
         // Core starts background connections. Joining the request task alone
@@ -178,6 +175,8 @@ impl Transport {
             .map_err(|_| PyOSError::new_err("engine disconnected"))
     }
 
+    // Python owns the reader thread, so a cancelled waiter can retain the same
+    // read and the native runtime never needs to enter Python during shutdown.
     fn receive_blocking(&self, py: Python<'_>) -> PyResult<Option<String>> {
         py.detach(|| -> Result<Option<String>, String> {
             let line = self.rx.blocking_lock().blocking_recv();
