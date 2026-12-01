@@ -54,10 +54,16 @@ if result.interruptions:
 When session memory is enabled:
 
 1. **Before each run**: The runner automatically retrieves the conversation history for the session and prepends it to the input items.
-2. **After each run**: All new items generated during the run (user input, assistant responses, tool calls, etc.) are automatically stored in the session.
-3. **Context preservation**: Each subsequent run with the same session includes the full conversation history, allowing the agent to maintain context.
+2. **Saving new items**: The runner automatically saves user input, assistant responses, tool calls, and tool outputs to the session.
+3. **Context preservation**: By default, the next run with the same session includes the saved history.
 
 This eliminates the need to manually call `.to_input_list()` and manage conversation state between runs.
+
+!!! warning "Missing tool results after cancellation"
+
+    If cancellation or a timeout stops a run while tools are executing, the next run with the same session may be missing a tool call and its output. This can happen even if the tool finished while another tool was still running.
+
+    For example, check the payment service before retrying a refund. If the service supports idempotency keys, reuse the original key for that refund. A new tool call ID does not identify the original refund. If the service cannot prevent duplicates and you cannot rule out a completed or pending refund, stop for [manual reconciliation](../human_in_the_loop.md#recovering-after-a-crash).
 
 ## Control how history and new input merge
 
