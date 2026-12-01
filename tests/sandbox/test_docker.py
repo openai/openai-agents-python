@@ -1108,44 +1108,48 @@ async def test_stream_into_exec_length_frames_stdin_payload() -> None:
     # so completion never depends on the stdin half-close working.
     assert bytes(api.sock.sent) == payload
     assert framed[4] == str(len(api.sock.sent))
+    assert api.sock.shutdown_calls == [socket.SHUT_WR]
 
 
 class _FakeNpipeSocket(_RecordingStreamSocket):
-    """docker-py's NpipeSocket.shutdown() closes the pipe, output side included."""
+    """Model docker-py's full close on shutdown and the daemon finishing a failed write at EOF."""
+
+    drained = False
 
     def shutdown(self, how: int) -> None:
         super().shutdown(how)
-        self.closed = True
+        self.close()
+
+    def recv(self, _n: int) -> bytes:
+        if self.closed:
+            raise RuntimeError("Cannot read a closed pipe")
+        self.drained = True
+        # On Windows, ReadFile reports a broken pipe when the daemon closes its end.
+        raise OSError(109, "The pipe has been ended.")
 
 
 @pytest.mark.asyncio
-async def test_stream_into_exec_keeps_windows_named_pipe_open_for_output(
+async def test_stream_into_exec_drains_named_pipe_and_reports_failed_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(docker_sandbox, "_NpipeSocket", _FakeNpipeSocket)
     api = _RecordingStreamAPI()
-    api.sock = _FakeNpipeSocket()
+    pipe = _FakeNpipeSocket()
+    api.sock = pipe
+    monkeypatch.setattr(api, "base_url", "http+docker://localnpipe", raising=False)
+    monkeypatch.setattr(api, "exec_inspect", lambda _: {"ExitCode": 1 if pipe.drained else None})
     session = _make_streaming_session(api)
     payload = b"x" * 1234
 
-    await session._stream_into_exec(
-        cmd=["sh", "-lc", 'cat > "$1"', "sh", "/workspace/f"],
-        stream=io.BytesIO(payload),
-        error_path=Path("/workspace/f"),
-    )
+    with pytest.raises(WorkspaceArchiveWriteError) as exc:
+        await session._stream_into_exec(
+            cmd=["sh", "-lc", 'cat > "$1"', "sh", "/workspace/f"],
+            stream=io.BytesIO(payload),
+            error_path=Path("/workspace/f"),
+        )
 
-    # Closing the pipe here made the drain end while ``cat`` was still writing, so
-    # write() copied a truncated staging file and never saw the exit status.
-    assert api.sock.shutdown_calls == []
-    assert bytes(api.sock.sent) == payload
-
-
-def test_half_close_exec_stdin_still_half_closes_real_sockets() -> None:
-    sock = _RecordingStreamSocket()
-
-    docker_sandbox._half_close_exec_stdin(sock)
-
-    assert sock.shutdown_calls == [socket.SHUT_WR]
+    assert exc.value.context["exit_code"] == "1"
+    assert bytes(pipe.sent) == payload
+    assert pipe.closed
 
 
 @pytest.mark.asyncio
@@ -3868,7 +3872,7 @@ def _assert_pty_exec_create_call(
     tty: bool,
 ) -> None:
     assert call["container_id"] == "container"
-    assert call["stdin"] is tty
+    assert call["stdin"] is True
     assert call["stdout"] is True
     assert call["stderr"] is True
     assert call["tty"] is tty
@@ -4811,8 +4815,12 @@ async def test_docker_exists_returns_false_for_missing_container() -> None:
 
 
 @pytest.mark.asyncio
-async def test_docker_pty_exec_write_and_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("base_url", ["http+docker://localhost", "http+docker://localnpipe"])
+async def test_docker_pty_exec_write_and_poll(
+    monkeypatch: pytest.MonkeyPatch, base_url: str
+) -> None:
     api = _FakePtyApi()
+    monkeypatch.setattr(api, "base_url", base_url, raising=False)
     api.socket = _FakePtySocket(api, initial_chunks=[b"ready\n"])
     container = _FakePtyContainer(api)
     session = DockerSandboxSession(
@@ -5020,10 +5028,8 @@ async def test_docker_pty_non_tty_rejects_stdin_and_stop_cleans_up(
     assert started.process_id is not None
     assert started.exit_code is None
     assert started.output == b"stdout\nstderr\n"
-    # stdin is left detached instead of half-closed: over Docker Desktop's Windows
-    # named pipe, shutdown() closes the pipe and the command's output with it.
-    assert api.exec_create_calls[0]["stdin"] is False
-    assert api.socket.shutdown_calls == []
+    assert api.exec_create_calls[0]["stdin"] is True
+    assert api.socket.shutdown_calls == [socket.SHUT_WR]
 
     with pytest.raises(RuntimeError, match="stdin is not available for this process"):
         await session.pty_write_stdin(session_id=started.process_id, chars="hello")
@@ -5092,10 +5098,17 @@ async def test_docker_pty_exec_start_times_out_blocking_docker_startup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "attach_stdin"),
+    [("http+docker://localhost", True), ("http+docker://localnpipe", False)],
+)
 async def test_docker_pty_exec_returns_exit_code_for_fast_exit(
     monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
+    attach_stdin: bool,
 ) -> None:
     api = _FakePtyApi()
+    monkeypatch.setattr(api, "base_url", base_url, raising=False)
     api.running = False
     api.exit_code = 0
     api.socket = _FakePtySocket(api, initial_chunks=[b"done\n"])
@@ -5126,6 +5139,8 @@ async def test_docker_pty_exec_returns_exit_code_for_fast_exit(
         yield_time_s=0.25,
     )
 
+    assert api.exec_create_calls[0]["stdin"] is attach_stdin
+    assert api.socket.shutdown_calls == ([socket.SHUT_WR] if attach_stdin else [])
     assert started.process_id is None
     assert started.exit_code == 0
     assert started.output == b"done\n"

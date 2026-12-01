@@ -27,13 +27,6 @@ from docker.api.container import DEFAULT_DATA_CHUNK_SIZE  # type: ignore[import-
 from docker.models.containers import Container  # type: ignore[import-untyped]
 from docker.types import DriverConfig, Mount as DockerSDKMount  # type: ignore[import-untyped]
 from docker.utils import parse_repository_tag
-
-try:  # Only importable on Windows, where it needs pywin32.
-    from docker.transport.npipesocket import (  # type: ignore[import-untyped]
-        NpipeSocket as _NpipeSocket,
-    )
-except ImportError:  # pragma: no cover - platform dependent
-    _NpipeSocket = None
 from pydantic import Field, model_validator
 from typing_extensions import Self
 
@@ -107,18 +100,9 @@ _STREAM_SPOOL_MAX_SIZE = 16 * 1024 * 1024
 _DEFERRED_CLEANUP_TIMEOUT_S = 30.0
 
 
-def _half_close_exec_stdin(raw_sock: Any) -> None:
-    """Send EOF on an exec's stdin while keeping its output readable.
-
-    Docker Desktop on Windows talks to the daemon over a named pipe, and docker-py's
-    ``NpipeSocket.shutdown()`` closes the whole pipe rather than half-closing it. That
-    cut off the command's output and exit status, so a length-framed write returned
-    while ``cat``/``tar`` was still running and its result was never checked. A named
-    pipe cannot half-close, so leave it open: the ``head -c`` framing ends the command.
-    """
-    if _NpipeSocket is not None and isinstance(raw_sock, _NpipeSocket):
-        return
-    raw_sock.shutdown(socket.SHUT_WR)
+def _uses_named_pipe(api: Any) -> bool:
+    # docker-py normalizes npipe URLs to this value and uses it to select the raw exec socket.
+    return getattr(api, "base_url", None) == "http+docker://localnpipe"
 
 
 def _measure_stream(stream: io.IOBase) -> tuple[int, io.IOBase, io.IOBase | None]:
@@ -842,10 +826,11 @@ class DockerSandboxSession(BaseSandboxSession):
                         remaining -= len(chunk)
 
                     try:
-                        if hasattr(raw_sock, "shutdown"):
-                            _half_close_exec_stdin(raw_sock)
-                        else:
+                        # Named pipe shutdown closes both directions. The byte count bounds stdin.
+                        if not hasattr(raw_sock, "shutdown"):
                             cast(Any, sock).flush()
+                        elif not _uses_named_pipe(api):
+                            raw_sock.shutdown(socket.SHUT_WR)
                     except Exception:
                         pass
 
@@ -1095,16 +1080,15 @@ class DockerSandboxSession(BaseSandboxSession):
                 sandbox_path_str(pty_pid_path),
                 *cmd,
             ]
+            # A named pipe cannot half-close. Detach non-TTY stdin there so commands receive EOF.
+            attach_stdin = tty or not _uses_named_pipe(api)
             resp = await asyncio.wait_for(
                 loop.run_in_executor(
                     _DOCKER_EXECUTOR,
                     lambda: api.exec_create(
                         self._container.id,
                         wrapped_cmd,
-                        # Only TTY execs accept stdin writes. Leaving stdin detached gives
-                        # the others EOF without a half-close, which the Windows named
-                        # pipe transport cannot do (see _half_close_exec_stdin).
-                        stdin=tty,
+                        stdin=attach_stdin,
                         stdout=True,
                         stderr=True,
                         tty=tty,
@@ -1123,6 +1107,11 @@ class DockerSandboxSession(BaseSandboxSession):
                 timeout=timeout,
             )
             raw_sock = exec_socket.raw_sock
+            if not tty and attach_stdin:
+                try:
+                    cast(Any, raw_sock).shutdown(socket.SHUT_WR)
+                except Exception:
+                    pass
             entry = _DockerPtyProcessEntry(
                 exec_id=exec_id,
                 sock=exec_socket,
