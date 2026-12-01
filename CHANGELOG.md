@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.26.2](https://github.com/openai/openai-agents-python/compare/v0.26.1...v0.26.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* clean the session window when a compaction wrapper's store applies the limit ([81d25ba](https://github.com/openai/openai-agents-python/commit/81d25ba6af32509ce021caac8f1e73d6444e6ca6))
+* **deps:** bump actions/create-github-app-token from 3.3.0 to 3.4.0 ([#6301](https://github.com/openai/openai-agents-python/issues/6301)) ([229d04d](https://github.com/openai/openai-agents-python/commit/229d04d6cf158dc134690d024a5e2bf7cbd81e29))
+* **deps:** bump actions/upload-artifact from 7.0.1 to 7.0.2 ([#6302](https://github.com/openai/openai-agents-python/issues/6302)) ([1d230d1](https://github.com/openai/openai-agents-python/commit/1d230d1518ed5b1bd71ca676dcc7faf99f79e8d5))
+* **deps:** bump astral-sh/setup-uv from 10.3.2 to 10.4.0 ([#6300](https://github.com/openai/openai-agents-python/issues/6300)) ([65c19e7](https://github.com/openai/openai-agents-python/commit/65c19e721a5732146366c1d78a9ccc4b192438ed))
+* **deps:** bump pypa/gh-action-pypi-publish from 1.14.2 to 1.14.3 ([#6303](https://github.com/openai/openai-agents-python/issues/6303)) ([923d35e](https://github.com/openai/openai-agents-python/commit/923d35eca0b9a52f3c9dc824070d0e608e4167cc))
+* **deps:** bump the codeql group with 2 updates ([#6299](https://github.com/openai/openai-agents-python/issues/6299)) ([f93ce98](https://github.com/openai/openai-agents-python/commit/f93ce987adf8c09495d0bc8a47cd4454a8715f1a))
+* **deps:** update openai requirement from &lt;4,&gt;=3.52.0 to &gt;=3.58.0,&lt;4 in /examples/realtime/twilio_sip ([#6304](https://github.com/openai/openai-agents-python/issues/6304)) ([47d0352](https://github.com/openai/openai-agents-python/commit/47d03529ca0a1a37cece47022e50b73029c0ca26))
+* **deps:** update openai requirement in /examples/realtime/twilio_sip ([47d0352](https://github.com/openai/openai-agents-python/commit/47d03529ca0a1a37cece47022e50b73029c0ca26))
+* preserve per-call decisions when changing tool approval defaults ([f59a089](https://github.com/openai/openai-agents-python/commit/f59a0893ecd23ce31efae9f258510031e7fea94d))
+* **sandbox:** omit unmaterialized eager skills when manifest owns skills path ([#6146](https://github.com/openai/openai-agents-python/issues/6146)) ([6d1e385](https://github.com/openai/openai-agents-python/commit/6d1e385d7010dec25cbbbbf5ab8ee4a80dcc9091))
+* **sandbox:** resend the same Cloudflare workspace archive on hydrate retry ([8949a45](https://github.com/openai/openai-agents-python/commit/8949a452456ad44da8714641853b19e82fabc68e))
+* use max_completion_tokens for official Chat Completions ([4c29ee6](https://github.com/openai/openai-agents-python/commit/4c29ee6ac6548783a20272636d1982376c8adec7))
+
 ## [0.26.1](https://github.com/openai/openai-agents-python/compare/v0.26.0...v0.26.1) (2026-11-30)
 
 
