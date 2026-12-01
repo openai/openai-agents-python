@@ -161,7 +161,7 @@ Preview-compatible requests must serialize `environment` and display dimensions 
 
 #### Non-GPT-5 models
 
-If you pass a non–GPT-5 model name without custom `model_settings`, the SDK reverts to generic `ModelSettings` compatible with any model.
+For GPT-6.2 Sol, the SDK defaults to low text verbosity and lets the API choose the reasoning effort. Pass `ModelSettings(reasoning=Reasoning(effort="low"))` to set the effort explicitly. The SDK uses generic `ModelSettings` for models outside the GPT-5-and-newer reasoning family.
 
 ### Responses-only tool features
 
@@ -420,7 +420,7 @@ english_agent = Agent(
     name="English agent",
     instructions="You only speak English",
     model=OpenAIChatCompletionsModel(  # (2)!
-        model="gpt-6.2-sol", openai_client=AsyncOpenAI()
+        model="gpt-5-nano", openai_client=AsyncOpenAI()
     ),
 )
 
