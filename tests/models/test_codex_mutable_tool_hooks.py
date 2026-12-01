@@ -40,12 +40,11 @@ def session_ids():
 
 
 @pytest.fixture
-def endpoint_models():
-    return []
+def model_endpoint(session_ids):
+    yield from _model_endpoint(session_ids)
 
 
-@pytest.fixture
-def model_endpoint(session_ids, endpoint_models):
+def _model_endpoint(session_ids, endpoint_models=()):
     # A loopback model exposes the tools offered by Codex and the exact inputs to its next turn.
     requests = []
     items = []
@@ -156,24 +155,15 @@ def codex_fixture(tmp_path, port, monkeypatch, extra=(), **options):
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.allow_call_model_methods
-async def test_audio_uses_current_model_catalog(
-    tmp_path, model_endpoint, endpoint_models, monkeypatch
-):
-    import base64
-    import io
-    import wave
-    from typing import cast
+AUDIO_MODEL = "fixture-audio"
 
-    from agents.items import TResponseInputItem
 
-    port, requests, items = model_endpoint
-    slug = "fixture-audio"
-    endpoint_models.append(
+@pytest.fixture
+def audio_model_endpoint(session_ids):
+    models = [
         {
-            "slug": slug,
-            "display_name": slug,
+            "slug": AUDIO_MODEL,
+            "display_name": AUDIO_MODEL,
             "base_instructions": "Answer briefly.",
             "supported_reasoning_levels": [],
             "shell_type": "unified_exec",
@@ -185,7 +175,21 @@ async def test_audio_uses_current_model_catalog(
             "experimental_supported_tools": [],
             "input_modalities": ["text", "audio"],
         }
-    )
+    ]
+    yield from _model_endpoint(session_ids, models)
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+async def test_audio_uses_current_model_catalog(tmp_path, audio_model_endpoint, monkeypatch):
+    import base64
+    import io
+    import wave
+    from typing import cast
+
+    from agents.items import TResponseInputItem
+
+    port, requests, items = audio_model_endpoint
     provider = codex_fixture(
         tmp_path,
         port,
@@ -199,7 +203,7 @@ async def test_audio_uses_current_model_catalog(
     encoded = base64.b64encode(data.getvalue()).decode()
     part = {"type": "input_audio", "input_audio": {"data": encoded, "format": "wav"}}
     prompt = cast(list[TResponseInputItem], [{"role": "user", "content": [part]}])
-    agent = Agent(name="test", model=slug)
+    agent = Agent(name="test", model=AUDIO_MODEL)
     config = RunConfig(model_provider=provider, tracing_disabled=True)
     settings = tmp_path / "codex" / "config.toml"
     items.extend([final_message(), final_message()])

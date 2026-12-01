@@ -15,7 +15,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
@@ -250,6 +250,54 @@ async def test_bad_remote_never_samples_or_falls_back(
     url = urlsplit(box.url)
     with pytest.raises(OSError):
         await asyncio.open_connection(url.hostname, url.port)
+
+
+@pytest.mark.asyncio
+async def test_rejected_native_patch_survives_cold_resume(peer: Peer, tmp_path: Path) -> None:
+    target = tmp_path / "note.txt"
+    target.write_text("before\n", encoding="utf-8")
+    peer.replies.append(
+        {
+            "type": "custom_tool_call",
+            "name": "apply_patch",
+            "call_id": "edit",
+            "input": (
+                "*** Begin Patch\n*** Update File: note.txt\n@@\n-before\n+after\n*** End Patch"
+            ),
+        }
+    )
+    peer.finish()
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test", model="fixture")
+    settings = (
+        'sandbox_mode="read-only"',
+        'approval_policy="on-request"',
+        'approvals_reviewer="user"',
+    )
+    async with aclosing(
+        CodexProvider(cwd=tmp_path, api_key="fixture", config_overrides=settings)
+    ) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        paused = await Runner.run(agent, "Edit the note.", session=session, run_config=config)
+    assert len(paused.interruptions) == len(peer.requests) == 1
+    assert target.read_text(encoding="utf-8") == "before\n"
+    fresh = await ResumableSession.resume(store, session.session_id)
+    state = await fresh.load_state(agent)
+    state.reject(state.get_interruptions()[0], rejection_message="Keep the original note.")
+    async with aclosing(
+        CodexProvider(cwd=tmp_path, api_key="fixture", config_overrides=settings)
+    ) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        result = await Runner.run(agent, state, session=fresh, run_config=config)
+    assert result.final_output == "done" and len(peer.requests) == 2
+    assert target.read_text(encoding="utf-8") == "before\n"
+    outputs = [
+        item["output"]
+        for item in peer.requests[-1]["input"]
+        if item.get("type") == "custom_tool_call_output" and item.get("call_id") == "edit"
+    ]
+    assert outputs == ["Keep the original note."]
 
 
 @pytest.mark.asyncio

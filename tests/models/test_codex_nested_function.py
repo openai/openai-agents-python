@@ -16,6 +16,7 @@ from agents import (
     Runner,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailTripwireTriggered,
+    UserError,
     function_tool,
 )
 from agents.memory.resumable_session import ResumableSession
@@ -476,3 +477,32 @@ async def test_finishing_one_root_keeps_another_roots_held_call(
         assert len(outputs) == 1 and outputs[0]["call_id"] == "script"
         assert f"result-{own}" in str(outputs[0]["output"])
         assert f"result-{other}" not in str(outputs[0]["output"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_script_preserves_unhandled_function_error(
+    tmp_path, model_endpoint, monkeypatch, streamed
+):
+    port, requests, items = model_endpoint
+    items.append(script())
+    failure = ValueError("fixture tool failed")
+    calls = []
+
+    @function_tool(failure_error_function=None)
+    async def welcome(name: str) -> str:
+        calls.append(name)
+        raise failure
+
+    async with aclosing(
+        codex_fixture(tmp_path, port, monkeypatch, extra=["features.code_mode=true"])
+    ) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        with pytest.raises(UserError, match="Error running tool welcome") as raised:
+            await run(Agent(name="test", tools=[welcome]), config, streamed)
+        assert raised.value.__cause__ is failure
+        assert calls == ["first"] and len(requests) == 1
+        items.append(final_message())
+        assert (await run(Agent(name="test"), config, streamed)).final_output == "done"
+        assert len(requests) == 2
