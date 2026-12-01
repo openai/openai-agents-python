@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Coroutine, Iterator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from importlib.util import find_spec
@@ -854,8 +854,26 @@ async def test_bundled_cli_precedes_path_but_honors_override(
     assert _server.installed_cli() == other
 
 
+def _run_launcher_test(coro: Coroutine[Any, Any, None]) -> None:
+    # Collecting the Modal tests selects a Windows event loop without subprocess support.
+    if sys.platform == "win32":
+        loop = asyncio.ProactorEventLoop()
+    else:
+        loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(coro)
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.run_until_complete(loop.shutdown_default_executor())
+        loop.close()
+
+
 @pytest.mark.parametrize("outcome", ["normal", "startup", "cancel"])
-async def test_executor_wrapper_releases_listener(tmp_path: Path, outcome: str) -> None:
+def test_executor_wrapper_releases_listener(tmp_path: Path, outcome: str) -> None:
+    _run_launcher_test(_check_executor_wrapper(tmp_path, outcome))
+
+
+async def _check_executor_wrapper(tmp_path: Path, outcome: str) -> None:
     # Use the real OS process tree even when the npm distribution is not installed.
     # The child's control connection stays open until it exits, including on failed startup.
     control: asyncio.Future[asyncio.StreamReader] = asyncio.get_running_loop().create_future()
@@ -864,10 +882,12 @@ async def test_executor_wrapper_releases_listener(tmp_path: Path, outcome: str) 
     def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         writers.append(writer)
         control.set_result(reader)
+        writer.write(b"1")
 
     child = (
         "import socket, sys\n"
         "with socket.create_connection(('127.0.0.1', int(sys.argv[1]))) as control:\n"
+        "    assert control.recv(1) == b'1'\n"
         "    listener = socket.socket()\n"
         "    listener.bind(('127.0.0.1', 0))\n"
         "    listener.listen()\n"
@@ -880,22 +900,29 @@ async def test_executor_wrapper_releases_listener(tmp_path: Path, outcome: str) 
         "import subprocess, sys\n"
         f"subprocess.run([sys.executable, '-I', '-S', '-c', {child!r}, *sys.argv[1:3]])\n"
     )
-    ready = asyncio.Event()
+    ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     async with await asyncio.start_server(connected, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
 
         async def use() -> None:
             command = (Path(sys.executable), wrapper, Path(str(port)), Path(outcome))
             async with _server.serve(command, "ws://127.0.0.1:0", "a" * 64, cwd=tmp_path):
-                ready.set()
+                ready.set_result(None)
                 if outcome == "cancel":
                     await asyncio.Future()
 
         task = asyncio.create_task(use())
         try:
-            reader = await asyncio.wait_for(control, 15)
+            started = ready if outcome == "cancel" else control
+            done, _ = await asyncio.wait(
+                (task, started), timeout=15, return_when=asyncio.FIRST_COMPLETED
+            )
+            if started not in done:
+                if task in done:
+                    await task
+                pytest.fail("The executor wrapper did not start.")
+            reader = control.result()
             if outcome == "cancel":
-                await asyncio.wait_for(ready.wait(), 15)
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, 15)
@@ -904,7 +931,7 @@ async def test_executor_wrapper_releases_listener(tmp_path: Path, outcome: str) 
                     await asyncio.wait_for(task, 15)
             else:
                 await asyncio.wait_for(task, 15)
-                assert ready.is_set()
+                assert ready.done()
             # Proactor can report an abrupt close as a reset instead of EOF.
             try:
                 assert await asyncio.wait_for(reader.read(1), 2) == b""
@@ -919,7 +946,13 @@ async def test_executor_wrapper_releases_listener(tmp_path: Path, outcome: str) 
 
 @pytest.mark.parametrize("entrypoint", ["codex.js", "codex.cmd"])
 @pytest.mark.parametrize("outcome", ["normal", "cancel"])
-async def test_windows_npm_wrapper_releases_native_listener(
+def test_windows_npm_wrapper_releases_native_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str, outcome: str
+) -> None:
+    _run_launcher_test(_check_windows_npm_wrapper(tmp_path, monkeypatch, entrypoint, outcome))
+
+
+async def _check_windows_npm_wrapper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str, outcome: str
 ) -> None:
     if sys.platform != "win32":
