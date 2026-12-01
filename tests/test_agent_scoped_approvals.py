@@ -930,7 +930,9 @@ async def test_reused_context_snapshots_only_current_graph_approvals() -> None:
     state = result.to_state()
     state.reject(result.interruptions[0], rejection_message="Second denied")
     snapshot = state.to_string()
-    assert json.loads(snapshot)["$schemaVersion"] == "1.22"
+    (saved,) = json.loads(snapshot)["context"]["function_tool_approvals"]
+    assert saved["agent"]["name"] == "second"
+    assert "default_decision" not in saved["decision"]
     restored = await RunState.from_string(second, snapshot)
     assert (
         cast(RunContextWrapper[dict[str, str]], restored._context).get_rejection_message(

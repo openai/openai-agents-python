@@ -22,7 +22,7 @@ from agents.run import CallModelData, ModelInputData
 from agents.run_context import RunContextWrapper
 from agents.run_internal.oai_conversation import OpenAIServerConversationTracker
 from agents.run_internal.run_steps import NextStepInterruption, NextStepRunAgain
-from agents.run_state import DEFAULT_SCHEMA_VERSION, RunState
+from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
 from agents.testing import ScriptedModel
 from agents.tool import Tool
 from agents.usage import Usage
@@ -117,7 +117,7 @@ async def test_pending_input_preserves_order_and_serialization_round_trips() -> 
     assert _message_text(state.pending_input[0]) == "First late message"
 
     serialized = state.to_json()
-    assert serialized["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
+    assert serialized["$schemaVersion"] == CURRENT_SCHEMA_VERSION
     restored = await RunState.from_json(agent, serialized)
     restored_from_string = await RunState.from_string(agent, state.to_string())
 

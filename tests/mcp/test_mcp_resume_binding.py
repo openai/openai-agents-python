@@ -6,7 +6,7 @@ import pytest
 from agents import Agent, RunContextWrapper, Runner, RunState, UserError, handoff
 from agents.decorators import tool
 from agents.items import ToolCallItem, ToolCallOutputItem
-from agents.run_state import DEFAULT_SCHEMA_VERSION
+from agents.run_state import CURRENT_SCHEMA_VERSION
 from agents.testing import ScriptedModel
 from agents.tool import ToolOrigin, ToolOriginType
 
@@ -140,7 +140,7 @@ async def test_serialized_mcp_approval_preserves_recipient(streaming: bool, list
     state.approve(first.interruptions[0])
     snapshot = state.to_string()
     payload = json.loads(snapshot)
-    assert payload["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
+    assert payload["$schemaVersion"] == CURRENT_SCHEMA_VERSION
     assert payload["last_processed_response"]["mcp_tool_bindings"][
         first.interruptions[0].raw_item.call_id
     ] == [

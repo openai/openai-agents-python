@@ -19,6 +19,7 @@ from agents import (
 )
 from agents.agent_tool_input import StructuredToolInputBuilderOptions
 from agents.decorators import input_guardrail, tool
+from agents.run_state import CURRENT_SCHEMA_VERSION
 from agents.testing import ModelCall, ModelStep, ScriptedModel
 
 from .test_handoff_input_guardrails import _run
@@ -270,16 +271,16 @@ async def test_cancelled_child_resume_checks_config_after_approved_output(stream
 
 
 @pytest.mark.parametrize(
-    "protected,versions",
+    "protected,round_trip",
     [
-        pytest.param("leaf", None, id="live"),
-        pytest.param(None, ("1.22", "1.22", "1.22"), id="plain"),
-        pytest.param("outer", ("1.26", "1.22", "1.22"), id="protected-outer"),
-        pytest.param("leaf", ("1.26", "1.26", "1.26"), id="protected-leaf"),
+        pytest.param("leaf", False, id="live"),
+        pytest.param(None, True, id="plain"),
+        pytest.param("outer", True, id="protected-outer"),
+        pytest.param("leaf", True, id="protected-leaf"),
     ],
 )
 async def test_nested_config_error_reaches_caller_across_agent_tools(
-    protected: str | None, versions: tuple[str, str, str] | None
+    protected: str | None, round_trip: bool
 ) -> None:
     events: list[str] = []
 
@@ -330,13 +331,13 @@ async def test_nested_config_error_reaches_caller_across_agent_tools(
     )
     paused = await Runner.run(outer, "go", run_config=outer_config)
     state = paused.to_state()
-    if versions is not None:
+    if round_trip:
         saved = json.loads(state.to_string())
         middle_state = saved["last_processed_response"]["functions"][0]["agent_run_state"]
         leaf_state = middle_state["last_processed_response"]["functions"][0]["agent_run_state"]
         nodes = (saved, middle_state, leaf_state)
-        assert tuple(node["$schemaVersion"] for node in nodes) == versions
         for name, node in zip(("outer", "middle", "leaf"), nodes, strict=True):
+            assert node["$schemaVersion"] == CURRENT_SCHEMA_VERSION
             if name == protected:
                 assert node["requires_handoff_input_guardrails"] is True
             else:

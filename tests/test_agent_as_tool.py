@@ -51,6 +51,7 @@ from agents.agent_tool_state import (
     set_agent_tool_state_scope,
 )
 from agents.run_context import _ApprovalRecord
+from agents.run_state import CURRENT_SCHEMA_VERSION
 from agents.stream_events import AgentUpdatedStreamEvent, RawResponsesStreamEvent
 from agents.testing import ModelStep, ScriptedModel
 from agents.tool_context import ToolContext
@@ -201,7 +202,7 @@ async def test_tool_context_distinguishes_sibling_agent_approvals_after_first_de
 
 
 @pytest.mark.asyncio
-async def test_nested_approval_default_upgrades_only_its_checkpoint_and_ancestors() -> None:
+async def test_nested_approval_default_requires_a_compatible_schema_on_restore() -> None:
     executed: list[str] = []
     parent, _ = _sibling_approval_agents(executed)
     paused = await Runner.run(parent, "go")
@@ -215,15 +216,14 @@ async def test_nested_approval_default_upgrades_only_its_checkpoint_and_ancestor
     alice, bob = [
         entry["agent_run_state"] for entry in group["last_processed_response"]["functions"]
     ]
-    assert saved["$schemaVersion"] == group["$schemaVersion"] == "1.26"
-    assert alice["$schemaVersion"] == "1.22"
-    assert bob["$schemaVersion"] == "1.26"
+    for node in (saved, group, alice, bob):
+        assert node["$schemaVersion"] == CURRENT_SCHEMA_VERSION
 
     bob["$schemaVersion"] = "1.25"
     with pytest.raises(UserError, match="approval default requires schema 1.26 or later"):
         await RunState.from_json(parent, saved)
     assert executed == []
-    bob["$schemaVersion"] = "1.26"
+    bob["$schemaVersion"] = CURRENT_SCHEMA_VERSION
     restored = await RunState.from_json(parent, saved)
     resumed = await Runner.run(parent, restored)
     assert resumed.interruptions == []
