@@ -46,6 +46,7 @@ HELD_WRITE_1_19_WRITER = "9303a8f8b8a528f572582ba09743b37b9fd0735c"
 RELEASED_1_21_WRITER = "17d994bd3045dae71acda676a4ef4762ed8ecd94"
 RELEASED_1_22_WRITER = "a1e3ff23802b4bc707b0fc8ed4b3171edd132bc4"
 GUARDRAIL_1_20_WRITER = "125efa029b4bfd84238bd2c4fd69c3406f802663"
+HANDOFF_GUARDRAIL_1_25_WRITER = "f56b2330ae3c575edb7f66c8182988ad53360ac8"
 
 LEGACY_CANONICAL_COMPATIBILITY_NOTE = (
     "The release-boundary schema renumbering introduced this reader version without a writer "
@@ -606,6 +607,38 @@ async def produce_nested_approval():
 state = asyncio.run(produce_nested_approval())
 """,
     ),
+    Scenario(
+        "1.25",
+        HANDOFF_GUARDRAIL_1_25_WRITER,
+        "handoff_guardrail_approval_default",
+        """
+import asyncio
+
+from agents import Runner, RunConfig
+from agents.items import ToolApprovalItem
+from agents.testing import ScriptedModel, assistant_message
+
+async def produce_guarded_state():
+    run_agent = Agent(
+        name="compat-agent", model=ScriptedModel([[assistant_message("done")]]),
+    )
+    result = await Runner.run(
+        run_agent, "historical input", context={},
+        run_config=RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True),
+    )
+    saved = result.to_state()
+    def approval(call_id):
+        return ToolApprovalItem(agent=run_agent, raw_item={
+            "type": "shell_call", "call_id": call_id, "status": "completed",
+            "action": {"commands": ["true"]},
+        })
+    saved.approve(approval("default-call"), always_approve=True)
+    saved.reject(approval("exact-call"), rejection_message="Denied exactly")
+    return saved
+
+state = asyncio.run(produce_guarded_state())
+""",
+    ),
 )
 
 
@@ -653,6 +686,7 @@ MINIMAL_SCENARIOS = (
     Scenario("1.20", GUARDRAIL_1_20_WRITER, "minimal", ""),
     Scenario("1.21", RELEASED_1_21_WRITER, "minimal", ""),
     Scenario("1.22", RELEASED_1_22_WRITER, "minimal", ""),
+    Scenario("1.25", HANDOFF_GUARDRAIL_1_25_WRITER, "minimal", ""),
 )
 
 

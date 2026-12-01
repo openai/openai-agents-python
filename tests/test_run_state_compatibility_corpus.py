@@ -23,6 +23,7 @@ from agents.run_state import CURRENT_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS
 from agents.sandbox.entries.mounts.patterns import FuseMountConfig
 from integration_tests._contract_state import (
     _deserialize_common_sandbox_session_state,
+    _expected_historical_state,
     _find_subset_errors,
     _normalized_durable_state,
     _redaction_observables,
@@ -160,6 +161,37 @@ def test_historical_state_comparison_preserves_json_scalar_types() -> None:
         "state.no_active_agent_run changed type from bool to int",
         "state.current_turn changed type from int to float",
     ]
+
+
+@pytest.mark.parametrize("field", ["default_decision", "rejected", "rejection_messages"])
+async def test_historical_approval_comparison_preserves_decisions_and_reasons(field: str) -> None:
+    path = FIXTURE_ROOT / "features" / "v1_25_handoff_guardrail_approval_default.json"
+    historical = json.loads(path.read_text(encoding="utf-8"))
+    expected = _expected_historical_state(historical)
+    state = await RunState.from_json(Agent(name="compat-agent"), historical)
+    canonical = state.to_json()
+    assert canonical["$schemaVersion"] == "1.26"
+    assert canonical["requires_handoff_input_guardrails"] is True
+    decision = canonical["context"]["approvals"]["shell_call"]
+    assert decision["default_decision"] is True
+    assert decision["rejected"] == ["exact-call"]
+    assert decision["rejection_messages"] == {"exact-call": "Denied exactly"}
+    del decision[field]
+
+    assert _find_subset_errors(expected, canonical) == [
+        f"state.context.approvals.shell_call.{field} was dropped"
+    ]
+
+
+async def test_invalid_approval_default_is_absent_from_restore_errors() -> None:
+    sentinel = "RUNSTATE_INVALID_APPROVAL_DEFAULT_42"
+    payload = {
+        "$schemaVersion": "1.26",
+        "context": {"approvals": {"shell_call": {"default_decision": sentinel}}},
+    }
+    with pytest.raises(UserError, match="approval default must be a boolean") as exc_info:
+        await RunState.from_json(Agent(name="compat-agent"), payload)
+    assert sentinel not in _redaction_observables(exc_info.value, [])
 
 
 def test_historical_fixture_corpus_matches_supported_schema_versions() -> None:

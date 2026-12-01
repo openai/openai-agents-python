@@ -6,7 +6,8 @@ Use this reference for changes involving `RunState` serialization, deserializati
 
 `RunState` is the durable SDK pause/resume boundary. Treat the serialized JSON shape as compatibility-sensitive once a schema version has shipped in a release.
 
-- `to_json()` normally emits `CURRENT_SCHEMA_VERSION`. The 1.25 writer makes one exception. It writes 1.22 when neither this run nor any serialized child requires handoff input guardrails. This includes rewrites of older stable states. A protected run and every snapshot containing it must use 1.25 so a 1.22 reader rejects the entire snapshot before it can drop the requirement. Determine this from the SDK states actually serialized. Do not inspect user data or live caches. A later schema bump must default to its new format unless compatibility has been independently established.
+- With `CURRENT_SCHEMA_VERSION` set to `1.26`, `to_json()` writes ordinary snapshots, including those with only per-call decisions, as `1.22`. Use `1.26` if this run requires handoff input guardrails or stores a tool approval default. This includes both allow and deny defaults and older defaults saved again. Each saved child selects its own version. A child that requires `1.26` also requires every ancestor to use `1.26`.
+- Select the version from the serialized SDK fields and saved children. Exclude application data and decisions for agents outside the saved graph. On the next schema bump, write the new version by default until compatibility has been verified.
 - `from_json()` must continue reading every version in `SUPPORTED_SCHEMA_VERSIONS`.
 - Older SDKs intentionally reject newer or unsupported versions rather than attempting forward compatibility.
 - Unreleased schema versions may be renumbered or squashed before release when intermediate snapshots are intentionally unsupported.

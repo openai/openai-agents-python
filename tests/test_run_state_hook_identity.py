@@ -7,10 +7,10 @@ import pytest
 
 from agents import Agent, AgentHooks, RunConfig, Runner, RunState, UserError, handoff
 from agents.decorators import tool
-from agents.run_state import DEFAULT_SCHEMA_VERSION
 from agents.testing import ScriptedModel
 from tests.model_test_helpers import get_exact_output_stream_step
 from tests.test_responses import get_function_tool_call, get_text_message
+from tests.utils.hitl import encode_legacy_approval_default
 
 
 class CountingHooks(AgentHooks[Any]):
@@ -116,7 +116,8 @@ async def test_legacy_hook_identity_restore_requires_unambiguous_names(
     state = first.to_state()
     state.approve(first.interruptions[0], always_approve=True)
     payload = state.to_json()
-    assert payload["$schemaVersion"] == DEFAULT_SCHEMA_VERSION
+    assert payload["$schemaVersion"] == "1.26"
+    encode_legacy_approval_default(payload["context"]["function_tool_approvals"][0]["decision"])
     payload["$schemaVersion"] = version
     root, _, y = build_graph(effects, restoring=True, streamed=False, unique=unique)
     if unique:
@@ -163,6 +164,7 @@ async def test_legacy_single_hook_duplicate_group_preserves_presence_order() -> 
     payload = state.to_json()
     # The legacy writer sorted JSON null before the normalized hook object.
     assert payload["current_agent"] == {"name": "sub", "identity": "sub#2"}
+    encode_legacy_approval_default(payload["context"]["function_tool_approvals"][0]["decision"])
     payload["$schemaVersion"] = "1.18"
     root, x, y = build_graph(effects, restoring=True, streamed=False)
     x.hooks = None
@@ -217,6 +219,7 @@ async def test_legacy_hook_order_is_preserved_when_state_cannot_change_it(
     payload = state.to_json()
     # Both discriminators precede hook instance state in the released writer.
     assert payload["current_agent"] == {"name": "sub", "identity": "sub#2"}
+    encode_legacy_approval_default(payload["context"]["function_tool_approvals"][0]["decision"])
     payload["$schemaVersion"] = "1.18"
     root, _, y = configured(True)
     restored = await RunState.from_json(root, payload)

@@ -700,8 +700,10 @@ async def test_protected_marker_requires_its_schema_before_restore() -> None:
     )
     assert result.final_output == "done"
     payload = result.to_state().to_json()
-    assert payload["$schemaVersion"] == "1.25"
+    assert payload["$schemaVersion"] == "1.26"
     assert payload["requires_handoff_input_guardrails"] is True
+    legacy = await RunState.from_json(agent, {**payload, "$schemaVersion": "1.25"})
+    assert legacy.to_json()["$schemaVersion"] == "1.26"
     for change in (
         {"$schemaVersion": "1.22"},
         {"requires_handoff_input_guardrails": 1},

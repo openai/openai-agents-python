@@ -274,8 +274,8 @@ async def test_cancelled_child_resume_checks_config_after_approved_output(stream
     [
         pytest.param("leaf", None, id="live"),
         pytest.param(None, ("1.22", "1.22", "1.22"), id="plain"),
-        pytest.param("outer", ("1.25", "1.22", "1.22"), id="protected-outer"),
-        pytest.param("leaf", ("1.25", "1.25", "1.25"), id="protected-leaf"),
+        pytest.param("outer", ("1.26", "1.22", "1.22"), id="protected-outer"),
+        pytest.param("leaf", ("1.26", "1.26", "1.26"), id="protected-leaf"),
     ],
 )
 async def test_nested_config_error_reaches_caller_across_agent_tools(

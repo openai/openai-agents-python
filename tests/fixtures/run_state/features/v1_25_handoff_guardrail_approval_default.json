@@ -1,0 +1,210 @@
+{
+  "$schemaVersion": "1.25",
+  "auto_previous_response_id": false,
+  "context": {
+    "approvals": {
+      "shell_call": {
+        "approved": true,
+        "rejected": [
+          "exact-call"
+        ],
+        "rejection_messages": {
+          "exact-call": "Denied exactly"
+        },
+        "sticky_scope": "64386ae0385dedd83af7068659e6232964500468a6a4d9408c9362442357d83d"
+      }
+    },
+    "context": {},
+    "context_meta": {
+      "omitted": false,
+      "original_type": "mapping",
+      "requires_deserializer": false,
+      "serialized_via": "mapping"
+    },
+    "tool_invocations": {
+      "default-call": {
+        "approval_scope": "64386ae0385dedd83af7068659e6232964500468a6a4d9408c9362442357d83d",
+        "completed": false,
+        "executed": false,
+        "fingerprint": "a761f7b5692f50206d4498079d2f158bfb0eec03507b27c0bc33cf8ca5df7bf4",
+        "type": "shell_call"
+      },
+      "exact-call": {
+        "approval_scope": "64386ae0385dedd83af7068659e6232964500468a6a4d9408c9362442357d83d",
+        "completed": false,
+        "executed": false,
+        "fingerprint": "a761f7b5692f50206d4498079d2f158bfb0eec03507b27c0bc33cf8ca5df7bf4",
+        "type": "shell_call"
+      }
+    },
+    "usage": {
+      "input_tokens": 0,
+      "input_tokens_details": [
+        {
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
+          "cached_tokens": 0
+        }
+      ],
+      "output_tokens": 0,
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ],
+      "request_usage_entries": [],
+      "requests": 1,
+      "total_tokens": 0
+    }
+  },
+  "conversation_id": null,
+  "current_agent": {
+    "name": "compat-agent"
+  },
+  "current_step": null,
+  "current_turn": 1,
+  "current_turn_persisted_item_count": 0,
+  "generated_items": [
+    {
+      "agent": {
+        "name": "compat-agent"
+      },
+      "raw_item": {
+        "content": [
+          {
+            "annotations": [],
+            "logprobs": [],
+            "text": "done",
+            "type": "output_text"
+          }
+        ],
+        "id": "scripted-message",
+        "role": "assistant",
+        "status": "completed",
+        "type": "message"
+      },
+      "type": "message_output_item"
+    }
+  ],
+  "generated_prompt_cache_key": null,
+  "generated_session_item_indexes": [
+    0
+  ],
+  "input_guardrail_results": [],
+  "last_model_response": {
+    "output": [
+      {
+        "content": [
+          {
+            "annotations": [],
+            "logprobs": [],
+            "text": "done",
+            "type": "output_text"
+          }
+        ],
+        "id": "scripted-message",
+        "role": "assistant",
+        "status": "completed",
+        "type": "message"
+      }
+    ],
+    "request_id": null,
+    "response_id": "resp-789",
+    "usage": {
+      "input_tokens": 0,
+      "input_tokens_details": [
+        {
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
+          "cached_tokens": 0
+        }
+      ],
+      "output_tokens": 0,
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ],
+      "request_usage_entries": [],
+      "requests": 1,
+      "total_tokens": 0
+    }
+  },
+  "last_processed_response": null,
+  "max_turns": 10,
+  "model_responses": [
+    {
+      "output": [
+        {
+          "content": [
+            {
+              "annotations": [],
+              "logprobs": [],
+              "text": "done",
+              "type": "output_text"
+            }
+          ],
+          "id": "scripted-message",
+          "role": "assistant",
+          "status": "completed",
+          "type": "message"
+        }
+      ],
+      "request_id": null,
+      "response_id": "resp-789",
+      "usage": {
+        "input_tokens": 0,
+        "input_tokens_details": [
+          {
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
+            "cached_tokens": 0
+          }
+        ],
+        "output_tokens": 0,
+        "output_tokens_details": [
+          {
+            "reasoning_tokens": 0
+          }
+        ],
+        "request_usage_entries": [],
+        "requests": 1,
+        "total_tokens": 0
+      }
+    }
+  ],
+  "nested_history_owned_session_item_refs": [],
+  "no_active_agent_run": true,
+  "original_input": "historical input",
+  "output_guardrail_results": [],
+  "pending_input": [],
+  "previous_response_id": null,
+  "reasoning_item_id_policy": null,
+  "requires_handoff_input_guardrails": true,
+  "session_items": [
+    {
+      "agent": {
+        "name": "compat-agent"
+      },
+      "raw_item": {
+        "content": [
+          {
+            "annotations": [],
+            "logprobs": [],
+            "text": "done",
+            "type": "output_text"
+          }
+        ],
+        "id": "scripted-message",
+        "role": "assistant",
+        "status": "completed",
+        "type": "message"
+      },
+      "type": "message_output_item"
+    }
+  ],
+  "tool_input_guardrail_results": [],
+  "tool_output_guardrail_results": [],
+  "tool_use_tracker": {},
+  "trace": null
+}

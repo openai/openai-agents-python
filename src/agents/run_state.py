@@ -245,13 +245,13 @@ def _default_run_state_validation_error(
 # 1. Keep schema versions shipped in releases readable.
 # 2. Unreleased schema versions may be renumbered or squashed before release when their
 #    intermediate snapshots are intentionally unsupported.
-# 3. Write the current schema, except for 1.25 snapshots that 1.22 can represent.
+# 3. Write the current schema, except for 1.26 snapshots that 1.22 can represent.
 # 4. Forward compatibility is intentionally fail-fast (older SDKs reject newer or unsupported
 #    versions).
 # The released 1.0 alpha line already reads 1.23 and 1.24 with different meanings.
-CURRENT_SCHEMA_VERSION = "1.25"
+CURRENT_SCHEMA_VERSION = "1.26"
 # Only this schema bump permits an older write format. Future bumps default to the new schema.
-DEFAULT_SCHEMA_VERSION = "1.22" if CURRENT_SCHEMA_VERSION == "1.25" else CURRENT_SCHEMA_VERSION
+DEFAULT_SCHEMA_VERSION = "1.22" if CURRENT_SCHEMA_VERSION == "1.26" else CURRENT_SCHEMA_VERSION
 _PROGRAMMATIC_TOOL_CALLING_MIN_SCHEMA_VERSION = "1.13"
 _HOSTED_MCP_APPROVALS_MIN_SCHEMA_VERSION = "1.14"
 _CURRENT_RESPONSE_OWNERSHIP_MIN_SCHEMA_VERSION = "1.17"
@@ -312,6 +312,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.21": "Makes duplicate-agent identity independent of mutable hook instance state.",
     "1.22": "Records current-response ownership for approvals propagated from nested agent tools.",
     "1.25": "Requires the handoff input guardrail opt-in again when resuming a protected run.",
+    "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -859,11 +860,11 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
-    Snapshots use schema 1.22 unless this run or a saved nested run requires handoff input
-    guardrails. Those snapshots use 1.25 so older readers reject them before losing the
-    requirement. Upgrade readers before enabling the option for runs they may resume.
-    This reader accepts stable schemas 1.0 through 1.22. Versions 1.23 and 1.24 belong
-    to a separate preview format.
+    Ordinary runs use schema 1.22, including runs with only per-call approval decisions.
+    A run uses 1.26 if it or a saved child requires handoff input guardrails or stores
+    a tool approval default. This includes saving an older default again. Upgrade every
+    reader of those runs before upgrading their writers. This reader also accepts
+    schemas 1.0 through 1.22 and 1.25. Versions 1.23 and 1.24 are preview formats.
 
     A failed Session append after resumed tool work that continues to another model call remains
     pending across serialization.
@@ -1478,13 +1479,11 @@ class RunState(Generic[TContext, TAgent]):
     @staticmethod
     def _serialize_approval_record(record: _ApprovalRecord) -> dict[str, Any]:
         decision: dict[str, Any] = {
-            "approved": record.approved
-            if isinstance(record.approved, bool)
-            else list(record.approved),
-            "rejected": record.rejected
-            if isinstance(record.rejected, bool)
-            else list(record.rejected),
+            "approved": list(record.approved),
+            "rejected": list(record.rejected),
         }
+        if record.default_decision is not None:
+            decision["default_decision"] = record.default_decision
         if record.rejection_messages:
             decision["rejection_messages"] = dict(record.rejection_messages)
         if record.sticky_rejection_message is not None:
@@ -1975,9 +1974,10 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        The writer uses schema 1.22 for ordinary snapshots, including rewrites of older stable
-        state. If this run or any saved nested run requires handoff input guardrails, the writer
-        uses 1.25 so an older reader cannot silently discard that requirement.
+        Ordinary snapshots use schema 1.22. Handoff input guardrails and stored
+        ``always_approve`` or ``always_reject`` decisions require 1.26, including
+        defaults restored from older snapshots. A parent also uses 1.26 if any
+        child in this snapshot requires it.
 
         Args:
             context_serializer: Optional function to serialize non-mapping context values.
@@ -2118,12 +2118,7 @@ class RunState(Generic[TContext, TAgent]):
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
         if self._requires_handoff_input_guardrails:
             result["requires_handoff_input_guardrails"] = True
-        # Each serialized child has already accounted for its own descendants.
-        if self._requires_handoff_input_guardrails or any(
-            child["$schemaVersion"] != DEFAULT_SCHEMA_VERSION
-            for child in _nested_run_states(result)
-        ):
-            result["$schemaVersion"] = CURRENT_SCHEMA_VERSION
+        result["$schemaVersion"] = _schema_version_for_write(result)
         if self._terminal_unrecoverable or self._handoff_guardrails_pending:
             result["terminal_unrecoverable"] = True
         result["trace"] = self._serialize_trace_data(
@@ -2564,23 +2559,7 @@ class RunState(Generic[TContext, TAgent]):
 
             _validate_run_state_json_value(state_json)
 
-            _validate_run_state_schema_version(
-                state_json,
-                validation_error_factory=validation_error_factory,
-            )
-
-            # Validate nested markers before best-effort child restoration can discard an error.
-            for marked in _marked_handoff_states(state_json):
-                version = _validate_run_state_schema_version(
-                    marked, validation_error_factory=validation_error_factory
-                )
-                if (
-                    tuple(int(part) for part in version.split(".")) < (1, 25)
-                    or marked["requires_handoff_input_guardrails"] is not True
-                ):
-                    raise validation_error_factory(
-                        "Run state handoff input guardrail marker is invalid", UserError
-                    )
+            _validate_saved_run_state_versions(state_json, validation_error_factory)
             from .sandbox._mount_security import sanitize_run_state_sandbox_mount_authority
 
             if "sandbox" in state_json:
@@ -4264,12 +4243,17 @@ def _deserialize_tool_output_guardrail_results(
 
 
 def _marked_handoff_states(data: object) -> Iterator[Mapping[str, Any]]:
+    for saved in _saved_run_states(data):
+        if "requires_handoff_input_guardrails" in saved:
+            yield saved
+
+
+def _saved_run_states(data: object) -> Iterator[Mapping[str, Any]]:
     if not isinstance(data, Mapping):
         return
-    if "requires_handoff_input_guardrails" in data:
-        yield data
+    yield data
     for child in _nested_run_states(data):
-        yield from _marked_handoff_states(child)
+        yield from _saved_run_states(child)
 
 
 def _nested_run_states(data: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
@@ -4280,6 +4264,67 @@ def _nested_run_states(data: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
                 child = entry.get("agent_run_state")
                 if isinstance(child, Mapping):
                     yield child
+
+
+def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
+    context = data.get("context")
+    if not isinstance(context, Mapping):
+        return
+    approvals = context.get("approvals")
+    if isinstance(approvals, Mapping):
+        for record in approvals.values():
+            if isinstance(record, Mapping) and "default_decision" in record:
+                yield record["default_decision"]
+    for key in ("hosted_mcp_approvals", "function_tool_approvals"):
+        entries = context.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            decision = entry.get("decision") if isinstance(entry, Mapping) else None
+            if isinstance(decision, Mapping) and "default_decision" in decision:
+                yield decision["default_decision"]
+
+
+def _schema_version_for_write(data: Mapping[str, Any]) -> str:
+    # Each serialized child has already accounted for its own descendants.
+    if (
+        data.get("requires_handoff_input_guardrails") is True
+        or any(isinstance(default, bool) for default in _approval_defaults(data))
+        or any(
+            child["$schemaVersion"] != DEFAULT_SCHEMA_VERSION for child in _nested_run_states(data)
+        )
+    ):
+        return CURRENT_SCHEMA_VERSION
+    return DEFAULT_SCHEMA_VERSION
+
+
+def _validate_saved_run_state_versions(
+    state_json: Mapping[str, Any], validation_error_factory: RunStateValidationErrorFactory
+) -> None:
+    # Check these fields before best-effort child restoration, outside the redacted error frame.
+    for saved in _saved_run_states(state_json):
+        has_guardrail_marker = "requires_handoff_input_guardrails" in saved
+        defaults = list(_approval_defaults(saved))
+        if saved is not state_json and not has_guardrail_marker and not defaults:
+            continue
+        version = _validate_run_state_schema_version(
+            saved, validation_error_factory=validation_error_factory
+        )
+        schema = tuple(int(part) for part in version.split("."))
+        if has_guardrail_marker and (
+            schema < (1, 25) or saved["requires_handoff_input_guardrails"] is not True
+        ):
+            raise validation_error_factory(
+                "Run state handoff input guardrail marker is invalid", UserError
+            )
+        if defaults and schema < (1, 26):
+            raise validation_error_factory(
+                "Run state approval default requires schema 1.26 or later.", UserError
+            )
+        if any(not isinstance(default, bool) for default in defaults):
+            raise validation_error_factory(
+                "Run state approval default must be a boolean.", UserError
+            )
 
 
 def _validate_run_state_schema_version(
@@ -5730,6 +5775,8 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         "Run state JSON must be an object",
         "Run state is missing schema version",
         "Run state handoff input guardrail marker is invalid",
+        "Run state approval default requires schema 1.26 or later.",
+        "Run state approval default must be a boolean.",
         "Cannot restore a protected nested agent tool. Provide the matching "
         "tool on the parent when loading the state, or retry the original in-memory state.",
         "Run state schema version has an invalid type",

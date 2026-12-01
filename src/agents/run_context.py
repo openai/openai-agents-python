@@ -157,19 +157,40 @@ class _ToolInvocationRecord:
     completed: bool = False
 
 
+def _normalize_approval_record(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Convert older boolean defaults while preserving the remaining per-call decisions."""
+    approved = value.get("approved")
+    rejected = value.get("rejected")
+    if not isinstance(approved, bool) and not isinstance(rejected, bool):
+        return value
+    record = dict(value)
+    if isinstance(approved, bool):
+        record["approved"] = []
+    if isinstance(rejected, bool):
+        record["rejected"] = []
+    if approved is True:
+        record["default_decision"] = True
+    elif rejected is True:
+        record["default_decision"] = False
+    return record
+
+
 @dataclass(eq=False)
 class _ApprovalRecord:
-    """Tracks approval/rejection state for a tool.
+    """Exact call decisions and an optional default for undecided calls."""
 
-    ``approved`` and ``rejected`` are either booleans (permanent allow/deny)
-    or lists of call IDs when approval is scoped to specific tool calls.
-    """
-
-    approved: bool | list[str] = field(default_factory=list)
-    rejected: bool | list[str] = field(default_factory=list)
+    approved: list[str] = field(default_factory=list)
+    rejected: list[str] = field(default_factory=list)
     rejection_messages: dict[str, str] = field(default_factory=dict)
     sticky_rejection_message: str | None = None
     sticky_scope: str | None = None
+    default_decision: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_legacy_default(cls, value: Any) -> Any:
+        # Context converters also restore these records outside RunState.
+        return _normalize_approval_record(value) if isinstance(value, Mapping) else value
 
 
 @dataclass(eq=False)
@@ -473,11 +494,18 @@ class RunContextWrapper(Generic[TContext]):
                 # Old snapshots have no trustworthy owner for a sticky function grant.
                 # Retain only actual per-call decisions; never infer an owner on first use.
                 legacy = copy.copy(legacy)
-                legacy.approved = legacy.approved if isinstance(legacy.approved, list) else []
-                legacy.rejected = legacy.rejected if isinstance(legacy.rejected, list) else []
+                legacy.default_decision = None
                 legacy.sticky_scope = None
                 legacy.sticky_rejection_message = None
             records.append(legacy)
+            # A pre-1.18 function decision can be in the legacy record while
+            # a newly selected default belongs to the scoped record.
+            if call_id is not None and len(records) > 1:
+                records.sort(
+                    key=lambda record: (
+                        self._get_per_call_approval_status_for_record(record, call_id) is None
+                    )
+                )
         return tuple(records)
 
     def _get_or_create_approval_entry(
@@ -497,7 +525,6 @@ class RunContextWrapper(Generic[TContext]):
                 or any(
                     invocation.approval_scope != approval_scope
                     for decisions in (approval_entry.approved, approval_entry.rejected)
-                    if isinstance(decisions, list)
                     for call_id in decisions
                     if (invocation := self._tool_invocations.get(call_id)) is not None
                 )
@@ -545,8 +572,7 @@ class RunContextWrapper(Generic[TContext]):
             approval_item=approval_item,
         )
         has_per_call_decision = any(
-            (isinstance(record.approved, list) and call_id in record.approved)
-            or (isinstance(record.rejected, list) and call_id in record.rejected)
+            self._get_per_call_approval_status_for_record(record, call_id) is not None
             for record in self._approvals.values()
         )
         if not has_per_call_decision and not sticky_approval_keys:
@@ -726,7 +752,7 @@ class RunContextWrapper(Generic[TContext]):
                 record = self._approvals.get(candidate_key)
                 if (
                     record is not None
-                    and (isinstance(record.approved, bool) or isinstance(record.rejected, bool))
+                    and record.default_decision is not None
                     and record.sticky_scope == approval_scope
                 ):
                     matching_keys.add(candidate_key)
@@ -791,9 +817,7 @@ class RunContextWrapper(Generic[TContext]):
             _, approval_scope = scope_identity
             for approval_key in approval_keys:
                 record = self._approvals.get(approval_key)
-                if record is not None and (
-                    isinstance(record.approved, bool) or isinstance(record.rejected, bool)
-                ):
+                if record is not None and record.default_decision is not None:
                     record.sticky_scope = record.sticky_scope or approval_scope
         call_id = self._resolve_call_id(approval_item)
         if call_id is None:
@@ -812,8 +836,8 @@ class RunContextWrapper(Generic[TContext]):
             if record is None:
                 continue
             has_per_call_decision = (
-                isinstance(record.approved, list) and call_id in record.approved
-            ) or (isinstance(record.rejected, list) and call_id in record.rejected)
+                self._get_per_call_approval_status_for_record(record, call_id) is not None
+            )
             has_sticky_decision = (
                 record.sticky_scope == approval_scope
                 and self._get_approval_status_for_record(record, call_id) is not None
@@ -858,8 +882,7 @@ class RunContextWrapper(Generic[TContext]):
             approval_item=approval_item,
         )
         has_per_call_decision = any(
-            (isinstance(record.approved, list) and call_id in record.approved)
-            or (isinstance(record.rejected, list) and call_id in record.rejected)
+            self._get_per_call_approval_status_for_record(record, call_id) is not None
             for record in self._approvals.values()
         )
         if sticky_keys or has_per_call_decision:
@@ -918,8 +941,9 @@ class RunContextWrapper(Generic[TContext]):
                 return record
         return None
 
-    @staticmethod
+    @classmethod
     def _get_approval_status_for_record(
+        cls,
         approval_entry: _ApprovalRecord | None,
         call_id: str,
     ) -> bool | None:
@@ -927,31 +951,8 @@ class RunContextWrapper(Generic[TContext]):
         if approval_entry is None:
             return None
 
-        approved_ids = (
-            set(approval_entry.approved) if isinstance(approval_entry.approved, list) else set()
-        )
-        rejected_ids = (
-            set(approval_entry.rejected) if isinstance(approval_entry.rejected, list) else set()
-        )
-
-        if call_id in approved_ids:
-            return True
-        if call_id in rejected_ids:
-            return False
-
-        # Exact call decisions override sticky defaults for the same approval key.
-        if approval_entry.approved is True and approval_entry.rejected is True:
-            # Approval takes precedence when sticky decisions conflict.
-            return True
-
-        if approval_entry.approved is True:
-            return True
-
-        if approval_entry.rejected is True:
-            return False
-
-        # Per-call approvals are scoped to the exact call ID, so other calls require a new decision.
-        return None
+        exact = cls._get_per_call_approval_status_for_record(approval_entry, call_id)
+        return exact if exact is not None else approval_entry.default_decision
 
     def _get_per_call_approval_status_for_key(
         self,
@@ -970,34 +971,24 @@ class RunContextWrapper(Generic[TContext]):
         """Return only an exact-call decision from an approval record."""
         if approval_entry is None:
             return None
-        if isinstance(approval_entry.approved, list) and call_id in approval_entry.approved:
+        if call_id in approval_entry.approved:
             return True
-        if isinstance(approval_entry.rejected, list) and call_id in approval_entry.rejected:
+        if call_id in approval_entry.rejected:
             return False
         return None
 
     @staticmethod
-    def _clear_rejection_message(record: _ApprovalRecord, call_id: str | None) -> None:
-        if call_id is None:
-            return
-        record.rejection_messages.pop(call_id, None)
-
-    @staticmethod
     def _get_rejection_message_for_key(record: _ApprovalRecord, call_id: str) -> str | None:
-        if isinstance(record.approved, list) and call_id in record.approved:
+        if call_id in record.approved:
             return None
-        if record.rejected is True:
-            if call_id in record.rejection_messages:
-                return record.rejection_messages[call_id]
-            return record.sticky_rejection_message
-        if isinstance(record.rejected, list) and call_id in record.rejected:
+        if call_id in record.rejected:
             return record.rejection_messages.get(call_id)
+        if record.default_decision is False:
+            return record.rejection_messages.get(call_id, record.sticky_rejection_message)
         return None
 
     @staticmethod
-    def _restore_approval_value(value: Any) -> bool | list[str]:
-        if isinstance(value, bool):
-            return value
+    def _restore_approval_ids(value: Any) -> list[str]:
         if isinstance(value, list):
             return [item for item in value if isinstance(item, str)]
         return []
@@ -1028,32 +1019,16 @@ class RunContextWrapper(Generic[TContext]):
 
         request_id = hosted_request.request_id
         hosted_identity = hosted_request.approval_identity
-        if hosted_identity is not None:
-            current_record = self._approvals.get(hosted_identity)
-            current_status = self._get_approval_status_for_record(current_record, request_id)
-            if current_status is not None:
-                return current_record, request_id, False
-        else:
-            current_record = self._approvals.get(("hosted_mcp_call", request_id))
-            current_status = self._get_per_call_approval_status_for_record(
-                current_record,
-                request_id,
-            )
-            if current_status is not None:
-                return current_record, request_id, True
-
-        if not allow_legacy_exact:
-            return None, request_id, True
-
-        legacy_key = self._resolve_hosted_mcp_tool_name(approval_item, hosted_request)
-        if legacy_key is None:
-            return None, request_id, True
-
-        legacy_record = self._approvals.get(legacy_key)
-        legacy_status = self._get_per_call_approval_status_for_record(legacy_record, request_id)
-        if legacy_status is None:
-            return None, request_id, True
-        return legacy_record, request_id, True
+        current = self._approvals.get(hosted_identity or ("hosted_mcp_call", request_id))
+        if (
+            allow_legacy_exact
+            and self._get_per_call_approval_status_for_record(current, request_id) is None
+        ):
+            legacy_key = self._resolve_hosted_mcp_tool_name(approval_item, hosted_request)
+            legacy = self._approvals.get(legacy_key) if legacy_key is not None else None
+            if self._get_per_call_approval_status_for_record(legacy, request_id) is not None:
+                return legacy, request_id, True
+        return current, request_id, hosted_identity is None
 
     def _resolve_hosted_mcp_approval_decision(
         self,
@@ -1281,14 +1256,14 @@ class RunContextWrapper(Generic[TContext]):
         else:
             approval_keys = self._resolve_approval_keys(approval_item) or ("unknown_tool",)
             exact_approval_key = self._resolve_approval_key(approval_item)
-            decision_keys = (exact_approval_key,) if always or call_id is None else approval_keys
+            decision_keys = (exact_approval_key,) if call_id is None else approval_keys
             approval_entries = tuple(
                 (
                     self._get_or_create_approval_entry(
                         self._function_approval_key(approval_key, approval_item) or approval_key,
                         approval_scope=scope_identity[1] if scope_identity is not None else None,
                     ),
-                    always,
+                    always and approval_key == exact_approval_key,
                 )
                 for approval_key in decision_keys
             )
@@ -1298,52 +1273,22 @@ class RunContextWrapper(Generic[TContext]):
                 approval_entry.sticky_scope = (
                     scope_identity[1] if scope_identity is not None else None
                 )
-                approval_entry.approved = approve
-                if not approve:
-                    approval_entry.rejected = True
-                    if rejection_message is not None and call_id is not None:
-                        approval_entry.rejection_messages[call_id] = rejection_message
-                    elif call_id is not None:
-                        self._clear_rejection_message(approval_entry, call_id)
-                    approval_entry.sticky_rejection_message = rejection_message
-                else:
-                    if (
-                        invocation is not None
-                        and invocation[0] == "function_call"
-                        and isinstance(approval_entry.rejected, list)
-                    ):
-                        # A new default only overrides the exact denial for this call.
-                        approval_entry.rejected = [
-                            key for key in approval_entry.rejected if key != call_id
-                        ]
-                        self._clear_rejection_message(approval_entry, call_id)
-                    else:
-                        approval_entry.rejected = []
-                        approval_entry.rejection_messages.clear()
-                    approval_entry.sticky_rejection_message = None
+                approval_entry.default_decision = approve
+                approval_entry.sticky_rejection_message = rejection_message
+            if call_id is None:
                 continue
 
+            # A persistent decision also decides this call, even if the default changes later.
             opposite = approval_entry.rejected if approve else approval_entry.approved
-            if isinstance(opposite, list) and call_id in opposite:
+            if call_id in opposite:
                 opposite.remove(call_id)
-
             target = approval_entry.approved if approve else approval_entry.rejected
-            if target is not True:
-                if not isinstance(target, list):
-                    target = []
-                    if approve:
-                        approval_entry.approved = target
-                    else:
-                        approval_entry.rejected = target
-                if call_id not in target:
-                    target.append(call_id)
-            if approve:
-                self._clear_rejection_message(approval_entry, call_id)
-            elif call_id is not None:
-                if rejection_message is not None:
-                    approval_entry.rejection_messages[call_id] = rejection_message
-                else:
-                    self._clear_rejection_message(approval_entry, call_id)
+            if call_id not in target:
+                target.append(call_id)
+            if rejection_message is not None:
+                approval_entry.rejection_messages[call_id] = rejection_message
+            else:
+                approval_entry.rejection_messages.pop(call_id, None)
 
         if invocation is not None:
             assert call_id is not None
@@ -1525,10 +1470,7 @@ class RunContextWrapper(Generic[TContext]):
                 break
         if status is None or matched_record is None or selected_invocation is None:
             return status
-        is_sticky = isinstance(matched_record.approved, bool) or isinstance(
-            matched_record.rejected, bool
-        )
-        if is_sticky:
+        if matched_record.default_decision is not None:
             if (
                 matched_record.sticky_scope is None
                 and self._allow_legacy_approval_binding_reconstruction
@@ -1600,8 +1542,12 @@ class RunContextWrapper(Generic[TContext]):
     @classmethod
     def _restore_approval_record(cls, record_dict: Mapping[str, Any]) -> _ApprovalRecord:
         record = _ApprovalRecord()
-        record.approved = cls._restore_approval_value(record_dict.get("approved", []))
-        record.rejected = cls._restore_approval_value(record_dict.get("rejected", []))
+        record_dict = _normalize_approval_record(record_dict)
+        record.approved = cls._restore_approval_ids(record_dict.get("approved"))
+        record.rejected = cls._restore_approval_ids(record_dict.get("rejected"))
+        default = record_dict.get("default_decision")
+        if isinstance(default, bool):
+            record.default_decision = default
         rejection_messages = record_dict.get("rejection_messages", {})
         if isinstance(rejection_messages, dict):
             record.rejection_messages = {
@@ -1662,8 +1608,6 @@ class RunContextWrapper(Generic[TContext]):
         """Require reapproval for restored per-call decisions without a ledger binding."""
         for record in self._approvals.values():
             for decision in (record.approved, record.rejected):
-                if not isinstance(decision, list):
-                    continue
                 self._restored_unbound_approval_call_ids.update(
                     call_id for call_id in decision if call_id not in self._tool_invocations
                 )

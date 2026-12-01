@@ -908,7 +908,7 @@ class Agent(AgentBase, Generic[TContext]):
                                     nested_decision_context,
                                     decision_item,
                                     always_approve=bool(
-                                        approval_record and approval_record.approved is True
+                                        approval_record and approval_record.default_decision is True
                                     ),
                                 )
                             else:
@@ -916,7 +916,8 @@ class Agent(AgentBase, Generic[TContext]):
                                     nested_decision_context,
                                     decision_item,
                                     always_reject=bool(
-                                        approval_record and approval_record.rejected is True
+                                        approval_record
+                                        and approval_record.default_decision is False
                                     ),
                                     rejection_message=context.get_rejection_message(
                                         decision_item.tool_name or "",

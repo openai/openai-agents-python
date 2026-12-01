@@ -145,10 +145,7 @@ async def test_agent_as_tool_tool_context_decision_survives_parent_checkpoint(
     assert resumed.final_output == ("Finished" if via_middle else expected_worker_output)
 
 
-@pytest.mark.asyncio
-async def test_tool_context_distinguishes_sibling_agent_approvals_after_first_decision() -> None:
-    executed: list[str] = []
-
+def _sibling_approval_agents(executed: list[str]) -> tuple[Agent[Any], FunctionTool]:
     @function_tool(needs_approval=True)
     def confirm(ctx: ToolContext) -> str:
         assert ctx.agent is not None
@@ -184,6 +181,13 @@ async def test_tool_context_distinguishes_sibling_agent_approvals_after_first_de
         tools=[delegate],
         tool_use_behavior="stop_on_first_tool",
     )
+    return parent, delegate
+
+
+@pytest.mark.asyncio
+async def test_tool_context_distinguishes_sibling_agent_approvals_after_first_decision() -> None:
+    executed: list[str] = []
+    parent, delegate = _sibling_approval_agents(executed)
     hooks = _CaptureDelegationContext(delegate)
     paused = await Runner.run(parent, "go", hooks=hooks)
     items = {item.agent.name: item for item in paused.interruptions}
@@ -192,6 +196,36 @@ async def test_tool_context_distinguishes_sibling_agent_approvals_after_first_de
     hooks.context.approve_tool(items["alice"])
     hooks.context.reject_tool(items["bob"])
     resumed = await Runner.run(parent, paused.to_state())
+    assert resumed.interruptions == []
+    assert executed == ["alice"]
+
+
+@pytest.mark.asyncio
+async def test_nested_approval_default_upgrades_only_its_checkpoint_and_ancestors() -> None:
+    executed: list[str] = []
+    parent, _ = _sibling_approval_agents(executed)
+    paused = await Runner.run(parent, "go")
+    state = paused.to_state()
+    items = {item.agent.name: item for item in state.get_interruptions()}
+    state.approve(items["alice"])
+    state.reject(items["bob"], always_reject=True)
+
+    saved = json.loads(state.to_string())
+    group = saved["last_processed_response"]["functions"][0]["agent_run_state"]
+    alice, bob = [
+        entry["agent_run_state"] for entry in group["last_processed_response"]["functions"]
+    ]
+    assert saved["$schemaVersion"] == group["$schemaVersion"] == "1.26"
+    assert alice["$schemaVersion"] == "1.22"
+    assert bob["$schemaVersion"] == "1.26"
+
+    bob["$schemaVersion"] = "1.25"
+    with pytest.raises(UserError, match="approval default requires schema 1.26 or later"):
+        await RunState.from_json(parent, saved)
+    assert executed == []
+    bob["$schemaVersion"] = "1.26"
+    restored = await RunState.from_json(parent, saved)
+    resumed = await Runner.run(parent, restored)
     assert resumed.interruptions == []
     assert executed == ["alice"]
 
@@ -2265,8 +2299,7 @@ async def test_agent_as_tool_deferred_legacy_nested_approval_requires_fresh_deci
             self.final_output = "approved"
 
     tool_context._approvals["get_weather.get_weather"] = _ApprovalRecord(
-        approved=True,
-        rejected=[],
+        default_decision=True,
     )
     tool_context._allow_legacy_approval_binding_reconstruction = True
     resume_state = make_state_with_interruptions(agent, [approval_item])
