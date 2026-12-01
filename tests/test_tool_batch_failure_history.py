@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 from contextlib import asynccontextmanager
 from typing import Any, cast
 
@@ -46,6 +47,26 @@ from agents.exceptions import BaseExceptionGroup
 from agents.testing import ScriptedModel, assistant_message, function_call
 
 from .model_test_helpers import get_exact_output_stream_step
+
+
+def _task_cancel_args(reason: str) -> tuple[str, ...]:
+    # Python 3.10 drops the message when a cancelled task exposes its result.
+    return (reason,) if sys.version_info >= (3, 11) else ()
+
+
+async def _assert_task_cancelled(task: asyncio.Task[Any], reason: str) -> None:
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await asyncio.wait_for(task, 5)
+    assert caught.value.args == _task_cancel_args(reason)
+
+
+async def _run_checking_cancellation(agent, session, hooks, expected_args):
+    try:
+        await Runner.run(agent, "go", session=session, hooks=hooks)
+    except asyncio.CancelledError as exc:
+        # Check the direct caller's exception before it crosses the task boundary.
+        assert exc.args == expected_args
+        raise
 
 
 def _shape(items: list[Any]) -> list[str]:
@@ -297,8 +318,7 @@ async def test_cancelled_batch_replays_only_checked_pairs_in_model_order(tmp_pat
                 await asyncio.wait_for(task, 0)
         else:
             task.cancel("caller")
-            with pytest.raises(asyncio.CancelledError, match="caller"):
-                await asyncio.wait_for(task, 5)
+            await _assert_task_cancelled(task, "caller")
         if stream is not None:
             assert stream.run_loop_task is not None
             await asyncio.wait_for(asyncio.gather(stream.run_loop_task, return_exceptions=True), 5)
@@ -361,8 +381,7 @@ async def _cancel_run_on_exit(agent, session, hooks, streaming):
             await asyncio.wait_for(task, 5)
         else:
             task.cancel("caller")
-            with pytest.raises(asyncio.CancelledError, match="caller"):
-                await asyncio.wait_for(task, 5)
+            await _assert_task_cancelled(task, "caller")
     finally:
         if not task.done():
             if stream is not None:
@@ -675,21 +694,20 @@ async def test_cancel_from_tool_cleanup_preserves_caller_outcome(batch):
         tool_use_behavior="stop_on_first_tool" if batch == "terminal_guarded" else "run_llm_again",
     )
     session = SQLiteSession("cancel-cleanup")
-    task = asyncio.create_task(Runner.run(agent, "go", session=session, hooks=Hooks()))
+    no_pair = batch in ("lone", "terminal_guarded", "changed_args", "changed_id")
+    expected_args = _task_cancel_args("second") if no_pair else ("caller",)
+    task = asyncio.create_task(_run_checking_cancellation(agent, session, Hooks(), expected_args))
     try:
         await asyncio.wait_for(blocked.wait(), 5)
         task.cancel("caller")
-        with pytest.raises(asyncio.CancelledError) as caught:
-            await asyncio.wait_for(task, 5)
+        await _assert_task_cancelled(task, "second" if no_pair else "caller")
         assert second_cancel.is_set()
         if batch == "changed_args":
             assert "other" in seen
-        if batch in ("lone", "terminal_guarded", "changed_args", "changed_id"):
+        if no_pair:
             # Without a recoverable pair, a second cancellation keeps its existing behavior.
-            assert caught.value.args == ("second",)
             assert _shape(await session.get_items()) == ["user"]
         else:
-            assert caught.value.args == ("caller",)
             assert _shape(await session.get_items()) == [
                 "user",
                 "function_call:a",
@@ -954,7 +972,7 @@ async def test_cancelled_batch_settles_one_session_write(mode, save):
         stream = Runner.run_streamed(agent, "go", session=session, hooks=Hooks())
         task = asyncio.create_task(drain())
     else:
-        task = asyncio.create_task(Runner.run(agent, "go", session=session, hooks=Hooks()))
+        task = asyncio.create_task(_run_checking_cancellation(agent, session, Hooks(), ("caller",)))
     try:
         await asyncio.wait_for(checked.wait(), 5)
         if mode == "stream":
@@ -965,8 +983,7 @@ async def test_cancelled_batch_settles_one_session_write(mode, save):
         await asyncio.wait_for(saving.wait(), 5)
         if mode == "consumer":
             # A cancelled queue consumer can return before the producer finishes saving.
-            with pytest.raises(asyncio.CancelledError, match="caller"):
-                await asyncio.wait_for(task, 5)
+            await _assert_task_cancelled(task, "caller")
         else:
             assert not task.done()
         assert _shape(await session.get_items()) == ["user"]
@@ -983,8 +1000,7 @@ async def test_cancelled_batch_settles_one_session_write(mode, save):
             with pytest.raises(BaseExceptionGroup, match="session"):
                 await asyncio.wait_for(task, 5)
         else:
-            with pytest.raises(asyncio.CancelledError, match="caller"):
-                await asyncio.wait_for(task, 5)
+            await _assert_task_cancelled(task, "caller")
         pair = ["function_call:a", "function_call_output:a"]
         assert attempts == [pair]
         assert _shape(await session.get_items()) == (
@@ -1128,8 +1144,7 @@ async def test_cancelled_batch_cannot_reverse_an_input_rejection(tmp_path, strea
             await asyncio.wait_for(task, 5)
         else:
             task = asyncio.create_task(Runner.run(agent, "go", session=session, hooks=Hooks()))
-            with pytest.raises(asyncio.CancelledError, match="caller"):
-                await asyncio.wait_for(task, 5)
+            await _assert_task_cancelled(task, "caller")
         assert rejected.is_set()
         session.close()
         session = SQLiteSession("cancel", db)
@@ -1192,8 +1207,7 @@ async def test_cancelled_batch_respects_agent_guardrails(gate):
         if gate == "nonterminal":
             # Let X return in the same loop iteration as the parent's cancellation request.
             release.set()
-        with pytest.raises(asyncio.CancelledError, match="caller"):
-            await asyncio.wait_for(task, 5)
+        await _assert_task_cancelled(task, "caller")
         expected = ["function_call:a", "function_call_output:a"] if gate == "nonterminal" else []
         assert _shape(await session.get_items()) == ["user", *expected]
     finally:
