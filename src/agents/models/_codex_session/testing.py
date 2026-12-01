@@ -85,7 +85,7 @@ class MockModel:
         self._sequence += 1
 
     def assert_finished(self) -> None:
-        if self._child:
+        if self._child is not None:
             self._child.assert_finished()
         if self._errors:
             raise AssertionError("; ".join(self._errors))
