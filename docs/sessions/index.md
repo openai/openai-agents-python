@@ -107,7 +107,7 @@ def trim_user_messages(history, new_input):
     return history[-2:] + new_input
 ```
 
-With `RunConfig(session_input_callback=trim_user_messages)`, sending `"lighting"`, `"sound"`, and `" lighting "` on successive turns saves all three user messages as `"lighting"`, `"sound"`, and `"lighting"`.
+The SDK saves the trimmed message as part of the new turn even if it matches an earlier message.
 
 If you need a later final pass immediately before the model call, use [`call_model_input_filter`][agents.run.RunConfig.call_model_input_filter] from the [running agents guide](../running_agents.md).
 
