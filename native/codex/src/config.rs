@@ -277,17 +277,25 @@ fn bind_policy(config: &mut Config, controller: &NetworkPolicyController) {
     config.application_network_policy = controller.policy();
 }
 
-fn apply_shell_environment_defaults(config: &mut Config) {
-    let configured = config.config_layer_stack.layers_high_to_low().any(|layer| {
-        layer
-            .config
-            .get("shell_environment_policy")
-            .and_then(|value| value.get("inherit"))
-            .is_some()
-    });
-    if !configured {
+fn apply_sdk_defaults(config: &mut Config) -> Result<()> {
+    let configured = |section: &str, key: &str| {
+        config.config_layer_stack.layers_high_to_low().any(|layer| {
+            layer
+                .config
+                .get(section)
+                .and_then(|value| value.get(key))
+                .is_some()
+        })
+    };
+    if !configured("shell_environment_policy", "inherit") {
         config.permissions.shell_environment_policy.inherit = ShellEnvironmentPolicyInherit::Core;
     }
+    // Preserve the SDK's image detail behavior unless the caller or managed policy opts in.
+    let budget = Feature::UnifiedImageBudget;
+    if !configured("features", budget.key()) {
+        config.features.disable(budget).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 async fn read_config(builder: ConfigBuilder) -> Result<Config> {
@@ -296,7 +304,7 @@ async fn read_config(builder: ConfigBuilder) -> Result<Config> {
         .config_layer_stack
         .ensure_config_server_applied()
         .map_err(|error| error.to_string())?;
-    apply_shell_environment_defaults(&mut config);
+    apply_sdk_defaults(&mut config)?;
     Ok(config)
 }
 
@@ -1794,6 +1802,21 @@ mod tests {
                 resolve_remote_cwd(fs, &mut request, parts(&invalid))
                     .await
                     .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_image_budget_takes_precedence_over_sdk_default() {
+        for required in [false, true] {
+            let requirements = format!("[features]\nunified_image_budget = {required}\n");
+            let (root, _) = fixture_config(&requirements, &[]).await;
+            let config = read_config(fixture_builder(root.path(), &[]))
+                .await
+                .unwrap();
+            assert_eq!(
+                config.features.enabled(Feature::UnifiedImageBudget),
+                required
             );
         }
     }
