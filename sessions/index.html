@@ -5863,10 +5863,15 @@
 <p>When session memory is enabled:</p>
 <ol>
 <li><strong>Before each run</strong>: The runner automatically retrieves the conversation history for the session and prepends it to the input items.</li>
-<li><strong>After each run</strong>: All new items generated during the run (user input, assistant responses, tool calls, etc.) are automatically stored in the session.</li>
-<li><strong>Context preservation</strong>: Each subsequent run with the same session includes the full conversation history, allowing the agent to maintain context.</li>
+<li><strong>Saving new items</strong>: The runner automatically saves user input, assistant responses, tool calls, and tool outputs to the session.</li>
+<li><strong>Context preservation</strong>: By default, the next run with the same session includes the saved history.</li>
 </ol>
 <p>This eliminates the need to manually call <code>.to_input_list()</code> and manage conversation state between runs.</p>
+<div class="admonition warning">
+<p class="admonition-title">Missing tool results after cancellation</p>
+<p>If cancellation or a timeout stops a run while tools are executing, the next run with the same session may be missing a tool call and its output. This can happen even if the tool finished while another tool was still running.</p>
+<p>For example, check the payment service before retrying a refund. If the service supports idempotency keys, reuse the original key for that refund. A new tool call ID does not identify the original refund. If the service cannot prevent duplicates and you cannot rule out a completed or pending refund, stop for <a href="../human_in_the_loop/#recovering-after-a-crash">manual reconciliation</a>.</p>
+</div>
 <h2 id="control-how-history-and-new-input-merge">Control how history and new input merge</h2>
 <p>When you pass a session, the runner normally prepares model input as:</p>
 <ol>
