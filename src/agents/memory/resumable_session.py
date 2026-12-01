@@ -11,6 +11,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr as _PrivateAttr,
     TypeAdapter,
     ValidationError,
     field_validator,
@@ -25,6 +26,7 @@ from ..exceptions import (
     _mark_error_data_redacted,
 )
 from ..items import TResponseInputItem
+from ..models._codex_state import CodexThreadState as _CodexThreadState
 from .session import await_session_mutation
 
 if TYPE_CHECKING:
@@ -118,6 +120,8 @@ class _Checkpoint(BaseModel):
     history: list[Any]
     run_state: str | None
 
+    _thread_state: _CodexThreadState | None = _PrivateAttr(default=None)
+
     @field_validator("history")
     @classmethod
     def validate_history(cls, value: list[Any]) -> list[Any]:
@@ -152,7 +156,12 @@ def _parse_checkpoint(value: str) -> _Checkpoint:
     reason: ResumableSessionErrorReason = "malformed"
     checkpoint = None
     try:
-        checkpoint = _Checkpoint.model_validate_json(value)
+        parsed = _Checkpoint.model_validate_json(value)
+        nonce, marker, saved = parsed.revision.partition(":codex:")
+        if marker and len(nonce) == 32 and all(c in "0123456789abcdef" for c in nonce):
+            parsed = parsed.model_copy(update={"revision": nonce})
+            parsed._thread_state = _CodexThreadState.model_validate_json(saved)
+        checkpoint = parsed
     except ValidationError as error:
         if any(
             (item["loc"] == ("version",) and item["type"] == "literal_error")
@@ -362,7 +371,11 @@ class ResumableSession:
         await self._replace(active, expected=self._serialized)
 
     async def _save_checkpoint(
-        self, history: list[TResponseInputItem], state: RunState[Any, Any] | None
+        self,
+        history: list[TResponseInputItem],
+        state: RunState[Any, Any] | None,
+        *,
+        thread_state: _CodexThreadState | None = None,
     ) -> _ResumableSessionBinding:
         if self._checkpoint.status != "active":
             raise ResumableSessionError("conflict")
@@ -375,6 +388,7 @@ class ResumableSession:
                 history=copy.deepcopy(history),
                 run_state=state.to_string() if state is not None else None,
             )
+            checkpoint._thread_state = thread_state
         except Exception:
             pass
         if checkpoint is None:
@@ -389,7 +403,15 @@ class ResumableSession:
             raise error
         value = None
         try:
-            value = json.dumps(checkpoint.model_dump(), allow_nan=False, separators=(",", ":"))
+            record = checkpoint.model_dump()
+            saved = checkpoint._thread_state
+            if saved is not None:
+                if current_redactor() is None and saved.matches_sdk(checkpoint.history):
+                    # Old readers compare the complete wire string, then replay the SDK items.
+                    record["revision"] += ":codex:" + saved.model_dump_json()
+                else:
+                    checkpoint._thread_state = None
+            value = json.dumps(record, allow_nan=False, separators=(",", ":"))
         except Exception:
             pass
         if value is None:

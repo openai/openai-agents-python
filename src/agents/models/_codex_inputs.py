@@ -22,6 +22,21 @@ from ..items import ItemHelpers, TResponseInputItem, TResponseOutputItem
 from ..tool import ApplyPatchTool, FunctionTool, ShellTool, Tool, ToolSearchTool, WebSearchTool
 
 
+def _has_local_image(items: list[TResponseInputItem]) -> bool:
+    # Expanding a caller's file reference for a request does not authorize storing its bytes.
+    for item in cast(list[dict[str, Any]], items):
+        content = item.get("content") or item.get("output")
+        if isinstance(content, list) and any(
+            isinstance(part, dict)
+            and part.get("type") == "input_image"
+            and isinstance(part.get("image_url"), str)
+            and not part["image_url"].startswith("data:")
+            for part in content
+        ):
+            return True
+    return False
+
+
 def _image_content(part: dict[str, Any]) -> dict[str, Any]:
     image = part.get("image_url")
     if isinstance(image, str) and not image.startswith("data:"):
@@ -98,9 +113,15 @@ def prepare_codex_history(
     tools: list[Tool] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Translate SDK replay items and separate the trailing user turn."""
+    return _prepare_codex_items(ItemHelpers.input_to_new_input_list(input), tools)
+
+
+def _prepare_codex_items(
+    input: list[TResponseInputItem], tools: list[Tool] | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     history: list[dict[str, Any]] = []
     pending: dict[str, str] = {}
-    for item in cast(list[dict[str, Any]], ItemHelpers.input_to_new_input_list(input)):
+    for item in cast(list[dict[str, Any]], input):
         kind = item.get("type", "message")
         if kind in ("shell_call", "apply_patch_call"):
             tool_class = ShellTool if kind == "shell_call" else ApplyPatchTool

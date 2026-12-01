@@ -46,6 +46,9 @@ class FakeThread:
         self.started.set()
         return "turn_1"
 
+    async def _snapshot(self, turn_id):
+        return json.dumps({"turn_id": turn_id})
+
     async def next_event(self):
         try:
             msg = await anext(self._events)
@@ -137,6 +140,7 @@ def threads(monkeypatch):
             thread.tools = json.loads(tools)
             thread.instructions = instructions
             thread.settings = json.loads(settings)
+            thread._restored = thread.settings.get("_thread_state") is not None
             thread.model = thread.settings["model"] or "native-default"
             return thread
 

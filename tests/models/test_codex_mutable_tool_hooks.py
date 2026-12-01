@@ -58,6 +58,9 @@ def model_endpoint(session_ids):
             session_ids.append(self.headers.get("session-id"))
             step = items.pop(0)
             item = step(request) if callable(step) else step
+            usage = None
+            if isinstance(item, tuple):
+                item, usage = item
             response = {
                 "id": f"resp_{len(requests)}",
                 "object": "response",
@@ -68,6 +71,7 @@ def model_endpoint(session_ids):
                 "parallel_tool_calls": True,
                 "tools": [],
                 "tool_choice": "auto",
+                **({"usage": usage} if usage is not None else {}),
             }
             events = [
                 {"type": "response.created", "response": response},

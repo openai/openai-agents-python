@@ -32,12 +32,30 @@ use serde_json::{Value, json};
 type Result<T> = std::result::Result<T, String>;
 
 pub struct CoreServices {
+    provider: Arc<ProviderServices>,
     pub budget: Option<Arc<crate::children::Budget>>,
-    pub children: Option<Arc<crate::children::Children>>,
-    pub config: Config,
     pub manager: Arc<ThreadManager>,
+    pub snapshot_store: Option<Arc<codex_thread_store::InMemoryThreadStore>>,
     pub operations: Arc<crate::operation_tracing::Observers>,
     pub mcp_results: Arc<crate::mcp_results::Transform>,
+}
+
+impl std::ops::Deref for CoreServices {
+    type Target = ProviderServices;
+
+    fn deref(&self) -> &Self::Target {
+        &self.provider
+    }
+}
+
+// A provider keeps one serving identity and policy even when thread IDs need separate registries.
+pub struct ProviderServices {
+    pub children: Option<Arc<crate::children::Children>>,
+    pub config: Config,
+    auth: Arc<AuthManager>,
+    models: codex_core_api::SharedModelsManager,
+    environments: Arc<EnvironmentManager>,
+    installation_id: String,
     home: PathBuf,
     cwd: PathBuf,
     overrides: Vec<(String, toml::Value)>,
@@ -305,6 +323,124 @@ fn validate_manager_config(services: &CoreServices, config: &Config) -> Result<(
     Ok(())
 }
 
+pub async fn create_manager(
+    provider: Arc<ProviderServices>,
+    capture: bool,
+) -> Result<CoreServices> {
+    let config = &provider.config;
+    let children = &provider.children;
+    let helpers = &provider.helpers;
+    let auth = provider.auth.clone();
+    let models = provider.models.clone();
+    let environments = provider.environments.clone();
+    let installation_id = provider.installation_id.clone();
+    let snapshot_store =
+        capture.then(|| Arc::new(codex_thread_store::InMemoryThreadStore::default()));
+    let state_db = if children.is_some() || snapshot_store.is_some() {
+        None
+    } else {
+        init_state_db(config).await
+    };
+    let host = helpers
+        .executable
+        .parent()
+        .ok_or("Codex helper has no parent directory")?
+        .join(if cfg!(windows) {
+            "codex-code-mode-host.exe"
+        } else {
+            "codex-code-mode-host"
+        });
+    let mcp_results = Arc::new(crate::mcp_results::Transform::default());
+    let operations = Arc::new(crate::operation_tracing::Observers::default());
+    let budget = children
+        .as_ref()
+        .map(|profile| profile.budget())
+        .transpose()?;
+    let manager = Arc::new_cyclic(|weak| {
+        let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+        extensions.tool_lifecycle_contributor(mcp_results.clone());
+        extensions.model_request_contributor(mcp_results.clone());
+        extensions.model_request_contributor(operations.clone());
+        extensions.tool_lifecycle_contributor(operations.clone());
+        codex_guardian_v2::install(&mut extensions, auth.clone(), weak.clone());
+        codex_core::install_agent_message_board(&mut extensions, weak.clone());
+        codex_mcp_extension::install(&mut extensions);
+        codex_mcp_extension::install_plugins(&mut extensions, environments.clone());
+        codex_web_search_extension::install(&mut extensions, auth.clone());
+        codex_image_generation_extension::install(
+            &mut extensions,
+            auth.clone(),
+            |config: &Config| Some(config.codex_home.clone()),
+        );
+        let providers = codex_skills_extension::SkillProviders::new()
+            .with_executor_provider(Arc::new(
+                codex_skills_extension::ExecutorSkillProvider::new_with_restriction_product(
+                    environments.clone(),
+                    SessionSource::Exec.restriction_product(),
+                ),
+            ))
+            .with_host_provider(Arc::new(codex_skills_extension::HostSkillProvider::new()));
+        codex_skills_extension::install_with_providers(
+            &mut extensions,
+            providers,
+            |config: &Config| codex_skills_extension::SkillsExtensionConfig {
+                include_instructions: config.include_skill_instructions,
+                catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
+                omit_descriptions: config.features.enabled(Feature::OmitSkillDescriptions),
+                max_context_tokens: config.skill_max_context_tokens,
+                bundled_skills_enabled: config.bundled_skills_enabled(),
+                cloud_skill_enabled: config.cloud_skill_enabled,
+                shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
+            },
+        );
+        // Register last so every emitted item passes the same tree-wide budget.
+        if let Some(budget) = &budget {
+            extensions.model_request_contributor(budget.clone());
+        }
+        let mut manager = ThreadManager::new(
+            config,
+            auth.clone(),
+            models,
+            CodexAppsToolsCache::default(),
+            SessionSource::Exec,
+            environments,
+            Arc::new(extensions.build()),
+            Arc::new(CodexHomeUserInstructionsProvider::new(
+                config.codex_home.clone(),
+            )),
+            None,
+            passthrough_image_store(),
+            if let Some(store) = &snapshot_store {
+                store.clone()
+            } else if children.is_some() {
+                Arc::new(codex_thread_store::InMemoryThreadStore::default())
+            } else {
+                thread_store_from_config(config, state_db.clone())
+            },
+            local_agent_graph_store_from_state_db(state_db.as_ref()),
+            installation_id,
+            None,
+            None,
+        );
+        if config.features.enabled(Feature::CodeModeHost)
+            || config.code_mode.disable_in_process_fallback
+        {
+            manager = manager.with_code_mode_session_provider(Arc::new(
+                codex_code_mode::ProcessOwnedCodeModeSessionProvider::with_host_program(host),
+            ));
+        }
+        manager
+    });
+    Ok(CoreServices {
+        provider,
+        budget,
+        manager,
+        snapshot_store,
+        operations,
+        mcp_results,
+    })
+}
+
 pub async fn build_services(
     cwd: String,
     helper_executable: PathBuf,
@@ -312,7 +448,7 @@ pub async fn build_services(
     api_key: Option<String>,
     children: Option<Arc<crate::children::Children>>,
     attempt: &Value,
-) -> Result<CoreServices> {
+) -> Result<ProviderServices> {
     codex_utils_rustls_provider::ensure_rustls_crypto_provider();
     let cwd = PathBuf::from(cwd)
         .canonicalize()
@@ -471,113 +607,20 @@ pub async fn build_services(
         .await
         .map_err(|e| e.to_string())?,
     );
-    let state_db = if children.is_some() {
-        None
-    } else {
-        init_state_db(&config).await
-    };
     let installation_id = resolve_installation_id(&config.codex_home)
         .await
         .map_err(|e| e.to_string())?;
-    let host = helpers
-        .executable
-        .parent()
-        .ok_or("Codex helper has no parent directory")?
-        .join(if cfg!(windows) {
-            "codex-code-mode-host.exe"
-        } else {
-            "codex-code-mode-host"
-        });
-    let mcp_results = Arc::new(crate::mcp_results::Transform::default());
-    let operations = Arc::new(crate::operation_tracing::Observers::default());
-    let budget = children
-        .as_ref()
-        .map(|profile| profile.budget())
-        .transpose()?;
-    let manager = Arc::new_cyclic(|weak| {
-        let mut extensions = ExtensionRegistryBuilder::<Config>::new();
-        extensions.tool_lifecycle_contributor(mcp_results.clone());
-        extensions.model_request_contributor(mcp_results.clone());
-        extensions.model_request_contributor(operations.clone());
-        extensions.tool_lifecycle_contributor(operations.clone());
-        codex_guardian_v2::install(&mut extensions, auth.clone(), weak.clone());
-        codex_core::install_agent_message_board(&mut extensions, weak.clone());
-        codex_mcp_extension::install(&mut extensions);
-        codex_mcp_extension::install_plugins(&mut extensions, environments.clone());
-        codex_web_search_extension::install(&mut extensions, auth.clone());
-        codex_image_generation_extension::install(
-            &mut extensions,
-            auth.clone(),
-            |config: &Config| Some(config.codex_home.clone()),
-        );
-        let providers = codex_skills_extension::SkillProviders::new()
-            .with_executor_provider(Arc::new(
-                codex_skills_extension::ExecutorSkillProvider::new_with_restriction_product(
-                    environments.clone(),
-                    SessionSource::Exec.restriction_product(),
-                ),
-            ))
-            .with_host_provider(Arc::new(codex_skills_extension::HostSkillProvider::new()));
-        codex_skills_extension::install_with_providers(
-            &mut extensions,
-            providers,
-            |config: &Config| codex_skills_extension::SkillsExtensionConfig {
-                include_instructions: config.include_skill_instructions,
-                catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
-                omit_descriptions: config.features.enabled(Feature::OmitSkillDescriptions),
-                max_context_tokens: config.skill_max_context_tokens,
-                bundled_skills_enabled: config.bundled_skills_enabled(),
-                cloud_skill_enabled: config.cloud_skill_enabled,
-                shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
-            },
-        );
-        // Register last so every emitted item passes the same tree-wide budget.
-        if let Some(budget) = &budget {
-            extensions.model_request_contributor(budget.clone());
-        }
-        let mut manager = ThreadManager::new(
-            &config,
-            auth.clone(),
-            models,
-            CodexAppsToolsCache::default(),
-            SessionSource::Exec,
-            environments,
-            Arc::new(extensions.build()),
-            Arc::new(CodexHomeUserInstructionsProvider::new(
-                config.codex_home.clone(),
-            )),
-            None,
-            passthrough_image_store(),
-            if children.is_some() {
-                Arc::new(codex_thread_store::InMemoryThreadStore::default())
-            } else {
-                thread_store_from_config(&config, state_db.clone())
-            },
-            local_agent_graph_store_from_state_db(state_db.as_ref()),
-            installation_id,
-            None,
-            None,
-        );
-        if config.features.enabled(Feature::CodeModeHost)
-            || config.code_mode.disable_in_process_fallback
-        {
-            manager = manager.with_code_mode_session_provider(Arc::new(
-                codex_code_mode::ProcessOwnedCodeModeSessionProvider::with_host_program(host),
-            ));
-        }
-        manager
-    });
     let policy_source_generation = policy_auth
         .auth_change_state_receiver()
         .borrow()
         .source_generation;
-    Ok(CoreServices {
-        budget,
+    Ok(ProviderServices {
         children,
         config,
-        manager,
-        operations,
-        mcp_results,
+        auth,
+        models,
+        environments,
+        installation_id,
         home,
         cwd,
         overrides,

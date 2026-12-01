@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from ..lifecycle import RunHooks
     from ..run_config import RunConfig, ToolExecutionConfig
     from ..run_context import RunContextWrapper
+    from ..run_internal.resumable_session import ResumableRun
 
 
 @dataclass(frozen=True)
@@ -25,14 +26,22 @@ class ModelToolHooks:
     resumable: bool = False
 
 
-_MODEL_RUN_CONTEXT: ContextVar[tuple[object | None, ModelToolHooks | None]] = ContextVar(
-    "model_run_context", default=(None, None)
+_MODEL_RUN_CONTEXT: ContextVar[tuple[object | None, ModelToolHooks | None, ResumableRun | None]] = (
+    ContextVar("model_run_context", default=(None, None, None))
 )
 
 
 @contextmanager
 def model_run_context(owner: object, hooks: ModelToolHooks | None = None) -> Iterator[None]:
-    token = _MODEL_RUN_CONTEXT.set((owner, hooks))
+    with _model_run_context(owner, hooks, None):
+        yield
+
+
+@contextmanager
+def _model_run_context(
+    owner: object, hooks: ModelToolHooks | None, session: ResumableRun | None
+) -> Iterator[None]:
+    token = _MODEL_RUN_CONTEXT.set((owner, hooks, session))
     try:
         # Retry decisions need the original provider error. Once they finish,
         # discard any reflected request, response body and exception chain.
@@ -43,9 +52,12 @@ def model_run_context(owner: object, hooks: ModelToolHooks | None = None) -> Ite
 
 
 def get_model_run_owner() -> object | None:
-    owner, _ = _MODEL_RUN_CONTEXT.get()
-    return owner
+    return _MODEL_RUN_CONTEXT.get()[0]
 
 
 def get_model_tool_hooks() -> ModelToolHooks | None:
     return _MODEL_RUN_CONTEXT.get()[1]
+
+
+def _get_model_session() -> ResumableRun | None:
+    return _MODEL_RUN_CONTEXT.get()[2]

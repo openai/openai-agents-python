@@ -37,11 +37,21 @@ from openai.types.responses import (
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 from openai.types.responses.response_reasoning_summary_part_added_event import Part as SummaryPart
 
-from .._redaction import hook_payload_diagnostics, redact_payload
+from .._redaction import (
+    current_redactor as _current_redactor,
+    hook_payload_diagnostics,
+    redact_payload,
+)
 from ..agent_output import AgentOutputSchemaBase
 from ..exceptions import UserError
 from ..handoffs import Handoff
-from ..items import ModelResponse, TResponseInputItem, TResponseStreamEvent
+from ..items import (
+    ItemHelpers as _ItemHelpers,
+    ModelResponse,
+    TResponseInputItem,
+    TResponseStreamEvent,
+    _output_item_to_input_item,
+)
 from ..memory.session import await_session_mutation as _join_close
 from ..model_settings import ModelSettings
 from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest
@@ -54,17 +64,24 @@ from ..usage import (
     _extract_raw_usage_snapshot,
     _response_usage_to_usage,
 )
-from ._codex_inputs import prepare_codex_history, prepare_dynamic_tools, sdk_tool_call
+from ._codex_inputs import (
+    _has_local_image,
+    _prepare_codex_items,
+    prepare_codex_history,
+    prepare_dynamic_tools,
+    sdk_tool_call,
+)
 from ._codex_items import (
     CodexCustomToolCallOutput,
     CodexFunctionToolCallOutput,
     CodexPendingCustomCall,
     CodexPendingFunctionCall,
 )
+from ._codex_state import CodexThreadState as _CodexThreadState, history_digest as _history_digest
 from ._codex_tool_hooks import CodexToolHooks
 from ._codex_tracing import CodexOperationTracing
 from ._codex_usage import _add_sample_usage, _usage
-from ._run_context import ModelToolHooks, get_model_tool_hooks
+from ._run_context import ModelToolHooks, _get_model_session, get_model_tool_hooks
 from .codex_children import (
     CodexChildLimitError as CodexChildLimitError,
     CodexChildren as CodexChildren,
@@ -485,7 +502,14 @@ class _CodexModel(Model):
         if previous_response_id is not None or conversation_id is not None or prompt is not None:
             raise UserError("CodexProvider does not support Responses API state or prompt IDs.")
         effort, summary = _settings(model_settings)
-        history, turn_input = prepare_codex_history(input, tools)
+        bindings = get_model_tool_hooks()
+        session = _get_model_session()
+        if session is None:
+            sdk_input = []
+            history, turn_input = prepare_codex_history(input, tools)
+        else:
+            sdk_input = _ItemHelpers.input_to_new_input_list(input)
+            history, turn_input = _prepare_codex_items(sdk_input, tools)
         dynamic_tools, identities = prepare_dynamic_tools(tools, handoffs)
         require_sdk_call = model_settings.tool_choice == "required"
         if require_sdk_call:
@@ -523,7 +547,6 @@ class _CodexModel(Model):
                 )
             )
         provider = self._provider
-        bindings = get_model_tool_hooks()
         sdk_sandbox = _uses_sdk_workspace(tools, bindings)
         tool_execution = bindings.settings if bindings is not None else None
         transforms = tool_execution._native_mcp_editors() if tool_execution else {}
@@ -601,6 +624,19 @@ class _CodexModel(Model):
             and output_schema.is_strict_json_schema()
             else None
         )
+        # Raw native history cannot stand in for redacted or hook-rewritten SDK items.
+        capture = (
+            session is not None
+            and _current_redactor() is None
+            and native_hooks is None
+            and not transforms
+            and children is None
+            and not _has_local_image(sdk_input)
+        )
+        identity = None
+        saved_count = 0
+        next_state = None
+        separate_users = len(sdk_input) - len(history) > 1
         observations = CodexOperationTracing(identities, input)
         completed: Response | None = None
         resources = AsyncExitStack()
@@ -630,13 +666,37 @@ class _CodexModel(Model):
         try:
             if native_hooks is not None:
                 settings["sdk_tool_hooks"] = await native_hooks.configure(resources)
+            tools_json = json.dumps(dynamic_tools)
+            if capture and session is not None:
+                identity = _history_digest(
+                    (
+                        provider._cwd,
+                        provider._config_overrides,
+                        system_instructions,
+                        tools_json,
+                        settings,
+                    )
+                )
+                prior = session.thread_state
+                settings["_thread_state"] = None
+                if (
+                    prior is not None
+                    and prior.identity == identity
+                    and prior.count <= len(history)
+                    and prior.matches_sdk(sdk_input)
+                ):
+                    settings["_thread_state"] = prior.snapshot
+                    saved_count = prior.count
             thread = await provider._native_manager().start_thread(
-                json.dumps(dynamic_tools),
+                tools_json,
                 system_instructions,
                 json.dumps(settings),
                 **({"mcp_tools": list(transforms)} if transforms else {}),
             )
             resources.push_async_callback(thread.close)
+            restored = saved_count > 0 and thread._restored
+            if restored:
+                history = history[saved_count:]
             if native_hooks is not None:
                 native_hooks.verify(thread)
             if history:
@@ -1049,6 +1109,21 @@ class _CodexModel(Model):
             )
             if raw_usage is not None:
                 _attach_raw_usage_snapshot(completed, raw_usage)
+            if (
+                identity is not None
+                and not separate_users
+                and pending_approval is None
+                and not interrupt_requested
+            ):
+                snapshot = await thread._snapshot(turn_id)
+                if snapshot is not None:
+                    sdk_output = [_output_item_to_input_item(item) for item in items]
+                    next_state = _CodexThreadState(
+                        count=len(sdk_input) + len(sdk_output),
+                        sdk_digest=_history_digest(sdk_input + sdk_output),
+                        identity=identity,
+                        snapshot=snapshot,
+                    )
         except BaseException as error:
             failure = error
             raise
@@ -1090,6 +1165,8 @@ class _CodexModel(Model):
                 type="response.output_item.done",
             )
             sequence += 1
+        if session is not None and (next_state is not None or (saved_count > 0 and not restored)):
+            session.thread_state = next_state
         yield ResponseCompletedEvent(
             response=completed, sequence_number=sequence, type="response.completed"
         )

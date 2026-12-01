@@ -18,6 +18,7 @@ from .run_steps import QueueCompleteSentinel
 
 if TYPE_CHECKING:
     from ..memory.session import Session
+    from ..models._codex_state import CodexThreadState
     from ..models._run_context import ModelToolHooks
     from ..result import RunResult, RunResultStreaming
     from ..run_config import ToolNotFoundBehavior
@@ -32,6 +33,7 @@ class ResumableRun:
         self.session_settings: SessionSettings | None = None
         self._source = source
         self._items: list[TResponseInputItem] = []
+        self.thread_state: CodexThreadState | None = None
 
     async def begin(
         self, input: Any, tool_hooks: ModelToolHooks, tool_not_found_behavior: ToolNotFoundBehavior
@@ -40,11 +42,14 @@ class ResumableRun:
             raise ResumableSessionError("invalid_state")
         await self._source._begin_run(input, tool_hooks, tool_not_found_behavior)
         self._items = self._source._get_history()
+        self.thread_state = self._source._checkpoint._thread_state
 
     async def release_rejected_input(self) -> None:
         """Release the claim with only the saved history, before any model or tool runs."""
         assert self._source is not None
-        await self._source._save_checkpoint(self._source._checkpoint.history, None)
+        await self._source._save_checkpoint(
+            self._source._checkpoint.history, None, thread_state=self.thread_state
+        )
 
     def bind_state(self, state: Any) -> None:
         """Attach the current store claim to the internal execution state."""
@@ -58,12 +63,14 @@ class ResumableRun:
         state = result.to_state() if result.interruptions else None
         if state is not None:
             state._resumable_binding = "detached"
-        result._resumable_binding = await self._source._save_checkpoint(self._items, state)
+        result._resumable_binding = await self._source._save_checkpoint(
+            self._items, state, thread_state=self.thread_state
+        )
 
     async def finish_budget_stop(self) -> None:
         """Keep completed work when the next request was refused before dispatch."""
         assert self._source is not None
-        await self._source._save_checkpoint(self._items, None)
+        await self._source._save_checkpoint(self._items, None, thread_state=self.thread_state)
 
     def configure_stream(self, result: RunResultStreaming) -> None:
         queue = _CheckpointEventQueue()

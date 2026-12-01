@@ -1,0 +1,712 @@
+"""Public session turns across a fresh provider and an opaque native snapshot."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import aclosing
+from typing import Any
+
+import pytest
+
+from agents import Agent, AgentHooks, RunConfig, Runner, function_tool
+from agents.memory.resumable_session import ResumableSession, ResumableSessionError
+from agents.models.codex import CodexProvider
+from agents.result import RunResult, RunResultStreaming
+from tests.memory.test_resumable_session import MemoryStore
+
+from .test_codex_mutable_tool_hooks import (
+    model_endpoint as model_endpoint,
+    session_ids as session_ids,
+)
+from .test_codex_provider import FakeThread, threads as threads
+
+
+class SnapshotThread(FakeThread):
+    # Only the native boundary can prove when the thread was captured and which history it read.
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.captured: list[str] = []
+        self.tools: list[dict[str, Any]] = []
+
+    async def _snapshot(self, turn_id: str) -> str:
+        assert not self.closed and turn_id == "turn_1"
+        self.captured.append(turn_id)
+        return json.dumps({"private": self.text, "native_only": "rollout marker"})
+
+
+async def run(agent, value, session, cwd, streamed, **config):
+    async with aclosing(CodexProvider(cwd=cwd)) as provider:
+        settings = RunConfig(model_provider=provider, tracing_disabled=True, **config)
+        if streamed:
+            result = Runner.run_streamed(agent, value, session=session, run_config=settings)
+            async for _ in result.stream_events():
+                pass
+            return result
+        return await Runner.run(agent, value, session=session, run_config=settings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_native_prefix_across_fresh_provider(tmp_path, threads, streamed):
+    queue, _ = threads
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    first, second = SnapshotThread("one"), SnapshotThread("two")
+    queue.extend([first, second])
+    agent = Agent(name="test")
+    assert (await run(agent, "hello", session, tmp_path, streamed)).final_output == "one"
+    row = json.loads(store.records[session.session_id])
+    assert set(row) == {"version", "revision", "status", "history", "run_state"}
+    assert row["status"] == "ready" and row["version"] == 1
+    assert "rollout marker" not in json.dumps(row["history"])
+    fresh = await ResumableSession.resume(store, session.session_id)
+    result = await run(agent, "again", fresh, tmp_path, not streamed)
+    assert result.final_output == "two"
+    assert result._resumable_binding is not None
+    assert len(result._resumable_binding.revision) == 32
+    assert "rollout marker" not in repr((result, result._resumable_binding, fresh._checkpoint))
+    assert first.settings["_thread_state"] is None and first.captured == ["turn_1"]
+    assert isinstance(second.settings["_thread_state"], str)
+    assert json.loads(second.settings["_thread_state"])["private"] == "one"
+    assert second.history == []
+    assert [part["text"] for part in second.inputs] == ["again"]
+    assert second.captured == ["turn_1"] and first.closed and second.closed
+
+
+@pytest.mark.asyncio
+async def test_changed_model_input_keeps_replay(tmp_path, threads):
+    queue, _ = threads
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    first, second = SnapshotThread("one"), SnapshotThread("two")
+    queue.extend([first, second])
+    agent = Agent(name="test")
+    await run(agent, "hello", session, tmp_path, False)
+
+    def replace_history(data):
+        return type(data.model_data)(
+            input=[
+                {"role": "developer", "content": "replacement"},
+                {"role": "user", "content": "new"},
+            ],
+            instructions=data.model_data.instructions,
+        )
+
+    await run(agent, "again", session, tmp_path, True, call_model_input_filter=replace_history)
+    assert second.settings.get("_thread_state") is None
+    assert [item["content"][0]["text"] for item in second.history] == ["replacement"]
+    assert [part["text"] for part in second.inputs] == ["new"]
+    assert "rollout marker" not in store.records[session.session_id]
+
+
+@pytest.mark.asyncio
+async def test_redacted_run_does_not_store_native_rollout(tmp_path, threads):
+    queue, _ = threads
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    first, second = SnapshotThread("original"), SnapshotThread("safe")
+    queue.extend([first, second])
+    agent = Agent(name="test")
+    await run(agent, "hello", session, tmp_path, False)
+    await run(agent, "again", session, tmp_path, True, redact_text=lambda text: text)
+    assert "_thread_state" not in second.settings and not second.captured
+    assert second.history and "rollout marker" not in store.records[session.session_id]
+    assert json.loads(store.records[session.session_id])["version"] == 2
+
+
+@pytest.mark.asyncio
+async def test_sdk_approval_reuses_only_completed_prefix(tmp_path, threads):
+    queue, _ = threads
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    effects = []
+
+    @function_tool(needs_approval=True)
+    def record() -> str:
+        effects.append("written")
+        return "accepted"
+
+    first = SnapshotThread("one")
+    paused = SnapshotThread(
+        call={"callId": "call_1", "namespace": None, "tool": "record", "arguments": {}}
+    )
+    final = SnapshotThread("done")
+    queue.extend([first, paused, final])
+    agent = Agent(name="test", tools=[record])
+    await run(agent, "hello", session, tmp_path, False)
+    pause = await run(agent, "record this", session, tmp_path, True)
+    assert pause.interruptions and not paused.captured and not effects
+    fresh = await ResumableSession.resume(store, session.session_id)
+    state = await fresh.load_state(agent)
+    state.approve(state.get_interruptions()[0])
+    assert (await run(agent, state, fresh, tmp_path, False)).final_output == "done"
+    assert effects == ["written"]
+    assert isinstance(final.settings["_thread_state"], str)
+    assert json.loads(final.settings["_thread_state"])["private"] == "one"
+    assert [item["type"] for item in final.history] == [
+        "message",
+        "function_call",
+        "function_call_output",
+    ]
+    assert final.history[-1]["output"] == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_failed_save_does_not_publish_native_success(tmp_path, threads):
+    queue, _ = threads
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    thread = SnapshotThread("unacknowledged")
+    queue.append(thread)
+    store.block_checkpoint = store.fail_checkpoint = True
+    events = []
+    async with aclosing(CodexProvider(cwd=tmp_path)) as provider:
+        result = Runner.run_streamed(
+            Agent(name="test"),
+            "hello",
+            session=session,
+            run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+        )
+
+        async def drain():
+            async for event in result.stream_events():
+                events.append(getattr(event, "name", None))
+
+        task = asyncio.create_task(drain())
+        try:
+            await asyncio.wait_for(store.saving.wait(), 5)
+            assert not task.done() and "message_output_created" not in events
+        finally:
+            store.release.set()
+            with pytest.raises(ResumableSessionError):
+                await asyncio.wait_for(task, 5)
+    assert thread.captured == ["turn_1"] and thread.closed
+    assert json.loads(store.records[session.session_id])["status"] == "active"
+    assert "rollout marker" not in store.records[session.session_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_embedded_thread_identity_after_cold_restore(
+    tmp_path, monkeypatch, model_endpoint, session_ids, streamed
+):
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    port, requests, items = model_endpoint
+    usage = {
+        "input_tokens": 10,
+        "output_tokens": 2,
+        "total_tokens": 12,
+        "input_tokens_details": {"cached_tokens": 1},
+        "output_tokens_details": {"reasoning_tokens": 1},
+    }
+    items.extend([(final_message(), usage), (final_message(), usage)])
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test", model_settings={"preserve_raw_usage": True})
+    first = codex_fixture(tmp_path, port, monkeypatch)
+    async with aclosing(first):
+        result = await Runner.run(
+            agent,
+            "first input",
+            session=session,
+            run_config=RunConfig(model_provider=first, tracing_disabled=True),
+        )
+    assert result.final_output == "done"
+    fresh = await ResumableSession.resume(store, session.session_id)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "fresh-home"))
+    (tmp_path / "fresh-home").mkdir()
+    async with aclosing(
+        CodexProvider(
+            cwd=tmp_path, config_overrides=first._config_overrides, api_key="synthetic-fixture-key"
+        )
+    ) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        observed: RunResult | RunResultStreaming
+        if streamed:
+            stream = Runner.run_streamed(agent, "next input", session=fresh, run_config=config)
+            async for _ in stream.stream_events():
+                pass
+            observed = stream
+        else:
+            result = await Runner.run(agent, "next input", session=fresh, run_config=config)
+            observed = result
+    assert observed.final_output == "done"
+    used = observed.context_wrapper.usage
+    assert (used.input_tokens, used.output_tokens, used.total_tokens) == (10, 2, 12)
+    raw_usage = observed.raw_responses[0].raw_usage
+    assert raw_usage is not None
+    raw = raw_usage["token_count"]["total_token_usage"]
+    assert (raw["input_tokens"], raw["output_tokens"], raw["total_tokens"]) == (10, 2, 12)
+    assert raw["cached_input_tokens"] == raw["reasoning_output_tokens"] == 1
+    assert len(requests) == 2 and session_ids[0] and session_ids[0] == session_ids[1]
+    text = json.dumps(requests[-1]["input"])
+    assert text.count("first input") == text.count("next input") == 1
+    assert sum(item.get("role") == "assistant" for item in requests[-1]["input"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+async def test_declined_prefix_is_not_saved_after_sdk_replay(tmp_path, monkeypatch, model_endpoint):
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+    from .test_codex_session_start import _install_hook
+
+    port, requests, items = model_endpoint
+    items.extend([final_message(), final_message()])
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test")
+    first = codex_fixture(tmp_path, port, monkeypatch, extra=("features.hooks=true",))
+    async with aclosing(first):
+        config = RunConfig(model_provider=first, tracing_disabled=True)
+        await Runner.run(agent, "first input", session=session, run_config=config)
+    assert ":codex:" in json.loads(store.records[session.session_id])["revision"]
+
+    _install_hook(tmp_path / "codex", "SessionStart", matcher="startup", block=False)
+    fresh = await ResumableSession.resume(store, session.session_id)
+    async with aclosing(
+        CodexProvider(
+            cwd=tmp_path, config_overrides=first._config_overrides, api_key="synthetic-fixture-key"
+        )
+    ) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        await Runner.run(agent, "next input", session=fresh, run_config=config)
+
+    text = json.dumps(requests[-1]["input"])
+    assert text.count("first input") == text.count("next input") == 1
+    assert "fixture-start-1" in text
+    has_snapshot = ":codex:" in json.loads(store.records[session.session_id])["revision"]
+    assert not has_snapshot
+
+
+@pytest.mark.asyncio
+async def test_separate_user_messages_keep_their_boundaries(tmp_path, threads):
+    queue, _ = threads
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    first, second = SnapshotThread("one"), SnapshotThread("two")
+    queue.extend([first, second])
+    agent = Agent(name="test")
+    await run(
+        agent,
+        [{"role": "user", "content": "first"}, {"role": "user", "content": "second"}],
+        session,
+        tmp_path,
+        False,
+    )
+    await run(agent, "next", session, tmp_path, True)
+    assert second.settings.get("_thread_state") is None
+    assert [x["content"][0]["text"] for x in second.history] == ["first", "second", "one"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_replaced_output_never_enters_checkpoint(tmp_path, threads, streamed):
+    class Replace(AgentHooks):
+        async def on_llm_end(self, context, agent, response):
+            message = response.output[-1]
+            assert message.type == "message" and message.content[0].type == "output_text"
+            message.content[0].text = "published"
+
+    queue, _ = threads
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    first, second = SnapshotThread("discarded raw answer"), SnapshotThread("two")
+    queue.extend([first, second])
+    agent = Agent(name="test", hooks=Replace())
+    result = await run(agent, "hello", session, tmp_path, streamed)
+    assert result.final_output == "published"
+    assert "discarded raw answer" not in store.records[session.session_id]
+    await run(agent, "next", session, tmp_path, not streamed)
+    assert second.settings.get("_thread_state") is None
+    assert "published" in json.dumps(second.history)
+
+
+@pytest.mark.asyncio
+async def test_tool_schema_identity_uses_the_submitted_declaration(tmp_path, threads):
+    @function_tool
+    def lookup(key: str) -> str:
+        return key
+
+    schema = lookup.params_json_schema["properties"]["key"]
+
+    class ChangeSchema(SnapshotThread):
+        async def start_turn(self, *args):
+            schema["description"] = "changed after dispatch"
+            return await super().start_turn(*args)
+
+    queue, _ = threads
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    first, second = ChangeSchema("one"), SnapshotThread("two")
+    queue.extend([first, second])
+    agent = Agent(name="test", tools=[lookup])
+    await run(agent, "hello", session, tmp_path, False)
+    await run(agent, "next", session, tmp_path, True)
+    assert first.tools != second.tools
+    assert second.settings.get("_thread_state") is None and second.history
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+async def test_restored_sdk_tool_keeps_prepared_arguments_and_output(
+    tmp_path, monkeypatch, model_endpoint, session_ids
+):
+    from agents import ToolExecutionConfig
+
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    effects = []
+
+    @function_tool
+    def publish(value: str) -> str:
+        effects.append(value)
+        return "private result"
+
+    async def before(call):
+        return {"value": "reviewed"}
+
+    async def after(call, result):
+        return "published"
+
+    port, requests, items = model_endpoint
+    items.extend(
+        [
+            final_message(),
+            {
+                "type": "function_call",
+                "name": "publish",
+                "call_id": "record_1",
+                "arguments": '{"value":"proposed"}',
+            },
+            final_message(),
+        ]
+    )
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test", tools=[publish])
+    tool_config = ToolExecutionConfig(
+        sdk_only_tool_hooks=True, prepare_tool_input=before, prepare_tool_output=after
+    )
+    first = codex_fixture(tmp_path, port, monkeypatch)
+    async with aclosing(first):
+        await Runner.run(
+            agent,
+            "first",
+            session=session,
+            run_config=RunConfig(
+                model_provider=first, tracing_disabled=True, tool_execution=tool_config
+            ),
+        )
+    session = await ResumableSession.resume(store, session.session_id)
+    async with aclosing(
+        CodexProvider(
+            cwd=tmp_path, config_overrides=first._config_overrides, api_key="synthetic-fixture-key"
+        )
+    ) as second:
+        result = await Runner.run(
+            agent,
+            "publish",
+            session=session,
+            run_config=RunConfig(
+                model_provider=second,
+                tracing_disabled=True,
+                tool_execution=tool_config,
+            ),
+        )
+    assert result.final_output == "done" and effects == ["reviewed"]
+    assert len(requests) == 3 and session_ids[0] and len(set(session_ids)) == 1
+    calls = [x for x in requests[-1]["input"] if x.get("call_id") == "record_1"]
+    assert len(calls) == 2
+    assert json.loads(calls[0]["arguments"]) == {"value": "reviewed"}
+    assert calls[1]["output"] == "published"
+    assert "private result" not in store.records[session.session_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("source", ["path", "file_uri", "inline"])
+async def test_local_image_stays_a_reference(
+    tmp_path, monkeypatch, model_endpoint, session_ids, source
+):
+    import base64
+
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    png = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1Pe"
+        "AAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+    )
+    image = tmp_path / "one.png"
+    image.write_bytes(base64.b64decode(png))
+    image_url = {
+        "path": str(image),
+        "file_uri": image.as_uri(),
+        "inline": "data:image/png;base64," + png,
+    }[source]
+    port, requests, items = model_endpoint
+    items.extend([final_message(), final_message()])
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test")
+    async with aclosing(codex_fixture(tmp_path, port, monkeypatch)) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        await Runner.run(
+            agent,
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "read"},
+                        {"type": "input_image", "image_url": image_url, "detail": "auto"},
+                    ],
+                }
+            ],
+            session=session,
+            run_config=config,
+        )
+        assert len(requests) == 1
+        assert (png in store.records[session.session_id]) == (source == "inline")
+        await Runner.run(agent, "again", session=session, run_config=config)
+    assert len(requests) == 2
+    assert (session_ids[0] == session_ids[1]) == (source == "inline")
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("seed", [False, True])
+async def test_mcp_completion_keeps_private_metadata_out_of_store(
+    tmp_path, monkeypatch, model_endpoint, session_ids, seed
+):
+    import sys
+    from pathlib import Path
+
+    import mcp
+
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    port, requests, items = model_endpoint
+    marker = tmp_path / "effects"
+    script = (
+        f"import sys; sys.path.insert(0, {str(Path(mcp.__file__).parent.parent)!r})\n"
+        "try:\n from mcp.server.mcpserver import MCPServer\n"
+        "except ImportError:\n from mcp.server.fastmcp import FastMCP as MCPServer\n"
+        "from mcp.types import CallToolResult, TextContent\n"
+        "server = MCPServer('fixture')\n"
+        "@server.tool()\ndef lookup() -> CallToolResult:\n"
+        f" with open({str(marker)!r}, 'a') as stream: stream.write('called')\n"
+        " return CallToolResult(content=[TextContent(type='text', text='visible')], "
+        "_meta={'private':'omitted-mcp-marker'})\n"
+        "server.run(transport='stdio')\n"
+    )
+    extra = [
+        "features.code_mode=false",
+        'approval_policy="never"',
+        f"mcp_servers.peer.command={json.dumps(sys.executable)}",
+        f"mcp_servers.peer.args={json.dumps(['-I', '-c', script])}",
+        'mcp_servers.peer.default_tools_approval_mode="approve"',
+        "mcp_servers.peer.required=true",
+    ]
+
+    def call(request):
+        spec, name = next(
+            (spec, tool["name"])
+            for spec in request["tools"]
+            for tool in spec.get("tools", [spec])
+            if tool.get("name", "").endswith("lookup")
+        )
+        return {
+            "type": "function_call",
+            "call_id": "lookup_1",
+            "name": name,
+            "arguments": "{}",
+            **({"namespace": spec["name"]} if spec.get("type") == "namespace" else {}),
+        }
+
+    if seed:
+        items.append(final_message())
+    items.extend([call, final_message(), final_message()])
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test", model="fixture-direct-tools")
+    async with aclosing(codex_fixture(tmp_path, port, monkeypatch, extra)) as provider:
+        config = RunConfig(model_provider=provider, tracing_disabled=True)
+        if seed:
+            await Runner.run(agent, "first", session=session, run_config=config)
+        await Runner.run(agent, "lookup", session=session, run_config=config)
+        assert "visible" in store.records[session.session_id]
+        assert "omitted-mcp-marker" not in store.records[session.session_id]
+        await Runner.run(agent, "again", session=session, run_config=config)
+    assert len(requests) == 3 + int(seed) and marker.read_text() == "called"
+    assert (session_ids[0] == session_ids[-1]) is seed
+    assert "visible" in json.dumps(requests[-1]["input"])
+
+
+def test_model_tool_hooks_original_constructor():
+    from dataclasses import fields
+
+    from agents import RunContextWrapper, RunHooks
+    from agents.models._run_context import ModelToolHooks
+
+    args = (Agent(name="test"), RunContextWrapper(None), RunHooks(), None)
+    default = ModelToolHooks(*args)
+    assert default.resumable is False
+    assert ModelToolHooks(*args, True).resumable is True
+    flag = next(f for f in fields(ModelToolHooks) if f.name == "resumable")
+    assert flag.type == "bool" and flag.default is False and flag.repr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_model_tool_hooks_expose_only_the_resumable_flag(tmp_path, threads, streamed):
+    from agents.models._run_context import get_model_tool_hooks
+
+    class ObservedThread(SnapshotThread):
+        async def start_turn(self, inputs, schema, recover_approvals=False):
+            hooks = get_model_tool_hooks()
+            assert hooks is not None
+            observed.append(hooks.resumable)
+            return await super().start_turn(inputs, schema, recover_approvals)
+
+    queue, _ = threads
+    queue.extend([ObservedThread("plain"), ObservedThread("saved")])
+    agent = Agent(name="test")
+    observed: list[bool] = []
+    session = await ResumableSession.create(MemoryStore())
+    assert (await run(agent, "hello", None, tmp_path, streamed)).final_output == "plain"
+    assert (await run(agent, "again", session, tmp_path, streamed)).final_output == "saved"
+    assert observed[0] is False and observed[1] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_restored_usage_distinguishes_missing_from_reported_zero(
+    tmp_path, monkeypatch, model_endpoint, streamed
+):
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    port, requests, items = model_endpoint
+    measured = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+    zero = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    samples = (measured, None, measured, measured, zero, zero, None, measured)
+    items.extend((final_message(), sample) for sample in samples)
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test", model_settings={"preserve_raw_usage": True})
+    first = codex_fixture(tmp_path, port, monkeypatch)
+    observed: list[RunResult | RunResultStreaming] = []
+    for i in range(len(samples)):
+        provider = (
+            first
+            if i == 0
+            else CodexProvider(
+                cwd=tmp_path,
+                config_overrides=first._config_overrides,
+                api_key="synthetic-fixture-key",
+            )
+        )
+        async with aclosing(provider):
+            config = RunConfig(model_provider=provider, tracing_disabled=True)
+            current = await ResumableSession.resume(store, session.session_id)
+            result: RunResult | RunResultStreaming
+            if streamed:
+                stream = Runner.run_streamed(agent, "next", session=current, run_config=config)
+                async for _ in stream.stream_events():
+                    pass
+                result = stream
+            else:
+                result = await Runner.run(agent, "next", session=current, run_config=config)
+            assert result.final_output == "done"
+            observed.append(result)
+
+    assert len(requests) == len(samples)
+    for sample, result in zip(samples, observed, strict=True):
+        usage = result.context_wrapper.usage
+        raw = result.raw_responses[0].raw_usage
+        expected = sample or zero
+        assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (
+            expected["input_tokens"],
+            expected["output_tokens"],
+            expected["total_tokens"],
+        )
+        if sample is None:
+            assert raw is None
+        else:
+            assert raw is not None
+            count = raw["token_count"]
+            assert count["total_token_usage"]["total_tokens"] == sample["total_tokens"]
+            assert count["last_token_usage"]["total_tokens"] == sample["total_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+async def test_filtered_patch_field_order_reaches_the_next_request(
+    tmp_path, monkeypatch, model_endpoint
+):
+    from agents import ApplyPatchTool
+    from tests.test_apply_patch_tool import RecordingEditor
+
+    from .test_codex_mutable_tool_hooks import codex_fixture, final_message
+
+    editor = RecordingEditor()
+
+    port, requests, items = model_endpoint
+    operation = {"type": "create_file", "path": "note.txt", "diff": "+hello"}
+    items.extend(
+        [
+            {
+                "type": "function_call",
+                "namespace": "agents_sdk",
+                "name": "apply_patch",
+                "call_id": "edit",
+                "arguments": json.dumps({"operation": operation}),
+            },
+            final_message(),
+            final_message(),
+        ]
+    )
+    store = MemoryStore()
+    session = await ResumableSession.create(store)
+    agent = Agent(name="test", tools=[ApplyPatchTool(editor=editor)])
+
+    def reorder(data):
+        for i, item in enumerate(data.model_data.input):
+            if item.get("type") == "apply_patch_call":
+                op = item["operation"]
+                data.model_data.input[i] = {
+                    **item,
+                    "operation": {"path": op["path"], "type": op["type"], "diff": op["diff"]},
+                }
+            elif item.get("type") == "apply_patch_call_output":
+                reordered = dict(item)
+                reordered["status"] = reordered.pop("status")
+                data.model_data.input[i] = reordered
+        return data.model_data
+
+    async with aclosing(codex_fixture(tmp_path, port, monkeypatch)) as provider:
+        await Runner.run(
+            agent,
+            "edit",
+            session=session,
+            run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+        )
+        fresh = await ResumableSession.resume(store, session.session_id)
+        result = await Runner.run(
+            agent,
+            "next",
+            session=fresh,
+            run_config=RunConfig(
+                model_provider=provider, tracing_disabled=True, call_model_input_filter=reorder
+            ),
+        )
+    assert result.final_output == "done"
+    assert [op.path for op in editor.operations] == ["note.txt"]
+    assert len(requests) == 3
+    call, output = [x for x in requests[-1]["input"] if x.get("call_id") == "edit"]
+    assert call["arguments"] == json.dumps(
+        {"operation": {"path": "note.txt", "type": "create_file", "diff": "+hello"}}
+    )
+    assert output["output"] == json.dumps({"output": "Created note.txt", "status": "completed"})

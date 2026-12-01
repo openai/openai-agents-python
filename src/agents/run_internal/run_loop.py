@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses as _dc
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AbstractContextManager as _AbstractContextManager, AsyncExitStack, aclosing
 from copy import deepcopy
 from functools import partial
 from typing import Any, TypeVar, cast
@@ -78,7 +78,7 @@ from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
 )
-from ..models._run_context import ModelToolHooks, model_run_context
+from ..models._run_context import ModelToolHooks, _model_run_context, model_run_context
 from ..result import RunResultStreaming
 from ..run_budget import _admit
 from ..run_config import ReasoningItemIdPolicy, RunConfig
@@ -2464,6 +2464,23 @@ async def start_streaming(
             streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
 
 
+def _model_request_context(
+    owner: object,
+    agent: Agent[Any],
+    context: RunContextWrapper[Any],
+    hooks: RunHooks[Any],
+    run_config: RunConfig,
+    session: Session | None,
+) -> _AbstractContextManager[None]:
+    run = session if isinstance(session, ResumableRun) else None
+    bindings = ModelToolHooks(
+        agent, context, hooks, run_config.tool_execution, resumable=run is not None
+    )
+    if run is None:
+        return model_run_context(owner, bindings)
+    return _model_run_context(owner, bindings, run)
+
+
 async def run_single_turn_streamed(
     streamed_result: RunResultStreaming,
     bindings: AgentBindings[TContext],
@@ -2735,15 +2752,8 @@ async def run_single_turn_streamed(
     # Keep interpretation of error events, EOF and stream cleanup inside the model boundary.
     async with AsyncExitStack() as stack:
         stack.enter_context(
-            model_run_context(
-                tool_use_tracker,
-                ModelToolHooks(
-                    public_agent,
-                    context_wrapper,
-                    hooks,
-                    run_config.tool_execution,
-                    resumable=isinstance(session, ResumableRun),
-                ),
+            _model_request_context(
+                tool_use_tracker, public_agent, context_wrapper, hooks, run_config, session
             )
         )
         model_events = await stack.enter_async_context(aclosing(retry_stream))
@@ -3204,15 +3214,8 @@ async def get_new_response(
         session, context_wrapper, filtered.input
     )
     with (
-        model_run_context(
-            tool_use_tracker,
-            ModelToolHooks(
-                public_agent,
-                context_wrapper,
-                hooks,
-                run_config.tool_execution,
-                resumable=isinstance(session, ResumableRun),
-            ),
+        _model_request_context(
+            tool_use_tracker, public_agent, context_wrapper, hooks, run_config, session
         ),
         record_failed_attempt_usage_on_error(context_wrapper.usage) as reported_usage,
     ):
