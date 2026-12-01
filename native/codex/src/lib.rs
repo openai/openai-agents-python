@@ -391,6 +391,7 @@ impl Manager {
         api_key: Option<String>,
         children: Option<children::Children>,
     ) -> PyResult<Self> {
+        cwd.to_cow()?;
         let cwd = cwd.extract::<PathBuf>()?;
         let (commands, receiver) = mpsc::unbounded_channel();
         let closed = Arc::new(AtomicBool::new(false));
