@@ -11,7 +11,7 @@ import shutil
 import signal
 import sys
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from importlib import import_module
 from pathlib import Path
@@ -80,22 +80,27 @@ def server_args(listen: str, token_digest: str) -> list[str]:
     ]
 
 
-async def _stop(process: asyncio.subprocess.Process) -> None:
+async def _stop(
+    process: asyncio.subprocess.Process, close_job: Callable[[], Awaitable[None]] | None = None
+) -> None:
+    if sys.platform == "win32":
+        try:
+            if close_job is not None:
+                await asyncio.wait_for(close_job(), _STOP_TIMEOUT)
+        finally:
+            # Acquisition can be cancelled before the suspended process joins the job.
+            with suppress(ProcessLookupError):
+                if process.returncode is None:
+                    process.kill()
+            await asyncio.wait_for(process.wait(), _STOP_TIMEOUT)
+        return
     # A helper can outlive the group leader and retain its pipes.
     with suppress(ProcessLookupError):
-        if sys.platform == "win32":
-            if process.returncode is None:
-                process.terminate()
-        else:
-            os.killpg(process.pid, signal.SIGTERM)
+        os.killpg(process.pid, signal.SIGTERM)
     with suppress(asyncio.TimeoutError):
         await asyncio.wait_for(process.wait(), _STOP_TIMEOUT)
     with suppress(ProcessLookupError):
-        if sys.platform == "win32":
-            if process.returncode is None:
-                process.kill()
-        else:
-            os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(process.pid, signal.SIGKILL)
     await asyncio.wait_for(process.wait(), _STOP_TIMEOUT)
 
 
@@ -137,12 +142,14 @@ async def serve(
     home = tempfile.TemporaryDirectory(prefix="agents-executor-")
     creation: asyncio.Task[asyncio.subprocess.Process] | None = None
 
+    close_job = None
+
     async def release() -> tuple[BaseException | None, bool]:
         failure: BaseException | None = None
         # The acquisition join has settled before release, even on caller cancellation.
         if creation is not None and not creation.cancelled() and creation.exception() is None:
             try:
-                await _stop(creation.result())
+                await _stop(creation.result(), close_job)
             except BaseException as exc:
                 failure = exc
         try:
@@ -164,6 +171,12 @@ async def serve(
                 env["SystemRoot"] = root
         else:
             env["SHELL"] = "/bin/bash"
+        creationflags = 0
+        if sys.platform == "win32" and os.name == "nt":
+            from ._windows import CREATE_SUSPENDED, Job
+
+            # Assign the wrapper before it can spawn a child outside our job.
+            creationflags = CREATE_SUSPENDED
         creation = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 *command,
@@ -174,9 +187,14 @@ async def serve(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=sys.platform != "win32",
+                creationflags=creationflags,
             )
         )
         process = await await_session_mutation(creation)
+        if sys.platform == "win32" and os.name == "nt":
+            job = Job()
+            close_job = job.close
+            job.start(process.pid)
         assert process.stdout is not None
         line = await asyncio.wait_for(process.stdout.readline(), _START_TIMEOUT)
         url = _announcement(line, listen)
