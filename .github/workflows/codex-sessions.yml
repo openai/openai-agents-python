@@ -1,0 +1,43 @@
+name: Codex sessions
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/codex-sessions.yml'
+      - 'native/codex/**'
+      - 'src/agents/codex/**'
+      - 'integration_tests/codex/**'
+      - 'pyproject.toml'
+
+permissions:
+  contents: read
+
+jobs:
+  installed-sessions:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.99.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: '0.11.14'
+          python-version: '3.12'
+          enable-cache: false
+      - name: Check Rust formatting
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
+          cargo fmt --manifest-path native/codex/Cargo.toml --check
+      - name: Build the SDK and its native companion
+        run: |
+          uv build --wheel
+          uv build --wheel native/codex --config-setting 'build-args=--profile dev' --out-dir dist
+      - name: Run offline tests against the installed wheels
+        run: |
+          uv venv
+          uv pip install dist/*.whl pytest 'psycopg[binary]>=3.2,<4'
+          .venv/bin/python -m pytest integration_tests/codex

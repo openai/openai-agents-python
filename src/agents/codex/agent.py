@@ -1,0 +1,157 @@
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from dataclasses import dataclass, field
+from os import PathLike
+from typing import Literal
+
+from agents.codex.approvals import ApprovalHandler, ApprovalPolicy
+from agents.codex.environment import (
+    _DEFAULT_ENVIRONMENT,
+    Environment,
+)
+from agents.codex.errors import EngineError
+from agents.codex.events import RunEvent, _drain, _turn_input
+from agents.codex.hooks import Hook
+from agents.codex.result import ConversationState, RunResult
+from agents.codex.sandbox import Sandbox
+from agents.codex.session import Session
+from agents.codex.store import ConversationStore, SessionStorage, _lock_conversation
+from agents.codex.stream import _turn_stream
+from agents.codex.tool import Tool
+
+
+@dataclass(kw_only=True)
+class Reasoning:
+    """Settings for the model's reasoning effort and summary."""
+
+    effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
+    summary: Literal["auto", "concise", "detailed"] | None = None
+
+
+@dataclass(kw_only=True)
+class Agent:
+    """Reusable configuration for an agent across turns and sessions."""
+
+    model: str
+    """The model ID to use for inference."""
+
+    name: str | None = None
+    """A human-readable name for the agent."""
+
+    instructions: str | None = None
+    """Instructions to append to Codex's base instructions."""
+
+    tools: list[Tool] = field(default_factory=list)
+    """Tools to make available alongside the harness's default tools."""
+
+    reasoning: Reasoning | None = None
+    """Overrides for the model's reasoning settings."""
+
+    hooks: list[Hook] = field(default_factory=list)
+    """Codex command hooks to run on the selected executor."""
+
+    approval_policy: ApprovalPolicy | None = None
+    """When Codex asks for review. Defaults to on-request with a reviewer, never otherwise."""
+
+    guardian: bool = False
+    """Use Codex Guardian for native actions eligible for automatic review."""
+
+    approval_handler: ApprovalHandler | None = None
+    """Decide application approval requests. Return True to approve, False to reject."""
+
+    subagents: bool | None = None
+    """Set True to enable Codex collaboration, False to disable it, or use the model default."""
+
+    def session(
+        self,
+        *,
+        environment: Environment = _DEFAULT_ENVIRONMENT,
+        workspace: str | PathLike[str] | None = None,
+        sandbox: Sandbox | None = None,
+        state: ConversationState | None = None,
+        storage: SessionStorage | None = None,
+        session_id: str | None = None,
+    ) -> Session:
+        """Open a conversation for multiple turns with `async with`."""
+        return Session(
+            self,
+            environment=environment,
+            workspace=workspace,
+            sandbox=sandbox,
+            state=state,
+            storage=storage,
+            session_id=session_id,
+        )
+
+    async def run(
+        self,
+        input: str | None = None,
+        *,
+        text: str | None = None,
+        environment: Environment = _DEFAULT_ENVIRONMENT,
+        workspace: str | PathLike[str] | None = None,
+        sandbox: Sandbox | None = None,
+        state: ConversationState | None = None,
+        storage: SessionStorage | None = None,
+        session_id: str | None = None,
+        store: ConversationStore | None = None,
+        conversation_id: str | None = None,
+    ) -> RunResult:
+        """Run one turn in a fresh session from an explicit snapshot or a stored ID."""
+        text = _turn_input(input, text)
+        return await _drain(
+            self.stream(
+                text,
+                environment=environment,
+                workspace=workspace,
+                sandbox=sandbox,
+                state=state,
+                storage=storage,
+                session_id=session_id,
+                store=store,
+                conversation_id=conversation_id,
+            )
+        )
+
+    @_turn_stream
+    async def stream(
+        self,
+        input: str | None = None,
+        *,
+        text: str | None = None,
+        environment: Environment = _DEFAULT_ENVIRONMENT,
+        workspace: str | PathLike[str] | None = None,
+        sandbox: Sandbox | None = None,
+        state: ConversationState | None = None,
+        storage: SessionStorage | None = None,
+        session_id: str | None = None,
+        store: ConversationStore | None = None,
+        conversation_id: str | None = None,
+    ) -> AsyncGenerator[RunEvent, None]:
+        """Yield live events, then the result after shutdown and any store commit."""
+        text = _turn_input(input, text)
+        if store is not None and storage is not None:
+            raise ValueError("Pass either store or storage")
+        async with (
+            _lock_conversation(store, conversation_id, state) as conversation,
+            self.session(
+                environment=environment,
+                workspace=workspace,
+                sandbox=sandbox,
+                state=conversation.state,
+                storage=storage,
+                session_id=session_id,
+            ) as session,
+            aclosing(session.stream(text)) as events,
+        ):
+            async for event in events:
+                if isinstance(event, RunResult):
+                    result = event
+                    break
+                yield event
+            else:
+                raise EngineError("Stream ended before the result")
+            conversation.state = result.state
+            if conversation_id is not None:
+                result.state["session_id"] = conversation_id
+        yield result

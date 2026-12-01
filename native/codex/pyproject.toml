@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin==1.11.5"]
+build-backend = "maturin"
+
+[project]
+name = "openai-agents-codex-native"
+dynamic = ["version"]
+description = "Embedded Codex engine for the OpenAI Agents Python SDK"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["licenses/*"]
+dependencies = ["openai-codex-cli-bin==0.172.0"]
+
+[tool.maturin]
+module-name = "_openai_agents_codex"
+locked = true
