@@ -1,14 +1,22 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
-use codex_core_api::{AbsolutePathBuf, CodexThread, EventMsg};
+use codex_agent_graph_store::{AgentGraphStore, ThreadSpawnEdgeStatus};
+use codex_core_api::{AbsolutePathBuf, CodexThread, EventMsg, ThreadManager};
 use codex_history::{InitialHistory, ResumedHistory, RolloutItem};
-use codex_protocol::protocol::{SessionMeta, ThreadMemoryMode, TokenUsage, TurnAbortReason};
+use codex_protocol::AgentPath;
+use codex_protocol::protocol::{
+    MultiAgentVersion, SessionMeta, ThreadMemoryMode, TokenUsage, TurnAbortReason,
+};
 use codex_thread_store::{
-    AppendThreadItemsParams, CreateThreadParams, InMemoryThreadStore, StoredThreadHistory,
-    ThreadPersistenceMetadata, ThreadStore,
+    AppendThreadItemsParams, CreateThreadParams, InMemoryThreadStore, LoadThreadHistoryParams,
+    StoredThreadHistory, ThreadMetadataPatch, ThreadPersistenceMetadata, ThreadStore,
+    UpdateThreadMetadataParams,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::graph::AgentGraph;
 
 const STATE_VERSION: u32 = 1;
 
@@ -17,6 +25,8 @@ pub struct ConversationState {
     version: u32,
     #[serde(default)]
     codex_revision: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    children: Vec<StoredThreadHistory>,
     #[serde(flatten)]
     history: StoredThreadHistory,
 }
@@ -29,7 +39,12 @@ impl ConversationState {
         })
     }
 
-    pub async fn capture(thread: &CodexThread, turn_id: Option<&str>) -> Result<Self> {
+    pub async fn capture(
+        thread: &CodexThread,
+        turn_id: Option<&str>,
+        manager: &ThreadManager,
+        graph: &AgentGraph,
+    ) -> Result<Self> {
         thread
             .flush_rollout()
             .await
@@ -45,50 +60,138 @@ impl ConversationState {
             ),
             None => ensure!(prepared(&history.items), "expected a prepared thread"),
         }
+        // A suspended child still owns a stored history. Closed branches are
+        // no longer addressable and must not reappear on resume.
+        let mut children = Vec::new();
+        for thread_id in graph
+            .list_thread_spawn_descendants(history.thread_id, Some(ThreadSpawnEdgeStatus::Open))
+            .await?
+        {
+            if let Ok(child) = manager.get_thread(thread_id).await {
+                child.flush_rollout().await.context("flush child history")?;
+            }
+            children.push(
+                manager
+                    .thread_store()
+                    .load_history(LoadThreadHistoryParams {
+                        thread_id,
+                        include_archived: false,
+                    })
+                    .await
+                    .context("read child history")?,
+            );
+        }
         Ok(Self {
+            children,
             version: STATE_VERSION,
             codex_revision: env!("CODEX_REVISION").to_owned(),
             history,
         })
     }
 
-    pub async fn restore(self, store: &InMemoryThreadStore) -> Result<InitialHistory> {
+    pub async fn restore(
+        self,
+        store: &InMemoryThreadStore,
+        graph: &AgentGraph,
+        provider: &str,
+    ) -> Result<InitialHistory> {
         ensure!(
             self.version == STATE_VERSION,
             "unsupported state version {}",
             self.version
         );
-        let StoredThreadHistory {
-            thread_id, items, ..
-        } = self.history;
-        let Some(RolloutItem::SessionMeta(header)) = items.first() else {
-            bail!("missing matching session metadata for thread {thread_id}");
-        };
+        let root = header(&self.history)?;
         ensure!(
-            header.meta.id == thread_id,
-            "thread ID does not match session metadata"
-        );
-        ensure!(
-            prepared(&items) || resumable_turn(&items).is_some(),
+            prepared(&self.history.items) || resumable_turn(&self.history.items).is_some(),
             "state must end at a completed or interrupted turn"
         );
-
-        // InMemoryThreadStore keeps a creation record for metadata writes, and a
-        // rollout for replay. create_thread seeds the rollout with the session header.
-        store.create_thread(creation_params(&header.meta)?).await?;
-        store
-            .append_items(AppendThreadItemsParams {
-                thread_id,
-                items: items[1..].to_vec(),
-            })
-            .await?;
+        ensure!(
+            self.children.is_empty() || root.multi_agent_version == Some(MultiAgentVersion::V2),
+            "child histories require a V2 root"
+        );
+        seed(store, &self.history, root).await?;
+        // The snapshot is in parent-before-child order. Check the identities
+        // before Codex can reserve any names or open any of these threads.
+        let mut paths = HashMap::from([(root.id, AgentPath::root())]);
+        let mut names = HashSet::new();
+        for child in &self.children {
+            let meta = header(child)?;
+            let parent = meta
+                .source
+                .parent_thread_id()
+                .context("missing child parent")?;
+            let path = meta.source.get_agent_path().context("missing child name")?;
+            let parent_path = paths.get(&parent).context("unknown child parent")?;
+            ensure!(
+                meta.multi_agent_version == Some(MultiAgentVersion::V2)
+                    && meta.session_id == root.session_id
+                    && meta.parent_thread_id.is_none_or(|id| id == parent)
+                    && meta
+                        .agent_path
+                        .as_deref()
+                        .is_none_or(|p| p == path.as_str())
+                    && path.as_str().rsplit_once('/').map(|(prefix, _)| prefix)
+                        == Some(parent_path.as_str()),
+                "invalid child ancestry"
+            );
+            ensure!(
+                names.insert(path.clone()) && paths.insert(meta.id, path).is_none(),
+                "duplicate child identity"
+            );
+            seed(store, child, meta).await?;
+            // Codex reads the provider from the metadata index on lazy resume.
+            // Bind it to the current worker, never to the saved header.
+            store
+                .update_thread_metadata(UpdateThreadMetadataParams {
+                    thread_id: meta.id,
+                    include_archived: false,
+                    patch: ThreadMetadataPatch {
+                        model_provider: Some(provider.to_owned()),
+                        ..Default::default()
+                    },
+                })
+                .await?;
+            graph
+                .upsert_thread_spawn_edge(parent, meta.id, ThreadSpawnEdgeStatus::Open)
+                .await?;
+        }
         Ok(InitialHistory::Resumed(ResumedHistory {
-            conversation_id: thread_id,
-            history: Arc::new(items),
+            conversation_id: self.history.thread_id,
+            history: Arc::new(self.history.items),
             history_revision: None,
             rollout_path: None,
         }))
     }
+}
+
+fn header(history: &StoredThreadHistory) -> Result<&SessionMeta> {
+    let Some(RolloutItem::SessionMeta(header)) = history.items.first() else {
+        bail!(
+            "missing matching session metadata for thread {}",
+            history.thread_id
+        );
+    };
+    ensure!(
+        header.meta.id == history.thread_id,
+        "thread ID does not match session metadata"
+    );
+    Ok(&header.meta)
+}
+
+async fn seed(
+    store: &InMemoryThreadStore,
+    history: &StoredThreadHistory,
+    meta: &SessionMeta,
+) -> Result<()> {
+    // create_thread also seeds the rollout with its session header.
+    store.create_thread(creation_params(meta)?).await?;
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id: history.thread_id,
+            items: history.items[1..].to_vec(),
+        })
+        .await?;
+    Ok(())
 }
 
 fn prepared(items: &[RolloutItem]) -> bool {

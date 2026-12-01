@@ -8035,6 +8035,7 @@ name = "openai-agents-codex-native"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "codex-agent-graph-store",
  "codex-app-server-protocol",
  "codex-async-utils",
  "codex-core",

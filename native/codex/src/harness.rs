@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 use crate::callbacks::Callbacks;
 use crate::children::Children;
 use crate::events::{RunFailure, TurnEvents};
+use crate::graph::AgentGraph;
 use crate::{Input, Output, state::ConversationState};
 
 #[derive(Deserialize)]
@@ -111,13 +112,16 @@ pub struct Session {
     thread: Arc<CodexThread>,
     pub thread_id: ThreadId,
     manager: Arc<ThreadManager>,
+    graph: Arc<AgentGraph>,
     _scratch: tempfile::TempDir,
 }
 
 impl Session {
     pub async fn prepare(&self) -> Result<Value> {
         self.thread.checkpoint_preparation().await?;
-        Ok(json!(ConversationState::capture(&self.thread, None).await?))
+        Ok(json!(
+            ConversationState::capture(&self.thread, None, &self.manager, &self.graph).await?
+        ))
     }
 
     pub async fn close(self) -> Result<()> {
@@ -160,15 +164,6 @@ pub async fn open(
             );
         }
     };
-    let store = Arc::new(InMemoryThreadStore::default());
-    let initial_history = match params.state {
-        Some(state) => state
-            .restore(&store)
-            .await
-            .map_err(|e| RunFailure::new("invalid_state", format!("{e:#}")))?,
-        None => InitialHistory::New,
-    };
-
     let search = if params.web_search {
         "live"
     } else {
@@ -212,6 +207,16 @@ pub async fn open(
         })
         .build()
         .await?;
+    let store = Arc::new(InMemoryThreadStore::default());
+    let graph = Arc::new(AgentGraph::default());
+    let initial_history = match params.state {
+        Some(state) => state
+            .restore(&store, &graph, &config.model_provider_id)
+            .await
+            .map_err(|e| RunFailure::new("invalid_state", format!("{e:#}")))?,
+        None => InitialHistory::New,
+    };
+
     config.model_reasoning_effort = params.reasoning_effort;
     config.model_reasoning_summary = params.reasoning_summary;
     config.experimental_request_user_input_enabled = false;
@@ -299,7 +304,12 @@ pub async fn open(
             selected_capability_roots: Vec::new(),
         });
     }
-    let manager = thread_manager(&config, store, environments).await?;
+    if selection.is_none() {
+        // Children inherit feature settings, but not the root thread's tool policy.
+        config.features.set_enabled(Feature::ShellTool, false)?;
+        config.features.set_enabled(Feature::ViewImage, false)?;
+    }
+    let manager = thread_manager(&config, store, graph.clone(), environments).await?;
     // Set the prompt on open so a resumed session gets this agent's instructions.
     let model_info = manager
         .models_manager_for_config(&config)
@@ -335,6 +345,7 @@ pub async fn open(
         thread: session.thread,
         thread_id: session.thread_id,
         manager,
+        graph,
         _scratch: scratch,
     })
 }
@@ -376,6 +387,7 @@ fn conversation_tools(
 async fn thread_manager(
     config: &Config,
     store: Arc<InMemoryThreadStore>,
+    graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
 ) -> Result<Arc<ThreadManager>> {
     let key = std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?;
@@ -438,7 +450,7 @@ async fn thread_manager(
             None,
             passthrough_image_store(),
             store,
-            None,
+            Some(graph),
             None,
             None,
         )
@@ -557,7 +569,9 @@ pub async fn run_turn(
             msg => events.publish(msg, &id.to_string(), root).await?,
         }
     }
-    let state = ConversationState::capture(thread, Some(&turn_id)).await?;
+    let state =
+        ConversationState::capture(thread, Some(&turn_id), &session.manager, &session.graph)
+            .await?;
     let mut result = completed.context("missing terminal event")?;
     result["turn_id"] = json!(turn_id);
     result["thread_usage"] = json!(state.thread_usage());

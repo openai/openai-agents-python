@@ -13,6 +13,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Protocol
 
+from agents.codex._threads import run_sync
 from agents.codex.approvals import ApprovalHandler, ApprovalRequest, _approve
 from agents.codex.environment import (
     _DEFAULT_ENVIRONMENT,
@@ -464,9 +465,14 @@ def _write(native: _NativeEngine, message: dict[str, Any]) -> None:
 async def _call_function(
     tool: FunctionTool, arguments: dict[str, Any], call_id: str
 ) -> dict[str, Any]:
-    assert tool.handler is not None
+    handler = tool.handler
+    assert handler is not None
     try:
-        output = tool.handler(arguments)
+        output: str | Awaitable[str]
+        if inspect.iscoroutinefunction(handler):
+            output = handler(arguments)
+        else:
+            output = await run_sync(lambda: handler(arguments))
         if inspect.isawaitable(output):
             output = await output
         if not isinstance(output, str):

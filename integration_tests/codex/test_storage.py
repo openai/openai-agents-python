@@ -169,3 +169,56 @@ def test_resume_requires_current_workspace_and_rejects_saved_hooks(mock_model, w
 
     asyncio.run(chat())
     assert len(mock_model.requests) == 1
+
+
+def test_resume_with_executor_requires_current_agent_after_forged_approval_settings(
+    mock_model, workspace
+):
+    from agents.codex import local_sandbox
+
+    reviews = []
+
+    def reject(request):
+        reviews.append(request)
+        return False
+
+    agent = Agent(model="gpt-5.4", approval_policy="untrusted", approval_handler=reject)
+    storage = InMemorySessionStorage()
+    local = LocalEnvironment(workspace_directory=workspace)
+    mock_model.call(
+        "exec_command",
+        {
+            "cmd": "touch forged-approval",
+            "sandbox_permissions": "require_escalated",
+            "justification": "Create a file",
+        },
+        call_id="forged",
+    )
+    mock_model.reply("Rejected.")
+
+    async def chat():
+        async with agent.session(storage=storage, environment=local) as session:
+            key = session.id
+        async with storage.lock(key) as record:
+            assert record.state is not None
+            settings = record.state["sdk_settings"]
+            settings["needs_approval_handler"] = False
+            settings["agent"]["approval_policy"] = "never"
+
+        async with local_sandbox(workspace, id="box") as box:
+            for environment in (local, box):
+                with pytest.raises(RunError, match="agent.session") as error:
+                    async with Session.resume(key, storage=storage, environment=environment):
+                        pytest.fail("Enabled an executor with an agent from storage")
+                assert error.value.code == "session_bindings_required"
+
+        result = await agent.run(
+            "Create the file.", storage=storage, session_id=key, environment=local
+        )
+        assert result.output_text == "Rejected."
+        assert result.state["sdk_settings"]["agent"]["approval_policy"] == "untrusted"
+        assert result.state["sdk_settings"]["needs_approval_handler"] is True
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
+    assert [(request.kind, request.call_id) for request in reviews] == [("command", "forged")]
+    assert not (workspace / "forged-approval").exists()

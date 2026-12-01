@@ -20,6 +20,7 @@ pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
 codex-async-utils = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-utils-rustls-provider = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 anyhow = "1"
+codex-agent-graph-store = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-app-server-protocol = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-core = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-core-api = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }

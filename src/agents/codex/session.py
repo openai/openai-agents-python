@@ -83,7 +83,7 @@ class Session:
         storage: SessionStorage,
         environment: Environment = _DEFAULT_ENVIRONMENT,
     ) -> Session:
-        """Resume with saved settings. Use agent.session() to supply application code."""
+        """Resume without an executor. Use agent.session() for current tools and permissions."""
         _validate_id(session_id)
         return cls(None, storage=storage, session_id=session_id, environment=environment)
 
@@ -95,7 +95,13 @@ class Session:
             if self._environment is _DEFAULT_ENVIRONMENT:
                 settings.require_no_executor()
                 self._environment = None
-            return settings.bind(self._agent)
+            agent = settings.bind(self._agent)
+            if self._environment is not None and self._agent is None:
+                raise RunError(
+                    "Supply an agent with agent.session() to resume with an executor",
+                    code="session_bindings_required",
+                )
+            return agent
         if self._agent is None:
             raise RunError("Supply an agent with agent.session()", code="session_bindings_required")
         if self._resuming and self._environment is _DEFAULT_ENVIRONMENT:

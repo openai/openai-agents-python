@@ -41,7 +41,11 @@ asyncio.run(main())
 
 Keep the database and its adjacent `sessions.db.locks/` directory private on a local filesystem. Treat snapshots as trusted application data. They include conversation history and can include instructions and a local workspace path. For multiple hosts, use a shared `SessionStorage` implementation with an exclusive lock per ID.
 
-To transfer state without a store, pass `result.state` to `agent.session(state=..., environment=...)`. During a turn, `session.snapshot()` returns the previous checkpoint. Use `await session.interrupt()` to stop the turn and wait for the new checkpoint. Interrupt and close wait for synchronous tools and approval handlers to return. Set timeouts inside blocking callbacks. A snapshot contains no workspace files. On resume by ID, supply a local workspace or sandbox again, or pass `environment=None`. Supply Python tools, approval handlers, Guardian and command hooks again with `agent.session(storage=..., session_id=...)`.
+To resume by ID with a workspace or sandbox, use `agent.session(storage=..., session_id=..., environment=...)`. Supply the current agent's approval policy, tools, hooks and Guardian settings in application code. Use `Session.resume(..., environment=None)` for a conversation without an executor or application callbacks.
+
+To transfer state without a store, pass `result.state` to `agent.session(state=..., environment=...)`. Snapshots include the histories of open child agents. A fresh worker can address those children by name. Snapshots contain no workspace files.
+
+During a turn, `session.snapshot()` returns the previous checkpoint. Use `await session.interrupt()` to stop a turn and wait for its checkpoint. Interrupt and close wait for synchronous tools and approval handlers to return. Set timeouts inside blocking callbacks.
 
 ## Choose where to run commands
 

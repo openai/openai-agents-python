@@ -1,12 +1,18 @@
 import asyncio
 import json
 
+import pytest
+
 from agents.codex import (
     Agent,
     ApprovalRequest,
+    ConversationState,
     Hook,
     HookCompleted,
+    InMemorySessionStorage,
+    RunError,
     RunResult,
+    Session,
     function_tool,
     local_sandbox,
 )
@@ -92,3 +98,50 @@ def test_parent_and_child_get_their_own_decisions(mock_model, workspace):
     assert not (workspace / "parent.txt").exists()
     assert published == ["report.txt"]
     assert "Published the report." in str(mock_model.requests[-1]["input"])
+
+
+@pytest.mark.parametrize("fork", ["none", "all"])
+def test_resume_child_by_name_with_its_history(mock_model, fork):
+    child = mock_model.subagent()
+
+    def collaborate(name, arguments):
+        mock_model.respond(
+            {
+                "type": "function_call",
+                "namespace": "collaboration",
+                "name": name,
+                "call_id": name,
+                "arguments": json.dumps(arguments),
+            }
+        )
+
+    async def run():
+        agent = Agent(model="gpt-5.4", subagents=True)
+        collaborate(
+            "spawn_agent", {"message": "Pick a city.", "task_name": "guide", "fork_turns": fork}
+        )
+        child.reply("Lisbon.")
+        mock_model.reply("Delegated.")
+        first = await agent.run("Ask a guide.", environment=None)
+        assert len(child.requests) == 1
+        state = ConversationState.from_json(first.state.to_json())
+        duplicate = ConversationState(state, children=state["children"] * 2)
+        with pytest.raises(RunError) as error:
+            await agent.run("Invalid history.", environment=None, state=duplicate)
+        assert error.value.code == "invalid_state"
+
+        # Keep the suspended child through a parent-only turn and a second handoff.
+        storage = InMemorySessionStorage()
+        mock_model.reply("Still here.")
+        saved = await agent.run("Check in.", environment=None, state=state, storage=storage)
+        assert len(child.requests) == 1
+        collaborate("followup_task", {"target": "guide", "message": "Suggest a walk there."})
+        child.reply("Alfama.")
+        mock_model.reply("Asked the guide again.")
+        async with Session.resume(saved.session_id, storage=storage) as resumed:
+            await resumed.run("Follow up.")
+        assert len(child.requests) == 2
+        assert "exec_command" not in str(child.requests[-1]["tools"])
+        assert "Lisbon." in str(child.requests[-1]["input"])
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))

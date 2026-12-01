@@ -32,7 +32,7 @@ def _gateway(url: str, hashed: str, credential: str) -> None:
     validate_gateway(url)
     if digest(credential) == hashed:
         raise ValueError("Use distinct sandbox and gateway tokens")
-    if os.name != "posix":
+    if sys.platform == "win32" or os.name != "posix":
         run(url, hashed, credential)
         return
     # pop() cleans the child environment, but Linux exposes the initial environment

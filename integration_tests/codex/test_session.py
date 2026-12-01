@@ -6,6 +6,7 @@ from agents.codex import (
     Agent,
     ConversationState,
     EngineError,
+    FunctionTool,
     InMemorySessionStorage,
     ItemCompleted,
     RunError,
@@ -195,10 +196,11 @@ def test_closing_one_embedded_session_preserves_another_pending_callback(mock_mo
     asyncio.run(asyncio.wait_for(chat(), timeout=30))
 
 
-@pytest.mark.parametrize("approval", [False, True])
-def test_interrupt_waits_for_sync_callback_before_reusing_session(mock_model, approval):
+@pytest.mark.parametrize("callback", ["decorated", "manual", "manual_awaitable", "approval"])
+def test_interrupt_waits_for_sync_callback_before_reusing_session(mock_model, callback):
     import threading
 
+    approval = callback == "approval"
     mock_model.call("lookup", {})
     mock_model.reply("Next turn.")
 
@@ -210,7 +212,7 @@ def test_interrupt_waits_for_sync_callback_before_reusing_session(mock_model, ap
 
         def hold():
             loop.call_soon_threadsafe(started.set)
-            if not release.wait(timeout=10):
+            if not release.wait(timeout=5):
                 raise TimeoutError("Callback was never released")
             finished.set()
 
@@ -225,26 +227,82 @@ def test_interrupt_waits_for_sync_callback_before_reusing_session(mock_model, ap
             hold()
             return "Late result"
 
+        def manual(arguments):
+            hold()
+            if callback == "manual_awaitable":
+
+                async def output():
+                    return "Late result"
+
+                return output()
+            return "Late result"
+
+        selected = (
+            FunctionTool(
+                name="lookup",
+                description="Look up a value.",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False},
+                handler=manual,
+            )
+            if callback in ("manual", "manual_awaitable")
+            else lookup
+        )
         agent = Agent(
-            model="gpt-5.4", tools=[lookup], approval_handler=approve if approval else None
+            model="gpt-5.4", tools=[selected], approval_handler=approve if approval else None
         )
         async with agent.session(environment=None) as session:
             turn = asyncio.create_task(session.run("Look it up."))
-            await started.wait()
-            stop = asyncio.create_task(session.interrupt())
+            stop = None
             try:
+                await asyncio.wait_for(started.wait(), timeout=10)
+                stop = asyncio.create_task(session.interrupt())
                 done, _ = await asyncio.wait({stop}, timeout=0.3)
                 assert not done
                 with pytest.raises(EngineError, match="active turn"):
                     await session.run("Too early.")
             finally:
                 release.set()
-                await stop
+                if stop is not None:
+                    await asyncio.wait_for(stop, timeout=10)
                 with pytest.raises(RunError) as exc:
-                    await turn
+                    await asyncio.wait_for(turn, timeout=10)
                 assert exc.value.code == "turn_aborted"
             assert finished.is_set()
             assert (await session.run("Continue.")).output_text == "Next turn."
             assert "Late result" not in str(mock_model.requests[-1]["input"])
 
     asyncio.run(asyncio.wait_for(chat(), timeout=30))
+
+
+def test_manual_sync_tool_can_return_an_awaitable(mock_model):
+    completed = []
+
+    def handler(arguments):
+        async def output():
+            completed.append(arguments["value"])
+            return "Resolved result"
+
+        return output()
+
+    tool = FunctionTool(
+        name="lookup",
+        description="Look up a value.",
+        parameters={
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+    mock_model.call("lookup", {"value": "Lisbon"})
+    mock_model.reply("Done.")
+    result = asyncio.run(
+        asyncio.wait_for(
+            Agent(model="gpt-5.4", tools=[tool]).run("Look it up.", environment=None),
+            timeout=20,
+        )
+    )
+    assert result.output_text == "Done."
+    assert completed == ["Lisbon"]
+    assert "Resolved result" in str(mock_model.requests[-1]["input"])
