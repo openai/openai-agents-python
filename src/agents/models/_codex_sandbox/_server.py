@@ -30,15 +30,18 @@ def installed_cli() -> Path:
     # Resolve before stripping the launch environment. The executor never inherits it.
     from ...extensions.experimental.codex.exec import find_codex_path
 
-    path = Path(find_codex_path()).absolute()
-    if not path.is_file() and not os.environ.get("CODEX_PATH"):
+    if override := os.environ.get("CODEX_PATH"):
+        path = Path(override)
+    else:
         try:
             package = import_module("codex_cli_bin")
         except ModuleNotFoundError as exc:
             if exc.name != "codex_cli_bin":
                 raise
+            path = Path(find_codex_path())
         else:
-            path = Path(package.bundled_codex_path()).absolute()
+            path = Path(package.bundled_codex_path())
+    path = path.absolute()
     if not path.is_file() or not os.access(path, os.X_OK):
         raise FileNotFoundError("Install a Codex CLI with exec-server support or set CODEX_PATH.")
     return path

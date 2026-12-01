@@ -574,3 +574,77 @@ pub(super) async fn run_turn(
     result["state"] = json!(state);
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_child_reader_leaves_another_roots_events_for_its_owner() -> Result<()> {
+        let runtime = crate::runtime();
+        runtime.block_on(runtime.spawn(check_roots()))?
+    }
+
+    async fn check_roots() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let config = ConfigBuilder::default()
+            .codex_home(home.path().to_owned())
+            .without_project_context()
+            .cli_overrides(vec![(
+                "openai_base_url".into(),
+                "http://127.0.0.1:0".into(),
+            )])
+            .harness_overrides(ConfigOverrides {
+                cwd: Some(home.path().to_owned()),
+                codex_self_exe: Some(std::env::current_exe()?),
+                ..Default::default()
+            })
+            .build()
+            .await?;
+        let manager = thread_manager(
+            &config,
+            Arc::new(InMemoryThreadStore::default()),
+            EnvironmentManager::without_environments(config.http_client_factory()),
+            &super::super::Environment {
+                api_key: Some("test".into()),
+                base_url: None,
+                scratch_root: home.path().to_owned(),
+            },
+        )
+        .await?;
+        let mut options = StartThreadOptions::new(config.clone());
+        options.environments = Some(vec![]);
+        let first = Session::start(manager.clone(), options, None).await?;
+        let mut options = StartThreadOptions::new(config);
+        options.environments = Some(vec![]);
+        let second = Session::start(manager.clone(), options, None).await?;
+
+        // This local catalog request queues a real event without a model call.
+        let id = second
+            .thread
+            .submit(Op::RealtimeConversationListVoices)
+            .await?;
+        let mut children = Children::new(&manager, first.thread_id).await?;
+        children.refresh(true).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while second.thread.queued_event_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(children.next(true).await.is_none());
+            loop {
+                let event = second.next_event().await?;
+                if event.id == id {
+                    assert!(matches!(
+                        event.msg,
+                        EventMsg::RealtimeConversationListVoicesResponse(_)
+                    ));
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+        first.close().await?;
+        second.close().await?;
+        Ok(())
+    }
+}
