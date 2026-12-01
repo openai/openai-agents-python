@@ -1,0 +1,166 @@
+name: Codex release wheels
+
+on:
+  pull_request:
+    branches: [v1-alpha]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-release-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  sdk:
+    if: >-
+      github.repository == 'openai/openai-agents-python' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.head_ref, 'release/v1.')
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.candidate.outputs.version }}
+      wheel: ${{ steps.sdk.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: '0.11.14'
+          python-version: '3.12'
+          enable-cache: false
+      - name: Require a matching alpha version before building either wheel
+        id: candidate
+        shell: python
+        run: |
+          import os, re, tomllib
+          from pathlib import Path
+          native = tomllib.loads(Path('native/codex/Cargo.toml').read_text())['package']['version']
+          sdk = tomllib.loads(Path('pyproject.toml').read_text())['project']['version']
+          if not re.fullmatch(r'1\.\d+\.\d+-alpha\.\d+', native) or os.environ['GITHUB_HEAD_REF'] != f'release/v{native}':
+              raise SystemExit('The release branch must match the native alpha version.')
+          version = native.replace('-alpha.', 'a')
+          if sdk not in (version, native):
+              raise SystemExit(f'Expected SDK version {version}, found {sdk}.')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'version={version}', file=output)
+      - run: uv build --wheel
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: sdk
+        with:
+          name: sdk-${{ github.run_attempt }}
+          path: dist/openai_agents-${{ steps.candidate.outputs.version }}-py3-none-any.whl
+          if-no-files-found: error
+          retention-days: 14
+
+  wheels:
+    needs: sdk
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: manylinux_2_28_x86_64
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:9555ba6c479fa69a2aa80ad1dc57154a60d562b19df159361d9379a02beb1e36
+          - runner: ubuntu-24.04-arm
+            platform: manylinux_2_28_aarch64
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:cb37f0d66c8a75abb93cf6085cad1f1427cd7208f0c0fc48359bb1eea9924f21
+          - runner: macos-15
+            platform: macosx_11_0_arm64
+            image: ''
+          - runner: windows-2025
+            platform: win_amd64
+            image: ''
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image || null }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.sdk.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      RUSTUP_TOOLCHAIN: '1.99.1'
+      CARGO_INCREMENTAL: '0'
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: '0.11.14'
+          enable-cache: false
+      - name: Set short Cargo paths for the Codex checkout on Windows
+        if: runner.os == 'Windows'
+        run: |
+          echo "CARGO_HOME=$RUNNER_TEMP/c" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/t" >> "$GITHUB_ENV"
+      - name: Set up Rust and static OpenSSL in the manylinux image
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/setup-codex-manylinux.sh
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.sdk.outputs.wheel }}
+          merge-multiple: true
+          path: dist
+      - name: Compile the native extension
+        run: |
+          args="--profile release"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            args="$args --compatibility manylinux_2_28"
+          fi
+          uv build --wheel --python 3.12 native/codex --config-setting "build-args=$args" --out-dir dist
+      - name: Check the wheel pair and generate the release install command
+        shell: python
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          import hashlib, os
+          from pathlib import Path
+          version, platform = os.environ['VERSION'], os.environ['PLATFORM']
+          dist = Path('dist')
+          files = [
+              f'openai_agents-{version}-py3-none-any.whl',
+              f'openai_agents_codex_native-{version}-cp310-abi3-{platform}.whl',
+          ]
+          if set(files) != {p.name for p in dist.glob('*.whl')}:
+              raise SystemExit(f'Expected exactly {files}')
+          tag = os.environ['GITHUB_HEAD_REF'].removeprefix('release/')
+          url = 'https://github.com/openai/openai-agents-python/releases/download/' + tag
+          sums, links = [], []
+          for name in files:
+              digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
+              sums.append(f'{digest}  {name}\n')
+              links.append(f'"{url}/{name}#sha256={digest}"')
+          (dist / 'SHA256SUMS').write_text(''.join(sums))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              print(f'### {platform} at {os.environ["SOURCE_SHA"]}\n', file=summary)
+              print('Install after publication.\n\n~~~sh', file=summary)
+              print('python -m pip install --only-binary=:all:', *links, file=summary)
+              print('~~~', file=summary)
+      - name: Exercise both installed wheels outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          source_dir="$GITHUB_WORKSPACE"
+          if [[ "$RUNNER_OS" == Windows ]]; then source_dir=$(cygpath -u "$source_dir"); fi
+          for version in 3.10 3.14; do
+            uv venv --python "$version" "verify-$version"
+            python="verify-$version/bin/python"
+            if [[ "$RUNNER_OS" == Windows ]]; then python="verify-$version/Scripts/python.exe"; fi
+            uv pip install --python "$python" --only-binary=:all: "$source_dir"/dist/*.whl pytest
+            "$python" -I -c 'from agents.codex import codex_version; from importlib.metadata import version; assert codex_version() == version("openai-codex-cli-bin")'
+            "$python" -I -m pytest "$source_dir/integration_tests/codex/test_session.py::test_collect_result_after_partial_or_complete_stream"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: codex-${{ matrix.platform }}-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: |
+            dist/*.whl
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

@@ -99,3 +99,12 @@ merge, an authorized maintainer verifies the exact merged source/version before 
 an annotated version tag and GitHub Release. Stop if the tag already exists. Resume Release
 Please only after both exist, then restore the automated readiness requirement and enable
 switch. Never use the manual path as an implicit workaround for a failed automated check.
+
+## Embedded Codex previews on `v1-alpha`
+
+Use GitHub prereleases for the two-package preview. The `Codex release wheels` workflow builds candidates with read-only permissions. A maintainer publishes the reviewed files separately.
+
+1. Choose an unused `v1.X.Y-alpha.N` tag and open `release/v1.X.Y-alpha.N` from this repository into `v1-alpha`. Set the SDK version in `pyproject.toml` and `src/agents/version.py` to `1.X.YaN` and the version in `native/codex/Cargo.toml` to `1.X.Y-alpha.N`. Update `uv.lock` and `native/codex/Cargo.lock`. Keep the dependency pins intact.
+2. Wait for the SDK and session checks, all four release builds, and maintainer approval of the same PR head. The release workflow installs the optimized wheels on CPython 3.10 and 3.14 and exercises an offline conversation. The [installation guide](../native/codex/README.md#choose-a-platform) lists the targets.
+3. Download all four `codex-<platform>-<commit>-<attempt>` artifacts from that successful run. Verify each pair against its `SHA256SUMS` and confirm that all copies of the SDK wheel have the same hash. Keep one SDK wheel, four native wheels and a combined `SHA256SUMS` with one entry per wheel. Keep the run URL and the four hash-pinned installation commands from its summary.
+4. After merge, verify that the release commit on `v1-alpha` has the same Git tree as the reviewed PR head. If it differs, prepare a fresh candidate. With publication approval, create the unused tag at the verified commit and a GitHub **prerelease**. Attach the five wheels and checksums. Include the run URL and the four platform-specific commands in the release notes. Confirm that the downloaded assets match the reviewed hashes.

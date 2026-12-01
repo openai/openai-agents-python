@@ -24,6 +24,8 @@ Explore the [examples](https://github.com/openai/openai-agents-python/tree/main/
 
 ## Get started
 
+> **Embedded Codex preview** — To use `agents.codex.Agent`, [install the two preview wheels and run your first turn](native/codex/README.md#install-the-preview). Use the PyPI instructions below for `agents.Agent` and `agents.Runner`.
+
 To get started, set up your Python environment (Python 3.10 or newer required), and then install OpenAI Agents SDK package.
 
 ### venv

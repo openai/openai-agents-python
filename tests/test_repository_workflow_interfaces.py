@@ -209,8 +209,13 @@ def test_release_checks_fail_closed(tmp_path: Path, failed_check: str | None) ->
     assert build["needs"] == "checks"
     assert check["shell"] == "bash"
     assert check["env"] == {"OPENAI_API_KEY": "fake-for-tests", "UV_LOCKED": "1"}
+    assert checks["if"] == (
+        "${{ !(github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v1.')"
+        " && contains(github.event.release.tag_name, '-alpha.')) }}"
+    )
+    assert "if" not in build and "if" not in jobs["publish"]
     for job in (checks, build, jobs["publish"]):
-        assert "if" not in job and "continue-on-error" not in job
+        assert "continue-on-error" not in job
         for step in job["steps"]:
             assert "continue-on-error" not in step
             if step.get("name") in {
@@ -305,6 +310,25 @@ def test_release_checks_reject_stale_lockfile(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "lockfile" in result.stderr and "needs to be updated" in result.stderr
     assert lockfile.read_bytes() == original_lock
+
+
+def test_codex_release_wheels_require_a_same_repo_alpha_release_pr() -> None:
+    workflows = ROOT / ".github" / "workflows"
+    release = yaml.load((workflows / "codex-release.yml").read_text(), Loader=yaml.BaseLoader)
+    assert release["on"] == {"pull_request": {"branches": ["v1-alpha"]}}
+    assert release["permissions"] == {"contents": "read"}
+    sdk, wheels = release["jobs"]["sdk"], release["jobs"]["wheels"]
+    assert sdk["if"].split(" && ") == [
+        "github.repository == 'openai/openai-agents-python'",
+        "github.event.pull_request.head.repo.full_name == github.repository",
+        "startsWith(github.head_ref, 'release/v1.')",
+    ]
+    assert wheels["needs"] == "sdk"
+    for job in (sdk, wheels):
+        assert job["steps"][0]["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
+    ordinary = (workflows / "codex-sessions.yml").read_text()
+    assert "--profile dev" in ordinary and "--profile release" not in ordinary
+    assert "actions/upload-artifact" not in ordinary
 
 
 def test_release_build_is_isolated_from_test_execution() -> None:
