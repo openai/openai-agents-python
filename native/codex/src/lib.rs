@@ -158,8 +158,8 @@ struct StartRequest {
     tools: String,
     instructions: Option<String>,
     settings: serde_json::Value,
-    closing: watch::Receiver<()>,
-    reply: mpsc::UnboundedSender<NativeResult<Arc<ThreadLease>>>,
+    closing: watch::Receiver<bool>,
+    reply: oneshot::Sender<NativeResult<Arc<ThreadLease>>>,
 }
 
 enum ManagerCommand {
@@ -191,7 +191,7 @@ impl Drop for ActorThreads {
 
 async fn start_thread(
     services: Arc<CoreServices>,
-    request: &StartRequest,
+    request: &mut StartRequest,
 ) -> NativeResult<Arc<ThreadLease>> {
     let settings = &request.settings;
     let mut config = prepare_config(&services, settings).await?;
@@ -212,11 +212,11 @@ async fn start_thread(
     {
         options.prompt_cache_key = codex_core_api::PromptCacheKey::Custom(key.to_owned());
     }
-    // Only the lookup can be dropped safely. Once Core starts, the actor owns its cleanup.
-    let mut closing = request.closing.clone();
+    // Cancellation can drop the executor lookup. Once Core starts the thread, the
+    // actor must join it even if the Python caller has gone away.
     options.environments = tokio::select! {
         biased;
-        _ = closing.changed() => return Err("The Codex provider is closed.".into()),
+        _ = request.closing.wait_for(|closing| *closing) => return Err("The Codex provider is closed.".into()),
         _ = request.reply.closed() => return Err("The Codex startup was cancelled.".into()),
         result = config::thread_environments(&services, &options.config, settings) => result?,
     };
@@ -235,7 +235,7 @@ async fn start_thread(
             });
         Some(tokio::sync::Mutex::new(receiver))
     };
-    if closing.has_changed().unwrap_or(true) || request.reply.is_closed() {
+    if *request.closing.borrow() || request.reply.is_closed() {
         return Err("The Codex startup was cancelled.".into());
     }
     let created = Box::pin(services.manager.start_thread(options))
@@ -274,7 +274,7 @@ async fn manager_actor(
     let mut threads = ActorThreads::default();
     while let Some(command) = commands.recv().await {
         match command {
-            ManagerCommand::Start(request) => {
+            ManagerCommand::Start(mut request) => {
                 if closed.load(Ordering::Acquire) || request.reply.is_closed() {
                     let _ = request
                         .reply
@@ -311,7 +311,7 @@ async fn manager_actor(
                         .send(Err("The Codex provider is closed.".to_owned()));
                     continue;
                 }
-                let result = start_thread(host.expect("initialized services"), &request).await;
+                let result = start_thread(host.expect("initialized services"), &mut request).await;
                 if let Ok(thread) = &result {
                     threads.0.retain(|entry| {
                         entry.cleanup.get().is_none_or(|cleanup| {
@@ -340,9 +340,9 @@ async fn manager_actor(
 }
 
 struct ManagerState {
+    closing: watch::Sender<bool>,
     commands: mpsc::UnboundedSender<ManagerCommand>,
     closed: Arc<AtomicBool>,
-    closing: watch::Sender<()>,
     cleanup: OnceLock<Cleanup>,
 }
 
@@ -351,7 +351,7 @@ impl ManagerState {
         self.cleanup
             .get_or_init(|| {
                 self.closed.store(true, Ordering::Release);
-                self.closing.send_replace(());
+                self.closing.send_replace(true);
                 let (reply, result) = oneshot::channel();
                 let sent = self.commands.send(ManagerCommand::Close(reply)).is_ok();
                 async move {
@@ -407,9 +407,9 @@ impl Manager {
         ));
         Ok(Self {
             state: ManagerState {
+                closing: watch::channel(false).0,
                 commands,
                 closed,
-                closing: watch::channel(()).0,
                 cleanup: OnceLock::new(),
             },
         })
@@ -427,7 +427,7 @@ impl Manager {
         if self.state.closed.load(Ordering::Acquire) {
             return Err(py_error("The Codex provider is closed."));
         }
-        let (reply, mut result) = mpsc::unbounded_channel();
+        let (reply, result) = oneshot::channel();
         self.state
             .commands
             .send(ManagerCommand::Start(StartRequest {
@@ -442,9 +442,8 @@ impl Manager {
             .map_err(|_| py_error("The Codex manager stopped unexpectedly."))?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let lease = result
-                .recv()
                 .await
-                .ok_or_else(|| py_error("The Codex manager stopped unexpectedly."))?
+                .map_err(|_| py_error("The Codex manager stopped unexpectedly."))?
                 .map_err(py_error)?;
             if let Some(tools) = mcp_tools {
                 mcp_results::verify(&lease.thread, &tools).await?;
@@ -683,7 +682,7 @@ impl Thread {
 #[pymodule]
 fn _codex_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CODEX_VERSION", "0.172.0")?;
-    m.add("CODEX_REVISION", "3d86e43b075adeba2193ec5c22ac92f55afd82e6")?;
+    m.add("CODEX_REVISION", env!("CODEX_REVISION"))?;
     m.add_class::<Manager>()?;
     m.add_class::<Thread>()
 }

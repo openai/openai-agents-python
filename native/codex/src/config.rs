@@ -26,7 +26,7 @@ use codex_protocol::models::{PermissionProfile, SandboxEnforcement};
 use codex_protocol::openai_models::{InputModality, ModelInfo, WebSearchToolType};
 use codex_protocol::permissions::{
     FileSystemAccessMode, FileSystemSandboxEntry, FileSystemSandboxPolicy,
-    FileSystemSandboxPolicyContext, compatibility_sandbox_policy_for_permission_profile,
+    FileSystemSandboxPolicyContext,
 };
 use codex_protocol::protocol::{SandboxPolicy, TurnEnvironmentRequest};
 use codex_utils_path_uri::{LegacyAppPathString, PathConvention, PathUri, Platform};
@@ -54,7 +54,7 @@ pub struct CoreServices {
     helpers: HelperPaths,
 }
 
-// A child must not regain an unrestricted catalog when Core refreshes its provider.
+// Keep the child profile's restricted catalog when Core refreshes its runtime.
 struct ChildCatalog(SharedModelsManager);
 
 impl ModelCatalogFactory for ChildCatalog {
@@ -69,6 +69,8 @@ impl ModelCatalogFactory for ChildCatalog {
 }
 
 const INVALID_LOCAL_CWD: &str = "Codex cwd must name an existing directory";
+const INVALID_REMOTE_CWD: &str =
+    "Codex cwd must name an existing directory on the remote executor.";
 
 fn config_builder(use_scratch: bool) -> ConfigBuilder {
     let builder = ConfigBuilder::default();
@@ -77,6 +79,11 @@ fn config_builder(use_scratch: bool) -> ConfigBuilder {
     } else {
         builder
     }
+}
+
+// Bound Git root discovery to the scratch directory, including on policy refresh.
+fn isolate_scratch_project(cwd: &Path) -> std::io::Result<()> {
+    std::fs::File::create_new(cwd.join(".git")).map(drop)
 }
 
 struct HelperPaths {
@@ -226,13 +233,6 @@ fn destination_policy(application: Option<&ApplicationRequirementsToml>) -> Dest
     }
 }
 
-// Core still looks for an enclosing Git root when project layers are disabled.
-// An empty .git file ends that search without naming a repository or overriding
-// any user configuration. The private directory lives through every config refresh.
-fn isolate_scratch_project(cwd: &Path) -> std::io::Result<()> {
-    std::fs::File::create_new(cwd.join(".git")).map(drop)
-}
-
 fn parse_overrides(overrides: Vec<String>) -> Result<Vec<(String, toml::Value)>> {
     overrides
         .into_iter()
@@ -290,7 +290,6 @@ fn apply_sdk_defaults(config: &mut Config) -> Result<()> {
     if !configured("shell_environment_policy", "inherit") {
         config.permissions.shell_environment_policy.inherit = ShellEnvironmentPolicyInherit::Core;
     }
-    // Preserve the SDK's image detail behavior unless the caller or managed policy opts in.
     let budget = Feature::UnifiedImageBudget;
     if !configured("features", budget.key()) {
         config.features.disable(budget).map_err(|e| e.to_string())?;
@@ -359,40 +358,36 @@ pub async fn build_services(
     attempt: &Value,
 ) -> Result<CoreServices> {
     codex_utils_rustls_provider::ensure_rustls_crypto_provider();
-    let requested_cwd = match attempt.get("requested_cwd") {
-        None => cwd.clone(),
-        Some(Value::String(path)) => PathBuf::from(path),
-        #[cfg(unix)]
-        Some(bytes @ Value::Array(_)) => {
-            use std::os::unix::ffi::OsStringExt;
-            let bytes = serde_json::from_value(bytes.clone()).map_err(|_| INVALID_REMOTE_CWD)?;
-            PathBuf::from(std::ffi::OsString::from_vec(bytes))
-        }
-        _ => return Err(INVALID_REMOTE_CWD.into()),
-    };
-    let local_cwd = match cwd.canonicalize() {
+    let requested_cwd = attempt
+        .get("requested_cwd")
+        .map(remote_cwd_path)
+        .transpose()?
+        .unwrap_or_else(|| cwd.clone());
+    let local = match cwd.canonicalize() {
         Ok(path) => path.is_dir().then_some(path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err(INVALID_LOCAL_CWD.into()),
     };
-    if local_cwd.is_none() && (children.is_some() || flag(attempt, "sdk_sandbox")) {
+    if local.is_none() && (children.is_some() || flag(attempt, "sdk_sandbox")) {
         return Err(INVALID_LOCAL_CWD.into());
     }
     let home = find_codex_home().map_err(|e| e.to_string())?.to_path_buf();
-    let (cwd, config_scratch, prepared) = if let Some(local) = local_cwd {
-        (local, None, None)
-    } else {
-        // Discover once, without connecting until the effective network policy is known.
-        let prepared = EnvironmentManager::prepare_from_codex_home(&home)
-            .await
-            .map_err(|_| INVALID_LOCAL_CWD)?;
-        if !prepared.default_environment_is_remote() {
-            return Err(INVALID_LOCAL_CWD.into());
+    let (cwd, config_scratch, prepared) = match local {
+        Some(path) => (path, None, None),
+        None => {
+            // Codex needs host scratch space for runtime files even with a remote executor.
+            // Discover the configured executor first, and connect only after loading policy.
+            let prepared = EnvironmentManager::prepare_from_codex_home(&home)
+                .await
+                .map_err(|_| INVALID_LOCAL_CWD)?;
+            if !prepared.default_environment_is_remote() {
+                return Err(INVALID_LOCAL_CWD.into());
+            }
+            let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let path = scratch.path().canonicalize().map_err(|e| e.to_string())?;
+            isolate_scratch_project(&path).map_err(|e| e.to_string())?;
+            (path, Some(scratch), Some(prepared))
         }
-        let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let local = scratch.path().canonicalize().map_err(|e| e.to_string())?;
-        isolate_scratch_project(&local).map_err(|e| e.to_string())?;
-        (local, Some(scratch), Some(prepared))
     };
     let helpers = HelperPaths::prepare(helper_executable)?;
     let mut overrides = parse_overrides(overrides)?;
@@ -518,6 +513,7 @@ pub async fn build_services(
         installation_id.clone(),
         Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
     );
+
     if let Some(profile) = &children {
         profile.validate(&config)?;
         let name = attempt["model"]
@@ -551,28 +547,24 @@ pub async fn build_services(
     let paths = paths.with_allowed_symlinked_codex_home(
         codex_config::allowed_symlinked_codex_home(&config.config_layer_stack, &config.codex_home),
     );
-    let environments = Arc::new(
-        match prepared {
-            Some(prepared) => {
-                let manager = prepared
-                    .build(Some(paths), config.http_client_factory())
-                    .map_err(|e| e.to_string())?;
-                if !only_remote_environments(&manager) {
-                    return Err(INVALID_LOCAL_CWD.into());
-                }
-                Ok(manager)
+    let environments = Arc::new(match prepared {
+        Some(prepared) => {
+            let manager = prepared
+                .build(Some(paths), config.http_client_factory())
+                .map_err(|e| e.to_string())?;
+            if !only_remote_environments(&manager) {
+                return Err(INVALID_LOCAL_CWD.into());
             }
-            None => {
-                EnvironmentManager::from_codex_home(
-                    config.codex_home.clone(),
-                    Some(paths),
-                    config.http_client_factory(),
-                )
-                .await
-            }
+            manager
         }
+        None => EnvironmentManager::from_codex_home(
+            config.codex_home.clone(),
+            Some(paths),
+            config.http_client_factory(),
+        )
+        .await
         .map_err(|e| e.to_string())?,
-    );
+    });
     let state_db = if children.is_some() {
         None
     } else {
@@ -780,8 +772,8 @@ fn configure_tools(
     Ok(())
 }
 
-fn legacy_sandbox_policy(config: &Config) -> codex_protocol::protocol::SandboxPolicy {
-    compatibility_sandbox_policy_for_permission_profile(
+fn legacy_sandbox_policy(config: &Config) -> SandboxPolicy {
+    codex_protocol::permissions::compatibility_sandbox_policy_for_permission_profile(
         &config.permissions.effective_permission_profile(),
         config.cwd.as_path(),
     )
@@ -916,18 +908,103 @@ fn same_policy_source(auth: &AuthManager, generation: u64) -> bool {
     auth.auth_change_state_receiver().borrow().source_generation == generation
 }
 
-// A local attachment needs a real host workspace, even when the primary executor is remote.
-fn only_remote_environments(manager: &EnvironmentManager) -> bool {
-    let ids = manager.default_environment_ids();
+fn only_remote_environments(environments: &EnvironmentManager) -> bool {
+    let ids = environments.default_environment_ids();
     !ids.is_empty()
         && ids.iter().all(|id| {
-            manager
+            environments
                 .get_environment(id)
                 .is_some_and(|env| env.is_remote())
         })
 }
 
-/// Keep Core's configured attachment order and resolve the primary remote cwd on its owner.
+pub(crate) fn remote_cwd_path(value: &Value) -> Result<PathBuf> {
+    match value {
+        Value::String(path) => Ok(path.into()),
+        #[cfg(unix)]
+        Value::Array(_) => {
+            use std::os::unix::ffi::OsStringExt;
+            let bytes = serde_json::from_value(value.clone()).map_err(|_| INVALID_REMOTE_CWD)?;
+            Ok(std::ffi::OsString::from_vec(bytes).into())
+        }
+        _ => Err(INVALID_REMOTE_CWD.into()),
+    }
+}
+
+// Both the direct sandbox connection and configured Runner environments resolve
+// paths on the executor. Only a directory can become the workspace root.
+async fn remote_directory(
+    fs: &dyn codex_exec_server::ExecutorFileSystem,
+    path: &PathUri,
+) -> Result<PathUri> {
+    let cwd = fs
+        .canonicalize(path, None)
+        .await
+        .map_err(|_| INVALID_REMOTE_CWD)?;
+    if cwd.infer_path_convention() != path.infer_path_convention() {
+        return Err(INVALID_REMOTE_CWD.into());
+    }
+    let metadata = fs
+        .get_metadata(&cwd, Default::default(), None)
+        .await
+        .map_err(|_| INVALID_REMOTE_CWD)?;
+    if !metadata.is_directory {
+        return Err(INVALID_REMOTE_CWD.into());
+    }
+    Ok(cwd)
+}
+
+async fn resolve_remote_cwd(
+    fs: &dyn codex_exec_server::ExecutorFileSystem,
+    (mut path, parts): (PathUri, Vec<&OsStr>),
+) -> Result<PathUri> {
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            path = remote_directory(fs, &path).await?;
+        }
+        path = remote_cwd_component(path, part)?;
+    }
+    remote_directory(fs, &path).await
+}
+
+pub(crate) async fn resolve_remote_environment(
+    environments: &EnvironmentManager,
+    environment_id: &str,
+    anchored: &Path,
+    original: &Path,
+) -> Result<PathUri> {
+    let environment = environments
+        .get_environment(environment_id)
+        .filter(|env| env.is_remote())
+        .ok_or("Missing remote Codex environment.")?;
+    environment
+        .wait_until_ready()
+        .await
+        .map_err(|_| "Unable to connect to the configured Codex environment.")?;
+    let info = environment.info().await.map_err(|_| INVALID_REMOTE_CWD)?;
+    let convention = Platform::from_platform_os(info.platform_os.as_deref())
+        .path_convention()
+        .unwrap_or_else(PathConvention::native);
+    let fs = environment.get_filesystem();
+    resolve_remote_cwd(
+        fs.as_ref(),
+        remote_cwd_parts(convention, anchored, original)?,
+    )
+    .await
+}
+
+fn set_remote_cwd(request: &mut TurnEnvironmentRequest, cwd: PathUri) {
+    for root in &mut request.workspace_roots {
+        if *root == request.cwd {
+            *root = cwd.clone();
+        }
+    }
+    request.cwd = cwd;
+}
+
 pub async fn thread_environments(
     services: &CoreServices,
     config: &Config,
@@ -947,6 +1024,7 @@ pub async fn thread_environments(
             Ok(None)
         };
     }
+    // Preserve Core's order and explicit, unrelated workspace roots.
     let mut requests = services
         .manager
         .default_environment_requests(&config.cwd, &config.workspace_roots);
@@ -954,56 +1032,25 @@ pub async fn thread_environments(
     {
         return Err("Missing default Codex environment.".into());
     }
+    let original = attempt
+        .get("original_cwd")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .unwrap_or(&services.requested_cwd);
     for request in &mut requests {
-        let remote = environments
-            .get_environment(&request.environment_id)
-            .filter(|env| env.is_remote())
-            .ok_or("Missing remote Codex environment.")?;
-        remote
-            .wait_until_ready()
-            .await
-            .map_err(|_| "Unable to connect to the configured Codex environment.")?;
-        let info = remote.info().await.map_err(|_| INVALID_REMOTE_CWD)?;
-        let convention = Platform::from_platform_os(info.platform_os.as_deref())
-            .path_convention()
-            .unwrap_or_else(PathConvention::native);
-        let original = attempt
-            .get("original_cwd")
-            .and_then(Value::as_str)
-            .map(Path::new)
-            .unwrap_or(&services.requested_cwd);
-        let parts = remote_cwd_parts(convention, &services.requested_cwd, original)?;
-        resolve_remote_cwd(remote.get_filesystem().as_ref(), request, parts).await?;
+        let cwd = resolve_remote_environment(
+            &environments,
+            &request.environment_id,
+            &services.requested_cwd,
+            original,
+        )
+        .await?;
+        set_remote_cwd(request, cwd);
         if services.config_scratch.is_none() {
             break;
         }
     }
     Ok(Some(requests))
-}
-
-const INVALID_REMOTE_CWD: &str =
-    "Codex cwd must name an existing directory on the remote executor.";
-
-async fn remote_directory(
-    fs: &dyn codex_exec_server::ExecutorFileSystem,
-    path: &PathUri,
-) -> Result<PathUri> {
-    let cwd = fs
-        .canonicalize(path, None)
-        .await
-        .map_err(|_| INVALID_REMOTE_CWD)?;
-    if cwd.infer_path_convention() != path.infer_path_convention() {
-        return Err(INVALID_REMOTE_CWD.into());
-    }
-    if !fs
-        .get_metadata(&cwd, Default::default(), None)
-        .await
-        .map_err(|_| INVALID_REMOTE_CWD)?
-        .is_directory
-    {
-        return Err(INVALID_REMOTE_CWD.into());
-    }
-    Ok(cwd)
 }
 
 // Stop before the first parent so the executor can resolve any symlink first.
@@ -1160,36 +1207,12 @@ fn opaque_posix_component(path: &PathUri, part: &str) -> Result<PathUri> {
     encode(&bytes)
 }
 
-async fn resolve_remote_cwd(
-    fs: &dyn codex_exec_server::ExecutorFileSystem,
-    request: &mut TurnEnvironmentRequest,
-    (mut path, parts): (PathUri, Vec<&OsStr>),
-) -> Result<()> {
-    for part in parts {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        if part == ".." {
-            path = remote_directory(fs, &path).await?;
-        }
-        path = remote_cwd_component(path, part)?;
-    }
-    let cwd = remote_directory(fs, &path).await?;
-    for root in &mut request.workspace_roots {
-        if *root == request.cwd {
-            *root = cwd.clone();
-        }
-    }
-    request.cwd = cwd;
-    Ok(())
-}
-
 pub async fn prepare_config(services: &CoreServices, attempt: &Value) -> Result<Config> {
-    if services.config_scratch.is_some() && flag(attempt, "sdk_sandbox") {
-        return Err(INVALID_LOCAL_CWD.into());
-    }
     let mut overrides = services.overrides.clone();
     let sdk_sandbox = flag(attempt, "sdk_sandbox");
+    if sdk_sandbox && services.config_scratch.is_some() {
+        return Err(INVALID_LOCAL_CWD.into());
+    }
     let deferred = strings(attempt, "deferred_namespaces");
     if deferred.iter().any(|n| n == "functions") {
         return Err("Codex native tool discovery reserves the functions namespace; use another namespace for deferred SDK tools".into());
@@ -1768,19 +1791,16 @@ mod tests {
             remote_cwd_parts(PathConvention::Posix, path, path).unwrap()
         }
         let fs = codex_exec_server::LOCAL_FS.as_ref();
-        resolve_remote_cwd(fs, &mut request, parts(&alias))
-            .await
-            .unwrap();
+        let cwd = resolve_remote_cwd(fs, parts(&alias)).await.unwrap();
+        set_remote_cwd(&mut request, cwd);
         assert_eq!(request.cwd, uri(&target));
         assert_eq!(request.workspace_roots, vec![uri(&target), extra]);
 
         use std::os::unix::ffi::OsStrExt;
         let byte_alias = target.join(OsStr::from_bytes(b"alias-\xff"));
         std::os::unix::fs::symlink(&target, &byte_alias).unwrap();
-        resolve_remote_cwd(fs, &mut request, parts(&byte_alias))
-            .await
-            .unwrap();
-        assert_eq!(request.cwd, uri(&target));
+        let cwd = resolve_remote_cwd(fs, parts(&byte_alias)).await.unwrap();
+        assert_eq!(cwd, uri(&target));
 
         let file = target.join("file");
         std::fs::write(&file, b"").unwrap();
@@ -1788,21 +1808,17 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         let link = target.join("link");
         std::os::unix::fs::symlink(&nested, &link).unwrap();
-        resolve_remote_cwd(fs, &mut request, parts(&link.join("..")))
+        let cwd = resolve_remote_cwd(fs, parts(&link.join("..")))
             .await
             .unwrap();
-        assert_eq!(request.cwd, uri(&target.join("other")));
+        assert_eq!(cwd, uri(&target.join("other")));
         assert!(
-            resolve_remote_cwd(fs, &mut request, parts(&file.join("..")))
+            resolve_remote_cwd(fs, parts(&file.join("..")))
                 .await
                 .is_err()
         );
         for invalid in [file, target.join("missing")] {
-            assert!(
-                resolve_remote_cwd(fs, &mut request, parts(&invalid))
-                    .await
-                    .is_err()
-            );
+            assert!(resolve_remote_cwd(fs, parts(&invalid)).await.is_err());
         }
     }
 

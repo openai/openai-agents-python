@@ -75,10 +75,10 @@ from .interface import Model, ModelProvider, ModelTracing
 
 
 def _remote_cwd_text(path: str) -> str:
+    # Surrogate-escaped filesystem bytes travel in requested_cwd, outside the JSON string.
     try:
         path.encode("utf-8")
     except UnicodeEncodeError:
-        # The private JSON settings cannot carry surrogate escapes.
         return ""
     return path
 
@@ -154,24 +154,23 @@ class CodexProvider(ModelProvider):
         if children is not None and not isinstance(children, CodexChildren):
             raise TypeError("children must be a CodexChildren declaration.")
         self._children = children
+        # Resolve locally for config and approval identity, and retain the spelling
+        # the executor needs to follow its own symlinks before evaluating "..".
         original = os.fspath(cwd) if cwd is not None else None
-        # Path preserves the components of a pathlib path from another platform.
-        local = cwd if isinstance(cwd, _PurePath) else original
-        path = Path(local) if local is not None else Path.cwd()
+        source = cwd if isinstance(cwd, _PurePath) else original
+        path = Path(source) if source is not None else Path.cwd()
         self._cwd = str(path.resolve() if original is not None else path)
         try:
-            requested = str(path.absolute())
+            anchored = str(path.absolute())
         except OSError:
-            # Local resolution can succeed even when the cwd no longer has a name.
-            # An empty spelling fails only if the executor needs the missing anchor.
-            requested = ""
-        # Keep the caller's spelling until the selected executor's path convention is known.
+            # A removed process cwd can still have a resolvable local alias.
+            anchored = ""
         self._cwd_settings: dict[str, str | list[int]] = {
-            "original_cwd": _remote_cwd_text(original if original is not None else requested)
+            "original_cwd": _remote_cwd_text(original if original is not None else anchored)
         }
-        if requested != self._cwd:
+        if anchored != self._cwd:
             self._cwd_settings["requested_cwd"] = (
-                list(os.fsencode(requested)) if os.name == "posix" else _remote_cwd_text(requested)
+                list(os.fsencode(anchored)) if os.name == "posix" else _remote_cwd_text(anchored)
             )
         self._config_overrides = tuple(config_overrides)
         self._api_key = api_key
@@ -224,8 +223,7 @@ class CodexProvider(ModelProvider):
         if checkpoint.get("cwd") != self._cwd:
             raise UserError("This Codex approval belongs to a different workspace or SDK version.")
 
-        settings: dict[str, Any] = {"model": checkpoint["model"]}
-        settings.update(self._cwd_settings)
+        settings: dict[str, Any] = {"model": checkpoint["model"], **self._cwd_settings}
         observations = CodexOperationTracing(set(), expect_model=False)
         resources = AsyncExitStack()
         watcher: asyncio.Task[None] | None = None
@@ -605,6 +603,7 @@ class _CodexModel(Model):
                 "search_content_types": web.search_content_types,
             }
         settings = {
+            **provider._cwd_settings,
             "model": self._name,
             "reasoning_effort": effort,
             "reasoning_summary": summary,
@@ -622,7 +621,6 @@ class _CodexModel(Model):
                 if isinstance(part, dict)
             ),
         }
-        settings.update(provider._cwd_settings)
         schema = (
             output_schema.json_schema()
             if output_schema is not None
