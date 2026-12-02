@@ -1,6 +1,12 @@
 # OpenAI Agents SDK
 
-Build Python agents that can call your functions, act on the results, and continue conversations. The SDK runs the Codex agent loop inside your Python worker while your application controls its tools, approvals, and storage.
+Build Python agents that use your tools to answer questions and handle tasks across multiple steps.
+
+## Why Codex?
+
+"Where's my order?" might require one lookup or several. If the order is late, the agent can check carrier status before answering. If it is on time, it can answer from the first result.
+
+v1 embeds the [same agent loop used by the Codex CLI](https://developers.openai.com/blog/codex-as-a-platform) in your Python process. Codex manages model requests, tool results, and context, and can [compact long conversations](https://openai.com/index/unrolling-the-codex-agent-loop/). Your app controls access, approvals, and storage, and can resume from a checkpoint. SDK upgrades can bring Codex loop improvements to your agent.
 
 ## Install
 
@@ -39,23 +45,21 @@ asyncio.run(main())
 
 Expect an answer of two days, though the wording can vary.
 
-## Why Codex?
-
-The v1 SDK embeds the engine used by the Codex CLI in your Python worker without running an App Server. When `delivery_days` returns `2`, Codex adds the result to the conversation and asks the model for the next step. With workspace access, it can use a failing test's output to guide an edit and rerun.
-
-Codex can also [compact growing context](https://openai.com/index/unrolling-the-codex-agent-loop/), delegate to child agents, and save checkpoints so another worker can resume the conversation. As SDK versions adopt [Codex loop improvements](https://developers.openai.com/blog/codex-as-a-platform), your application gets them without reimplementing the loop in Python.
+The decorator exposes `delivery_days` as a tool. Codex passes its result back to the model.
 
 See how to [resume a conversation](native/codex/README.md#run-and-resume-a-conversation), [grant workspace access](native/codex/README.md#choose-where-to-run-commands), [add optional dependencies](native/codex/README.md#install-optional-dependencies), or [build from source](native/codex/README.md#build-from-source).
 
 ## Choose an interface
 
-| Interface | Task | Who runs the loop or workflow | Example |
+Start with the task and who should run it. Choose a model call, an agent run by OpenAI or your app, or an interface to Codex.
+
+| Task | Interface | Who owns the workflow | Example |
 | --- | --- | --- | --- |
-| [Agents SDK](#install) | Build an agent with your Python tools. | Your Python worker runs Codex. | Estimate delivery time. |
-| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Let OpenAI run an agent. | OpenAI runs the loop and manages session state. | Investigate an alert and resume the session. |
-| [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | Automate Codex for coding tasks. | Its Python library controls a local App Server. | Diagnose a failing CI job. |
-| [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/) | Call a model directly. | Your application manages workflow steps and custom tool calls. | Classify a support ticket. |
-| [Codex App Server](https://learn.chatgpt.com/docs/app-server) | Build a custom Codex client. | App Server runs Codex while your client handles the interface. | Build an editor chat with approvals and streamed events. |
+| Make one model call. | [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/) | Your application chooses workflow steps and handles custom tool calls. | Classify a support ticket. |
+| Run a hosted custom agent. | [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | OpenAI runs the loop and manages session state. | Investigate an alert and resume the session. |
+| Build an agent in your Python application. | [Agents SDK](#install) | Your worker runs the Codex loop, and your app owns its tools and storage. | Investigate a late order. |
+| Automate Codex for coding tasks. | [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | You run Codex locally through its Python library and App Server. | Diagnose a failing CI job. |
+| Build a custom Codex client. | [Codex App Server](https://learn.chatgpt.com/docs/app-server) | App Server runs Codex while your client handles the interface. | Build an editor chat with approvals and streamed events. |
 
 Consider the Agents SDK for an on-premises loop or a Zero Data Retention (ZDR) configuration. Model requests still go to the configured provider, and ZDR requires approval and eligible endpoints and features. See [hosting and data retention](native/codex/README.md#hosting-and-data-retention) for the conditions.
 
