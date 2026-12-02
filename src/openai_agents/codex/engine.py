@@ -113,6 +113,8 @@ class _TurnControl:
             self.cancel(key)
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        # A failed turn can close the native session before Python finishes forwarding its error.
+        self._engine = None
 
     def dispatch(self, callbacks: _Callbacks, reply: dict[str, Any]) -> None:
         if self.stopping:

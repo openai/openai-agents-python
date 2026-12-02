@@ -1,6 +1,7 @@
 from typing import Any
 
 from openai_agents.codex.items import RunItem
+from openai_agents.codex.result import ConversationState
 from openai_agents.codex.usage import Usage
 
 
@@ -18,6 +19,14 @@ class RunError(EngineError):
         self.turn_id: str | None = None
         self.new_items: list[RunItem] = []
         self.usage = Usage(responses=[])
+        self.state: ConversationState | None = None
+        """Snapshot returned for a requested interruption; absent on native failure."""
+
+    @property
+    def http_status_code(self) -> int | None:
+        """The structured HTTP status supplied by Codex, when available."""
+        status = self.details.get("http_status_code")
+        return status if type(status) is int else None
 
 
 class ToolError(RunError):

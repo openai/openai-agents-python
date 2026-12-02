@@ -83,7 +83,14 @@ class RunRetrying:
     message: str
     code: str
     additional_details: str | None
+    details: dict[str, Any] = field(default_factory=dict, repr=False)
     type: Literal["retrying"] = field(default="retrying", init=False)
+
+    @property
+    def http_status_code(self) -> int | None:
+        """The structured HTTP status supplied by Codex, when available."""
+        status = self.details.get("http_status_code")
+        return status if type(status) is int else None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -167,11 +174,12 @@ def _parse_event(method: str, params: dict[str, Any]) -> RunEvent:
         case "turn/warning":
             return RunWarning(message=params["message"])
         case "turn/retrying":
-            code, _ = _error_info(params.get("codex_error_info"))
+            code, details = _error_info(params.get("codex_error_info"))
             return RunRetrying(
                 message=params["message"],
                 code=code,
                 additional_details=params.get("additional_details"),
+                details=details,
             )
         case _:
             raise EngineError(f"Unexpected engine event {method!r}")
