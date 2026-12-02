@@ -114,7 +114,9 @@ async def main():
 asyncio.run(main())
 ```
 
-Keep the database and its adjacent `sessions.db.locks/` directory private on a local filesystem. Treat snapshots as trusted application data. They include conversation history and can include instructions and a local workspace path. For multiple hosts, use a shared `SessionStorage` implementation with an exclusive lock per ID.
+Keep the database and its adjacent `sessions.db.locks/` directory private on a local filesystem. SQLite holds an exclusive lock per ID throughout each turn. A shared guard protects opening and removing temporary lock files. Normally, only the fixed gate file remains while the store is idle. Abrupt worker death releases ownership. The next owner of that ID can reclaim any unused file left behind. Upgrade all Codex workers sharing the database together. Older pre-release Codex workers did not use the guard.
+
+Treat snapshots as trusted application data. They include conversation history and can include instructions and a local workspace path. For multiple hosts, use a shared `SessionStorage` implementation with an exclusive lock per ID.
 
 To resume by ID with a workspace or sandbox, use `agent.session(storage=..., session_id=..., environment=...)`. Supply the current agent's approval policy, tools, hooks and Guardian settings in application code. Use `Session.resume(..., environment=None)` for a conversation without an executor or application callbacks.
 

@@ -21,20 +21,33 @@ class SQLiteSessionStorage:
         self._path = Path(path).resolve()
         self._locks = self._path.with_name(self._path.name + ".locks")
 
-    def _load(self, stack: ExitStack, key: str) -> StoredConversation:
-        # An exclusive lock on an empty SQLite file lasts for the whole turn.
-        # This leaves the snapshot database free for other conversations and
-        # lets the OS release ownership if the process dies.
-        self._locks.mkdir(mode=0o700, exist_ok=True)
-        name = hashlib.sha256(key.encode()).hexdigest()
-        lock = sqlite3.connect(self._locks / name, timeout=0, check_same_thread=False)
-        stack.callback(lock.close)
+    @staticmethod
+    def _release(gate: sqlite3.Connection, lock: sqlite3.Connection, path: Path) -> None:
+        # Keep other workers from opening the file between close and unlink.
         try:
-            lock.execute("BEGIN EXCLUSIVE")
-        except sqlite3.OperationalError as error:
-            if str(error) == "database is locked":
-                raise _busy(key) from error
-            raise
+            gate.execute("BEGIN EXCLUSIVE")
+        finally:
+            lock.close()
+        path.unlink()
+
+    def _load(self, stack: ExitStack, key: str) -> StoredConversation:
+        self._locks.mkdir(mode=0o700, exist_ok=True)
+        path = self._locks / hashlib.sha256(key.encode()).hexdigest()
+        # Serialize file creation and removal. Only the per-ID lock spans the turn.
+        gate = stack.enter_context(
+            closing(sqlite3.connect(self._locks / "gate", check_same_thread=False))
+        )
+        with gate:
+            gate.execute("BEGIN EXCLUSIVE")
+            lock = sqlite3.connect(path, timeout=0, check_same_thread=False)
+            try:
+                lock.execute("BEGIN EXCLUSIVE")
+            except sqlite3.Error as error:
+                lock.close()
+                if str(error) == "database is locked":
+                    raise _busy(key) from error
+                raise
+            stack.callback(self._release, gate, lock, path)
 
         try:
             self._path.touch(mode=0o600, exist_ok=False)
@@ -63,9 +76,12 @@ class SQLiteSessionStorage:
     @asynccontextmanager
     async def lock(self, conversation_id: str) -> AsyncIterator[StoredConversation]:
         _validate_id(conversation_id)
-        with ExitStack() as stack:
+        stack = ExitStack()
+        try:
             record = await run_sync(lambda: self._load(stack, conversation_id))
             yield record
             state = record.state
             if state is not None:
                 await run_sync(lambda: self._save(conversation_id, state))
+        finally:
+            await run_sync(stack.close)

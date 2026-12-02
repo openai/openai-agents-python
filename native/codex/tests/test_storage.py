@@ -43,6 +43,56 @@ def test_resume_empty_session_then_hand_off_between_storage_and_state(mock_model
     assert "Hotel A." in str(mock_model.requests[2]["input"])
 
 
+def test_sqlite_missing_sessions_do_not_accumulate_lock_files(tmp_path):
+    storage = SQLiteSessionStorage(tmp_path / "sessions.db")
+
+    async def missing(key):
+        with pytest.raises(SessionNotFound):
+            async with Session.resume(key, storage=storage, environment=None):
+                pytest.fail("Opened a missing session")
+
+    async def run():
+        await missing("initial")
+        idle_files = set(tmp_path.rglob("*"))
+        for index in range(32):
+            await missing(f"missing-{index}")
+        assert set(tmp_path.rglob("*")) == idle_files
+
+    asyncio.run(run())
+
+
+def test_sqlite_cancellation_releases_new_session_lock(tmp_path):
+    database = tmp_path / "sessions.db"
+    owner = SQLiteSessionStorage(database)
+    other = SQLiteSessionStorage(database)
+
+    async def run():
+        entered = asyncio.Event()
+
+        async def hold():
+            async with owner.lock("new"):
+                entered.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(hold())
+        try:
+            await entered.wait()
+            with pytest.raises(RunError) as error:
+                async with other.lock("new"):
+                    pytest.fail("Acquired a second lock on the same new session")
+            assert error.value.code == "conversation_busy"
+            async with other.lock("independent") as record:
+                assert record.state is None
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        async with other.lock("new") as record:
+            assert record.state is None
+
+    asyncio.run(asyncio.wait_for(run(), timeout=15))
+
+
 def _follow_up(database, key):
     try:
 
