@@ -17,6 +17,66 @@ from openai_agents.codex import (
 from openai_agents.codex.testing import MockModel
 
 
+def test_base_instructions_replace_the_stock_prompt_and_survive_resume(
+    mock_model: MockModel,
+) -> None:
+    for _ in range(3):
+        mock_model.reply("OK.")
+
+    async def chat() -> None:
+        storage = InMemorySessionStorage()
+        agent = Agent(
+            model="fixture-model",
+            base_instructions="You are a travel planner.",
+            instructions="Use metric units.",
+        )
+        first = await agent.run("Plan a walk.", storage=storage, environment=None)
+        async with Session.resume(first.session_id, storage=storage) as session:
+            await session.run("Continue.")
+        await Agent(model=agent.model, instructions=agent.instructions).run(
+            "Continue.", storage=storage, session_id=first.session_id, environment=None
+        )
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
+    first, resumed, default = mock_model.requests
+    stock_prefix = "You are a coding agent running in the Codex CLI"
+    for request in (first, resumed):
+        message = request["input"][0]
+        assert message["role"] == "developer"
+        assert message["content"] == [
+            {"type": "input_text", "text": "You are a travel planner.\n\nUse metric units."}
+        ]
+        assert stock_prefix not in json.dumps(request)
+    message = default["input"][0]
+    assert message["role"] == "developer"
+    assert message["content"][0]["text"].startswith(stock_prefix)
+    assert message["content"][0]["text"].endswith("\n\nUse metric units.")
+    assert "You are a travel planner." not in json.dumps(default)
+
+
+@pytest.mark.parametrize(
+    ("base", "instructions", "expected"),
+    [
+        ("You are a travel planner.", None, "You are a travel planner."),
+        ("", "Use metric units.", "Use metric units."),
+        ("", None, None),
+    ],
+    ids=["base-only", "suffix-only", "no-base-or-suffix"],
+)
+def test_base_instructions_keep_separate_codex_context(
+    mock_model: MockModel, base: str, instructions: str | None, expected: str | None
+) -> None:
+    mock_model.reply("OK.")
+    agent = Agent(model="fixture-model", base_instructions=base, instructions=instructions)
+    asyncio.run(asyncio.wait_for(agent.run("Plan a walk.", environment=None), timeout=20))
+    (request,) = mock_model.requests
+    assert "You are a coding agent running in the Codex CLI" not in json.dumps(request)
+    messages = [item for item in request["input"] if item.get("role") == "developer"]
+    if expected is not None:
+        assert messages.pop(0)["content"] == [{"type": "input_text", "text": expected}]
+    assert "<permissions instructions>" in json.dumps(messages)
+
+
 def test_prompt_cache_identity_survives_turns_and_reopen(mock_model: MockModel) -> None:
     for text in ("First.", "Second.", "Third.", "Fourth.", "Left.", "Right."):
         mock_model.reply(text)
