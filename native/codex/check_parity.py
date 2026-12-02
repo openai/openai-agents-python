@@ -18,6 +18,8 @@ from codex_cli_bin import bundled_codex_path
 from openai_agents.codex import Agent, codex_version
 from openai_agents.codex.testing import JsonObject, MockModel, mock_responses
 
+# Capture caller configuration before mock_responses isolates the environment.
+MODELS = (os.environ.get("OPENAI_MODEL", ""), os.environ.get("OPENAI_CODE_MODE_MODEL", ""))
 SKILL = ".agents/skills/parity-probe/SKILL.md"
 DESCRIPTION = "Read the workspace parity probe and report its contents."
 MARKER = "The probe contains a silver maple."
@@ -44,9 +46,9 @@ EXEC_PROFILE = (
 )
 
 
-def script(model: MockModel, code_mode: bool) -> None:
+def script(model: MockModel, name: str) -> None:
     command = {"cmd": f"cat {SKILL}"}
-    if code_mode:
+    if name == MODELS[1]:
         model.respond(
             {
                 "type": "custom_tool_call",
@@ -88,9 +90,7 @@ def codex_exec(model: str, prompt: str, workspace: Path, defaults: bool) -> str:
     return process.stdout.strip()
 
 
-def capture(
-    root: Path, client: str, model: str, prompt: str, defaults: bool, code_mode: bool
-) -> list[JsonObject]:
+def capture(root: Path, client: str, model: str, prompt: str, defaults: bool) -> list[JsonObject]:
     workspace = root / "workspace"
     probe = workspace / SKILL
     probe.parent.mkdir(parents=True)
@@ -98,7 +98,7 @@ def capture(
         f"---\nname: parity-probe\ndescription: {DESCRIPTION}\n---\n{MARKER}\n", encoding="utf-8"
     )
     with mock_responses(root) as mock:
-        script(mock, code_mode)
+        script(mock, model)
         if client == "sdk":
             run = Agent(model=model).run(prompt, workspace=workspace)
             answer = asyncio.run(asyncio.wait_for(run, TIMEOUT)).final_output
@@ -196,11 +196,11 @@ def compare(model: str, args: argparse.Namespace) -> bool:
     with TemporaryDirectory() as temp:
         root = Path(temp).resolve() / "run"
         for client in ("sdk", "exec"):
-            requests = capture(root, client, model, args.prompt, args.exec_defaults, args.code_mode)
+            requests = capture(root, client, model, args.prompt, args.exec_defaults)
             # Recreate the same paths with fresh files for the other client.
             shutil.rmtree(root)
             if args.output_dir:
-                path = args.output_dir / f"{client}.json"
+                path = args.output_dir / f"{model}-{client}.json"
                 path.write_text(formatted(requests), encoding="utf-8")
             captures[client] = normalize(requests, root)
     # Split multiline prompts for a readable diff while retaining the escaped newline.
@@ -222,8 +222,7 @@ def compare(model: str, args: argparse.Namespace) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", required=True, help="model ID whose request format to compare")
-    parser.add_argument("--code-mode", action="store_true", help="script tools through code mode")
+    parser.add_argument("--model", choices=MODELS, help="run just one tool mode")
     parser.add_argument("--prompt", default=PROMPT)
     parser.add_argument(
         "--output-dir", type=Path, help="save the unmodified request bodies as JSON"
@@ -232,6 +231,13 @@ def main() -> int:
         "--exec-defaults", action="store_true", help="use exec's own feature and sandbox defaults"
     )
     args = parser.parse_args()
+    if any(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", model) is None for model in MODELS):
+        parser.error(
+            "Set OPENAI_MODEL and OPENAI_CODE_MODE_MODEL to model IDs containing "
+            "only letters, digits, dots, underscores or hyphens, starting with a letter or digit"
+        )
+    if MODELS[0] == MODELS[1]:
+        parser.error("OPENAI_MODEL and OPENAI_CODE_MODE_MODEL must be distinct")
     try:
         version = codex_version()
         with TemporaryDirectory() as temp, mock_responses(Path(temp)):
@@ -242,7 +248,9 @@ def main() -> int:
             raise RuntimeError(f"version mismatch: engine {version}, {cli.strip()}")
         if args.output_dir:
             args.output_dir.mkdir(parents=True, exist_ok=True)
-        return 0 if compare(args.model, args) else 1
+        models = [args.model] if args.model else MODELS
+        matches = [compare(model, args) for model in models]
+        return 0 if all(matches) else 1
     except (
         AssertionError,
         RuntimeError,
