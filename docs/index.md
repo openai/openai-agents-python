@@ -34,30 +34,27 @@ Here are the main features of the SDK:
 
 ## Choose an agent product
 
-Use the [Agents SDK](quickstart.md) to build your own agent. Use the [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) to run Codex from your app.
-
-For example, suppose a CI job fails.
-
-- With the **Agents SDK**, create an `Agent` with your instructions, Python tools for reading logs, retry rules, and approval steps.
-- With the **Codex SDK**, start a Codex thread in the repository and ask Codex to inspect the failure, edit the code, and rerun tests.
+**We recommend the [Agents SDK](quickstart.md) for most Python agents.**
 
 <div class="product-choice-table" markdown="1">
 
 | Product | When to use it | Who manages the runtime | Example |
 | --- | --- | --- | --- |
 | [Agents SDK](quickstart.md) | Define and host your own agent and tools in Python. | Your Python process runs the v0 Python loop. | Route a billing question to a specialist and check the answer with a guardrail. |
-| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Configure your own agent for OpenAI to run. | OpenAI runs the loop and maintains session state. | Investigate an alert and resume the same session. |
-| [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | Give the existing Codex coding agent a task. | You run Codex locally through its Python library and App Server. | Diagnose a failing CI job in a repository. |
+| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Configure your own agent for OpenAI to run. | OpenAI runs the loop and manages session state, even with a [self-hosted sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted). | Investigate an alert and resume the same session. |
 
 </div>
 
 To call a model directly or implement your own agent loop, use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/).
 
-**Running on premises.** Choose the [Agents SDK](quickstart.md) to run the agent loop on your infrastructure. With the default OpenAI provider, model requests go to OpenAI. You can also use [other model providers](models/index.md#non-openai-models). With the [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview), you can host the [sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted), but OpenAI runs the loop and manages session state.
+If your application requires **Zero Data Retention (ZDR)**, you can use the Agents SDK in two ways.
 
-**Zero Data Retention (ZDR).** The [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) does not support ZDR at this time. Use the [Agents SDK](quickstart.md) with ZDR enabled for an approved organization or project and [eligible endpoints and features](https://developers.openai.com/api/docs/guides/your-data). Disable tracing before a ZDR run with `OPENAI_AGENTS_DISABLE_TRACING=1`. See [Tracing](tracing.md).
+- **Run the Agents SDK on your own infrastructure.** To keep model requests on your network, use a [model provider](models/index.md#non-openai-models) you host.
+- **Use the Agents SDK with a [ZDR-eligible OpenAI endpoint](https://developers.openai.com/api/docs/guides/your-data), such as the Responses API.** With OpenAI's approval, enable ZDR for your organization or project and use eligible features.
 
-The v0 [Agents SDK](quickstart.md) uses the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/) by default for OpenAI models. For workspace tasks, see [Sandbox agents](sandbox_agents.md).
+For ZDR, [disable tracing](tracing.md) and review what you [save in your session store](sessions/index.md).
+
+For workspace tasks, see [Sandbox agents](sandbox_agents.md).
 
 ## Installation
 

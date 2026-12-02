@@ -1,6 +1,6 @@
 # How the Codex runtime works
 
-A **model** decides whether to answer or request a tool. The **runtime** sends model requests, runs tool calls, and returns tool results to the model until the turn ends. In v1, `openai_agents.Runner` uses the actual Rust Codex core for this loop inside your Python process. Your application supplies its own functions and access controls. Codex handles the repeated model and tool calls and manages the conversation context.
+The **Codex harness** runs the agent loop inside your Python process. In v1, `openai_agents.Runner` calls the Rust Codex core to send a request to the model. If the model requests a tool, the harness runs the tool and sends the result back to the model. This repeats until the turn ends.
 
 ## Follow an order lookup through one turn
 
@@ -42,6 +42,8 @@ When the model requests the lookup, the turn goes through four steps.
 4. **Python receives the result.** When the model finishes, the [result](ref/codex/result.md) includes the reply, the items produced during the turn, usage, and a checkpoint. For a live UI, use `agent.stream(prompt)` to receive [events](ref/codex/events.md) as the turn progresses.
 
 In a real application, check that the current user can access the order inside the tool. For a tool that changes an address, you can use `@function_tool(needs_approval=True)` and provide an `approval_handler` on the agent. The [approval handler](ref/codex/approvals.md) decides whether to allow that invocation.
+
+For the design behind the loop, see [Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) and [Unlocking the Codex harness](https://openai.com/index/unlocking-the-codex-harness/). The latter describes the App Server, another way to embed the same core. The Python SDK calls the core in process.
 
 ## Where code runs
 
@@ -92,12 +94,25 @@ Set `approval_handler` if your application needs to review commands or patches t
 
 ## What survives the turn
 
+By default, the SDK keeps Codex session history in memory and doesn't retain it after your Python process exits.
+
 Use `agent.run()` for one completed turn or `agent.stream()` for live events. For follow-up turns, keep `async with agent.session() as session` open and use `session.run()` or `session.stream()`. Codex manages the context across turns.
 
 To continue after closing the session or moving to another worker, use a [session store](ref/codex/store.md) such as `SQLiteSessionStorage`, or save `result.state` and reopen with `agent.session(state=..., environment=...)`. During a running turn, `session.snapshot()` returns the previous checkpoint. Call `await session.interrupt()` to stop the turn and wait for its checkpoint before resuming.
 
-A checkpoint includes conversation history, including the histories of open child agents. It doesn't copy workspace files. Keep checkpoints private. When resuming by ID with `agent.session(storage=..., session_id=..., environment=...)`, supply the current agent's tools, approval policy, and execution environment. See the [two-turn SQLite example](https://github.com/openai/openai-agents-python/blob/963b7012d9a707a7114e67ca3bfd7a3797db1148/native/codex/README.md#run-and-resume-a-conversation).
+A checkpoint includes conversation history, including the histories of open child agents. It doesn't copy workspace files. Keep checkpoints private. When resuming by ID with `agent.session(storage=..., session_id=..., environment=...)`, supply the current agent's tools, approval policy, and execution environment. See the [two-turn SQLite example](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#run-and-resume-a-conversation).
 
 If your server forks workers, start them before opening Codex sessions or use Python's `spawn` multiprocessing context. The native runtime shares the worker's lifetime.
 
-For the design behind the loop, see [Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) and [Unlocking the Codex harness](https://openai.com/index/unlocking-the-codex-harness/). The latter describes the App Server, another way to embed the same core. The Python SDK calls the core in process.
+## Zero Data Retention
+
+If your application requires **Zero Data Retention (ZDR)**, you can use the Agents SDK in two ways.
+
+- **Run the Agents SDK on your own infrastructure.** For the Codex runtime, set `OPENAI_BASE_URL` to the base URL of a Responses-compatible endpoint you host. Set `OPENAI_API_KEY` to a key for that endpoint. Configure the endpoint to discard prompts and outputs after processing.
+- **Use the Agents SDK with a [ZDR-eligible OpenAI endpoint](https://developers.openai.com/api/docs/guides/your-data), such as the Responses API.** With OpenAI's approval, enable ZDR for your organization or project and use eligible features.
+
+By default, the SDK sends prompts and tool results to OpenAI's Responses API, even when you host the agent loop yourself. The same ZDR requirements apply to those requests.
+
+In either case, check what your tools and application save, including checkpoints, logs, and traces.
+
+For Classic runs, set `OPENAI_AGENTS_DISABLE_TRACING=1` before application startup and keep [Python tracing](https://openai.github.io/openai-agents-python/tracing/) disabled in your code. Configure Codex telemetry separately, including any OpenTelemetry exporters in your application.

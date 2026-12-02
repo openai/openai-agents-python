@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+from dataclasses import asdict, fields, replace
+from functools import wraps
+from unittest.mock import AsyncMock
 
+import pytest
 from pydantic import BaseModel
 
-from openai_agents.codex import Agent, ToolCallOutputItem, function_tool
+from openai_agents.codex import Agent, FunctionTool, ToolCallOutputItem, function_tool
 from openai_agents.codex.tool import tool
 
 
@@ -61,3 +66,57 @@ def test_code_mode_can_call_an_async_tool_by_its_public_name(mock_model, workspa
         isinstance(item, ToolCallOutputItem) and item.output == "Hello, Jo!"
         for item in result.new_items
     )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_decorated_handlers_are_async_functions_after_copy(asynchronous):
+    def greet(name: str) -> str:
+        return f"Hello, {name}!"
+
+    async def greet_async(name: str) -> str:
+        return greet(name)
+
+    decorated = function_tool(greet_async if asynchronous else greet)
+    values = asdict(decorated)
+    restored = FunctionTool(**{f.name: values[f.name] for f in fields(decorated) if f.init})
+
+    async def run():
+        for copied in (decorated, restored, replace(decorated)):
+            assert inspect.iscoroutinefunction(copied.handler)
+            assert list(inspect.signature(copied.handler).parameters) == ["arguments"]
+            assert await copied.handler({"name": "Jo"}) == "Hello, Jo!"
+
+        async def replacement(_arguments):
+            return "Replacement"
+
+        changed = replace(decorated, handler=replacement)
+        assert await changed._handler_for_call(lambda: None)({"name": "Jo"}) == "Replacement"
+
+    asyncio.run(run())
+
+
+def test_replacement_handler_keeps_its_own_invocation():
+    calls = []
+
+    @function_tool
+    def original() -> str:
+        calls.append("original")
+        return "original"
+
+    @wraps(original.handler)
+    async def reject(_arguments):
+        raise RuntimeError("rejected")
+
+    async def run():
+        changed = replace(original, handler=reject)
+        with pytest.raises(RuntimeError, match="rejected"):
+            await changed._handler_for_call(lambda: None)({})
+        assert not calls
+
+        custom = AsyncMock(return_value="custom")
+        changed = replace(original, handler=custom)
+        assert await changed._handler_for_call(lambda: None)({}) == "custom"
+        custom.assert_awaited_once_with({})
+        assert not calls
+
+    asyncio.run(run())

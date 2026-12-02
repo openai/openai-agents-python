@@ -18,12 +18,8 @@ OutputTransform: TypeAlias = Callable[[str], str | Awaitable[str]]
 
 @dataclass(frozen=True)
 class _FunctionHandler:
-    """Keep the dispatch check local to one decorated invocation, including its executor hop."""
-
+    handler: Callable[[dict[str, Any]], Awaitable[str]]
     invoke: Callable[[dict[str, Any], Callable[[], None] | None], Awaitable[str]]
-
-    async def __call__(self, arguments: dict[str, Any]) -> str:
-        return await self.invoke(arguments, None)
 
 
 @dataclass(kw_only=True)
@@ -78,10 +74,11 @@ class FunctionTool:
         """Bind this call's check without deciding where to schedule the handler."""
         handler = self.handler
         assert handler is not None
-        if isinstance(handler, _FunctionHandler):
+        binding = getattr(handler, "_invoke_with_check", None)
+        if isinstance(binding, _FunctionHandler) and binding.handler is handler:
 
             async def decorated(arguments: dict[str, Any]) -> str:
-                return await handler.invoke(arguments, check)
+                return await binding.invoke(arguments, check)
 
             return decorated
         if check is None or inspect.iscoroutinefunction(handler):
@@ -159,7 +156,9 @@ def function_tool(
         signature = inspect.signature(fn)
         adapter, kwargs_name = _tool_arguments(fn, signature, descriptions)
 
-        async def handler(arguments: dict[str, Any], check: Callable[[], None] | None) -> str:
+        async def invoke_with_check(
+            arguments: dict[str, Any], check: Callable[[], None] | None
+        ) -> str:
             bound = inspect.BoundArguments(
                 signature, OrderedDict(adapter.validate_python(arguments))
             )
@@ -181,11 +180,16 @@ def function_tool(
                 return result
             return _result_adapter.dump_json(result).decode()
 
+        async def handler(arguments: dict[str, Any]) -> str:
+            return await invoke_with_check(arguments, None)
+
+        handler.__dict__["_invoke_with_check"] = _FunctionHandler(handler, invoke_with_check)
+
         return FunctionTool(
             name=name,
             description=description,
             parameters=adapter.json_schema(),
-            handler=_FunctionHandler(handler),
+            handler=handler,
             needs_approval=needs_approval,
             input_transform=input_transform,
             output_transform=output_transform,
