@@ -400,7 +400,8 @@ class Engine:
             self._settings = settings_for(agent, environment)
         callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
-        self._session_id = state.session_id if state is not None else opened["thread_id"]
+        snapshot: dict[str, Any] = state or {}
+        self._session_id = snapshot.get("session_id", opened["thread_id"])
         return callbacks
 
     def _save_settings(self, state: dict[str, Any]) -> None:
