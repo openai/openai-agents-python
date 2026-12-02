@@ -11,11 +11,11 @@ import anyio
 import pytest
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp.server.lowlevel import Server
-from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
-from mcp.types import TextContent, Tool
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from openai_agents.classic.mcp import MCPServerStdio
+from openai_agents.classic.mcp._compat import MCP_V2, MCPError
 from openai_agents.codex import function_tool
 
 Streams = tuple[
@@ -59,18 +59,32 @@ class MemoryPeer:
                 if self.block_entry:
                     await anyio.sleep_forever()
 
-                peer: Server[Any] = Server("memory-peer")
-
-                @peer.list_tools()
                 async def list_tools() -> list[Tool]:
                     return [Tool(name="echo", inputSchema={"type": "object"})]
 
-                @peer.call_tool()
                 async def call_tool(_name: str, arguments: dict[str, Any]) -> list[TextContent]:
                     self.tool_started.set()
                     if self.block_tool:
                         await anyio.sleep_forever()
                     return [TextContent(type="text", text=str(arguments["text"]))]
+
+                if MCP_V2:
+
+                    async def on_list_tools(_ctx: Any, _params: Any) -> ListToolsResult:
+                        return ListToolsResult(tools=await list_tools())
+
+                    async def on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
+                        return CallToolResult(
+                            content=await call_tool(params.name, params.arguments)
+                        )
+
+                    peer: Server[Any] = Server(
+                        "memory-peer", on_list_tools=on_list_tools, on_call_tool=on_call_tool
+                    )
+                else:
+                    peer = Server("memory-peer")
+                    peer.list_tools()(list_tools)
+                    peer.call_tool()(call_tool)
 
                 async def serve() -> None:
                     if self.reject_handshake:
@@ -176,8 +190,14 @@ def test_handshake_failure_closes_caller_streams_and_allows_retry() -> None:
         peer = MemoryPeer()
         peer.reject_handshake = True
         server = make_server(peer)
-        with pytest.raises(McpError, match="Connection closed"):
-            await server.connect()
+        if MCP_V2:
+            with pytest.RaisesGroup(
+                pytest.RaisesExc(MCPError, match="Connection closed"), flatten_subgroups=True
+            ):
+                await server.connect()
+        else:
+            with pytest.raises(MCPError, match="Connection closed"):
+                await server.connect()
         assert server.session is None
         assert peer.closed == peer.opened
         peer.reject_handshake = False
@@ -243,7 +263,7 @@ def test_disconnected_peer_allows_explicit_cleanup_and_reconnect() -> None:
         async with server:
             peer.crash.set()
             await asyncio.wait_for(peer.crashed.wait(), 5)
-            with pytest.raises((McpError, anyio.ClosedResourceError)):
+            with pytest.raises((MCPError, anyio.ClosedResourceError)):
                 await server.call_tool("echo", {"text": "lost"})
         assert peer.closed == peer.opened
         peer.crash = asyncio.Event()

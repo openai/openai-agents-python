@@ -12,8 +12,13 @@ from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent
 from openai_agents import Agent, Runner
 from openai_agents.classic import UserError
 from openai_agents.classic.mcp import MCPServerStdio, MCPServerStreamableHttp
+from openai_agents.classic.mcp._compat import MCP_V2
 from openai_agents.codex import ToolCallOutputItem, ToolError
 from openai_agents.codex.extensions.mcp import mcp_tools
+
+
+def _set_input_schema(tool: Tool, schema: dict[str, Any]) -> None:
+    setattr(tool, "input_schema" if MCP_V2 else "inputSchema", schema)
 
 
 class ScriptedServer(MCPServerStdio):
@@ -107,13 +112,16 @@ def test_hidden_metadata_is_bounded_before_cache_filter_and_next_page(kind):
     if kind == "description":
         hidden.description = "x" * 100_000
     elif kind == "schema":
-        hidden.outputSchema = {"items": [0] * 3000}
+        setattr(hidden, "output_schema" if MCP_V2 else "outputSchema", {"items": [0] * 3000})
     elif kind == "extra":
-        hidden.vendor = {"nested": "x" * 100_000}
+        if MCP_V2:
+            hidden.meta = {"nested": "x" * 100_000}
+        else:
+            hidden.vendor = {"nested": "x" * 100_000}
     elif kind == "tools":
         page.tools.extend([hidden] * 3000)
     else:
-        page.nextCursor = "x" * 100_000
+        setattr(page, "next_cursor" if MCP_V2 else "nextCursor", "x" * 100000)
 
     class Peer:
         async def list_tools(self, params=None):
@@ -361,8 +369,12 @@ def test_replaced_session_rejects_old_authorization():
 def stdio_server(tmp_path: Path) -> MCPServerStdio:
     script = tmp_path / "server.py"
     script.write_text(
-        "from mcp.server.fastmcp import FastMCP\n"
-        "import os\n"
+        (
+            "from mcp.server.mcpserver import MCPServer as FastMCP\n"
+            if MCP_V2
+            else "from mcp.server.fastmcp import FastMCP\n"
+        )
+        + "import os\n"
         'server = FastMCP("synthetic")\n'
         "@server.tool()\n"
         "def lookup(count: int) -> str:\n"
@@ -564,7 +576,7 @@ def test_policy_failure_never_reaches_next_model_request(mock_model, workspace):
 def test_regex_schemas_are_rejected_at_discovery(fragment):
     async def run():
         server = ScriptedServer()
-        server.tools[0].inputSchema = {"type": "object", **fragment}
+        _set_input_schema(server.tools[0], {"type": "object", **fragment})
         with pytest.raises(ValueError, match="pattern"):
             await discover(server)
         assert not server.calls
@@ -713,20 +725,23 @@ def test_enabling_retries_during_an_uncertain_call_never_replays_it(transport):
 def test_schema_references_and_dialects():
     async def run():
         server = ScriptedServer()
-        server.tools[0].inputSchema = {
-            "type": "object",
-            "$defs": {"count": {"type": "integer"}},
-            "properties": {"count": {"$ref": "#/$defs/count"}},
-        }
+        _set_input_schema(
+            server.tools[0],
+            {
+                "type": "object",
+                "$defs": {"count": {"type": "integer"}},
+                "properties": {"count": {"$ref": "#/$defs/count"}},
+            },
+        )
         tool = (await discover(server))[0]
         with pytest.raises(ValueError, match="arguments"):
             await invoke(tool, {"count": "bad"})
         await invoke(tool)
-        server.tools[0].inputSchema = {"$ref": "https://invalid.example/schema"}
+        _set_input_schema(server.tools[0], {"$ref": "https://invalid.example/schema"})
         with pytest.raises(ValueError, match="reference"):
             await discover(server)
         assert len(server.calls) == 1
-        server.tools[0].inputSchema = {"$schema": "http://json-schema.org/draft-07/schema#"}
+        _set_input_schema(server.tools[0], {"$schema": "http://json-schema.org/draft-07/schema#"})
         with pytest.raises(ValueError, match="Draft 2020-12"):
             await discover(server)
 
@@ -736,12 +751,15 @@ def test_schema_references_and_dialects():
 def test_discovery_rejects_quadratic_array_validation():
     async def run():
         server = ScriptedServer()
-        server.tools[0].inputSchema = {
-            "type": "object",
-            "properties": {
-                "rows": {"type": "array", "items": {"type": "object"}, "uniqueItems": True}
+        _set_input_schema(
+            server.tools[0],
+            {
+                "type": "object",
+                "properties": {
+                    "rows": {"type": "array", "items": {"type": "object"}, "uniqueItems": True}
+                },
             },
-        }
+        )
         with pytest.raises(ValueError, match="uniqueItems"):
             await discover(server)
         assert server.calls == []
@@ -759,7 +777,7 @@ def test_schema_budget_counts_every_reference_and_allows_data_names():
             "$defs": definitions,
             "properties": {"uniqueItems": entry, "patternProperties": entry},
         }
-        server.tools[0].inputSchema = schema
+        _set_input_schema(server.tools[0], schema)
         tool = (await discover(server))[0]
         await invoke(tool, {"uniqueItems": {"pattern": 1}, "patternProperties": {"pattern": 2}})
         with pytest.raises(ValueError, match="arguments"):
@@ -811,10 +829,10 @@ def test_discovery_bounds_the_text_of_all_selected_tools_before_registration():
 def test_json_limits_apply_before_schema_validation_and_dispatch():
     async def run():
         server = ScriptedServer()
-        server.tools[0].inputSchema = {"type": "object", "description": "x" * 100_000}
+        _set_input_schema(server.tools[0], {"type": "object", "description": "x" * 100000})
         with pytest.raises(ValueError, match="limit"):
             await discover(server)
-        server.tools[0].inputSchema = {"type": "object"}
+        _set_input_schema(server.tools[0], {"type": "object"})
         tool = (await discover(server))[0]
         nested = {}
         for _ in range(60):
@@ -834,10 +852,13 @@ def test_json_limits_apply_before_schema_validation_and_dispatch():
 def test_schema_and_arguments_must_fit_the_combined_validation_limit():
     async def run():
         server = ScriptedServer()
-        server.tools[0].inputSchema = {
-            "type": "object",
-            "properties": {"rows": {"type": "array", "items": {"enum": list(range(64))}}},
-        }
+        _set_input_schema(
+            server.tools[0],
+            {
+                "type": "object",
+                "properties": {"rows": {"type": "array", "items": {"enum": list(range(64))}}},
+            },
+        )
         tool = (await discover(server))[0]
         with pytest.raises(ValueError, match="work limit"):
             await invoke(tool, {"rows": [0] * 512})
