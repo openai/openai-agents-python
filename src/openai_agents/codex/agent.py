@@ -1,4 +1,5 @@
-from collections.abc import AsyncGenerator
+import inspect
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from os import PathLike
@@ -15,7 +16,7 @@ from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.session import Session
 from openai_agents.codex.store import ConversationStore, SessionStorage, _lock_conversation
 from openai_agents.codex.stream import _turn_stream
-from openai_agents.codex.tool import Tool
+from openai_agents.codex.tool import FunctionTool, Tool, function_tool
 
 
 @dataclass(kw_only=True)
@@ -59,6 +60,54 @@ class Agent:
 
     subagents: bool | None = None
     """Set True to enable Codex collaboration, False to disable it, or use the model default."""
+
+    def as_tool(
+        self,
+        tool_name: str,
+        tool_description: str,
+        *,
+        needs_approval: bool = False,
+        environment: Environment | EllipsisType = ...,
+        workspace: str | PathLike[str] | None = None,
+        sandbox: Sandbox | None = None,
+        custom_output_extractor: Callable[[RunResult], str | Awaitable[str]] | None = None,
+    ) -> FunctionTool:
+        """Expose this agent as a returning tool with one string `input` argument.
+
+        Each invocation uses a fresh conversation and closes its session before returning.
+
+        The child uses this agent's configuration and the environment supplied here.
+
+        Manager history, executors, and approvals are not inherited or granted by model arguments.
+
+        Return final text by default; a missing final message raises EngineError.
+
+        A trusted output extractor can inspect the completed result and validate its returned text.
+
+        Errors and cancellation follow the existing function-tool and Runner lifecycle.
+
+        The application owns durable nested resume, execution limits, and completion verification.
+        """
+
+        @function_tool(
+            name_override=tool_name,
+            description_override=tool_description,
+            needs_approval=needs_approval,
+        )
+        async def run_agent(input: str) -> str:
+            result = await Runner.run(
+                self, input, environment=environment, workspace=workspace, sandbox=sandbox
+            )
+            if custom_output_extractor is not None:
+                output = custom_output_extractor(result)
+                if inspect.isawaitable(output):
+                    return await output
+                return output
+            if result.final_output is None:
+                raise EngineError("Agent tool completed without a final message")
+            return result.final_output
+
+        return run_agent
 
     def session(
         self,
