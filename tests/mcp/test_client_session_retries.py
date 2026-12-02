@@ -532,7 +532,7 @@ async def test_streamable_http_counts_isolated_retry_against_retry_budget():
     server = DummyStreamableHttpServer(shared_session, isolated_session)
     server.max_retry_attempts = 2
 
-    with pytest.raises(httpx.TimeoutException, match="shared timed out"):
+    with pytest.raises(httpx.TimeoutException, match="Connection timeout"):
         await server.call_tool("tool", None)
 
     assert shared_session.call_tool_attempts == 2
@@ -548,7 +548,7 @@ async def test_streamable_http_counts_isolated_session_setup_failure_against_ret
     )
     server.max_retry_attempts = 2
 
-    with pytest.raises(httpx.TimeoutException, match="shared timed out"):
+    with pytest.raises(httpx.TimeoutException, match="Connection timeout"):
         await server.call_tool("tool", None)
 
     assert shared_session.call_tool_attempts == 2
@@ -771,7 +771,7 @@ async def test_streamable_http_backoff_matches_generic_schedule_on_isolated_retr
     server.max_retry_attempts = 6
     server.retry_backoff_seconds_base = 1.0
 
-    with pytest.raises(httpx.TimeoutException, match="shared timed out"):
+    with pytest.raises(httpx.TimeoutException, match="Connection timeout"):
         await server.call_tool("tool", None)
 
     assert delays == [1.0, 2.0, 4.0]

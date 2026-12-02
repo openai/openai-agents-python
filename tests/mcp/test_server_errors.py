@@ -714,7 +714,8 @@ async def test_call_tool_nested_exception_group_mapping(url: str, retains_cause:
     # 6. Verify that the user-facing message is mapped correctly based on the root cause
     assert "Connection lost" in str(exc_info.value)
     if retains_cause:
-        assert exc_info.value.__cause__ is http_error
+        assert isinstance(exc_info.value.__cause__, type(http_error))
+        assert exc_info.value.__cause__ is not http_error
     else:
         assert "mcp.example.com/sse" in str(exc_info.value)
         _assert_url_credentials_hidden(exc_info.value)
@@ -891,7 +892,8 @@ async def test_connect_preserves_exception_group_when_every_request_error_is_saf
         with pytest.raises(BaseExceptionGroup) as exc_info:
             await server.connect()
 
-    assert exc_info.value is error_group
+    assert exc_info.value is not error_group
+    _assert_not_retained_in_exception_graph(exc_info.value, error_group)
 
 
 @pytest.mark.parametrize("server_type", [MCPServerSse, MCPServerStreamableHttp])
@@ -1042,7 +1044,8 @@ async def test_list_tools_direct_timeout_only_maps_credentialed_urls(
             with pytest.raises(httpx.ReadTimeout) as timeout_info:
                 await server.list_tools(None, None)
 
-            assert timeout_info.value is timeout_error
+            assert timeout_info.value is not timeout_error
+            assert timeout_info.value.__context__ is None
 
 
 @pytest.mark.asyncio
@@ -1081,7 +1084,8 @@ async def test_call_tool_direct_timeout_only_maps_credentialed_urls(
             with pytest.raises(httpx.ReadTimeout) as timeout_info:
                 await server.call_tool("safe_tool", {})
 
-            assert timeout_info.value is timeout_error
+            assert timeout_info.value is not timeout_error
+            assert timeout_info.value.__context__ is None
 
 
 @pytest.mark.asyncio
@@ -1126,7 +1130,8 @@ async def test_list_tools_request_errors_only_map_credentialed_urls(
             with pytest.raises(error_type) as request_error_info:
                 await server.list_tools(None, None)
 
-            assert request_error_info.value is request_error
+            assert request_error_info.value is not request_error
+            assert request_error_info.value.__context__ is None
 
 
 @pytest.mark.asyncio
@@ -1169,7 +1174,8 @@ async def test_call_tool_request_error_only_maps_credentialed_urls(
             with pytest.raises(httpx.ReadError) as request_error_info:
                 await server.call_tool("safe_tool", {})
 
-            assert request_error_info.value is request_error
+            assert request_error_info.value is not request_error
+            assert request_error_info.value.__context__ is None
 
 
 @pytest.mark.asyncio
@@ -1635,3 +1641,111 @@ async def test_cleanup_propagates_cancellation_and_clears_session_state():
 
     assert server.session is None
     assert server._get_session_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_type", [MCPServerSse, MCPServerStreamableHttp])
+@pytest.mark.parametrize("operation", ["connect", "list_tools", "call_tool"])
+@pytest.mark.parametrize("failure_kind", ["status", "connect", "timeout", "request"])
+async def test_transport_failures_detach_request_and_response_data(
+    server_type, operation: str, failure_kind: str
+):
+    # Inject transport failures at the session boundary without opening a network connection.
+    request = httpx.Request(
+        "POST",
+        _SAFE_URL,
+        headers={"authorization": "Bearer SYNTHETIC_AUTH", "mcp-session-id": "SYNTHETIC_SESSION"},
+        content="SYNTHETIC_REQUEST_BODY",
+    )
+    response = httpx.Response(
+        503,
+        request=request,
+        headers={"set-cookie": "SYNTHETIC_COOKIE"},
+        content="SYNTHETIC_RESPONSE_BODY",
+        extensions={"reason_phrase": b"SYNTHETIC_RESPONSE_REASON"},
+    )
+    if failure_kind == "status":
+        failure = httpx.HTTPStatusError(
+            "SYNTHETIC_FAILURE_DETAIL", request=request, response=response
+        )
+        diagnostic = "HTTP error 503"
+    else:
+        failure_type, diagnostic = {
+            "connect": (
+                httpx.ConnectError,
+                "reach" if operation == "connect" else "Connection lost",
+            ),
+            "timeout": (httpx.ReadTimeout, "timeout"),
+            "request": (httpx.ReadError, "Request failed"),
+        }[failure_kind]
+        failure = failure_type("SYNTHETIC_FAILURE_DETAIL", request=request)
+    server = server_type(params={"url": _SAFE_URL})
+    server.max_retry_attempts = 0
+    if operation == "connect":
+        boundary = "_client_session_context" if MCP_V2 else "create_streams"
+        args = ()
+    else:
+        server.session = MagicMock()
+        boundary = (
+            "_call_tool_with_isolated_retry"
+            if operation == "call_tool" and server_type is MCPServerStreamableHttp
+            else "_run_with_retries"
+        )
+        args = ("safe_tool", {}) if operation == "call_tool" else (None, None)
+    expected_type = (
+        type(failure)
+        if failure_kind in {"timeout", "request"}
+        and operation != "connect"
+        or failure_kind == "request"
+        and operation == "connect"
+        else UserError
+    )
+    with patch.object(server, boundary, side_effect=failure):
+        with pytest.raises(expected_type) as info:
+            await getattr(server, operation)(*args)
+    assert diagnostic in str(info.value)
+    if expected_type is UserError:
+        assert "mcp.example.com/sse" in str(info.value)
+    if info.value.__cause__ is not None:
+        assert isinstance(info.value.__cause__, type(failure))
+    assert info.value.__context__ is None
+    for attached in (failure, request, response):
+        _assert_not_retained_in_exception_graph(info.value, attached)
+        _assert_not_retained_in_traceback_locals(info.value, attached)
+    rendered = "".join(traceback.format_exception(info.value))
+    assert "SYNTHETIC_FAILURE_DETAIL" not in rendered
+    assert "SYNTHETIC_RESPONSE_REASON" not in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_type", [MCPServerSse, MCPServerStreamableHttp])
+@pytest.mark.parametrize("operation", ["connect", "list_tools", "call_tool"])
+async def test_request_error_groups_preserve_categories_without_payloads(server_type, operation):
+    # Inject a standard request failure group without opening a transport or consuming retry time.
+    request = httpx.Request("POST", _SAFE_URL, content="SYNTHETIC_GROUP_BODY")
+    failure = httpx.ReadError("SYNTHETIC_GROUP_MESSAGE", request=request)
+    group = BaseExceptionGroup("SYNTHETIC_GROUP_TITLE", [failure])
+    server = server_type(params={"url": _SAFE_URL})
+    server.max_retry_attempts = 0
+    if operation == "connect":
+        boundary = "_client_session_context" if MCP_V2 else "create_streams"
+        args = ()
+    else:
+        server.session = MagicMock()
+        boundary = (
+            "_call_tool_with_isolated_retry"
+            if operation == "call_tool" and server_type is MCPServerStreamableHttp
+            else "_run_with_retries"
+        )
+        args = ("safe_tool", {}) if operation == "call_tool" else (None, None)
+    with patch.object(server, boundary, side_effect=group):
+        with pytest.raises(BaseExceptionGroup) as info:
+            await getattr(server, operation)(*args)
+    assert isinstance(info.value.exceptions[0], httpx.ReadError)
+    assert "Request failed" in str(info.value.exceptions[0])
+    assert info.value.__cause__ is None
+    assert info.value.__context__ is None
+    for original in (group, failure, request):
+        _assert_not_retained_in_exception_graph(info.value, original)
+        _assert_not_retained_in_traceback_locals(info.value, original)
+    assert "SYNTHETIC_GROUP" not in "".join(traceback.format_exception(info.value))
