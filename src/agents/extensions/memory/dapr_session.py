@@ -341,6 +341,8 @@ class DaprSession(SessionABC):
                             item = msg
                     except (json.JSONDecodeError, TypeError):
                         continue
+                    if item is None:
+                        continue
                     latest_first.append(item)
                     if len(latest_first) == session_limit:
                         break
@@ -353,7 +355,8 @@ class DaprSession(SessionABC):
                         item = await self._deserialize_item(msg)
                     else:
                         item = msg
-                    items.append(item)
+                    if item is not None:
+                        items.append(item)
                 except (json.JSONDecodeError, TypeError):
                     continue
             return items
