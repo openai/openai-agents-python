@@ -1,4 +1,4 @@
-# OpenAI Agents SDK for Python · v1 preview
+# OpenAI Agents SDK for Python · v1
 
 Use `openai_agents.Agent` and `openai_agents.Runner` to run the Codex agent loop inside your Python worker. Python defines tools, handles approvals, and stores conversation checkpoints. Another worker can resume a conversation by session ID.
 
@@ -6,11 +6,9 @@ The v1 package also includes the earlier Python agent loop under `openai_agents.
 
 ## Install
 
-Use CPython 3.10 through 3.14 on Linux x86-64, Linux ARM64, macOS Apple Silicon, or Windows x64. The SDK wheel includes the compiled Codex engine, and pip installs the matching helper binaries.
+Use CPython 3.10 through 3.14 on Linux x86-64, Linux ARM64, macOS Apple Silicon, or Windows x64. For a published build, open [GitHub Releases](https://github.com/openai/openai-agents-python/releases) and choose a v1 release whose examples import `openai_agents`. Copy the install command for your platform from its notes and run it in a virtual environment. The wheel includes the compiled Codex engine, and pip installs the matching helper binaries.
 
-For the alpha.3 preview, download the wheel for your platform from [release PR #6322](https://github.com/openai/openai-agents-python/pull/6322). The release PR provides temporary builds before publication.
-
-- [Install from a release PR](native/codex/README.md#install-from-a-release-pr)
+- [Set up an environment and install a GitHub Release](native/codex/README.md#install-v1)
 - [Build from source](native/codex/README.md#build-from-source)
 - [Add optional dependencies](native/codex/README.md#install-optional-dependencies)
 
@@ -46,7 +44,11 @@ The built-in shell and file tools are disabled by default. [Grant workspace acce
 
 ## Moving from v0
 
-The distribution name remains `openai-agents`, but v1 imports start with `openai_agents`. The package provides no `agents` import alias or automatic migration. [Apply the import mapping](MIGRATION.md#update-existing-imports) to retain the Python loop, or [port a text turn to Codex](MIGRATION.md#port-a-text-turn-to-codex).
+The distribution name remains `openai-agents`, but v1 imports start with `openai_agents`. The package provides no `agents` import alias or automatic migration.
+
+To keep the Python loop, [update your imports](MIGRATION.md#update-existing-imports) or [copy the migration prompt for a coding agent](MIGRATION.md#migration-prompt). See how to [split mixed Classic and Realtime imports](MIGRATION.md#split-mixed-imports).
+
+To switch a workflow to Codex, [port a text turn](MIGRATION.md#port-a-text-turn-to-codex).
 
 ## Source layout
 

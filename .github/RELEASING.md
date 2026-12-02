@@ -100,11 +100,11 @@ an annotated version tag and GitHub Release. Stop if the tag already exists. Res
 Please only after both exist, then restore the automated readiness requirement and enable
 switch. Never use the manual path as an implicit workaround for a failed automated check.
 
-## Embedded Codex previews on `v1-alpha`
+## Embedded Codex alpha releases on `v1-alpha`
 
-Use GitHub prereleases for v1. The `Codex release wheels` workflow has read-only permissions. A maintainer publishes the reviewed files separately. The release automation above, `.release-please-manifest.json` and `tests/fixtures/released_api_contract.json` belong to v0.
+Publish v1 alpha versions as GitHub Releases marked as prereleases. The `Codex release wheels` workflow builds artifacts only for release PRs from this repository into `v1-alpha`. The workflow has read-only permissions. A maintainer publishes the reviewed files separately. The release automation above, `.release-please-manifest.json` and `tests/fixtures/released_api_contract.json` belong to v0.
 
 1. Choose an unused `v1.X.Y-alpha.N` tag. Set the root `pyproject.toml` version to `1.X.YaN` and `native/codex/Cargo.toml` to `1.X.Y-alpha.N`. Update both lockfiles. Review the changes to confirm that only the two project versions changed.
 2. Open `release/v1.X.Y-alpha.N` from this repository into `v1-alpha`. Wait for the regression suite, the v1 session checks, the four release builds and maintainer approval of the same PR head. Each build installs the optimized SDK wheel on CPython 3.10 and 3.14 and exercises an offline conversation.
 3. Download the four `codex-<platform>-<commit>-<attempt>` artifacts from the successful run. Verify each SDK wheel against its `SHA256SUMS`. Keep all four wheels, a combined `SHA256SUMS` with one entry per wheel, the run URL and the four hash-pinned install commands from its summary.
-4. After merge, verify that the release commit on `v1-alpha` has the same Git tree as the reviewed PR head. If it differs, prepare a fresh candidate. With publication approval, tag the verified commit and create a GitHub **prerelease**. Attach the four wheels and combined checksum file. Include the run URL and platform-specific commands in the release notes. Confirm that the downloaded assets match the reviewed hashes.
+4. After merge, verify that the release commit on `v1-alpha` has the same Git tree as the reviewed PR head. If it differs, prepare a fresh candidate. With publication approval, tag the verified commit and create a GitHub **prerelease**. Attach the four wheels and combined checksum file. Include the run URL, the four platform-specific install commands, and a short example using `from openai_agents import Agent, Runner` in the release notes. Confirm that the downloaded assets match the reviewed hashes.

@@ -1,10 +1,8 @@
-# Install the v1 preview and run a Codex session
+# Install v1 and run a Codex session
 
-The v1 `openai-agents` wheel contains the Python SDK and the compiled Codex engine. `openai_agents.Agent` and `openai_agents.Runner` run the Codex loop inside your Python worker. The wheel also includes the earlier Python loop under `openai_agents.classic` and speech-to-speech support under `openai_agents.realtime`. pip installs the matching helper binaries for commands and code mode. You only need Python and pip.
+The `openai-agents` wheel includes the compiled Codex engine. pip installs the matching helper binaries for commands and code mode.
 
-## Install the preview
-
-Choose a platform, create an environment, then [install from the alpha.3 release PR](#install-from-a-release-pr). After publication, use the [GitHub prerelease](#install-from-a-github-prerelease). For earlier previews, follow the [migration guide](../../MIGRATION.md).
+## Install v1
 
 ### Choose a platform
 
@@ -33,39 +31,21 @@ py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-### Install from a GitHub prerelease
+### Install from a GitHub Release
 
-Once a prerelease with this package layout has been published, use its notes. Until then, use the release PR or build from source. In those prerelease notes, copy the `python -m pip install` command for your platform. Run it in the activated environment. The command pins the wheel by URL and SHA-256 digest. pip verifies the download and installs the dependencies from your package index. Continue to [Check the installation](#check-the-installation).
+Open [GitHub Releases](https://github.com/openai/openai-agents-python/releases) and select a v1 release whose examples import `openai_agents`. Earlier v1 releases can use the old `agents` imports. If no release with the new imports has been published, [build from source](#build-from-source).
 
-### Install from a release PR
-
-On GitHub, sign in and open [draft PR #6322](https://github.com/openai/openai-agents-python/pull/6322), or a later release PR that includes this package layout. Choose a commit that includes the `src/openai_agents/` layout; older artifacts use different imports. Under **Checks**, open the successful **Codex release wheels** run for that commit. In the run summary, download the `codex-<platform>-<commit>-<attempt>` artifact for your platform. These artifacts expire after 14 days.
-
-Extract the ZIP into an empty directory. With your virtual environment active, change to that directory. You should see one `openai_agents-*.whl` and a file named `SHA256SUMS`. Verify the checksum before installing.
-
-On Linux, run `sha256sum -c SHA256SUMS`. On macOS, run `shasum -a 256 -c SHA256SUMS`. If the checksum matches, run the following command.
-
-```sh
-python -m pip install --only-binary=:all: ./*.whl
-```
-
-On Windows, compare the output of `Get-FileHash *.whl -Algorithm SHA256` to `SHA256SUMS`. If the checksum matches, run the following command in PowerShell.
-
-```powershell
-python -m pip install --only-binary=:all: (Get-ChildItem -Name *.whl)
-```
+Copy the install command for your platform from the release notes and run it in your activated environment. The command pins the wheel URL and SHA-256 digest. pip checks the digest, then installs the wheel and its dependencies. [Check the installation](#check-the-installation) before running an example.
 
 ### Install optional dependencies
 
-Extras add dependencies for optional features. Use the same verified wheel for this step. An unpinned install by distribution name can select v0.
-
-In the directory containing the wheel, replace the sample filename with the exact filename you downloaded and choose the extras you need.
+Extras add dependencies for optional features. To add extras to a release installation, copy the quoted wheel URL from the release's installation command, including its `#sha256=` digest. Replace `WHEEL_URL` below with that complete URL and choose the extras you need.
 
 ```sh
-python -m pip install "./openai_agents-1.0.0a3-cp310-abi3-manylinux_2_28_x86_64.whl[voice,litellm]"
+python -m pip install "openai-agents[voice,litellm] @ WHEEL_URL"
 ```
 
-For a source installation, run `python -m pip install ".[voice,litellm]"` from the repository root. Use `any-llm` for the AnyLLM adapter or `postgres` for Codex PostgreSQL storage. See the full list in [pyproject.toml](../../pyproject.toml). Some optional dependencies have their own Python and platform requirements.
+An unpinned install by distribution name can select v0. For a source installation, run `python -m pip install ".[voice,litellm]"` from the repository root. Use `any-llm` for the AnyLLM adapter or `postgres` for Codex PostgreSQL storage. See the full list in [pyproject.toml](../../pyproject.toml). Some optional dependencies have their own Python and platform requirements.
 
 For Modal, choose one extra per environment.
 
@@ -80,11 +60,11 @@ These Modal releases expose different sandbox APIs. Use separate virtual environ
 python -I -m openai_agents.codex
 ```
 
-Expect `0.172.0`, the version of Codex linked through PyO3. This check loads the extension without an API key or a model request.
+The command loads the native extension and prints the linked Codex version. It needs no API key and makes no model request.
 
 ## Run your first turn
 
-Set `OPENAI_API_KEY` in your application environment. For the examples below, set `OPENAI_MODEL` to a model ID your project can use, such as `gpt-5.4`.
+Set `OPENAI_API_KEY` in your application environment. For the examples below, set `OPENAI_MODEL` to a model ID your project can use.
 
 Save this as `first_turn.py` and run `python first_turn.py`. Expect a billable model request and a printed reply. The built-in shell and file tools are disabled by default.
 
@@ -160,10 +140,10 @@ Import `LocalEnvironment`, `Sandbox`, and `local_sandbox` from `openai_agents.co
 
 To try unreleased changes on Linux x86-64, use Git, Rust 1.99.1 or later with Cargo, a C/C++ compiler, CMake, pkg-config and OpenSSL development headers. Allow access to GitHub, crates.io and your Python package index.
 
-Clone the branch for release PR #6322.
+Choose a v1 tag or branch that contains `src/openai_agents/`. Replace `V1_REF` with that tag or branch name.
 
 ```sh
-git clone --depth 1 --branch release/v1.0.0-alpha.3 https://github.com/openai/openai-agents-python.git
+git clone --depth 1 --branch V1_REF https://github.com/openai/openai-agents-python.git
 cd openai-agents-python
 ```
 
