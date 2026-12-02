@@ -280,7 +280,8 @@ class Engine:
             self._settings = settings_for(agent, environment)
         callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
-        self._session_id = (state or {}).get("session_id", opened["thread_id"])
+        snapshot: dict[str, Any] = state or {}
+        self._session_id = snapshot.get("session_id", opened["thread_id"])
         return callbacks
 
     async def _request(self, method: str, params: dict[str, Any]) -> Any:
