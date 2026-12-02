@@ -1115,6 +1115,14 @@ class E2BSandboxSession(BaseSandboxSession):
         for entry in entries:
             await self._terminate_pty_entry(entry)
 
+    async def _read_for_availability(
+        self, path: Path, *, user: str | User | None = None
+    ) -> io.IOBase:
+        # Keep explicit-user checks and customized ordinary reads on their original route.
+        if user is not None or self.read != E2BSandboxSession.read.__get__(self):
+            return await super()._read_for_availability(path, user=user)
+        return io.BytesIO(await self.read_bounded(path, max_bytes=1))
+
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         workspace_path = await self._validate_path_access(path)
         try:

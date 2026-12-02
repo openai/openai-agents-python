@@ -484,7 +484,8 @@ async def test_bounded_provider_read_cancellation_closes_response(provider: str)
 
 
 @pytest.mark.asyncio
-async def test_e2b_bounded_read_closes_real_sdk_stream() -> None:
+@pytest.mark.parametrize("read_mode", ["bounded", "availability"])
+async def test_e2b_bounded_read_closes_real_sdk_stream(read_mode: str) -> None:
     import httpx
 
     pytest.importorskip("e2b")
@@ -507,7 +508,11 @@ async def test_e2b_bounded_read_closes_real_sdk_stream() -> None:
     stream = AsyncFileStreamReader(httpx.Response(200, stream=Body()))
     session = _session("e2b", _Content(b"unused"))
     session._sandbox.files.read = AsyncMock(return_value=stream)
-    assert await session.read_bounded(Path("out.jsonl"), max_bytes=5) == b"xxxxx"
+    if read_mode == "availability":
+        with await session._read_for_availability(Path("out.jsonl")) as handle:
+            assert handle.read(1) == b"x"
+    else:
+        assert await session.read_bounded(Path("out.jsonl"), max_bytes=5) == b"xxxxx"
     assert consumed == 1
     assert closed
 
@@ -643,4 +648,87 @@ async def test_blaxel_bounded_read_preserves_existing_status_policy(
         await session.read_bounded(Path("out.jsonl"), max_bytes=5)
     assert caught.value.retryable is retryable
     assert content.closed
+    assert content.offset == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["e2b", "vercel"])
+@pytest.mark.parametrize("payload", [b"", b"x" * (1024 * 1024)], ids=["empty", "large"])
+async def test_declared_skill_availability_bounds_provider_read_and_caches(
+    provider: str, payload: bytes
+) -> None:
+    from agents.sandbox.capabilities import Skills
+    from agents.sandbox.entries import Dir, File
+    from agents.sandbox.manifest import Manifest
+    from agents.sandbox.session.sandbox_session_state import SandboxSessionState
+    from agents.sandbox.snapshot import NoopSnapshot
+
+    content = _Content(payload)
+    inner = _session(provider, content)
+    capability = Skills(
+        from_=Dir(
+            children={"demo": Dir(description="A demo", children={"SKILL.md": File(content=b"")})}
+        )
+    )
+    manifest = capability.process_manifest(Manifest(root="/workspace"))
+    inner.state = SandboxSessionState(
+        type="test", manifest=manifest, snapshot=NoopSnapshot(id="availability")
+    )
+    inner.ls = AsyncMock(return_value=[])
+    inner._validate_path_access = AsyncMock(side_effect=lambda path: path)
+    inner.exec = AsyncMock(side_effect=AssertionError("Availability must not add an exec"))
+    wrapper = SandboxSession(inner)
+    capability.bind(wrapper)
+
+    instructions = await capability.instructions(manifest)
+    assert instructions is not None
+    assert "- demo: A demo (file: .agents/demo)" in instructions
+    inner._validate_path_access.assert_awaited_once_with(Path("/workspace/.agents/demo/SKILL.md"))
+    assert content.offset <= 3
+    assert content.closed
+    assert await capability.instructions(manifest) == instructions
+    assert inner._validate_path_access.await_count == 1
+    inner.exec.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["e2b", "vercel"])
+@pytest.mark.parametrize("customization", ["instance", "subclass"])
+async def test_skill_availability_keeps_customized_ordinary_read(
+    provider: str, customization: str
+) -> None:
+    import io
+
+    content = _Content(b"provider data")
+    session = _session(provider, content)
+    read = AsyncMock(return_value=io.BytesIO(b"custom data"))
+    if customization == "instance":
+        session.read = read
+    else:
+
+        async def customized_read(self: object, path: Path, *, user: object = None) -> object:
+            return await read(path, user=user)
+
+        session.__class__ = type("CustomizedSession", (type(session),), {"read": customized_read})
+    with await session._read_for_availability(Path("custom/SKILL.md")) as handle:
+        assert handle.read(1) == b"c"
+    read.assert_awaited_once_with(Path("custom/SKILL.md"), user=None)
+    assert content.offset == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["e2b", "vercel"])
+async def test_skill_availability_explicit_user_keeps_released_read_route(provider: str) -> None:
+    from agents.sandbox.errors import ConfigurationError
+
+    content = _Content(b"provider data")
+    session = _session(provider, content)
+    session._check_read_with_exec = AsyncMock(side_effect=PermissionError("read denied"))
+    expected = ConfigurationError if provider == "vercel" else PermissionError
+    with pytest.raises(expected):
+        await session._read_for_availability(Path("demo/SKILL.md"), user="sandbox-user")
+    if provider != "vercel":
+        session._check_read_with_exec.assert_awaited_once_with(
+            Path("demo/SKILL.md"), user="sandbox-user"
+        )
     assert content.offset == 0

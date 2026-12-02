@@ -962,6 +962,7 @@ class Skills(Capability):
                             skill_file,
                             user=self.run_as,
                             expected_span_errors=(WorkspaceReadNotFoundError, FileNotFoundError),
+                            availability_only=True,
                         ) as handle:
                             handle.read(1)
                     except Exception:
