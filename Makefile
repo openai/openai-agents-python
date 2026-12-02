@@ -24,4 +24,8 @@ typecheck:
 tests:
 	uv run --no-sync python -I -m pytest native/codex/tests
 
+.PHONY: tests-repo-skills
+tests-repo-skills:
+	env -u OPENAI_API_KEY uv run --no-project --python 3.11 python .github/scripts/run_repo_skill_tests.py
+
 check: format-check lint typecheck tests
