@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "openai-agents"
-version = "1.0.0.dev0"
+version = "1.0.0a3"
 description = "OpenAI Agents SDK with the Codex agent loop"
 readme = "README.md"
 requires-python = ">=3.10"

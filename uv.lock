@@ -2444,7 +2444,7 @@ wheels = [
 
 [[package]]
 name = "openai-agents"
-version = "1.0.0.dev0"
+version = "1.0.0a3"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
