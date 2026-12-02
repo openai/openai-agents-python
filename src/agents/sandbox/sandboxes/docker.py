@@ -821,8 +821,11 @@ class DockerSandboxSession(BaseSandboxSession):
                         remaining -= len(chunk)
 
                     try:
+                        # Named-pipe shutdown closes both directions; length framing
+                        # already terminates stdin without closing the response stream.
                         if hasattr(raw_sock, "shutdown"):
-                            raw_sock.shutdown(socket.SHUT_WR)
+                            if not isinstance(raw_sock, docker_socket.NpipeSocket):
+                                raw_sock.shutdown(socket.SHUT_WR)
                         else:
                             cast(Any, sock).flush()
                     except Exception:
@@ -851,7 +854,7 @@ class DockerSandboxSession(BaseSandboxSession):
         except Exception as e:
             raise WorkspaceArchiveWriteError(path=error_path, cause=e) from e
 
-        if exit_code not in (0, None):
+        if exit_code != 0:
             raise WorkspaceArchiveWriteError(
                 path=error_path,
                 context={
