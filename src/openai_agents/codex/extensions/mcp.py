@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Collection, Iterable
 from copy import deepcopy
+from io import StringIO
 from typing import Any, TypeAlias
 
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
@@ -132,6 +133,41 @@ def _schema_cost(schema: dict[str, Any]) -> int:
     return cost
 
 
+def _encode_output(value: dict[str, Any], limit: int) -> str:
+    """Reject large scalars before the encoder creates a whole escaped string."""
+    remaining = limit
+
+    def check(item: Any, depth: int) -> None:
+        nonlocal remaining
+        if depth > 32:
+            raise ValueError("MCP output exceeds the depth limit")
+        # Each node needs at least one character. Four bits per decimal digit
+        # gives a lower bound without first converting a large integer to text.
+        if isinstance(item, str):
+            remaining -= max(1, len(item))
+        elif isinstance(item, int):
+            remaining -= max(1, (item.bit_length() + 3) // 4)
+        else:
+            remaining -= 1
+        if remaining < 0:
+            raise ValueError("MCP output exceeds max_output_chars limit")
+        if isinstance(item, dict):
+            for key, child in item.items():
+                check(key, depth + 1)
+                check(child, depth + 1)
+        elif isinstance(item, (list, tuple)):
+            for child in item:
+                check(child, depth + 1)
+
+    check(value, 0)
+    encoded = StringIO()
+    for chunk in json.JSONEncoder(ensure_ascii=False, allow_nan=False).iterencode(value):
+        if len(chunk) > limit - encoded.tell():
+            raise ValueError("MCP output exceeds max_output_chars limit")
+        encoded.write(chunk)
+    return encoded.getvalue()
+
+
 def _check_server_policy(server: _Server, tool: MCPTool | None = None) -> None:
     if server.max_retry_attempts != 0:
         raise ValueError("MCP call retries must be disabled (max_retry_attempts=0)")
@@ -179,12 +215,14 @@ async def mcp_tools(
         - A custom ``call_tool`` override must accept and forward ``_dispatch_check``.
 
     Output policy:
-        - Only text blocks and structured content are supported.
+        - A result can contain up to 2,048 text blocks and structured content.
+        - Default JSON encoding allows up to 32 levels of nesting, including the payload.
         - The transform receives content strings and structuredContent, without MCP metadata.
         - A synchronous or asynchronous transform must return text; failures have no raw fallback.
         - The JSON envelope preserves ``isError`` separately from transformed ``output``.
         - The limit counts the entire envelope's characters; oversized output raises.
-        - The limit bounds model exposure, not transport memory or tokens.
+        - Configure read limits on the transport. It decodes results before this adapter runs.
+        - The application controls memory use in a custom transform.
         - Native failure status is unavailable through the stock text-only function callback.
 
     Use a bounded subset of Draft 2020-12 with local, nonrecursive ``#/$defs/name``
@@ -283,6 +321,8 @@ async def mcp_tools(
                 valid = False
                 raise
             check_connection()
+            if len(result.content) > 2048:
+                raise ValueError("MCP result exceeds the limit of 2,048 content blocks")
             if any(block.type != "text" for block in result.content):
                 raise ValueError("Only MCP text content and structured content are supported")
             payload = {
@@ -290,7 +330,7 @@ async def mcp_tools(
                 "structuredContent": result_structured_content(result),
             }
             output = (
-                json.dumps(payload, ensure_ascii=False, allow_nan=False)
+                _encode_output(payload, max_output_chars)
                 if output_transform is None
                 else output_transform(payload)
             )
@@ -299,14 +339,10 @@ async def mcp_tools(
             if not isinstance(output, str):
                 raise TypeError("MCP output_transform must return text")
             check_connection()
-            envelope = json.dumps(
+            return _encode_output(
                 {"isError": bool(result_is_error(result)), "output": output},
-                ensure_ascii=False,
-                allow_nan=False,
+                max_output_chars,
             )
-            if len(envelope) > max_output_chars:
-                raise ValueError("MCP output exceeds max_output_chars limit")
-            return envelope
 
         return FunctionTool(
             name=qualified,

@@ -182,6 +182,66 @@ def test_output_policy_fails_closed():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "oversized",
+    ["x" * 600, {"x" * 600: 0}, [0] * 600, 1 << 2000],
+    ids=["text", "key", "array", "integer"],
+)
+def test_oversized_result_stops_before_encoding_later_values(oversized):
+    async def run():
+        server = ScriptedServer()
+        server.result = CallToolResult(
+            content=[], structuredContent={"first": oversized, "later": float("nan")}
+        )
+        with pytest.raises(ValueError, match="max_output_chars"):
+            await invoke((await discover(server))[0])
+        summarized = (await discover(server, output_transform=lambda _payload: "summary"))[0]
+        assert json.loads(await invoke(summarized))["output"] == "summary"
+
+    asyncio.run(run())
+
+
+def test_limit_counts_the_escaped_unicode_envelope():
+    async def run():
+        server = ScriptedServer()
+        text = '東京\n"\\' * 8
+        server.result = CallToolResult(content=[TextContent(type="text", text=text)])
+        inner = json.dumps({"content": [text], "structuredContent": None}, ensure_ascii=False)
+        expected = json.dumps({"isError": False, "output": inner}, ensure_ascii=False)
+
+        async def call(limit):
+            tools = await mcp_tools(
+                server, server_name="catalog", allowed_tools={"lookup"}, max_output_chars=limit
+            )
+            return await invoke(tools[0])
+
+        assert await call(len(expected)) == expected
+        with pytest.raises(ValueError, match="max_output_chars"):
+            await call(len(expected) - 1)
+        transformed = (await discover(server, output_transform=lambda _: "x" * 501))[0]
+        with pytest.raises(ValueError, match="max_output_chars"):
+            await invoke(transformed)
+
+    asyncio.run(run())
+
+
+def test_result_structure_is_bounded_before_copying_or_encoding():
+    async def run():
+        server = ScriptedServer()
+        tool = (await discover(server))[0]
+        server.result = CallToolResult(content=[TextContent(type="text", text="")] * 2049)
+        with pytest.raises(ValueError, match="content blocks"):
+            await invoke(tool)
+        nested = {}
+        for _ in range(40):
+            nested = {"k": nested}
+        server.result = CallToolResult(content=[], structuredContent=nested)
+        with pytest.raises(ValueError, match="depth"):
+            await invoke(tool)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("failure", [RuntimeError("uncertain"), asyncio.CancelledError()])
 def test_uncertain_call_invalidates_discovery_without_replay(failure):
     async def run():
