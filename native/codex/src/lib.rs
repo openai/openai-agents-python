@@ -1,0 +1,197 @@
+//! Private PyO3 bridge. Each engine owns its queue, Codex thread tree and scratch directory.
+mod callbacks;
+mod children;
+mod events;
+mod graph;
+mod harness;
+mod state;
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{Context, Result, bail};
+use codex_app_server_protocol::JSONRPCMessage;
+use codex_core_api::Arg0DispatchPaths;
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::*;
+use pyo3_async_runtimes::tokio as py_async;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+type Input = mpsc::UnboundedReceiver<String>;
+type Output = mpsc::Sender<String>;
+
+fn check_runtime() -> PyResult<()> {
+    static PID: OnceLock<u32> = OnceLock::new();
+    let pid = PID.get_or_init(|| {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder
+            .enable_all()
+            .thread_stack_size(codex_async_utils::THREAD_STACK_SIZE_BYTES);
+        py_async::init(builder);
+        codex_utils_rustls_provider::ensure_rustls_crypto_provider();
+        let _ = codex_core_api::set_default_originator("agents_codex_sdk".to_owned());
+        std::process::id()
+    });
+    if *pid != std::process::id() {
+        return Err(PyRuntimeError::new_err(
+            "Start workers before opening Codex sessions, or use spawn",
+        ));
+    }
+    Ok(())
+}
+
+#[pyclass(module = "openai_agents.codex._native")]
+struct Engine {
+    input: mpsc::UnboundedSender<String>,
+    output: Arc<Mutex<mpsc::Receiver<String>>>,
+    stop: Option<oneshot::Sender<()>>,
+    worker: Option<JoinHandle<Result<()>>>,
+}
+
+#[pymethods]
+impl Engine {
+    #[new]
+    fn new(executable: PathBuf) -> PyResult<Self> {
+        check_runtime()?;
+        let paths = Arg0DispatchPaths {
+            codex_self_exe: Some(executable.clone()),
+            codex_linux_sandbox_exe: cfg!(target_os = "linux").then_some(executable),
+            ..Default::default()
+        };
+        let (input, requests) = mpsc::unbounded_channel();
+        let (replies, output) = mpsc::channel(16);
+        let (stop, stopped) = oneshot::channel();
+        let worker = py_async::get_runtime().spawn(serve(paths, requests, replies, stopped));
+        Ok(Self {
+            input,
+            output: Arc::new(Mutex::new(output)),
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+
+    fn send(&self, message: String) -> PyResult<()> {
+        check_runtime()?;
+        self.input
+            .send(message)
+            .map_err(|_| PyRuntimeError::new_err("Codex engine is closed"))
+    }
+
+    fn receive<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        check_runtime()?;
+        let output = Arc::clone(&self.output);
+        py_async::future_into_py(py, async move {
+            output
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| PyRuntimeError::new_err("Codex engine is closed"))
+        })
+    }
+
+    fn close<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        check_runtime()?;
+        // Dropping the sender also signals shutdown if Python drops the engine without closing it.
+        self.stop.take();
+        let worker = self.worker.take();
+        py_async::future_into_py(py, async move {
+            if let Some(worker) = worker {
+                worker
+                    .await
+                    .map_err(|_| PyRuntimeError::new_err("Codex worker failed"))?
+                    .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[pymodule]
+fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<Engine>()?;
+    module.add(
+        "codex_version",
+        codex_models_manager::client_version_to_whole(),
+    )
+}
+
+async fn send(output: &Output, message: Value) -> Result<()> {
+    output
+        .send(serde_json::to_string(&message)?)
+        .await
+        .map_err(|_| anyhow::anyhow!("Codex engine is closed"))
+}
+
+async fn serve(
+    paths: Arg0DispatchPaths,
+    mut input: Input,
+    output: Output,
+    mut stopped: oneshot::Receiver<()>,
+) -> Result<()> {
+    let mut session = None;
+    let result = async {
+        loop {
+            let message = tokio::select! {
+                biased;
+                _ = &mut stopped => break,
+                message = input.recv() => message.context("engine disconnected")?,
+            };
+            let request = match serde_json::from_str(&message)? {
+                JSONRPCMessage::Request(request) => request,
+                // An interrupt or callback may arrive after the terminal event.
+                JSONRPCMessage::Notification(n) if n.method == "interrupt" => continue,
+                JSONRPCMessage::Response(_) => continue,
+                _ => bail!("expected a request"),
+            };
+            let params = request.params.unwrap_or_default();
+            let result = match (request.method.as_str(), session.as_ref()) {
+                ("open", None) => harness::open(params, &paths, &mut stopped).await.map(|opened| {
+                    let reply = json!({"thread_id": opened.thread_id});
+                    session = Some(opened);
+                    reply
+                }),
+                ("prepare", Some(opened)) => opened.prepare().await,
+                ("run", Some(opened)) => {
+                    // A full event queue must never prevent shutdown.
+                    let result = tokio::select! {
+                        _ = &mut stopped => break,
+                        result = harness::run_turn(opened, &request.id, params, &mut input, &output) => result,
+                    };
+                    if result.is_err() {
+                        session.take().unwrap().close().await?;
+                    }
+                    result
+                }
+                ("close", _) => {
+                    if let Some(opened) = session.take() {
+                        opened.close().await?;
+                    }
+                    Ok(Value::Null)
+                }
+                _ => bail!("unexpected method {}", request.method),
+            };
+            if stopped.is_terminated() {
+                break;
+            }
+            let reply = match result {
+                Ok(result) => json!({"id": request.id, "result": result}),
+                Err(error) => json!({"id": request.id, "error": {
+                    "message": format!("{error:#}"),
+                    "data": error.downcast_ref::<events::RunFailure>().map(|failure| &failure.info)
+                }}),
+            };
+            tokio::select! {
+                _ = &mut stopped => break,
+                result = send(&output, reply) => result?,
+            }
+        }
+        Ok(())
+    }.await;
+    if let Some(opened) = session {
+        opened.close().await?;
+    }
+    result
+}

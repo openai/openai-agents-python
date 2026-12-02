@@ -1,0 +1,198 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::Result;
+use codex_app_server_protocol::RequestId;
+use codex_core_api::{CodexThread, EventMsg, Op};
+use codex_protocol::ThreadId;
+use codex_protocol::protocol::ReviewDecision;
+use codex_protocol::request_permissions::{
+    PermissionGrantScope, RequestPermissionProfile, RequestPermissionsResponse,
+};
+use serde_json::{Value, json};
+
+use crate::{Output, events::TurnEvents, send};
+
+enum Action {
+    Tool { root: bool },
+    Command,
+    Patch,
+    Permissions(RequestPermissionProfile),
+}
+
+struct Pending {
+    thread: Arc<CodexThread>,
+    turn_id: String,
+    id: String,
+    action: Action,
+}
+
+pub struct Callbacks<'a> {
+    run: &'a RequestId,
+    output: &'a Output,
+    sequence: u64,
+    pending: HashMap<RequestId, Pending>,
+}
+
+impl<'a> Callbacks<'a> {
+    pub fn new(run: &'a RequestId, output: &'a Output) -> Self {
+        Self {
+            run,
+            output,
+            sequence: 0,
+            pending: HashMap::new(),
+        }
+    }
+
+    pub async fn handle(
+        &mut self,
+        msg: &EventMsg,
+        thread_id: ThreadId,
+        thread: &Arc<CodexThread>,
+        events: Option<&TurnEvents>,
+        stopping: bool,
+    ) -> Result<bool> {
+        let (action, kind, call_id, turn_id, details) = match msg {
+            EventMsg::DynamicToolCallRequest(call) => {
+                if let Some(events) = events {
+                    events.tool_started(call).await?;
+                }
+                (
+                    Action::Tool {
+                        root: events.is_some(),
+                    },
+                    "function_tool",
+                    &call.call_id,
+                    &call.turn_id,
+                    json!(call),
+                )
+            }
+            EventMsg::ExecApprovalRequest(e) => {
+                (Action::Command, "command", &e.call_id, &e.turn_id, json!(e))
+            }
+            EventMsg::ApplyPatchApprovalRequest(e) => {
+                (Action::Patch, "patch", &e.call_id, &e.turn_id, json!(e))
+            }
+            EventMsg::RequestPermissions(e) => (
+                Action::Permissions(e.permissions.clone()),
+                "permissions",
+                &e.call_id,
+                &e.turn_id,
+                json!(e),
+            ),
+            _ => {
+                match msg {
+                    EventMsg::DynamicToolCallResponse(e) => {
+                        self.cancel(thread, Some(&e.call_id)).await?
+                    }
+                    EventMsg::NetworkApprovalResolved { approval_id } => {
+                        self.cancel(thread, Some(approval_id)).await?
+                    }
+                    EventMsg::TurnComplete(_)
+                    | EventMsg::TurnAborted(_)
+                    | EventMsg::ShutdownComplete => self.cancel(thread, None).await?,
+                    _ => {}
+                }
+                return Ok(false);
+            }
+        };
+        if stopping || thread.current_turn_id().await.as_ref() != Some(turn_id) {
+            return Ok(true);
+        }
+        let id = match msg {
+            EventMsg::ExecApprovalRequest(e) => e.effective_approval_id(),
+            _ => call_id.clone(),
+        };
+        self.cancel(thread, Some(&id)).await?;
+        // Tool call IDs can repeat across threads and across turns.
+        self.sequence += 1;
+        let key = RequestId::String(format!("{}:{}", self.run, self.sequence));
+        send(
+            self.output,
+            json!({"method": "callback/request", "id": key, "params": {
+                "kind": kind, "thread_id": thread_id, "turn_id": turn_id,
+                "call_id": call_id, "details": details,
+            }}),
+        )
+        .await?;
+        self.pending.insert(
+            key,
+            Pending {
+                thread: thread.clone(),
+                id,
+                turn_id: turn_id.clone(),
+                action,
+            },
+        );
+        Ok(true)
+    }
+
+    async fn cancel(&mut self, thread: &Arc<CodexThread>, id: Option<&str>) -> Result<()> {
+        for (key, _) in self
+            .pending
+            .extract_if(|_, p| Arc::ptr_eq(thread, &p.thread) && id.is_none_or(|id| id == p.id))
+        {
+            send(
+                self.output,
+                json!({"method": "callback/cancel", "params": {"id": key}}),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn respond(
+        &mut self,
+        key: RequestId,
+        result: Value,
+        events: &TurnEvents,
+    ) -> Result<()> {
+        let Some(Pending {
+            thread,
+            id,
+            turn_id,
+            action,
+        }) = self.pending.remove(&key)
+        else {
+            return Ok(()); // Reply raced with cancellation.
+        };
+        if thread.current_turn_id().await.as_ref() != Some(&turn_id) {
+            return Ok(());
+        }
+        let approved = result.as_bool() == Some(true);
+        let decision = if approved {
+            ReviewDecision::Approved
+        } else {
+            ReviewDecision::denied("Rejected by application")
+        };
+        let op = match action {
+            Action::Tool { root } => {
+                let response = serde_json::from_value(result)?;
+                if root {
+                    events.tool_response(&id, &response).await?;
+                }
+                Op::DynamicToolResponse { id, response }
+            }
+            Action::Command => Op::ExecApproval {
+                id,
+                turn_id: Some(turn_id),
+                decision,
+            },
+            Action::Patch => Op::PatchApproval { id, decision },
+            Action::Permissions(permissions) => Op::RequestPermissionsResponse {
+                id,
+                response: RequestPermissionsResponse {
+                    permissions: if approved {
+                        permissions
+                    } else {
+                        Default::default()
+                    },
+                    scope: PermissionGrantScope::Turn,
+                    strict_auto_review: false,
+                },
+            },
+        };
+        thread.submit(op).await?;
+        Ok(())
+    }
+}
