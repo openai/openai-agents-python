@@ -157,6 +157,9 @@ class Session:
                         if new_record or (settings is not None and settings["version"] == 2):
                             self._engine._save_settings(self._state)
                         record.state = self._state
+                # A store may replace the checkpoint at commit, just as it can after a turn.
+                if record.state is not None:
+                    self._state = record.state
                 self._callbacks = callbacks
             except BaseException:
                 await self._engine._close()
