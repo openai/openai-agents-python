@@ -58,9 +58,14 @@ class Peer:
             return 200, {"Set-Cookie": "card-only=private"}, json.dumps(value).encode()
         method = body["method"]
         assert method in {"SendMessage", "GetTask", "CancelTask"}
-        if self.fault in {"hold", "drop"}:
+        if self.fault == "continue-budget":
+            # Each RPC fits the timeout alone, but together they exceed one deadline.
+            self.release.wait(0.2)
+        if self.fault in {"hold", "drop"} or (
+            method == "SendMessage" and self.fault in {"continue-hold", "continue-drop"}
+        ):
             self.started.set()
-            if self.fault == "hold":
+            if self.fault in {"hold", "continue-hold"}:
                 self.release.wait(5)
             return 0, {}, b""
         task: dict[str, Any] = {
@@ -69,8 +74,24 @@ class Peer:
             "status": {"state": "TASK_STATE_WORKING"},
             "metadata": {"private": "preserved"},
         }
+        if self.fault.startswith("continue-") and method == "GetTask":
+            task["status"]["state"] = "TASK_STATE_INPUT_REQUIRED"
+            if self.fault == "continue-terminal":
+                task["status"]["state"] = "TASK_STATE_COMPLETED"
+            if self.fault == "continue-working":
+                task["status"]["state"] = "TASK_STATE_WORKING"
+            if self.fault == "continue-malformed-before":
+                task["status"] = []
+        if self.fault == "continue-wrong-task" or (
+            self.fault == "continue-wrong-task-after" and method == "SendMessage"
+        ):
+            task["id"] = "other-task"
+        if self.fault == "continue-wrong-context" or (
+            self.fault == "continue-wrong-context-after" and method == "SendMessage"
+        ):
+            task["contextId"] = "other-context"
         if method == "SendMessage":
-            assert body["params"] == {
+            expected: dict[str, Any] = {
                 "message": {
                     "messageId": "outgoing",
                     "role": "ROLE_USER",
@@ -78,7 +99,27 @@ class Peer:
                 },
                 "configuration": {"acceptedOutputModes": ["text/plain"], "historyLength": 0},
             }
+            if self.fault.startswith("continue-"):
+                expected["message"].update(taskId="task", contextId="context")
+            assert body["params"] == expected
             result: dict[str, Any] = {"task": task}
+            if self.fault == "continue-malformed-after":
+                task["status"] = {}
+            if self.fault.startswith("continue-message"):
+                result = {
+                    "message": {
+                        "messageId": "reply",
+                        "role": "ROLE_AGENT",
+                        "parts": [{"text": "yes"}],
+                        "taskId": "task",
+                        "contextId": (
+                            "other-context" if self.fault.endswith("mismatch") else "context"
+                        ),
+                    }
+                }
+                if self.fault == "continue-message-wrong-task":
+                    # Extra peer fields must not change which ID the message binds.
+                    result["message"].update(status={}, id="task", taskId="other-task")
             if self.fault in {"message", "invalid-message"}:
                 result = {
                     "message": {
@@ -304,6 +345,118 @@ async def test_lost_reply_does_not_replay_send() -> None:
         with pytest.raises(A2AError, match="transport"):
             await client(remote).send_message("Ready?", message_id="outgoing")
         assert [body["method"] for _, _, body in remote.requests if body] == ["SendMessage"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["continue-task", "continue-message"])
+async def test_continue_input_required_task(fault: str) -> None:
+    with peer(fault) as remote:
+        result = await client(remote).continue_task(
+            "Ready?", message_id="outgoing", task_id="task", context_id="context"
+        )
+        assert result["contextId"] == "context"
+        if fault == "continue-task":
+            assert result["id"] == "task"
+            assert result["status"]["state"] == "TASK_STATE_WORKING"
+            assert result["metadata"] == {"private": "preserved"}
+        else:
+            assert result["taskId"] == "task"
+            assert result["parts"] == [{"text": "yes"}]
+        assert [path for path, _, _ in remote.requests] == ["/card", "/rpc", "/card", "/rpc"]
+        assert [body["method"] for _, _, body in remote.requests if body] == [
+            "GetTask",
+            "SendMessage",
+        ]
+        for path, headers, _ in remote.requests:
+            assert headers["A2A-Version"] == "1.0"
+            assert headers["Authorization"] == (
+                "Bearer synthetic-card" if path == "/card" else "Bearer synthetic-rpc"
+            )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fault, sent",
+    [
+        ("continue-wrong-task", False),
+        ("continue-wrong-context", False),
+        ("continue-terminal", False),
+        ("continue-working", False),
+        ("continue-malformed-before", False),
+        ("continue-wrong-task-after", True),
+        ("continue-wrong-context-after", True),
+        ("continue-malformed-after", True),
+        ("continue-message-mismatch", True),
+        ("continue-message-wrong-task", True),
+    ],
+)
+async def test_continuation_rejects_invalid_peer_data_without_replay(
+    fault: str, sent: bool
+) -> None:
+    with peer(fault) as remote:
+        with pytest.raises(A2AError, match="protocol") as error:
+            await client(remote).continue_task(
+                "Ready?", message_id="outgoing", task_id="task", context_id="context"
+            )
+        assert error.value.__context__ is None and error.value.__cause__ is None
+        assert [body["method"] for _, _, body in remote.requests if body] == (
+            ["GetTask", "SendMessage"] if sent else ["GetTask"]
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fault, reason", [("continue-drop", "transport"), ("continue-hold", "timeout")]
+)
+async def test_uncertain_continuation_never_replays(fault: str, reason: str) -> None:
+    with peer(fault) as remote:
+        with pytest.raises(A2AError, match=reason):
+            await client(remote, timeout=0.2).continue_task(
+                "Ready?", message_id="outgoing", task_id="task", context_id="context"
+            )
+        assert [body["method"] for _, _, body in remote.requests if body] == [
+            "GetTask",
+            "SendMessage",
+        ]
+
+
+@pytest.mark.anyio
+async def test_continuation_shares_one_deadline() -> None:
+    with peer("continue-budget") as remote:
+        with pytest.raises(A2AError, match="timeout"):
+            await client(remote, timeout=0.35).continue_task(
+                "Ready?", message_id="outgoing", task_id="task", context_id="context"
+            )
+        assert [body["method"] for _, _, body in remote.requests if body] == [
+            "GetTask",
+            "SendMessage",
+        ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("field", ["text", "message_id", "task_id", "context_id"])
+async def test_continuation_rejects_empty_input_locally(field: str) -> None:
+    with peer() as remote:
+        values = {
+            "text": "Ready?",
+            "message_id": "outgoing",
+            "task_id": "task",
+            "context_id": "context",
+        }
+        values[field] = ""
+        with pytest.raises(A2AError, match="request"):
+            await client(remote).continue_task(**values)
+        assert remote.requests == []
+
+
+@pytest.mark.anyio
+async def test_continuation_does_not_send_after_preflight_disconnect() -> None:
+    with peer("drop") as remote:
+        with pytest.raises(A2AError, match="transport"):
+            await client(remote).continue_task(
+                "Ready?", message_id="outgoing", task_id="task", context_id="context"
+            )
+        assert [body["method"] for _, _, body in remote.requests if body] == ["GetTask"]
 
 
 @pytest.mark.anyio
