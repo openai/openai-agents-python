@@ -13,8 +13,8 @@ from openai_agents import Agent, Runner
 from openai_agents.classic import UserError
 from openai_agents.classic.mcp import MCPServerStdio, MCPServerStreamableHttp
 from openai_agents.classic.mcp._compat import MCP_V2
-from openai_agents.codex import ToolCallOutputItem, ToolError
-from openai_agents.codex.extensions.mcp import mcp_tools
+from openai_agents.codex import ToolCallItem, ToolCallOutputItem, ToolError
+from openai_agents.codex.extensions.mcp import MCPToolOutcome, mcp_tool_outcome, mcp_tools
 
 
 def _set_input_schema(tool: Tool, schema: dict[str, Any]) -> None:
@@ -901,24 +901,112 @@ def test_inflight_result_cannot_survive_failed_authorization():
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
-def test_model_receives_mcp_error_status_without_metadata(mock_model, workspace):
+@pytest.mark.parametrize("is_error", [True, False])
+def test_model_receives_mcp_status_without_metadata(mock_model, workspace, is_error):
     async def run():
         server = ScriptedServer()
         server.result = CallToolResult(
-            content=[TextContent(type="text", text="unavailable")],
-            isError=True,
+            content=[TextContent(type="text", text="synthetic_private_result")],
+            isError=is_error,
             **{"_meta": {"ui": "synthetic_ui_only_5c90"}},
         )
         tools = await discover(server, output_transform=lambda _payload: "filtered")
-        mock_model.call(tools[0].name, {"count": 1})
+        mock_model.call(tools[0].name, {"count": 1}, call_id="original_mcp_call")
         mock_model.reply("Tool reported an error.")
-        await Runner.run(Agent(model="fixture", tools=[*tools]), "Look up.", workspace=workspace)
+        result = await Runner.run(
+            Agent(model="fixture", tools=[*tools]), "Look up.", workspace=workspace
+        )
+        call = next(item for item in result.new_items if isinstance(item, ToolCallItem))
+        item = next(item for item in result.new_items if isinstance(item, ToolCallOutputItem))
+        assert call.name == tools[0].name
+        assert item.call_id == call.call_id == "original_mcp_call"
+        before = (json.dumps(item.raw), item.output, json.dumps(mock_model.requests))
+        outcome = mcp_tool_outcome(item)
+        assert outcome == MCPToolOutcome(
+            call_id="original_mcp_call", callback_success=True, mcp_is_error=is_error
+        )
+        assert (json.dumps(item.raw), item.output, json.dumps(mock_model.requests)) == before
+        assert "filtered" not in repr(outcome)
+        assert result.output_text == "Tool reported an error."
         output = next(
             item["output"]
             for item in mock_model.requests[1]["input"]
             if item["type"] == "function_call_output"
         )
-        assert json.loads(output) == {"isError": True, "output": "filtered"}
+        assert json.loads(output) == {"isError": is_error, "output": "filtered"}
         assert "synthetic_ui_only_5c90" not in json.dumps(mock_model.requests)
+        assert "synthetic_private_result" not in json.dumps(mock_model.requests)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "not JSON",
+        pytest.param("[" * 20000 + "]" * 20000, id="excessive-depth"),
+        "null",
+        "[]",
+        "{}",
+        '{"isError": true}',
+        '{"isError": "false", "output": "private"}',
+        '{"isError": false, "output": []}',
+        [{"type": "input_text", "text": "private"}],
+    ],
+)
+def test_mcp_outcome_leaves_missing_or_malformed_envelopes_unknown(output):
+    item = ToolCallOutputItem(id=None, raw={}, call_id="known_mcp", output=output, success=True)
+    outcome = mcp_tool_outcome(item)
+    assert outcome == MCPToolOutcome(call_id="known_mcp", callback_success=True, mcp_is_error=None)
+    assert "private" not in repr(outcome)
+
+
+def test_mcp_outcome_preserves_unknown_callback_status_and_missing_id():
+    item = ToolCallOutputItem(
+        id=None,
+        raw={},
+        call_id=None,
+        output='{"isError": true, "output": "private"}',
+        success=None,
+    )
+    assert mcp_tool_outcome(item) == MCPToolOutcome(
+        call_id=None, callback_success=None, mcp_is_error=True
+    )
+
+
+def test_rejected_mcp_outcome_has_no_semantic_status(mock_model, workspace):
+    async def run():
+        server = ScriptedServer()
+        tools = await discover(server, needs_approval=True)
+        mock_model.call(tools[0].name, {"count": 1}, call_id="rejected_mcp_call")
+        mock_model.reply("Declined.")
+        result = await Runner.run(
+            Agent(model="fixture", tools=tools, approval_handler=lambda _request: False),
+            "Look up.",
+            workspace=workspace,
+        )
+        item = next(item for item in result.new_items if isinstance(item, ToolCallOutputItem))
+        assert mcp_tool_outcome(item) == MCPToolOutcome(
+            call_id="rejected_mcp_call", callback_success=False, mcp_is_error=None
+        )
+        assert server.calls == []
+        assert result.output_text == "Declined."
+
+    asyncio.run(run())
+
+
+def test_mcp_callback_failure_uses_existing_tool_error(mock_model, workspace):
+    async def run():
+        def fail(_payload):
+            raise ValueError("synthetic transform failure")
+
+        tools = await discover(ScriptedServer(), output_transform=fail)
+        mock_model.call(tools[0].name, {"count": 1}, call_id="failed_mcp_callback")
+        with pytest.raises(ToolError) as caught:
+            await Runner.run(Agent(model="fixture", tools=tools), "Look up.", workspace=workspace)
+        assert caught.value.call_id == "failed_mcp_callback"
+        assert caught.value.tool_name == tools[0].name
+        assert isinstance(caught.value.__cause__, ValueError)
+        assert len(mock_model.requests) == 1
 
     asyncio.run(run())
