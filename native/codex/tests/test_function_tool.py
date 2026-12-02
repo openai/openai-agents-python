@@ -5,8 +5,8 @@ import json
 
 from pydantic import BaseModel
 
-from agents import Agent, ToolCallOutputItem, function_tool
-from agents.tool import tool
+from openai_agents.codex import Agent, ToolCallOutputItem, function_tool
+from openai_agents.codex.tool import tool
 
 
 class LineItem(BaseModel):

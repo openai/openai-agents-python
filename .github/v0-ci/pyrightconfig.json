@@ -1,5 +1,5 @@
 {
-  "include": ["src", "tests"],
+  "include": ["src/agents", "tests"],
   "exclude": [],
   "extraPaths": ["."],
   "pythonVersion": "3.10",

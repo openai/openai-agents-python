@@ -4,7 +4,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import pytest
 
-from agents import (
+from openai_agents.codex import (
     Agent,
     InMemorySessionStorage,
     LocalEnvironment,
@@ -98,7 +98,7 @@ def test_sqlite_resumes_in_another_process(mock_model, tmp_path):
 
 
 def test_resume_reattaches_app_code_and_sandbox(mock_model, workspace):
-    from agents import function_tool, local_sandbox
+    from openai_agents.codex import function_tool, local_sandbox
 
     @function_tool
     def destination() -> str:
@@ -174,7 +174,7 @@ def test_resume_requires_current_workspace_and_rejects_saved_hooks(mock_model, w
 def test_resume_with_executor_requires_current_agent_after_forged_approval_settings(
     mock_model, workspace
 ):
-    from agents import local_sandbox
+    from openai_agents.codex import local_sandbox
 
     reviews = []
 

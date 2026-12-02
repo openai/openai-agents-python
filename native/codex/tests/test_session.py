@@ -1,11 +1,8 @@
 import asyncio
-from importlib.metadata import version
-from importlib.util import find_spec
 
 import pytest
 
-import agents
-from agents import (
+from openai_agents.codex import (
     Agent,
     ConversationState,
     EngineError,
@@ -17,14 +14,6 @@ from agents import (
     ToolCallItem,
     function_tool,
 )
-
-
-def test_codex_is_the_only_agent_loop():
-    assert agents.__version__ == version("openai-agents")
-    assert agents.codex_version() == version("openai-codex-cli-bin")
-    assert not hasattr(agents, "Runner")
-    assert find_spec("agents.run") is None
-    assert find_spec("agents.classic") is None
 
 
 def test_run_then_stream_and_hand_off(mock_model, workspace):

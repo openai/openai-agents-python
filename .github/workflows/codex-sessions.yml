@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/codex-sessions.yml'
       - 'native/codex/**'
+      - 'src/openai_agents/**'
       - 'Makefile'
       - 'pyrightconfig.json'
       - 'uv.lock'
@@ -32,7 +33,7 @@ jobs:
       - name: Check v1 sources
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
-          uv sync --locked --all-extras --group dev --no-install-project
+          uv sync --locked --all-extras --no-extra codex-modal --group dev --no-install-project
           make format-check lint typecheck
       - name: Build and install the development wheel
         run: |
@@ -42,5 +43,19 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           python="$GITHUB_WORKSPACE/.venv/bin/python"
-          "$python" -I -m agents
+          "$python" -I -m openai_agents.codex
           "$python" -I -m pytest "$GITHUB_WORKSPACE/native/codex/tests"
+      - name: Check both Modal extras without allocating a sandbox
+        run: |
+          .venv/bin/python -I -c 'import modal; assert hasattr(modal.Sandbox, "open")'
+          wheel=(dist/*.whl)
+          uv run --isolated --no-project --with "${wheel[0]}[codex-modal]" python -I - <<'PY'
+          import inspect
+          import modal
+          from modal.sandbox import Probe
+
+          inspect.signature(modal.Sandbox.create).bind(
+              "python", app=modal.App(), runtime="vm", encrypted_ports=[9000],
+              readiness_probe=Probe.with_tcp(9000), timeout=300,
+          )
+          PY

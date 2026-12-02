@@ -4,7 +4,7 @@ from contextlib import AsyncExitStack
 
 import pytest
 
-from agents import (
+from openai_agents.codex import (
     Agent,
     ApprovalRequest,
     ConversationState,

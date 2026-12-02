@@ -1,10 +1,10 @@
 # Install the v1 preview and run a Codex session
 
-The v1 `openai-agents` wheel contains the Python SDK and the compiled Codex engine. Every `Agent` runs the Codex loop inside your Python worker. pip installs the matching helper binaries for commands and code mode. You only need Python and pip.
+The v1 `openai-agents` wheel contains the Python SDK and the compiled Codex engine. `openai_agents.Agent` and `openai_agents.Runner` run the Codex loop inside your Python worker. The wheel also includes the earlier Python loop under `openai_agents.classic` and speech-to-speech support under `openai_agents.realtime`. pip installs the matching helper binaries for commands and code mode. You only need Python and pip.
 
 ## Install the preview
 
-Choose a platform, create an environment and install the wheel from a [release PR](#install-from-a-release-pr) or a [published prerelease](#install-from-a-github-prerelease). This guide applies to builds from `v1-alpha` starting with `v1.0.0-alpha.3`. Earlier previews use different APIs.
+Choose a platform, create an environment, then [install from the alpha.3 release PR](#install-from-a-release-pr). After publication, use the [GitHub prerelease](#install-from-a-github-prerelease). For earlier previews, follow the [migration guide](../../MIGRATION.md).
 
 ### Choose a platform
 
@@ -35,11 +35,11 @@ py -3 -m venv .venv
 
 ### Install from a GitHub prerelease
 
-In the prerelease notes, copy the `python -m pip install` command for your platform. Run it in the activated environment. The command pins the wheel by URL and SHA-256 digest. pip verifies the download and installs the dependencies from your package index. Continue to [Check the installation](#check-the-installation).
+Once a prerelease with this package layout has been published, use its notes. Until then, use the release PR or build from source. In those prerelease notes, copy the `python -m pip install` command for your platform. Run it in the activated environment. The command pins the wheel by URL and SHA-256 digest. pip verifies the download and installs the dependencies from your package index. Continue to [Check the installation](#check-the-installation).
 
 ### Install from a release PR
 
-On GitHub, sign in and open the release PR into `v1-alpha`. Under **Checks**, open the successful **Codex release wheels** run for the commit you want. In the run summary, download the `codex-<platform>-<commit>-<attempt>` artifact for your platform. These artifacts expire after 14 days.
+On GitHub, sign in and open [draft PR #6322](https://github.com/openai/openai-agents-python/pull/6322), or a later release PR that includes this package layout. Choose a commit that includes the `src/openai_agents/` layout; older artifacts use different imports. Under **Checks**, open the successful **Codex release wheels** run for that commit. In the run summary, download the `codex-<platform>-<commit>-<attempt>` artifact for your platform. These artifacts expire after 14 days.
 
 Extract the ZIP into an empty directory. With your virtual environment active, change to that directory. You should see one `openai_agents-*.whl` and a file named `SHA256SUMS`. Verify the checksum before installing.
 
@@ -55,10 +55,29 @@ On Windows, compare the output of `Get-FileHash *.whl -Algorithm SHA256` to `SHA
 python -m pip install --only-binary=:all: (Get-ChildItem -Name *.whl)
 ```
 
+### Install optional dependencies
+
+Extras add dependencies for optional features. Use the same verified wheel for this step. An unpinned install by distribution name can select v0.
+
+In the directory containing the wheel, replace the sample filename with the exact filename you downloaded and choose the extras you need.
+
+```sh
+python -m pip install "./openai_agents-1.0.0a3-cp310-abi3-manylinux_2_28_x86_64.whl[voice,litellm]"
+```
+
+For a source installation, run `python -m pip install ".[voice,litellm]"` from the repository root. Use `any-llm` for the AnyLLM adapter or `postgres` for Codex PostgreSQL storage. See the full list in [pyproject.toml](../../pyproject.toml). Some optional dependencies have their own Python and platform requirements.
+
+For Modal, choose one extra per environment.
+
+- `modal` installs Modal 1.4.3 for Classic, including the file API for bounded reads.
+- `codex-modal` installs Modal 1.6.4 for `openai_agents.codex.extensions.modal.modal_sandbox`. It runs a VM with Linux user namespaces.
+
+These Modal releases expose different sandbox APIs. Use separate virtual environments if your application needs both integrations.
+
 ### Check the installation
 
 ```sh
-python -m agents
+python -I -m openai_agents.codex
 ```
 
 Expect `0.172.0`, the version of Codex linked through PyO3. This check loads the extension without an API key or a model request.
@@ -73,17 +92,19 @@ Save this as `first_turn.py` and run `python first_turn.py`. Expect a billable m
 import asyncio
 import os
 
-from agents import Agent
+from openai_agents import Agent, Runner
 
 
 async def main():
     agent = Agent(model=os.environ["OPENAI_MODEL"])
-    result = await agent.run("Pick a neighborhood in Lisbon.")
+    result = await Runner.run(agent, "Pick a neighborhood in Lisbon.")
     print(result.output_text)
 
 
 asyncio.run(main())
 ```
+
+`await agent.run(...)` accepts the same run arguments and returns the same result as `await Runner.run(agent, ...)`. Both run Codex. Other Codex helpers live under `openai_agents.codex`. Classic uses its own `Agent`, `Runner`, and tools. See the [migration guide](../../MIGRATION.md).
 
 ## Run and resume a conversation
 
@@ -93,7 +114,8 @@ Save this as `resume.py` and run `python resume.py` with the same environment va
 import asyncio
 import os
 
-from agents import Agent, Session, SQLiteSessionStorage
+from openai_agents import Agent
+from openai_agents.codex import Session, SQLiteSessionStorage
 
 
 async def main():
@@ -132,16 +154,16 @@ New sessions start without shell or file access. To grant access to the worker's
 | `environment=LocalEnvironment(workspace_directory="./repo")` | Local commands in the selected workspace. |
 | `environment=Sandbox(id=..., url=..., cwd=..., token=...)` | Commands on a Codex exec server. Use TLS outside loopback and supply the sandbox again on resume. |
 
-Import `LocalEnvironment`, `Sandbox`, and `local_sandbox` from `agents`. For a temporary local exec server, use `async with local_sandbox("./repo") as box` and pass `environment=box`. Linux sandboxing requires user namespaces. Run `python -m agents.sandbox --help` for direct and outbound connections.
+Import `LocalEnvironment`, `Sandbox`, and `local_sandbox` from `openai_agents.codex`. For a temporary local exec server, use `async with local_sandbox("./repo") as box` and pass `environment=box`. Linux sandboxing requires user namespaces. Run `python -I -m openai_agents.codex.sandbox --help` for direct and outbound connections.
 
 ## Build from source
 
 To try unreleased changes on Linux x86-64, use Git, Rust 1.99.1 or later with Cargo, a C/C++ compiler, CMake, pkg-config and OpenSSL development headers. Allow access to GitHub, crates.io and your Python package index.
 
-Clone the branch containing this guide. For an open PR, substitute its source branch for `v1-alpha` in the first command. For the initial preview, use `--branch feat/v1-alpha-pyo3` until it merges.
+Clone the branch for release PR #6322.
 
 ```sh
-git clone --depth 1 --branch v1-alpha https://github.com/openai/openai-agents-python.git
+git clone --depth 1 --branch release/v1.0.0-alpha.3 https://github.com/openai/openai-agents-python.git
 cd openai-agents-python
 ```
 
@@ -149,7 +171,7 @@ In a [fresh virtual environment](#create-an-environment), run the following comm
 
 ```sh
 python -m pip install .
-python -m agents
+python -I -m openai_agents.codex
 ```
 
 ## Test without an API key

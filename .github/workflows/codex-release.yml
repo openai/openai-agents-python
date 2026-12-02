@@ -118,19 +118,32 @@ jobs:
               print('python -m pip install --only-binary=:all:', f'"{url}#sha256={digest}"', file=summary)
               print('~~~', file=summary)
       - name: Exercise the installed SDK outside the checkout
+        shell: python
         working-directory: ${{ runner.temp }}
         run: |
-          source_dir="$GITHUB_WORKSPACE"
-          if [[ "$RUNNER_OS" == Windows ]]; then source_dir=$(cygpath -u "$source_dir"); fi
-          for version in 3.10 3.14; do
-            uv venv --python "$version" "verify-$version"
-            python="verify-$version/bin/python"
-            if [[ "$RUNNER_OS" == Windows ]]; then python="verify-$version/Scripts/python.exe"; fi
-            uv pip install --python "$python" --only-binary=:all: "$source_dir"/dist/*.whl pytest
-            "$python" -I -m agents
-            "$python" -I -m pytest "$source_dir/native/codex/tests/test_session.py::test_codex_is_the_only_agent_loop" \
-              "$source_dir/native/codex/tests/test_session.py::test_collect_result_after_partial_or_complete_stream"
-          done
+          import os
+          import subprocess
+          from pathlib import Path
+
+          source = Path(os.environ["GITHUB_WORKSPACE"])
+          wheel, = (source / "dist").glob("*.whl")
+          tests = source / "native" / "codex" / "tests"
+          for version in ("3.10", "3.14"):
+              directory = Path.cwd() / f"verify-{version}"
+              subprocess.run(["uv", "venv", "--python", version, directory], check=True)
+              python = directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+              subprocess.run(
+                  ["uv", "pip", "install", "--python", python, "--only-binary=:all:", wheel, "pytest"],
+                  check=True,
+              )
+              subprocess.run([python, "-I", "-m", "openai_agents.codex"], check=True)
+              subprocess.run(
+                  [python, "-I", "-m", "pytest",
+                   tests / "test_namespaces.py",
+                   tests / "test_classic_resume.py",
+                   f"{tests / 'test_session.py'}::test_collect_result_after_partial_or_complete_stream"],
+                  check=True,
+              )
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: codex-${{ matrix.platform }}-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}

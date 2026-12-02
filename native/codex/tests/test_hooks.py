@@ -1,6 +1,6 @@
 import asyncio
 
-from agents import Agent, Hook
+from openai_agents.codex import Agent, Hook
 
 
 def test_hook_can_block_a_native_tool(mock_model, workspace):
