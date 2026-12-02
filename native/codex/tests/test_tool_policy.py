@@ -18,6 +18,55 @@ from openai_agents.codex.tool import function_tool
 from .mock_responses import MockModel
 
 
+def test_async_policies_hold_capacity_while_resisting_cancellation() -> None:
+    from openai_agents.codex._tool_policy import _apply_policy
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        release = asyncio.Event()
+        workers = []
+
+        async def stall(value: str) -> str:
+            workers.append(asyncio.current_task())
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            return value
+
+        async def invoke(callback, timeout: float):
+            return await _apply_policy(
+                callback,
+                "input",
+                deadline=loop.time() + timeout,
+                tool_name="bounded",
+                call_id="one",
+            )
+
+        extra = asyncio.Event()
+
+        async def accept(value: str) -> str:
+            extra.set()
+            return value
+
+        try:
+            outcomes = await asyncio.gather(
+                *(invoke(stall, 0.3) for _ in range(32)), return_exceptions=True
+            )
+            assert len(workers) == 32
+            assert all(isinstance(outcome, ToolError) for outcome in outcomes)
+            with pytest.raises(ToolError):
+                await invoke(accept, 1)
+            assert not extra.is_set()
+        finally:
+            release.set()
+            await asyncio.gather(*workers)
+        assert await invoke(accept, 1) == "input"
+        assert extra.is_set()
+
+    asyncio.run(run())
+
+
 def test_timed_out_sync_policies_hold_capacity_until_the_worker_exits() -> None:
     from threading import current_thread
 
@@ -307,12 +356,11 @@ def test_failures_are_closed_and_sanitized(
     approvals: list[str] = []
 
     async def fail(value: Any) -> Any:
-        del value
         if failure == "exception":
             raise ValueError("synthetic-private-error")
         if failure == "cancel":
             raise asyncio.CancelledError("synthetic-private-error")
-        return None
+        return [value]
 
     async def approve(request: ApprovalRequest) -> bool:
         approvals.append(request.call_id)
@@ -359,6 +407,9 @@ def test_failures_are_closed_and_sanitized(
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
     assert "synthetic-private" not in "".join(traceback.format_exception(caught.value))
+    if stage == "output":
+        captured = traceback.TracebackException.from_exception(caught.value, capture_locals=True)
+        assert "synthetic-private-result" not in "".join(captured.format())
     assert executed == (["input"] if stage in {"output", "handler"} else [])
     assert approvals == ([] if stage == "input" else ["failed-call"])
     assert len(mock_model.requests) == 1
@@ -420,8 +471,13 @@ def test_deadline_discards_stalled_and_late_callbacks(
         task = asyncio.create_task(Runner.run(agent, "Use the function.", workspace=workspace))
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
-            with pytest.raises(ToolError):
+            with pytest.raises(ToolError) as caught:
                 await asyncio.wait_for(task, timeout=3)
+            if stage == "output":
+                captured = traceback.TracebackException.from_exception(
+                    caught.value, capture_locals=True
+                )
+                assert "raw-result" not in "".join(captured.format())
             assert not finished.is_set() and not finished_async.is_set()
         finally:
             released.set()

@@ -242,12 +242,13 @@ class _TurnControl:
         if tool.output_transform is not None:
             text = await _apply_policy(
                 tool.output_transform,
-                output["contentItems"][0]["text"],
+                output["contentItems"][0].pop("text"),
                 deadline=loop.time() + timeout,
                 tool_name=tool.name,
                 call_id=request.call_id,
             )
             if not isinstance(text, str):
+                del text  # An invalid return value may still contain the unfiltered output.
                 raise ToolError(
                     "Output policy must return text", tool_name=tool.name, call_id=request.call_id
                 )

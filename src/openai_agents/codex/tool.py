@@ -56,9 +56,9 @@ class FunctionTool:
     existing behavior; a finite timeout also enables bounded approval alone.
     Callbacks must not perform protected effects: timeouts discard late results
     but cannot stop synchronous threads or cancellation-resistant application code.
-    At most 32 synchronous policy callbacks may run per process. A callback
-    that outlives its deadline holds its slot until it returns. New synchronous
-    policy checks fail without dispatch while all slots are occupied.
+    Each process allows 32 concurrent evaluations and 32 synchronous workers.
+    A timed-out task or thread keeps its slot until it exits. If a required
+    slot is unavailable, the check fails before dispatch.
     This policy does not redact native call history or model events.
     """
 
