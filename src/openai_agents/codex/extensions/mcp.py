@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import re
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from copy import deepcopy
 from typing import Any, TypeAlias
 
@@ -25,8 +25,8 @@ _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
 _OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
 
 
-def _json_size(value: Any) -> int:
-    """Bound traversal before copying a schema or calling the synchronous validator."""
+def _json_size(values: Iterable[Any]) -> int:
+    """Share one traversal and text budget across the supplied JSON values."""
     nodes = 0
     text_bytes = 0
 
@@ -49,7 +49,8 @@ def _json_size(value: Any) -> int:
             for child in item:
                 visit(child, depth + 1)
 
-    visit(value, 0)
+    for value in values:
+        visit(value, 0)
     return nodes
 
 
@@ -188,8 +189,10 @@ async def mcp_tools(
 
     Use a bounded subset of Draft 2020-12 with local, nonrecursive ``#/$defs/name``
     references. Discovery rejects unsupported keywords, including regular
-    expressions and array uniqueness checks. Schemas and arguments each allow
-    32 levels, 2,048 JSON nodes (including keys) and 64 KiB of text. An expanded
+    expressions and array uniqueness checks. All selected names, descriptions
+    and input schemas share a limit of 2,048 JSON nodes (including keys) and
+    64 KiB of UTF-8 text. Each call's arguments have the same limits.
+    Both allow nesting up to 32 levels. An expanded
     schema allows 24 levels and 512 entries (subschemas, enum values and required
     names). The entry count times the argument node count cannot exceed 32,768.
     """
@@ -225,6 +228,13 @@ async def mcp_tools(
         raise ValueError("Unknown MCP tools in allowed_tools")
     if len(selected) != len(allowed):
         raise ValueError("Duplicate MCP tool names in discovery")
+    # Check the entire advertised set before copying schemas or creating any
+    # function tools. Descriptions reach session setup before the first call.
+    _json_size(
+        value
+        for tool in selected
+        for value in (tool.name, tool.description, tool_input_schema(tool))
+    )
     valid = True
 
     def make_tool(tool: MCPTool) -> FunctionTool:
@@ -250,9 +260,7 @@ async def mcp_tools(
             raise ValueError(
                 "Qualified MCP tool names must use ASCII name characters and fit in 64 characters"
             )
-        schema = tool_input_schema(tool)
-        _json_size(schema)
-        schema = deepcopy(schema)
+        schema = deepcopy(tool_input_schema(tool))
         if schema.get("$schema", "https://json-schema.org/draft/2020-12/schema") != (
             "https://json-schema.org/draft/2020-12/schema"
         ):
@@ -265,7 +273,7 @@ async def mcp_tools(
         async def handler(arguments: dict[str, Any]) -> str:
             nonlocal valid
             check_connection()
-            if _json_size(arguments) * cost > 32768:
+            if _json_size((arguments,)) * cost > 32768:
                 raise ValueError("MCP arguments exceed the validation work limit")
             if not validator.is_valid(arguments):
                 raise ValueError("Invalid MCP tool arguments")

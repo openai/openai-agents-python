@@ -637,6 +637,32 @@ def test_schema_budget_counts_every_reference_and_allows_data_names():
     asyncio.run(run())
 
 
+def test_discovery_bounds_the_text_of_all_selected_tools_before_registration():
+    async def run():
+        server = ScriptedServer()
+        first, second = server.tools
+        first.description = "x" * 100_000
+        with pytest.raises(ValueError, match="text limit"):
+            await discover(server)
+        first.description = "é" * 20_000
+        second.description = "z" * 30_000
+        # This fits by character count, but exceeds the shared UTF-8 limit.
+        with pytest.raises(ValueError, match="text limit"):
+            await mcp_tools(
+                server,
+                server_name="catalog",
+                allowed_tools={"lookup", "hidden"},
+                max_output_chars=500,
+            )
+        # Hidden tools do not consume the budget for advertised metadata.
+        second.description = "x" * 100_000
+        tools = await discover(server)
+        assert tools[0].description == first.description
+        assert not server.calls
+
+    asyncio.run(run())
+
+
 def test_json_limits_apply_before_schema_validation_and_dispatch():
     async def run():
         server = ScriptedServer()
