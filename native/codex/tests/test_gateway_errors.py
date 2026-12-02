@@ -10,12 +10,88 @@ from openai_agents.codex import (
     Agent,
     EngineError,
     RunError,
+    RunResult,
     RunRetrying,
     function_tool,
     testing as harness,
 )
 from openai_agents.codex.events import _parse_event
 from openai_agents.codex.testing import MockModel
+
+
+@pytest.mark.parametrize(
+    ("code", "status", "expected"),
+    [
+        ("http_connection_failed", 408, True),
+        ("http_connection_failed", 429, True),
+        ("response_too_many_failed_attempts", 500, True),
+        ("http_connection_failed", 502, True),
+        ("response_stream_disconnected", 503, True),
+        ("http_connection_failed", 504, True),
+        ("http_connection_failed", 400, False),
+        ("http_connection_failed", 401, False),
+        ("http_connection_failed", 403, False),
+        ("http_connection_failed", 404, False),
+        ("http_connection_failed", 422, False),
+        ("rate_limit_exceeded", None, True),
+        ("server_overloaded", None, True),
+        ("internal_server_error", None, True),
+        ("invalid_input", None, False),
+        ("invalid_prompt", None, False),
+        ("bad_request", None, False),
+        ("unauthorized", None, False),
+        ("invalid_prompt", 503, None),
+        ("server_overloaded", 401, None),
+        ("server_overloaded", 503, True),
+        ("unauthorized", 401, False),
+        ("future_code", 503, True),
+        ("future_code", None, None),
+        ("other", 200, None),
+        ("other", 409, None),
+        ("other", 501, None),
+        ("http_connection_failed", None, None),
+        ("response_stream_disconnected", None, None),
+        ("response_too_many_failed_attempts", None, None),
+        ("turn_aborted", None, None),
+        ("tool_error", None, None),
+    ],
+)
+def test_shared_retryability_advice(code: str, status: int | None, expected: bool | None) -> None:
+    details = {"http_status_code": status}
+    error = RunError("Synthetic failure", code=code, details=details)
+    event = _parse_event(
+        "turn/retrying",
+        {"message": "Synthetic failure", "codex_error_info": {code: details}},
+    )
+    assert isinstance(event, RunRetrying)
+    for failure in (error, event):
+        assert failure.retryable is expected
+        assert failure.code == code
+        assert failure.details == details
+        with pytest.raises(AttributeError):
+            failure.retryable = True  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {},
+        {"http_status_code": None},
+        {"http_status_code": "503"},
+        {"http_status_code": 503.0},
+        {"http_status_code": True},
+        {"nested": {"http_status_code": 503}},
+    ],
+)
+def test_retryability_ignores_prose_and_unstructured_status(details: dict[str, Any]) -> None:
+    message = "503 server overloaded; retry this request"
+    error = RunError(message, code="other", details=details)
+    event = RunRetrying(message=message, code="other", additional_details=message, details=details)
+    assert error.retryable is None
+    assert event.retryable is None
+    assert str(error) == message
+    assert event.additional_details == message
+    assert error.details == event.details == details
 
 
 @pytest.mark.parametrize("status", [None, 503])
@@ -116,6 +192,12 @@ def test_managed_session_gateway_status(tmp_path: Path, status: int | None) -> N
                 assert error.code in ("http_connection_failed", "response_too_many_failed_attempts")
                 assert error.details == {"http_status_code": status}
             assert error.http_status_code == status
+            request_count = len(model.requests)
+            expected = None if status is None else status != 401
+            assert error.retryable is expected
+            assert error.retryable is expected
+            assert all(retry.retryable is expected for retry in retries)
+            assert len(model.requests) == request_count
             assert error.turn_id
             assert error.new_items
             assert error.usage.turn is None
@@ -166,6 +248,7 @@ def test_failed_response_preserves_completed_usage_and_original_error(
             assert str(error) == "Synthetic refusal"
             assert error.details == {}
             assert error.http_status_code is None
+            assert error.retryable is False
             assert error.turn_id
             assert len(error.usage.responses) == 1
             assert error.usage.responses[0].response_id == "resp_1"
@@ -178,6 +261,48 @@ def test_failed_response_preserves_completed_usage_and_original_error(
     asyncio.run(run())
     assert calls == ["once"]
     assert len(mock_model.requests) == 2
+
+
+def test_response_failure_advice_preserves_native_retry_and_tool_count(
+    mock_model: MockModel,
+) -> None:
+    calls: list[str] = []
+
+    @function_tool
+    def record(value: str) -> str:
+        calls.append(value)
+        return value
+
+    mock_model.call("record", {"value": "once"})
+    mock_model.events(
+        {
+            "type": "response.failed",
+            "response": {
+                "id": "resp_overloaded",
+                "error": {"code": "server_overloaded", "message": "Synthetic overload"},
+            },
+        }
+    )
+    mock_model.reply("Continued")
+
+    async def run() -> None:
+        retries: list[RunRetrying] = []
+        output: str | None = None
+        async with Agent(model="offline-test", tools=[record]).session() as session:
+            async for event in session.stream("Record once"):
+                if isinstance(event, RunRetrying):
+                    retries.append(event)
+                    assert event.code == "response_stream_disconnected"
+                    assert event.http_status_code is None
+                    assert event.retryable is None
+                if isinstance(event, RunResult):
+                    output = event.final_output
+            assert retries
+            assert output == "Continued"
+
+    asyncio.run(run())
+    assert calls == ["once"]
+    assert len(mock_model.requests) == 3
 
 
 def test_requested_interruption_supplies_state_and_preserves_live_session(
@@ -209,6 +334,7 @@ def test_requested_interruption_supplies_state_and_preserves_live_session(
                 error = raised.value
                 assert error.code == "turn_aborted"
                 assert error.http_status_code is None
+                assert error.retryable is None
                 assert error.state is not None
                 assert error.state == session.snapshot()
                 assert error.turn_id

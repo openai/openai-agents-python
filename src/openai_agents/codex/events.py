@@ -3,7 +3,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, TypeAlias
 
-from openai_agents.codex.errors import EngineError, _error_info
+from openai_agents.codex.errors import EngineError, _error_info, _retryable
 from openai_agents.codex.items import RunItem, _parse_item
 from openai_agents.codex.result import RunResult
 from openai_agents.codex.usage import ResponseUsage, TokenUsage
@@ -91,6 +91,17 @@ class RunRetrying:
         """The structured HTTP status supplied by Codex, when available."""
         status = self.details.get("http_status_code")
         return status if type(status) is int else None
+
+    @property
+    def retryable(self) -> bool | None:
+        """Get retryability advice from the retry event's code and HTTP status.
+
+        True indicates a recognized transient failure. False indicates a recognized
+        client or request failure. None indicates insufficient or conflicting evidence,
+        including when a retry is already underway. This advice leaves automatic
+        retries unchanged. The application owns decisions about safe replay.
+        """
+        return _retryable(self.code, self.http_status_code)
 
 
 @dataclass(frozen=True, kw_only=True)

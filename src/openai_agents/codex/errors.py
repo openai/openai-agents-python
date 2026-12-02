@@ -28,6 +28,17 @@ class RunError(EngineError):
         status = self.details.get("http_status_code")
         return status if type(status) is int else None
 
+    @property
+    def retryable(self) -> bool | None:
+        """Get retryability advice from the error code and HTTP status.
+
+        True indicates a recognized transient failure. False indicates a recognized
+        client or request failure. None indicates insufficient or conflicting evidence.
+        Reading this property starts no retry. The application must decide whether
+        replaying the turn or tool call is safe, even when the value is True.
+        """
+        return _retryable(self.code, self.http_status_code)
+
 
 class ToolError(RunError):
     """A Python handler failed. The original exception is available as __cause__."""
@@ -36,6 +47,24 @@ class ToolError(RunError):
         super().__init__(message, code="tool_error")
         self.tool_name = tool_name
         self.call_id = call_id
+
+
+def _retryable(code: str, status: int | None) -> bool | None:
+    code_advice = None
+    if code in {"rate_limit_exceeded", "server_overloaded", "internal_server_error"}:
+        code_advice = True
+    elif code in {"invalid_input", "invalid_prompt", "bad_request", "unauthorized"}:
+        code_advice = False
+
+    status_advice = None
+    if status in {408, 429, 500, 502, 503, 504}:
+        status_advice = True
+    elif status in {400, 401, 403, 404, 422}:
+        status_advice = False
+
+    if code_advice is not None and status_advice is not None and code_advice != status_advice:
+        return None
+    return code_advice if code_advice is not None else status_advice
 
 
 def _error_info(info: str | dict[str, Any] | None) -> tuple[str, dict[str, Any]]:
