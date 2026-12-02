@@ -1111,6 +1111,81 @@ async def test_stream_into_exec_length_frames_stdin_payload() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [0, 1])
+async def test_docker_write_named_pipe_waits_for_completion(
+    monkeypatch: pytest.MonkeyPatch, exit_code: int
+) -> None:
+    # This double controls remote completion and models docker-py's destructive
+    # named-pipe shutdown; scripted sessions do not exercise this transport.
+    reading = threading.Event()
+    complete = threading.Event()
+
+    class _NamedPipe(_RecordingStreamSocket):
+        def shutdown(self, how: int) -> None:
+            super().shutdown(how)
+            self.close()
+
+        def recv(self, _n: int) -> bytes:
+            reading.set()
+            assert complete.wait(5), "Test did not release the synthetic writer."
+            if self.closed:
+                raise OSError("Named pipe was closed before completion.")
+            return b""
+
+    class _API(_RecordingStreamAPI):
+        def exec_inspect(self, exec_id: str) -> dict[str, int | None]:
+            return {
+                "ExitCode": exit_code
+                if complete.is_set() and not self.sock.shutdown_calls
+                else None
+            }
+
+    api = _API()
+    api.sock = _NamedPipe()
+    monkeypatch.setattr(docker_sandbox.docker_socket, "NpipeSocket", _NamedPipe)
+    session = _make_streaming_session(api)
+
+    async def validate(path: Path, **_kwargs: object) -> Path:
+        return path
+
+    monkeypatch.setattr(session, "_validate_path_access", validate)
+    payload = b"synthetic upload"
+    write = asyncio.create_task(
+        session.write(Path("/workspace/file"), io.BytesIO(payload), user="user")
+    )
+    try:
+        assert await asyncio.to_thread(reading.wait, 5)
+        assert not write.done()
+        assert not api.sock.closed
+        complete.set()
+        if exit_code:
+            with pytest.raises(WorkspaceArchiveWriteError):
+                await write
+        else:
+            await write
+        assert api.sock.sent == payload
+        assert api.sock.closed
+    finally:
+        complete.set()
+        await asyncio.gather(write, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_stream_into_exec_requires_completed_exit_status() -> None:
+    class _API(_RecordingStreamAPI):
+        def exec_inspect(self, exec_id: str) -> dict[str, int | None]:
+            return {"ExitCode": None}
+
+    api = _API()
+    session = _make_streaming_session(api)
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session._stream_into_exec(
+            cmd=["cat"], stream=io.BytesIO(b"synthetic"), error_path=Path("/workspace/file")
+        )
+    assert api.sock.closed
+
+
+@pytest.mark.asyncio
 async def test_stream_into_exec_frames_non_seekable_stream() -> None:
     """A non-seekable stream is buffered so the byte count is still correct."""
 
