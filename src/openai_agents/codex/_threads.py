@@ -7,7 +7,7 @@ from typing import TypeVar
 _T = TypeVar("_T")
 
 
-async def run_sync(operation: Callable[[], _T]) -> _T:
+async def run_sync(operation: Callable[[], _T], *, preserve_cancellation: bool = False) -> _T:
     # Cancellation cannot stop an executor thread. Keep ownership of the
     # turn or storage lock until its side effects have finished.
     future = asyncio.get_running_loop().run_in_executor(None, copy_context().run, operation)
@@ -17,6 +17,11 @@ async def run_sync(operation: Callable[[], _T]) -> _T:
             await asyncio.shield(future)
         except asyncio.CancelledError:
             cancelled = True
+        except Exception:
+            if not (cancelled and preserve_cancellation):
+                raise
+    if cancelled and preserve_cancellation and future.exception() is not None:
+        raise asyncio.CancelledError
     result = future.result()
     if cancelled:
         if inspect.iscoroutine(result):
