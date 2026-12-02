@@ -3633,7 +3633,10 @@ class TestMountsModule:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("with_credentials", [False, True])
-    async def test_activate_gcs_requires_provisioned_gcsfuse(self, with_credentials: bool) -> None:
+    @pytest.mark.parametrize("pkg_mgr", ["apk", "apt"])
+    async def test_activate_gcs_installs_verified_gcsfuse(
+        self, with_credentials: bool, pkg_mgr: str
+    ) -> None:
         from agents.extensions.sandbox.blaxel.mounts import BlaxelCloudBucketMountStrategy
         from agents.sandbox.entries import GCSMount
 
@@ -3647,9 +3650,52 @@ class TestMountsModule:
         session.state.manifest = Manifest(
             entries={"data": mount}
         ).with_in_container_mount_credential_exposure_acknowledged("data")
-        session._next_results = [_FakeExecResultForMount(exit_code=1)]
+        session._next_results = [
+            _FakeExecResultForMount(exit_code=1),
+            _FakeExecResultForMount(stdout=pkg_mgr.encode()),
+            _FakeExecResultForMount(stdout=b"x86_64"),
+            _FakeExecResultForMount(),
+        ]
 
-        with pytest.raises(MountConfigError, match="preinstall gcsfuse"):
+        result = await strategy.activate(
+            mount,
+            session,  # type: ignore[arg-type]
+            Path("/workspace/data"),
+            Path("/workspace"),
+        )
+
+        assert result == []
+        commands = [call[0][2] for call in session.exec_calls]
+        assert "sha256sum --check --strict" in commands[3]
+        expected_host = "github.com" if pkg_mgr == "apk" else "packages.cloud.google.com"
+        assert f"https://{expected_host}/" in commands[3]
+        assert any(command.startswith("gcsfuse ") for command in commands)
+        assert len(session.write_calls) == int(with_credentials)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_credentials", [False, True])
+    async def test_activate_gcs_stops_on_checksum_failure(self, with_credentials: bool) -> None:
+        from agents.extensions.sandbox.blaxel.mounts import BlaxelCloudBucketMountStrategy
+        from agents.sandbox.entries import GCSMount
+
+        strategy = BlaxelCloudBucketMountStrategy()
+        mount = GCSMount(
+            bucket="example-bucket",
+            mount_strategy=strategy,
+            service_account_credentials='{"type":"service_account"}' if with_credentials else None,
+        )
+        session = _FakeMountSession()
+        session.state.manifest = Manifest(
+            entries={"data": mount}
+        ).with_in_container_mount_credential_exposure_acknowledged("data")
+        session._next_results = [
+            _FakeExecResultForMount(exit_code=1),
+            _FakeExecResultForMount(stdout=b"apt"),
+            _FakeExecResultForMount(stdout=b"aarch64"),
+            _FakeExecResultForMount(exit_code=86),
+        ]
+
+        with pytest.raises(MountConfigError, match="gcsfuse package checksum verification failed"):
             await strategy.activate(
                 mount,
                 session,  # type: ignore[arg-type]
@@ -3657,7 +3703,7 @@ class TestMountsModule:
                 Path("/workspace"),
             )
 
-        assert len(session.exec_calls) == 1
+        assert len(session.exec_calls) == 4
         assert session.write_calls == []
         assert session.persist_workspace_skip_paths == []
 
