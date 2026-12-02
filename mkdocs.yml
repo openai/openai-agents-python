@@ -1,3 +1,7 @@
+exclude_docs: |
+  /v1/
+  /mkdocs.v1.yml
+
 site_name: OpenAI Agents SDK
 theme:
   name: material
@@ -25,7 +29,7 @@ plugins:
   - mkdocstrings:
       handlers:
         python:
-          paths: ["src/agents"]
+          paths: [!ENV [V0_DOCS_SRC, src]]
           selection:
             docstring_style: google
           options:
@@ -377,4 +381,4 @@ extra_css:
   - stylesheets/extra.css
 
 watch:
-  - "src/agents"
+  - !ENV [V0_DOCS_SRC, src]

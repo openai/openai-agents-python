@@ -269,3 +269,60 @@
     max-width: 100%;
     width: auto;
 }
+
+/* Stack each product row on narrow screens while retaining the table headings. */
+@media screen and (max-width: 40em) {
+    .md-typeset .product-choice-table .md-typeset__scrollwrap {
+        margin: 0;
+        overflow: visible;
+    }
+
+    .md-typeset .product-choice-table .md-typeset__table {
+        display: block;
+        padding: 0;
+        width: 100%;
+    }
+
+    .md-typeset .product-choice-table table:not([class]) {
+        background: transparent;
+        border: 0;
+        display: block;
+        min-width: 0;
+        width: 100%;
+    }
+
+    .md-typeset .product-choice-table thead {
+        clip-path: inset(50%);
+        height: 1px;
+        overflow: hidden;
+        position: absolute;
+        width: 1px;
+    }
+
+    .md-typeset .product-choice-table tbody,
+    .md-typeset .product-choice-table tr,
+    .md-typeset .product-choice-table td {
+        display: block;
+    }
+
+    .md-typeset .product-choice-table tbody tr {
+        background: var(--md-default-bg-color);
+        border: 1px solid var(--md-table-row-border-color);
+        border-radius: 8px;
+        margin-bottom: 0.75rem;
+    }
+
+    .md-typeset .product-choice-table table:not([class]) td {
+        border: 0;
+        padding: 0.2rem 0.75rem;
+    }
+
+    .md-typeset .product-choice-table table:not([class]) td:first-child {
+        font-weight: 700;
+        padding-top: 0.65rem;
+    }
+
+    .md-typeset .product-choice-table table:not([class]) td:last-child {
+        padding-bottom: 0.65rem;
+    }
+}

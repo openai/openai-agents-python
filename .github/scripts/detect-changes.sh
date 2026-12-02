@@ -63,15 +63,9 @@ if ! git diff --name-only --no-renames -z "$base_sha" "$head_sha" -- > "$changed
 fi
 
 docs_pattern='^(docs/|mkdocs\.yml$)'
-# Dependency and deployment workflow updates refresh assets even in a mixed push.
+# A known push with any documentation input can publish beta, even when it also changes tests.
 if [ "$mode" = "docs-deploy" ]; then
-  while IFS= read -r -d '' path; do
-    if [[ "$path" = uv.lock || "$path" = .github/workflows/docs.yml ]]; then
-      echo "run=true" >> "$GITHUB_OUTPUT"
-      exit 0
-    fi
-  done < "$changed_files"
-  mode=docs-only
+  mode=docs
 fi
 
 case "$mode" in
@@ -79,7 +73,7 @@ case "$mode" in
     pattern='^(\.github/release/|src/|tests/|integration_tests/|examples/|docs/scripts/|\.agents/skills/(code-change-verification|examples-auto-run|examples-run-analysis|integration-tests)/|\.github/scripts/|\.github/workflows/(tests|docs|publish|repo-skills|release-please|release-candidate|release-readiness|release-readiness-refresh)\.yml$|release-please-config\.json$|\.release-please-manifest\.json$|pyproject\.toml$|uv\.lock$|Makefile$|pyrightconfig\.json$)'
     ;;
   docs)
-    pattern='^(docs/|mkdocs\.yml$|uv\.lock$|\.github/workflows/docs\.yml$)'
+    pattern='^(docs/|src/openai_agents/codex/|mkdocs\.yml$|uv\.lock$|Makefile$|\.github/workflows/docs\.yml$)'
     ;;
   docs-only)
     pattern="$docs_pattern"

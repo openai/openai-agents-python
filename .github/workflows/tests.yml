@@ -484,16 +484,29 @@ jobs:
 
   build-docs:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       OPENAI_API_KEY: fake-for-tests
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - *prepare_v0
+        with:
+          persist-credentials: false
       - name: Detect docs changes
         id: changes
         run: ./.github/scripts/detect-changes.sh docs "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}" "${{ github.sha }}"
+      - name: Checkout v0 documentation source
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: openai/openai-agents-python
+          ref: 24c238d28c9910d78d6166a91ddb3cc3c3b2efd0 # v0.26.2
+          path: .tmp/v0
+          persist-credentials: false
+      - name: Verify v0 documentation source
+        if: steps.changes.outputs.run == 'true'
+        shell: bash
+        run: test "$(git -C .tmp/v0 rev-parse HEAD)" = 24c238d28c9910d78d6166a91ddb3cc3c3b2efd0
       - name: Setup uv
         if: steps.changes.outputs.run == 'true'
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # setup-uv v9.0.0; uv 0.11.14
@@ -502,12 +515,18 @@ jobs:
           enable-cache: true
           prune-cache: true
           python-version: "3.14"
-      - name: Install dependencies
-        if: steps.changes.outputs.run == 'true'
-        run: make sync
       - name: Build docs
         if: steps.changes.outputs.run == 'true'
         run: make build-docs
+      - name: Upload docs preview
+        if: steps.changes.outputs.run == 'true' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-preview
+          path: site/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
       - name: Skip docs build
         if: steps.changes.outputs.run != 'true'
         run: echo "Skipping docs build for non-docs changes."

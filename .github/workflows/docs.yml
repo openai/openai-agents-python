@@ -1,13 +1,16 @@
 name: Deploy docs
 
 on:
+  workflow_dispatch:
   push:
     branches:
-      - main
+      - v1-alpha
     paths:
       - "docs/**"
       - "mkdocs.yml"
       - "uv.lock"
+      - "Makefile"
+      - "src/openai_agents/codex/**"
       - ".github/workflows/docs.yml"
 
 permissions: {}
@@ -19,7 +22,9 @@ concurrency:
 
 jobs:
   build_docs:
+    if: github.ref == 'refs/heads/v1-alpha' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     outputs:
@@ -34,7 +39,24 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.sha }}
-        run: ./.github/scripts/detect-changes.sh docs-deploy
+        run: |
+          if [[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            ./.github/scripts/detect-changes.sh docs-deploy
+          fi
+      - name: Checkout v0 documentation source
+        if: steps.docs-deploy.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: openai/openai-agents-python
+          ref: 24c238d28c9910d78d6166a91ddb3cc3c3b2efd0 # v0.26.2
+          path: .tmp/v0
+          persist-credentials: false
+      - name: Verify v0 documentation source
+        if: steps.docs-deploy.outputs.run == 'true'
+        shell: bash
+        run: test "$(git -C .tmp/v0 rev-parse HEAD)" = 24c238d28c9910d78d6166a91ddb3cc3c3b2efd0
       - name: Setup uv
         if: steps.docs-deploy.outputs.run == 'true'
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # setup-uv v9.0.0; uv 0.11.14
@@ -43,11 +65,6 @@ jobs:
           enable-cache: true
           prune-cache: true
           python-version: "3.14"
-      - name: Install dependencies
-        if: steps.docs-deploy.outputs.run == 'true'
-        env:
-          UV_FROZEN: "1"
-        run: make sync
       - name: Build docs
         if: steps.docs-deploy.outputs.run == 'true'
         env:
@@ -65,7 +82,7 @@ jobs:
 
   deploy_docs:
     needs: build_docs
-    if: needs.build_docs.outputs.deploy == 'true'
+    if: needs.build_docs.outputs.deploy == 'true' && github.ref == 'refs/heads/v1-alpha' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -83,13 +100,16 @@ jobs:
       - name: Publish static files
         shell: bash
         run: |
-          # Copy only static files; keep checkout metadata outside the artifact.
-          rsync --recursive --delete --exclude=.git site/ published/
-          touch published/.nojekyll
+          if [ -L published/beta ] || { [ -e published/beta ] && [ ! -d published/beta ]; }; then
+            echo "published/beta must be a directory, not a symlink or file." >&2
+            exit 1
+          fi
+          mkdir -p published/beta
+          rsync --recursive --delete --exclude=.git site/ published/beta/
           git -C published config user.name 'github-actions[bot]'
           git -C published config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git -C published add --all
+          git -C published add --all -- beta
           if ! git -C published diff --cached --quiet; then
-            git -C published commit -m "Deploy docs for $GITHUB_SHA"
+            git -C published commit -m "Deploy beta docs for $GITHUB_SHA"
             git -C published push origin HEAD:gh-pages
           fi
