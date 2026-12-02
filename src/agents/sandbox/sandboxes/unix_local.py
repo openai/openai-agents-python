@@ -1504,9 +1504,9 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         root = Path(self.state.manifest.root)
 
         def _extract_workspace() -> None:
-            # Resolve the trusted host parent once (for aliases such as macOS /var),
-            # then acquire the workspace itself without following a replacement link.
-            authorized_root = root.parent.resolve(strict=False) / root.name
+            # Resolve the application-selected root once, including stable root aliases,
+            # then bind its canonical directory without following replacement links.
+            authorized_root = root.resolve(strict=False)
             files = _unix_local_file_ops._FileOps()
             files.mkdir(authorized_root, parents=True)
             with files.parent(authorized_root) as (parent_fd, name):

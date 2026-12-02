@@ -1033,6 +1033,44 @@ class TestUnixLocalPersistWorkspaceRestorable:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parent_alias", [False, True])
+@pytest.mark.parametrize("directory_mode", [0o700, 0o300])
+async def test_hydrate_workspace_preserves_configured_root_alias(
+    tmp_path: Path, parent_alias: bool, directory_mode: int
+) -> None:
+    physical_parent = tmp_path / "physical"
+    physical_parent.mkdir()
+    workspace = physical_parent / "workspace"
+    workspace.mkdir()
+    logical_parent = physical_parent
+    if parent_alias:
+        logical_parent = tmp_path / "parent-alias"
+        logical_parent.symlink_to(physical_parent, target_is_directory=True)
+    configured_root = logical_parent / "root-alias"
+    configured_root.symlink_to("workspace", target_is_directory=True)
+    physical_parent.chmod(directory_mode)
+    workspace.chmod(directory_mode)
+    session = await UnixLocalSandboxClient(inherit_host_environment=False).create(
+        manifest=Manifest(root=str(configured_root))
+    )
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        member = tarfile.TarInfo("nested/data.txt")
+        member.size = len(b"contents")
+        tar.addfile(member, io.BytesIO(b"contents"))
+    buf.seek(0)
+    try:
+        await session.hydrate_workspace(buf)
+        assert (workspace / "nested/data.txt").read_bytes() == b"contents"
+        assert configured_root.is_symlink()
+        assert configured_root.resolve() == workspace
+    finally:
+        physical_parent.chmod(0o700)
+        workspace.chmod(0o700)
+        await session.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_alias", [False, True])
 async def test_hydrate_workspace_preserves_write_only_directory_access(
     tmp_path: Path, parent_alias: bool
 ) -> None:
