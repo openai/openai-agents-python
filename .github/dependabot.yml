@@ -23,8 +23,8 @@ updates:
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
-  # These independent requirements files are outside the root lockfile.
-  # Unpinned requirements do not provide a locked transitive dependency inventory.
+  # uv has been compiling the example requirements into opt-in hashed inventories.
+  # The SIP lock input has been including the SDK alongside its existing ranges.
   - package-ecosystem: "pip"
     directories:
       - "/examples/realtime/twilio"

@@ -36,6 +36,30 @@ This example demonstrates how to connect the OpenAI Realtime API to a phone call
     - Set the webhook URL for incoming calls to: `https://your-ngrok-url.ngrok.io/incoming-call`
     - Set the HTTP method to POST
 
+## Reproducible dependency installation
+
+The existing `requirements.txt` has been retaining dependency ranges for the documented setup. The separate `requirements.lock.txt` has been recording a reviewed set of exact versions and artifact hashes. Choosing the locked startup has been selecting the SDK version recorded in `requirements.lock.txt`, even when the repository has been using a different SDK.
+
+For the Media Streams example, the frozen startup alternative from its directory:
+
+```bash
+uv run --with-requirements requirements.lock.txt server.py
+```
+
+For dependency installation from the repository root:
+
+```bash
+uv pip install --require-hashes -r examples/realtime/twilio/requirements.lock.txt
+```
+
+Maintainers have been updating `requirements.txt` and regenerating the corresponding lock from the repository root:
+
+```bash
+uv pip compile examples/realtime/twilio/requirements.txt --universal --generate-hashes --python-version 3.10 --only-binary :all: --output-file examples/realtime/twilio/requirements.lock.txt
+```
+
+Dependency updates have been requiring review of the input and lock diff, plus focused installation checks. Security updates have been following the existing release-age exception process in [the dependency update configuration](../../../.github/dependabot.yml) and [the contribution security checklist](../../../CONTRIBUTING.md#security-checklist).
+
 ## Usage
 
 1. Call your Twilio phone number

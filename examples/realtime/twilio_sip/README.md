@@ -42,6 +42,30 @@ This example shows how to handle OpenAI Realtime SIP calls with the Agents SDK. 
    ngrok http 8000
    ```
 
+## Reproducible dependency installation
+
+The existing `requirements.txt` has been retaining dependency ranges for the documented setup. The separate `requirements.lock.txt` has been recording a reviewed set of exact versions and artifact hashes. The optional SIP lock input has been combining the unchanged dependency ranges with the SDK and its runtime dependencies. Choosing the locked startup has been selecting the SDK version recorded in `requirements.lock.txt`, even when the repository has been using a different SDK.
+
+For dependency installation from the repository root:
+
+```bash
+uv pip install --require-hashes -r examples/realtime/twilio_sip/requirements.lock.txt
+```
+
+For the explicit frozen startup from the repository root:
+
+```bash
+uv run --with-requirements examples/realtime/twilio_sip/requirements.lock.txt uvicorn examples.realtime.twilio_sip.server:app --host 0.0.0.0 --port 8000
+```
+
+Maintainers have been updating `requirements.txt` and regenerating the corresponding lock from the repository root:
+
+```bash
+uv pip compile examples/realtime/twilio_sip/requirements.lock.in --universal --generate-hashes --python-version 3.10 --only-binary :all: --output-file examples/realtime/twilio_sip/requirements.lock.txt
+```
+
+Dependency updates have been requiring review of the input and lock diff, plus focused installation checks. Security updates have been following the existing release-age exception process in [the dependency update configuration](../../../.github/dependabot.yml) and [the contribution security checklist](../../../CONTRIBUTING.md#security-checklist).
+
 ## Test a Call
 
 1. Place a call to the Twilio number attached to the SIP trunk.

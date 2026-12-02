@@ -1,0 +1,3 @@
+-r requirements.txt
+# The frozen SIP environment has been including the SDK and its runtime dependencies.
+openai-agents
