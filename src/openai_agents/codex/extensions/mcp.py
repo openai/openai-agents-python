@@ -10,6 +10,7 @@ from copy import deepcopy
 from typing import Any, TypeAlias
 
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from mcp import Tool as MCPTool
 from referencing import Registry
 
 from openai_agents.classic.mcp import MCPServerSse, MCPServerStdio, MCPServerStreamableHttp
@@ -130,6 +131,27 @@ def _schema_cost(schema: dict[str, Any]) -> int:
     return cost
 
 
+def _check_server_policy(server: _Server, tool: MCPTool | None = None) -> None:
+    if server.max_retry_attempts != 0:
+        raise ValueError("MCP call retries must be disabled (max_retry_attempts=0)")
+    tool_filter = server.tool_filter
+    if (
+        server.tool_input_guardrails
+        or server.tool_output_guardrails
+        or server.tool_meta_resolver is not None
+        or server.custom_data_extractor is not None
+        or server._get_failure_error_function(None) is not None
+        or callable(tool_filter)
+    ):
+        raise ValueError(
+            "Classic guardrails, dynamic filters, metadata, custom data and failure callbacks "
+            "require a Classic runner"
+        )
+    if tool is not None and tool_filter is not None:
+        if not server._apply_static_tool_filter([tool], tool_filter):
+            raise ValueError("MCP tool blocked by server filter")
+
+
 async def mcp_tools(
     server: _Server,
     *,
@@ -150,8 +172,10 @@ async def mcp_tools(
         - Set ``max_list_pages`` to a positive integer to bound discovery.
         - Discovery bypasses the tool cache and binds authorization to this session.
         - After a failed/cancelled call or reconnect, discard these tools and rediscover.
-        - Classic runner approval policies and guardrails are not used.
-        - Use ``allowed_tools`` and optionally root ``needs_approval`` for authorization.
+        - The agent must approve each call when the server or ``needs_approval`` requires it.
+        - Callable approval policies require approval on every call without a Classic context.
+        - Classic guardrails, dynamic filters and other runner callbacks prevent discovery.
+        - A custom ``call_tool`` override must accept and forward ``_dispatch_check``.
 
     Output policy:
         - Only text blocks and structured content are supported.
@@ -171,6 +195,8 @@ async def mcp_tools(
     """
     if not isinstance(server, (MCPServerStdio, MCPServerSse, MCPServerStreamableHttp)):
         raise TypeError("Use a session-backed MCP server with application-owned lifecycle")
+    if "_dispatch_check" not in inspect.signature(server.call_tool).parameters:
+        raise TypeError("MCP call_tool overrides must accept and forward _dispatch_check")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", server_name):
         raise ValueError("server_name must contain only letters, digits, underscores or hyphens")
     if isinstance(allowed_tools, str):
@@ -181,8 +207,7 @@ async def mcp_tools(
         or max_output_chars <= 0
     ):
         raise ValueError("max_output_chars must be a positive integer")
-    if server.max_retry_attempts != 0:
-        raise ValueError("MCP call retries must be disabled (max_retry_attempts=0)")
+    _check_server_policy(server)
     pages = server.max_list_pages
     if isinstance(pages, bool) or not isinstance(pages, int) or pages < 1:
         raise ValueError("Set max_list_pages to a positive integer before discovery")
@@ -194,6 +219,7 @@ async def mcp_tools(
     discovered = await server.list_tools()
     if server.session is not session:
         raise RuntimeError("MCP connection changed during discovery; repeat discovery")
+    _check_server_policy(server)
     selected = [tool for tool in discovered if tool.name in allowed]
     if {tool.name for tool in selected} != allowed:
         raise ValueError("Unknown MCP tools in allowed_tools")
@@ -201,21 +227,30 @@ async def mcp_tools(
         raise ValueError("Duplicate MCP tool names in discovery")
     valid = True
 
-    def check_connection() -> None:
-        nonlocal valid
-        if server.session is not session:
-            valid = False
-        if not valid:
-            raise RuntimeError("MCP tools need fresh discovery and authorization")
-        if server.max_retry_attempts != 0:
-            raise ValueError("MCP call retries must be disabled (max_retry_attempts=0)")
+    def make_tool(tool: MCPTool) -> FunctionTool:
+        name = tool.name
+        # Resolve against the server's original name. Without a Classic agent
+        # the existing resolver requires approval for every callable policy.
+        approval = (
+            needs_approval or server._get_needs_approval_for_tool(tool, agent=None) is not False
+        )
 
-    def make_tool(name: str, description: str, schema: dict[str, Any]) -> FunctionTool:
+        def check_connection() -> None:
+            nonlocal valid
+            if server.session is not session or tool.name != name:
+                valid = False
+            if not valid:
+                raise RuntimeError("MCP tools need fresh discovery and authorization")
+            _check_server_policy(server, tool)
+            if not approval and server._get_needs_approval_for_tool(tool, agent=None) is not False:
+                raise ValueError("MCP approval policy changed; repeat discovery")
+
         qualified = f"mcp_{len(server_name)}_{server_name}_{name}"
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", qualified):
             raise ValueError(
                 "Qualified MCP tool names must use ASCII name characters and fit in 64 characters"
             )
+        schema = tool_input_schema(tool)
         _json_size(schema)
         schema = deepcopy(schema)
         if schema.get("$schema", "https://json-schema.org/draft/2020-12/schema") != (
@@ -235,7 +270,7 @@ async def mcp_tools(
             if not validator.is_valid(arguments):
                 raise ValueError("Invalid MCP tool arguments")
             try:
-                result = await server.call_tool(name, arguments)
+                result = await server.call_tool(name, arguments, _dispatch_check=check_connection)
             except BaseException:
                 valid = False
                 raise
@@ -267,12 +302,10 @@ async def mcp_tools(
 
         return FunctionTool(
             name=qualified,
-            description=description,
+            description=tool.description or "",
             parameters=deepcopy(schema),
             handler=handler,
-            needs_approval=needs_approval,
+            needs_approval=approval,
         )
 
-    return [
-        make_tool(tool.name, tool.description or "", tool_input_schema(tool)) for tool in selected
-    ]
+    return [make_tool(tool) for tool in selected]

@@ -1601,6 +1601,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         tool_name: str,
         arguments: dict[str, Any] | None,
         meta: dict[str, Any] | None = None,
+        *,
+        _dispatch_check: Callable[[], None] | None = None,
     ) -> CallToolResult:
         """Invoke a tool on the server."""
         if not self.session:
@@ -1612,17 +1614,21 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         transport_cause: Exception | None = None
         try:
             self._validate_required_parameters(tool_name=tool_name, arguments=arguments)
-            if meta is None:
-                return await self._run_with_retries(
-                    lambda: self._maybe_serialize_request(
-                        lambda: session.call_tool(tool_name, arguments)
-                    )
+
+            async def send() -> CallToolResult:
+                if _dispatch_check is not None:
+                    _dispatch_check()
+                if meta is None:
+                    return await session.call_tool(tool_name, arguments)
+                return cast(
+                    CallToolResult,
+                    await cast(Any, session).call_tool(tool_name, arguments, meta=meta),
                 )
-            return await self._run_with_retries(
-                lambda: self._maybe_serialize_request(
-                    lambda: cast(Any, session).call_tool(tool_name, arguments, meta=meta)
-                )
-            )
+
+            if _dispatch_check is not None:
+                # The guard authorizes one attempt, even if retry settings change mid-call.
+                return await self._maybe_serialize_request(send)
+            return await self._run_with_retries(lambda: self._maybe_serialize_request(send))
         except mcp_compat.HTTP_STATUS_ERROR_TYPES as e:
             status_code = http_status_code(e)
             transport_error = UserError(
@@ -2514,10 +2520,13 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         meta: dict[str, Any] | None = None,
         *,
         allow_isolated_retry: bool,
+        dispatch_check: Callable[[], None] | None = None,
     ) -> CallToolResult:
         async def send() -> CallToolResult:
             if self.session is not session:
                 raise UserError("MCP session changed before tool dispatch")
+            if dispatch_check is not None:
+                dispatch_check()
             return await self._call_tool_with_session(session, tool_name, arguments, meta)
 
         try:
@@ -2534,6 +2543,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         meta: dict[str, Any] | None = None,
         *,
         allow_isolated_retry: bool,
+        dispatch_check: Callable[[], None] | None = None,
     ) -> tuple[CallToolResult, bool]:
         # Capture the session before yielding to the request task. A reconnect
         # cannot authorize a pending call against the replacement connection.
@@ -2547,6 +2557,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                 arguments,
                 meta,
                 allow_isolated_retry=allow_isolated_retry,
+                dispatch_check=dispatch_check,
             )
         )
         try:
@@ -2585,6 +2596,8 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         tool_name: str,
         arguments: dict[str, Any] | None,
         meta: dict[str, Any] | None = None,
+        *,
+        _dispatch_check: Callable[[], None] | None = None,
     ) -> CallToolResult:
         if not self.session:
             raise UserError("Server not initialized. Make sure you call `connect()` first.")
@@ -2593,6 +2606,17 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         transport_cause: Exception | None = None
         try:
             self._validate_required_parameters(tool_name=tool_name, arguments=arguments)
+            if _dispatch_check is not None:
+                # Keep shared-session shielding and cancellation cleanup, but never
+                # replay an authorized effect on this or another connection.
+                result, _ = await self._call_tool_with_isolated_retry(
+                    tool_name,
+                    arguments,
+                    meta,
+                    allow_isolated_retry=False,
+                    dispatch_check=_dispatch_check,
+                )
+                return result
             retries_used = 0
             # `retries_used` measures the retry budget, not elapsed backoffs: it is
             # deliberately not advanced while `max_retry_attempts` is -1, and a single
