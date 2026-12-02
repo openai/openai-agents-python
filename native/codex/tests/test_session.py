@@ -196,7 +196,7 @@ def test_closing_one_embedded_session_preserves_another_pending_callback(mock_mo
     asyncio.run(asyncio.wait_for(chat(), timeout=30))
 
 
-@pytest.mark.parametrize("callback", ["decorated", "manual", "manual_awaitable", "approval"])
+@pytest.mark.parametrize("callback", ["decorated", "approval"])
 def test_interrupt_waits_for_sync_callback_before_reusing_session(mock_model, callback):
     import threading
 
@@ -227,28 +227,8 @@ def test_interrupt_waits_for_sync_callback_before_reusing_session(mock_model, ca
             hold()
             return "Late result"
 
-        def manual(_arguments):
-            hold()
-            if callback == "manual_awaitable":
-
-                async def output():
-                    return "Late result"
-
-                return output()
-            return "Late result"
-
-        selected = (
-            FunctionTool(
-                name="lookup",
-                description="Look up a value.",
-                parameters={"type": "object", "properties": {}, "additionalProperties": False},
-                handler=manual,
-            )
-            if callback in ("manual", "manual_awaitable")
-            else lookup
-        )
         agent = Agent(
-            model="gpt-5.4", tools=[selected], approval_handler=approve if approval else None
+            model="gpt-5.4", tools=[lookup], approval_handler=approve if approval else None
         )
         async with agent.session(environment=None) as session:
             turn = asyncio.create_task(session.run("Look it up."))
@@ -306,3 +286,71 @@ def test_manual_sync_tool_can_return_an_awaitable(mock_model):
     assert result.output_text == "Done."
     assert completed == ["Lisbon"]
     assert "Resolved result" in str(mock_model.requests[-1]["input"])
+
+
+def test_manual_sync_handler_uses_calling_loop(mock_model):
+    calls = []
+    mock_model.call("lookup", {})
+    mock_model.reply("Done.")
+
+    async def chat():
+        loop = asyncio.get_running_loop()
+
+        def handler(arguments):
+            assert asyncio.get_running_loop() is loop
+            calls.append(arguments)
+            result = loop.create_future()
+            loop.call_soon(result.set_result, "Loop result")
+            return result
+
+        tool = FunctionTool(
+            name="lookup",
+            description="Look up a value.",
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+            handler=handler,
+        )
+        result = await Agent(model="test", tools=[tool]).run("Look it up.", environment=None)
+        assert result.output_text == "Done."
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=20))
+    assert calls == [{}]
+    assert "Loop result" in str(mock_model.requests[-1]["input"])
+
+
+def test_interrupt_cancels_manual_handler_awaitable(mock_model):
+    mock_model.call("lookup", {})
+    mock_model.reply("Next turn.")
+
+    async def chat():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        calls = []
+        pending = loop.create_future()
+
+        def handler(arguments):
+            assert asyncio.get_running_loop() is loop
+            calls.append(arguments)
+            started.set()
+            return pending
+
+        tool = FunctionTool(
+            name="lookup",
+            description="Look up a value.",
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+            handler=handler,
+        )
+        async with Agent(model="test", tools=[tool]).session(environment=None) as session:
+            turn = asyncio.create_task(session.run("Look it up."))
+            await started.wait()
+            with pytest.raises(EngineError, match="active turn"):
+                await session.run("Too early.")
+            await session.interrupt()
+            with pytest.raises(RunError) as exc:
+                await turn
+            assert exc.value.code == "turn_aborted"
+            assert pending.cancelled()
+            assert calls == [{}]
+            assert (await session.run("Continue.")).output_text == "Next turn."
+            assert "Loop result" not in str(mock_model.requests[-1]["input"])
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
