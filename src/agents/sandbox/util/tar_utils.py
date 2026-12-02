@@ -4,9 +4,11 @@ import copy
 import io
 import os
 import shutil
+import stat
 import tarfile
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import cast
 
@@ -496,6 +498,7 @@ def safe_extract_tarfile(
     *,
     root: Path,
     allow_external_symlink_targets: bool = True,
+    root_fd: int | None = None,
 ) -> None:
     """
     Safely extract a tar archive into `root`.
@@ -509,10 +512,13 @@ def safe_extract_tarfile(
 
     It also ensures extraction doesn't traverse through existing symlink parents
     and creates archive symlinks only after directories and regular files.
+    Unix callers can supply an authorized open `root_fd` to anchor parent traversal
+    and all mutations to directory descriptors. The caller retains ownership of it.
     """
 
-    root.mkdir(parents=True, exist_ok=True)
-    root_resolved = root.resolve()
+    if root_fd is None:
+        root.mkdir(parents=True, exist_ok=True)
+    root_resolved = root.resolve() if root_fd is None else root
 
     members = tar.getmembers()
     validate_tarfile(
@@ -520,37 +526,88 @@ def safe_extract_tarfile(
         allow_external_symlink_targets=allow_external_symlink_targets,
     )
 
-    def _prepare_replaceable_leaf(*, dest: Path, rel_path: Path, name: str) -> None:
-        _ensure_no_symlink_parents(root=root_resolved, dest=dest, check_leaf=False)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.is_dir() and not dest.is_symlink():
+    @contextmanager
+    def _parent(rel_path: Path) -> Iterator[tuple[str | Path, int | None]]:
+        if root_fd is None:
+            dest = root_resolved / rel_path
+            _ensure_no_symlink_parents(root=root_resolved, dest=dest, check_leaf=False)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            yield dest, None
+            return
+
+        # Keep each traversal and mutation relative to an opened directory. A pathname
+        # check followed by an absolute write does not retain the checked parent.
+        flags = (
+            getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+        )
+        fd = os.dup(root_fd)
+        try:
+            for part in rel_path.parts[:-1]:
+                try:
+                    child_fd = os.open(part, flags, dir_fd=fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    child_fd = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child_fd
+            yield rel_path.name, fd
+        finally:
+            os.close(fd)
+
+    def _prepare_replaceable_leaf(
+        *, dest: str | Path, parent_fd: int | None, rel_path: Path, name: str
+    ) -> None:
+        try:
+            mode = os.stat(dest, dir_fd=parent_fd, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(mode):
             raise UnsafeTarMemberError(
                 member=name,
                 reason=f"destination directory already exists: {rel_path.as_posix()}",
             )
         try:
-            dest.unlink()
+            os.unlink(dest, dir_fd=parent_fd)
         except FileNotFoundError:
             pass
 
-    def _prepare_directory_leaf(*, dest: Path) -> None:
-        _ensure_no_symlink_parents(root=root_resolved, dest=dest, check_leaf=False)
-        if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
-            dest.unlink()
+    def _prepare_directory_leaf(*, dest: str | Path, parent_fd: int | None) -> None:
+        try:
+            mode = os.stat(dest, dir_fd=parent_fd, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(mode):
+            os.unlink(dest, dir_fd=parent_fd)
 
-    def _write_file(member: tarfile.TarInfo, *, dest: Path, rel_path: Path, name: str) -> None:
+    def _write_file(
+        member: tarfile.TarInfo,
+        *,
+        dest: str | Path,
+        parent_fd: int | None,
+        rel_path: Path,
+        name: str,
+    ) -> None:
         fileobj = tar.extractfile(member)
         if fileobj is None:
             raise UnsafeTarMemberError(member=name, reason="missing file payload")
 
-        _prepare_replaceable_leaf(dest=dest, rel_path=rel_path, name=name)
-
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
-        fd = os.open(dest, flags, 0o600)
         try:
-            with os.fdopen(fd, "wb") as out:
+            _prepare_replaceable_leaf(dest=dest, parent_fd=parent_fd, rel_path=rel_path, name=name)
+            fd = os.open(dest, flags, 0o600, dir_fd=parent_fd)
+            try:
+                out = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with out:
                 shutil.copyfileobj(fileobj, out)
                 out.flush()
                 if hasattr(os, "fchmod"):
@@ -574,14 +631,19 @@ def safe_extract_tarfile(
         if member.issym():
             continue
 
-        dest = root_resolved / rel_path
+        with _parent(rel_path) as (dest, parent_fd):
+            if member.isdir():
+                _prepare_directory_leaf(dest=dest, parent_fd=parent_fd)
+                try:
+                    os.mkdir(dest, dir_fd=parent_fd)
+                except FileExistsError:
+                    if not stat.S_ISDIR(
+                        os.stat(dest, dir_fd=parent_fd, follow_symlinks=False).st_mode
+                    ):
+                        raise
+                continue
 
-        if member.isdir():
-            _prepare_directory_leaf(dest=dest)
-            dest.mkdir(parents=True, exist_ok=True)
-            continue
-
-        _write_file(member, dest=dest, rel_path=rel_path, name=name)
+            _write_file(member, dest=dest, parent_fd=parent_fd, rel_path=rel_path, name=name)
 
     for member in members:
         if not member.issym():
@@ -589,6 +651,8 @@ def safe_extract_tarfile(
         rel_path = safe_tar_member_rel_path(member, allow_symlinks=True)
         if rel_path is None:
             continue
-        dest = root_resolved / rel_path
-        _prepare_replaceable_leaf(dest=dest, rel_path=rel_path, name=member.name)
-        os.symlink(member.linkname, dest)
+        with _parent(rel_path) as (dest, parent_fd):
+            _prepare_replaceable_leaf(
+                dest=dest, parent_fd=parent_fd, rel_path=rel_path, name=member.name
+            )
+            os.symlink(member.linkname, dest, dir_fd=parent_fd)

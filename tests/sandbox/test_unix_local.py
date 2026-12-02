@@ -1032,6 +1032,80 @@ class TestUnixLocalPersistWorkspaceRestorable:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("parent_alias", [False, True])
+async def test_hydrate_workspace_preserves_write_only_directory_access(
+    tmp_path: Path, parent_alias: bool
+) -> None:
+    host_parent = tmp_path / "host"
+    host_parent.mkdir()
+    if parent_alias:
+        alias = tmp_path / "alias"
+        alias.symlink_to(host_parent, target_is_directory=True)
+        host_parent = alias
+    workspace = host_parent / "workspace"
+    parent = workspace / "nested"
+    parent.mkdir(parents=True)
+    workspace.chmod(0o300)
+    parent.chmod(0o300)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        member = tarfile.TarInfo("nested/data.txt")
+        member.size = len(b"contents")
+        tar.addfile(member, io.BytesIO(b"contents"))
+    buf.seek(0)
+    try:
+        await _RecordingUnixLocalSession(workspace).hydrate_workspace(buf)
+    finally:
+        workspace.chmod(0o700)
+        parent.chmod(0o700)
+
+    assert (parent / "data.txt").read_bytes() == b"contents"
+
+
+@pytest.mark.asyncio
+async def test_hydrate_workspace_retains_opened_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A benign directory rename inside the workspace isolates parent identity from
+    # its pathname, without traversing a link or accessing anything outside the fixture.
+    workspace = tmp_path / "workspace"
+    parent = workspace / "nested"
+    parent.mkdir(parents=True)
+    retained = workspace / "retained"
+    original_open = os.open
+    renamed = False
+
+    def rename_before_leaf_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        nonlocal renamed
+        if os.fsdecode(path).endswith("data.txt") and flags & os.O_CREAT:
+            assert not renamed
+            parent.rename(retained)
+            parent.mkdir()
+            renamed = True
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        member = tarfile.TarInfo("nested/data.txt")
+        member.size = len(b"contents")
+        tar.addfile(member, io.BytesIO(b"contents"))
+    buf.seek(0)
+    monkeypatch.setattr(os, "open", rename_before_leaf_open)
+
+    await _RecordingUnixLocalSession(workspace).hydrate_workspace(buf)
+
+    assert renamed
+    assert (retained / "data.txt").read_bytes() == b"contents"
+    assert list(parent.iterdir()) == []
+
+
+@pytest.mark.asyncio
 async def test_hydrate_workspace_cancellation_waits_for_the_extracting_worker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

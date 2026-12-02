@@ -1504,13 +1504,23 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         root = Path(self.state.manifest.root)
 
         def _extract_workspace() -> None:
-            root.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(fileobj=data, mode="r:*") as tar:
-                safe_extract_tarfile(
-                    tar,
-                    root=root,
-                    allow_external_symlink_targets=False,
-                )
+            # Resolve the trusted host parent once (for aliases such as macOS /var),
+            # then acquire the workspace itself without following a replacement link.
+            authorized_root = root.parent.resolve(strict=False) / root.name
+            files = _unix_local_file_ops._FileOps()
+            files.mkdir(authorized_root, parents=True)
+            with files.parent(authorized_root) as (parent_fd, name):
+                root_fd = os.open(name, _unix_local_file_ops._TRAVERSE_FLAGS, dir_fd=parent_fd)
+            try:
+                with tarfile.open(fileobj=data, mode="r:*") as tar:
+                    safe_extract_tarfile(
+                        tar,
+                        root=root,
+                        root_fd=root_fd,
+                        allow_external_symlink_targets=False,
+                    )
+            finally:
+                os.close(root_fd)
 
         try:
             await run_blocking_workspace_io(_extract_workspace)
