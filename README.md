@@ -1,12 +1,12 @@
 # OpenAI Agents SDK
 
-Build a Python agent powered by the **Codex harness**. Use v1 of the Agents SDK to run the agent loop in your Python process. Try the [order lookup](#run-an-agent-with-a-python-tool) to see Codex call your Python function and send the delivery date back to the model.
+Build a Python agent powered by the **Codex harness**. Give your agent an [order lookup](#run-an-agent-with-a-python-tool) so it can answer "When will order A12 arrive?" The v1 Agents SDK runs the harness inside your Python app to handle calls between the model and your function.
 
 ## Why Codex?
 
-- **Open source.** Inspect the [code behind the agent loop](https://github.com/openai/codex).
-- **Proven in production.** Reuse the [agent loop behind the Codex app, CLI, and IDE extension](https://developers.openai.com/blog/codex-as-a-platform).
-- **Performance on long tasks.** Codex can retain reasoning across tool calls and [compact long conversations](https://openai.com/index/unrolling-the-codex-agent-loop/) to help the model build on earlier work. See [OpenAI's Responses API study](https://openai.com/index/how-two-settings-tripled-our-arc-agi-3-scores/) for an example of GPT-5.6 Sol scoring higher on ARC-AGI-3 with fewer output tokens.
+- **Open agent harness.** Explore the [open-source code](https://github.com/openai/codex) to see how Codex calls tools and manages conversation history.
+- **Battle-tested in production.** Your agent uses the [same core loop as the Codex app, CLI, and IDE extension](https://developers.openai.com/blog/codex-as-a-platform).
+- **Frontier model performance.** Codex can retain reasoning across tool calls and [compact long conversations](https://openai.com/index/unrolling-the-codex-agent-loop/) so the model can build on earlier work. In [a separate Responses API experiment](https://openai.com/index/how-two-settings-tripled-our-arc-agi-3-scores/), these techniques raised GPT-5.6 Sol's score on the public ARC-AGI-3 tasks from 13.3% to 38.3% while using one-sixth as many output tokens.
 
 <a id="install"></a>
 
@@ -93,7 +93,7 @@ The answer should report Friday as the delivery day.
 
 ## Choose an agent product
 
-**Start with the [Agents SDK](#installation) for most Python agents.**
+**We recommend the [Agents SDK](#installation) for most Python agents.**
 
 | Product | When to use it | Who runs the agent loop | Example |
 | --- | --- | --- | --- |
@@ -104,7 +104,7 @@ To call a model directly or write your own agent loop, use the [Responses API](h
 
 ## Hosting and data retention
 
-You can run the Agents SDK entirely on your own infrastructure. By default, the Codex runtime keeps session history in memory and doesn't retain it after your Python process exits.
+You can run the Agents SDK entirely on your own infrastructure. By default, the SDK keeps Codex session history in memory and doesn't retain it after your Python process exits.
 
 You can use the Agents SDK with endpoints that support [Zero Data Retention (ZDR)](https://developers.openai.com/api/docs/guides/your-data), including the Responses API. [Review ZDR requirements and tracing settings](native/codex/README.md#zero-data-retention).
 

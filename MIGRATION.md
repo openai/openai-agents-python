@@ -47,7 +47,7 @@ async def answer(model: str, prompt: str) -> str:
 
 Import `Agent` and `Runner` from `openai_agents` to use Codex. These are the same classes exported by `openai_agents.codex`. If you used an earlier Codex build with `agents` imports, move its helpers to `openai_agents.codex` and check the current [session API](native/codex/README.md#run-and-resume-a-conversation).
 
-Codex makes model requests and decides which tools to call. Python supplies instructions, tools, approvals, and storage. Review routing and credentials when moving from a Classic model adapter.
+If you use a Classic model adapter, review routing and credentials before you switch. Codex sends its own model requests.
 
 Set `OPENAI_API_KEY` and `OPENAI_MODEL` in the v1 environment. Save this as `guide.py` and run `python guide.py`. The request can incur charges.
 

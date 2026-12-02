@@ -34,7 +34,7 @@ Here are the main features of the SDK:
 
 ## Choose an agent product
 
-**Start with the [Agents SDK](quickstart.md) for most Python agents.**
+**We recommend the [Agents SDK](quickstart.md) for most Python agents.**
 
 <div class="product-choice-table" markdown="1">
 
