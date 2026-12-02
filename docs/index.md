@@ -34,7 +34,7 @@ Here are the main features of the SDK:
 
 ## Choose an agent product
 
-**Start with the [Agents SDK](quickstart.md) for most Python agents.** Use it to define your agent's instructions, tools, and approval rules. Reserve the [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) for controlling the existing Codex coding agent. For example, use it to start or resume a local Codex thread from an IDE or on a devbox.
+**Start with the [Agents SDK](quickstart.md) for most Python agents.**
 
 <div class="product-choice-table" markdown="1">
 
@@ -42,7 +42,6 @@ Here are the main features of the SDK:
 | --- | --- | --- | --- |
 | [Agents SDK](quickstart.md) | Define and host your own agent and tools in Python. | Your Python process runs the v0 Python loop. | Route a billing question to a specialist and check the answer with a guardrail. |
 | [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Configure your own agent for OpenAI to run. | OpenAI runs the loop and maintains session state. | Investigate an alert and resume the same session. |
-| [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | Give the existing Codex coding agent a task. | You run Codex locally through its Python library and App Server. | Diagnose a failing CI job in a repository. |
 
 </div>
 

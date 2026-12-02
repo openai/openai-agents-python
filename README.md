@@ -4,8 +4,8 @@ Build a Python agent powered by the **Codex harness**. Use v1 of the Agents SDK 
 
 ## Why Codex?
 
-- **Open source.** Inspect the [code behind the agent loop](https://github.com/openai/codex). Choose your own tools, approval rules, and session storage in Python.
-- **Proven in production.** Reuse the [agent loop behind the Codex app, CLI, and IDE extension](https://developers.openai.com/blog/codex-as-a-platform). Get updates through the SDK without running a separate Codex service.
+- **Open source.** Inspect the [code behind the agent loop](https://github.com/openai/codex).
+- **Proven in production.** Reuse the [agent loop behind the Codex app, CLI, and IDE extension](https://developers.openai.com/blog/codex-as-a-platform).
 - **Performance on long tasks.** Codex can retain reasoning across tool calls and [compact long conversations](https://openai.com/index/unrolling-the-codex-agent-loop/) to help the model build on earlier work. See [OpenAI's Responses API study](https://openai.com/index/how-two-settings-tripled-our-arc-agi-3-scores/) for an example of GPT-5.6 Sol scoring higher on ARC-AGI-3 with fewer output tokens.
 
 <a id="install"></a>
@@ -93,13 +93,12 @@ The answer should report Friday as the delivery day.
 
 ## Choose an agent product
 
-**Start with the [Agents SDK](#installation) for most Python agents.** Use it to define your agent's instructions, tools, and approval rules. Reserve the [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) for controlling the existing Codex coding agent. For example, use it to start or resume a local Codex thread from an IDE or on a devbox.
+**Start with the [Agents SDK](#installation) for most Python agents.**
 
 | Product | When to use it | Who runs the agent loop | Example |
 | --- | --- | --- | --- |
 | [Agents SDK](#installation) | Build a custom agent in Python. | Your Python process, with the Codex harness. | Look up an order and require approval before changing the delivery address. |
 | [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Have OpenAI run your agent and manage its sessions. | OpenAI, even with a [self-hosted sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted). | Investigate an alert and resume the same session later. |
-| [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | Give Codex a coding task in a local repository. | A local Codex process, controlled from your app. | Ask Codex to fix a failing test and rerun it. |
 
 To call a model directly or write your own agent loop, use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/).
 
