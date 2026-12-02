@@ -3,6 +3,8 @@
 import hashlib
 import os
 import sqlite3
+import stat
+import sys
 from collections.abc import AsyncIterator
 from contextlib import ExitStack, asynccontextmanager, closing
 from pathlib import Path
@@ -10,6 +12,9 @@ from pathlib import Path
 from openai_agents.codex._threads import run_sync
 from openai_agents.codex.result import ConversationState
 from openai_agents.codex.store import StoredConversation, _busy, _validate_id
+
+# An empty lock has no database pages. An all-zero SQLite header marks it as retired.
+_RETIRED = bytes(100)
 
 
 class SQLiteSessionStorage:
@@ -23,12 +28,28 @@ class SQLiteSessionStorage:
 
     @staticmethod
     def _release(gate: sqlite3.Connection, lock: sqlite3.Connection, path: Path) -> None:
-        # Keep other workers from opening the file between close and unlink.
-        try:
+        # Closing any descriptor for this file drops the process's POSIX locks.
+        with ExitStack() as descriptors, closing(lock):
             gate.execute("BEGIN EXCLUSIVE")
-        finally:
-            lock.close()
-        path.unlink()
+            if sys.platform != "win32":
+                # An older worker can open the file before unlink and try to lock
+                # it after the name is reused. Make SQLite reject the stale handle
+                # while we still own the empty lock file and the gate.
+                fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                descriptors.callback(os.close, fd)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size:
+                    return
+                os.ftruncate(fd, len(_RETIRED))
+                path.unlink()
+                return
+
+        # Windows prevents removal while any SQLite handle is open.
+        try:
+            path.unlink()
+        except PermissionError as error:
+            if error.winerror != 32:  # ERROR_SHARING_VIOLATION
+                raise
 
     def _load(self, stack: ExitStack, key: str) -> StoredConversation:
         self._locks.mkdir(mode=0o700, exist_ok=True)
@@ -39,6 +60,16 @@ class SQLiteSessionStorage:
         )
         with gate:
             gate.execute("BEGIN EXCLUSIVE")
+            # Recover a lock if its owner exited between retirement and unlink.
+            if sys.platform != "win32" and path.exists():
+                info = path.lstat()
+                if (
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_nlink == 1
+                    and info.st_size == len(_RETIRED)
+                    and path.read_bytes() == _RETIRED
+                ):
+                    path.unlink()
             lock = sqlite3.connect(path, timeout=0, check_same_thread=False)
             try:
                 lock.execute("BEGIN EXCLUSIVE")

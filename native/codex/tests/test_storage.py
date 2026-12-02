@@ -1,11 +1,17 @@
 import asyncio
+import hashlib
 import multiprocessing
+import os
+import sqlite3
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 
 from openai_agents.codex import (
     Agent,
+    ConversationState,
     InMemorySessionStorage,
     LocalEnvironment,
     RunError,
@@ -59,6 +65,89 @@ def test_sqlite_missing_sessions_do_not_accumulate_lock_files(tmp_path):
         assert set(tmp_path.rglob("*")) == idle_files
 
     asyncio.run(run())
+
+
+def test_sqlite_reclaims_locks_with_and_without_snapshots(tmp_path):
+    database = tmp_path / "sessions.db"
+    storage = SQLiteSessionStorage(database)
+
+    async def run():
+        for i in range(32):
+            key = f"session-{i}"
+            async with storage.lock(key) as record:
+                if i % 2:
+                    record.state = ConversationState(version=1, thread_id=key, items=[])
+        async with storage.lock("session-1") as saved:
+            assert saved.state is not None and saved.state.thread_id == "session-1"
+
+    asyncio.run(run())
+    assert [p.name for p in (tmp_path / "sessions.db.locks").iterdir()] == ["gate"]
+
+
+def test_sqlite_preopened_lock_cannot_become_a_second_writer(tmp_path):
+    storage = SQLiteSessionStorage(tmp_path / "sessions.db")
+    path = tmp_path / "sessions.db.locks" / hashlib.sha256(b"shared").hexdigest()
+
+    async def run():
+        # Earlier workers open the per-session file without acquiring the gate.
+        async with storage.lock("shared"):
+            older = sqlite3.connect(path, timeout=0)
+        with closing(older):
+            async with storage.lock("shared"):
+                with pytest.raises(sqlite3.DatabaseError):
+                    older.execute("BEGIN EXCLUSIVE")
+
+        with closing(sqlite3.connect(path, timeout=0)) as retry:
+            retry.execute("BEGIN EXCLUSIVE")
+            with pytest.raises(RunError) as error:
+                async with storage.lock("shared"):
+                    pytest.fail("Acquired the other worker's session")
+            assert error.value.code == "conversation_busy"
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows prevents deleting open SQLite files")
+def test_sqlite_recovers_after_interrupted_lock_removal(tmp_path, monkeypatch):
+    storage = SQLiteSessionStorage(tmp_path / "sessions.db")
+    path = tmp_path / "sessions.db.locks" / hashlib.sha256(b"shared").hexdigest()
+    unlink = Path.unlink
+
+    def interrupt(file, *args, **kwargs):
+        if file == path:
+            with closing(sqlite3.connect(file, timeout=0)) as older:
+                with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                    older.execute("BEGIN EXCLUSIVE")
+            raise OSError("interrupted removal")
+        return unlink(file, *args, **kwargs)
+
+    async def run():
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", interrupt)
+            with pytest.raises(OSError, match="interrupted removal"):
+                async with storage.lock("shared") as record:
+                    record.state = ConversationState(version=1, thread_id="saved", items=[])
+        async with storage.lock("shared") as record:
+            assert record.state is not None and record.state.thread_id == "saved"
+        assert not path.exists()
+
+    asyncio.run(run())
+
+
+def test_sqlite_does_not_reclaim_an_unrecognized_lock(tmp_path):
+    storage = SQLiteSessionStorage(tmp_path / "sessions.db")
+    path = tmp_path / "sessions.db.locks" / hashlib.sha256(b"shared").hexdigest()
+    path.parent.mkdir()
+    contents = b"?" * 100
+    path.write_bytes(contents)
+
+    async def run():
+        with pytest.raises(sqlite3.DatabaseError):
+            async with storage.lock("shared"):
+                pytest.fail("Opened a damaged lock")
+
+    asyncio.run(run())
+    assert path.read_bytes() == contents
 
 
 def test_sqlite_cancellation_releases_new_session_lock(tmp_path):
