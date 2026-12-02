@@ -1,0 +1,52 @@
+INHERIT: ../mkdocs.yml
+docs_dir: !ENV V1_DOCS_DIR
+site_dir: ../.tmp/v1-site
+exclude_docs: ''
+watch: []
+theme:
+  favicon: assets/images/favicon-platform.svg
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [!ENV V1_DOCS_SRC]
+          options:
+            allow_inspection: false
+            docstring_style: google
+            signature_crossrefs: true
+            members_order: source
+            separate_signature: true
+            show_signature_annotations: true
+            heading_level: 3
+            inherited_members: true
+extra:
+  generator: false
+  language: en
+  alternate: []
+nav:
+  - Intro: index.md
+  - Quickstart: quickstart.md
+  - Runtime: runtime.md
+  - Compare v0 and v1: migration.md
+  - API Reference:
+      - Codex: ref/codex/index.md
+      - Agent: ref/codex/agent.md
+      - Session: ref/codex/session.md
+      - Tools: ref/codex/tool.md
+      - Results: ref/codex/result.md
+      - Environments: ref/codex/environment.md
+      - Events: ref/codex/events.md
+      - Stores: ref/codex/store.md
+      - Approvals: ref/codex/approvals.md
+      - Engine: ref/codex/engine.md
+      - Errors: ref/codex/errors.md
+      - Hooks: ref/codex/hooks.md
+      - Items: ref/codex/items.md
+      - PostgreSQL: ref/codex/postgres.md
+      - SQLite: ref/codex/sqlite.md
+      - Streaming: ref/codex/stream.md
+      - Usage: ref/codex/usage.md
+      - Version: ref/codex/version.md
+      - Modal extension: ref/codex/extensions/modal.md
+      - Sandbox gateway: ref/codex/sandbox/gateway.md

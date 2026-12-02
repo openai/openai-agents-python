@@ -20,6 +20,37 @@ Install Git with your operating system's package manager and ensure the `git` ex
 
 Keep changes focused on the agreed outcome. Add regression coverage for changed behavior and follow [tests/README.md](tests/README.md) for test execution. Run focused checks while developing, then the applicable final checks described in [AGENTS.md](AGENTS.md#testing--automated-checks). Use the [pull request template](.github/PULL_REQUEST_TEMPLATE/pull_request_template.md) to explain the problem, change, and validation. Documentation changes follow the repository's verification tiers and release-timing rules.
 
+## Preview both documentation versions
+
+The combined beta site opens v1 by default. Within beta, v1 lives at `v1/` and the v0 home at `v0.html`. Existing v0 deep links and translations remain available. The version menu lists v1 first and switches to the matching page when available. Each version has its own search index. Old root bookmarks with fragments route to the v0 home when JavaScript is enabled. Edit v1 guides in `docs/v1/` and navigation in `docs/mkdocs.v1.yml`. The current checkout supplies the Markdown and v1 API source. A separate pinned v0 checkout supplies the v0 API source and frozen documentation dependencies. The build does not install v1 or compile Rust.
+
+### Preview a pull request
+
+Download the `docs-preview` artifact from the **Tests** workflow for a documentation pull request. The PR build has read-only permissions and cannot publish. Unzip the artifact, then serve its directory:
+
+```sh
+python -m http.server 8000 --bind 127.0.0.1
+```
+
+Open the [local site](http://127.0.0.1:8000/) or [v0 home](http://127.0.0.1:8000/v0.html).
+
+### Build locally
+
+From the repository root, clone v0.26.2 and verify its immutable commit before building:
+
+```sh
+git clone --depth 1 --branch v0.26.2 https://github.com/openai/openai-agents-python.git .tmp/v0 && \
+  test "$(git -C .tmp/v0 rev-parse HEAD)" = 24c238d28c9910d78d6166a91ddb3cc3c3b2efd0 && \
+  make build-docs && \
+  python -m http.server 8000 --bind 127.0.0.1 --directory site
+```
+
+Stop if the commit check fails. CI uses the same full commit SHA. `make build-docs` installs the frozen documentation dependencies automatically. `make build-versioned-docs` is an alias. To use an existing checkout, verify its commit and pass `V0_DIR=/path/to/checkout`.
+
+### Publish the beta site
+
+The long-lived `v1-alpha` branch publishes the combined site only at `/openai-agents-python/beta/` after trusted changes land or a maintainer dispatches its deployment workflow on that branch. Pull requests never publish. Production documentation from `main` remains at `/openai-agents-python/`. Before promoting beta to the root URL, reconcile the separate production and beta deployment workflows.
+
 ## Tracing integration listings
 
 The external tracing processors list helps Agents SDK users discover useful, maintained integrations. Listing space is limited by relevance and evidence of user value. Publishing a package or implementing the tracing interface does not, by itself, qualify an integration for inclusion. Integrations remain supported by their maintainers; inclusion is not an OpenAI endorsement, security certification, or support commitment.

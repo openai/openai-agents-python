@@ -8,12 +8,13 @@ Usage:
     python scripts/generate_ref_files.py
 """
 
+import os
 from pathlib import Path
 
 # ---- Paths -----------------------------------------------------------
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent  # adjust if layout differs
-SRC_ROOT = REPO_ROOT / "src" / "agents"  # source tree to scan
+SRC_ROOT = Path(os.environ.get("V0_DOCS_SRC", REPO_ROOT / "src")) / "agents"
 DOCS_ROOT = REPO_ROOT / "docs" / "ref"  # where stubs go
 
 # ---- Helpers ---------------------------------------------------------
