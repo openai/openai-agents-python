@@ -41,17 +41,17 @@ Here are the main features of the SDK:
 | Product | When to use it | Who manages the runtime | Example |
 | --- | --- | --- | --- |
 | [Agents SDK](quickstart.md) | Define and host your own agent and tools in Python. | Your Python process runs the v0 Python loop. | Route a billing question to a specialist and check the answer with a guardrail. |
-| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Configure your own agent for OpenAI to run. | OpenAI runs the loop and maintains session state. | Investigate an alert and resume the same session. |
+| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Configure your own agent for OpenAI to run. | OpenAI runs the loop and manages session state, even with a [self-hosted sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted). | Investigate an alert and resume the same session. |
 
 </div>
 
 To call a model directly or implement your own agent loop, use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/).
 
-**Running on premises.** Choose the [Agents SDK](quickstart.md) to run the agent loop on your infrastructure. With the default OpenAI provider, model requests go to OpenAI. You can also use [other model providers](models/index.md#non-openai-models). With the [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview), you can host the [sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted), but OpenAI runs the loop and manages session state.
+**Running on premises.** You can run the Agents SDK entirely on your own infrastructure and choose where to [store session history](sessions/index.md). For OpenAI models, the SDK sends prompts and tool results to the Responses API by default. You can also use [other model providers](models/index.md#non-openai-models).
 
-**Zero Data Retention (ZDR).** To use ZDR with the Responses API, get OpenAI's approval, enable ZDR for your organization or project, and use [eligible endpoints and features](https://developers.openai.com/api/docs/guides/your-data). Manage retention for your own saved sessions, tool data, logs, and traces separately. Disable [tracing](tracing.md) before startup with `OPENAI_AGENTS_DISABLE_TRACING=1`.
+**Zero Data Retention (ZDR).** You can use the Agents SDK with [ZDR-eligible endpoints](https://developers.openai.com/api/docs/guides/your-data), including the Responses API. With OpenAI approval, enable ZDR for your organization or project and use eligible features. Disable [tracing](tracing.md) before startup with `OPENAI_AGENTS_DISABLE_TRACING=1`.
 
-The v0 [Agents SDK](quickstart.md) uses the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/) by default for OpenAI models. For workspace tasks, see [Sandbox agents](sandbox_agents.md).
+For workspace tasks, see [Sandbox agents](sandbox_agents.md).
 
 ## Installation
 

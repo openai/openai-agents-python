@@ -96,8 +96,8 @@ To call a model directly or write your own agent loop, use the [Responses API](h
 
 ## Hosting and data retention
 
-Run the agent loop and Python tools on your own infrastructure, including on premises. By default, the v1 Codex runtime sends model requests to the OpenAI Responses API. Those requests include prompts and tool results, such as the delivery date from the order lookup.
+You can run the Agents SDK entirely on your own infrastructure. By default, the Codex runtime keeps session history in memory and doesn't retain it after your Python process exits. You choose whether and where to save it.
 
-**Zero Data Retention (ZDR).** To use ZDR with the Responses API, get OpenAI's approval, enable ZDR for your organization or project, and use [eligible endpoints and features](https://developers.openai.com/api/docs/guides/your-data). Manage retention for your own saved sessions, tool data, logs, and traces separately.
+**Zero Data Retention (ZDR).** You can use the Agents SDK with [ZDR-eligible endpoints](https://developers.openai.com/api/docs/guides/your-data), including the Responses API. The SDK sends prompts and tool results to the Responses API by default. With OpenAI approval, enable ZDR for your organization or project and use eligible features.
 
 For Classic, set `OPENAI_AGENTS_DISABLE_TRACING=1` before startup to disable [Python tracing](https://openai.github.io/openai-agents-python/tracing/). Configure any Codex telemetry separately.
