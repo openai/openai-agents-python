@@ -546,6 +546,7 @@ def _prepare_session(
         "guardian": agent.guardian,
         "subagents": agent.subagents,
         "model": agent.model,
+        "base_instructions": agent.base_instructions,
         "instructions": agent.instructions,
         "reasoning_effort": agent.reasoning.effort if agent.reasoning else None,
         "reasoning_summary": agent.reasoning.summary if agent.reasoning else None,

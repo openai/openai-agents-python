@@ -38,7 +38,7 @@ class Agent:
     """A human-readable name for the agent."""
 
     instructions: str | None = None
-    """Instructions to append to Codex's base instructions."""
+    """Instructions to append to the default or custom base instructions."""
 
     tools: list[Tool] = field(default_factory=list)
     """Tools to make available alongside the harness's default tools."""
@@ -60,6 +60,14 @@ class Agent:
 
     subagents: bool | None = None
     """Set True to enable Codex collaboration, False to disable it, or use the model default."""
+
+    base_instructions: str | None = None
+    """Optional replacement for Codex's model-specific prompt, before ``instructions``.
+
+    ``None`` for the stock prompt, ``""`` for no base prompt.
+    No effect on separate Codex context (such as permissions and skills)
+    or on earlier prompts retained in conversation history.
+    """
 
     def as_tool(
         self,

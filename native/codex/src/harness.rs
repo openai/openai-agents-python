@@ -43,6 +43,7 @@ use crate::{Input, Output, state::ConversationState};
 #[derive(Deserialize)]
 struct OpenParams {
     model: String,
+    base_instructions: Option<String>,
     instructions: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
@@ -315,16 +316,23 @@ pub async fn open(
         .models_manager_for_config(&config)
         .get_model_info(&params.model, &config.to_models_manager_config())
         .await;
-    let mut prompt = codex_prompts::render_model_instructions(&model_info);
+    let custom = params.base_instructions.is_some() || params.instructions.is_some();
+    let mut prompt = params
+        .base_instructions
+        .unwrap_or_else(|| codex_prompts::render_model_instructions(&model_info));
     if let Some(instructions) = params.instructions {
-        prompt.push_str("\n\n");
+        if !prompt.is_empty() {
+            prompt.push_str("\n\n");
+        }
         prompt.push_str(&instructions);
-        config.base_instructions_provenance = Some(BaseInstructionsProvenance::Custom);
-    } else {
-        config.base_instructions_provenance = Some(BaseInstructionsProvenance::Model {
-            model: model_info.slug.clone(),
-        });
     }
+    config.base_instructions_provenance = Some(if custom {
+        BaseInstructionsProvenance::Custom
+    } else {
+        BaseInstructionsProvenance::Model {
+            model: model_info.slug.clone(),
+        }
+    });
     config.base_instructions = Some(prompt);
     let tool_policy = selection
         .is_none()
