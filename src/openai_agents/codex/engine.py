@@ -203,7 +203,7 @@ class Engine:
         environment: Environment | EllipsisType = ...,
         workspace: str | os.PathLike[str] | None = None,
         sandbox: Sandbox | None = None,
-        state: ConversationState | None = None,
+        state: ConversationState | dict[str, Any] | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
     ) -> RunResult:
@@ -232,7 +232,7 @@ class Engine:
         environment: Environment | EllipsisType = ...,
         workspace: str | os.PathLike[str] | None = None,
         sandbox: Sandbox | None = None,
-        state: ConversationState | None = None,
+        state: ConversationState | dict[str, Any] | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
@@ -240,6 +240,8 @@ class Engine:
         text = _turn_input(input, text)
         if self._busy:
             raise EngineError("Engine is already busy")
+        if state is not None:
+            state = ConversationState(state)
         self._busy = True
         try:
             async with _lock_conversation(store, conversation_id, state) as conversation:

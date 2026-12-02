@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -66,3 +67,33 @@ def test_stream_reports_a_store_failure_before_delivering_result(mock_model, wor
 
     with pytest.raises(OSError, match="Save failed"):
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("dictionary", [False, True])
+def test_engine_resumes_snapshot_then_runs_another_turn(mock_model, dictionary):
+    from openai_agents.codex import Engine
+
+    mock_model.reply("Lisbon.")
+    mock_model.reply("Alfama.")
+    mock_model.reply("Take the tram.")
+
+    async def run():
+        agent = Agent(model="gpt-5.4")
+        first = await agent.run("Pick a city.", environment=None)
+        state = (
+            json.loads(first.state.to_json())
+            if dictionary
+            else ConversationState.from_json(first.state.to_json())
+        )
+        async with Engine() as engine:
+            second = await engine.run(agent, "Pick a neighborhood.", environment=None, state=state)
+            third = await engine.run(
+                agent, "How do I get there?", environment=None, state=second.state
+            )
+        assert second.session_id == third.session_id == first.session_id
+        assert "Lisbon." in str(mock_model.requests[1]["input"])
+        assert "Lisbon." in str(mock_model.requests[2]["input"])
+        assert "Alfama." in str(mock_model.requests[2]["input"])
+        assert third.final_output == "Take the tram."
+
+    asyncio.run(run())
