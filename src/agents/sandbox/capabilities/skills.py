@@ -23,7 +23,6 @@ from ..workspace_paths import (
     SandboxPathGrant,
     coerce_posix_path,
     posix_path_as_path,
-    sandbox_path_str,
     windows_absolute_path,
 )
 from .capability import Capability
@@ -958,23 +957,14 @@ class Skills(Capability):
                             / skill_path
                             / "SKILL.md"
                         )
-                        path = await self.session._validate_path_access(skill_file)
-                        # Check access without fetching contents. A missing file is an
-                        # expected result, so both outcomes use a successful exit status.
-                        result = await self.session.exec(
-                            "/bin/sh",
-                            "-c",
-                            'if [ -f "$1" ] && [ -r "$1" ]; then printf 1; fi',
-                            "sh",
-                            sandbox_path_str(path),
-                            shell=False,
-                            timeout=30.0,
+                        with await _read_with_expected_span_errors(
+                            self.session,
+                            skill_file,
                             user=self.run_as,
-                        )
-                        readable = result.ok() and result.stdout == b"1"
+                            expected_span_errors=(WorkspaceReadNotFoundError, FileNotFoundError),
+                        ) as handle:
+                            handle.read(1)
                     except Exception:
-                        readable = False
-                    if not readable:
                         logger.warning(
                             "Skipping declared skill %r because its SKILL.md could not be read.",
                             skill_name,
