@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from openai_agents.codex.items import MessageItem
 from openai_agents.codex.result import RunResult
 from openai_agents.codex.stream import TurnStream
 
@@ -63,6 +64,11 @@ async def accept_output(
     text = result.final_output
     if text is None:
         raise OutputRejected("Turn completed without final text")
+    for item in reversed(result.new_items):
+        if isinstance(item, MessageItem) and item.role == "assistant":
+            if item.phase == "commentary":
+                raise OutputRejected("Turn ended with commentary")
+            break
     if await check(text) is not True:
         raise OutputRejected("Output rejected by the application check")
     return AcceptedOutput(text=text, turn_id=result.turn_id)
