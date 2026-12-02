@@ -44,6 +44,18 @@ def _workflow_job(name: str, path: Path = TESTS_WORKFLOW) -> str:
     return match.group("body")
 
 
+def test_test_workflow_checkouts_do_not_persist_credentials() -> None:
+    workflow = yaml.safe_load(TESTS_WORKFLOW.read_text(encoding="utf-8"))
+    assert workflow["permissions"] == {"contents": "read"}
+    for job_name, job in workflow["jobs"].items():
+        checkouts = [
+            step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")
+        ]
+        assert checkouts, job_name
+        for checkout in checkouts:
+            assert checkout.get("with", {}).get("persist-credentials") is False, job_name
+
+
 def test_examples_run_analysis_skill_has_no_execution_path() -> None:
     analysis_skill = SKILLS / "examples-run-analysis"
     assert not (SKILLS / "examples-auto-run").exists()
