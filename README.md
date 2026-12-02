@@ -81,6 +81,14 @@ python orders.py
 
 The answer should report Friday as the delivery day.
 
+## Choose the base prompt
+
+In source builds from this branch, `Agent.instructions` supplies the entire base prompt by default (`instructions_mode="custom"`), as it does for string instructions in v0. Omitting `instructions`, passing `None`, or passing `""` gives an empty base prompt. The harness supplies permission and skill context separately.
+
+Set `instructions_mode="codex"` to start with the model's Codex prompt, as in `v1.0.0-alpha.3`. If you also supply nonempty `instructions`, the SDK adds your text after a blank line. See the bundled [model prompts](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/models.json) and [fallback prompt](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/prompt.md).
+
+`Session.resume` restores the saved prompt settings, including those from earlier builds. To change them, resume with an explicitly configured `Agent`. Conversation history can contain earlier prompts. Upgrade workers that resume each other's sessions together so they can read the new settings.
+
 <a id="start-here"></a>
 <a id="choose-your-path"></a>
 

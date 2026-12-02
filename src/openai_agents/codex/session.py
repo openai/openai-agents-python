@@ -141,6 +141,7 @@ class Session:
                         self._environment,
                         self._state,
                         save_settings=self._storage is not None,
+                        use_saved_agent=self._agent is None,
                     )
                     if self._storage is not None:
                         if self._state is None:

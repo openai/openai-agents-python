@@ -363,6 +363,7 @@ class Engine:
         state: ConversationState | None,
         *,
         save_settings: bool = False,
+        use_saved_agent: bool = False,
     ) -> _Callbacks:
         # Keep omission distinct from explicit None until resume checks have run.
         if environment is ...:
@@ -397,6 +398,14 @@ class Engine:
             from openai_agents.codex._settings import settings_for
 
             self._settings = settings_for(agent, environment)
+            if use_saved_agent and state is not None and state["sdk_settings"]["version"] == 1:
+                # Bare resume keeps the original base + suffix on this and subsequent opens.
+                self._settings["version"] = 1
+                for target in (params, self._settings["agent"]):
+                    del target["instructions_mode"]
+                    target["base_instructions"] = state["sdk_settings"]["agent"].get(
+                        "base_instructions"
+                    )
         callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
         snapshot: dict[str, Any] = state or {}
@@ -546,7 +555,7 @@ def _prepare_session(
         "guardian": agent.guardian,
         "subagents": agent.subagents,
         "model": agent.model,
-        "base_instructions": agent.base_instructions,
+        "instructions_mode": agent.instructions_mode,
         "instructions": agent.instructions,
         "reasoning_effort": agent.reasoning.effort if agent.reasoning else None,
         "reasoning_summary": agent.reasoning.summary if agent.reasoning else None,
