@@ -13,7 +13,6 @@ from pathlib import Path
 from types import EllipsisType, ModuleType
 from typing import TYPE_CHECKING, Any, Protocol
 
-from openai_agents.codex._threads import run_sync
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalRequest, _approve
 from openai_agents.codex.environment import Environment, LocalEnvironment, _resolve_environment
 from openai_agents.codex.errors import EngineError, RunError, ToolError, _error_info
@@ -467,10 +466,7 @@ async def _call_function(
     assert handler is not None
     try:
         output: str | Awaitable[str]
-        if inspect.iscoroutinefunction(handler):
-            output = handler(arguments)
-        else:
-            output = await run_sync(lambda: handler(arguments))
+        output = handler(arguments)
         if inspect.isawaitable(output):
             output = await output
         if not isinstance(output, str):

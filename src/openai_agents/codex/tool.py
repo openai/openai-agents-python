@@ -22,7 +22,11 @@ class FunctionTool:
     """JSON Schema describing the function's arguments."""
 
     handler: Callable[[dict[str, Any]], str | Awaitable[str]] | None = None
-    """Application callback that receives the decoded arguments and returns text."""
+    """Callback invoked on the calling event loop.
+
+    Receives decoded arguments and returns text or an awaitable.
+    Use @function_tool or asyncio.to_thread for blocking work.
+    """
 
     needs_approval: bool = False
     """Ask the agent's approval handler before each invocation."""
