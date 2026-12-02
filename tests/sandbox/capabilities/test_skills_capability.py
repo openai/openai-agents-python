@@ -97,6 +97,7 @@ class _SkillsSession(BaseSandboxSession):
             snapshot=NoopSnapshot(id=str(uuid.uuid4())),
         )
         self.read_users: list[str | None] = []
+        self.bytes_read = 0
         self.write_users: list[str | None] = []
         self.mkdir_users: list[str | None] = []
 
@@ -115,7 +116,9 @@ class _SkillsSession(BaseSandboxSession):
     async def read(self, path: Path, *, user: object = None) -> io.BytesIO:
         self.read_users.append(_user_name(user))
         normalized = self.normalize_path(path)
-        return io.BytesIO(normalized.read_bytes())
+        payload = normalized.read_bytes()
+        self.bytes_read += len(payload)
+        return io.BytesIO(payload)
 
     async def write(self, path: Path, data: io.IOBase, *, user: object = None) -> None:
         self.write_users.append(_user_name(user))
@@ -643,9 +646,20 @@ class TestSkillsInstructions:
         )
         capability = Skills(from_=source)
         manifest = capability.process_manifest(Manifest(root=str(tmp_path)))
+        # This session models providers that transfer the whole file before returning a handle.
         session = _SkillsSession(manifest)
         await session.apply_manifest()
-        capability.bind(session)
+        capability.bind(SandboxSession(session))
+        capability.bind_run_as(User(name="reader"))
+
+        async def probe(
+            *command: str, shell: bool, timeout: float, user: User | str | None
+        ) -> ExecResult:
+            allowed = _user_name(user) == "reader" and Path(command[-1]).is_file()
+            assert not shell and 0 < timeout < float("inf")
+            return ExecResult(stdout=b"1" if allowed else b"", stderr=b"", exit_code=0)
+
+        monkeypatch.setattr(session, "exec", probe)
         if listing_fails:
 
             async def deny_listing(*args: object, **kwargs: object) -> list[FileEntry]:
@@ -657,6 +671,7 @@ class TestSkillsInstructions:
 
         assert instructions is not None
         assert f"- {name}: demo skill (file: .agents/{name})" in instructions
+        assert session.bytes_read == 0
 
     @pytest.mark.asyncio
     async def test_unreadable_declared_skill_stays_omitted(self, tmp_path: Path) -> None:
