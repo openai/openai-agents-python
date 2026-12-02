@@ -107,7 +107,8 @@ def _is_encrypted_envelope(item: object) -> TypeGuard[EncryptedEnvelope]:
     return (
         isinstance(item, dict)
         and item.get("__enc__") == 1
-        and "payload" in item
+        and isinstance(item.get("payload"), str)
+        and item["payload"].isascii()
         and "kid" in item
         and "v" in item
     )
@@ -330,7 +331,7 @@ class EncryptedSession(SessionABC):
             token = item["payload"].encode("utf-8")
             plaintext = self.cipher.decrypt(token, ttl=self.ttl)
             return cast(TResponseInputItem, _from_json_bytes(plaintext))
-        except (InvalidToken, KeyError):
+        except (InvalidToken, KeyError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
     def _unwrap_valid_items(

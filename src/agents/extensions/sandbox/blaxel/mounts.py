@@ -69,8 +69,10 @@ class BlaxelCloudBucketMountConfig:
 class BlaxelCloudBucketMountStrategy(MountStrategyBase):
     """Mount S3/R2/GCS buckets inside Blaxel sandboxes via FUSE tools.
 
-    ``activate`` installs the FUSE tool (if needed) and runs the mount command
-    inside the sandbox.  ``deactivate`` / ``teardown_for_snapshot`` unmount via
+    GCS mounts have been relying on GCSFuse provisioned on PATH through a trusted
+    sandbox image, with applications verifying the artifact during provisioning.
+    S3/R2 mounts have been retaining automatic S3FS installation when needed.
+    ``deactivate`` / ``teardown_for_snapshot`` have been unmounting via
     ``fusermount`` or ``umount``.
     """
 
@@ -235,51 +237,27 @@ _APK_PACKAGE_NAMES: dict[str, str] = {
     "s3fs": "s3fs-fuse",
 }
 
-# gcsfuse is not available in Alpine repos.  We extract the static binary from the
-# official .deb package (ar archive containing a data tarball).
-_GCSFUSE_INSTALL_ALPINE = (
-    "apk add --no-cache fuse curl binutils && "
-    "GCSFUSE_VER=$("
-    "curl -s https://api.github.com/repos/GoogleCloudPlatform/gcsfuse/releases/latest "
-    '| grep -o \'"tag_name": *"[^"]*"\' | head -1 | grep -o \'v[0-9.]*\') && '
-    "curl -fsSL https://github.com/GoogleCloudPlatform/gcsfuse/releases/download/"
-    "${GCSFUSE_VER}/gcsfuse_${GCSFUSE_VER#v}_amd64.deb -o /tmp/gcsfuse.deb && "
-    "cd /tmp && ar x gcsfuse.deb && "
-    "tar -xf data.tar* -C / && "
-    "rm -f gcsfuse.deb control.tar* data.tar* debian-binary"
-)
-
-
-# gcsfuse on Debian requires adding the Google Cloud apt repository first.
-_GCSFUSE_INSTALL_DEBIAN = (
-    "DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
-    "apt-get install -y -qq curl gpg lsb-release && "
-    "curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg "
-    "| gpg --dearmor -o /etc/apt/keyrings/gcsfuse.gpg && "
-    "CODENAME=$(lsb_release -cs) && "
-    'echo "deb [signed-by=/etc/apt/keyrings/gcsfuse.gpg] '
-    'https://packages.cloud.google.com/apt gcsfuse-${CODENAME} main" '
-    "| tee /etc/apt/sources.list.d/gcsfuse.list && "
-    "apt-get update -qq && "
-    "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcsfuse"
-)
-
 
 async def _install_tool(session: BaseSandboxSession, tool: str) -> None:
-    """Install a FUSE tool (s3fs or gcsfuse) via apk/apt-get with retries."""
+    """S3FS installation has been using apk/apt-get with retries."""
+    if tool == "gcsfuse":
+        error = MountConfigError(
+            message=(
+                "gcsfuse is not installed; preinstall gcsfuse from a verified artifact "
+                "in the sandbox image"
+            ),
+            context={"tool": tool},
+        )
+        _mark_mount_error_data_safe(error)
+        raise error
+
     # Detect package manager.
     detect = await _exec(session, "which apk >/dev/null 2>&1 && echo apk || echo apt")
     pkg_mgr = "apk" if b"apk" in detect.stdout else "apt"
 
-    if pkg_mgr == "apk" and tool == "gcsfuse":
-        # gcsfuse has no Alpine package; extract binary from the official .deb.
-        install_cmd = _GCSFUSE_INSTALL_ALPINE
-    elif pkg_mgr == "apk":
+    if pkg_mgr == "apk":
         pkg = _APK_PACKAGE_NAMES.get(tool, tool)
         install_cmd = f"apk add --no-cache {shlex.quote(pkg)}"
-    elif tool == "gcsfuse":
-        # gcsfuse is not in default Debian repos; add the Google Cloud apt source.
-        install_cmd = _GCSFUSE_INSTALL_DEBIAN
     else:
         install_cmd = (
             f"apt-get update -qq && "

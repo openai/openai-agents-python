@@ -5,6 +5,7 @@ import io
 import os
 import shutil
 import stat
+import sys
 import tarfile
 import tempfile
 from collections.abc import Iterable, Iterator
@@ -535,6 +536,9 @@ def safe_extract_tarfile(
             yield dest, None
             return
 
+        if sys.platform == "win32":
+            raise NotImplementedError("Root-descriptor extraction is not supported on Windows.")
+
         # Keep each traversal and mutation relative to an opened directory. A pathname
         # check followed by an absolute write does not retain the checked parent.
         flags = (
@@ -551,6 +555,7 @@ def safe_extract_tarfile(
                     try:
                         os.mkdir(part, dir_fd=fd)
                     except FileExistsError:
+                        # Another creator may win; the no-follow open still validates the parent.
                         pass
                     child_fd = os.open(part, flags, dir_fd=fd)
                 os.close(fd)
