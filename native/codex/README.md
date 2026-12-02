@@ -86,6 +86,8 @@ asyncio.run(main())
 
 `await agent.run(...)` accepts the same run arguments and returns the same result as `await Runner.run(agent, ...)`. Both run Codex. Other Codex helpers live under `openai_agents.codex`. Classic uses its own `Agent`, `Runner`, and tools. See the [migration guide](../../MIGRATION.md).
 
+For Python application patterns on `v1-alpha`, see the [application workflow examples](./../../examples/codex/README.md#application-workflows).
+
 ## Run and resume a conversation
 
 Save this as `resume.py` and run `python resume.py` with the same environment variables. Expect two billable turns. The example saves the first turn to SQLite and opens a fresh session by ID.
@@ -137,6 +139,8 @@ New sessions start without shell or file access. To grant access to the worker's
 | `environment=Sandbox(id=..., url=..., cwd=..., token=...)` | Commands on a Codex exec server. Use TLS outside loopback and supply the sandbox again on resume. |
 
 Import `LocalEnvironment`, `Sandbox`, and `local_sandbox` from `openai_agents.codex`. For a temporary local exec server, use `async with local_sandbox("./repo") as box` and pass `environment=box`. Linux sandboxing requires user namespaces. Run `python -I -m openai_agents.codex.sandbox --help` for direct and outbound connections.
+
+See [where code runs](../../docs/v1/runtime.md#where-code-runs) for local workspace permissions and Python function access.
 
 See the [runnable sandbox examples](../../examples/codex/README.md) for local and Modal edits, a direct two-turn stream, and a checkpoint passed between Python processes.
 
@@ -206,6 +210,8 @@ The store holds a transaction and connection for the turn. A competing worker re
 
 ## Hooks, approvals, and child agents
 
+### Run command hooks on the executor
+
 Configure command hooks on the agent. Hook commands receive event JSON on stdin and run with the executor user's access.
 
 Install the hook command in the selected execution environment. Use a trusted absolute path outside agent-writable directories. Set ownership and permissions so agents and untrusted contributors cannot modify or replace the executable or any parent directory.
@@ -229,17 +235,29 @@ agent = Agent(
 )
 ```
 
-A `PreToolUse` hook can block a call by exiting with code 2 and writing a reason to stderr. Stream `HookStarted` and `HookCompleted` events to observe hook execution. A `PermissionRequest` hook can veto a native request before review. An allow result still proceeds to Guardian or your approval handler. For Python tools, request approval with `needs_approval=True` and provide a handler that returns a boolean.
+A `PreToolUse` hook can deny a covered call by exiting with code 2 and writing a reason to stderr. A command hook timeout can let the command proceed, so do not use hooks as the sole authorization control. A `PermissionRequest` hook can veto a native request before review. An allow result still proceeds to Guardian or your approval handler.
+
+Branch examples can also use `PreModelRequest` and `PostModelRequest` around logical model request attempts, rather than every HTTP retry. Use `SubagentStart` and `SubagentStop` for child lifecycle hooks. A `Stop` hook can provide feedback that requests continuation. Your application remains responsible for execution limits.
+
+### Transform and approve Python tool calls
+
+For Python tools, request approval with `needs_approval=True` and provide a handler that returns a boolean. The handler runs on the Python worker, even when command hooks run on a remote executor.
+
+This branch example normalizes the report name before the approval handler reviews it.
 
 ```python
 import os
+from typing import Any
 
 from openai_agents import Agent
 from openai_agents.codex import ApprovalRequest, function_tool
 
 reports = {"public": "Quarterly summary", "internal": "Draft forecast"}
 
-@function_tool(needs_approval=True)
+def normalize(arguments: dict[str, Any]) -> dict[str, Any]:
+    return {"name": arguments["name"].strip().lower()}
+
+@function_tool(needs_approval=True, input_transform=normalize)
 def read_report(name: str) -> str:
     return reports[name]
 
@@ -253,11 +271,54 @@ def review(request: ApprovalRequest) -> bool:
 agent = Agent(model=os.environ["OPENAI_MODEL"], tools=[read_report], approval_handler=review)
 ```
 
-A handler can be synchronous or async. Returning `False` rejects the call and lets the model continue. An exception or a non-boolean return stops the turn with `RunError(code="approval_error")`. Interrupting a session cancels pending async handlers.
+A handler can be synchronous or async. Returning `False` rejects the call and lets the model continue. Without transforms or `policy_timeout`, a handler exception or non-boolean return stops the turn with `RunError(code="approval_error")`. Interrupting a session cancels pending async handlers.
+
+On this branch, `input_transform` replaces arguments before review and execution. `output_transform` filters returned text before Codex receives it. The original model call remains in history and events.
+
+The input transform and approval share one `policy_timeout` deadline, which also bounds dispatch to the function. The output transform gets a separate deadline after the function returns. Both deadlines use the same duration, which defaults to 30 seconds when transforms are enabled. Policy failures stop the turn with `ToolError`. Keep policy callbacks free of protected side effects because a timeout cannot stop all callback code.
+
+### Review native requests
 
 For native command, patch, or permission requests, inspect the request's `kind` and `details`. Set `guardian=True` for automatic review of eligible native requests. Guardian makes a separate model request. Stream `GuardianAssessment` events to observe its decision. Use `approval_policy="untrusted"` to request review for commands outside Codex's trusted set. The default native approval policy is `on-request` with a handler or Guardian and `never` otherwise.
 
-Set `subagents=True` on the agent to enable Codex collaboration tools. Children inherit the execution environment, hooks, reviewer, and Python tools. A handler can receive concurrent requests from multiple threads, so use `request.thread_id` to distinguish them. The parent can use `wait_agent` to collect a child's answer and can send follow-ups while the session remains open. Closing the session closes the child tree. Checkpoints retain child histories. Supply current tools, hooks, and permissions again when resuming.
+For an unattended worker, return `False` for requests the application cannot approve. The native `never` policy suppresses approval requests rather than denying every command. Commands allowed by the execution profile can still run. Python functions marked `needs_approval=True` require their own handler decision regardless of the native policy.
+
+### Observe streamed items
+
+Stream events report activity without authorizing calls. `HookStarted` and `HookCompleted` describe hook runs. A `PostToolUse` command hook receives JSON after a covered call, but its payload does not provide a structured command exit code. Match `CommandOutputDelta.item_id` to the completed `CommandExecutionItem.id` to associate output with a command. The completed item's `exit_code` can be `None`. With the report agent above, observe command status without logging command content or output.
+
+```python
+import asyncio
+
+from openai_agents.codex import (
+    CommandExecutionItem,
+    CommandOutputDelta,
+    ItemCompleted,
+    LocalEnvironment,
+)
+
+async def observe():
+    async with agent.stream(
+        "Run the tests.", environment=LocalEnvironment(workspace_directory="./repo")
+    ) as events:
+        async for event in events:
+            if isinstance(event, CommandOutputDelta):
+                print("Command output received", event.item_id)
+            elif isinstance(event, ItemCompleted) and isinstance(event.item, CommandExecutionItem):
+                print("Command completed", event.item.id, event.item.exit_code)
+
+asyncio.run(observe())
+```
+
+### Validate final text after the turn
+
+The branch helper `accept_output` from `openai_agents.codex.extensions.output` checks settled text after the turn and returns the accepted text. Rejection does not undo history or tool effects. See the offline trace example in the application workflows linked above.
+
+### Configure child agents
+
+Set `subagents=True` on the agent to enable Codex collaboration tools. Native children share the execution environment and inherit hooks, the reviewer, and Python tools. They can call those Python tools on the worker. A handler can receive concurrent requests from multiple threads, so use `request.thread_id` to distinguish them. The parent stream omits most child events, including child text and command output, although hook and Guardian events can include child thread IDs.
+
+The parent can use `wait_agent` to collect a child's answer and send follow-ups while the session remains open. Closing the session closes the child tree. Checkpoints retain child histories. Supply current tools, hooks, and permissions again when resuming. As a branch example, expose a separately configured specialist through `Agent.as_tool()`.
 
 ## Hosting and data retention
 
