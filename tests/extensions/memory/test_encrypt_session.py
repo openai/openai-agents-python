@@ -108,6 +108,66 @@ async def test_encrypted_session_basic_functionality(
     underlying_session.close()
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [None, 42, [], {}, "non-ASCII \u00e9", "\ud800"],
+    ids=["null", "number", "list", "object", "non-ascii", "surrogate"],
+)
+async def test_encrypted_session_skips_malformed_envelope_payload(
+    payload: Any, encryption_key: str, tmp_path: Path
+) -> None:
+    backend = SQLiteSession("malformed", tmp_path / "history.db")
+    session = EncryptedSession(backend.session_id, backend, encryption_key)
+    saved: TResponseInputItem = {"role": "user", "content": "valid encrypted history"}
+    malformed = cast(
+        TResponseInputItem,
+        {"__enc__": 1, "v": 1, "kid": "hkdf-v1", "payload": payload},
+    )
+    try:
+        await session.add_items([saved])
+        await backend.add_items([malformed])
+        stored = await backend.get_items()
+
+        assert await session.get_items() == [saved]
+        assert await session.get_items(limit=1) == [saved]
+        assert await backend.get_items() == stored
+        assert await session.pop_item() == saved
+        assert await session.pop_item() is None
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("plaintext", [b"not JSON", b"\xff"], ids=["json", "utf8"])
+async def test_encrypted_session_skips_undecodable_record(
+    plaintext: bytes, encryption_key: str, tmp_path: Path
+) -> None:
+    backend = SQLiteSession("undecodable", tmp_path / "history.db")
+    session = EncryptedSession(backend.session_id, backend, encryption_key)
+    saved: TResponseInputItem = {"role": "user", "content": "valid encrypted history"}
+    # Use the session cipher to construct synthetic damaged stored plaintext.
+    damaged = cast(
+        TResponseInputItem,
+        {
+            "__enc__": 1,
+            "v": 1,
+            "kid": "hkdf-v1",
+            "payload": session.cipher.encrypt(plaintext).decode("ascii"),
+        },
+    )
+    try:
+        await session.add_items([saved])
+        await backend.add_items([damaged])
+        stored = await backend.get_items()
+
+        assert await session.get_items() == [saved]
+        assert await session.get_items(limit=1) == [saved]
+        assert await backend.get_items() == stored
+        assert await session.pop_item() == saved
+        assert await session.pop_item() is None
+    finally:
+        backend.close()
+
+
 async def test_encrypted_session_with_runner(
     agent: Agent, encryption_key: str, underlying_session: SQLiteSession
 ):
