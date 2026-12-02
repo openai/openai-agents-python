@@ -1,6 +1,12 @@
 # OpenAI Agents SDK
 
-Build agents in Python with the Codex harness. v1 reuses the Codex CLI's agent loop for tool calls and long-running work inside your Python process.
+Build a Python agent powered by the **Codex harness**. Give your agent an [order lookup](#run-an-agent-with-a-python-tool) so it can answer "When will order A12 arrive?" The v1 Agents SDK runs the harness inside your Python app to handle calls between the model and your function.
+
+## Why Codex?
+
+- **Open agent harness.** Explore the [open-source code](https://github.com/openai/codex) to see how Codex calls tools and manages conversation history.
+- **Battle-tested in production.** Your agent uses the [same core loop as the Codex app, CLI, and IDE extension](https://developers.openai.com/blog/codex-as-a-platform).
+- **Frontier model performance.** Codex can retain reasoning across tool calls and [compact long conversations](https://openai.com/index/unrolling-the-codex-agent-loop/) so the model can build on earlier work. In [a separate Responses API experiment](https://openai.com/index/how-two-settings-tripled-our-arc-agi-3-scores/), these techniques raised GPT-5.6 Sol's score on the public ARC-AGI-3 tasks from 13.3% to 38.3% while using one-sixth as many output tokens.
 
 <a id="install"></a>
 
@@ -83,40 +89,30 @@ The answer should report Friday as the delivery day.
 - Give an agent [access to files or commands](native/codex/README.md#choose-where-to-run-commands).
 - Continue or resume a conversation with [sessions and checkpoints](native/codex/README.md#run-and-resume-a-conversation).
 
-## Why Codex?
-
-The [Codex harness](https://developers.openai.com/blog/codex-as-a-platform) gives Python agents the same loop Codex uses for multi-step work.
-
-- **React to tool results.** Use a failing test's output to guide an edit, then rerun the test.
-- **Handle long tasks.** [Compact a growing conversation](https://openai.com/index/unrolling-the-codex-agent-loop/) before it exceeds the model's context window.
-- **Resume work.** Save a checkpoint and continue the conversation on another worker.
-
-SDK upgrades can bring improvements to that shared loop. Your app controls tools, access checks, approvals, and storage.
-
 <a id="choose-an-interface"></a>
 
 ## Choose an agent product
 
-| Product | Use it to | Runtime | Example |
+**We recommend the [Agents SDK](#installation) for most Python agents.**
+
+| Product | When to use it | Who runs the agent loop | Example |
 | --- | --- | --- | --- |
-| Agents SDK | Build your own Python agent. | Your process runs the Codex loop. | Order lookup |
-| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Configure a hosted agent. | OpenAI runs the loop and manages sessions. | Alert investigation |
-| [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | Automate Codex coding tasks. | The Python library controls a local [App Server](https://learn.chatgpt.com/docs/app-server). | Fix a failing test |
+| [Agents SDK](#installation) | Build a custom agent in Python. | Your Python process, with the Codex harness. | Look up an order and require approval before changing the delivery address. |
+| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Have OpenAI run your agent and manage its sessions. | OpenAI, even with a [self-hosted sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted). | Investigate an alert and resume the same session later. |
 
-**A failing CI job**
+To call a model directly or write your own agent loop, use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/).
 
-- With the **Agents SDK**, supply Python tools to read logs and define your own retry rules and approvals.
-- With the **Codex SDK**, ask Codex to inspect the repository, edit the code, and rerun tests.
+## Hosting and data retention
 
-To call a model directly or write your own loop, use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/).
+If your application requires **Zero Data Retention (ZDR)**, you can use the Agents SDK in two ways.
 
-- **On premises.** The SDK runs the loop on your infrastructure and sends model requests to OpenAI by default. OpenAI runs the Agents API loop even if you host its sandbox.
-- **Zero Data Retention (ZDR).** The Agents API does not support ZDR. For ZDR with the SDK, enable it for an approved organization or project and use eligible endpoints and features. Disable Classic tracing before startup for those runs.
+- **Run the Agents SDK on your own infrastructure.** To keep model requests on your network, use a compatible model endpoint you host.
+- **Use the Agents SDK with a [ZDR-eligible OpenAI endpoint](https://developers.openai.com/api/docs/guides/your-data), such as the Responses API.** With OpenAI's approval, enable ZDR for your organization or project and use eligible features.
 
-See [hosting and data retention](native/codex/README.md#hosting-and-data-retention) for the conditions and setup.
+[Review ZDR requirements and tracing settings](native/codex/README.md#zero-data-retention).
 
 ## Moving from v0
 
 - v1 imports start with `openai_agents`. There is no `agents` alias.
 - Keep existing Python workflows on `openai_agents.classic`, or use `openai_agents.realtime` for speech-to-speech applications.
-- [Copy the migration prompt](MIGRATION.md#migration-prompt) or [split mixed imports](MIGRATION.md#split-mixed-imports).
+- Follow the [migration guide](MIGRATION.md) to update imports and move one workflow at a time.

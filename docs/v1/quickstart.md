@@ -49,7 +49,7 @@ cd openai-agents-python
 python -m pip install .
 ```
 
-This compiles the Rust extension. See the [source build instructions](https://github.com/openai/openai-agents-python/blob/83398b4d1e0dc70fb09bab054282c326d7fbdecf/native/codex/README.md#build-from-source) for prerequisites and supported build steps.
+This compiles the Rust extension. See the [source build instructions](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#build-from-source) for prerequisites and supported build steps.
 
 ## 3. Check the installation
 
