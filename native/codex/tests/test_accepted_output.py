@@ -65,6 +65,56 @@ def test_provisional_text_stays_internal_and_only_settled_text_is_checked() -> N
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+@pytest.mark.parametrize(
+    ("phases", "expected"),
+    [
+        (["commentary"], None),
+        (["final_answer", "commentary"], None),
+        (["commentary", "final_answer"], "settled"),
+    ],
+    ids=["commentary-only", "trailing-commentary", "final-after-commentary"],
+)
+def test_last_assistant_message_controls_acceptance(
+    mock_model: MockModel, stream: bool, phases: list[str], expected: str | None
+) -> None:
+    mock_model.respond(
+        *(
+            {
+                "type": "message",
+                "role": "assistant",
+                "phase": phase,
+                "content": [{"type": "output_text", "text": "settled"}],
+            }
+            for phase in phases
+        )
+    )
+
+    async def run() -> None:
+        checked: list[str] = []
+
+        async def check(text: str) -> bool:
+            checked.append(text)
+            return True
+
+        agent = Agent(model="offline")
+        source = (
+            agent.stream("Answer", environment=None)
+            if stream
+            else agent.run("Answer", environment=None)
+        )
+        if expected is None:
+            with pytest.raises(OutputRejected) as exc:
+                await accept_output(source, check=check)
+            assert "settled" not in str(exc.value)
+            assert not checked
+        else:
+            assert (await accept_output(source, check=check)).text == expected
+            assert checked == [expected]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("terminal", ["missing", "late_error"])
 def test_exhaustion_and_cleanup_precede_acceptance(terminal: str) -> None:
     async def run() -> None:
