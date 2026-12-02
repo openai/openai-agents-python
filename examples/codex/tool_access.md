@@ -1,0 +1,135 @@
+# Control tool access and handle failures
+
+Use these recipes with a `v1-alpha` installation that provides the extension imports. See [Application workflows](README.md#application-workflows) for setup. The functions below accept application-owned inputs and can be copied into an application.
+
+## Dispatch to an approved A2A agent
+
+Keep the card bytes and approved RPC URL in a trusted registry. Select one registry entry using an application-approved key. Do not derive the destination from a URL supplied by the card or by a model. Supply a nonblocking credential callback. On every request, it checks the caller's current entitlement and obtains a fresh token for the approved URL.
+
+```python
+from collections.abc import Callable, Mapping
+from uuid import uuid4
+
+from openai_agents.codex.extensions.a2a import A2AClient
+
+
+def approved_client(
+    registry: Mapping[str, tuple[bytes, str]],
+    key: str,
+    entitled: Callable[[str], bool],
+    fresh_token: Callable[[str], str],
+) -> A2AClient:
+    card, url = registry[key]
+
+    def credential() -> str:
+        if not entitled(url):
+            raise PermissionError("Access revoked")
+        return fresh_token(url)
+
+    return A2AClient(card_json=card, rpc_url=url, rpc_token_provider=credential)
+
+
+async def dispatch(client: A2AClient, text: str) -> dict:
+    return await client.send_message(text, message_id=uuid4().hex)
+
+
+async def status(client: A2AClient, owned_task: dict) -> dict:
+    return await client.refresh_task(owned_task)
+```
+
+The client verifies that the card advertises the approved JSON-RPC interface. Its credential callback runs before dispatch and status requests, so revocation stops subsequent requests. Keep task references bound to the same client and authenticated owner. The peer must enforce task ownership. Handle `A2AError.reason` without logging private peer data. A timeout or transport failure can leave delivery uncertain. Reconcile using an owned task reference when available instead of blindly sending the message again.
+
+## Expose selected MCP tools
+
+Connect and clean up the MCP server in the application's owning task. Configure `max_retry_attempts=0`, a positive `max_list_pages`, and transport read limits before connecting. This helper accepts an already connected `MCPServerStdio` whose server exposes a tool named `lookup`.
+
+```python
+from collections.abc import Callable
+
+from openai_agents import Agent
+from openai_agents.classic.mcp import MCPServerStdio
+from openai_agents.codex import ApprovalRequest
+from openai_agents.codex.extensions.mcp import mcp_tools
+
+
+async def lookup_agent(
+    server: MCPServerStdio,
+    model: str,
+    entitled: Callable[[str], bool],
+) -> Agent:
+    tools = await mcp_tools(
+        server,
+        server_name="catalog",
+        allowed_tools={"lookup"},
+        max_output_chars=4096,
+        needs_approval=True,
+    )
+    lookup_name = tools[0].name
+
+    def approve(request: ApprovalRequest) -> bool:
+        return request.kind == "function_tool" and entitled(lookup_name)
+
+    return Agent(model=model, tools=tools, approval_handler=approve)
+```
+
+The allowlist uses original MCP tool names. The adapter exposes `lookup` as `mcp_7_catalog_lookup`. Use the returned tool's `name` for application policy, not a call ID. The approval handler checks current authorization for every proposed call. This example registers only one tool. With multiple tools, match each request to its approved tool before granting access.
+
+Discovery is eager and reads the server's tool metadata before applying the allowlist. Page and metadata limits also count tools hidden by a client filter. Configure the server to return only the required tools when discovery is too large. After a failed or cancelled call or a reconnect, discard the returned tools and discover them again.
+
+## Load explicit project guidance
+
+Choose trusted absolute paths for the project root, working directory, and optional user guidance. Review project files before treating their contents as instructions. The loader returns a `ProjectInstructions` snapshot containing `instructions`, `sources`, and hashes.
+
+```python
+from pathlib import Path
+
+from openai_agents import Agent
+from openai_agents.codex.extensions.project_instructions import load_project_instructions
+
+
+def project_agent(model: str, root: Path, cwd: Path, user_file: Path) -> Agent:
+    snapshot = load_project_instructions(
+        root=root,
+        cwd=cwd,
+        user_file=user_file,
+        filenames=("APP_GUIDE.md",),
+        max_bytes=32768,
+    )
+    return Agent(model=model, instructions=snapshot.instructions)
+```
+
+Place reviewed application guidance in `APP_GUIDE.md` under the selected root. The loader reads matching files from root to cwd, after the explicit user file. Imports remain disabled unless the application enables them and grants each imported file explicitly. Paths must not contain symlink components, and cwd must be under root.
+
+A workspace can independently discover `AGENTS.md` through the native engine. Passing the same file through `Agent.instructions` would duplicate it. The custom filename above avoids that duplication. The snapshot records what the loader read and does not attest to the engine's separate discovery settings.
+
+## Handle structured gateway status
+
+Use `RunRetrying` for retry observations and `RunError` for a failed turn. Both expose `http_status_code`, which can be `None`. Classify the status without parsing exception messages or logging prompts, tool arguments, or raw errors.
+
+```python
+from openai_agents.codex import RunError, RunRetrying, Session
+
+
+def category(value: RunError | RunRetrying) -> str:
+    status = value.http_status_code
+    if status in (401, 403):
+        return "authorization"
+    if status == 429:
+        return "rate_limit"
+    if status is not None and 500 <= status < 600:
+        return "gateway"
+    return "unknown"
+
+
+async def observe(session: Session, prompt: str) -> list[tuple[str, str]]:
+    observations = []
+    try:
+        async for event in session.stream(prompt):
+            if isinstance(event, RunRetrying):
+                observations.append(("retry", category(event)))
+    except RunError as error:
+        observations.append(("failure", category(error)))
+    return observations
+```
+
+A retry event reports an engine retry already in progress. It does not authorize another application request. Treat an unknown status as an uncertain outcome. If a turn can write data or invoke tools, reconcile its side effects before retrying. Limit retries to operations that can safely be repeated, and bound the number of attempts.

@@ -59,6 +59,10 @@ A new session starts without built-in shell or file tools. Pass an [environment]
 
 Import `LocalEnvironment` and `Sandbox` from `openai_agents.codex`. In all three cases, Python function tools run on your worker with your application's permissions. A sandbox for commands does not move Python functions into that sandbox.
 
+With `LocalEnvironment`, Codex uses a workspace-write permission profile that limits ordinary writes to the selected workspace and permitted temporary paths. Commands can generally read paths outside the workspace. Commands inherit a limited set of core environment variables rather than the worker's full environment.
+
+A linked Git worktree can need writes to Git metadata outside the workspace. Use a disposable repository copy or an executor configured for the required paths. Your application must enforce permissions inside Python functions and choose any additional host isolation it needs. The workspace setting alone does not guarantee containment of the worker.
+
 ### Investigate a failing test
 
 Make a disposable copy of your repository at `./repo-copy`. Prepare the test dependencies in that copy. Set `OPENAI_API_KEY` and `OPENAI_MODEL` as in the [quickstart](quickstart.md#4-run-the-tutor), then save this script as `investigate.py` outside the copy. The agent can change files in `./repo-copy` and make billable model requests.
@@ -92,7 +96,9 @@ Set `approval_handler` if your application needs to review commands or patches t
 
 By default, the SDK keeps Codex session history in memory and doesn't retain it after your Python process exits.
 
-Use `async with agent.session() as session` and call `await session.run(...)` for each message in a conversation. Codex manages the context across turns. To continue after the worker exits, pass a [session store](ref/codex/store.md) such as `SQLiteSessionStorage` when opening the session, or save `result.state` yourself.
+Use `agent.run()` for one completed turn or `agent.stream()` for live events. For follow-up turns, keep `async with agent.session() as session` open and use `session.run()` or `session.stream()`. Codex manages the context across turns.
+
+To continue after closing the session or moving to another worker, use a [session store](ref/codex/store.md) such as `SQLiteSessionStorage`, or save `result.state` and reopen with `agent.session(state=..., environment=...)`. During a running turn, `session.snapshot()` returns the previous checkpoint. Call `await session.interrupt()` to stop the turn and wait for its checkpoint before resuming.
 
 A checkpoint includes conversation history, including the histories of open child agents. It doesn't copy workspace files. Keep checkpoints private. When resuming by ID with `agent.session(storage=..., session_id=..., environment=...)`, supply the current agent's tools, approval policy, and execution environment. See the [two-turn SQLite example](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#run-and-resume-a-conversation).
 
