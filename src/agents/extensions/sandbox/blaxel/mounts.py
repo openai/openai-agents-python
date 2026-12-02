@@ -69,8 +69,8 @@ class BlaxelCloudBucketMountConfig:
 class BlaxelCloudBucketMountStrategy(MountStrategyBase):
     """Mount S3/R2/GCS buckets inside Blaxel sandboxes via FUSE tools.
 
-    GCS mounts have been relying on GCSFuse provisioned on PATH through a trusted
-    sandbox image, with applications verifying the artifact during provisioning.
+    GCS mounts have been retaining provisioned GCSFuse on PATH and installing a
+    pinned, checksum-verified package when needed on supported Linux images.
     S3/R2 mounts have been retaining automatic S3FS installation when needed.
     ``deactivate`` / ``teardown_for_snapshot`` have been unmounting via
     ``fusermount`` or ``umount``.
@@ -238,24 +238,106 @@ _APK_PACKAGE_NAMES: dict[str, str] = {
 }
 
 
-async def _install_tool(session: BaseSandboxSession, tool: str) -> None:
-    """S3FS installation has been using apk/apt-get with retries."""
-    if tool == "gcsfuse":
-        error = MountConfigError(
-            message=(
-                "gcsfuse is not installed; preinstall gcsfuse from a verified artifact "
-                "in the sandbox image"
-            ),
-            context={"tool": tool},
-        )
-        _mark_mount_error_data_safe(error)
-        raise error
+# Release digests have been coming from the upstream v4.0.0 assets page.
+# https://github.com/GoogleCloudPlatform/gcsfuse/releases/expanded_assets/v4.0.0
+_GCSFUSE_VERSION = "4.0.0"
+_GCSFUSE_SHA256_BY_ARCH = {
+    "amd64": "6745fb8d09466d7f091a60f3482fb2481de139bc3655dd11a39b628fd37e6256",
+    "arm64": "ccff1328d92c0485686cb4e500ad7fb4cd845d54692e4c7af7e28d2541b6b67e",
+}
+# Google's documented ASCII key has been limiting trust to this package repository.
+_GCSFUSE_GOOGLE_KEY_SHA256 = "3ecc63922b7795eb23fdc449ff9396f9114cb3cf186d6f5b53ad4cc3ebfbb11f"
+_GCSFUSE_CHECKSUM_MISMATCH_EXIT = 86
 
+
+def _gcsfuse_install_command(pkg_mgr: str, arch: str) -> str:
+    curl = (
+        "curl --fail --location --silent --show-error --proto '=https' "
+        + "--proto-redir '=https' --tlsv1.2"
+    )
+    archive = f"gcsfuse_{_GCSFUSE_VERSION}_{arch}.deb"
+    package = f"""archive='{archive}'
+expected_sha256='{_GCSFUSE_SHA256_BY_ARCH[arch]}'"""
+    verify_package = f"""if ! printf '%s  %s\\n' "$expected_sha256" "$tmp_dir/$archive" \
+| sha256sum --check --strict -; then
+    exit {_GCSFUSE_CHECKSUM_MISMATCH_EXIT}
+fi"""
+    if pkg_mgr == "apk":
+        url = (
+            "https://github.com/GoogleCloudPlatform/gcsfuse/releases/download/"
+            + f"v{_GCSFUSE_VERSION}/{archive}"
+        )
+        return f'''set -eu
+tmp_dir="$(mktemp -d)"
+target_tmp=""
+cleanup() {{ rm -rf "$tmp_dir"; if [ -n "$target_tmp" ]; then rm -f "$target_tmp"; fi; }}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+apk add --no-cache fuse ca-certificates curl binutils xz coreutils
+{package}
+{curl} --output "$tmp_dir/$archive" '{url}'
+{verify_package}
+ar p "$tmp_dir/$archive" data.tar.xz > "$tmp_dir/data.tar.xz"
+tar -xJOf "$tmp_dir/data.tar.xz" ./sbin/mount.gcsfuse > "$tmp_dir/mount.gcsfuse"
+install -m 0755 "$tmp_dir/mount.gcsfuse" /sbin/mount.gcsfuse
+ln -sf mount.gcsfuse /sbin/mount.fuse.gcsfuse
+target_tmp="$(mktemp /usr/bin/.gcsfuse.XXXXXX)"
+tar -xJOf "$tmp_dir/data.tar.xz" ./usr/bin/gcsfuse > "$target_tmp"
+chmod 0755 "$target_tmp"
+mv -f "$target_tmp" /usr/bin/gcsfuse
+target_tmp=""'''
+
+    return rf"""set -eu
+tmp_dir="$(mktemp -d /tmp/gcsfuse.XXXXXXXXXX)"
+trap 'rm -rf "$tmp_dir"' EXIT
+trap 'exit 1' HUP INT TERM
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl coreutils
+{curl} --output "$tmp_dir/google.asc" 'https://packages.cloud.google.com/apt/doc/apt-key.gpg'
+if ! printf '{_GCSFUSE_GOOGLE_KEY_SHA256}  %s\n' "$tmp_dir/google.asc" |
+    sha256sum --check --strict -; then
+    exit {_GCSFUSE_CHECKSUM_MISMATCH_EXIT}
+fi
+codename="$(. /etc/os-release; printf '%s' "$VERSION_CODENAME")"
+install -m 0644 "$tmp_dir/google.asc" /usr/share/keyrings/gcsfuse.asc
+printf 'deb [signed-by=/usr/share/keyrings/gcsfuse.asc] %s gcsfuse-%s main\n' \
+    'https://packages.cloud.google.com/apt' "$codename" > /etc/apt/sources.list.d/gcsfuse.list
+apt-get update -qq
+chmod 0711 "$tmp_dir"
+install_gcsfuse() {{
+    DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::archives="$tmp_dir" \
+        install -y -qq --no-remove --reinstall "$1" gcsfuse={_GCSFUSE_VERSION}
+}}
+install_gcsfuse --download-only
+{package}
+{verify_package}
+install_gcsfuse --no-download"""
+
+
+async def _install_tool(session: BaseSandboxSession, tool: str) -> None:
+    """FUSE installation has been using verified packages with retries."""
     # Detect package manager.
     detect = await _exec(session, "which apk >/dev/null 2>&1 && echo apk || echo apt")
     pkg_mgr = "apk" if b"apk" in detect.stdout else "apt"
 
-    if pkg_mgr == "apk":
+    if tool == "gcsfuse":
+        machine_result = await _exec(session, "uname -m")
+        machine = machine_result.stdout.decode("utf-8", errors="replace").strip()
+        arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(
+            machine
+        )
+        if machine_result.exit_code != 0 or arch is None:
+            error = MountConfigError(
+                message=(
+                    "gcsfuse installation requires amd64 or arm64; preinstall gcsfuse "
+                    "from a verified artifact in the sandbox image"
+                ),
+                context={"tool": "gcsfuse"},
+            )
+            _mark_mount_error_data_safe(error)
+            raise error
+        install_cmd = _gcsfuse_install_command(pkg_mgr, arch)
+    elif pkg_mgr == "apk":
         pkg = _APK_PACKAGE_NAMES.get(tool, tool)
         install_cmd = f"apk add --no-cache {shlex.quote(pkg)}"
     else:
@@ -268,6 +350,13 @@ async def _install_tool(session: BaseSandboxSession, tool: str) -> None:
         result = await _exec(session, install_cmd, timeout=180)
         if result.exit_code == 0:
             return
+        if tool == "gcsfuse" and result.exit_code == _GCSFUSE_CHECKSUM_MISMATCH_EXIT:
+            error = MountConfigError(
+                message="gcsfuse installation checksum verification failed",
+                context={"tool": "gcsfuse"},
+            )
+            _mark_mount_error_data_safe(error)
+            raise error
     raise MountConfigError(
         message=f"failed to install {tool} after {_INSTALL_RETRIES} attempts",
         context={"tool": tool, "exit_code": result.exit_code},
