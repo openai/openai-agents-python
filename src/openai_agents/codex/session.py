@@ -39,7 +39,16 @@ class _Turn:
             return
         self.advance.set()
         self.control.interrupt()
-        failure = await asyncio.shield(self.reader)
+        cancelled = False
+        while not self.reader.done():
+            try:
+                await asyncio.shield(self.reader)
+            except asyncio.CancelledError:
+                # Repeated cancellation must not abandon callback or snapshot cleanup.
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+        failure = self.reader.result()
         if failure is not None:
             raise failure
 
@@ -173,7 +182,14 @@ class Session:
         return deepcopy(self._state)
 
     async def run(self, input: str | None = None, *, text: str | None = None) -> RunResult:
-        """Run one turn on this conversation."""
+        """Run one turn on this conversation.
+
+        Use ``asyncio.wait_for(session.run(...), timeout=...)`` for a local deadline.
+        Cancellation interrupts this turn and waits for callback and snapshot cleanup
+        before propagating, leaving the session usable after a successful interruption.
+        Cleanup can exceed the deadline; callbacks must cooperate with cancellation.
+        No successor turn is started automatically.
+        """
         text = _turn_input(input, text)
         return await _drain(self.stream(text))
 

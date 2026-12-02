@@ -1,0 +1,197 @@
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from openai_agents.codex import Agent, EngineError, RunError, RunRetrying, function_tool
+from openai_agents.codex.events import _parse_event
+
+from . import mock_responses as harness
+from .mock_responses import MockModel
+
+
+@pytest.mark.parametrize("status", [None, 503])
+def test_retry_event_preserves_structured_status(status: int | None) -> None:
+    event = _parse_event(
+        "turn/retrying",
+        {
+            "message": "Reconnecting",
+            "codex_error_info": {
+                "response_stream_disconnected": {"http_status_code": status},
+            },
+            "additional_details": "Synthetic stream failure",
+        },
+    )
+    assert isinstance(event, RunRetrying)
+    assert event.code == "response_stream_disconnected"
+    assert event.details == {"http_status_code": status}
+    assert event.http_status_code == status
+    assert event.additional_details == "Synthetic stream failure"
+
+
+@pytest.mark.parametrize("status", [401, 429, 503, None], ids=["401", "429", "503", "dropped"])
+def test_managed_session_gateway_status(tmp_path: Path, status: int | None) -> None:
+    # The HTTP fake exercises the stock bridge without replacing its transport or retry loop.
+    base_handler = harness._handler
+
+    def handler(model: MockModel) -> Any:
+        # The fixture supplies its HTTP handler class dynamically.
+        class Handler(base_handler(model)):  # type: ignore[misc]
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                model.requests.append(json.loads(self.rfile.read(length)))
+                body = json.dumps(
+                    {
+                        "error": {
+                            "code": "runtime_instance_revoked"
+                            if status == 401
+                            else "gateway_error",
+                            "message": "Synthetic gateway failure",
+                        },
+                    }
+                ).encode()
+                if status is None:
+                    body = (
+                        b'event: response.created\ndata: {"type":"response.created",'
+                        b'"response":{"id":"resp_dropped"}}\n\n'
+                    )
+                self.send_response(status if status is not None else 200)
+                self.send_header(
+                    "Content-Type",
+                    "application/json" if status is not None else "text/event-stream",
+                )
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.send_header("x-request-id", "req_synthetic")
+                self.end_headers()
+                self.wfile.write(body)
+
+        return Handler
+
+    async def run(model: MockModel) -> None:
+        async with Agent(model="offline-test").session() as session:
+            before = session.snapshot()
+            retries: list[RunRetrying] = []
+            with pytest.raises(RunError) as raised:
+                async for event in session.stream("Hello"):
+                    if isinstance(event, RunRetrying):
+                        retries.append(event)
+            error = raised.value
+            if status is None:
+                assert error.code == "other"
+                assert error.details == {}
+            else:
+                assert error.code in ("http_connection_failed", "response_too_many_failed_attempts")
+                assert error.details == {"http_status_code": status}
+            assert error.http_status_code == status
+            assert error.turn_id
+            assert error.new_items
+            assert error.usage.turn is None
+            assert error.state is None
+            assert "request_id" not in error.details
+            assert session.snapshot() == before
+            if status == 401:
+                assert not retries
+            if status is None:
+                assert retries
+                assert all(retry.http_status_code is None for retry in retries)
+                assert all(retry.details == {"http_status_code": None} for retry in retries)
+            with pytest.raises(EngineError, match="closed"):
+                await session.run("Do not retry")
+        assert model.requests
+
+    with patch.object(harness, "_handler", handler), harness.mock_responses(tmp_path) as model:
+        asyncio.run(run(model))
+
+
+def test_failed_response_preserves_completed_usage_and_original_error(
+    mock_model: MockModel,
+) -> None:
+    calls: list[str] = []
+
+    @function_tool
+    def record(value: str) -> str:
+        calls.append(value)
+        return value
+
+    mock_model.call("record", {"value": "once"})
+    mock_model.events(
+        {
+            "type": "response.failed",
+            "response": {
+                "id": "resp_failed",
+                "error": {"code": "invalid_prompt", "message": "Synthetic refusal"},
+            },
+        }
+    )
+
+    async def run() -> None:
+        async with Agent(model="offline-test", tools=[record]).session() as session:
+            with pytest.raises(RunError) as raised:
+                await session.run("Record once")
+            error = raised.value
+            assert error.code == "invalid_prompt"
+            assert str(error) == "Synthetic refusal"
+            assert error.details == {}
+            assert error.http_status_code is None
+            assert error.turn_id
+            assert len(error.usage.responses) == 1
+            assert error.usage.responses[0].response_id == "resp_1"
+            assert error.usage.turn is not None
+            assert error.usage.turn.total_tokens == 2
+            assert error.usage.thread is None
+            assert error.state is None
+            assert session.snapshot() is None
+
+    asyncio.run(run())
+    assert calls == ["once"]
+    assert len(mock_model.requests) == 2
+
+
+def test_requested_interruption_supplies_state_and_preserves_live_session(
+    mock_model: MockModel,
+) -> None:
+    mock_model.call("wait", {})
+    mock_model.reply("Continued")
+
+    async def run() -> None:
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        @function_tool
+        async def wait() -> str:
+            started.set()
+            try:
+                await asyncio.Future[None]()
+            finally:
+                cancelled.set()
+            return "Done"
+
+        async with Agent(model="offline-test", tools=[wait]).session() as session:
+            pending = asyncio.create_task(session.run("Wait"))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=10)
+                await asyncio.wait_for(session.interrupt(), timeout=10)
+                with pytest.raises(RunError) as raised:
+                    await pending
+                error = raised.value
+                assert error.code == "turn_aborted"
+                assert error.http_status_code is None
+                assert error.state is not None
+                assert error.state == session.snapshot()
+                assert error.turn_id
+                assert error.usage.turn is not None
+                assert error.usage.turn.total_tokens == 2
+                assert cancelled.is_set()
+                result = await session.run("Continue")
+                assert result.final_output == "Continued"
+                assert result.state.thread_id == error.state.thread_id
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+    asyncio.run(run())
