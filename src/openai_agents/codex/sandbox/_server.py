@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import os
 import re
+import shutil
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from importlib import import_module
@@ -18,7 +19,22 @@ def digest(token: str) -> str:
 
 def server_command(listen: str, token_digest: str) -> list[str]:
     args = server_args(listen, token_digest)
-    executable = import_module("codex_cli_bin").bundled_codex_path()
+    try:
+        executable = import_module("codex_cli_bin").bundled_codex_path()
+    except ModuleNotFoundError as error:
+        if error.name != "codex_cli_bin":
+            raise
+        directories = [entry for entry in os.get_exec_path() if Path(entry).is_absolute()]
+        executable = None
+        name = "codex.exe" if os.name == "nt" else "codex"
+        for directory in directories:
+            executable = shutil.which(str(Path(directory) / name))
+            if executable is not None:
+                break
+        if executable is None:
+            raise FileNotFoundError(
+                "Install openai-codex-cli-bin or put codex in an absolute PATH directory"
+            ) from None
     return [str(executable), *args]
 
 
