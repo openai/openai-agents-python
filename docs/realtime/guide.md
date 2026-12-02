@@ -251,11 +251,15 @@ Usage is reported only when the model provider includes it in the completed resp
 
 ### Interruptions and playback tracking
 
-When the user interrupts the assistant, the session emits `audio_interrupted` and updates history so the server-side conversation stays aligned with what the user actually heard.
+With the built-in OpenAI Realtime transports, `await session.interrupt()` requests cancellation of the active model response, including a text-only response. If your app buffers audio, stop local playback when the session emits `audio_interrupted`.
 
 In low-latency local playback, the default playback tracker is often enough. In remote or delayed playback scenarios, especially telephony, use [`RealtimePlaybackTracker`][agents.realtime.model.RealtimePlaybackTracker] so the interrupted response is truncated at the actual playback position rather than assuming all generated audio has already been heard.
 
 The Twilio example in [`examples/realtime/twilio/twilio_handler.py`](https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio/twilio_handler.py) shows this pattern.
+
+Interrupting a response does not cancel a running function tool or undo its effects. With `async_tool_calls=True` (the default), the session runs the tool in the background. The model can reply to a follow-up message before the SDK sends the tool result. The SDK does not send a placeholder result while the tool runs. With `async_tool_calls=False`, the session waits for the tool while handling the function call, which can delay the reply.
+
+For example, give each refund an ID that your app can look up with the payment service. If the user asks to stop a refund, acknowledge the stop request right away. Check the refund by ID before reporting the outcome or retrying. Even if the service has no record yet, the tool can still submit the refund. While the outcome is unknown, tell the user you're checking and don't retry.
 
 ## Tools, approvals, handoffs, and guardrails
 
