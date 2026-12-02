@@ -17,6 +17,7 @@ import pytest
 from pydantic import ConfigDict, ValidationError, field_serializer, field_validator
 
 from agents.sandbox import Manifest, SandboxPathGrant
+from agents.sandbox.entries import BaseEntry, Dir, LocalDir, LocalFile
 from agents.sandbox.manifest import EnvEntry, Environment, EnvValue, StrEnvValue
 from agents.sandbox.session import (
     BaseSandboxClient,
@@ -602,3 +603,67 @@ class TestSandboxSessionStateRoundTrip:
 
         assert client.resume_state is rebound
         assert rebound.manifest.extra_path_grants == trusted_manifest.extra_path_grants
+
+
+@pytest.mark.parametrize("entry", [LocalFile(src="fixture.txt"), LocalDir(src="fixtures")])
+@pytest.mark.parametrize("decode", ["parse", "json", "client"])
+def test_saved_local_sources_require_current_authorization(entry: BaseEntry, decode: str) -> None:
+    manifest = Manifest(entries={"nested": Dir(children={"input": entry})})
+    state = _SimpleSessionState(manifest=manifest, snapshot=NoopSnapshot(id="resume"))
+    payload = state.model_dump(mode="json")
+    if decode == "parse":
+        restored = SandboxSessionState.parse(payload)
+    elif decode == "json":
+        restored = _SimpleSessionState.model_validate_json(json.dumps(payload))
+    else:
+        restored = _RoundTripClient().deserialize_session_state(payload)
+
+    with pytest.raises(ValueError, match="local sources"):
+        restored.assert_path_grants_rebound()
+    with pytest.raises(ValueError, match="current trusted manifest"):
+        restored.rebind_persisted_local_sources(Manifest())
+
+    current_grant = SandboxPathGrant(path="/workspace/shared", read_only=True)
+    trusted = manifest.model_copy(update={"extra_path_grants": (current_grant,)})
+    rebound = restored.rebind_persisted_local_sources(trusted)
+    rebound.assert_path_grants_rebound()
+    assert rebound.manifest.entries == manifest.entries
+    assert rebound.manifest.extra_path_grants == (current_grant,)
+    assert restored.local_sources_require_rebind
+    assert not rebound.local_sources_require_rebind
+
+
+def test_saved_local_source_rebinding_uses_current_grants_and_exact_entry() -> None:
+    source = LocalFile(src="fixture.txt", ephemeral=True)
+    saved = _SimpleSessionState(
+        manifest=Manifest(
+            entries={"input": source},
+            extra_path_grants=(SandboxPathGrant(path="/saved/shared"),),
+        ),
+        snapshot=NoopSnapshot(id="resume"),
+    )
+    restored = SandboxSessionState.parse(saved.model_dump(mode="json"))
+    with pytest.raises(ValueError, match="matching entries"):
+        restored.rebind_persisted_local_sources(
+            Manifest(entries={"input": LocalFile(src="other-fixture.txt", ephemeral=True)})
+        )
+    rebound = restored.rebind_persisted_local_sources(Manifest(entries={"input": source}))
+    assert rebound.manifest.extra_path_grants == ()
+    reparsed = SandboxSessionState.parse(rebound.model_dump(mode="json"))
+    with pytest.raises(ValueError, match="local sources"):
+        reparsed.assert_path_grants_rebound()
+
+
+def test_empty_local_directory_and_live_typed_sources_keep_existing_behavior() -> None:
+    for manifest in (
+        Manifest(entries={"empty": LocalDir()}),
+        Manifest(entries={"input": LocalFile(src="fixture.txt")}),
+    ):
+        state = _SimpleSessionState(manifest=manifest, snapshot=NoopSnapshot(id="resume"))
+        state.assert_path_grants_rebound()
+    restored = SandboxSessionState.parse(
+        _SimpleSessionState(
+            manifest=Manifest(entries={"empty": LocalDir()}), snapshot=NoopSnapshot(id="resume")
+        ).model_dump(mode="json")
+    )
+    restored.assert_path_grants_rebound()

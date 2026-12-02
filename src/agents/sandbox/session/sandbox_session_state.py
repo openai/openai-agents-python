@@ -20,6 +20,7 @@ from typing_extensions import Self
 from .._mount_security import (
     redact_mount_error_data_sync,
 )
+from ..entries import LocalDir, LocalFile
 from ..manifest import Manifest
 from ..snapshot import SnapshotBase
 
@@ -42,6 +43,35 @@ class SandboxSessionState(BaseModel):
     _path_grants_require_rebind: tuple[str, ...] = PrivateAttr(default=())
     _mount_authority_redacted: bool = PrivateAttr(default=False)
     _mount_authority_rebound: bool = PrivateAttr(default=False)
+    _local_sources_require_rebind: bool = PrivateAttr(default=False)
+
+    @property
+    def local_sources_require_rebind(self) -> bool:
+        return self._local_sources_require_rebind
+
+    def rebind_persisted_local_sources(
+        self, trusted_manifest: Manifest | None
+    ) -> SandboxSessionState:
+        """Authorize saved local sources using current application configuration."""
+        if not self.local_sources_require_rebind:
+            return self
+        trusted_entries = dict(trusted_manifest.iter_entries()) if trusted_manifest else {}
+        for path, entry in self.manifest.iter_entries():
+            if isinstance(entry, LocalFile) or (
+                isinstance(entry, LocalDir) and entry.src is not None
+            ):
+                if entry != trusted_entries.get(path):
+                    raise ValueError(
+                        "Sandbox session state local sources require matching entries in a "
+                        "current trusted manifest before resume"
+                    )
+        assert trusted_manifest is not None
+        rebound_manifest = self.manifest.model_copy(
+            update={"extra_path_grants": trusted_manifest.extra_path_grants},
+        )
+        rebound = self.model_copy(update={"manifest": rebound_manifest})
+        rebound._local_sources_require_rebind = False
+        return rebound
 
     @property
     def path_grants_require_rebind(self) -> tuple[str, ...]:
@@ -329,6 +359,12 @@ class SandboxSessionState(BaseModel):
     def assert_path_grants_rebound(self) -> None:
         from .._mount_security import validate_manifest_mount_credential_boundaries
 
+        if self.local_sources_require_rebind:
+            raise ValueError(
+                "Sandbox session state local sources must be authorized by a current trusted "
+                "manifest before resume; resume through Runner with SandboxRunConfig.manifest"
+            )
+
         validate_manifest_mount_credential_boundaries(
             self.manifest,
             provider_backend_id=self.type,
@@ -456,6 +492,12 @@ class SandboxSessionState(BaseModel):
             _raise_data_redacted_error(safe_error)
 
         assert state is not None
+        if isinstance(value, Mapping) and not isinstance(value.get("manifest"), Manifest):
+            state._local_sources_require_rebind = any(
+                isinstance(entry, LocalFile)
+                or (isinstance(entry, LocalDir) and entry.src is not None)
+                for _, entry in state.manifest.iter_entries()
+            )
         if marker:
             state._mount_authority_redacted = True
         return state

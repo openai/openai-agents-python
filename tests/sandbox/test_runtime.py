@@ -55,6 +55,7 @@ from agents.sandbox.capabilities import (
     Filesystem,
     Memory,
     Shell,
+    Skills,
     StaticCompactionPolicy,
 )
 from agents.sandbox.capabilities.tools import (
@@ -67,6 +68,8 @@ from agents.sandbox.entries import (
     DockerVolumeMountStrategy,
     File,
     InContainerMountStrategy,
+    LocalDir,
+    LocalFile,
     MountpointMountPattern,
     RcloneMountPattern,
     S3Mount,
@@ -7561,3 +7564,93 @@ async def test_provider_defaults_are_resolved_before_sandbox_capability_settings
     )
     assert agent.model_settings is original_settings
     assert agent.model_settings.extra_args is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authorized", [False, True])
+async def test_session_manager_authorizes_saved_local_sources_before_resume(
+    authorized: bool,
+) -> None:
+    manifest = Manifest(entries={"input": LocalFile(src="fixture.txt")})
+    client = _FakeClient(_FakeSession(Manifest()))
+    agent = SandboxAgent(
+        name="worker",
+        model=ScriptedModel(),
+        default_manifest=manifest if authorized else Manifest(),
+    )
+    restored = client.deserialize_session_state(
+        TestSessionState(manifest=manifest, snapshot=NoopSnapshot(id="resume")).model_dump(
+            mode="json"
+        )
+    )
+    manager = SandboxRuntimeSessionManager(
+        starting_agent=agent,
+        sandbox_config=SandboxRunConfig(client=client, session_state=restored),
+        run_state=None,
+    )
+    manager.acquire_agent(agent)
+    try:
+        if not authorized:
+            with pytest.raises(ValueError, match="current trusted manifest"):
+                await manager.ensure_session(agent=agent, capabilities=[], is_resumed_state=True)
+            assert client.resume_state is None
+        else:
+            await manager.ensure_session(agent=agent, capabilities=[], is_resumed_state=True)
+            assert client.resume_state is not None
+            client.resume_state.assert_path_grants_rebound()
+            assert client.resume_state.manifest.entries == manifest.entries
+    finally:
+        await manager.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authorized", [False, True])
+async def test_session_manager_resumes_capability_sources_without_explicit_manifest(
+    authorized: bool,
+) -> None:
+    capability = Skills(from_=LocalDir(src="fixtures"))
+    agent = SandboxAgent(name="worker", model=ScriptedModel(), run_as="worker")
+    original_client = _FakeClient(_FakeSession(Manifest()))
+    original_manager = SandboxRuntimeSessionManager(
+        starting_agent=agent,
+        sandbox_config=SandboxRunConfig(client=original_client, options={"image": "sandbox"}),
+        run_state=None,
+    )
+    original_manager.acquire_agent(agent)
+    try:
+        session = await original_manager.ensure_session(
+            agent=agent, capabilities=[capability], is_resumed_state=False
+        )
+        payload = original_client.serialize_session_state(session.state)
+    finally:
+        await original_manager.cleanup()
+
+    current_grant = SandboxPathGrant(path="/workspace/shared", read_only=True)
+    capabilities: list[Capability] = [_ManifestPathGrantsCapability((current_grant,))]
+    if authorized:
+        capabilities.insert(0, capability)
+    client = _FakeClient(_FakeSession(Manifest()))
+    manager = SandboxRuntimeSessionManager(
+        starting_agent=agent,
+        sandbox_config=SandboxRunConfig(
+            client=client, session_state=client.deserialize_session_state(payload)
+        ),
+        run_state=None,
+    )
+    manager.acquire_agent(agent)
+    try:
+        if not authorized:
+            with pytest.raises(ValueError, match="current trusted manifest"):
+                await manager.ensure_session(
+                    agent=agent, capabilities=capabilities, is_resumed_state=True
+                )
+            assert client.resume_state is None
+        else:
+            resumed = await manager.ensure_session(
+                agent=agent, capabilities=capabilities, is_resumed_state=True
+            )
+            assert resumed.state.manifest.entries[".agents"] == capability.from_
+            assert resumed.state.manifest.extra_path_grants == (current_grant,)
+            resumed.state.assert_path_grants_rebound()
+    finally:
+        await manager.cleanup()

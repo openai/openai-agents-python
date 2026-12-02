@@ -825,6 +825,13 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         trusted_manifest: Manifest | None,
         provider_backend_id: str,
     ) -> SandboxSessionState:
+        if session_state.local_sources_require_rebind:
+            processed_trusted_manifest = cls._process_manifest(
+                capabilities,
+                trusted_manifest if trusted_manifest is not None else Manifest(),
+                run_as_user=cls._agent_run_as_user(agent),
+            )
+            session_state = session_state.rebind_persisted_local_sources(processed_trusted_manifest)
         resume_manifest = session_state.manifest
         if session_state.path_grants_require_rebind and trusted_manifest is not None:
             resume_manifest = resume_manifest.model_copy(
