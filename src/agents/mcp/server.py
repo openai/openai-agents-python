@@ -207,19 +207,8 @@ def _transport_error_urls_are_safe(
     return all(get_mcp_server_log_name(url) == url for url in request_urls)
 
 
-def _transport_error_diagnostic(error: BaseException) -> str:
-    """Return fixed transport diagnostics without request or response details."""
-    if is_http_status_error(error):
-        return f"HTTP error {http_status_code(error)}"
-    if is_http_connect_error(error):
-        return "Connection lost. The server may have disconnected."
-    if is_http_timeout_error(error):
-        return "Connection timeout."
-    return "Request failed."
-
-
 def _safe_transport_cause(http_error: Exception) -> Exception | None:
-    """Detach a transport exception only when its released catch category can be retained."""
+    """Keep an unchained transport exception only when its HTTPX URLs are credential-safe."""
     if not _is_http_transport_error(http_error):
         return http_error
 
@@ -232,7 +221,7 @@ def _safe_transport_cause(http_error: Exception) -> Exception | None:
     if BaseException.__getattribute__(http_error, "__dict__").get("__notes__"):
         return None
 
-    return cast(Exception, _credential_safe_exception_leaf(http_error))
+    return http_error
 
 
 def _first_unsafe_transport_error(http_errors: list[Exception]) -> Exception | None:
@@ -278,22 +267,22 @@ def _credential_safe_exception_leaf(error: BaseException) -> BaseException:
         return SystemExit()
     if isinstance(error, GeneratorExit):
         return GeneratorExit()
-    if is_http_status_error(error):
-        # Standard HTTPX response constructors create an empty response with only the status.
-        response = type(cast(Any, error).response)(http_status_code(error))
-        return cast(Callable[..., BaseException], type(error))(
-            _transport_error_diagnostic(error), request=None, response=response
-        )
-    if is_http_request_error(error):
-        return type(error)(_transport_error_diagnostic(error))
     if isinstance(error, Exception):
         return RuntimeError(_SAFE_EXCEPTION_MESSAGE)
     return BaseException(_SAFE_EXCEPTION_MESSAGE)
 
 
 def _log_transport_warning(message: str, http_error: Exception) -> None:
-    """Log fixed transport diagnostics without retaining exception objects."""
-    logger.warning("%s: %s", message, _transport_error_diagnostic(http_error), stacklevel=3)
+    """Transport warnings have been retaining only fixed failure diagnostics."""
+    if is_http_status_error(http_error):
+        diagnostic = f"HTTP error {http_status_code(http_error)}"
+    elif is_http_connect_error(http_error):
+        diagnostic = "Connection lost. The server may have disconnected."
+    elif is_http_timeout_error(http_error):
+        diagnostic = "Connection timeout."
+    else:
+        diagnostic = "Request failed."
+    logger.warning("%s: %s", message, diagnostic, stacklevel=3)
 
 
 def _get_cleanup_transport_error_message(http_error: Exception) -> str:
@@ -1218,7 +1207,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         return UserError(error_message)
 
     @staticmethod
-    def _raise_mapped_transport_error(error: BaseException, cause: Exception | None) -> NoReturn:
+    def _raise_mapped_transport_error(error: UserError, cause: Exception | None) -> NoReturn:
         """Raise a mapped transport error without retaining unsafe URL data."""
         try:
             raise error from cause
@@ -1250,7 +1239,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         func: Callable[[], Awaitable[T]],
     ) -> T:
         """Run an MCP request without retaining credential-bearing HTTP errors."""
-        transport_error: BaseException | None = None
+        transport_error: UserError | None = None
         base_error_group: BaseExceptionGroup | None = None
         try:
             return await func()
@@ -1386,7 +1375,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         """Connect to the server."""
         read_timeout = _client_session_read_timeout(self.client_session_timeout_seconds)
         connection_succeeded = False
-        connection_error: BaseException | None = None
+        connection_error: UserError | None = None
         connection_cause: Exception | None = None
         connection_exception: BaseException | None = None
         cleanup_failure: BaseException | None = None
@@ -1429,11 +1418,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                         or is_http_timeout_error(http_error)
                     )
                     if connection_cause is not None and not maps_safe_error:
-                        connection_error = (
-                            _credential_safe_exception_group(e)
-                            if isinstance(e, BaseExceptionGroup)
-                            else _credential_safe_exception_leaf(e)
-                        )
+                        connection_exception = e
                         connection_cause = None
                     else:
                         connection_error = self._user_error_for_http_error(http_error)
@@ -1495,7 +1480,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         session = self.session
         assert session is not None
 
-        transport_error: BaseException | None = None
+        transport_error: UserError | None = None
         transport_cause: Exception | None = None
         try:
             tools: list[MCPTool]
@@ -1589,9 +1574,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         except mcp_compat.HTTP_REQUEST_ERROR_TYPES as e:
             transport_cause = _safe_transport_cause(e)
             if transport_cause is not None and not is_http_connect_error(e):
-                transport_error = transport_cause
-                transport_cause = None
-            elif is_http_connect_error(e):
+                raise
+            if is_http_connect_error(e):
                 transport_error = UserError(
                     f"Failed to list tools from MCP server '{self._error_name}': Connection lost. "
                     f"The server may have disconnected."
@@ -1605,13 +1589,6 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 transport_error = UserError(
                     f"Failed to list tools from MCP server '{self._error_name}': Request failed."
                 )
-
-        except BaseExceptionGroup as error_group:
-            http_errors = self._extract_http_errors_from_exception(error_group)
-            if not http_errors:
-                raise
-            transport_error = _credential_safe_exception_group(error_group)
-            http_errors.clear()
 
         assert transport_error is not None
         self._raise_mapped_transport_error(transport_error, transport_cause)
@@ -1628,7 +1605,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         session = self.session
         assert session is not None
 
-        transport_error: BaseException | None = None
+        transport_error: UserError | None = None
         transport_cause: Exception | None = None
         try:
             self._validate_required_parameters(tool_name=tool_name, arguments=arguments)
@@ -1653,9 +1630,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         except mcp_compat.HTTP_REQUEST_ERROR_TYPES as e:
             transport_cause = _safe_transport_cause(e)
             if transport_cause is not None and not is_http_connect_error(e):
-                transport_error = transport_cause
-                transport_cause = None
-            elif is_http_connect_error(e):
+                raise
+            if is_http_connect_error(e):
                 transport_error = UserError(
                     f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
                     "Connection lost. The server may have disconnected."
@@ -1670,13 +1646,6 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                     f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
                     "Request failed."
                 )
-
-        except BaseExceptionGroup as error_group:
-            http_errors = self._extract_http_errors_from_exception(error_group)
-            if not http_errors:
-                raise
-            transport_error = _credential_safe_exception_group(error_group)
-            http_errors.clear()
 
         assert transport_error is not None
         self._raise_mapped_transport_error(transport_error, transport_cause)
@@ -2589,7 +2558,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         if not self.session:
             raise UserError("Server not initialized. Make sure you call `connect()` first.")
 
-        transport_error: BaseException | None = None
+        transport_error: UserError | None = None
         transport_cause: Exception | None = None
         try:
             self._validate_required_parameters(tool_name=tool_name, arguments=arguments)
@@ -2642,9 +2611,8 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         except mcp_compat.HTTP_REQUEST_ERROR_TYPES as e:
             transport_cause = _safe_transport_cause(e)
             if transport_cause is not None and not is_http_connect_error(e):
-                transport_error = transport_cause
-                transport_cause = None
-            elif is_http_connect_error(e):
+                raise
+            if is_http_connect_error(e):
                 transport_error = UserError(
                     f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
                     "Connection lost. The server may have disconnected."
@@ -2685,18 +2653,17 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                 )
             elif is_http_request_error(http_error):
                 if transport_cause is not None:
-                    transport_error = _credential_safe_exception_group(e)
-                    transport_cause = None
-                else:
-                    transport_error = UserError(
-                        f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                        "Request failed."
-                    )
+                    raise
+                transport_error = UserError(
+                    f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
+                    "Request failed."
+                )
             else:
                 raise
-            http_errors.clear()
-            del http_error
-            del unsafe_http_error
+            if transport_cause is None:
+                http_errors.clear()
+                del http_error
+                del unsafe_http_error
 
         assert transport_error is not None
         self._raise_mapped_transport_error(transport_error, transport_cause)

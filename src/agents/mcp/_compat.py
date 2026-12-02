@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from functools import cache
-from http import HTTPStatus
 from importlib import import_module
 from importlib.metadata import version
 from typing import Any, cast
@@ -189,7 +188,4 @@ def http_status_code(error: BaseException) -> int:
 
 
 def http_reason_phrase(error: BaseException) -> str:
-    try:
-        return HTTPStatus(http_status_code(error)).phrase
-    except ValueError:
-        return ""
+    return cast(str, cast(Any, error).response.reason_phrase)

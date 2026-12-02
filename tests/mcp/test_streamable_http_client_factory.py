@@ -325,16 +325,20 @@ async def test_initialized_notification_transport_exception_returns_synthetic_su
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("redacted", [True, False])
+@pytest.mark.parametrize("plain_url", [True, False])
 @pytest.mark.parametrize("failure_kind", ["status", "connect", "timeout", "request"])
 async def test_initialized_notification_transport_exception_hides_url_credentials_in_log(
     monkeypatch,
     caplog,
     redacted: bool,
     failure_kind: str,
+    plain_url: bool,
 ):
     url = (
         "https://MCP_FAKE_USERNAME:s3cr3t_pw@example.test/mcp?api_key=SECRET_QS_KEY#SECRET_FRAGMENT"
     )
+    if plain_url:
+        url = "https://example.test/mcp"
     secrets = (
         "MCP_FAKE_USERNAME",
         "s3cr3t_pw",
