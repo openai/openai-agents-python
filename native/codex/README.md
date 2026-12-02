@@ -263,17 +263,17 @@ Set `subagents=True` on the agent to enable Codex collaboration tools. Children 
 
 ### Run the loop on your infrastructure
 
-The Agents SDK runs the Codex loop inside your Python worker, including when that worker runs on premises. Model requests still go to the configured model provider. Python function tools run on the worker with your application's permissions. A workspace or sandbox selects where shell commands and file operations run. The loop and Python tools remain on the worker.
+The Agents SDK runs the Codex loop inside your Python worker, including when that worker runs on premises. Model requests, including prompts and tool results, still go to the configured model provider. The default is the OpenAI Responses API. Python function tools run on the worker with your application's permissions. A workspace or sandbox selects where shell commands and file operations run. The loop and Python tools remain on the worker.
 
 With the hosted [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview), OpenAI runs the loop and manages session state. With a [self-hosted sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted), your executor runs commands on your infrastructure while OpenAI continues to run the loop.
 
 ### Zero Data Retention
 
-Zero Data Retention (ZDR) is a separate OpenAI data control. It requires an approved organization or project with ZDR enabled and [eligible endpoints and features](https://developers.openai.com/api/docs/guides/your-data). The Agents API does not support ZDR. Check the current eligibility rules for every endpoint and feature your application uses.
+Zero Data Retention (ZDR) is a separate OpenAI data control. To use it with the Responses API, get OpenAI's approval and enable ZDR for your organization or project. Check [endpoint and feature eligibility](https://developers.openai.com/api/docs/guides/your-data) even when hosting the loop on premises.
 
-OpenAI's ZDR controls apply to eligible OpenAI API requests. Your application remains responsible for checkpoints, logs, tool data, and other locally stored state. Apply your own access and retention controls to that state.
+To keep the Codex runtime's in-memory session history after the worker exits, [save a checkpoint or use a session store](#run-and-resume-a-conversation). Apply your own access and retention rules to saved history, logs, traces, and tool data.
 
-For Classic runs, set `OPENAI_AGENTS_DISABLE_TRACING=1` before application startup and do not re-enable tracing in code. See the [v0 tracing guide](https://openai.github.io/openai-agents-python/tracing/). Codex telemetry uses separate configuration.
+For Classic runs, set `OPENAI_AGENTS_DISABLE_TRACING=1` before application startup and do not re-enable tracing in code. See the [v0 tracing guide](https://openai.github.io/openai-agents-python/tracing/). Configure Codex telemetry separately, including any OpenTelemetry exporters in your application.
 
 ## Build from source
 

@@ -34,12 +34,7 @@ Here are the main features of the SDK:
 
 ## Choose an agent product
 
-Use the [Agents SDK](quickstart.md) to build your own agent. Use the [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) to run Codex from your app.
-
-For example, suppose a CI job fails.
-
-- With the **Agents SDK**, create an `Agent` with your instructions, Python tools for reading logs, retry rules, and approval steps.
-- With the **Codex SDK**, start a Codex thread in the repository and ask Codex to inspect the failure, edit the code, and rerun tests.
+**Start with the [Agents SDK](quickstart.md) for most Python agents.** Use it to define your agent's instructions, tools, and approval rules. Reserve the [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) for controlling the existing Codex coding agent. For example, use it to start or resume a local Codex thread from an IDE or on a devbox.
 
 <div class="product-choice-table" markdown="1">
 
@@ -55,7 +50,7 @@ To call a model directly or implement your own agent loop, use the [Responses AP
 
 **Running on premises.** Choose the [Agents SDK](quickstart.md) to run the agent loop on your infrastructure. With the default OpenAI provider, model requests go to OpenAI. You can also use [other model providers](models/index.md#non-openai-models). With the [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview), you can host the [sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted), but OpenAI runs the loop and manages session state.
 
-**Zero Data Retention (ZDR).** The [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) does not support ZDR at this time. Use the [Agents SDK](quickstart.md) with ZDR enabled for an approved organization or project and [eligible endpoints and features](https://developers.openai.com/api/docs/guides/your-data). Disable tracing before a ZDR run with `OPENAI_AGENTS_DISABLE_TRACING=1`. See [Tracing](tracing.md).
+**Zero Data Retention (ZDR).** To use ZDR with the Responses API, get OpenAI's approval, enable ZDR for your organization or project, and use [eligible endpoints and features](https://developers.openai.com/api/docs/guides/your-data). Manage retention for your own saved sessions, tool data, logs, and traces separately. Disable [tracing](tracing.md) before startup with `OPENAI_AGENTS_DISABLE_TRACING=1`.
 
 The v0 [Agents SDK](quickstart.md) uses the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/) by default for OpenAI models. For workspace tasks, see [Sandbox agents](sandbox_agents.md).
 

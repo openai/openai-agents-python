@@ -1,6 +1,12 @@
 # OpenAI Agents SDK
 
-Build an agent that answers questions with your Python functions. Give it an order lookup, and the Codex runtime in your Python app handles the calls between the model and your tool.
+Build a Python agent powered by the **Codex harness**. Use v1 of the Agents SDK to run the agent loop in your Python process. Try the [order lookup](#run-an-agent-with-a-python-tool) to see Codex call your Python function and send the delivery date back to the model.
+
+## Why Codex?
+
+- **Open source.** Inspect the [code behind the agent loop](https://github.com/openai/codex). Choose your own tools, approval rules, and session storage in Python.
+- **Proven in production.** Reuse the [agent loop behind the Codex app, CLI, and IDE extension](https://developers.openai.com/blog/codex-as-a-platform). Get updates through the SDK without running a separate Codex service.
+- **Performance on long tasks.** Codex can retain reasoning across tool calls and [compact long conversations](https://openai.com/index/unrolling-the-codex-agent-loop/) to help the model build on earlier work. See [OpenAI's Responses API study](https://openai.com/index/how-two-settings-tripled-our-arc-agi-3-scores/) for an example of GPT-5.6 Sol scoring higher on ARC-AGI-3 with fewer output tokens.
 
 ## Installation
 
@@ -71,39 +77,28 @@ Check that the answer reports Friday as the delivery day. To see each step, [fol
 - Continue a conversation or resume it later with [sessions and checkpoints](runtime.md#what-survives-the-turn).
 - For a v0 workflow, start with [Compare v0 and v1](migration.md). If it uses a Python model adapter such as LiteLLM, keep it on the supported **Classic** subpackage, `openai_agents.classic`, while you migrate.
 
-## Why Codex?
-
-We chose the [Codex harness](https://developers.openai.com/blog/codex-as-a-platform) so your Python agent can use the same loop Codex uses to carry long tasks through multiple steps.
-
-- **React to tool results.** An agent can [investigate a failing test](runtime.md#investigate-a-failing-test), use the failure output to guide an edit, and rerun the test.
-- **Keep working on long tasks.** Codex can [compact a growing conversation](https://openai.com/index/unrolling-the-codex-agent-loop/) before its history exceeds the model's context window.
-- **Pick up where work stopped.** Your app can save a checkpoint and resume the conversation on another worker.
-
-As SDK releases adopt improvements to the Codex loop, your app can use them without rewriting those improvements in Python. Your app controls its tools, data, access checks, and storage. See [what runs where](runtime.md#where-code-runs).
-
 <a id="choose-an-interface"></a>
 
 ## Choose an agent product
 
-Use the [Agents SDK](quickstart.md) to build your own agent on the Codex runtime. Use the [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) to run the Codex coding agent from your app.
-
-For example, suppose a CI job fails.
-
-- With the **Agents SDK**, create an `Agent` with your instructions, Python tools for reading logs, retry rules, and approval steps.
-- With the **Codex SDK**, start a Codex thread in the repository and ask Codex to inspect the failure, edit the code, and rerun tests.
+**Start with the [Agents SDK](quickstart.md) for most Python agents.** Use it to define your agent's instructions, tools, and approval rules. Reserve the [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) for controlling the existing Codex coding agent. For example, use it to start or resume a local Codex thread from an IDE or on a devbox.
 
 <div class="product-choice-table" markdown="1">
 
-| Product | When to use it | Who manages the runtime | Example |
+| Product | When to use it | Who runs the agent loop | Example |
 | --- | --- | --- | --- |
-| [Agents SDK](quickstart.md) | Define and host your own agent and tools in Python. | Your Python process runs the shared Codex engine. | Look up a customer's order with a Python tool. |
-| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Configure your own agent for OpenAI to run. | OpenAI runs the loop and maintains session state. | Investigate an alert and resume the same session. |
-| [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | Give the existing Codex coding agent a task. | You run Codex locally through its Python library and App Server. | Diagnose a failing CI job in a repository. |
+| [Agents SDK](quickstart.md) | Build a custom agent in Python. | Your Python process, with the Codex harness. | Look up an order and require approval before changing the delivery address. |
+| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Have OpenAI run your agent and manage its sessions. | OpenAI, even with a [self-hosted sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted). | Investigate an alert and resume the same session later. |
+| [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | Give Codex a coding task in a local repository. | A local Codex process, controlled from your app. | Ask Codex to fix a failing test and rerun it. |
 
 </div>
 
-To call a model directly or implement your own agent loop, use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/).
+To call a model directly or write your own agent loop, use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/).
 
-**Running on premises.** Choose the [Agents SDK](quickstart.md) to run the agent loop on your infrastructure. By default, the v1 Codex runtime sends model requests to the [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/). Select an OpenAI model by ID. With the [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview), you can host the [sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted), but OpenAI runs the loop and manages session state.
+## Hosting and data retention
 
-**Zero Data Retention (ZDR).** The [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) does not support ZDR at this time. Use the [Agents SDK](quickstart.md) with ZDR enabled for an approved organization or project and [eligible endpoints and features](https://developers.openai.com/api/docs/guides/your-data). For Classic, disable Python tracing before a ZDR run with `OPENAI_AGENTS_DISABLE_TRACING=1`. See the [v0 tracing guide](https://openai.github.io/openai-agents-python/tracing/). This setting does not configure Codex telemetry.
+Run the agent loop and Python tools on your own infrastructure, including on premises. By default, the v1 Codex runtime sends model requests to the OpenAI Responses API. Those requests include prompts and tool results, such as the delivery date from the order lookup.
+
+**Zero Data Retention (ZDR).** To use ZDR with the Responses API, get OpenAI's approval, enable ZDR for your organization or project, and use [eligible endpoints and features](https://developers.openai.com/api/docs/guides/your-data). Manage retention for your own saved sessions, tool data, logs, and traces separately.
+
+For Classic, set `OPENAI_AGENTS_DISABLE_TRACING=1` before startup to disable [Python tracing](https://openai.github.io/openai-agents-python/tracing/). Configure any Codex telemetry separately.
