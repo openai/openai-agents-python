@@ -37,6 +37,30 @@ def test_retry_event_preserves_structured_status(status: int | None) -> None:
     assert event.additional_details == "Synthetic stream failure"
 
 
+@pytest.mark.parametrize("details", [{}, {"http_status_code": 503, "nested": {"attempts": [1, 2]}}])
+def test_retry_event_can_be_used_as_a_dictionary_key(details: dict[str, Any]) -> None:
+    params = {
+        "message": "Reconnecting",
+        "codex_error_info": {"response_stream_disconnected": details},
+        "additional_details": None,
+    }
+    event = _parse_event("turn/retrying", params)
+    duplicate = _parse_event("turn/retrying", json.loads(json.dumps(params)))
+    assert isinstance(event, RunRetrying)
+    assert isinstance(duplicate, RunRetrying)
+    events = {event: "observed"}
+    assert events[duplicate] == "observed"
+    assert duplicate in {event}
+    assert event.details == details
+    assert event.http_status_code == details.get("http_status_code")
+    different = _parse_event(
+        "turn/retrying",
+        {**params, "codex_error_info": {"response_stream_disconnected": {"http_status_code": 429}}},
+    )
+    assert different != event
+    assert different not in events
+
+
 @pytest.mark.parametrize("status", [401, 429, 503, None], ids=["401", "429", "503", "dropped"])
 def test_managed_session_gateway_status(tmp_path: Path, status: int | None) -> None:
     # The HTTP fake exercises the stock bridge without replacing its transport or retry loop.
