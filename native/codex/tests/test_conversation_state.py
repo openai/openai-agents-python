@@ -69,8 +69,9 @@ def test_stream_reports_a_store_failure_before_delivering_result(mock_model, wor
         asyncio.run(run())
 
 
+@pytest.mark.parametrize("session_id", [False, True])
 @pytest.mark.parametrize("dictionary", [False, True])
-def test_engine_resumes_snapshot_then_runs_another_turn(mock_model, dictionary):
+def test_engine_resumes_snapshot_then_runs_another_turn(mock_model, dictionary, session_id):
     from openai_agents.codex import Engine
 
     mock_model.reply("Lisbon.")
@@ -78,19 +79,24 @@ def test_engine_resumes_snapshot_then_runs_another_turn(mock_model, dictionary):
     mock_model.reply("Take the tram.")
 
     async def run():
-        agent = Agent(model="gpt-5.4")
+        agent = Agent(model="test")
         first = await agent.run("Pick a city.", environment=None)
         state = (
             json.loads(first.state.to_json())
             if dictionary
             else ConversationState.from_json(first.state.to_json())
         )
+        if session_id:
+            state["session_id"] = "saved-session"
+        else:
+            state.pop("session_id", None)
+        expected_id = state.get("session_id", state["thread_id"])
         async with Engine() as engine:
             second = await engine.run(agent, "Pick a neighborhood.", environment=None, state=state)
             third = await engine.run(
                 agent, "How do I get there?", environment=None, state=second.state
             )
-        assert second.session_id == third.session_id == first.session_id
+        assert second.session_id == third.session_id == expected_id
         assert "Lisbon." in str(mock_model.requests[1]["input"])
         assert "Lisbon." in str(mock_model.requests[2]["input"])
         assert "Alfama." in str(mock_model.requests[2]["input"])
