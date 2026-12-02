@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import threading
 from dataclasses import asdict, fields, replace
 from functools import wraps
 from unittest.mock import AsyncMock
@@ -118,5 +119,55 @@ def test_replacement_handler_keeps_its_own_invocation():
         assert await changed._handler_for_call(lambda: None)({}) == "custom"
         custom.assert_awaited_once_with({})
         assert not calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_direct_sync_handler_preserves_cancellation_after_worker_finishes(fail):
+    async def run():
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        @function_tool
+        def callback() -> str:
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(10)
+            if fail:
+                raise ValueError("Late tool failure")
+            return "finished"
+
+        assert callback.handler is not None
+        task = asyncio.create_task(callback.handler({}))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as error:
+                await task
+            assert task.cancelled()
+            assert error.value.__context__ is None
+            assert error.value.__cause__ is None
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(run(), 15))
+
+
+def test_direct_sync_handler_keeps_uncancelled_failure():
+    @function_tool
+    def callback() -> str:
+        raise ValueError("Tool failure")
+
+    async def run():
+        assert callback.handler is not None
+        with pytest.raises(ValueError, match="Tool failure"):
+            await callback.handler({})
 
     asyncio.run(run())

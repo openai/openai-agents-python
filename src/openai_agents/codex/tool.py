@@ -173,7 +173,7 @@ def function_tool(
             if inspect.iscoroutinefunction(fn):
                 result = invoke()
             else:
-                result = await run_sync(invoke)
+                result = await run_sync(invoke, preserve_cancellation=True)
             if inspect.isawaitable(result):
                 result = await result
             if isinstance(result, str):
