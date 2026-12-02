@@ -138,6 +138,127 @@ New sessions start without shell or file access. To grant access to the worker's
 
 Import `LocalEnvironment`, `Sandbox`, and `local_sandbox` from `openai_agents.codex`. For a temporary local exec server, use `async with local_sandbox("./repo") as box` and pass `environment=box`. Linux sandboxing requires user namespaces. Run `python -I -m openai_agents.codex.sandbox --help` for direct and outbound connections.
 
+See the [runnable sandbox examples](../../examples/codex/README.md) for local and Modal edits, a direct two-turn stream, and a checkpoint passed between Python processes.
+
+### Start a direct listener
+
+Set `AGENTS_CODEX_SANDBOX_TOKEN_SHA256` on the executor to the SHA-256 hex digest of a random sandbox token, then start the listener.
+
+```sh
+python -I -m openai_agents.codex.sandbox --listen ws://127.0.0.1:9000
+```
+
+Keep the raw token on the application worker and pass it as `Sandbox.token`. For access outside loopback, put the listener behind a TLS endpoint and use its `wss://` URL.
+
+### Connect through an outbound gateway
+
+Generate a random sandbox token and a separate registration token. Keep the raw sandbox token on the application worker. On the executor, set `AGENTS_CODEX_SANDBOX_TOKEN_SHA256` to its SHA-256 hex digest and `AGENTS_CODEX_GATEWAY_TOKEN` to the registration token. Put the registration token's SHA-256 digest in a JSON file on the gateway, keyed by sandbox ID.
+
+Start the gateway behind a TLS proxy that forwards WebSocket upgrades.
+
+```sh
+python -m openai_agents.codex.sandbox.gateway --credentials registrations.json --port 8765
+```
+
+To embed the gateway in an application, keep `serve_gateway` open for the application's lifetime.
+
+```python
+from openai_agents.codex.sandbox.gateway import serve_gateway
+
+async with serve_gateway({"build-7": registration_digest}, port=8765):
+    await serve_application()
+```
+
+Here, `registration_digest` is the registration token's SHA-256 hex digest, and `serve_application` is your application's async entry point. The listener binds to loopback by default. You can also provide an `ssl.SSLContext` through `ssl` when serving TLS directly.
+
+Start the executor with the same public URL that the application uses.
+
+```sh
+python -I -m openai_agents.codex.sandbox --gateway wss://gateway.example.com/sandboxes/build-7
+```
+
+Pass `Sandbox(id="build-7", url="wss://gateway.example.com/sandboxes/build-7", cwd="/work/repo", token=executor_token)` as the agent's `environment`. Route a sandbox ID and its subpaths to the same gateway process. Keep registration secrets and model API keys out of agent workspaces.
+
+## Store sessions in Postgres
+
+Install the `postgres` extra as described under [optional dependencies](#install-optional-dependencies). Initialize the store once at application startup. Use the same database and conversation ID on each worker.
+
+```python
+import asyncio
+import os
+
+from openai_agents import Agent
+from openai_agents.codex.postgres import PostgresConversationStore
+
+async def main():
+    store = PostgresConversationStore(os.environ["DATABASE_URL"])
+    await store.initialize()
+    agent = Agent(model=os.environ["OPENAI_MODEL"])
+    first = await agent.run("Pick a cafe.", store=store, conversation_id="booking-42")
+    second = await agent.run("Which one?", store=store, conversation_id="booking-42")
+    assert second.state.thread_id == first.state.thread_id
+
+
+asyncio.run(main())
+```
+
+The store holds a transaction and connection for the turn. A competing worker receives `RunError(code="conversation_busy")`. If a commit fails, inspect the stored state before retrying because tools may already have performed side effects.
+
+## Hooks, approvals, and child agents
+
+Configure command hooks on the agent. Hook commands receive event JSON on stdin and run with the executor user's access.
+
+Install the hook command in the selected execution environment. Use a trusted absolute path outside agent-writable directories. Set ownership and permissions so agents and untrusted contributors cannot modify or replace the executable or any parent directory.
+
+```python
+import os
+
+from openai_agents import Agent
+from openai_agents.codex import Hook
+
+agent = Agent(
+    model=os.environ["OPENAI_MODEL"],
+    hooks=[
+        Hook(
+            event="PreToolUse",
+            matcher="Bash",
+            command="/opt/agent-hooks/check-command",
+            timeout=5,
+        )
+    ],
+)
+```
+
+A `PreToolUse` hook can block a call by exiting with code 2 and writing a reason to stderr. Stream `HookStarted` and `HookCompleted` events to observe hook execution. A `PermissionRequest` hook can veto a native request before review. An allow result still proceeds to Guardian or your approval handler. For Python tools, request approval with `needs_approval=True` and provide a handler that returns a boolean.
+
+```python
+import os
+
+from openai_agents import Agent
+from openai_agents.codex import ApprovalRequest, function_tool
+
+reports = {"public": "Quarterly summary", "internal": "Draft forecast"}
+
+@function_tool(needs_approval=True)
+def read_report(name: str) -> str:
+    return reports[name]
+
+def review(request: ApprovalRequest) -> bool:
+    return (
+        request.kind == "function_tool"
+        and request.details["tool"] == "read_report"
+        and request.details["arguments"].get("name") == "public"
+    )
+
+agent = Agent(model=os.environ["OPENAI_MODEL"], tools=[read_report], approval_handler=review)
+```
+
+A handler can be synchronous or async. Returning `False` rejects the call and lets the model continue. An exception or a non-boolean return stops the turn with `RunError(code="approval_error")`. Interrupting a session cancels pending async handlers.
+
+For native command, patch, or permission requests, inspect the request's `kind` and `details`. Set `guardian=True` for automatic review of eligible native requests. Guardian makes a separate model request. Stream `GuardianAssessment` events to observe its decision. Use `approval_policy="untrusted"` to request review for commands outside Codex's trusted set. The default native approval policy is `on-request` with a handler or Guardian and `never` otherwise.
+
+Set `subagents=True` on the agent to enable Codex collaboration tools. Children inherit the execution environment, hooks, reviewer, and Python tools. A handler can receive concurrent requests from multiple threads, so use `request.thread_id` to distinguish them. The parent can use `wait_agent` to collect a child's answer and can send follow-ups while the session remains open. Closing the session closes the child tree. Checkpoints retain child histories. Supply current tools, hooks, and permissions again when resuming.
+
 ## Hosting and data retention
 
 ### Run the loop on your infrastructure
