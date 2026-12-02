@@ -225,10 +225,16 @@ class _TurnControl:
 
         check()
         output = None
+        cancelled = False
         try:
             output = await _call_function(tool, arguments, request.call_id, check=check)
+        except asyncio.CancelledError:
+            cancelled = True
         except Exception:
             pass
+        if cancelled:
+            # Preserve cancellation without leaking a handler's message or exception chain.
+            raise asyncio.CancelledError
         if output is None:
             # Handler failures can include data that an output policy would have
             # removed. Raise outside the handler's exception context.
@@ -361,6 +367,21 @@ class Engine:
             environment = None
         params, functions = _prepare_session(agent, environment, state)
         self._settings = None
+        if state is not None:
+            saved = state.get("sdk_settings")
+            protected = isinstance(saved, dict) and saved.get("version") == 2
+            if protected or state.get("version") == 2:
+                from openai_agents.codex._settings import SessionSettings
+
+                if not protected or state.get("version") != 2:
+                    raise RunError("Invalid policy snapshot", code="invalid_state")
+                settings = SessionSettings.read(saved)
+                if not settings.tool_policies:
+                    raise RunError("Missing tool policy requirements", code="invalid_state")
+                settings.bind(agent)
+                # Only a policy-aware reader may unwrap this snapshot for the
+                # native version-1 reader. Keep the caller's checkpoint intact.
+                params["state"] = {**state, "version": 1}
         if (
             save_settings
             or (state is not None and "sdk_settings" in state)
@@ -371,16 +392,21 @@ class Engine:
                 for t in functions.values()
             )
         ):
-            from openai_agents.codex._settings import SessionSettings, settings_for
-
-            if state is not None and state.get("sdk_settings", {}).get("version") == 2:
-                SessionSettings.read(state["sdk_settings"]).bind(agent)
+            from openai_agents.codex._settings import settings_for
 
             self._settings = settings_for(agent, environment)
         callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
         self._session_id = state.session_id if state is not None else opened["thread_id"]
         return callbacks
+
+    def _save_settings(self, state: dict[str, Any]) -> None:
+        if self._settings is not None:
+            state["sdk_settings"] = deepcopy(self._settings)
+            if self._settings["version"] == 2:
+                # Older explicit-state readers skip sdk_settings. Their native
+                # version gate must reject a snapshot that requires policies.
+                state["version"] = 2
 
     async def _request(self, method: str, params: dict[str, Any]) -> Any:
         try:
@@ -447,8 +473,7 @@ class Engine:
             if control.failure is not None:
                 raise control.failure
             data = self._result(reply)
-            if self._settings is not None:
-                data["state"]["sdk_settings"] = deepcopy(self._settings)
+            self._save_settings(data["state"])
             if self._session_id != data["state"]["thread_id"]:
                 data["state"]["session_id"] = self._session_id
             if data.get("interrupted") and control.stopping:

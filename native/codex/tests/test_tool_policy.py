@@ -10,12 +10,115 @@ from typing import Any, cast
 import pytest
 
 from openai_agents import Agent, Runner
-from openai_agents.codex import InMemorySessionStorage
+from openai_agents.codex import ConversationState, Engine, InMemorySessionStorage
 from openai_agents.codex.approvals import ApprovalRequest
 from openai_agents.codex.errors import RunError, ToolError
 from openai_agents.codex.tool import function_tool
 
 from .mock_responses import MockModel
+
+
+def test_timed_out_sync_policies_hold_capacity_until_the_worker_exits() -> None:
+    from threading import current_thread
+
+    from openai_agents.codex._tool_policy import _apply_policy
+
+    released = Event()
+    workers = []
+
+    def stall(value: str) -> str:
+        workers.append(current_thread())
+        released.wait(10)
+        return value
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+
+        async def invoke(callback, timeout: float):
+            return await _apply_policy(
+                callback,
+                "input",
+                deadline=loop.time() + timeout,
+                tool_name="bounded",
+                call_id="one",
+            )
+
+        extra = Event()
+        try:
+            outcomes = await asyncio.gather(
+                *(invoke(stall, 0.3) for _ in range(32)), return_exceptions=True
+            )
+            assert all(isinstance(outcome, ToolError) for outcome in outcomes)
+            with pytest.raises(ToolError):
+                await invoke(lambda _: extra.set(), 1)
+            assert not extra.is_set()
+            assert 0 < len(workers) <= 32
+        finally:
+            released.set()
+            for worker in workers:
+                worker.join(timeout=2)
+
+        assert await invoke(lambda value: value.upper(), 2) == "INPUT"
+
+    asyncio.run(run())
+
+
+def test_prepared_policy_snapshot_requires_a_capable_reader(mock_model: MockModel) -> None:
+    storage = InMemorySessionStorage()
+
+    @function_tool(input_transform=lambda args: args)
+    def protected(value: str) -> str:
+        return value
+
+    async def run() -> None:
+        agent = Agent(model="fixture", tools=[protected])
+        async with agent.session(storage=storage, environment=None) as session:
+            session_id = session.id
+        async with storage.lock(session_id) as record:
+            assert record.state is not None
+            assert record.state["version"] == record.state["sdk_settings"]["version"] == 2
+            assert not mock_model.requests
+
+    asyncio.run(run())
+
+
+def test_policy_applies_to_an_existing_checkpoint_and_survives_interrupt(
+    mock_model: MockModel,
+) -> None:
+    mock_model.reply("Ready.")
+    mock_model.call("pause", {})
+    mock_model.reply("Resumed.")
+
+    async def run() -> None:
+        started = asyncio.Event()
+
+        async def pause() -> str:
+            started.set()
+            await asyncio.Future()
+            return "Done."
+
+        original = Agent(model="fixture", tools=[function_tool(pause)])
+        first = await original.run("Start.", environment=None)
+        assert first.state["version"] == 1
+        guarded = Agent(model="fixture", tools=[function_tool(pause, policy_timeout=5)])
+        async with guarded.session(state=first.state, environment=None) as session:
+            prepared = session.snapshot()
+            assert prepared is not None and prepared["version"] == 2
+            assert first.state["version"] == 1
+            turn = asyncio.create_task(session.run("Pause."))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            await session.interrupt()
+            with pytest.raises(RunError):
+                await turn
+            stopped = session.snapshot()
+            assert stopped is not None and stopped["version"] == 2
+        with pytest.raises(RunError, match="policy_timeout"):
+            await original.run("Resume.", state=stopped, environment=None)
+        resumed = await guarded.run("Resume.", state=stopped, environment=None)
+        assert resumed.output_text == "Resumed."
+        assert stopped["version"] == resumed.state["version"] == 2
+
+    asyncio.run(asyncio.wait_for(run(), timeout=15))
 
 
 def test_parent_dispatch_deadline_does_not_apply_to_a_child_tool(mock_model: MockModel) -> None:
@@ -66,7 +169,15 @@ def test_saved_policy_requires_rebinding_before_model_or_tool_work(mock_model: M
     async def run() -> None:
         first = await agent.run("Prepare.", storage=storage, environment=None)
         assert first.state["sdk_settings"]["version"] == 2
-        first.state.to_json()
+        assert first.state["version"] == 2
+        saved = ConversationState.from_json(first.state.to_json())
+        async with Engine() as engine:
+            with pytest.raises(RunError, match="input_transform"):
+                await engine.run(unprotected, "Send.", state=saved, environment=None)
+            malformed = ConversationState(saved)
+            malformed.pop("sdk_settings")
+            with pytest.raises(RunError, match="policy"):
+                await engine.run(unprotected, "Send.", state=malformed, environment=None)
         with pytest.raises(RunError, match="input_transform"):
             await unprotected.run(
                 "Send.", storage=storage, session_id=first.session_id, environment=None
@@ -82,6 +193,7 @@ def test_saved_policy_requires_rebinding_before_model_or_tool_work(mock_model: M
         assert calls == ["reviewed"]
         assert "PRIVATE_HANDLER_VALUE_831" not in result.state.to_json()
         assert "saved" in result.state.to_json()
+        assert result.state["version"] == saved["version"] == 2
 
     asyncio.run(run())
 
@@ -218,7 +330,10 @@ def test_failures_are_closed_and_sanitized(
         if stage == "handler":
             # Handler cancellation preserves run cancellation rather than becoming a policy error.
             if failure == "cancel":
-                raise asyncio.CancelledError()
+                try:
+                    raise ValueError("synthetic-private-cause")
+                except ValueError as cause:
+                    raise asyncio.CancelledError("synthetic-private-error") from cause
             if failure == "exception":
                 raise ValueError("synthetic-private-error")
             return cast(str, object())
@@ -233,14 +348,17 @@ def test_failures_are_closed_and_sanitized(
                 workspace=workspace,
             )
         )
-    if stage != "handler" or failure != "cancel":
+    if stage == "handler" and failure == "cancel":
+        assert isinstance(caught.value, asyncio.CancelledError)
+        assert not caught.value.args
+    else:
         assert isinstance(caught.value, ToolError)
         assert caught.value.code == "tool_error"
         assert caught.value.tool_name == "protected"
         assert caught.value.call_id == "failed-call"
-        assert caught.value.__cause__ is None
-        assert caught.value.__context__ is None
-        assert "synthetic-private-error" not in "".join(traceback.format_exception(caught.value))
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert "synthetic-private" not in "".join(traceback.format_exception(caught.value))
     assert executed == (["input"] if stage in {"output", "handler"} else [])
     assert approvals == ([] if stage == "input" else ["failed-call"])
     assert len(mock_model.requests) == 1

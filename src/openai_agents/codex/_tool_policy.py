@@ -4,7 +4,7 @@ import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
 from contextvars import copy_context
-from threading import Thread
+from threading import BoundedSemaphore, Thread
 from typing import Any, TypeVar, cast
 
 from openai_agents.codex.errors import ToolError
@@ -12,6 +12,9 @@ from openai_agents.codex.errors import ToolError
 _T = TypeVar("_T")
 _R = TypeVar("_R")
 _policy_tasks: set[asyncio.Task[tuple[bool, Any]]] = set()
+# One process-wide limit across sessions and loops. A timed-out callback
+# keeps its slot until the synchronous work actually exits.
+_sync_workers = BoundedSemaphore(32)
 
 
 async def _evaluate(callback: Callable[[_T], _R | Awaitable[_R]], value: _T) -> tuple[bool, Any]:
@@ -33,6 +36,8 @@ async def _evaluate(callback: Callable[[_T], _R | Awaitable[_R]], value: _T) -> 
                     outcome: tuple[bool, Any] = (True, callback(value))
                 except BaseException:
                     outcome = (False, None)
+                finally:
+                    _sync_workers.release()
                 try:
                     loop.call_soon_threadsafe(deliver, outcome)
                 except RuntimeError:
@@ -41,7 +46,13 @@ async def _evaluate(callback: Callable[[_T], _R | Awaitable[_R]], value: _T) -> 
 
             # A stalled synchronous policy must not hold up loop shutdown. Its
             # thread cannot be stopped and must never perform the protected effect.
-            Thread(target=copy_context().run, args=(invoke,), daemon=True).start()
+            if not _sync_workers.acquire(blocking=False):
+                return False, None
+            try:
+                Thread(target=copy_context().run, args=(invoke,), daemon=True).start()
+            except BaseException:
+                _sync_workers.release()
+                raise
             try:
                 ok, result = await future
             except asyncio.CancelledError:
