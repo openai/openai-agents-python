@@ -12,8 +12,8 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
-from agents import Agent, ConversationState, Engine, RunError, Sandbox, local_sandbox
-from agents.sandbox.gateway import serve_gateway
+from openai_agents.codex import Agent, ConversationState, Engine, RunError, Sandbox, local_sandbox
+from openai_agents.codex.sandbox.gateway import serve_gateway
 
 
 def sha(token):
@@ -33,7 +33,7 @@ async def launch(mode, endpoint, token, registration=None, *, cwd=None):
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
-        "agents.sandbox",
+        "openai_agents.codex.sandbox",
         mode,
         endpoint,
         cwd=cwd,
@@ -67,7 +67,7 @@ async def denied(url, token=None, **extra):
 
 @pytest.mark.parametrize("entrypoint", ["explicit_none", "agent", "engine"])
 def test_conversation_only_environment_can_call_python_tools(mock_model, entrypoint):
-    from agents import function_tool
+    from openai_agents.codex import function_tool
 
     @function_tool
     def destination() -> str:
@@ -142,7 +142,7 @@ def test_launcher_requires_digest_even_if_old_token_is_set(hashed):
     if hashed is not None:
         env["AGENTS_CODEX_SANDBOX_TOKEN_SHA256"] = hashed
     result = subprocess.run(
-        [sys.executable, "-m", "agents.sandbox", "--listen", "ws://127.0.0.1:0"],
+        [sys.executable, "-m", "openai_agents.codex.sandbox", "--listen", "ws://127.0.0.1:0"],
         env=env,
         capture_output=True,
         text=True,

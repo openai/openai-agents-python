@@ -1,0 +1,89 @@
+"""Addresses for Codex executors and a local development sandbox."""
+
+import asyncio
+import ipaddress
+import re
+import secrets
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from os import PathLike, fspath
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.parse import urlsplit
+
+from openai_agents.codex.sandbox._server import digest, loopback_server
+
+__all__ = ["Sandbox", "local_sandbox"]
+
+
+def validate_url(url: str) -> None:
+    parts = urlsplit(url)
+    host = parts.hostname
+    if (
+        parts.scheme not in ("ws", "wss")
+        or not host
+        or parts.username is not None
+        or parts.fragment
+        or parts.port == 0
+        or "\\" in url
+        or any(ord(c) <= 32 for c in url)
+    ):
+        raise ValueError("Expected an absolute WebSocket URL without user info or fragment")
+    if parts.scheme == "ws" and host != "localhost":
+        try:
+            if ipaddress.ip_address(host).is_loopback:
+                return
+        except ValueError:
+            pass
+        raise ValueError("Use wss:// outside loopback")
+
+
+def validate_token(token: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+        raise ValueError("Expected a non-empty bearer token")
+
+
+def _cwd_uri(cwd: str | PathLike[str]) -> str:
+    path = fspath(cwd)
+    if "\x00" in path:
+        raise ValueError("Invalid sandbox cwd")
+    # Interpret the executor's path without consulting the harness filesystem.
+    if path.startswith("/"):
+        return PurePosixPath(path).as_uri()
+    return PureWindowsPath(path).as_uri()
+
+
+@dataclass(frozen=True, kw_only=True)
+class Sandbox:
+    """An executor address. Supply it each time you open or restore a conversation."""
+
+    id: str
+    url: str
+    cwd: str | PathLike[str]
+    token: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.id.strip() or self.id == "local":
+            raise ValueError("Sandbox requires a non-empty id other than Codex's reserved 'local'")
+        validate_url(self.url)
+        validate_token(self.token)
+        _cwd_uri(self.cwd)
+
+    def _params(self) -> dict[str, str]:
+        return {"id": self.id, "url": self.url, "cwd": _cwd_uri(self.cwd), "token": self.token}
+
+
+@asynccontextmanager
+async def local_sandbox(
+    cwd: str | PathLike[str] = ".", *, id: str | None = None
+) -> AsyncIterator[Sandbox]:
+    """Run a private exec-server on a kernel-assigned loopback port for this block."""
+    directory = await asyncio.to_thread(Path(cwd).resolve, strict=True)
+    token = secrets.token_urlsafe(32)
+    async with loopback_server(digest(token), cwd=directory) as (_, url):
+        yield Sandbox(
+            id=id if id is not None else f"sandbox-{secrets.token_hex(8)}",
+            url=url,
+            cwd=str(directory),
+            token=token,
+        )

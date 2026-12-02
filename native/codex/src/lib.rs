@@ -42,7 +42,7 @@ fn check_runtime() -> PyResult<()> {
     Ok(())
 }
 
-#[pyclass]
+#[pyclass(module = "openai_agents.codex._native")]
 struct Engine {
     input: mpsc::UnboundedSender<String>,
     output: Arc<Mutex<mpsc::Receiver<String>>>,
@@ -110,7 +110,7 @@ impl Engine {
 }
 
 #[pymodule]
-fn _openai_agents_codex(module: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Engine>()?;
     module.add(
         "codex_version",

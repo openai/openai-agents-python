@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from agents import Agent, ConversationState, RunError, RunResult, StoredConversation
+from openai_agents.codex import Agent, ConversationState, RunError, RunResult, StoredConversation
 
 from .mock_responses import mock_responses
 

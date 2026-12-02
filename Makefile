@@ -1,9 +1,9 @@
 .PHONY: sync format format-check lint typecheck tests check
 
-SOURCES = native/codex/python native/codex/tests
+SOURCES = src/openai_agents native/codex/tests
 
 sync:
-	uv sync --locked --all-extras --group dev --config-setting 'build-args=--profile dev'
+	uv sync --locked --all-extras --no-extra codex-modal --group dev --config-setting 'build-args=--profile dev'
 
 format:
 	uv run --no-sync ruff format $(SOURCES)
@@ -17,8 +17,8 @@ lint:
 	uv run --no-sync ruff check $(SOURCES)
 
 typecheck:
-	uv run --no-sync mypy native/codex/python
-	uv run --no-sync mypy --platform win32 native/codex/python
+	uv run --no-sync mypy src/openai_agents
+	uv run --no-sync mypy --platform win32 src/openai_agents
 	uv run --no-sync pyright
 
 tests:

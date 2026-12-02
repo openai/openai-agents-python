@@ -1,0 +1,195 @@
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from dataclasses import dataclass, field
+from typing import Any, ClassVar, Literal, TypeAlias
+
+from openai_agents.codex.errors import EngineError, _error_info
+from openai_agents.codex.items import RunItem, _parse_item
+from openai_agents.codex.result import RunResult
+from openai_agents.codex.usage import ResponseUsage, TokenUsage
+
+
+@dataclass(frozen=True, kw_only=True)
+class TurnStarted:
+    api_type: ClassVar[str | None] = "agent.session.turn.in_progress"
+    turn_id: str
+    type: Literal["turn_started"] = field(default="turn_started", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ItemStarted:
+    api_type: ClassVar[str | None] = "agent.session.turn.item.added"
+    item: RunItem
+    type: Literal["item_started"] = field(default="item_started", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ItemCompleted:
+    api_type: ClassVar[str | None] = "agent.session.turn.item.done"
+    item: RunItem
+    type: Literal["item_completed"] = field(default="item_completed", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class TextDelta:
+    api_type: ClassVar[str | None] = "agent.session.turn.output_text.delta"
+    item_id: str
+    delta: str
+    type: Literal["text_delta"] = field(default="text_delta", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReasoningSummaryDelta:
+    api_type: ClassVar[str | None] = "agent.session.turn.reasoning_summary_text.delta"
+    item_id: str
+    delta: str
+    summary_index: int
+    type: Literal["reasoning_summary_delta"] = field(default="reasoning_summary_delta", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class CommandOutputDelta:
+    api_type: ClassVar[str | None] = None
+    item_id: str
+    delta: str
+    type: Literal["command_output_delta"] = field(default="command_output_delta", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class PlanDelta:
+    api_type: ClassVar[str | None] = None
+    item_id: str
+    delta: str
+    type: Literal["plan_delta"] = field(default="plan_delta", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ResponseCompleted:
+    api_type: ClassVar[str | None] = None
+    response: ResponseUsage
+    type: Literal["response_completed"] = field(default="response_completed", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class RunWarning:
+    api_type: ClassVar[str | None] = None
+    message: str
+    type: Literal["warning"] = field(default="warning", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class RunRetrying:
+    api_type: ClassVar[str | None] = None
+    message: str
+    code: str
+    additional_details: str | None
+    type: Literal["retrying"] = field(default="retrying", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class HookStarted:
+    api_type: ClassVar[str | None] = None
+    thread_id: str
+    turn_id: str | None
+    run: dict[str, Any]
+    type: Literal["hook_started"] = field(default="hook_started", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class HookCompleted:
+    api_type: ClassVar[str | None] = None
+    thread_id: str
+    turn_id: str | None
+    run: dict[str, Any]
+    type: Literal["hook_completed"] = field(default="hook_completed", init=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class GuardianAssessment:
+    api_type: ClassVar[str | None] = None
+    thread_id: str
+    assessment: dict[str, Any]
+    type: Literal["guardian_assessment"] = field(default="guardian_assessment", init=False)
+
+
+RunEvent: TypeAlias = (
+    TurnStarted
+    | ItemStarted
+    | ItemCompleted
+    | TextDelta
+    | ReasoningSummaryDelta
+    | CommandOutputDelta
+    | PlanDelta
+    | ResponseCompleted
+    | RunWarning
+    | RunRetrying
+    | HookStarted
+    | HookCompleted
+    | GuardianAssessment
+    | RunResult
+)
+
+
+def _parse_event(method: str, params: dict[str, Any]) -> RunEvent:
+    match method:
+        case "hook/started":
+            return HookStarted(**params)
+        case "hook/completed":
+            return HookCompleted(**params)
+        case "guardian/assessment":
+            return GuardianAssessment(**params)
+        case "turn/started":
+            return TurnStarted(turn_id=params["turn_id"])
+        case "item/started":
+            return ItemStarted(item=_parse_item(params["item"]))
+        case "item/completed" | "tool/item":
+            return ItemCompleted(item=_parse_item(params["item"], params.get("success")))
+        case "item/agentMessage/delta":
+            return TextDelta(item_id=params["itemId"], delta=params["delta"])
+        case "item/reasoning/summaryTextDelta":
+            return ReasoningSummaryDelta(
+                item_id=params["itemId"],
+                delta=params["delta"],
+                summary_index=params["summaryIndex"],
+            )
+        case "item/commandExecution/outputDelta":
+            return CommandOutputDelta(item_id=params["itemId"], delta=params["delta"])
+        case "item/plan/delta":
+            return PlanDelta(item_id=params["itemId"], delta=params["delta"])
+        case "response/completed":
+            counts = params["token_usage"]
+            return ResponseCompleted(
+                response=ResponseUsage(
+                    response_id=params["response_id"],
+                    tokens=TokenUsage(**counts) if counts is not None else None,
+                )
+            )
+        case "turn/warning":
+            return RunWarning(message=params["message"])
+        case "turn/retrying":
+            code, _ = _error_info(params.get("codex_error_info"))
+            return RunRetrying(
+                message=params["message"],
+                code=code,
+                additional_details=params.get("additional_details"),
+            )
+        case _:
+            raise EngineError(f"Unexpected engine event {method!r}")
+
+
+def _turn_input(input: str | None, text: str | None) -> str:
+    if input is not None and text is not None:
+        raise TypeError("Pass either input or text")
+    if input is not None:
+        return input
+    if text is None:
+        raise TypeError("Missing turn input")
+    return text
+
+
+async def _drain(stream: AsyncGenerator[RunEvent, None]) -> RunResult:
+    async with aclosing(stream):
+        async for event in stream:
+            if isinstance(event, RunResult):
+                return event
+    raise EngineError("Stream ended before the result")

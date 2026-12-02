@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from agents import (
+from openai_agents.codex import (
     Agent,
     ConversationState,
     Engine,
@@ -21,7 +21,7 @@ from agents import (
 )
 
 pytest.importorskip("psycopg")
-from agents.postgres import PostgresConversationStore
+from openai_agents.codex.postgres import PostgresConversationStore
 
 
 @pytest.fixture(scope="module")

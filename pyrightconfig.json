@@ -1,6 +1,6 @@
 {
-  "include": ["native/codex/python/agents"],
-  "extraPaths": ["native/codex/python"],
+  "include": ["src/openai_agents/codex", "src/openai_agents/__init__.py"],
+  "extraPaths": ["src"],
   "pythonVersion": "3.10",
   "typeCheckingMode": "basic",
   "reportMissingImports": "none"

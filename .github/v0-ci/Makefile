@@ -47,7 +47,7 @@ lint:
 
 .PHONY: mypy
 mypy:
-	uv run mypy src
+	uv run mypy src/agents
 
 .PHONY: pyright
 pyright:

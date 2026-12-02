@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from agents import (
+from openai_agents.codex import (
     Agent,
     Engine,
     GuardianAssessment,

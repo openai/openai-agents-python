@@ -158,6 +158,7 @@ packages = ["src/agents"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+extend-exclude = ["src/openai_agents", "native/codex"]
 
 [tool.ruff.format]
 # Translated documentation is generated; format only the English source.
