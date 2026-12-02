@@ -271,9 +271,14 @@ With the hosted [Agents API](https://developers.openai.com/api/docs/guides/agent
 
 ### Zero Data Retention
 
-You can use the Agents SDK with endpoints that support [Zero Data Retention (ZDR)](https://developers.openai.com/api/docs/guides/your-data), including the Responses API. Even when you run the SDK on your own infrastructure, it sends prompts and tool results to the Responses API by default.
+If your application requires **Zero Data Retention (ZDR)**, you can use the Agents SDK in two ways.
 
-To use ZDR, get OpenAI's approval, enable ZDR for your organization or project, and use eligible features. ZDR applies to eligible OpenAI requests. Set your own retention rules for checkpoints, logs, traces, and tool data that your application saves.
+- **Run the Agents SDK on your own infrastructure.** For the Codex runtime, set `OPENAI_BASE_URL` to the base URL of a Responses-compatible endpoint you host. Set `OPENAI_API_KEY` to a key for that endpoint. Configure the endpoint to discard prompts and outputs after processing.
+- **Use the Agents SDK with a [ZDR-eligible OpenAI endpoint](https://developers.openai.com/api/docs/guides/your-data), such as the Responses API.** With OpenAI's approval, enable ZDR for your organization or project and use eligible features.
+
+By default, the SDK sends prompts and tool results to OpenAI's Responses API, even when you host the agent loop yourself. The same ZDR requirements apply to those requests.
+
+In either case, check what your tools and application save, including checkpoints, logs, and traces.
 
 For Classic runs, set `OPENAI_AGENTS_DISABLE_TRACING=1` before application startup and keep [Python tracing](https://openai.github.io/openai-agents-python/tracing/) disabled in your code. Configure Codex telemetry separately, including any OpenTelemetry exporters in your application.
 

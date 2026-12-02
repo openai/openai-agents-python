@@ -47,9 +47,12 @@ Here are the main features of the SDK:
 
 To call a model directly or implement your own agent loop, use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/).
 
-**Running on premises.** You can run the Agents SDK entirely on your own infrastructure and choose where to [store session history](sessions/index.md). For OpenAI models, the SDK sends prompts and tool results to the Responses API by default. You can also use [other model providers](models/index.md#non-openai-models).
+If your application requires **Zero Data Retention (ZDR)**, you can use the Agents SDK in two ways.
 
-You can use the Agents SDK with endpoints that support [Zero Data Retention (ZDR)](https://developers.openai.com/api/docs/guides/your-data), including the Responses API. For ZDR, [disable tracing](tracing.md).
+- **Run the Agents SDK on your own infrastructure.** To keep model requests on your network, use a [model provider](models/index.md#non-openai-models) you host.
+- **Use the Agents SDK with a [ZDR-eligible OpenAI endpoint](https://developers.openai.com/api/docs/guides/your-data), such as the Responses API.** With OpenAI's approval, enable ZDR for your organization or project and use eligible features.
+
+For ZDR, [disable tracing](tracing.md) and review what you [save in your session store](sessions/index.md).
 
 For workspace tasks, see [Sandbox agents](sandbox_agents.md).
 

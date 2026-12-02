@@ -96,6 +96,9 @@ To call a model directly or write your own agent loop, use the [Responses API](h
 
 ## Hosting and data retention
 
-You can run the Agents SDK entirely on your own infrastructure. By default, the SDK keeps Codex session history in memory and doesn't retain it after your Python process exits.
+If your application requires **Zero Data Retention (ZDR)**, you can use the Agents SDK in two ways.
 
-You can use the Agents SDK with endpoints that support [Zero Data Retention (ZDR)](https://developers.openai.com/api/docs/guides/your-data), including the Responses API. [Review ZDR requirements and tracing settings](runtime.md#zero-data-retention).
+- **Run the Agents SDK on your own infrastructure.** To keep model requests on your network, use a compatible model endpoint you host.
+- **Use the Agents SDK with a [ZDR-eligible OpenAI endpoint](https://developers.openai.com/api/docs/guides/your-data), such as the Responses API.** With OpenAI's approval, enable ZDR for your organization or project and use eligible features.
+
+[Review ZDR requirements and tracing settings](runtime.md#zero-data-retention).
