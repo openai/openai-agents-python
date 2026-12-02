@@ -317,14 +317,14 @@ def test_codex_release_wheels_require_a_same_repo_alpha_release_pr() -> None:
     release = yaml.load((workflows / "codex-release.yml").read_text(), Loader=yaml.BaseLoader)
     assert release["on"] == {"pull_request": {"branches": ["v1-alpha"]}}
     assert release["permissions"] == {"contents": "read"}
-    sdk, wheels = release["jobs"]["sdk"], release["jobs"]["wheels"]
-    assert sdk["if"].split(" && ") == [
+    candidate, wheels = release["jobs"]["candidate"], release["jobs"]["wheels"]
+    assert candidate["if"].split(" && ") == [
         "github.repository == 'openai/openai-agents-python'",
         "github.event.pull_request.head.repo.full_name == github.repository",
         "startsWith(github.head_ref, 'release/v1.')",
     ]
-    assert wheels["needs"] == "sdk"
-    for job in (sdk, wheels):
+    assert wheels["needs"] == "candidate"
+    for job in (candidate, wheels):
         assert job["steps"][0]["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
     ordinary = (workflows / "codex-sessions.yml").read_text()
     assert "--profile dev" in ordinary and "--profile release" not in ordinary

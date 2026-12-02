@@ -1,6 +1,6 @@
 {
-  "baseline": "v1.0.0a3",
-  "baseline_commit": "83c015708a19a0d0c48a6c94aa5eb7010beb6f55",
+  "baseline": "v0.26.2",
+  "baseline_commit": "ccecbf8fbca8486e492ccce2cb64482ca7942b8b",
   "callables": {
     "Agent": {
       "dataclass_fields": [

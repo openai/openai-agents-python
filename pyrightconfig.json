@@ -1,16 +1,7 @@
 {
-  "include": ["src", "tests"],
-  "exclude": [],
-  "extraPaths": ["."],
+  "include": ["native/codex/python/agents"],
+  "extraPaths": ["native/codex/python"],
   "pythonVersion": "3.10",
   "typeCheckingMode": "basic",
-  "reportAttributeAccessIssue": "none",
-  "reportArgumentType": "none",
-  "reportGeneralTypeIssues": "none",
-  "reportIndexIssue": "none",
-  "reportMissingImports": "none",
-  "reportPrivateImportUsage": "none",
-  "reportSelfClsParameterName": "none",
-  "reportTypedDictNotRequiredAccess": "none",
-  "reportUnsupportedDunderAll": "none"
+  "reportMissingImports": "none"
 }

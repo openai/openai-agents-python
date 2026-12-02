@@ -1,18 +1,16 @@
-# Run an embedded Codex session
+# Install the v1 preview and run a Codex session
 
-Use `agents.codex.Agent` to run the Codex agent loop inside Python. Keep using `agents.Agent` and `agents.Runner` for the Python loop. The two APIs have separate tool and session types.
+The v1 `openai-agents` wheel contains the Python SDK and the compiled Codex engine. Every `Agent` runs the Codex loop inside your Python worker. pip installs the matching helper binaries for commands and code mode. You only need Python and pip.
 
 ## Install the preview
 
-Use a matching pair of wheels from the same build. `openai-agents` provides `agents.codex`. `openai-agents-codex-native` provides the compiled extension and installs the matching Codex helper binaries. You only need Python and pip on the machine that runs your application.
-
-**Availability.** Look for both package names in the assets of an [SDK prerelease](https://github.com/openai/openai-agents-python/releases). The older single-wheel previews use a different API. Before the first two-wheel release, use a [release PR build](#install-from-a-release-pr) or [build from source](#build-from-source).
+Choose a platform, create an environment and install the wheel from a [release PR](#install-from-a-release-pr) or a [published prerelease](#install-from-a-github-prerelease). This guide applies to builds from `v1-alpha` starting with `v1.0.0-alpha.3`. Earlier previews use different APIs.
 
 ### Choose a platform
 
-Use standard 64-bit CPython 3.10 through 3.14. Choose the native wheel for the system running Python. The `py3-none-any` SDK wheel works on all four targets.
+Use standard 64-bit CPython 3.10 through 3.14. Choose the wheel for the system running Python.
 
-| System | Native wheel tag |
+| System | Platform tag |
 | --- | --- |
 | Linux x86-64, glibc 2.28 or newer | `manylinux_2_28_x86_64` |
 | Linux ARM64, glibc 2.28 or newer | `manylinux_2_28_aarch64` |
@@ -37,21 +35,21 @@ py -3 -m venv .venv
 
 ### Install from a GitHub prerelease
 
-In the prerelease notes, copy the `python -m pip install` command for your platform. Run it in the activated environment. The command supplies two wheel URLs and their SHA-256 digests. pip verifies both downloads and installs the dependencies from your package index. Continue to [Check the installation](#check-the-installation).
+In the prerelease notes, copy the `python -m pip install` command for your platform. Run it in the activated environment. The command pins the wheel by URL and SHA-256 digest. pip verifies the download and installs the dependencies from your package index. Continue to [Check the installation](#check-the-installation).
 
 ### Install from a release PR
 
-On GitHub, sign in and open the release PR into `v1-alpha`. Under **Checks**, open the successful **Codex release wheels** run for the commit you want. In the run summary, download the `codex-<platform>-<commit>-<attempt>` artifact for your platform. These artifacts expire after 14 days. Ordinary PRs only build the extension for tests.
+On GitHub, sign in and open the release PR into `v1-alpha`. Under **Checks**, open the successful **Codex release wheels** run for the commit you want. In the run summary, download the `codex-<platform>-<commit>-<attempt>` artifact for your platform. These artifacts expire after 14 days.
 
-Extract the ZIP into an empty directory. With your virtual environment active, change to that directory. Check both wheels against `SHA256SUMS` before installing them.
+Extract the ZIP into an empty directory. With your virtual environment active, change to that directory. You should see one `openai_agents-*.whl` and a file named `SHA256SUMS`. Verify the checksum before installing.
 
-On Linux, run `sha256sum -c SHA256SUMS`. On macOS, run `shasum -a 256 -c SHA256SUMS`. If both checks pass, run the following command.
+On Linux, run `sha256sum -c SHA256SUMS`. On macOS, run `shasum -a 256 -c SHA256SUMS`. If the checksum matches, run the following command.
 
 ```sh
 python -m pip install --only-binary=:all: ./*.whl
 ```
 
-On Windows, compare the output of `Get-FileHash *.whl -Algorithm SHA256` to `SHA256SUMS`. If both hashes match, run the following command in PowerShell.
+On Windows, compare the output of `Get-FileHash *.whl -Algorithm SHA256` to `SHA256SUMS`. If the checksum matches, run the following command in PowerShell.
 
 ```powershell
 python -m pip install --only-binary=:all: (Get-ChildItem -Name *.whl)
@@ -60,7 +58,7 @@ python -m pip install --only-binary=:all: (Get-ChildItem -Name *.whl)
 ### Check the installation
 
 ```sh
-python -m agents.codex
+python -m agents
 ```
 
 Expect `0.172.0`, the version of Codex linked through PyO3. This check loads the extension without an API key or a model request.
@@ -69,18 +67,18 @@ Expect `0.172.0`, the version of Codex linked through PyO3. This check loads the
 
 Set `OPENAI_API_KEY` in your application environment. For the examples below, set `OPENAI_MODEL` to a model ID your project can use, such as `gpt-5.4`.
 
-Save this as `first_turn.py` and run `python first_turn.py`. Expect a billable model request and a printed reply. `environment=None` disables the built-in shell and file tools.
+Save this as `first_turn.py` and run `python first_turn.py`. Expect a billable model request and a printed reply. The built-in shell and file tools are disabled by default.
 
 ```python
 import asyncio
 import os
 
-from agents.codex import Agent
+from agents import Agent
 
 
 async def main():
     agent = Agent(model=os.environ["OPENAI_MODEL"])
-    result = await agent.run("Pick a neighborhood in Lisbon.", environment=None)
+    result = await agent.run("Pick a neighborhood in Lisbon.")
     print(result.output_text)
 
 
@@ -95,7 +93,7 @@ Save this as `resume.py` and run `python resume.py` with the same environment va
 import asyncio
 import os
 
-from agents.codex import Agent, Session, SQLiteSessionStorage
+from agents import Agent, Session, SQLiteSessionStorage
 
 
 async def main():
@@ -134,7 +132,7 @@ New sessions start without shell or file access. To grant access to the worker's
 | `environment=LocalEnvironment(workspace_directory="./repo")` | Local commands in the selected workspace. |
 | `environment=Sandbox(id=..., url=..., cwd=..., token=...)` | Commands on a Codex exec server. Use TLS outside loopback and supply the sandbox again on resume. |
 
-Import `LocalEnvironment`, `Sandbox`, and `local_sandbox` from `agents.codex`. For a temporary local exec server, use `async with local_sandbox("./repo") as box` and pass `environment=box`. Linux sandboxing requires user namespaces. Run `python -m agents.codex.sandbox --help` for direct and outbound connections.
+Import `LocalEnvironment`, `Sandbox`, and `local_sandbox` from `agents`. For a temporary local exec server, use `async with local_sandbox("./repo") as box` and pass `environment=box`. Linux sandboxing requires user namespaces. Run `python -m agents.sandbox --help` for direct and outbound connections.
 
 ## Build from source
 
@@ -150,10 +148,10 @@ cd openai-agents-python
 In a [fresh virtual environment](#create-an-environment), run the following commands from the repository root. The first installation compiles the Rust extension.
 
 ```sh
-python -m pip install . ./native/codex
-python -m agents.codex
+python -m pip install .
+python -m agents
 ```
 
 ## Test without an API key
 
-From the repository root with both packages installed, run `python -m pip install pytest` and `python -m pytest integration_tests/codex`. These tests use a loopback model server. The PostgreSQL tests also require `psycopg[binary]>=3.2,<4` and local PostgreSQL server tools.
+From the repository root with the v1 SDK installed, run `python -m pip install pytest` and `python -I -m pytest native/codex/tests`. These tests use a loopback model server. The PostgreSQL tests also require `psycopg[binary]>=3.2,<4` and local PostgreSQL server tools.

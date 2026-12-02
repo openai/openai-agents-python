@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  sdk:
+  candidate:
     if: >-
       github.repository == 'openai/openai-agents-python' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -20,18 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.candidate.outputs.version }}
-      wheel: ${{ steps.sdk.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
-        with:
-          version: '0.11.14'
-          python-version: '3.12'
-          enable-cache: false
-      - name: Require a matching alpha version before building either wheel
+      - name: Require a matching alpha version before building the SDK
         id: candidate
         shell: python
         run: |
@@ -46,17 +40,9 @@ jobs:
               raise SystemExit(f'Expected SDK version {version}, found {sdk}.')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print(f'version={version}', file=output)
-      - run: uv build --wheel
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        id: sdk
-        with:
-          name: sdk-${{ github.run_attempt }}
-          path: dist/openai_agents-${{ steps.candidate.outputs.version }}-py3-none-any.whl
-          if-no-files-found: error
-          retention-days: 14
 
   wheels:
-    needs: sdk
+    needs: candidate
     strategy:
       fail-fast: false
       matrix:
@@ -80,7 +66,7 @@ jobs:
       run:
         shell: bash
     env:
-      VERSION: ${{ needs.sdk.outputs.version }}
+      VERSION: ${{ needs.candidate.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
       RUSTUP_TOOLCHAIN: '1.99.1'
       CARGO_INCREMENTAL: '0'
@@ -103,19 +89,14 @@ jobs:
         if: runner.os == 'Linux'
         run: bash .github/scripts/setup-codex-manylinux.sh
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          artifact-ids: ${{ needs.sdk.outputs.wheel }}
-          merge-multiple: true
-          path: dist
-      - name: Compile the native extension
+      - name: Compile the SDK wheel
         run: |
           args="--profile release"
           if [[ "$RUNNER_OS" == Linux ]]; then
             args="$args --compatibility manylinux_2_28"
           fi
-          uv build --wheel --python 3.12 native/codex --config-setting "build-args=$args" --out-dir dist
-      - name: Check the wheel pair and generate the release install command
+          uv build --wheel --python 3.12 --config-setting "build-args=$args" --out-dir dist
+      - name: Verify the wheel and generate the release install command
         shell: python
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
@@ -124,26 +105,19 @@ jobs:
           from pathlib import Path
           version, platform = os.environ['VERSION'], os.environ['PLATFORM']
           dist = Path('dist')
-          files = [
-              f'openai_agents-{version}-py3-none-any.whl',
-              f'openai_agents_codex_native-{version}-cp310-abi3-{platform}.whl',
-          ]
-          if set(files) != {p.name for p in dist.glob('*.whl')}:
-              raise SystemExit(f'Expected exactly {files}')
+          name = f'openai_agents-{version}-cp310-abi3-{platform}.whl'
+          if [p.name for p in dist.glob('*.whl')] != [name]:
+              raise SystemExit(f'Expected a single {name} wheel')
           tag = os.environ['GITHUB_HEAD_REF'].removeprefix('release/')
-          url = 'https://github.com/openai/openai-agents-python/releases/download/' + tag
-          sums, links = [], []
-          for name in files:
-              digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
-              sums.append(f'{digest}  {name}\n')
-              links.append(f'"{url}/{name}#sha256={digest}"')
-          (dist / 'SHA256SUMS').write_text(''.join(sums))
+          url = f'https://github.com/openai/openai-agents-python/releases/download/{tag}/{name}'
+          digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
+          (dist / 'SHA256SUMS').write_text(f'{digest}  {name}\n')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
               print(f'### {platform} at {os.environ["SOURCE_SHA"]}\n', file=summary)
               print('Install after publication.\n\n~~~sh', file=summary)
-              print('python -m pip install --only-binary=:all:', *links, file=summary)
+              print('python -m pip install --only-binary=:all:', f'"{url}#sha256={digest}"', file=summary)
               print('~~~', file=summary)
-      - name: Exercise both installed wheels outside the checkout
+      - name: Exercise the installed SDK outside the checkout
         working-directory: ${{ runner.temp }}
         run: |
           source_dir="$GITHUB_WORKSPACE"
@@ -153,8 +127,9 @@ jobs:
             python="verify-$version/bin/python"
             if [[ "$RUNNER_OS" == Windows ]]; then python="verify-$version/Scripts/python.exe"; fi
             uv pip install --python "$python" --only-binary=:all: "$source_dir"/dist/*.whl pytest
-            "$python" -I -c 'from agents.codex import codex_version; from importlib.metadata import version; assert codex_version() == version("openai-codex-cli-bin")'
-            "$python" -I -m pytest "$source_dir/integration_tests/codex/test_session.py::test_collect_result_after_partial_or_complete_stream"
+            "$python" -I -m agents
+            "$python" -I -m pytest "$source_dir/native/codex/tests/test_session.py::test_codex_is_the_only_agent_loop" \
+              "$source_dir/native/codex/tests/test_session.py::test_collect_result_after_partial_or_complete_stream"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

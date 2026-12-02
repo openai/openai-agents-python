@@ -5,8 +5,9 @@ on:
     paths:
       - '.github/workflows/codex-sessions.yml'
       - 'native/codex/**'
-      - 'src/agents/codex/**'
-      - 'integration_tests/codex/**'
+      - 'Makefile'
+      - 'pyrightconfig.json'
+      - 'uv.lock'
       - 'pyproject.toml'
 
 permissions:
@@ -28,16 +29,18 @@ jobs:
           version: '0.11.14'
           python-version: '3.12'
           enable-cache: false
-      - name: Check Rust formatting
+      - name: Check v1 sources
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
-          cargo fmt --manifest-path native/codex/Cargo.toml --check
-      - name: Build the SDK and its native companion
+          uv sync --locked --all-extras --group dev --no-install-project
+          make format-check lint typecheck
+      - name: Build and install the development wheel
         run: |
-          uv build --wheel
-          uv build --wheel native/codex --config-setting 'build-args=--profile dev' --out-dir dist
-      - name: Run offline tests against the installed wheels
+          uv build --wheel --config-setting 'build-args=--profile dev'
+          uv pip install --only-binary=:all: dist/*.whl
+      - name: Run offline tests against the installed SDK
+        working-directory: ${{ runner.temp }}
         run: |
-          uv venv
-          uv pip install dist/*.whl pytest 'psycopg[binary]>=3.2,<4'
-          .venv/bin/python -m pytest integration_tests/codex
+          python="$GITHUB_WORKSPACE/.venv/bin/python"
+          "$python" -I -m agents
+          "$python" -I -m pytest "$GITHUB_WORKSPACE/native/codex/tests"
