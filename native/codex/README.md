@@ -206,7 +206,9 @@ The store holds a transaction and connection for the turn. A competing worker re
 
 ## Hooks, approvals, and child agents
 
-Configure command hooks on the agent. Install the hook command in the selected execution environment. Hooks receive event JSON on stdin and run with the executor user's access.
+Configure command hooks on the agent. Hook commands receive event JSON on stdin and run with the executor user's access.
+
+Install the hook command in the selected execution environment. Use a trusted absolute path outside agent-writable directories. Set ownership and permissions so agents and untrusted contributors cannot modify or replace the executable or any parent directory.
 
 ```python
 import os
@@ -216,7 +218,14 @@ from openai_agents.codex import Hook
 
 agent = Agent(
     model=os.environ["OPENAI_MODEL"],
-    hooks=[Hook(event="PreToolUse", matcher="Bash", command="./check-command", timeout=5)],
+    hooks=[
+        Hook(
+            event="PreToolUse",
+            matcher="Bash",
+            command="/opt/agent-hooks/check-command",
+            timeout=5,
+        )
+    ],
 )
 ```
 

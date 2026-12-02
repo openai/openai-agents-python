@@ -1,0 +1,360 @@
+"""Expose application-owned MCP connections as Codex function tools."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import re
+from collections.abc import Awaitable, Callable, Collection
+from copy import deepcopy
+from io import StringIO
+from typing import Any, TypeAlias
+
+from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from mcp import Tool as MCPTool
+from pydantic import BaseModel
+from referencing import Registry
+
+from openai_agents.classic.mcp import MCPServerSse, MCPServerStdio, MCPServerStreamableHttp
+from openai_agents.classic.mcp._compat import (
+    result_is_error,
+    result_structured_content,
+    tool_input_schema,
+)
+from openai_agents.codex.tool import FunctionTool
+
+_Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
+_OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
+
+
+class _JsonBudget:
+    """Count decoded values by reference, including extra MCP fields, across pages."""
+
+    def __init__(self) -> None:
+        self.nodes = 0
+        self.text_bytes = 0
+
+    def check(self, item: Any, depth: int = 0) -> None:
+        self.nodes += 1
+        if depth > 32 or self.nodes > 2048:
+            raise ValueError("MCP JSON exceeds the depth or size limit")
+        if isinstance(item, str):
+            if len(item) > 65536 - self.text_bytes:
+                raise ValueError("MCP JSON exceeds the text limit")
+            self.text_bytes += len(item.encode())
+            if self.text_bytes > 65536:
+                raise ValueError("MCP JSON exceeds the text limit")
+        elif isinstance(item, (dict, BaseModel)):
+            # Model iteration includes extension fields without a recursive dump.
+            for key, child in item.items() if isinstance(item, dict) else item:
+                self.check(key, depth + 1)
+                self.check(child, depth + 1)
+        elif isinstance(item, list):
+            for child in item:
+                self.check(child, depth + 1)
+        elif item is not None and not isinstance(item, (int, float)):
+            raise ValueError("Expected a JSON-compatible MCP value")
+
+
+_LEAF_KEYWORDS = frozenset(
+    {
+        "type",
+        "title",
+        "description",
+        "default",
+        "examples",
+        "format",
+        "readOnly",
+        "writeOnly",
+        "deprecated",
+        "$comment",
+        "enum",
+        "const",
+        "required",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+    }
+)
+
+
+def _schema_cost(schema: dict[str, Any]) -> int:
+    # Visit only schema positions. A property named "pattern" is ordinary data.
+    # Count repeated references on every path, including acyclic fan-out.
+    definitions = schema.get("$defs", {})
+    cost = 0
+
+    def visit(node: Any, depth: int) -> None:
+        nonlocal cost
+        cost += 1
+        if depth > 24 or cost > 512:
+            raise ValueError("MCP schema is too complex")
+        if isinstance(node, bool):
+            return
+        if not isinstance(node, dict):
+            raise ValueError("Expected an MCP schema object")
+        for key, value in node.items():
+            if key in _LEAF_KEYWORDS:
+                if key in ("enum", "required") and isinstance(value, list):
+                    cost += len(value)
+                    if cost > 512:
+                        raise ValueError("MCP schema is too complex")
+            elif key == "$schema" and node is schema:
+                continue
+            elif key == "$ref":
+                if not isinstance(value, str) or not re.fullmatch(r"#/\$defs/[\w.-]+", value):
+                    raise ValueError("MCP schemas require a local $defs reference")
+                name = value.rsplit("/", 1)[1]
+                if not isinstance(definitions, dict) or name not in definitions:
+                    raise ValueError("Unknown MCP schema reference")
+                visit(definitions[name], depth + 1)
+            elif key == "properties" or (key == "$defs" and node is schema):
+                if not isinstance(value, dict):
+                    raise ValueError("Expected an MCP schema mapping")
+                for child in value.values():
+                    visit(child, depth + 1)
+            elif key in ("items", "additionalProperties"):
+                visit(value, depth + 1)
+            elif key in ("allOf", "anyOf", "oneOf", "prefixItems") and isinstance(value, list):
+                for child in value:
+                    visit(child, depth + 1)
+            elif key == "uniqueItems" and value is False:
+                continue
+            else:
+                raise ValueError(f"Unsupported MCP schema keyword: {key}")
+
+    visit(schema, 0)
+    return cost
+
+
+def _encode_output(value: dict[str, Any], limit: int) -> str:
+    """Reject large scalars before the encoder creates a whole escaped string."""
+    remaining = limit
+
+    def check(item: Any, depth: int) -> None:
+        nonlocal remaining
+        if depth > 32:
+            raise ValueError("MCP output exceeds the depth limit")
+        # Each node needs at least one character. Four bits per decimal digit
+        # gives a lower bound without first converting a large integer to text.
+        if isinstance(item, str):
+            remaining -= max(1, len(item))
+        elif isinstance(item, int):
+            remaining -= max(1, (item.bit_length() + 3) // 4)
+        else:
+            remaining -= 1
+        if remaining < 0:
+            raise ValueError("MCP output exceeds max_output_chars limit")
+        if isinstance(item, dict):
+            for key, child in item.items():
+                check(key, depth + 1)
+                check(child, depth + 1)
+        elif isinstance(item, (list, tuple)):
+            for child in item:
+                check(child, depth + 1)
+
+    check(value, 0)
+    encoded = StringIO()
+    for chunk in json.JSONEncoder(ensure_ascii=False, allow_nan=False).iterencode(value):
+        if len(chunk) > limit - encoded.tell():
+            raise ValueError("MCP output exceeds max_output_chars limit")
+        encoded.write(chunk)
+    return encoded.getvalue()
+
+
+def _check_server_policy(server: _Server, tool: MCPTool | None = None) -> None:
+    if server.max_retry_attempts != 0:
+        raise ValueError("MCP call retries must be disabled (max_retry_attempts=0)")
+    tool_filter = server.tool_filter
+    if (
+        server.tool_input_guardrails
+        or server.tool_output_guardrails
+        or server.tool_meta_resolver is not None
+        or server.custom_data_extractor is not None
+        or server._get_failure_error_function(None) is not None
+        or callable(tool_filter)
+    ):
+        raise ValueError(
+            "Classic guardrails, dynamic filters, metadata, custom data and failure callbacks "
+            "require a Classic runner"
+        )
+    if tool is not None and tool_filter is not None:
+        if not server._apply_static_tool_filter([tool], tool_filter):
+            raise ValueError("MCP tool blocked by server filter")
+
+
+async def mcp_tools(
+    server: _Server,
+    *,
+    server_name: str,
+    allowed_tools: Collection[str],
+    max_output_chars: int,
+    output_transform: _OutputTransform | None = None,
+    needs_approval: bool = False,
+) -> list[FunctionTool]:
+    """Discover an explicit allowlist on an already connected MCP server.
+
+    Pass the returned ``FunctionTool`` objects to ``Agent.tools``.
+    Use a distinct ``server_name`` for each server in an agent.
+
+    Lifecycle:
+        - Connect and clean up in the application's owning task.
+        - Configure ``max_retry_attempts=0``; this adapter never replays calls.
+        - Set ``max_list_pages`` to a positive integer to bound discovery.
+        - Discovery bypasses the tool cache and binds authorization to this session.
+        - After a failed/cancelled call or reconnect, discard these tools and rediscover.
+        - The agent must approve each call when the server or ``needs_approval`` requires it.
+        - Callable approval policies require approval on every call without a Classic context.
+        - Classic guardrails, dynamic filters and other runner callbacks prevent discovery.
+        - Custom ``list_tools`` and ``call_tool`` overrides must forward ``_page_check`` and
+          ``_dispatch_check``, respectively. Check each decoded page before retaining tools.
+
+    Output policy:
+        - A result can contain up to 2,048 text blocks and structured content.
+        - Default JSON encoding allows up to 32 levels of nesting, including the payload.
+        - The transform receives content strings and structuredContent, without MCP metadata.
+        - A synchronous or asynchronous transform must return text; failures have no raw fallback.
+        - The JSON envelope preserves ``isError`` separately from transformed ``output``.
+        - The limit counts the entire envelope's characters; oversized output raises.
+        - Configure read limits on the transport. It decodes results before this adapter runs.
+        - The application controls memory use in a custom transform.
+        - Native failure status is unavailable through the stock text-only function callback.
+
+    Use a bounded subset of Draft 2020-12 with local, nonrecursive ``#/$defs/name``
+    references. Discovery rejects unsupported keywords, including regular
+    expressions and array uniqueness checks. All decoded discovery pages share
+    a limit of 2,048 nodes (including keys) and 64 KiB of UTF-8 text. This
+    includes hidden tools, cursors and extra fields before filtering or caching.
+    Each call's arguments have the same limits.
+    Both allow nesting up to 32 levels. An expanded
+    schema allows 24 levels and 512 entries (subschemas, enum values and required
+    names). The entry count times the argument node count cannot exceed 32,768.
+    """
+    if not isinstance(server, (MCPServerStdio, MCPServerSse, MCPServerStreamableHttp)):
+        raise TypeError("Use a session-backed MCP server with application-owned lifecycle")
+    if "_dispatch_check" not in inspect.signature(server.call_tool).parameters:
+        raise TypeError("MCP call_tool overrides must accept and forward _dispatch_check")
+    if "_page_check" not in inspect.signature(server.list_tools).parameters:
+        raise TypeError("MCP list_tools overrides must accept and forward _page_check")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", server_name):
+        raise ValueError("server_name must contain only letters, digits, underscores or hyphens")
+    if isinstance(allowed_tools, str):
+        raise TypeError("allowed_tools must be a collection of tool names")
+    if (
+        isinstance(max_output_chars, bool)
+        or not isinstance(max_output_chars, int)
+        or max_output_chars <= 0
+    ):
+        raise ValueError("max_output_chars must be a positive integer")
+    _check_server_policy(server)
+    pages = server.max_list_pages
+    if isinstance(pages, bool) or not isinstance(pages, int) or pages < 1:
+        raise ValueError("Set max_list_pages to a positive integer before discovery")
+    session = server.session
+    if session is None:
+        raise RuntimeError("Connect the MCP server before discovery")
+    allowed = frozenset(allowed_tools)
+    server.invalidate_tools_cache()  # type: ignore[no-untyped-call]
+    discovery = _JsonBudget()
+    discovered = await server.list_tools(_page_check=discovery.check)
+    if not discovery.nodes:
+        raise ValueError("MCP list_tools must check each page with _page_check")
+    if server.session is not session:
+        raise RuntimeError("MCP connection changed during discovery; repeat discovery")
+    _check_server_policy(server)
+    # An application override can add or modify tools after it fetches pages.
+    _JsonBudget().check(discovered)
+    selected = [tool for tool in discovered if tool.name in allowed]
+    if {tool.name for tool in selected} != allowed:
+        raise ValueError("Unknown MCP tools in allowed_tools")
+    if len(selected) != len(allowed):
+        raise ValueError("Duplicate MCP tool names in discovery")
+    valid = True
+
+    def make_tool(tool: MCPTool) -> FunctionTool:
+        name = tool.name
+        # Resolve against the server's original name. Without a Classic agent
+        # the existing resolver requires approval for every callable policy.
+        approval = (
+            needs_approval or server._get_needs_approval_for_tool(tool, agent=None) is not False
+        )
+
+        def check_connection() -> None:
+            nonlocal valid
+            if server.session is not session or tool.name != name:
+                valid = False
+            if not valid:
+                raise RuntimeError("MCP tools need fresh discovery and authorization")
+            _check_server_policy(server, tool)
+            if not approval and server._get_needs_approval_for_tool(tool, agent=None) is not False:
+                raise ValueError("MCP approval policy changed; repeat discovery")
+
+        qualified = f"mcp_{len(server_name)}_{server_name}_{name}"
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", qualified):
+            raise ValueError(
+                "Qualified MCP tool names must use ASCII name characters and fit in 64 characters"
+            )
+        schema = deepcopy(tool_input_schema(tool))
+        if schema.get("$schema", "https://json-schema.org/draft/2020-12/schema") != (
+            "https://json-schema.org/draft/2020-12/schema"
+        ):
+            raise ValueError("MCP tool schemas must use JSON Schema Draft 2020-12")
+        cost = _schema_cost(schema)
+        Draft202012Validator.check_schema(schema)
+        # An empty registry permits local references without retrieving remote resources.
+        validator = Draft202012Validator(schema, registry=Registry())
+
+        async def handler(arguments: dict[str, Any]) -> str:
+            nonlocal valid
+            check_connection()
+            budget = _JsonBudget()
+            budget.check(arguments)
+            if budget.nodes * cost > 32768:
+                raise ValueError("MCP arguments exceed the validation work limit")
+            if not validator.is_valid(arguments):
+                raise ValueError("Invalid MCP tool arguments")
+            try:
+                result = await server.call_tool(name, arguments, _dispatch_check=check_connection)
+            except BaseException:
+                valid = False
+                raise
+            check_connection()
+            if len(result.content) > 2048:
+                raise ValueError("MCP result exceeds the limit of 2,048 content blocks")
+            if any(block.type != "text" for block in result.content):
+                raise ValueError("Only MCP text content and structured content are supported")
+            payload = {
+                "content": [block.text for block in result.content if block.type == "text"],
+                "structuredContent": result_structured_content(result),
+            }
+            output = (
+                _encode_output(payload, max_output_chars)
+                if output_transform is None
+                else output_transform(payload)
+            )
+            if inspect.isawaitable(output):
+                output = await output
+            if not isinstance(output, str):
+                raise TypeError("MCP output_transform must return text")
+            check_connection()
+            return _encode_output(
+                {"isError": bool(result_is_error(result)), "output": output},
+                max_output_chars,
+            )
+
+        return FunctionTool(
+            name=qualified,
+            description=tool.description or "",
+            parameters=deepcopy(schema),
+            handler=handler,
+            needs_approval=approval,
+        )
+
+    return [make_tool(tool) for tool in selected]
