@@ -2,6 +2,8 @@
 
 The v1 SDK keeps the `openai-agents` distribution name and moves SDK imports from `agents` to `openai_agents`. Use Classic to keep a workflow on the Python loop, or port the workflow to Codex. v1 provides no `agents` alias and does not migrate code or conversations automatically.
 
+If you are choosing between running the loop in your application and using a hosted service, [compare the interfaces](README.md#choose-an-interface) first.
+
 Keep your existing v0 dependency lock and [install v1](native/codex/README.md#install-v1) in a separate virtual environment while testing the change. Classic support during v1.x focuses on major bugs and security fixes.
 
 ## Update existing imports

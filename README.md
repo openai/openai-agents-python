@@ -41,16 +41,23 @@ Expect an answer of two days, though the wording can vary.
 
 ## Why Codex?
 
-The v1 Agents SDK runs the same engine as Codex inside your Python app without starting an App Server. That engine can call tools such as `delivery_days`, save checkpoints, and delegate to child agents for work beyond coding.
+The v1 SDK embeds the engine used by the Codex CLI in your Python worker without running an App Server. When `delivery_days` returns `2`, Codex adds the result to the conversation and asks the model for the next step. With workspace access, it can use a failing test's output to guide an edit and rerun.
+
+Codex can also [compact growing context](https://openai.com/index/unrolling-the-codex-agent-loop/), delegate to child agents, and save checkpoints so another worker can resume the conversation. As SDK versions adopt [Codex loop improvements](https://developers.openai.com/blog/codex-as-a-platform), your application gets them without reimplementing the loop in Python.
 
 See how to [resume a conversation](native/codex/README.md#run-and-resume-a-conversation), [grant workspace access](native/codex/README.md#choose-where-to-run-commands), [add optional dependencies](native/codex/README.md#install-optional-dependencies), or [build from source](native/codex/README.md#build-from-source).
 
 ## Choose an interface
 
-- Use this SDK to embed the Codex loop in your Python worker.
-- Use the hosted [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) when OpenAI should run the loop and manage session state, context compaction, and recovery. You can still choose a self-hosted execution environment.
-- Use the [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) to drive Codex programmatically for coding tasks such as CI and repository automation. Its Python library controls a local Codex App Server over JSON-RPC.
-- Use [Codex App Server](https://learn.chatgpt.com/docs/app-server) to build a custom Codex client with authentication, history, approvals, and streamed events.
+| Interface | Task | Who runs the loop or workflow | Example |
+| --- | --- | --- | --- |
+| [Agents SDK](#install) | Build an agent with your Python tools. | Your Python worker runs Codex. | Estimate delivery time. |
+| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Let OpenAI run an agent. | OpenAI runs the loop and manages session state. | Investigate an alert and resume the session. |
+| [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | Automate Codex for coding tasks. | Its Python library controls a local App Server. | Diagnose a failing CI job. |
+| [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/) | Call a model directly. | Your application manages workflow steps and custom tool calls. | Classify a support ticket. |
+| [Codex App Server](https://learn.chatgpt.com/docs/app-server) | Build a custom Codex client. | App Server runs Codex while your client handles the interface. | Build an editor chat with approvals and streamed events. |
+
+Consider the Agents SDK for an on-premises loop or a Zero Data Retention (ZDR) configuration. Model requests still go to the configured provider, and ZDR requires approval and eligible endpoints and features. See [hosting and data retention](native/codex/README.md#hosting-and-data-retention) for the conditions.
 
 ## Moving from v0
 
