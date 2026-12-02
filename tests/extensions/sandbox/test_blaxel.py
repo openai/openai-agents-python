@@ -3629,7 +3629,73 @@ class TestMountsModule:
             _FakeExecResultForMount(exit_code=0, stdout=b"apt"),  # detect pkg mgr
             _FakeExecResultForMount(exit_code=0),  # apt-get install succeeds
         ]
-        await _install_tool(session, "gcsfuse")  # type: ignore[arg-type]
+        await _install_tool(session, "s3fs")  # type: ignore[arg-type]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_credentials", [False, True])
+    async def test_activate_gcs_requires_provisioned_gcsfuse(self, with_credentials: bool) -> None:
+        from agents.extensions.sandbox.blaxel.mounts import BlaxelCloudBucketMountStrategy
+        from agents.sandbox.entries import GCSMount
+
+        strategy = BlaxelCloudBucketMountStrategy()
+        mount = GCSMount(
+            bucket="example-bucket",
+            mount_strategy=strategy,
+            service_account_credentials='{"type":"service_account"}' if with_credentials else None,
+        )
+        session = _FakeMountSession()
+        session.state.manifest = Manifest(
+            entries={"data": mount}
+        ).with_in_container_mount_credential_exposure_acknowledged("data")
+        session._next_results = [_FakeExecResultForMount(exit_code=1)]
+
+        with pytest.raises(MountConfigError, match="preinstall gcsfuse"):
+            await strategy.activate(
+                mount,
+                session,  # type: ignore[arg-type]
+                Path("/workspace/data"),
+                Path("/workspace"),
+            )
+
+        assert len(session.exec_calls) == 1
+        assert session.write_calls == []
+        assert session.persist_workspace_skip_paths == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("read_only", [False, True])
+    async def test_activate_gcs_preserves_provisioned_mount(self, read_only: bool) -> None:
+        from agents.extensions.sandbox.blaxel.mounts import BlaxelCloudBucketMountStrategy
+        from agents.sandbox.entries import GCSMount
+
+        strategy = BlaxelCloudBucketMountStrategy()
+        mount = GCSMount(
+            bucket="example-bucket",
+            prefix="data files/",
+            read_only=read_only,
+            mount_strategy=strategy,
+        )
+        session = _FakeMountSession()
+        session.state.manifest = Manifest(entries={"data": mount})
+
+        result = await strategy.activate(
+            mount,
+            session,  # type: ignore[arg-type]
+            Path("/workspace/data"),
+            Path("/workspace"),
+        )
+
+        assert result == []
+        assert len(session.exec_calls) == 3
+        command = shlex.split(session.exec_calls[-1][0][2])
+        assert command == [
+            "gcsfuse",
+            "--anonymous-access",
+            *(["-o", "ro"] if read_only else []),
+            "--only-dir=data files",
+            "example-bucket",
+            "/workspace/data",
+        ]
+        assert session.write_calls == []
 
     @pytest.mark.asyncio
     async def test_install_tool_fails_after_retries(self) -> None:
