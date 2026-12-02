@@ -39,7 +39,16 @@ class _Turn:
             return
         self.advance.set()
         self.control.interrupt()
-        failure = await asyncio.shield(self.reader)
+        cancelled = False
+        while not self.reader.done():
+            try:
+                await asyncio.shield(self.reader)
+            except asyncio.CancelledError:
+                # Repeated cancellation must not abandon callback or snapshot cleanup.
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+        failure = self.reader.result()
         if failure is not None:
             raise failure
 
@@ -139,12 +148,15 @@ class Session:
                                 await self._engine._request("prepare", {})
                             )
                         self._state["session_id"] = self.id
-                        if not self._resuming:
-                            self._state["sdk_settings"] = deepcopy(self._engine._settings)
                         self._engine._session_id = self.id
-                        record.state = self._state
                     else:
                         self._id = self._engine._session_id
+                    if self._state is not None:
+                        new_record = self._storage is not None and not self._resuming
+                        settings = self._engine._settings
+                        if new_record or (settings is not None and settings["version"] == 2):
+                            self._engine._save_settings(self._state)
+                        record.state = self._state
                 self._callbacks = callbacks
             except BaseException:
                 await self._engine._close()
@@ -173,7 +185,14 @@ class Session:
         return deepcopy(self._state)
 
     async def run(self, input: str | None = None, *, text: str | None = None) -> RunResult:
-        """Run one turn on this conversation."""
+        """Run one turn on this conversation.
+
+        Use ``asyncio.wait_for(session.run(...), timeout=...)`` for a local deadline.
+        Cancellation interrupts this turn and waits for callback and snapshot cleanup
+        before propagating, leaving the session usable after a successful interruption.
+        Cleanup can exceed the deadline; callbacks must cooperate with cancellation.
+        No successor turn is started automatically.
+        """
         text = _turn_input(input, text)
         return await _drain(self.stream(text))
 

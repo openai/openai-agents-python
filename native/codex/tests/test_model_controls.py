@@ -1,0 +1,154 @@
+import asyncio
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from openai_agents.codex import (
+    Agent,
+    InMemorySessionStorage,
+    Reasoning,
+    Runner,
+    Session,
+    ToolCallOutputItem,
+    function_tool,
+)
+from openai_agents.codex.testing import MockModel
+
+
+def test_prompt_cache_identity_survives_turns_and_reopen(mock_model: MockModel) -> None:
+    for text in ("First.", "Second.", "Third.", "Fourth.", "Left.", "Right."):
+        mock_model.reply(text)
+
+    async def chat() -> None:
+        agent = Agent(model="fixture-model")
+        storage = InMemorySessionStorage()
+        async with agent.session(environment=None, storage=storage) as session:
+            first = await session.run("Start.")
+            second = await session.run("Continue.")
+            assert first.session_id == second.session_id == session.id
+            session_id = session.id
+
+        third = await Runner.run(
+            agent, "Reopen.", environment=None, storage=storage, session_id=session_id
+        )
+        fourth = await Runner.run(
+            agent, "Reopen again.", environment=None, storage=storage, session_id=session_id
+        )
+        assert third.session_id == fourth.session_id == session_id
+        async with (
+            agent.session(environment=None) as left,
+            agent.session(environment=None) as right,
+        ):
+            results = await asyncio.gather(left.run("Left."), right.run("Right."))
+            assert results[0].session_id != results[1].session_id
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
+    keys = [request["prompt_cache_key"] for request in mock_model.requests]
+    assert len(keys) == 6
+    assert all(isinstance(key, str) and key for key in keys)
+    assert keys[:4] == [keys[0]] * 4
+    assert len({keys[0], *keys[4:]}) == 3
+
+
+def test_application_search_uses_only_the_selected_backend(mock_model: MockModel) -> None:
+    calls: list[str] = []
+
+    @function_tool
+    async def search_catalog(query: str) -> dict[str, str]:
+        """Search the application's selected catalog."""
+        calls.append(query)
+        return {"title": "Fixture result", "url": "https://example.invalid/result"}
+
+    mock_model.call("search_catalog", {"query": "Fixture query"}, call_id="search_fixture")
+    mock_model.reply("Fixture answer.")
+    result = asyncio.run(
+        asyncio.wait_for(
+            Runner.run(
+                Agent(model="fixture-model", tools=[search_catalog]),
+                "Search the catalog.",
+                environment=None,
+            ),
+            timeout=20,
+        )
+    )
+    assert result.output_text == "Fixture answer."
+    assert calls == ["Fixture query"]
+    first, second = mock_model.requests
+    assert first["model"] == second["model"] == "fixture-model"
+    assert first["prompt_cache_key"] == second["prompt_cache_key"]
+    for request in mock_model.requests:
+        assert not any(tool["type"].startswith("web_search") for tool in request["tools"])
+    spec = next(tool for tool in first["tools"] if tool.get("name") == "search_catalog")
+    assert spec["type"] == "function"
+    output = next(item for item in result.items if isinstance(item, ToolCallOutputItem))
+    assert output.call_id == "search_fixture"
+    assert isinstance(output.output, str)
+    assert json.loads(output.output) == {
+        "title": "Fixture result",
+        "url": "https://example.invalid/result",
+    }
+    forwarded = next(item for item in second["input"] if item["type"] == "function_call_output")
+    assert forwarded["call_id"] == "search_fixture"
+    assert json.loads(forwarded["output"]) == json.loads(output.output)
+
+
+@pytest.mark.parametrize("model", ["fixture-model", "deployment/fixture"])
+def test_reasoning_settings_survive_reopen_and_explicit_agent_override(
+    mock_model: MockModel, model: str
+) -> None:
+    for text in ("First.", "Resumed.", "Updated."):
+        mock_model.reply(text)
+
+    async def chat() -> None:
+        storage = InMemorySessionStorage()
+        agent = Agent(model=model, reasoning=Reasoning(effort="low", summary="detailed"))
+        first = await Runner.run(agent, "Start.", storage=storage, environment=None)
+        async with Session.resume(first.session_id, storage=storage) as session:
+            await session.run("Resume stored settings.")
+        agent.reasoning = Reasoning(effort="high", summary="concise")
+        await Runner.run(
+            agent,
+            "Use explicit settings.",
+            storage=storage,
+            session_id=first.session_id,
+            environment=None,
+        )
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
+    first, resumed, updated = mock_model.requests
+    assert first["model"] == resumed["model"] == updated["model"] == model
+    assert first["reasoning"] == resumed["reasoning"] == {"effort": "low", "summary": "detailed"}
+    assert updated["reasoning"] == {"effort": "high", "summary": "concise"}
+    assert first["prompt_cache_key"] == resumed["prompt_cache_key"] == updated["prompt_cache_key"]
+
+
+def test_embedded_sessions_ignore_inherited_config_without_changing_home(
+    mock_model: MockModel, workspace: Path
+) -> None:
+    home = os.environ["CODEX_HOME"]
+    inherited = 'developer_instructions = "INHERITED_CONFIG_SENTINEL"\n'
+    (Path(home) / "config.toml").write_text(inherited)
+    project_config = workspace / ".codex"
+    project_config.mkdir()
+    (project_config / "config.toml").write_text(inherited)
+    mock_model.reply("Left.")
+    mock_model.reply("Right.")
+
+    async def chat() -> None:
+        agent = Agent(model="fixture-model")
+        async with (
+            agent.session(environment=None) as left,
+            agent.session(workspace=workspace) as right,
+        ):
+            assert os.environ["CODEX_HOME"] == home
+            results = await asyncio.gather(left.run("Left."), right.run("Right."))
+            assert all(result.output_text in ("Left.", "Right.") for result in results)
+            assert os.environ["CODEX_HOME"] == home
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
+    assert os.environ["CODEX_HOME"] == home
+    for request in mock_model.requests:
+        assert "INHERITED_CONFIG_SENTINEL" not in json.dumps(request)
+        assert request["store"] is False
