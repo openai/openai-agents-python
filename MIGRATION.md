@@ -2,7 +2,7 @@
 
 Keep your existing v0 worker and dependency lock while you port one workflow at a time. [Install v1](native/codex/README.md#install-the-preview) in a separate virtual environment. Both versions use the distribution name `openai-agents` and the import name `agents`.
 
-In v1, Codex makes model requests and decides which tools to call. Python supplies the agent's instructions, tools, approvals and storage. There is no runtime switch or Python runner in the v1 package.
+In v1, Codex makes model requests and decides which tools to call. Python supplies the agent's instructions, tools, approvals and storage. If you use `Runner` on v0 or `agents.classic` from an earlier preview, keep that installation in its own environment until you can port the workflow.
 
 ## Port a text turn
 
@@ -44,8 +44,12 @@ print(asyncio.run(answer(os.environ["OPENAI_MODEL"], "Suggest a walk in Lisbon."
 | Streaming | Use `async with agent.stream(prompt) as events`. Iterate over the events and call `await events.get_final_result()`. Update consumers for the v1 event types. |
 | Shell and file tools | [Choose a workspace or sandbox](native/codex/README.md#choose-where-to-run-commands) and test approval and denial. Python function tools run on the worker even without workspace access. |
 | Typed output | `output_text` is text. Validate the output in application code and handle invalid replies before using them. |
-| Guardrails, handoffs, custom model providers and tracing | Review each requirement against v1. Keep the workflow on v0 until you can reproduce the required checks, routing, provider behavior and records. |
+| Speech-to-speech with `RealtimeAgent` | Keep the Realtime connection, audio processing and handoffs in the v0 worker. You can port separate text workflows to v1 independently. |
+| AnyLLM, LiteLLM and other Python model adapters | Keep adapter-based workflows on v0. The v1 agent takes a model ID and Codex sends the request. Passing a model ID alone does not reproduce an adapter's routing or credentials. |
+| Guardrails, handoffs and tracing | Check when validation runs, which agent owns the next turn and which records you need. Keep the workflow on v0 until you can reproduce those behaviors. |
 | Saved conversations | Start v1 sessions in a new store. Use [v1 checkpoints](native/codex/README.md#run-and-resume-a-conversation) to resume them. v0 session rows and `RunState` objects have a different format. |
+
+For JavaScript projects, see the [Vercel AI SDK adapter](https://openai.github.io/openai-agents-js/extensions/ai-sdk/).
 
 ## Roll out one workflow at a time
 
