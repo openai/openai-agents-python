@@ -19,9 +19,8 @@ from openai_agents.codex import (
 )
 from openai_agents.codex.extensions.output import AcceptedOutput, OutputRejected, accept_output
 from openai_agents.codex.stream import TurnStream
+from openai_agents.codex.testing import MockModel
 from openai_agents.codex.usage import Usage
-
-from .mock_responses import MockModel
 
 
 def result(text: str | None = "settled") -> RunResult:

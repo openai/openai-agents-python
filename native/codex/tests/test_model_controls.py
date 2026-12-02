@@ -14,8 +14,7 @@ from openai_agents.codex import (
     ToolCallOutputItem,
     function_tool,
 )
-
-from .mock_responses import MockModel
+from openai_agents.codex.testing import MockModel
 
 
 def test_prompt_cache_identity_survives_turns_and_reopen(mock_model: MockModel) -> None:

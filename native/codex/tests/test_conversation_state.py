@@ -8,8 +8,7 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from openai_agents.codex import Agent, ConversationState, RunError, RunResult, StoredConversation
-
-from .mock_responses import mock_responses
+from openai_agents.codex.testing import mock_responses
 
 
 def test_fresh_engine_resumes_serialized_conversation(tmp_path):

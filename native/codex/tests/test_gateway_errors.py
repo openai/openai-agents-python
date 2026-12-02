@@ -6,11 +6,16 @@ from unittest.mock import patch
 
 import pytest
 
-from openai_agents.codex import Agent, EngineError, RunError, RunRetrying, function_tool
+from openai_agents.codex import (
+    Agent,
+    EngineError,
+    RunError,
+    RunRetrying,
+    function_tool,
+    testing as harness,
+)
 from openai_agents.codex.events import _parse_event
-
-from . import mock_responses as harness
-from .mock_responses import MockModel
+from openai_agents.codex.testing import MockModel
 
 
 @pytest.mark.parametrize("status", [None, 503])

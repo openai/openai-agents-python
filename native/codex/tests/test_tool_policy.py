@@ -13,9 +13,8 @@ from openai_agents import Agent, Runner
 from openai_agents.codex import ConversationState, Engine, InMemorySessionStorage
 from openai_agents.codex.approvals import ApprovalRequest
 from openai_agents.codex.errors import RunError, ToolError
+from openai_agents.codex.testing import MockModel
 from openai_agents.codex.tool import function_tool
-
-from .mock_responses import MockModel
 
 
 def test_async_policies_hold_capacity_while_resisting_cancellation() -> None:

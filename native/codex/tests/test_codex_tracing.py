@@ -18,8 +18,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from openai_agents.codex import Agent, CommandExecutionItem, ItemCompleted, RunEvent, RunResult
 from openai_agents.codex.extensions.tracing import trace_stream
-
-from .mock_responses import MockModel
+from openai_agents.codex.testing import MockModel
 
 
 @pytest.fixture

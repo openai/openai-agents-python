@@ -1,4 +1,9 @@
-"""A scripted, loopback-only Responses API for the real Codex harness."""
+"""A scripted, loopback-only Responses API for offline development tests.
+
+The context temporarily replaces process-wide environment variables. Run these
+tests in an isolated process without other concurrent SDK work. Only synthetic
+credentials and requests should be used with this helper.
+"""
 
 import json
 import os

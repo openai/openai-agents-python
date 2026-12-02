@@ -13,8 +13,7 @@ from openai_agents.codex import (
     RunError,
     function_tool,
 )
-
-from .mock_responses import MockModel, _handler
+from openai_agents.codex.testing import MockModel, _handler
 
 
 @pytest.mark.parametrize("stop", ["timeout", "cancel", "interrupt"])

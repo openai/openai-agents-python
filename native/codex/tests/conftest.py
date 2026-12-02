@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from .mock_responses import MockModel, mock_responses
+from openai_agents.codex.testing import MockModel, mock_responses
 
 
 @pytest.fixture
