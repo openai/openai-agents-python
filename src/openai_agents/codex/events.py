@@ -83,7 +83,7 @@ class RunRetrying:
     message: str
     code: str
     additional_details: str | None
-    details: dict[str, Any] = field(default_factory=dict, repr=False)
+    details: dict[str, Any] = field(default_factory=dict, repr=False, hash=False)
     type: Literal["retrying"] = field(default="retrying", init=False)
 
     @property
