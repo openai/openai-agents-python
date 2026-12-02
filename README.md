@@ -1,21 +1,20 @@
 # OpenAI Agents SDK
 
-Build agents in Python with the Codex harness.
-
-v1 embeds the Codex CLI's agent loop in your Python process. Your application supplies its tools and access controls.
+Build agents in Python with the Codex harness. v1 reuses the Codex CLI's agent loop for tool calls and long-running work inside your Python process.
 
 <a id="install"></a>
 
 ## Installation
 
-[Install v1](native/codex/README.md#install-v1) in your project's Python environment. Choose a v1 release from [GitHub Releases](https://github.com/openai/openai-agents-python/releases) whose example imports `openai_agents`. Its wheel includes the compiled Codex engine. If you are starting fresh, [create a virtual environment](native/codex/README.md#create-an-environment). Then [copy the pip command for your platform](native/codex/README.md#install-from-a-github-release). Set `OPENAI_API_KEY` to your API key and `OPENAI_MODEL` to an OpenAI model ID your project can use.
-
-For an existing v0 application, see [Moving from v0](#moving-from-v0).
+1. Use your project's Python environment, or [create one](native/codex/README.md#create-an-environment).
+2. Choose a v1 release from [GitHub Releases](https://github.com/openai/openai-agents-python/releases) whose example imports `openai_agents`.
+3. Run the pip command for your platform from the release notes. The wheel includes the compiled Codex engine.
+4. Set `OPENAI_API_KEY` and `OPENAI_MODEL` as shown below.
 
 <details>
 <summary>Set the API key and model</summary>
 
-Replace `your_api_key_here` with your [OpenAI API key](https://platform.openai.com/docs/quickstart#create-and-export-an-api-key) and `your_model_id_here` with a model ID your project can use.
+Replace `your_api_key_here` with your [OpenAI API key](https://platform.openai.com/docs/quickstart#create-and-export-an-api-key) and `your_model_id_here` with a model ID available to your project.
 
 **macOS or Linux**
 
@@ -32,6 +31,10 @@ $env:OPENAI_MODEL = "your_model_id_here"
 ```
 
 </details>
+
+For source builds or optional dependencies, see the [installation guide](native/codex/README.md#install-v1).
+
+For v0 applications, see [Moving from v0](#moving-from-v0).
 
 <a id="hello-world-example"></a>
 <a id="example"></a>
@@ -64,59 +67,56 @@ result = asyncio.run(Runner.run(agent, "When will order A12 arrive?"))
 print(result.output_text)
 ```
 
-The run makes billable model requests. Run the script.
+Run the script. It makes billable model requests.
 
 ```sh
 python orders.py
 ```
 
-Check that the answer reports Friday as the delivery day.
+The answer should report Friday as the delivery day.
 
 <a id="start-here"></a>
 <a id="choose-your-path"></a>
 
 ## Next steps
 
-- Give an agent access to files or commands by choosing [where commands run](native/codex/README.md#choose-where-to-run-commands).
-- Continue a conversation or resume it later with [sessions and checkpoints](native/codex/README.md#run-and-resume-a-conversation).
-- For a v0 workflow, start with [Moving from v0](MIGRATION.md). If it uses a Python model adapter such as LiteLLM, keep it on the supported **Classic** subpackage, `openai_agents.classic`, while you migrate.
-- For a local build or optional features, see [build from source](native/codex/README.md#build-from-source) and [optional dependencies](native/codex/README.md#install-optional-dependencies).
+- Give an agent [access to files or commands](native/codex/README.md#choose-where-to-run-commands).
+- Continue or resume a conversation with [sessions and checkpoints](native/codex/README.md#run-and-resume-a-conversation).
 
 ## Why Codex?
 
-We chose the [Codex harness](https://developers.openai.com/blog/codex-as-a-platform) so your Python agent can use the same loop Codex uses to carry long tasks through multiple steps.
+The [Codex harness](https://developers.openai.com/blog/codex-as-a-platform) gives Python agents the same loop Codex uses for multi-step work.
 
-- **React to tool results.** With [workspace access](native/codex/README.md#choose-where-to-run-commands), an agent can investigate a failing test, use the failure output to guide an edit, and rerun the test.
-- **Keep working on long tasks.** Codex can [compact a growing conversation](https://openai.com/index/unrolling-the-codex-agent-loop/) before its history exceeds the model's context window.
-- **Pick up where work stopped.** Your app can save a checkpoint and resume the conversation on another worker.
+- **React to tool results.** Use a failing test's output to guide an edit, then rerun the test.
+- **Handle long tasks.** [Compact a growing conversation](https://openai.com/index/unrolling-the-codex-agent-loop/) before it exceeds the model's context window.
+- **Resume work.** Save a checkpoint and continue the conversation on another worker.
 
-As SDK releases adopt improvements to the Codex loop, your app can use them without rewriting those improvements in Python. Your app controls its tools, data, access checks, and storage. See [what runs where](native/codex/README.md#hosting-and-data-retention).
+SDK upgrades can bring improvements to that shared loop. Your app controls tools, access checks, approvals, and storage.
 
 <a id="choose-an-interface"></a>
 
 ## Choose an agent product
 
-Use the [Agents SDK](native/codex/README.md#install-v1) to build your own agent on the Codex runtime. Use the [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) to run the Codex coding agent from your app.
-
-For example, suppose a CI job fails.
-
-- With the **Agents SDK**, create an `Agent` with your instructions and Python tools for reading logs, then define retry rules and approval steps in your application.
-- With the **Codex SDK**, start a Codex thread in the repository and ask Codex to inspect the failure, edit the code, and rerun tests.
-
-| Product | When to use it | Who manages the runtime | Example |
+| Product | Use it to | Runtime | Example |
 | --- | --- | --- | --- |
-| [Agents SDK](native/codex/README.md#install-v1) | Define and host your own agent and tools in Python. | Your Python process runs the shared Codex engine. | Look up a customer's order with a Python tool. |
-| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Configure your own agent for OpenAI to run. | OpenAI runs the loop and maintains session state. | Investigate an alert and resume the same session. |
-| [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | Give the existing Codex coding agent a task. | You run Codex locally through its Python library and [App Server](https://learn.chatgpt.com/docs/app-server). | Diagnose a failing CI job in a repository. |
+| Agents SDK | Build your own Python agent. | Your process runs the Codex loop. | Order lookup |
+| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Configure a hosted agent. | OpenAI runs the loop and manages sessions. | Alert investigation |
+| [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | Automate Codex coding tasks. | The Python library controls a local [App Server](https://learn.chatgpt.com/docs/app-server). | Fix a failing test |
 
-To call a model directly or implement your own agent loop, use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/).
+**A failing CI job**
 
-**Running on premises.** Choose the [Agents SDK](native/codex/README.md#install-v1) to run the agent loop on your infrastructure. By default, the v1 Codex runtime sends model requests to the [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/). Select an OpenAI model by ID. With the [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview), you can host the [sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted), but OpenAI runs the loop and manages session state.
+- With the **Agents SDK**, supply Python tools to read logs and define your own retry rules and approvals.
+- With the **Codex SDK**, ask Codex to inspect the repository, edit the code, and rerun tests.
 
-**Zero Data Retention (ZDR).** The [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) does not support ZDR at this time. Use the [Agents SDK](native/codex/README.md#install-v1) with ZDR enabled for an approved organization or project and [eligible endpoints and features](https://developers.openai.com/api/docs/guides/your-data). For Classic, set `OPENAI_AGENTS_DISABLE_TRACING=1` before application startup and do not re-enable tracing in code. See the [v0 tracing guide](https://openai.github.io/openai-agents-python/tracing/). This setting does not configure Codex telemetry. See [hosting and data retention](native/codex/README.md#hosting-and-data-retention) for details about local state and telemetry.
+To call a model directly or write your own loop, use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/).
+
+- **On premises.** The SDK runs the loop on your infrastructure and sends model requests to OpenAI by default. OpenAI runs the Agents API loop even if you host its sandbox.
+- **Zero Data Retention (ZDR).** The Agents API does not support ZDR. For ZDR with the SDK, enable it for an approved organization or project and use eligible endpoints and features. Disable Classic tracing before startup for those runs.
+
+See [hosting and data retention](native/codex/README.md#hosting-and-data-retention) for the conditions and setup.
 
 ## Moving from v0
 
-The distribution name remains `openai-agents`, but v1 imports start with `openai_agents`. There is no `agents` alias or automatic migration. Existing workflows can keep the Python loop under Classic, and speech-to-speech applications can use Realtime. Classic support during v1.x focuses on major bugs and security fixes.
-
-To keep the Python loop, [update your imports](MIGRATION.md#update-existing-imports) or [copy the migration prompt](MIGRATION.md#migration-prompt). The guide also shows how to [split mixed Classic and Realtime imports](MIGRATION.md#split-mixed-imports) and [port a text turn to Codex](MIGRATION.md#port-a-text-turn-to-codex). Historical v0 examples can still use `agents` imports, so apply the mapping before using them with v1.
+- v1 imports start with `openai_agents`. There is no `agents` alias.
+- Keep existing Python workflows on `openai_agents.classic`, or use `openai_agents.realtime` for speech-to-speech applications.
+- [Copy the migration prompt](MIGRATION.md#migration-prompt) or [split mixed imports](MIGRATION.md#split-mixed-imports).
