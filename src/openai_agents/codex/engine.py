@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import json
 import os
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass
@@ -152,6 +152,12 @@ class _TurnControl:
         tool = callbacks.functions.get(call["tool"])
         if call.get("namespace") or tool is None or tool.handler is None:
             raise EngineError(f"Unknown function tool {call['tool']!r}")
+        if (
+            tool.input_transform is not None
+            or tool.output_transform is not None
+            or tool.policy_timeout is not None
+        ):
+            return await self._invoke_with_policy(key, callbacks, request, tool)
         if tool.needs_approval:
             approved = await _approve(callbacks.approve, deepcopy(request))
             if not approved or key not in self._pending:
@@ -160,6 +166,87 @@ class _TurnControl:
                     "contentItems": [{"type": "inputText", "text": "Rejected by application"}],
                 }
         return await _call_function(tool, call["arguments"], request.call_id)
+
+    async def _invoke_with_policy(
+        self, key: str, callbacks: _Callbacks, request: ApprovalRequest, tool: FunctionTool
+    ) -> dict[str, Any]:
+        from openai_agents.codex._tool_policy import _apply_policy
+
+        timeout = tool.policy_timeout if tool.policy_timeout is not None else 30.0
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        arguments = deepcopy(request.details["arguments"])
+        if tool.input_transform is not None:
+            arguments = await _apply_policy(
+                tool.input_transform,
+                arguments,
+                deadline=deadline,
+                tool_name=tool.name,
+                call_id=request.call_id,
+            )
+            if not isinstance(arguments, dict):
+                raise ToolError(
+                    "Input policy must return arguments",
+                    tool_name=tool.name,
+                    call_id=request.call_id,
+                )
+            # Neither a retained policy value nor approval-handler mutation may
+            # change the arguments after their approval.
+            arguments = deepcopy(arguments)
+        if tool.needs_approval:
+            review = deepcopy(request)
+            review.details["arguments"] = deepcopy(arguments)
+            approved = False
+            if callbacks.approve is not None:
+                approved = await _apply_policy(
+                    callbacks.approve,
+                    review,
+                    deadline=deadline,
+                    tool_name=tool.name,
+                    call_id=request.call_id,
+                )
+                if not isinstance(approved, bool):
+                    raise ToolError(
+                        "Approval policy must return a boolean",
+                        tool_name=tool.name,
+                        call_id=request.call_id,
+                    )
+            if not approved:
+                return {
+                    "success": False,
+                    "contentItems": [{"type": "inputText", "text": "Rejected by application"}],
+                }
+
+        def check() -> None:
+            if key not in self._pending or self.stopping or loop.time() >= deadline:
+                raise ToolError(
+                    "Function tool policy expired", tool_name=tool.name, call_id=request.call_id
+                )
+
+        check()
+        output = None
+        try:
+            output = await _call_function(tool, arguments, request.call_id, check=check)
+        except Exception:
+            pass
+        if output is None:
+            # Handler failures can include data that an output policy would have
+            # removed. Raise outside the handler's exception context.
+            raise ToolError("Function tool failed", tool_name=tool.name, call_id=request.call_id)
+        if tool.output_transform is not None:
+            text = await _apply_policy(
+                tool.output_transform,
+                output["contentItems"][0]["text"],
+                deadline=loop.time() + timeout,
+                tool_name=tool.name,
+                call_id=request.call_id,
+            )
+            if not isinstance(text, str):
+                raise ToolError(
+                    "Output policy must return text", tool_name=tool.name, call_id=request.call_id
+                )
+            output["contentItems"][0]["text"] = text
+        return output
 
 
 class Engine:
@@ -274,8 +361,20 @@ class Engine:
             environment = None
         params, functions = _prepare_session(agent, environment, state)
         self._settings = None
-        if save_settings or (state is not None and "sdk_settings" in state):
-            from openai_agents.codex._settings import settings_for
+        if (
+            save_settings
+            or (state is not None and "sdk_settings" in state)
+            or any(
+                t.input_transform is not None
+                or t.output_transform is not None
+                or t.policy_timeout is not None
+                for t in functions.values()
+            )
+        ):
+            from openai_agents.codex._settings import SessionSettings, settings_for
+
+            if state is not None and state.get("sdk_settings", {}).get("version") == 2:
+                SessionSettings.read(state["sdk_settings"]).bind(agent)
 
             self._settings = settings_for(agent, environment)
         callbacks = _Callbacks(functions, agent.approval_handler)
@@ -461,10 +560,13 @@ def _write(native: _NativeEngine, message: dict[str, Any]) -> None:
 
 
 async def _call_function(
-    tool: FunctionTool, arguments: dict[str, Any], call_id: str
+    tool: FunctionTool,
+    arguments: dict[str, Any],
+    call_id: str,
+    *,
+    check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    handler = tool.handler
-    assert handler is not None
+    handler = tool._handler_for_call(check)
     try:
         output: str | Awaitable[str]
         if inspect.iscoroutinefunction(handler):

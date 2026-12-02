@@ -1,6 +1,6 @@
 """Portable settings saved alongside the Codex thread history."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from os import fspath
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -16,12 +16,13 @@ from openai_agents.codex.tool import FunctionTool
 
 @dataclass
 class SessionSettings:
-    version: Literal[1]
+    version: Literal[1, 2]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
     sandbox_id: str | None
     workspace_directory: str | None
+    tool_policies: dict[str, list[str]] = field(default_factory=dict)
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
@@ -30,6 +31,11 @@ class SessionSettings:
             t.name for t in effective.tools if isinstance(t, FunctionTool) and t.handler is not None
         }
         missing = sorted(required - bound)
+        current = {tool.name: tool for tool in effective.tools if isinstance(tool, FunctionTool)}
+        for name, policies in self.tool_policies.items():
+            if name in current:
+                present = _policy_fields(current[name])
+                missing.extend(f"{name}.{key}" for key in policies if key not in present)
         if self.needs_approval_handler and effective.approval_handler is None:
             missing.append("approval_handler")
         if self.needs_hooks and not effective.hooks:
@@ -66,7 +72,15 @@ class SessionSettings:
         if (
             agent.hooks
             or agent.approval_handler is not None
-            or any(isinstance(t, FunctionTool) and t.handler is not None for t in agent.tools)
+            or any(
+                isinstance(t, FunctionTool)
+                and (
+                    t.handler is not None
+                    or t.input_transform is not None
+                    or t.output_transform is not None
+                )
+                for t in agent.tools
+            )
         ):
             raise RunError(
                 "Stored settings cannot include hooks or callbacks", code="invalid_state"
@@ -74,9 +88,29 @@ class SessionSettings:
         return settings
 
 
+def _policy_fields(tool: FunctionTool) -> list[str]:
+    fields = []
+    if tool.input_transform is not None:
+        fields.append("input_transform")
+    if tool.output_transform is not None:
+        fields.append("output_transform")
+    if tool.policy_timeout is not None:
+        fields.append("policy_timeout")
+    if fields and tool.needs_approval:
+        fields.append("needs_approval")
+    return fields
+
+
 def settings_for(agent: Agent, environment: Environment) -> dict[str, Any]:
+    policies = {
+        tool.name: fields
+        for tool in agent.tools
+        if isinstance(tool, FunctionTool) and (fields := _policy_fields(tool))
+    }
     tools = [
-        replace(tool, handler=None) if isinstance(tool, FunctionTool) else tool
+        replace(tool, handler=None, input_transform=None, output_transform=None)
+        if isinstance(tool, FunctionTool)
+        else tool
         for tool in agent.tools
     ]
     sandbox_id = directory = None
@@ -86,7 +120,9 @@ def settings_for(agent: Agent, environment: Environment) -> dict[str, Any]:
         sandbox_id = environment.id
         directory = fspath(environment.cwd)
     settings = SessionSettings(
-        version=1,
+        # Earlier readers must reject snapshots that require policy callbacks.
+        version=2 if policies else 1,
+        tool_policies=policies,
         agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
         needs_approval_handler=agent.approval_handler is not None,
         needs_hooks=bool(agent.hooks),

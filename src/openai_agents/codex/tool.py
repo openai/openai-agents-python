@@ -1,4 +1,5 @@
 import inspect
+import math
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -10,6 +11,19 @@ from pydantic.fields import FieldInfo
 from typing_extensions import TypedDict
 
 from openai_agents.codex._threads import run_sync
+
+InputTransform: TypeAlias = Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
+OutputTransform: TypeAlias = Callable[[str], str | Awaitable[str]]
+
+
+@dataclass(frozen=True)
+class _FunctionHandler:
+    """Keep the dispatch check local to one decorated invocation, including its executor hop."""
+
+    invoke: Callable[[dict[str, Any], Callable[[], None] | None], Awaitable[str]]
+
+    async def __call__(self, arguments: dict[str, Any]) -> str:
+        return await self.invoke(arguments, None)
 
 
 @dataclass(kw_only=True)
@@ -28,6 +42,50 @@ class FunctionTool:
     """Ask the agent's approval handler before each invocation."""
 
     type: Literal["function"] = field(default="function", init=False)
+
+    input_transform: InputTransform | None = None
+    """Replace decoded arguments before approval and execution; raise to reject."""
+
+    output_transform: OutputTransform | None = None
+    """Replace the handler's text before returning it to the engine; raise to reject."""
+
+    policy_timeout: float | None = None
+    """Seconds for input transformation plus approval, and separately for output transformation.
+
+    Transformations default to 30 seconds. With no transformations, None preserves
+    existing behavior; a finite timeout also enables bounded approval alone.
+    Callbacks must not perform protected effects: timeouts discard late results
+    but cannot stop synchronous threads or cancellation-resistant application code.
+    This policy does not redact native call history or model events.
+    """
+
+    def __post_init__(self) -> None:
+        if self.policy_timeout is not None and (
+            not math.isfinite(self.policy_timeout) or self.policy_timeout <= 0
+        ):
+            raise ValueError("policy_timeout must be finite and greater than zero")
+
+    def _handler_for_call(
+        self, check: Callable[[], None] | None
+    ) -> Callable[[dict[str, Any]], str | Awaitable[str]]:
+        """Bind this call's check without deciding where to schedule the handler."""
+        handler = self.handler
+        assert handler is not None
+        if isinstance(handler, _FunctionHandler):
+
+            async def decorated(arguments: dict[str, Any]) -> str:
+                return await handler.invoke(arguments, check)
+
+            return decorated
+        if check is None or inspect.iscoroutinefunction(handler):
+            # The caller has already checked authority on the event loop.
+            return handler
+
+        def guarded(arguments: dict[str, Any]) -> str | Awaitable[str]:
+            check()
+            return handler(arguments)
+
+        return guarded
 
 
 @dataclass(kw_only=True)
@@ -50,6 +108,9 @@ def function_tool(
     name_override: str | None = None,
     description_override: str | None = None,
     needs_approval: bool = False,
+    input_transform: InputTransform | None = None,
+    output_transform: OutputTransform | None = None,
+    policy_timeout: float | None = None,
 ) -> FunctionTool: ...
 
 
@@ -59,6 +120,9 @@ def function_tool(
     name_override: str | None = None,
     description_override: str | None = None,
     needs_approval: bool = False,
+    input_transform: InputTransform | None = None,
+    output_transform: OutputTransform | None = None,
+    policy_timeout: float | None = None,
 ) -> Callable[[_Function], FunctionTool]: ...
 
 
@@ -68,6 +132,9 @@ def function_tool(
     name_override: str | None = None,
     description_override: str | None = None,
     needs_approval: bool = False,
+    input_transform: InputTransform | None = None,
+    output_transform: OutputTransform | None = None,
+    policy_timeout: float | None = None,
 ) -> FunctionTool | Callable[[_Function], FunctionTool]:
     """Turn a sync or async function into a tool using its signature and docstring."""
 
@@ -85,16 +152,22 @@ def function_tool(
         signature = inspect.signature(fn)
         adapter, kwargs_name = _tool_arguments(fn, signature, descriptions)
 
-        async def handler(arguments: dict[str, Any]) -> str:
+        async def handler(arguments: dict[str, Any], check: Callable[[], None] | None) -> str:
             bound = inspect.BoundArguments(
                 signature, OrderedDict(adapter.validate_python(arguments))
             )
             # Expand **kwargs separately so Python catches duplicate keywords.
             extra = bound.arguments.pop(kwargs_name) if kwargs_name else {}
+
+            def invoke() -> Any:
+                if check is not None:
+                    check()
+                return fn(*bound.args, **bound.kwargs, **extra)
+
             if inspect.iscoroutinefunction(fn):
-                result = fn(*bound.args, **bound.kwargs, **extra)
+                result = invoke()
             else:
-                result = await run_sync(lambda: fn(*bound.args, **bound.kwargs, **extra))
+                result = await run_sync(invoke)
             if inspect.isawaitable(result):
                 result = await result
             if isinstance(result, str):
@@ -105,8 +178,11 @@ def function_tool(
             name=name,
             description=description,
             parameters=adapter.json_schema(),
-            handler=handler,
+            handler=_FunctionHandler(handler),
             needs_approval=needs_approval,
+            input_transform=input_transform,
+            output_transform=output_transform,
+            policy_timeout=policy_timeout,
         )
 
     return decorate if func is None else decorate(func)
