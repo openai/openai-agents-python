@@ -164,3 +164,31 @@ def test_standard_instances_and_unresolved_refs(
     schema: dict[str, Any] | bool, text: str, accepted: bool
 ) -> None:
     assert asyncio.run(json_schema_check(schema)(text)) is accepted
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"pattern": "^ok$"},
+        {"properties": {"label": {"pattern": "^ok$"}}},
+        {"items": {"patternProperties": {"^ok$": True}}},
+        {"$defs": {"name": {"pattern": "^ok$"}}, "$ref": "#/$defs/name"},
+        {"default": {"pattern": "^ok$"}, "$ref": "#/default"},
+        {"$defs": {"x": {"default": {"pattern": "^ok$"}}}, "$ref": "#/$defs/x/default"},
+        {"$defs": {"x": {"default": {"pattern": "^ok$"}}}, "$ref": "#/$defs/x%2Fdefault"},
+        {"default": {"patternProperties": {"^ok$": True}}, "$dynamicRef": "#/default"},
+    ],
+)
+def test_regex_constraints_fail_before_receiving_output(schema: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        json_schema_check(schema)
+
+
+def test_regex_keyword_names_in_data_are_allowed() -> None:
+    check = json_schema_check(
+        {
+            "properties": {"pattern": True, "patternProperties": {"type": "string"}},
+            "default": {"pattern": "literal"},
+        }
+    )
+    assert asyncio.run(check('{"pattern": true, "patternProperties": "data"}'))

@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from typing import Any
@@ -37,8 +38,10 @@ def json_schema_check(schema: dict[str, Any] | bool) -> Callable[[str], Awaitabl
     """Create a reusable Draft 2020-12 check for accept_output(..., check=...).
 
     The check copies and validates the trusted application schema at construction.
-    Unsupported dialects and references outside local fragments raise ValueError.
-    The check never fetches remote resources.
+    Unsupported dialects and the pattern and patternProperties keywords raise
+    ValueError. You can still use these names as data fields. Both $ref and
+    $dynamicRef must point to a direct local definition (#/$defs/name). The name
+    cannot contain a slash or percent sign. The check never fetches remote resources.
 
     Return an async callback that returns False for invalid JSON, duplicate object
     members, non-finite numbers, schema violations, or unresolved references.
@@ -61,9 +64,13 @@ def json_schema_check(schema: dict[str, Any] | bool) -> Callable[[str], Awaitabl
                 "https://json-schema.org/draft/2020-12/schema"
             ):
                 raise ValueError("Only JSON Schema Draft 2020-12 is supported")
+            if "pattern" in contents or "patternProperties" in contents:
+                raise ValueError("JSON Schema pattern and patternProperties are unsupported")
             for keyword in ("$ref", "$dynamicRef"):
-                if keyword in contents and not contents[keyword].startswith("#"):
-                    raise ValueError("JSON Schema references must be local fragments")
+                if keyword in contents and not re.fullmatch(r"#/\$defs/[^/%]+", contents[keyword]):
+                    raise ValueError(
+                        "JSON Schema references must target a direct local $defs entry"
+                    )
         subschemas.extend(DRAFT202012.subresources_of(contents))
     validator = Draft202012Validator(schema, registry=Registry())
 
