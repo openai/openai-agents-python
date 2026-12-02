@@ -1476,6 +1476,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         self,
         run_context: RunContextWrapper[Any] | None = None,
         agent: AgentBase | None = None,
+        *,
+        _page_check: Callable[[ListToolsResult], None] | None = None,
     ) -> list[MCPTool]:
         """List the tools available on the server."""
         if not self.session:
@@ -1487,7 +1489,12 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         transport_cause: Exception | None = None
         try:
             tools: list[MCPTool]
-            if self.cache_tools_list and not self._cache_dirty and self._tools_list is not None:
+            if (
+                _page_check is None
+                and self.cache_tools_list
+                and not self._cache_dirty
+                and self._tools_list is not None
+            ):
                 tools = self._tools_list
             else:
                 refresh_generation = self._tools_cache_generation
@@ -1497,7 +1504,9 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 cursor: str | None = None
                 seen_cursors: set[str | None] = set()
 
-                async def fetch_pages() -> Literal["complete", "repeated_cursor", "page_limit"]:
+                async def fetch_pages() -> Literal[
+                    "complete", "repeated_cursor", "page_limit", "metadata_limit"
+                ]:
                     nonlocal cursor
                     while True:
                         if (
@@ -1506,6 +1515,11 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                         ):
                             return "page_limit"
                         result = await self._list_tools_page(session, cursor)
+                        if _page_check is not None:
+                            try:
+                                _page_check(result)
+                            except ValueError:
+                                return "metadata_limit"
                         tools.extend(result.tools)
                         seen_cursors.add(cursor)
                         next_cursor = result_next_cursor(result)
@@ -1518,7 +1532,11 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 pagination_status: str | None = None
                 pagination_failure: BaseException | None = None
                 try:
-                    pagination_status = await self._run_with_retries(fetch_pages)
+                    pagination_status = (
+                        await self._run_with_retries(fetch_pages)
+                        if _page_check is None
+                        else await fetch_pages()
+                    )
                 except BaseException as error:
                     if cursor is None:
                         raise
@@ -1538,6 +1556,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                     del fetch_pages
                     if pagination_failure is not None:
                         raise pagination_failure from None
+                    if pagination_status == "metadata_limit":
+                        raise UserError("MCP discovery exceeded its metadata limit") from None
                     if pagination_status == "page_limit":
                         raise UserError(
                             "MCP tool listing exceeded max_list_pages. Increase max_list_pages "

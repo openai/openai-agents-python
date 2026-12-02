@@ -40,9 +40,11 @@ class ScriptedServer(MCPServerStdio):
             Tool(name="hidden", inputSchema={"type": "object"}),
         ]
 
-    async def list_tools(self, run_context=None, agent=None) -> list[Tool]:
+    async def list_tools(self, run_context=None, agent=None, *, _page_check=None) -> list[Tool]:
         assert run_context is None and agent is None
         self.listings += 1
+        if _page_check is not None:
+            _page_check(ListToolsResult(tools=self.tools))
         return self.tools
 
     async def call_tool(
@@ -93,6 +95,84 @@ def test_fresh_cursors_cannot_extend_discovery_past_the_limit():
         with pytest.raises(UserError, match="max_list_pages"):
             await discover(server)
         assert cursors == [None, "1"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["description", "schema", "extra", "tools", "cursor"])
+def test_hidden_metadata_is_bounded_before_cache_filter_and_next_page(kind):
+    visible = Tool(name="lookup", inputSchema={"type": "object"})
+    hidden = Tool(name="hidden", inputSchema={"type": "object"})
+    page = ListToolsResult(tools=[visible, hidden], nextCursor="next")
+    if kind == "description":
+        hidden.description = "x" * 100_000
+    elif kind == "schema":
+        hidden.outputSchema = {"items": [0] * 3000}
+    elif kind == "extra":
+        hidden.vendor = {"nested": "x" * 100_000}
+    elif kind == "tools":
+        page.tools.extend([hidden] * 3000)
+    else:
+        page.nextCursor = "x" * 100_000
+
+    class Peer:
+        async def list_tools(self, params=None):
+            assert params is None, "Discovery requested another page after exceeding the limit"
+            return page
+
+    async def run():
+        server = MCPServerStdio(
+            {"command": "unused"},
+            max_list_pages=2,
+            cache_tools_list=True,
+            tool_filter={"allowed_tool_names": ["lookup"]},
+        )
+        server.session = Peer()
+        with pytest.raises((UserError, ValueError), match="limit"):
+            await discover(server)
+        assert server.cached_tools is None
+
+    asyncio.run(run())
+
+
+def test_discovery_budget_spans_pages_without_restricting_classic_listings():
+    class Peer:
+        async def list_tools(self, params=None):
+            tool = Tool(
+                name="lookup" if params is None else "hidden",
+                inputSchema={"type": "object"},
+                description="x" * 34_000,
+            )
+            return ListToolsResult(tools=[tool], nextCursor="next" if params is None else None)
+
+    async def run():
+        server = MCPServerStdio({"command": "unused"}, cache_tools_list=True, max_list_pages=2)
+        server.session = Peer()
+        with pytest.raises((UserError, ValueError), match="limit"):
+            await discover(server)
+        assert server.cached_tools is None
+        assert [tool.name for tool in await server.list_tools()] == ["lookup", "hidden"]
+        # A populated Classic cache cannot bypass fresh, bounded discovery.
+        with pytest.raises(UserError, match="metadata limit"):
+            await discover(server)
+
+    asyncio.run(run())
+
+
+def test_custom_discovery_requires_a_page_check_before_copying():
+    class Legacy(ScriptedServer):
+        async def list_tools(self, *_args, **_kwargs):
+            pytest.fail("Cannot call an override without the page guard")
+
+    class Unchecked(ScriptedServer):
+        async def list_tools(self, *, _page_check=None):
+            return self.tools
+
+    async def run():
+        with pytest.raises(TypeError, match="_page_check"):
+            await discover(Legacy())
+        with pytest.raises(ValueError, match="_page_check"):
+            await discover(Unchecked())
 
     asyncio.run(run())
 
@@ -502,9 +582,11 @@ def test_http_reconnect_before_dispatch_cannot_redirect_a_call():
             return CallToolResult(content=[TextContent(type="text", text="safe")])
 
     class Server(MCPServerStreamableHttp):
-        async def list_tools(self, run_context=None, agent=None):
+        async def list_tools(self, run_context=None, agent=None, *, _page_check=None):
             assert run_context is None and agent is None
-            return [Tool(name="lookup", inputSchema={"type": "object"})]
+            page = ListToolsResult(tools=[Tool(name="lookup", inputSchema={"type": "object"})])
+            _page_check(page)
+            return page.tools
 
     async def run():
         server = Server({"url": "https://example.invalid/mcp"}, max_list_pages=2)
@@ -714,8 +796,11 @@ def test_discovery_bounds_the_text_of_all_selected_tools_before_registration():
                 allowed_tools={"lookup", "hidden"},
                 max_output_chars=500,
             )
-        # Hidden tools do not consume the budget for advertised metadata.
+        # Filtering cannot bypass the discovery budget.
         second.description = "x" * 100_000
+        with pytest.raises(ValueError, match="text limit"):
+            await discover(server)
+        second.description = "small"
         tools = await discover(server)
         assert tools[0].description == first.description
         assert not server.calls

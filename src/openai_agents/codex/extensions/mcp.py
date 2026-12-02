@@ -5,13 +5,14 @@ from __future__ import annotations
 import inspect
 import json
 import re
-from collections.abc import Awaitable, Callable, Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection
 from copy import deepcopy
 from io import StringIO
 from typing import Any, TypeAlias
 
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from mcp import Tool as MCPTool
+from pydantic import BaseModel
 from referencing import Registry
 
 from openai_agents.classic.mcp import MCPServerSse, MCPServerStdio, MCPServerStreamableHttp
@@ -26,33 +27,33 @@ _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
 _OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
 
 
-def _json_size(values: Iterable[Any]) -> int:
-    """Share one traversal and text budget across the supplied JSON values."""
-    nodes = 0
-    text_bytes = 0
+class _JsonBudget:
+    """Count decoded values by reference, including extra MCP fields, across pages."""
 
-    def visit(item: Any, depth: int) -> None:
-        nonlocal nodes, text_bytes
-        nodes += 1
-        if depth > 32 or nodes > 2048:
+    def __init__(self) -> None:
+        self.nodes = 0
+        self.text_bytes = 0
+
+    def check(self, item: Any, depth: int = 0) -> None:
+        self.nodes += 1
+        if depth > 32 or self.nodes > 2048:
             raise ValueError("MCP JSON exceeds the depth or size limit")
         if isinstance(item, str):
-            if len(item) > 65536 - text_bytes:
+            if len(item) > 65536 - self.text_bytes:
                 raise ValueError("MCP JSON exceeds the text limit")
-            text_bytes += len(item.encode())
-            if text_bytes > 65536:
+            self.text_bytes += len(item.encode())
+            if self.text_bytes > 65536:
                 raise ValueError("MCP JSON exceeds the text limit")
-        elif isinstance(item, dict):
-            for key, child in item.items():
-                visit(key, depth + 1)
-                visit(child, depth + 1)
+        elif isinstance(item, (dict, BaseModel)):
+            # Model iteration includes extension fields without a recursive dump.
+            for key, child in item.items() if isinstance(item, dict) else item:
+                self.check(key, depth + 1)
+                self.check(child, depth + 1)
         elif isinstance(item, list):
             for child in item:
-                visit(child, depth + 1)
-
-    for value in values:
-        visit(value, 0)
-    return nodes
+                self.check(child, depth + 1)
+        elif item is not None and not isinstance(item, (int, float)):
+            raise ValueError("Expected a JSON-compatible MCP value")
 
 
 _LEAF_KEYWORDS = frozenset(
@@ -212,7 +213,8 @@ async def mcp_tools(
         - The agent must approve each call when the server or ``needs_approval`` requires it.
         - Callable approval policies require approval on every call without a Classic context.
         - Classic guardrails, dynamic filters and other runner callbacks prevent discovery.
-        - A custom ``call_tool`` override must accept and forward ``_dispatch_check``.
+        - Custom ``list_tools`` and ``call_tool`` overrides must forward ``_page_check`` and
+          ``_dispatch_check``, respectively. Check each decoded page before retaining tools.
 
     Output policy:
         - A result can contain up to 2,048 text blocks and structured content.
@@ -227,9 +229,10 @@ async def mcp_tools(
 
     Use a bounded subset of Draft 2020-12 with local, nonrecursive ``#/$defs/name``
     references. Discovery rejects unsupported keywords, including regular
-    expressions and array uniqueness checks. All selected names, descriptions
-    and input schemas share a limit of 2,048 JSON nodes (including keys) and
-    64 KiB of UTF-8 text. Each call's arguments have the same limits.
+    expressions and array uniqueness checks. All decoded discovery pages share
+    a limit of 2,048 nodes (including keys) and 64 KiB of UTF-8 text. This
+    includes hidden tools, cursors and extra fields before filtering or caching.
+    Each call's arguments have the same limits.
     Both allow nesting up to 32 levels. An expanded
     schema allows 24 levels and 512 entries (subschemas, enum values and required
     names). The entry count times the argument node count cannot exceed 32,768.
@@ -238,6 +241,8 @@ async def mcp_tools(
         raise TypeError("Use a session-backed MCP server with application-owned lifecycle")
     if "_dispatch_check" not in inspect.signature(server.call_tool).parameters:
         raise TypeError("MCP call_tool overrides must accept and forward _dispatch_check")
+    if "_page_check" not in inspect.signature(server.list_tools).parameters:
+        raise TypeError("MCP list_tools overrides must accept and forward _page_check")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", server_name):
         raise ValueError("server_name must contain only letters, digits, underscores or hyphens")
     if isinstance(allowed_tools, str):
@@ -257,22 +262,20 @@ async def mcp_tools(
         raise RuntimeError("Connect the MCP server before discovery")
     allowed = frozenset(allowed_tools)
     server.invalidate_tools_cache()  # type: ignore[no-untyped-call]
-    discovered = await server.list_tools()
+    discovery = _JsonBudget()
+    discovered = await server.list_tools(_page_check=discovery.check)
+    if not discovery.nodes:
+        raise ValueError("MCP list_tools must check each page with _page_check")
     if server.session is not session:
         raise RuntimeError("MCP connection changed during discovery; repeat discovery")
     _check_server_policy(server)
+    # An application override can add or modify tools after it fetches pages.
+    _JsonBudget().check(discovered)
     selected = [tool for tool in discovered if tool.name in allowed]
     if {tool.name for tool in selected} != allowed:
         raise ValueError("Unknown MCP tools in allowed_tools")
     if len(selected) != len(allowed):
         raise ValueError("Duplicate MCP tool names in discovery")
-    # Check the entire advertised set before copying schemas or creating any
-    # function tools. Descriptions reach session setup before the first call.
-    _json_size(
-        value
-        for tool in selected
-        for value in (tool.name, tool.description, tool_input_schema(tool))
-    )
     valid = True
 
     def make_tool(tool: MCPTool) -> FunctionTool:
@@ -311,7 +314,9 @@ async def mcp_tools(
         async def handler(arguments: dict[str, Any]) -> str:
             nonlocal valid
             check_connection()
-            if _json_size((arguments,)) * cost > 32768:
+            budget = _JsonBudget()
+            budget.check(arguments)
+            if budget.nodes * cost > 32768:
                 raise ValueError("MCP arguments exceed the validation work limit")
             if not validator.is_valid(arguments):
                 raise ValueError("Invalid MCP tool arguments")
