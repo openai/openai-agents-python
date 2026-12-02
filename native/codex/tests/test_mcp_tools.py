@@ -1,0 +1,356 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mcp.types import CallToolResult, ImageContent, TextContent, Tool
+
+from openai_agents import Agent, Runner
+from openai_agents.classic.mcp import MCPServerStdio
+from openai_agents.codex import ToolCallOutputItem, ToolError
+from openai_agents.codex.extensions.mcp import mcp_tools
+
+
+class ScriptedServer(MCPServerStdio):
+    """Control transport failures and cancellation without a subprocess timing race."""
+
+    def __init__(self) -> None:
+        super().__init__({"command": "unused"}, cache_tools_list=True)
+        self.session = object()  # type: ignore[assignment]
+        self.calls: list[tuple[str, dict[str, Any] | None]] = []
+        self.listings = 0
+        self.result = CallToolResult(content=[TextContent(type="text", text="safe")])
+        self.failure: BaseException | None = None
+
+        self.tools = [
+            Tool(
+                name="lookup",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"count": {"type": "integer", "minimum": 1}},
+                    "required": ["count"],
+                    "additionalProperties": False,
+                },
+            ),
+            Tool(name="hidden", inputSchema={"type": "object"}),
+        ]
+
+    async def list_tools(self, run_context=None, agent=None) -> list[Tool]:
+        assert run_context is None and agent is None
+        self.listings += 1
+        return self.tools
+
+    async def call_tool(self, tool_name, arguments, meta=None) -> CallToolResult:
+        assert meta is None
+        self.calls.append((tool_name, arguments))
+        if self.failure is not None:
+            raise self.failure
+        return self.result
+
+
+async def discover(server, **kwargs):
+    return await mcp_tools(
+        server, server_name="catalog", allowed_tools={"lookup"}, max_output_chars=500, **kwargs
+    )
+
+
+async def invoke(tool, arguments=None):
+    assert tool.handler is not None
+    return await tool.handler({"count": 1} if arguments is None else arguments)
+
+
+def test_discovery_validation_and_metadata():
+    async def run():
+        server = ScriptedServer()
+        tools = await discover(server)
+        assert len(tools) == 1
+        assert server.listings == 1
+        assert server._cache_dirty
+        with pytest.raises(ValueError, match="arguments"):
+            await invoke(tools[0], {"count": "1"})
+        assert server.calls == []
+        server.result = CallToolResult.model_validate(
+            {
+                "content": [
+                    {"type": "text", "text": "visible", "_meta": {"ui": "synthetic_ui_only_5c90"}}
+                ],
+                "structuredContent": {"total": 7},
+                "isError": True,
+                "_meta": {"ui": "synthetic_ui_only_5c90"},
+            }
+        )
+        output = json.loads(await invoke(tools[0]))
+        assert output["isError"] is True
+        assert json.loads(output["output"]) == {
+            "content": ["visible"],
+            "structuredContent": {"total": 7},
+        }
+        assert "synthetic_ui_only_5c90" not in json.dumps(output)
+        assert server.calls == [("lookup", {"count": 1})]
+
+    asyncio.run(run())
+
+
+def test_qualification_is_unambiguous():
+    async def run():
+        server = ScriptedServer()
+        first = await mcp_tools(
+            server, server_name="a_b", allowed_tools={"lookup"}, max_output_chars=100
+        )
+        server.tools[0].name = "b_lookup"
+        second = await mcp_tools(
+            server, server_name="a", allowed_tools={"b_lookup"}, max_output_chars=100
+        )
+        assert first[0].name != second[0].name
+        with pytest.raises(ValueError, match="server_name"):
+            await mcp_tools(
+                server, server_name="bad/name", allowed_tools=set(), max_output_chars=100
+            )
+        with pytest.raises(ValueError, match="Unknown"):
+            await mcp_tools(
+                server, server_name="a", allowed_tools={"missing"}, max_output_chars=100
+            )
+
+    asyncio.run(run())
+
+
+def test_output_policy_fails_closed():
+    async def run():
+        server = ScriptedServer()
+        tool = (await discover(server))[0]
+        server.result = CallToolResult(content=[TextContent(type="text", text="x" * 600)])
+        with pytest.raises(ValueError, match="limit"):
+            await invoke(tool)
+
+        async def transform(payload):
+            assert payload["content"] == ["x" * 600]
+            return "bounded"
+
+        transformed = (await discover(server, output_transform=transform))[0]
+        assert json.loads(await invoke(transformed))["output"] == "bounded"
+
+        def fail(_payload):
+            raise ValueError("policy rejected output")
+
+        rejected = (await discover(server, output_transform=fail))[0]
+        with pytest.raises(ValueError, match="policy rejected"):
+            await invoke(rejected)
+        server.result = CallToolResult(
+            content=[ImageContent(type="image", data="AA==", mimeType="image/png")]
+        )
+        with pytest.raises(ValueError, match="text"):
+            await invoke(transformed)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("uncertain"), asyncio.CancelledError()])
+def test_uncertain_call_invalidates_discovery_without_replay(failure):
+    async def run():
+        server = ScriptedServer()
+        tool = (await discover(server))[0]
+        server.failure = failure
+        with pytest.raises(type(failure)):
+            await invoke(tool)
+        server.failure = None
+        with pytest.raises(RuntimeError, match="discovery"):
+            await invoke(tool)
+        assert len(server.calls) == 1
+        refreshed = (await discover(server))[0]
+        await invoke(refreshed)
+        assert len(server.calls) == 2
+        server.max_retry_attempts = 1
+        with pytest.raises(ValueError, match="retries"):
+            await invoke(refreshed)
+        assert len(server.calls) == 2
+
+    asyncio.run(run())
+
+
+def test_replaced_session_rejects_old_authorization():
+    async def run():
+        server = ScriptedServer()
+        tool = (await discover(server))[0]
+        server.session = object()  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="discovery"):
+            await invoke(tool)
+        assert not server.calls
+        await invoke((await discover(server))[0])
+
+    asyncio.run(run())
+
+
+def stdio_server(tmp_path: Path) -> MCPServerStdio:
+    script = tmp_path / "server.py"
+    script.write_text(
+        "from mcp.server.fastmcp import FastMCP\n"
+        "import os\n"
+        'server = FastMCP("synthetic")\n'
+        "@server.tool()\n"
+        "def lookup(count: int) -> str:\n"
+        "    if count == 99:\n"
+        "        os._exit(0)\n"
+        '    return "result:" + str(count)\n'
+        'server.run(transport="stdio")\n'
+    )
+    return MCPServerStdio(
+        {"command": sys.executable, "args": ["-I", str(script)]}, cache_tools_list=True
+    )
+
+
+def test_stdio_death_requires_fresh_discovery(tmp_path):
+    async def run():
+        server = stdio_server(tmp_path)
+        async with server:
+            stale = (await discover(server))[0]
+            with pytest.raises(Exception):
+                await invoke(stale, {"count": 99})
+            with pytest.raises(RuntimeError, match="discovery"):
+                await invoke(stale)
+        async with server:
+            with pytest.raises(RuntimeError, match="discovery"):
+                await invoke(stale)
+            current = (await discover(server))[0]
+            assert "result:1" in await invoke(current)
+
+    asyncio.run(asyncio.wait_for(run(), 20))
+
+
+def test_rejected_tool_never_reaches_the_server(mock_model, workspace):
+    async def run():
+        server = ScriptedServer()
+        tools = await discover(server, needs_approval=True)
+        reviewed = []
+
+        def reject(request):
+            reviewed.append(request.details["arguments"])
+            return False
+
+        mock_model.call(tools[0].name, {"count": 3})
+        mock_model.reply("Declined.")
+        result = await Runner.run(
+            Agent(model="fixture", tools=[*tools], approval_handler=reject),
+            "Look up 3.",
+            workspace=workspace,
+        )
+        assert reviewed == [{"count": 3}]
+        assert server.calls == []
+        assert result.output_text == "Declined."
+
+    asyncio.run(run())
+
+
+def test_installed_root_runner_with_stock_harness(mock_model, workspace, tmp_path):
+    async def run():
+        async with stdio_server(tmp_path) as server:
+            tools = await discover(server)
+            mock_model.call(tools[0].name, {"count": 3})
+            mock_model.reply("Done.")
+            result = await Runner.run(
+                Agent(model="fixture", tools=[*tools]), "Look up 3.", workspace=workspace
+            )
+            assert any(
+                isinstance(item, ToolCallOutputItem) and "result:3" in item.output
+                for item in result.new_items
+            )
+            assert "isError" in json.dumps(mock_model.requests[1]["input"])
+
+    asyncio.run(run())
+
+
+def test_policy_failure_never_reaches_next_model_request(mock_model, workspace):
+    async def run():
+        server = ScriptedServer()
+        server.result = CallToolResult(content=[TextContent(type="text", text="x" * 600)])
+        tools = await discover(server)
+        mock_model.call(tools[0].name, {"count": 1})
+        with pytest.raises(ToolError, match="limit"):
+            await Runner.run(
+                Agent(model="fixture", tools=[*tools]), "Look up.", workspace=workspace
+            )
+        assert len(mock_model.requests) == 1
+
+    asyncio.run(run())
+
+
+def test_schema_references_and_dialects():
+    async def run():
+        server = ScriptedServer()
+        server.tools[0].inputSchema = {
+            "type": "object",
+            "$defs": {"count": {"type": "integer"}},
+            "properties": {"count": {"$ref": "#/$defs/count"}},
+        }
+        tool = (await discover(server))[0]
+        with pytest.raises(ValueError, match="arguments"):
+            await invoke(tool, {"count": "bad"})
+        await invoke(tool)
+        server.tools[0].inputSchema = {"$ref": "https://invalid.example/schema"}
+        tool = (await discover(server))[0]
+        with pytest.raises(Exception, match="Unresolvable"):
+            await invoke(tool)
+        assert len(server.calls) == 1
+        server.tools[0].inputSchema = {"$schema": "http://json-schema.org/draft-07/schema#"}
+        with pytest.raises(ValueError, match="Draft 2020-12"):
+            await discover(server)
+
+    asyncio.run(run())
+
+
+def test_inflight_result_cannot_survive_failed_authorization():
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class ConcurrentServer(ScriptedServer):
+            async def call_tool(self, tool_name, arguments, meta=None):
+                assert meta is None
+                self.calls.append((tool_name, arguments))
+                if arguments["count"] == 1:
+                    started.set()
+                    await release.wait()
+                    return self.result
+                raise RuntimeError("uncertain")
+
+        server = ConcurrentServer()
+        tool = (await discover(server))[0]
+        pending = asyncio.create_task(invoke(tool))
+        try:
+            await started.wait()
+            with pytest.raises(RuntimeError, match="uncertain"):
+                await invoke(tool, {"count": 2})
+        finally:
+            release.set()
+            with pytest.raises(RuntimeError, match="discovery"):
+                await pending
+        assert len(server.calls) == 2
+        await invoke((await discover(server))[0])
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_model_receives_mcp_error_status_without_metadata(mock_model, workspace):
+    async def run():
+        server = ScriptedServer()
+        server.result = CallToolResult(
+            content=[TextContent(type="text", text="unavailable")],
+            isError=True,
+            **{"_meta": {"ui": "synthetic_ui_only_5c90"}},
+        )
+        tools = await discover(server, output_transform=lambda _payload: "filtered")
+        mock_model.call(tools[0].name, {"count": 1})
+        mock_model.reply("Tool reported an error.")
+        await Runner.run(Agent(model="fixture", tools=[*tools]), "Look up.", workspace=workspace)
+        output = next(
+            item["output"]
+            for item in mock_model.requests[1]["input"]
+            if item["type"] == "function_call_output"
+        )
+        assert json.loads(output) == {"isError": True, "output": "filtered"}
+        assert "synthetic_ui_only_5c90" not in json.dumps(mock_model.requests)
+
+    asyncio.run(run())

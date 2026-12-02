@@ -17,6 +17,7 @@ import anyio
 if sys.version_info < (3, 11):
     from exceptiongroup import BaseExceptionGroup  # pyright: ignore[reportMissingImports]
 from anyio import ClosedResourceError
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp import ClientSession, StdioServerParameters, Tool as MCPTool, stdio_client
 from mcp.client.session import MessageHandlerFnT
 from mcp.client.sse import sse_client
@@ -1984,6 +1985,16 @@ class MCPServerStdio(_MCPServerWithClientSession):
         tool_input_guardrails: list[ToolInputGuardrail[Any]] | None = None,
         tool_output_guardrails: list[ToolOutputGuardrail[Any]] | None = None,
         max_list_pages: int | None = None,
+        streams_factory: Callable[
+            [],
+            AbstractAsyncContextManager[
+                tuple[
+                    MemoryObjectReceiveStream[SessionMessage | Exception],
+                    MemoryObjectSendStream[SessionMessage],
+                ]
+            ],
+        ]
+        | None = None,
     ):
         """Create a new MCP server based on the stdio transport.
 
@@ -1992,6 +2003,13 @@ class MCPServerStdio(_MCPServerWithClientSession):
                 start the server, the args to pass to the command, the environment variables to
                 set for the server, the working directory to use when spawning the process, and
                 the text encoding used when sending/receiving messages to the server.
+            streams_factory: Optional caller-owned transport factory, replacing the default
+                stdio launcher. Each call must return a fresh async context manager yielding
+                a connected (read, write) pair of MCP protocol streams. The factory owns launch
+                policy, credentials, and cleanup, including partial entry failure. The SDK enters
+                the context on connection and exits it after session cleanup. Factory failures
+                propagate without falling back to the default launcher. Params are not forwarded
+                to the factory; use a closure for explicit caller configuration.
             cache_tools_list: Whether to cache the tools list. If `True`, the tools list will be
                 cached and only fetched from the server once. If `False`, the tools list will be
                 fetched from the server on each call to `list_tools()`. The cache can be
@@ -2067,11 +2085,14 @@ class MCPServerStdio(_MCPServerWithClientSession):
         )
 
         self._name = name or f"stdio: {self.params.command}"
+        self._streams_factory = streams_factory
 
     def create_streams(
         self,
     ) -> AbstractAsyncContextManager[MCPStreamTransport]:
         """Create the streams for the server."""
+        if self._streams_factory is not None:
+            return self._streams_factory()
         return stdio_client(self.params)
 
     @property
