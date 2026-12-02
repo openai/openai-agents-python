@@ -9,11 +9,31 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from typing_extensions import assert_type
 from websockets.asyncio.client import connect
+from websockets.asyncio.server import Server
 from websockets.exceptions import InvalidStatus
 
 from openai_agents.codex import Agent, ConversationState, Engine, RunError, Sandbox, local_sandbox
 from openai_agents.codex.sandbox.gateway import serve_gateway
+
+
+def test_gateway_supports_await_and_async_context() -> None:
+    async def run() -> None:
+        server = assert_type(await serve_gateway({}, port=0), Server)
+        try:
+            assert server.is_serving()
+        finally:
+            server.close()
+            await server.wait_closed()
+        assert not server.is_serving()
+
+        async with serve_gateway({}, port=0) as managed:
+            assert_type(managed, Server)
+            assert managed.is_serving()
+        assert not managed.is_serving()
+
+    asyncio.run(run())
 
 
 def sha(token):

@@ -4,12 +4,13 @@ import argparse
 import asyncio
 import json
 import secrets
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
 from ssl import SSLContext
+from typing import Protocol
 
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
@@ -142,13 +143,17 @@ class _Gateway:
             await connection.close(1011)
 
 
+class _GatewayServer(Awaitable[Server], AbstractAsyncContextManager[Server], Protocol):
+    pass
+
+
 def serve_gateway(
     registration_digests: Mapping[str, str],
     *,
     host: str = "127.0.0.1",
     port: int = 8765,
     ssl: SSLContext | None = None,
-) -> AbstractAsyncContextManager[Server]:
+) -> _GatewayServer:
     """Serve authenticated WebSocket routes in the current event loop as an async context."""
     gateway = _Gateway(registration_digests)
     return serve(
