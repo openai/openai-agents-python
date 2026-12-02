@@ -24,18 +24,110 @@ _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
 _OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
 
 
-def _reject_patterns(schema: dict[str, Any]) -> None:
-    # Local references can target arbitrary nested objects. Inspect all of
-    # them before jsonschema can compile or run a server-supplied regex.
-    pending: list[Any] = [schema]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, dict):
-            if isinstance(value.get("pattern"), str) or "patternProperties" in value:
-                raise ValueError("MCP schemas cannot use pattern or patternProperties")
-            pending.extend(value.values())
-        elif isinstance(value, list):
-            pending.extend(value)
+def _json_size(value: Any) -> int:
+    """Bound traversal before copying a schema or calling the synchronous validator."""
+    nodes = 0
+    text_bytes = 0
+
+    def visit(item: Any, depth: int) -> None:
+        nonlocal nodes, text_bytes
+        nodes += 1
+        if depth > 32 or nodes > 2048:
+            raise ValueError("MCP JSON exceeds the depth or size limit")
+        if isinstance(item, str):
+            if len(item) > 65536 - text_bytes:
+                raise ValueError("MCP JSON exceeds the text limit")
+            text_bytes += len(item.encode())
+            if text_bytes > 65536:
+                raise ValueError("MCP JSON exceeds the text limit")
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                visit(key, depth + 1)
+                visit(child, depth + 1)
+        elif isinstance(item, list):
+            for child in item:
+                visit(child, depth + 1)
+
+    visit(value, 0)
+    return nodes
+
+
+_LEAF_KEYWORDS = frozenset(
+    {
+        "type",
+        "title",
+        "description",
+        "default",
+        "examples",
+        "format",
+        "readOnly",
+        "writeOnly",
+        "deprecated",
+        "$comment",
+        "enum",
+        "const",
+        "required",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+    }
+)
+
+
+def _schema_cost(schema: dict[str, Any]) -> int:
+    # Visit only schema positions. A property named "pattern" is ordinary data.
+    # Count repeated references on every path, including acyclic fan-out.
+    definitions = schema.get("$defs", {})
+    cost = 0
+
+    def visit(node: Any, depth: int) -> None:
+        nonlocal cost
+        cost += 1
+        if depth > 24 or cost > 512:
+            raise ValueError("MCP schema is too complex")
+        if isinstance(node, bool):
+            return
+        if not isinstance(node, dict):
+            raise ValueError("Expected an MCP schema object")
+        for key, value in node.items():
+            if key in _LEAF_KEYWORDS:
+                if key in ("enum", "required") and isinstance(value, list):
+                    cost += len(value)
+                    if cost > 512:
+                        raise ValueError("MCP schema is too complex")
+            elif key == "$schema" and node is schema:
+                continue
+            elif key == "$ref":
+                if not isinstance(value, str) or not re.fullmatch(r"#/\$defs/[\w.-]+", value):
+                    raise ValueError("MCP schemas require a local $defs reference")
+                name = value.rsplit("/", 1)[1]
+                if not isinstance(definitions, dict) or name not in definitions:
+                    raise ValueError("Unknown MCP schema reference")
+                visit(definitions[name], depth + 1)
+            elif key == "properties" or (key == "$defs" and node is schema):
+                if not isinstance(value, dict):
+                    raise ValueError("Expected an MCP schema mapping")
+                for child in value.values():
+                    visit(child, depth + 1)
+            elif key in ("items", "additionalProperties"):
+                visit(value, depth + 1)
+            elif key in ("allOf", "anyOf", "oneOf", "prefixItems") and isinstance(value, list):
+                for child in value:
+                    visit(child, depth + 1)
+            elif key == "uniqueItems" and value is False:
+                continue
+            else:
+                raise ValueError(f"Unsupported MCP schema keyword: {key}")
+
+    visit(schema, 0)
+    return cost
 
 
 async def mcp_tools(
@@ -55,6 +147,7 @@ async def mcp_tools(
     Lifecycle:
         - Connect and clean up in the application's owning task.
         - Configure ``max_retry_attempts=0``; this adapter never replays calls.
+        - Set ``max_list_pages`` to a positive integer to bound discovery.
         - Discovery bypasses the tool cache and binds authorization to this session.
         - After a failed/cancelled call or reconnect, discard these tools and rediscover.
         - Classic runner approval policies and guardrails are not used.
@@ -69,8 +162,12 @@ async def mcp_tools(
         - The limit bounds model exposure, not transport memory or tokens.
         - Native failure status is unavailable through the stock text-only function callback.
 
-    Schemas use Draft 2020-12 with local references and no remote retrieval.
-    Discovery rejects pattern and patternProperties to avoid running untrusted regexes.
+    Use a bounded subset of Draft 2020-12 with local, nonrecursive ``#/$defs/name``
+    references. Discovery rejects unsupported keywords, including regular
+    expressions and array uniqueness checks. Schemas and arguments each allow
+    32 levels, 2,048 JSON nodes (including keys) and 64 KiB of text. An expanded
+    schema allows 24 levels and 512 entries (subschemas, enum values and required
+    names). The entry count times the argument node count cannot exceed 32,768.
     """
     if not isinstance(server, (MCPServerStdio, MCPServerSse, MCPServerStreamableHttp)):
         raise TypeError("Use a session-backed MCP server with application-owned lifecycle")
@@ -86,6 +183,9 @@ async def mcp_tools(
         raise ValueError("max_output_chars must be a positive integer")
     if server.max_retry_attempts != 0:
         raise ValueError("MCP call retries must be disabled (max_retry_attempts=0)")
+    pages = server.max_list_pages
+    if isinstance(pages, bool) or not isinstance(pages, int) or pages < 1:
+        raise ValueError("Set max_list_pages to a positive integer before discovery")
     session = server.session
     if session is None:
         raise RuntimeError("Connect the MCP server before discovery")
@@ -116,12 +216,13 @@ async def mcp_tools(
             raise ValueError(
                 "Qualified MCP tool names must use ASCII name characters and fit in 64 characters"
             )
+        _json_size(schema)
         schema = deepcopy(schema)
         if schema.get("$schema", "https://json-schema.org/draft/2020-12/schema") != (
             "https://json-schema.org/draft/2020-12/schema"
         ):
             raise ValueError("MCP tool schemas must use JSON Schema Draft 2020-12")
-        _reject_patterns(schema)
+        cost = _schema_cost(schema)
         Draft202012Validator.check_schema(schema)
         # An empty registry permits local references without retrieving remote resources.
         validator = Draft202012Validator(schema, registry=Registry())
@@ -129,6 +230,8 @@ async def mcp_tools(
         async def handler(arguments: dict[str, Any]) -> str:
             nonlocal valid
             check_connection()
+            if _json_size(arguments) * cost > 32768:
+                raise ValueError("MCP arguments exceed the validation work limit")
             if not validator.is_valid(arguments):
                 raise ValueError("Invalid MCP tool arguments")
             try:

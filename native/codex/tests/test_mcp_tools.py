@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from mcp.types import CallToolResult, ImageContent, TextContent, Tool
+from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent, Tool
 
 from openai_agents import Agent, Runner
+from openai_agents.classic import UserError
 from openai_agents.classic.mcp import MCPServerStdio, MCPServerStreamableHttp
 from openai_agents.codex import ToolCallOutputItem, ToolError
 from openai_agents.codex.extensions.mcp import mcp_tools
@@ -19,7 +20,7 @@ class ScriptedServer(MCPServerStdio):
     """Control transport failures and cancellation without a subprocess timing race."""
 
     def __init__(self) -> None:
-        super().__init__({"command": "unused"}, cache_tools_list=True)
+        super().__init__({"command": "unused"}, cache_tools_list=True, max_list_pages=2)
         self.session = object()  # type: ignore[assignment]
         self.calls: list[tuple[str, dict[str, Any] | None]] = []
         self.listings = 0
@@ -61,6 +62,36 @@ async def discover(server, **kwargs):
 async def invoke(tool, arguments=None):
     assert tool.handler is not None
     return await tool.handler({"count": 1} if arguments is None else arguments)
+
+
+def test_discovery_requires_a_page_limit_before_listing():
+    async def run():
+        server = ScriptedServer()
+        server.max_list_pages = None
+        with pytest.raises(ValueError, match="max_list_pages"):
+            await discover(server)
+        assert server.listings == 0
+
+    asyncio.run(run())
+
+
+def test_fresh_cursors_cannot_extend_discovery_past_the_limit():
+    cursors = []
+
+    class Peer:
+        async def list_tools(self, params=None):
+            cursors.append(params.cursor if params else None)
+            assert len(cursors) <= 2
+            return ListToolsResult(tools=[], nextCursor=str(len(cursors)))
+
+    async def run():
+        server = MCPServerStdio({"command": "unused"}, max_list_pages=2)
+        server.session = Peer()
+        with pytest.raises(UserError, match="max_list_pages"):
+            await discover(server)
+        assert cursors == [None, "1"]
+
+    asyncio.run(run())
 
 
 def test_discovery_validation_and_metadata():
@@ -198,7 +229,9 @@ def stdio_server(tmp_path: Path) -> MCPServerStdio:
         'server.run(transport="stdio")\n'
     )
     return MCPServerStdio(
-        {"command": sys.executable, "args": ["-I", str(script)]}, cache_tools_list=True
+        {"command": sys.executable, "args": ["-I", str(script)]},
+        cache_tools_list=True,
+        max_list_pages=2,
     )
 
 
@@ -311,7 +344,7 @@ def test_http_reconnect_before_dispatch_cannot_redirect_a_call():
             return [Tool(name="lookup", inputSchema={"type": "object"})]
 
     async def run():
-        server = Server({"url": "https://example.invalid/mcp"})
+        server = Server({"url": "https://example.invalid/mcp"}, max_list_pages=2)
         initial, replacement = Peer(), Peer()
         server.session = initial
         tool = (await discover(server))[0]
@@ -341,13 +374,97 @@ def test_schema_references_and_dialects():
             await invoke(tool, {"count": "bad"})
         await invoke(tool)
         server.tools[0].inputSchema = {"$ref": "https://invalid.example/schema"}
-        tool = (await discover(server))[0]
-        with pytest.raises(Exception, match="Unresolvable"):
-            await invoke(tool)
+        with pytest.raises(ValueError, match="reference"):
+            await discover(server)
         assert len(server.calls) == 1
         server.tools[0].inputSchema = {"$schema": "http://json-schema.org/draft-07/schema#"}
         with pytest.raises(ValueError, match="Draft 2020-12"):
             await discover(server)
+
+    asyncio.run(run())
+
+
+def test_discovery_rejects_quadratic_array_validation():
+    async def run():
+        server = ScriptedServer()
+        server.tools[0].inputSchema = {
+            "type": "object",
+            "properties": {
+                "rows": {"type": "array", "items": {"type": "object"}, "uniqueItems": True}
+            },
+        }
+        with pytest.raises(ValueError, match="uniqueItems"):
+            await discover(server)
+        assert server.calls == []
+
+    asyncio.run(run())
+
+
+def test_schema_budget_counts_every_reference_and_allows_data_names():
+    async def run():
+        server = ScriptedServer()
+        definitions = {"entry": {"type": "object", "properties": {"pattern": {"type": "integer"}}}}
+        entry = {"$ref": "#/$defs/entry"}
+        schema = {
+            "type": "object",
+            "$defs": definitions,
+            "properties": {"uniqueItems": entry, "patternProperties": entry},
+        }
+        server.tools[0].inputSchema = schema
+        tool = (await discover(server))[0]
+        await invoke(tool, {"uniqueItems": {"pattern": 1}, "patternProperties": {"pattern": 2}})
+        with pytest.raises(ValueError, match="arguments"):
+            await invoke(tool, {"uniqueItems": {"pattern": "bad"}})
+        definitions["entry"] = entry
+        with pytest.raises(ValueError, match="complex"):
+            await discover(server)
+        definitions["entry"] = {"type": "integer"}
+        for index in range(12):
+            definitions[f"pair{index}"] = {"anyOf": [entry, entry]}
+            entry = {"$ref": f"#/$defs/pair{index}"}
+        schema["properties"]["uniqueItems"] = entry
+        with pytest.raises(ValueError, match="complex"):
+            await discover(server)
+        assert len(server.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_json_limits_apply_before_schema_validation_and_dispatch():
+    async def run():
+        server = ScriptedServer()
+        server.tools[0].inputSchema = {"type": "object", "description": "x" * 100_000}
+        with pytest.raises(ValueError, match="limit"):
+            await discover(server)
+        server.tools[0].inputSchema = {"type": "object"}
+        tool = (await discover(server))[0]
+        nested = {}
+        for _ in range(60):
+            nested = {"child": nested}
+        for arguments in (
+            nested,
+            {"rows": [{"x": i} for i in range(5000)]},
+            {"text": "a" * 100_000},
+        ):
+            with pytest.raises(ValueError, match="limit"):
+                await invoke(tool, arguments)
+        assert server.calls == []
+
+    asyncio.run(run())
+
+
+def test_schema_and_arguments_must_fit_the_combined_validation_limit():
+    async def run():
+        server = ScriptedServer()
+        server.tools[0].inputSchema = {
+            "type": "object",
+            "properties": {"rows": {"type": "array", "items": {"enum": list(range(64))}}},
+        }
+        tool = (await discover(server))[0]
+        with pytest.raises(ValueError, match="work limit"):
+            await invoke(tool, {"rows": [0] * 512})
+        assert not server.calls
+        assert "safe" in await invoke(tool, {"rows": [0, 1, 2]})
 
     asyncio.run(run())
 
