@@ -41,6 +41,41 @@ async def answer(model: str, prompt: str) -> str:
     return result.final_output
 ```
 
+### Split mixed imports
+
+A single v0 import can bring in both the Python runner and the Realtime module.
+
+```python
+from agents import Agent, Runner, __version__, realtime
+```
+
+In v1, split that line into two imports. Import `Agent` and `Runner` from Classic to keep the Python loop. Importing them from the package root selects Codex.
+
+```python
+from openai_agents import __version__, realtime
+from openai_agents.classic import Agent, Runner
+```
+
+### Migration prompt
+
+After [installing the preview](native/codex/README.md#install-the-preview), copy this prompt into your coding agent.
+
+```text
+Migrate this Python application from the OpenAI Agents SDK v0 to v1.
+Preserve the Python loop, tools, model settings, tracing, and saved sessions.
+
+- Identify imports from the v0 SDK. Leave application-owned modules and
+  Codex preview imports alone. Flag ambiguous cases for review.
+- Move agents.realtime and its submodules to openai_agents.realtime.
+- Import realtime and __version__ from openai_agents.
+- Move all other v0 SDK imports, including Agent and Runner, to
+  openai_agents.classic. Split mixed imports and preserve aliases.
+- Update dynamic imports and test patch targets. Flag third-party
+  dependencies that still import agents.
+- Run the project's tests in the v1 environment. Summarize the changes,
+  test results, and any remaining migration work.
+```
+
 ## Port a text turn to Codex
 
 Import `Agent` and `Runner` from `openai_agents` to use Codex. These are the same classes exported by `openai_agents.codex`. If you used a Codex preview with `agents` imports, move its helpers to `openai_agents.codex` and check the current [session API](native/codex/README.md#run-and-resume-a-conversation).

@@ -46,7 +46,11 @@ The built-in shell and file tools are disabled by default. [Grant workspace acce
 
 ## Moving from v0
 
-The distribution name remains `openai-agents`, but v1 imports start with `openai_agents`. The package provides no `agents` import alias or automatic migration. [Apply the import mapping](MIGRATION.md#update-existing-imports) to retain the Python loop, or [port a text turn to Codex](MIGRATION.md#port-a-text-turn-to-codex).
+The distribution name remains `openai-agents`, but v1 imports start with `openai_agents`. The package provides no `agents` import alias or automatic migration.
+
+To keep the Python loop, [update your imports](MIGRATION.md#update-existing-imports) or [copy the migration prompt for a coding agent](MIGRATION.md#migration-prompt). See how to [split mixed Classic and Realtime imports](MIGRATION.md#split-mixed-imports).
+
+To switch a workflow to Codex, [port a text turn](MIGRATION.md#port-a-text-turn-to-codex).
 
 ## Source layout
 
