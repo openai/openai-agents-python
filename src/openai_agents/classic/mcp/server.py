@@ -2508,18 +2508,20 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
 
     async def _call_tool_with_shared_session(
         self,
+        session: ClientSession,
         tool_name: str,
         arguments: dict[str, Any] | None,
         meta: dict[str, Any] | None = None,
         *,
         allow_isolated_retry: bool,
     ) -> CallToolResult:
-        session = self.session
-        assert session is not None
+        async def send() -> CallToolResult:
+            if self.session is not session:
+                raise UserError("MCP session changed before tool dispatch")
+            return await self._call_tool_with_session(session, tool_name, arguments, meta)
+
         try:
-            return await self._maybe_serialize_request(
-                lambda: self._call_tool_with_session(session, tool_name, arguments, meta)
-            )
+            return await self._maybe_serialize_request(send)
         except BaseException as exc:
             if allow_isolated_retry and self._should_retry_in_isolated_session(exc):
                 raise _SharedSessionRequestNeedsIsolation from exc
@@ -2533,8 +2535,14 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         *,
         allow_isolated_retry: bool,
     ) -> tuple[CallToolResult, bool]:
+        # Capture the session before yielding to the request task. A reconnect
+        # cannot authorize a pending call against the replacement connection.
+        shared_session = self.session
+        if shared_session is None:
+            raise UserError("Server not initialized. Make sure you call `connect()` first.")
         request_task = asyncio.create_task(
             self._call_tool_with_shared_session(
+                shared_session,
                 tool_name,
                 arguments,
                 meta,

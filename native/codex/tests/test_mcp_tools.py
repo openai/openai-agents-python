@@ -10,7 +10,7 @@ import pytest
 from mcp.types import CallToolResult, ImageContent, TextContent, Tool
 
 from openai_agents import Agent, Runner
-from openai_agents.classic.mcp import MCPServerStdio
+from openai_agents.classic.mcp import MCPServerStdio, MCPServerStreamableHttp
 from openai_agents.codex import ToolCallOutputItem, ToolError
 from openai_agents.codex.extensions.mcp import mcp_tools
 
@@ -273,6 +273,57 @@ def test_policy_failure_never_reaches_next_model_request(mock_model, workspace):
                 Agent(model="fixture", tools=[*tools]), "Look up.", workspace=workspace
             )
         assert len(mock_model.requests) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        {"properties": {"title": {"pattern": "^x+$"}}},
+        {"patternProperties": {"^x+$": {"type": "integer"}}},
+        {"$defs": {"nested": {"anyOf": [{"pattern": "^x+$"}]}}},
+    ],
+)
+def test_regex_schemas_are_rejected_at_discovery(fragment):
+    async def run():
+        server = ScriptedServer()
+        server.tools[0].inputSchema = {"type": "object", **fragment}
+        with pytest.raises(ValueError, match="pattern"):
+            await discover(server)
+        assert not server.calls
+
+    asyncio.run(run())
+
+
+def test_http_reconnect_before_dispatch_cannot_redirect_a_call():
+    calls = []
+
+    class Peer:
+        async def call_tool(self, name, arguments):
+            assert (name, arguments) == ("lookup", {"count": 1})
+            calls.append(self)
+            return CallToolResult(content=[TextContent(type="text", text="safe")])
+
+    class Server(MCPServerStreamableHttp):
+        async def list_tools(self, run_context=None, agent=None):
+            assert run_context is None and agent is None
+            return [Tool(name="lookup", inputSchema={"type": "object"})]
+
+    async def run():
+        server = Server({"url": "https://example.invalid/mcp"})
+        initial, replacement = Peer(), Peer()
+        server.session = initial
+        tool = (await discover(server))[0]
+        # Reconnect after validation, before the shared HTTP request task runs.
+        asyncio.get_running_loop().call_soon(setattr, server, "session", replacement)
+        with pytest.raises(Exception, match="session|discovery|connection"):
+            await invoke(tool)
+        assert calls == []
+        with pytest.raises(RuntimeError, match="discovery"):
+            await invoke(tool)
+        await invoke((await discover(server))[0])
+        assert calls == [replacement]
 
     asyncio.run(run())
 

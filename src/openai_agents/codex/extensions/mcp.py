@@ -24,6 +24,20 @@ _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
 _OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
 
 
+def _reject_patterns(schema: dict[str, Any]) -> None:
+    # Local references can target arbitrary nested objects. Inspect all of
+    # them before jsonschema can compile or run a server-supplied regex.
+    pending: list[Any] = [schema]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if isinstance(value.get("pattern"), str) or "patternProperties" in value:
+                raise ValueError("MCP schemas cannot use pattern or patternProperties")
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+
+
 async def mcp_tools(
     server: _Server,
     *,
@@ -56,6 +70,7 @@ async def mcp_tools(
         - Native failure status is unavailable through the stock text-only function callback.
 
     Schemas use Draft 2020-12 with local references and no remote retrieval.
+    Discovery rejects pattern and patternProperties to avoid running untrusted regexes.
     """
     if not isinstance(server, (MCPServerStdio, MCPServerSse, MCPServerStreamableHttp)):
         raise TypeError("Use a session-backed MCP server with application-owned lifecycle")
@@ -106,6 +121,7 @@ async def mcp_tools(
             "https://json-schema.org/draft/2020-12/schema"
         ):
             raise ValueError("MCP tool schemas must use JSON Schema Draft 2020-12")
+        _reject_patterns(schema)
         Draft202012Validator.check_schema(schema)
         # An empty registry permits local references without retrieving remote resources.
         validator = Draft202012Validator(schema, registry=Registry())
