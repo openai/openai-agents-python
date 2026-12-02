@@ -402,6 +402,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#zero-data-retention" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Zero Data Retention
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1132,6 +1143,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#zero-data-retention" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Zero Data Retention
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1161,7 +1183,7 @@
 
 
 <h1 id="how-the-codex-runtime-works">How the Codex runtime works</h1>
-<p>A <strong>model</strong> decides whether to answer or request a tool. The <strong>runtime</strong> sends model requests, runs tool calls, and returns tool results to the model until the turn ends. In v1, <code>openai_agents.Runner</code> uses the actual Rust Codex core for this loop inside your Python process. Your application supplies its own functions and access controls. Codex handles the repeated model and tool calls and manages the conversation context.</p>
+<p>The <strong>Codex harness</strong> runs the agent loop inside your Python process. In v1, <code>openai_agents.Runner</code> calls the Rust Codex core to send a request to the model. If the model requests a tool, the harness runs the tool and sends the result back to the model. This repeats until the turn ends.</p>
 <h2 id="follow-an-order-lookup-through-one-turn">Follow an order lookup through one turn</h2>
 <p>Suppose a customer asks when their order will arrive. Only your application knows how to look up an order. You can give Codex a Python function that does just that. After the <a href="../quickstart/#3-check-the-installation">installation check</a>, set <code>OPENAI_API_KEY</code> and <code>OPENAI_MODEL</code> as in the <a href="../quickstart/#4-run-the-tutor">quickstart</a>. Save the example as <code>orders.py</code> and run <code>python orders.py</code>. It uses sample order data and makes billable model requests.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
@@ -1198,6 +1220,7 @@
 <li><strong>Python receives the result.</strong> When the model finishes, the <a href="../ref/codex/result/">result</a> includes the reply, the items produced during the turn, usage, and a checkpoint. For a live UI, use <code>agent.stream(prompt)</code> to receive <a href="../ref/codex/events/">events</a> as the turn progresses.</li>
 </ol>
 <p>In a real application, check that the current user can access the order inside the tool. For a tool that changes an address, you can use <code>@function_tool(needs_approval=True)</code> and provide an <code>approval_handler</code> on the agent. The <a href="../ref/codex/approvals/">approval handler</a> decides whether to allow that invocation.</p>
+<p>For the design behind the loop, see <a href="https://openai.com/index/unrolling-the-codex-agent-loop/">Unrolling the Codex agent loop</a> and <a href="https://openai.com/index/unlocking-the-codex-harness/">Unlocking the Codex harness</a>. The latter describes the App Server, another way to embed the same core. The Python SDK calls the core in process.</p>
 <h2 id="where-code-runs">Where code runs</h2>
 <p>The wheel embeds Codex in your Python worker, so you don't have to start a Codex service or manage a CLI process for each conversation. Sessions in a worker share a Rust async runtime (Tokio). Each session has its own history and callbacks. The model still runs remotely. Commands can use helper processes.</p>
 <p>A new session starts without built-in shell or file tools. Pass an <a href="../ref/codex/environment/">environment</a> to <code>agent.run()</code> or <code>agent.session()</code> when the task needs them.</p>
@@ -1248,10 +1271,19 @@
 <p>Run <code>python investigate.py</code> from the directory containing <code>repo-copy</code>. Codex can give the test output to the model, apply a requested edit, and rerun the test. Inspect the resulting diff and test output before using the changes.</p>
 <p>Set <code>approval_handler</code> if your application needs to review commands or patches that Codex asks to approve. If you omit <code>approval_policy</code>, Codex uses <code>on-request</code> when you provide an <code>approval_handler</code> or set <code>guardian=True</code>. Otherwise, it uses <code>never</code>. For native commands and patches, <code>never</code> means Codex does not request approval. The <code>never</code> policy does not by itself determine whether a command is allowed or blocked.</p>
 <h2 id="what-survives-the-turn">What survives the turn</h2>
+<p>By default, the SDK keeps Codex session history in memory and doesn't retain it after your Python process exits.</p>
 <p>Use <code>async with agent.session() as session</code> and call <code>await session.run(...)</code> for each message in a conversation. Codex manages the context across turns. To continue after the worker exits, pass a <a href="../ref/codex/store/">session store</a> such as <code>SQLiteSessionStorage</code> when opening the session, or save <code>result.state</code> yourself.</p>
-<p>A checkpoint includes conversation history, including the histories of open child agents. It doesn't copy workspace files. Keep checkpoints private. When resuming by ID with <code>agent.session(storage=..., session_id=..., environment=...)</code>, supply the current agent's tools, approval policy, and execution environment. See the <a href="https://github.com/openai/openai-agents-python/blob/963b7012d9a707a7114e67ca3bfd7a3797db1148/native/codex/README.md#run-and-resume-a-conversation">two-turn SQLite example</a>.</p>
+<p>A checkpoint includes conversation history, including the histories of open child agents. It doesn't copy workspace files. Keep checkpoints private. When resuming by ID with <code>agent.session(storage=..., session_id=..., environment=...)</code>, supply the current agent's tools, approval policy, and execution environment. See the <a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#run-and-resume-a-conversation">two-turn SQLite example</a>.</p>
 <p>If your server forks workers, start them before opening Codex sessions or use Python's <code>spawn</code> multiprocessing context. The native runtime shares the worker's lifetime.</p>
-<p>For the design behind the loop, see <a href="https://openai.com/index/unrolling-the-codex-agent-loop/">Unrolling the Codex agent loop</a> and <a href="https://openai.com/index/unlocking-the-codex-harness/">Unlocking the Codex harness</a>. The latter describes the App Server, another way to embed the same core. The Python SDK calls the core in process.</p>
+<h2 id="zero-data-retention">Zero Data Retention</h2>
+<p>If your application requires <strong>Zero Data Retention (ZDR)</strong>, you can use the Agents SDK in two ways.</p>
+<ul>
+<li><strong>Run the Agents SDK on your own infrastructure.</strong> For the Codex runtime, set <code>OPENAI_BASE_URL</code> to the base URL of a Responses-compatible endpoint you host. Set <code>OPENAI_API_KEY</code> to a key for that endpoint. Configure the endpoint to discard prompts and outputs after processing.</li>
+<li><strong>Use the Agents SDK with a <a href="https://developers.openai.com/api/docs/guides/your-data">ZDR-eligible OpenAI endpoint</a>, such as the Responses API.</strong> With OpenAI's approval, enable ZDR for your organization or project and use eligible features.</li>
+</ul>
+<p>By default, the SDK sends prompts and tool results to OpenAI's Responses API, even when you host the agent loop yourself. The same ZDR requirements apply to those requests.</p>
+<p>In either case, check what your tools and application save, including checkpoints, logs, and traces.</p>
+<p>For Classic runs, set <code>OPENAI_AGENTS_DISABLE_TRACING=1</code> before application startup and keep <a href="https://openai.github.io/openai-agents-python/tracing/">Python tracing</a> disabled in your code. Configure Codex telemetry separately, including any OpenTelemetry exporters in your application.</p>
 
 
 

@@ -5119,12 +5119,7 @@
 </ul>
 <p><a id="agents-sdk-or-responses-api"></a></p>
 <h2 id="choose-an-agent-product">Choose an agent product</h2>
-<p>Use the <a href="quickstart/">Agents SDK</a> to build your own agent. Use the <a href="https://learn.chatgpt.com/docs/codex-sdk">Codex SDK</a> to run Codex from your app.</p>
-<p>For example, suppose a CI job fails.</p>
-<ul>
-<li>With the <strong>Agents SDK</strong>, create an <code>Agent</code> with your instructions, Python tools for reading logs, retry rules, and approval steps.</li>
-<li>With the <strong>Codex SDK</strong>, start a Codex thread in the repository and ask Codex to inspect the failure, edit the code, and rerun tests.</li>
-</ul>
+<p><strong>We recommend the <a href="quickstart/">Agents SDK</a> for most Python agents.</strong></p>
 <div class="product-choice-table">
 <table>
 <thead>
@@ -5145,22 +5140,20 @@
 <tr>
 <td><a href="https://developers.openai.com/api/docs/guides/agents-api/overview">Agents API</a></td>
 <td>Configure your own agent for OpenAI to run.</td>
-<td>OpenAI runs the loop and maintains session state.</td>
+<td>OpenAI runs the loop and manages session state, even with a <a href="https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted">self-hosted sandbox</a>.</td>
 <td>Investigate an alert and resume the same session.</td>
-</tr>
-<tr>
-<td><a href="https://learn.chatgpt.com/docs/codex-sdk">Codex SDK</a></td>
-<td>Give the existing Codex coding agent a task.</td>
-<td>You run Codex locally through its Python library and App Server.</td>
-<td>Diagnose a failing CI job in a repository.</td>
 </tr>
 </tbody>
 </table>
 </div>
 <p>To call a model directly or implement your own agent loop, use the <a href="https://developers.openai.com/api/reference/resources/responses/methods/create/">Responses API</a>.</p>
-<p><strong>Running on premises.</strong> Choose the <a href="quickstart/">Agents SDK</a> to run the agent loop on your infrastructure. With the default OpenAI provider, model requests go to OpenAI. You can also use <a href="models/#non-openai-models">other model providers</a>. With the <a href="https://developers.openai.com/api/docs/guides/agents-api/overview">Agents API</a>, you can host the <a href="https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted">sandbox</a>, but OpenAI runs the loop and manages session state.</p>
-<p><strong>Zero Data Retention (ZDR).</strong> The <a href="https://developers.openai.com/api/docs/guides/agents-api/overview">Agents API</a> does not support ZDR at this time. Use the <a href="quickstart/">Agents SDK</a> with ZDR enabled for an approved organization or project and <a href="https://developers.openai.com/api/docs/guides/your-data">eligible endpoints and features</a>. Disable tracing before a ZDR run with <code>OPENAI_AGENTS_DISABLE_TRACING=1</code>. See <a href="tracing/">Tracing</a>.</p>
-<p>The v0 <a href="quickstart/">Agents SDK</a> uses the <a href="https://developers.openai.com/api/reference/resources/responses/methods/create/">Responses API</a> by default for OpenAI models. For workspace tasks, see <a href="sandbox_agents/">Sandbox agents</a>.</p>
+<p>If your application requires <strong>Zero Data Retention (ZDR)</strong>, you can use the Agents SDK in two ways.</p>
+<ul>
+<li><strong>Run the Agents SDK on your own infrastructure.</strong> To keep model requests on your network, use a <a href="models/#non-openai-models">model provider</a> you host.</li>
+<li><strong>Use the Agents SDK with a <a href="https://developers.openai.com/api/docs/guides/your-data">ZDR-eligible OpenAI endpoint</a>, such as the Responses API.</strong> With OpenAI's approval, enable ZDR for your organization or project and use eligible features.</li>
+</ul>
+<p>For ZDR, <a href="tracing/">disable tracing</a> and review what you <a href="sessions/">save in your session store</a>.</p>
+<p>For workspace tasks, see <a href="sandbox_agents/">Sandbox agents</a>.</p>
 <h2 id="installation">Installation</h2>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>pip<span class="w"> </span>install<span class="w"> </span>openai-agents
 </span></code></pre></div>

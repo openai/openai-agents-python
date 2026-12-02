@@ -297,6 +297,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#why-codex" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why Codex?
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#installation" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -330,10 +341,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#why-codex" class="md-nav__link">
+  <a href="#choose-an-agent-product" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Why Codex?
+        Choose an agent product
       
     </span>
   </a>
@@ -341,10 +352,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#choose-an-agent-product" class="md-nav__link">
+  <a href="#hosting-and-data-retention" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Choose an agent product
+        Hosting and data retention
       
     </span>
   </a>
@@ -1086,6 +1097,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#why-codex" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why Codex?
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#installation" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1119,10 +1141,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#why-codex" class="md-nav__link">
+  <a href="#choose-an-agent-product" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Why Codex?
+        Choose an agent product
       
     </span>
   </a>
@@ -1130,10 +1152,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#choose-an-agent-product" class="md-nav__link">
+  <a href="#hosting-and-data-retention" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Choose an agent product
+        Hosting and data retention
       
     </span>
   </a>
@@ -1169,7 +1191,13 @@
 
 
 <h1 id="openai-agents-sdk">OpenAI Agents SDK</h1>
-<p>Build an agent that answers questions with your Python functions. Give it an order lookup, and the Codex runtime in your Python app handles the calls between the model and your tool.</p>
+<p>Build a Python agent powered by the <strong>Codex harness</strong>. Give your agent an <a href="#run-an-agent-with-a-python-tool">order lookup</a> so it can answer "When will order A12 arrive?" The v1 Agents SDK runs the harness inside your Python app to handle calls between the model and your function.</p>
+<h2 id="why-codex">Why Codex?</h2>
+<ul>
+<li><strong>Open agent harness.</strong> Explore the <a href="https://github.com/openai/codex">open-source code</a> to see how Codex calls tools and manages conversation history.</li>
+<li><strong>Battle-tested in production.</strong> Your agent uses the <a href="https://developers.openai.com/blog/codex-as-a-platform">same core loop as the Codex app, CLI, and IDE extension</a>.</li>
+<li><strong>Frontier model performance.</strong> Codex can retain reasoning across tool calls and <a href="https://openai.com/index/unrolling-the-codex-agent-loop/">compact long conversations</a> so the model can build on earlier work. In <a href="https://openai.com/index/how-two-settings-tripled-our-arc-agi-3-scores/">a separate Responses API experiment</a>, these techniques raised GPT-5.6 Sol's score on the public ARC-AGI-3 tasks from 13.3% to 38.3% while using one-sixth as many output tokens.</li>
+</ul>
 <h2 id="installation">Installation</h2>
 <p><a href="quickstart/#2-install-v1">Install v1</a> in your project's Python environment. If you are starting fresh, you can <a href="quickstart/#1-choose-a-python-environment">create a virtual environment</a>. Set <code>OPENAI_API_KEY</code> to your API key and <code>OPENAI_MODEL</code> to an OpenAI model ID your project can use.</p>
 <details class="note">
@@ -1221,57 +1249,43 @@
 <li>Continue a conversation or resume it later with <a href="runtime/#what-survives-the-turn">sessions and checkpoints</a>.</li>
 <li>For a v0 workflow, start with <a href="migration/">Compare v0 and v1</a>. If it uses a Python model adapter such as LiteLLM, keep it on the supported <strong>Classic</strong> subpackage, <code>openai_agents.classic</code>, while you migrate.</li>
 </ul>
-<h2 id="why-codex">Why Codex?</h2>
-<p>We chose the <a href="https://developers.openai.com/blog/codex-as-a-platform">Codex harness</a> so your Python agent can use the same loop Codex uses to carry long tasks through multiple steps.</p>
-<ul>
-<li><strong>React to tool results.</strong> An agent can <a href="runtime/#investigate-a-failing-test">investigate a failing test</a>, use the failure output to guide an edit, and rerun the test.</li>
-<li><strong>Keep working on long tasks.</strong> Codex can <a href="https://openai.com/index/unrolling-the-codex-agent-loop/">compact a growing conversation</a> before its history exceeds the model's context window.</li>
-<li><strong>Pick up where work stopped.</strong> Your app can save a checkpoint and resume the conversation on another worker.</li>
-</ul>
-<p>As SDK releases adopt improvements to the Codex loop, your app can use them without rewriting those improvements in Python. Your app controls its tools, data, access checks, and storage. See <a href="runtime/#where-code-runs">what runs where</a>.</p>
 <p><a id="choose-an-interface"></a></p>
 <h2 id="choose-an-agent-product">Choose an agent product</h2>
-<p>Use the <a href="quickstart/">Agents SDK</a> to build your own agent on the Codex runtime. Use the <a href="https://learn.chatgpt.com/docs/codex-sdk">Codex SDK</a> to run the Codex coding agent from your app.</p>
-<p>For example, suppose a CI job fails.</p>
-<ul>
-<li>With the <strong>Agents SDK</strong>, create an <code>Agent</code> with your instructions, Python tools for reading logs, retry rules, and approval steps.</li>
-<li>With the <strong>Codex SDK</strong>, start a Codex thread in the repository and ask Codex to inspect the failure, edit the code, and rerun tests.</li>
-</ul>
+<p><strong>We recommend the <a href="quickstart/">Agents SDK</a> for most Python agents.</strong></p>
 <div class="product-choice-table">
 <table>
 <thead>
 <tr>
 <th>Product</th>
 <th>When to use it</th>
-<th>Who manages the runtime</th>
+<th>Who runs the agent loop</th>
 <th>Example</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><a href="quickstart/">Agents SDK</a></td>
-<td>Define and host your own agent and tools in Python.</td>
-<td>Your Python process runs the shared Codex engine.</td>
-<td>Look up a customer's order with a Python tool.</td>
+<td>Build a custom agent in Python.</td>
+<td>Your Python process, with the Codex harness.</td>
+<td>Look up an order and require approval before changing the delivery address.</td>
 </tr>
 <tr>
 <td><a href="https://developers.openai.com/api/docs/guides/agents-api/overview">Agents API</a></td>
-<td>Configure your own agent for OpenAI to run.</td>
-<td>OpenAI runs the loop and maintains session state.</td>
-<td>Investigate an alert and resume the same session.</td>
-</tr>
-<tr>
-<td><a href="https://learn.chatgpt.com/docs/codex-sdk">Codex SDK</a></td>
-<td>Give the existing Codex coding agent a task.</td>
-<td>You run Codex locally through its Python library and App Server.</td>
-<td>Diagnose a failing CI job in a repository.</td>
+<td>Have OpenAI run your agent and manage its sessions.</td>
+<td>OpenAI, even with a <a href="https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted">self-hosted sandbox</a>.</td>
+<td>Investigate an alert and resume the same session later.</td>
 </tr>
 </tbody>
 </table>
 </div>
-<p>To call a model directly or implement your own agent loop, use the <a href="https://developers.openai.com/api/reference/resources/responses/methods/create/">Responses API</a>.</p>
-<p><strong>Running on premises.</strong> Choose the <a href="quickstart/">Agents SDK</a> to run the agent loop on your infrastructure. By default, the v1 Codex runtime sends model requests to the <a href="https://developers.openai.com/api/reference/resources/responses/methods/create/">OpenAI Responses API</a>. Select an OpenAI model by ID. With the <a href="https://developers.openai.com/api/docs/guides/agents-api/overview">Agents API</a>, you can host the <a href="https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted">sandbox</a>, but OpenAI runs the loop and manages session state.</p>
-<p><strong>Zero Data Retention (ZDR).</strong> The <a href="https://developers.openai.com/api/docs/guides/agents-api/overview">Agents API</a> does not support ZDR at this time. Use the <a href="quickstart/">Agents SDK</a> with ZDR enabled for an approved organization or project and <a href="https://developers.openai.com/api/docs/guides/your-data">eligible endpoints and features</a>. For Classic, disable Python tracing before a ZDR run with <code>OPENAI_AGENTS_DISABLE_TRACING=1</code>. See the <a href="https://openai.github.io/openai-agents-python/tracing/">v0 tracing guide</a>. This setting does not configure Codex telemetry.</p>
+<p>To call a model directly or write your own agent loop, use the <a href="https://developers.openai.com/api/reference/resources/responses/methods/create/">Responses API</a>.</p>
+<h2 id="hosting-and-data-retention">Hosting and data retention</h2>
+<p>If your application requires <strong>Zero Data Retention (ZDR)</strong>, you can use the Agents SDK in two ways.</p>
+<ul>
+<li><strong>Run the Agents SDK on your own infrastructure.</strong> To keep model requests on your network, use a compatible model endpoint you host.</li>
+<li><strong>Use the Agents SDK with a <a href="https://developers.openai.com/api/docs/guides/your-data">ZDR-eligible OpenAI endpoint</a>, such as the Responses API.</strong> With OpenAI's approval, enable ZDR for your organization or project and use eligible features.</li>
+</ul>
+<p><a href="runtime/#zero-data-retention">Review ZDR requirements and tracing settings</a>.</p>
 
 
 
