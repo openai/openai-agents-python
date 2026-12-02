@@ -135,7 +135,9 @@ def test_sandbox_session_state_model_dump_exclude_unset_preserves_snapshot_field
     }
 
 
-def test_backend_session_state_model_dump_roundtrip_preserves_local_snapshot_fields() -> None:
+def test_backend_session_state_model_dump_roundtrip_rebinds_local_snapshot_root() -> None:
+    from agents.sandbox.snapshot_defaults import default_local_snapshot_base_dir
+
     state = UnixLocalSandboxSessionState(
         manifest=Manifest(),
         snapshot=LocalSnapshot(id="local-snapshot", base_path=Path("/tmp/snapshots")),
@@ -145,7 +147,7 @@ def test_backend_session_state_model_dump_roundtrip_preserves_local_snapshot_fie
     restored = UnixLocalSandboxSessionState.model_validate(payload)
 
     assert isinstance(restored.snapshot, LocalSnapshot)
-    assert restored.snapshot.base_path == Path("/tmp/snapshots")
+    assert restored.snapshot.base_path == default_local_snapshot_base_dir()
 
 
 def test_snapshot_exclude_unset_preserves_type_discriminator() -> None:
@@ -877,3 +879,76 @@ async def test_sandbox_session_set_dependencies_delegates_to_inner_session() -> 
     await session.stop()
 
     assert client.uploads == [("snap-123", b"tracked")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["python", "json"])
+async def test_session_snapshot_uses_current_local_storage_root(tmp_path: Path, mode: str) -> None:
+    previous_root = tmp_path / "previous-storage"
+    current_root = tmp_path / "current-storage"
+    current_root.mkdir()
+    (current_root / "saved-workspace.tar").write_bytes(b"saved workspace")
+    state = TestSessionState(
+        manifest=Manifest(),
+        snapshot=LocalSnapshot(id="saved-workspace", base_path=previous_root),
+    )
+    context = {"local_snapshot_base_path": current_root}
+
+    if mode == "json":
+        restored = TestSessionState.model_validate_json(state.model_dump_json(), context=context)
+    else:
+        restored = TestSessionState.model_validate(state.model_dump(), context=context)
+
+    assert isinstance(restored.snapshot, LocalSnapshot)
+    assert restored.snapshot.id == "saved-workspace"
+    assert restored.snapshot.base_path == current_root
+    assert await restored.snapshot.restorable()
+    with await restored.snapshot.restore() as archive:
+        assert archive.read() == b"saved workspace"
+    # This double observes snapshot hydration before provider-specific archive extraction.
+    session = _ResumeTrackingSession(
+        snapshot=restored.snapshot,
+        workspace_root=tmp_path / "workspace",
+        running=False,
+        workspace_state_preserved=False,
+    )
+    await session.start()
+    assert session.hydrate_payloads == [b"saved workspace"]
+    await restored.snapshot.persist(io.BytesIO(b"updated workspace"))
+    assert (current_root / "saved-workspace.tar").read_bytes() == b"updated workspace"
+    assert not previous_root.exists()
+
+
+def test_session_snapshot_uses_current_default_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agents.sandbox.snapshot_defaults import default_local_snapshot_base_dir
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "current-state"))
+    state = TestSessionState(
+        manifest=Manifest(),
+        snapshot=LocalSnapshot(id="saved-workspace", base_path=tmp_path / "previous-storage"),
+    )
+
+    restored = SandboxSessionState.parse(state.model_dump(mode="json"))
+
+    assert isinstance(restored.snapshot, LocalSnapshot)
+    assert restored.snapshot.base_path == default_local_snapshot_base_dir()
+    assert state.snapshot.base_path == tmp_path / "previous-storage"
+
+
+def test_session_snapshot_preserves_trusted_live_local_root(tmp_path: Path) -> None:
+    snapshot = LocalSnapshot(id="saved-workspace", base_path=tmp_path)
+    state = TestSessionState(manifest=Manifest(), snapshot=snapshot)
+
+    assert state.snapshot is snapshot
+
+
+def test_snapshot_parse_rebinds_custom_root_without_changing_payload(tmp_path: Path) -> None:
+    payload = {"type": "local", "id": "saved-workspace", "base_path": "previous-storage"}
+
+    snapshot = SnapshotBase.parse(payload, local_snapshot_base_path=tmp_path)
+
+    assert isinstance(snapshot, LocalSnapshot)
+    assert snapshot.base_path == tmp_path
+    assert payload["base_path"] == "previous-storage"

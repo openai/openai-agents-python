@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any, ClassVar, Literal, cast, get_args, get_origin
 
 from pydantic import (
@@ -11,6 +12,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     SerializeAsAny,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
@@ -28,6 +30,14 @@ REDACTED_HOST_PATH_GRANT_PATHS_KEY = "__openai_agents_redacted_host_path_grant_p
 
 
 class SandboxSessionState(BaseModel):
+    """Sandbox resume state.
+
+    Pass ``context={"local_snapshot_base_path": trusted_root}`` to ``model_validate``
+    or ``model_validate_json`` to restore local snapshots from custom storage.
+    Otherwise saved local snapshots use the current SDK default storage root.
+    A caller-supplied live ``LocalSnapshot`` keeps its configured root.
+    """
+
     model_config = ConfigDict(arbitrary_types_allowed=True, hide_input_in_errors=True)
     type: str
     session_id: uuid.UUID = Field(default_factory=uuid.uuid4)
@@ -462,8 +472,17 @@ class SandboxSessionState(BaseModel):
 
     @field_validator("snapshot", mode="before")
     @classmethod
-    def _coerce_snapshot(cls, value: object) -> SnapshotBase:
-        return SnapshotBase.parse(value)
+    def _coerce_snapshot(cls, value: object, info: ValidationInfo) -> SnapshotBase:
+        # Validation context is current caller configuration, never serialized state.
+        base_path = (
+            info.context.get("local_snapshot_base_path")
+            if isinstance(info.context, Mapping)
+            else None
+        )
+        return SnapshotBase.parse(
+            value,
+            local_snapshot_base_path=Path(base_path) if base_path is not None else None,
+        )
 
     @field_validator("exposed_ports", mode="before")
     @classmethod

@@ -9531,8 +9531,11 @@ class TestRunStateSerializationEdgeCases:
     @pytest.mark.asyncio
     async def test_run_state_round_trip_preserves_serialized_sandbox_session_snapshot_fields(
         self,
+        tmp_path: Path,
     ):
-        """RunState should preserve sandbox session payloads needed for typed snapshot restore."""
+        """RunState preserves snapshot data while current callers choose the storage root."""
+        from agents.sandbox.snapshot_defaults import default_local_snapshot_base_dir
+
         agent = Agent(name="TestAgent")
         context: RunContextWrapper[dict[str, str]] = RunContextWrapper(context={})
         state: RunState[Any, Agent[Any]] = make_state(agent, context=context, original_input="test")
@@ -9569,7 +9572,17 @@ class TestRunStateSerializationEdgeCases:
         restored_session_state = client.deserialize_session_state(restored_session_payload)
         assert isinstance(restored_session_state, UnixLocalSandboxSessionState)
         assert isinstance(restored_session_state.snapshot, LocalSnapshot)
-        assert restored_session_state.snapshot.base_path == Path("/tmp/snapshots")
+        assert restored_session_state.snapshot.base_path == default_local_snapshot_base_dir()
+
+        (tmp_path / "local-snapshot.tar").write_bytes(b"saved workspace")
+        authorized_state = UnixLocalSandboxSessionState.model_validate(
+            restored_session_payload,
+            context={"local_snapshot_base_path": tmp_path},
+        )
+        assert isinstance(authorized_state.snapshot, LocalSnapshot)
+        assert authorized_state.snapshot.base_path == tmp_path
+        with await authorized_state.snapshot.restore() as archive:
+            assert archive.read() == b"saved workspace"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("sandbox_name", [None, "agents-synthetic-name"])

@@ -50,7 +50,15 @@ class SnapshotBase(BaseModel, abc.ABC):
         SnapshotBase._subclass_registry[type_default] = cls
 
     @classmethod
-    def parse(cls, payload: object) -> "SnapshotBase":
+    def parse(
+        cls, payload: object, *, local_snapshot_base_path: Path | None = None
+    ) -> "SnapshotBase":
+        """Parse saved state using current local storage configuration.
+
+        Serialized local roots are descriptive only. Supply the current trusted root
+        for custom storage; otherwise the current SDK default is used. Live snapshot
+        instances retain their caller-configured root.
+        """
         if isinstance(payload, SnapshotBase):
             return payload
 
@@ -59,6 +67,15 @@ class SnapshotBase(BaseModel, abc.ABC):
             if isinstance(snapshot_type, str):
                 snapshot_class = cls._snapshot_class_for_type(snapshot_type)
                 if snapshot_class is not None:
+                    if snapshot_class is LocalSnapshot:
+                        from .snapshot_defaults import default_local_snapshot_base_dir
+
+                        base_path = (
+                            local_snapshot_base_path
+                            if local_snapshot_base_path is not None
+                            else default_local_snapshot_base_dir()
+                        )
+                        payload = {**payload, "base_path": base_path}
                     return snapshot_class.model_validate(payload)
 
             raise ValueError(f"unknown snapshot type `{snapshot_type}`")
