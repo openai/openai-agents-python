@@ -3695,7 +3695,9 @@ class TestMountsModule:
             _FakeExecResultForMount(exit_code=86),
         ]
 
-        with pytest.raises(MountConfigError, match="gcsfuse package checksum verification failed"):
+        with pytest.raises(
+            MountConfigError, match="gcsfuse installation checksum verification failed"
+        ):
             await strategy.activate(
                 mount,
                 session,  # type: ignore[arg-type]

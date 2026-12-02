@@ -238,20 +238,22 @@ _APK_PACKAGE_NAMES: dict[str, str] = {
 }
 
 
-# Release digests have been coming from the upstream v3.13.0 assets page.
-# https://github.com/GoogleCloudPlatform/gcsfuse/releases/expanded_assets/v3.13.0
-_GCSFUSE_VERSION = "3.13.0"
+# Release digests have been coming from the upstream v4.0.0 assets page.
+# https://github.com/GoogleCloudPlatform/gcsfuse/releases/expanded_assets/v4.0.0
+_GCSFUSE_VERSION = "4.0.0"
 _GCSFUSE_SHA256_BY_ARCH = {
-    "amd64": "6052b700b0406c7b8579bd7c0d1bbb90d510ca3872167844a6af7294a69c0308",
-    "arm64": "e46bfaaca4d22df59b41ea88cbc9fde9b61861d779e4e39a063bbcb08cb08f30",
+    "amd64": "6745fb8d09466d7f091a60f3482fb2481de139bc3655dd11a39b628fd37e6256",
+    "arm64": "ccff1328d92c0485686cb4e500ad7fb4cd845d54692e4c7af7e28d2541b6b67e",
 }
 # Google APT has been distributing the same pinned bytes as the release assets.
 # https://packages.cloud.google.com/apt/dists/gcsfuse-bookworm/main/binary-amd64/Packages
 # https://packages.cloud.google.com/apt/dists/gcsfuse-bookworm/main/binary-arm64/Packages
 _GCSFUSE_GOOGLE_PACKAGE_BY_ARCH = {
-    "amd64": "gcsfuse_3.13.0_amd64_feb8a1669391e462cbe9a971d3467b05.deb",
-    "arm64": "gcsfuse_3.13.0_arm64_0469885b96a377b354ea29e695031ae4.deb",
+    "amd64": "gcsfuse_4.0.0_amd64_b2052ce2540646b1b4a5da54a64524ac.deb",
+    "arm64": "gcsfuse_4.0.0_arm64_19e2b3548eac87979aad23d0f02c38ed.deb",
 }
+# Google's documented ASCII key has been limiting trust to this package repository.
+_GCSFUSE_GOOGLE_KEY_SHA256 = "3ecc63922b7795eb23fdc449ff9396f9114cb3cf186d6f5b53ad4cc3ebfbb11f"
 _GCSFUSE_CHECKSUM_MISMATCH_EXIT = 86
 
 
@@ -264,27 +266,64 @@ def _gcsfuse_install_command(pkg_mgr: str, arch: str) -> str:
         else "https://packages.cloud.google.com/apt/pool/gcsfuse-bookworm/"
         f"{_GCSFUSE_GOOGLE_PACKAGE_BY_ARCH[arch]}"
     )
-    # The pinned package's unversioned fuse dependency has been accepting installed providers.
     prerequisites = (
         "apk add --no-cache fuse ca-certificates curl binutils xz coreutils"
         if pkg_mgr == "apk"
         else "apt-get update -qq\n"
-        "fuse_status=\"$(dpkg-query -W -f='${db:Status-Status} ${Package} ${Provides}\\n')\"\n"
-        "set --\n"
-        "if ! printf '%s\\n' \"$fuse_status\" "
-        "| grep -E '^installed ([^ ]+ )*fuse([ ,(]|$)' >/dev/null; then\n"
-        "    set -- fuse\n"
-        "fi\n"
-        'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" '
-        "ca-certificates curl binutils xz-utils coreutils"
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl coreutils"
     )
+    if pkg_mgr == "apk":
+        installation = "\n".join(
+            [
+                'ar p "$tmp_dir/$archive" data.tar.xz > "$tmp_dir/data.tar.xz"',
+                'tar -xJOf "$tmp_dir/data.tar.xz" ./sbin/mount.gcsfuse > "$tmp_dir/mount.gcsfuse"',
+                'install -m 0755 "$tmp_dir/mount.gcsfuse" /sbin/mount.gcsfuse',
+                "ln -sf mount.gcsfuse /sbin/mount.fuse.gcsfuse",
+                'target_tmp="$(mktemp /usr/bin/.gcsfuse.XXXXXX)"',
+                'tar -xJOf "$tmp_dir/data.tar.xz" ./usr/bin/gcsfuse > "$target_tmp"',
+                'chmod 0755 "$target_tmp"',
+                'mv -f "$target_tmp" /usr/bin/gcsfuse',
+                'target_tmp=""',
+            ]
+        )
+    else:
+        # APT has been selecting dependencies before the exact cached package receives installation.
+        installation = "\n".join(
+            [
+                "curl --fail --location --silent --show-error --proto '=https' "
+                "--proto-redir '=https' --tlsv1.2 "
+                '--output "$tmp_dir/google.asc" '
+                "'https://packages.cloud.google.com/apt/doc/apt-key.gpg'",
+                f"if ! printf '{_GCSFUSE_GOOGLE_KEY_SHA256}  %s\\n' "
+                '"$tmp_dir/google.asc" | sha256sum --check --strict -; then',
+                f"    exit {_GCSFUSE_CHECKSUM_MISMATCH_EXIT}",
+                "fi",
+                'codename="$(. /etc/os-release; printf \'%s\' "$VERSION_CODENAME")"',
+                'install -m 0644 "$tmp_dir/google.asc" /usr/share/keyrings/gcsfuse.asc',
+                "printf 'deb [signed-by=/usr/share/keyrings/gcsfuse.asc] "
+                "https://packages.cloud.google.com/apt gcsfuse-%s main\\n' "
+                '"$codename" > /etc/apt/sources.list.d/gcsfuse.list',
+                "apt-get update -qq",
+                'chmod 0711 "$tmp_dir"',
+                'chmod 0644 "$tmp_dir/$archive"',
+                'DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::archives="$tmp_dir" '
+                'install --download-only -y -qq "$tmp_dir/$archive"',
+                "if ! printf '%s  %s\\n' "
+                '"$expected_sha256" "$tmp_dir/$archive" '
+                "| sha256sum --check --strict -; then",
+                f"    exit {_GCSFUSE_CHECKSUM_MISMATCH_EXIT}",
+                "fi",
+                'DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::archives="$tmp_dir" '
+                'install --no-download -y -qq "$tmp_dir/$archive"',
+            ]
+        )
     return "\n".join(
         [
             "set -eu",
             'tmp_dir="$(mktemp -d)"',
             'target_tmp=""',
             'cleanup() { rm -rf "$tmp_dir"; '
-            'if [ -n "$target_tmp" ]; then rm -f "$target_tmp"; fi; }',
+            + 'if [ -n "$target_tmp" ]; then rm -f "$target_tmp"; fi; }',
             "trap cleanup EXIT",
             "trap 'exit 1' HUP INT TERM",
             prerequisites,
@@ -301,12 +340,7 @@ def _gcsfuse_install_command(pkg_mgr: str, arch: str) -> str:
             ),
             f"    exit {_GCSFUSE_CHECKSUM_MISMATCH_EXIT}",
             "fi",
-            'ar p "$tmp_dir/$archive" data.tar.xz > "$tmp_dir/data.tar.xz"',
-            'target_tmp="$(mktemp /usr/bin/.gcsfuse.XXXXXX)"',
-            'tar -xJOf "$tmp_dir/data.tar.xz" ./usr/bin/gcsfuse > "$target_tmp"',
-            'chmod 0755 "$target_tmp"',
-            'mv -f "$target_tmp" /usr/bin/gcsfuse',
-            'target_tmp=""',
+            installation,
         ]
     )
 
@@ -349,7 +383,7 @@ async def _install_tool(session: BaseSandboxSession, tool: str) -> None:
             return
         if tool == "gcsfuse" and result.exit_code == _GCSFUSE_CHECKSUM_MISMATCH_EXIT:
             error = MountConfigError(
-                message="gcsfuse package checksum verification failed",
+                message="gcsfuse installation checksum verification failed",
                 context={"tool": "gcsfuse"},
             )
             _mark_mount_error_data_safe(error)
