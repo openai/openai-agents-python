@@ -261,16 +261,16 @@ def _gcsfuse_install_command(pkg_mgr: str, arch: str) -> str:
     archive = f"gcsfuse_{_GCSFUSE_VERSION}_{arch}.deb"
     url = (
         "https://github.com/GoogleCloudPlatform/gcsfuse/releases/download/"
-        f"v{_GCSFUSE_VERSION}/{archive}"
+        + f"v{_GCSFUSE_VERSION}/{archive}"
         if pkg_mgr == "apk"
         else "https://packages.cloud.google.com/apt/pool/gcsfuse-bookworm/"
-        f"{_GCSFUSE_GOOGLE_PACKAGE_BY_ARCH[arch]}"
+        + f"{_GCSFUSE_GOOGLE_PACKAGE_BY_ARCH[arch]}"
     )
     prerequisites = (
         "apk add --no-cache fuse ca-certificates curl binutils xz coreutils"
         if pkg_mgr == "apk"
         else "apt-get update -qq\n"
-        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl coreutils"
+        + "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl coreutils"
     )
     if pkg_mgr == "apk":
         installation = "\n".join(
@@ -291,30 +291,30 @@ def _gcsfuse_install_command(pkg_mgr: str, arch: str) -> str:
         installation = "\n".join(
             [
                 "curl --fail --location --silent --show-error --proto '=https' "
-                "--proto-redir '=https' --tlsv1.2 "
-                '--output "$tmp_dir/google.asc" '
-                "'https://packages.cloud.google.com/apt/doc/apt-key.gpg'",
+                + "--proto-redir '=https' --tlsv1.2 "
+                + '--output "$tmp_dir/google.asc" '
+                + "'https://packages.cloud.google.com/apt/doc/apt-key.gpg'",
                 f"if ! printf '{_GCSFUSE_GOOGLE_KEY_SHA256}  %s\\n' "
-                '"$tmp_dir/google.asc" | sha256sum --check --strict -; then',
+                + '"$tmp_dir/google.asc" | sha256sum --check --strict -; then',
                 f"    exit {_GCSFUSE_CHECKSUM_MISMATCH_EXIT}",
                 "fi",
                 'codename="$(. /etc/os-release; printf \'%s\' "$VERSION_CODENAME")"',
                 'install -m 0644 "$tmp_dir/google.asc" /usr/share/keyrings/gcsfuse.asc',
                 "printf 'deb [signed-by=/usr/share/keyrings/gcsfuse.asc] "
-                "https://packages.cloud.google.com/apt gcsfuse-%s main\\n' "
-                '"$codename" > /etc/apt/sources.list.d/gcsfuse.list',
+                + "https://packages.cloud.google.com/apt gcsfuse-%s main\\n' "
+                + '"$codename" > /etc/apt/sources.list.d/gcsfuse.list',
                 "apt-get update -qq",
                 'chmod 0711 "$tmp_dir"',
                 'chmod 0644 "$tmp_dir/$archive"',
                 'DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::archives="$tmp_dir" '
-                'install --download-only -y -qq "$tmp_dir/$archive"',
+                + 'install --download-only -y -qq "$tmp_dir/$archive"',
                 "if ! printf '%s  %s\\n' "
-                '"$expected_sha256" "$tmp_dir/$archive" '
-                "| sha256sum --check --strict -; then",
+                + '"$expected_sha256" "$tmp_dir/$archive" '
+                + "| sha256sum --check --strict -; then",
                 f"    exit {_GCSFUSE_CHECKSUM_MISMATCH_EXIT}",
                 "fi",
                 'DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::archives="$tmp_dir" '
-                'install --no-download -y -qq "$tmp_dir/$archive"',
+                + 'install --no-download -y -qq "$tmp_dir/$archive"',
             ]
         )
     return "\n".join(
@@ -331,12 +331,12 @@ def _gcsfuse_install_command(pkg_mgr: str, arch: str) -> str:
             f"expected_sha256='{_GCSFUSE_SHA256_BY_ARCH[arch]}'",
             (
                 "curl --fail --location --silent --show-error --proto '=https' "
-                "--proto-redir '=https' --tlsv1.2 "
-                f"--output \"$tmp_dir/$archive\" '{url}'"
+                + "--proto-redir '=https' --tlsv1.2 "
+                + f"--output \"$tmp_dir/$archive\" '{url}'"
             ),
             (
                 'if ! printf \'%s  %s\\n\' "$expected_sha256" "$tmp_dir/$archive" '
-                "| sha256sum --check --strict -; then"
+                + "| sha256sum --check --strict -; then"
             ),
             f"    exit {_GCSFUSE_CHECKSUM_MISMATCH_EXIT}",
             "fi",
