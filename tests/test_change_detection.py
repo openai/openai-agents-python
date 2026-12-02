@@ -494,7 +494,7 @@ def test_docs_publish_static_artifact_to_existing_branch(tmp_path: Path, beta_pa
 @pytest.mark.skipif(shutil.which("make") is None, reason="Checking the manual target requires make")
 def test_manual_docs_deploy_dispatches_main_workflow() -> None:
     result = subprocess.run(
-        ["make", "-n", "deploy-docs"],
+        ["make", "--no-print-directory", "-n", "deploy-docs"],
         cwd=ROOT,
         env=_environment(),
         check=True,
