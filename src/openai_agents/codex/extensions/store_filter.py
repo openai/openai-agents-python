@@ -60,9 +60,8 @@ class FilteredConversationStore:
 
         Yield a private conversation record. Transform changed state before storing
         it. Set state to None to skip the write. After a successful commit, the
-        yielded record reflects the transformed checkpoint.
+        yielded record reflects the checkpoint from the innermost store.
         """
-        committed = None
         async with self._store.lock(conversation_id) as stored:
             record = StoredConversation(deepcopy(stored.state))
             yield record
@@ -76,7 +75,6 @@ class FilteredConversationStore:
                     raise TypeError("Transform must return a ConversationState")
                 if identity != _identity(filtered):
                     raise ValueError("Transform must preserve conversation identities")
-                committed = deepcopy(filtered)
-                stored.state = deepcopy(committed)
-        if committed is not None:
-            record.state = committed
+                stored.state = deepcopy(filtered)
+        if stored.state is not None:
+            record.state = deepcopy(stored.state)

@@ -320,3 +320,29 @@ def test_session_tracks_the_initial_filtered_checkpoint(mock_model, tmp_path, ki
             assert (await reopened.run("Continue.")).final_output == "Resumed."
 
     asyncio.run(run())
+
+
+def test_session_tracks_the_innermost_commit(mock_model):
+    async def redact_name(state):
+        state["sdk_settings"]["agent"]["name"] = REDACTED
+        return state
+
+    async def run():
+        backend = InMemorySessionStorage()
+        inner = FilteredConversationStore(backend, transform=redact_name)
+        outer = FilteredConversationStore(inner, transform=redact_messages)
+        agent = Agent(model="test", name=SECRET)
+        async with agent.session(storage=outer, environment=None) as session:
+            async with backend.lock(session.id) as saved:
+                assert session.snapshot() == saved.state
+                assert saved.state["sdk_settings"]["agent"]["name"] == REDACTED
+            mock_model.reply(f"Remember {SECRET}.")
+            await session.run(f"Remember {SECRET}.")
+            async with backend.lock(session.id) as saved:
+                assert session.snapshot() == saved.state
+                assert SECRET not in saved.state.to_json()
+                assert REDACTED in saved.state.to_json()
+            mock_model.reply("Continued.")
+            assert (await session.run("Continue.")).final_output == "Continued."
+
+    asyncio.run(run())
