@@ -923,14 +923,16 @@ async def test_manager_reconnect_cleans_partial_failure_before_retry(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("connect_in_parallel", [False, True])
+@pytest.mark.parametrize("failed_only", [True, False])
 async def test_manager_reconnect_does_not_retry_after_cleanup_failure(
     connect_in_parallel: bool,
+    failed_only: bool,
 ) -> None:
     server = PartialFailureServer(fail_cleanup=True)
     manager = MCPServerManager([server], connect_in_parallel=connect_in_parallel)
 
     await manager.connect_all()
-    await manager.reconnect()
+    await manager.reconnect(failed_only=failed_only)
 
     assert manager.active_servers == []
     assert manager.failed_servers == [server]
