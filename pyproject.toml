@@ -43,7 +43,7 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://openai.github.io/openai-agents-python/"
+Homepage = "https://openai.github.io/openai-agents-python/beta/v1/"
 Repository = "https://github.com/openai/openai-agents-python"
 
 [project.optional-dependencies]
