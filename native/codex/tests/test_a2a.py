@@ -1,0 +1,361 @@
+"""Synthetic HTTP peers exercise the public A2A boundary without external services."""
+
+import asyncio
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event, Thread
+from typing import Any
+
+import pytest
+
+from openai_agents.codex import Agent, function_tool
+from openai_agents.codex.extensions.a2a import A2AClient, A2AError
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+def card(url: str) -> dict[str, Any]:
+    return {
+        "name": "synthetic",
+        "description": "Synthetic peer",
+        "version": "1",
+        "capabilities": {},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [],
+        "supportedInterfaces": [
+            {"url": url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+        ],
+    }
+
+
+class Peer:
+    def __init__(self, fault: str = "") -> None:
+        self.url = ""
+        self.fault = fault
+        self.requests: list[tuple[str, dict[str, str], Any]] = []
+        self.started = Event()
+        self.release = Event()
+
+    def respond(self, path: str, body: Any) -> tuple[int, dict[str, str], bytes]:
+        if self.fault == "redirect" or self.fault == "redirect-rpc" and path == "/rpc":
+            return 307, {"Location": "/unexpected"}, b""
+        if self.fault == "unauthorized":
+            return 401, {}, b"private"
+        if path == "/card":
+            value = card(self.url + "/other" if self.fault == "foreign" else self.url)
+            if self.fault == "tenant":
+                value["supportedInterfaces"][0]["tenant"] = "other"
+            if self.fault == "encoded":
+                return 200, {"Content-Encoding": "gzip"}, b"private"
+            if self.fault == "large":
+                return 200, {}, b" " * 1_048_577
+            return 200, {"Set-Cookie": "card-only=private"}, json.dumps(value).encode()
+        method = body["method"]
+        assert method in {"SendMessage", "GetTask", "CancelTask"}
+        if self.fault in {"hold", "drop"}:
+            self.started.set()
+            if self.fault == "hold":
+                self.release.wait(5)
+            return 0, {}, b""
+        task: dict[str, Any] = {
+            "id": "task",
+            "contextId": "context",
+            "status": {"state": "TASK_STATE_WORKING"},
+            "metadata": {"private": "preserved"},
+        }
+        if method == "SendMessage":
+            assert body["params"] == {
+                "message": {
+                    "messageId": "outgoing",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "Ready?"}],
+                },
+                "configuration": {"acceptedOutputModes": ["text/plain"], "historyLength": 0},
+            }
+            result: dict[str, Any] = {"task": task}
+            if self.fault in {"message", "invalid-message"}:
+                result = {
+                    "message": {
+                        "messageId": "reply",
+                        "role": "ROLE_AGENT",
+                        "parts": [{"text": "yes"}, {"data": {"count": 1}}],
+                        "referenceTaskIds": ["earlier"],
+                    }
+                }
+                if self.fault == "invalid-message":
+                    result["message"]["role"] = "ROLE_USER"
+        elif method == "CancelTask":
+            assert body["params"] == {"id": "task"}
+            task["status"] = {"state": "TASK_STATE_CANCELED"}
+            if self.fault == "mismatch-on-cancel":
+                task["contextId"] = "foreign"
+            result = task
+        else:
+            assert body["params"] == {"id": "task", "historyLength": 0}
+            if self.fault == "mismatch":
+                task["contextId"] = "foreign"
+            result = task
+        envelope: dict[str, Any] = {"jsonrpc": "2.0", "id": body["id"], "result": result}
+        if self.fault == "correlation":
+            envelope["id"] = "wrong"
+        if self.fault == "remote":
+            envelope.pop("result")
+            envelope["error"] = {"code": -32603, "message": "private"}
+        if self.fault == "both":
+            envelope["error"] = {"code": -32603, "message": "private"}
+        if self.fault == "invalid-task":
+            task["status"] = {}
+        return 200, {}, json.dumps(envelope).encode()
+
+
+@contextmanager
+def peer(fault: str = "") -> Iterator[Peer]:
+    remote = Peer(fault)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            self.handle_request(None)
+
+        def do_POST(self) -> None:
+            self.handle_request(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+
+        def handle_request(self, body: Any) -> None:
+            remote.requests.append((self.path, dict(self.headers), body))
+            status, headers, data = remote.respond(self.path, body)
+            if not status:
+                self.close_connection = True
+                return
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        remote.url = f"http://127.0.0.1:{server.server_port}/rpc"
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        worker.start()
+        try:
+            yield remote
+        finally:
+            remote.release.set()
+            server.shutdown()
+            worker.join()
+
+
+def client(remote: Peer, **kwargs: Any) -> A2AClient:
+    return A2AClient(
+        rpc_url=remote.url,
+        card_url=remote.url.removesuffix("rpc") + "card",
+        card_token_provider=lambda: "synthetic-card",
+        rpc_token_provider=lambda: "synthetic-rpc",
+        **kwargs,
+    )
+
+
+@pytest.mark.anyio
+async def test_discover_send_and_explicit_task_read() -> None:
+    with peer() as remote:
+        endpoint = client(remote)
+        assert (await endpoint.discover())["name"] == "synthetic"
+        task = await endpoint.send_message("Ready?", message_id="outgoing")
+        assert task["status"]["state"] == "TASK_STATE_WORKING"
+        assert [body["method"] for _, _, body in remote.requests if body] == ["SendMessage"]
+        updated = await endpoint.refresh_task(task)
+        assert updated == task and updated is not task
+        assert updated["metadata"] == {"private": "preserved"}
+        assert [body["method"] for _, _, body in remote.requests if body] == [
+            "SendMessage",
+            "GetTask",
+        ]
+        for path, headers, _ in remote.requests:
+            assert headers["A2A-Version"] == "1.0"
+            assert headers["Authorization"] == (
+                "Bearer synthetic-card" if path == "/card" else "Bearer synthetic-rpc"
+            )
+            assert "Cookie" not in headers
+
+
+@pytest.mark.anyio
+async def test_admitted_peers_and_explicit_cancellation_after_restore() -> None:
+    with peer() as first, peer("message") as second:
+        # Only the two admitted registrations may supply a client.
+        registry = {f"agent-{i}": f"https://unapproved-{i}.invalid/rpc" for i in range(500)}
+        registry.update({"agent-12": first.url, "agent-431": second.url})
+        approved = {first.url: first, second.url: second}
+        admitted = {name: approved[url] for name, url in registry.items() if url in approved}
+        assert set(admitted) == {"agent-12", "agent-431"}
+        result = await client(admitted["agent-12"]).send_message("Ready?", message_id="outgoing")
+        record = json.dumps(["agent-12", result["id"], result["contextId"]])
+        reply = await client(admitted["agent-431"]).send_message("Ready?", message_id="outgoing")
+        assert reply["messageId"] == "reply"
+        name, task_id, context_id = json.loads(record)
+        restored = client(admitted[name])
+        canceled = await restored.cancel_task(task_id=task_id, context_id=context_id)
+        assert canceled["status"]["state"] == "TASK_STATE_CANCELED"
+        assert [b["method"] for _, _, b in first.requests if b] == [
+            "SendMessage",
+            "GetTask",
+            "CancelTask",
+        ]
+        assert [b["method"] for _, _, b in second.requests if b] == ["SendMessage"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault, attempts", [("mismatch", 0), ("mismatch-on-cancel", 1)])
+async def test_cancellation_checks_context_before_and_after_dispatch(
+    fault: str, attempts: int
+) -> None:
+    with peer(fault) as remote:
+        with pytest.raises(A2AError, match="protocol"):
+            await client(remote).cancel_task(task_id="task", context_id="context")
+        assert (
+            sum(1 for _, _, b in remote.requests if b and b["method"] == "CancelTask") == attempts
+        )
+
+
+@pytest.mark.anyio
+async def test_direct_message_preserves_peer_fields() -> None:
+    with peer("message") as remote:
+        message = await client(remote).send_message("Ready?", message_id="outgoing")
+        assert message["parts"] == [{"text": "yes"}, {"data": {"count": 1}}]
+        assert message["referenceTaskIds"] == ["earlier"]
+        with pytest.raises(A2AError, match="request"):
+            await client(remote).refresh_task(message)
+        assert len(remote.requests) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["mismatch", "invalid-task"])
+async def test_task_identity_and_status(fault: str) -> None:
+    with peer(fault) as remote:
+        with pytest.raises(A2AError, match="protocol"):
+            await client(remote).get_task(task_id="task", context_id="context")
+        assert len(remote.requests) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("fault", "reason", "requests"),
+    [
+        ("redirect", "remote", 1),
+        ("redirect-rpc", "remote", 2),
+        ("foreign", "protocol", 1),
+        ("tenant", "protocol", 1),
+        ("encoded", "protocol", 1),
+        ("large", "protocol", 1),
+        ("correlation", "protocol", 2),
+        ("both", "protocol", 2),
+        ("invalid-message", "protocol", 2),
+        ("remote", "remote", 2),
+        ("unauthorized", "authorization", 1),
+    ],
+)
+async def test_untrusted_peer_cannot_reroute_or_expose_errors(
+    fault: str, reason: str, requests: int
+) -> None:
+    with peer(fault) as remote:
+        with pytest.raises(A2AError) as error:
+            await client(remote).send_message("Ready?", message_id="outgoing")
+        assert error.value.reason == reason
+        assert str(error.value) == f"A2A {reason} error"
+        assert error.value.__cause__ is None and error.value.__context__ is None
+        assert len(remote.requests) == requests
+        assert all(path != "/unexpected" for path, _, _ in remote.requests)
+
+
+@pytest.mark.anyio
+async def test_cancel_and_timeout_never_retry_or_cancel_remote_task() -> None:
+    with peer("hold") as remote:
+        endpoint = client(remote)
+        operation = asyncio.create_task(endpoint.send_message("Ready?", message_id="outgoing"))
+        try:
+            assert await asyncio.to_thread(remote.started.wait, 3)
+            operation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await operation
+            assert [body["method"] for _, _, body in remote.requests if body] == ["SendMessage"]
+        finally:
+            operation.cancel()
+            await asyncio.gather(operation, return_exceptions=True)
+            remote.release.set()
+    with peer("hold") as remote:
+        with pytest.raises(A2AError, match="timeout"):
+            await client(remote, timeout=0.1).send_message("Ready?", message_id="outgoing")
+        assert [body["method"] for _, _, body in remote.requests if body] == ["SendMessage"]
+
+
+@pytest.mark.anyio
+async def test_lost_reply_does_not_replay_send() -> None:
+    with peer("drop") as remote:
+        with pytest.raises(A2AError, match="transport"):
+            await client(remote).send_message("Ready?", message_id="outgoing")
+        assert [body["method"] for _, _, body in remote.requests if body] == ["SendMessage"]
+
+
+@pytest.mark.anyio
+async def test_stored_card_and_local_validation() -> None:
+    with peer() as remote:
+        endpoint = A2AClient(rpc_url=remote.url, card_json=json.dumps(card(remote.url)).encode())
+        with pytest.raises(A2AError, match="request"):
+            await endpoint.send_message("é" * 40000, message_id="outgoing")
+        assert remote.requests == []
+        assert (await endpoint.discover())["name"] == "synthetic"
+        assert remote.requests == []
+        await endpoint.send_message("Ready?", message_id="outgoing")
+        assert len(remote.requests) == 1
+    with pytest.raises(ValueError):
+        A2AClient(rpc_url="http://example.org/rpc", card_json=b"{}")
+    with pytest.raises(ValueError):
+        A2AClient(rpc_url="https://example.org/rpc", card_url="https://foreign.example/card")
+
+
+@pytest.mark.anyio
+async def test_failed_grant_has_no_dependency_exception() -> None:
+    def deny() -> str:
+        raise PermissionError("private")
+
+    with peer() as remote:
+        endpoint = A2AClient(
+            rpc_url=remote.url,
+            card_json=json.dumps(card(remote.url)).encode(),
+            rpc_token_provider=deny,
+        )
+        with pytest.raises(A2AError, match="authorization") as error:
+            await endpoint.send_message("Ready?", message_id="outgoing")
+        assert error.value.__context__ is None and error.value.__cause__ is None
+        assert remote.requests == []
+
+
+def test_stock_runner_uses_existing_function_tool(mock_model: Any, workspace: Any) -> None:
+    with peer("message") as remote:
+        endpoint = client(remote)
+
+        @function_tool
+        async def ask_peer(question: str, message_id: str) -> dict[str, Any]:
+            """Send one message to the application-approved peer."""
+            return await endpoint.send_message(question, message_id=message_id)
+
+        mock_model.call("ask_peer", {"question": "Ready?", "message_id": "outgoing"})
+        mock_model.reply("Finished.")
+        asyncio.run(Agent(model="test", tools=[ask_peer]).run("Ask the peer.", workspace=workspace))
+        output = next(
+            item["output"]
+            for item in mock_model.requests[1]["input"]
+            if item["type"] == "function_call_output"
+        )
+        assert json.loads(output)["parts"][0]["text"] == "yes"
+        assert len(remote.requests) == 2
