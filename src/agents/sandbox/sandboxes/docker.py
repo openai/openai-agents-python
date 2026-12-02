@@ -100,6 +100,11 @@ _STREAM_SPOOL_MAX_SIZE = 16 * 1024 * 1024
 _DEFERRED_CLEANUP_TIMEOUT_S = 30.0
 
 
+def _uses_named_pipe(api: Any) -> bool:
+    # docker-py normalizes npipe URLs to this value and uses it to select the raw exec socket.
+    return getattr(api, "base_url", None) == "http+docker://localnpipe"
+
+
 def _measure_stream(stream: io.IOBase) -> tuple[int, io.IOBase, io.IOBase | None]:
     """Return ``(length, readable_stream, spool_to_close)`` for a length-framed write.
 
@@ -821,10 +826,11 @@ class DockerSandboxSession(BaseSandboxSession):
                         remaining -= len(chunk)
 
                     try:
-                        if hasattr(raw_sock, "shutdown"):
-                            raw_sock.shutdown(socket.SHUT_WR)
-                        else:
+                        # Named pipe shutdown closes both directions. The byte count bounds stdin.
+                        if not hasattr(raw_sock, "shutdown"):
                             cast(Any, sock).flush()
+                        elif not _uses_named_pipe(api):
+                            raw_sock.shutdown(socket.SHUT_WR)
                     except Exception:
                         pass
 
@@ -1074,13 +1080,15 @@ class DockerSandboxSession(BaseSandboxSession):
                 sandbox_path_str(pty_pid_path),
                 *cmd,
             ]
+            # A named pipe cannot half-close. Detach non-TTY stdin there so commands receive EOF.
+            attach_stdin = tty or not _uses_named_pipe(api)
             resp = await asyncio.wait_for(
                 loop.run_in_executor(
                     _DOCKER_EXECUTOR,
                     lambda: api.exec_create(
                         self._container.id,
                         wrapped_cmd,
-                        stdin=True,
+                        stdin=attach_stdin,
                         stdout=True,
                         stderr=True,
                         tty=tty,
@@ -1099,7 +1107,7 @@ class DockerSandboxSession(BaseSandboxSession):
                 timeout=timeout,
             )
             raw_sock = exec_socket.raw_sock
-            if not tty:
+            if not tty and attach_stdin:
                 try:
                     cast(Any, raw_sock).shutdown(socket.SHUT_WR)
                 except Exception:
