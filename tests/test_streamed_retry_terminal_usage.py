@@ -23,6 +23,7 @@ from agents.items import TResponseStreamEvent
 from agents.testing import ModelCall, ModelStep, ScriptedModel
 
 from .model_test_helpers import get_response_obj
+from .testing_processor import fetch_ordered_spans
 
 
 @pytest.mark.asyncio
@@ -82,8 +83,12 @@ async def test_streamed_terminal_failure_accounts_for_retry_attempts(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings:UserWarning")
 @pytest.mark.parametrize("raise_from_adapter", [False, True], ids=["event", "adapter-error"])
-async def test_malformed_usage_preserves_stream_error(raise_from_adapter: bool) -> None:
+@pytest.mark.parametrize("tracing_disabled", [False, True], ids=["traced", "untraced"])
+async def test_malformed_usage_preserves_stream_error(
+    raise_from_adapter: bool, tracing_disabled: bool
+) -> None:
     # Exercise the wire parser, which can retain an invalid nested count from a compatible endpoint.
     response = get_response_obj(
         [], usage=Usage(input_tokens=17, output_tokens=6, total_tokens=23)
@@ -115,14 +120,35 @@ async def test_malformed_usage_preserves_stream_error(raise_from_adapter: bool) 
     ) as client:
         model_class = RaisedFailure if raise_from_adapter else OpenAIResponsesModel
         agent = Agent(name="test", model=model_class("gpt-x", client))
-        result = Runner.run_streamed(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+        result = Runner.run_streamed(
+            agent, "hi", run_config=RunConfig(tracing_disabled=tracing_disabled)
+        )
         with pytest.raises(ModelBehaviorError if raise_from_adapter else TypeError) as caught:
             async for _ in result.stream_events():
                 pass
 
     assert caught.value.__context__ is None
     usage = result.context_wrapper.usage
-    assert (usage.requests, usage.total_tokens) == ((0, 0) if raise_from_adapter else (1, 23))
+    assert (usage.requests, usage.input_tokens, usage.output_tokens, usage.total_tokens) == (
+        (0, 0, 0, 0) if raise_from_adapter else (1, 17, 6, 23)
+    )
+    assert usage.request_usage_entries == []
+
+    spans = {}
+    for span in fetch_ordered_spans():
+        if span.span_data.type in ("task", "turn"):
+            exported = span.export()
+            assert exported
+            spans[span.span_data.type] = exported["span_data"]["data"].get("usage")
+    if tracing_disabled:
+        assert spans == {}
+    elif raise_from_adapter:
+        assert spans == {"task": None, "turn": None}
+    else:
+        assert spans["task"]["requests"] == 1
+        assert spans["task"]["total_tokens"] == 23
+        for kind in ("task", "turn"):
+            assert (spans[kind]["input_tokens"], spans[kind]["output_tokens"]) == (17, 6)
 
 
 @pytest.mark.asyncio

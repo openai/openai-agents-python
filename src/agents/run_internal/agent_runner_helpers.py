@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any, cast
+from weakref import WeakValueDictionary
 
 from openai.types.responses.response_usage import OutputTokensDetails
 
@@ -29,6 +31,8 @@ from ..usage import (
     _cache_write_tokens,
     _cached_tokens,
     _make_input_tokens_details,
+    _span_usage_scopes,
+    _usage_delta as usage_delta,
     task_usage_to_span_data,
     total_usage_to_span_metadata,
     turn_usage_to_span_data,
@@ -103,30 +107,40 @@ def snapshot_usage(usage: Usage) -> Usage:
     )
 
 
-def usage_delta(start: Usage, end: Usage) -> Usage:
-    """Return the aggregate usage added between two snapshots."""
-    return Usage(
-        requests=end.requests - start.requests,
-        input_tokens=end.input_tokens - start.input_tokens,
-        output_tokens=end.output_tokens - start.output_tokens,
-        total_tokens=end.total_tokens - start.total_tokens,
-        input_tokens_details=_make_input_tokens_details(
-            cached_tokens=(
-                (end.input_tokens_details.cached_tokens or 0)
-                - (start.input_tokens_details.cached_tokens or 0)
-            ),
-            cache_write_tokens=(
-                _cache_write_tokens(end.input_tokens_details)
-                - _cache_write_tokens(start.input_tokens_details)
-            ),
-        ),
-        output_tokens_details=OutputTokensDetails(
-            reasoning_tokens=(
-                (end.output_tokens_details.reasoning_tokens or 0)
-                - (start.output_tokens_details.reasoning_tokens or 0)
-            )
-        ),
-    )
+@contextmanager
+def track_span_usage() -> Iterator[None]:
+    """Keep each invocation's additions available to its descendants."""
+    token = _span_usage_scopes.set((*_span_usage_scopes.get(), WeakValueDictionary()))
+    try:
+        yield
+    finally:
+        _span_usage_scopes.reset(token)
+
+
+def start_span_usage(usage: Usage) -> Callable[[Usage], Usage]:
+    """Measure changes since this boundary, excluding attributable sibling additions."""
+    start = snapshot_usage(usage)
+    scopes = _span_usage_scopes.get()
+    if len(scopes) < 2:
+        return lambda end: usage_delta(start, end)
+
+    # The interval keeps the receiver and both counters alive. Weak entries let them
+    # go when the last span measuring this receiver releases its delta function.
+    root = scopes[0].setdefault(id(usage), Usage())
+    local = scopes[-1].setdefault(id(usage), Usage())
+    outside_start = usage_delta(local, root)
+
+    def delta(end: Usage) -> Usage:
+        shared = usage_delta(start, end)
+        # Preserve the original shared delta when a hook replaces the accumulator.
+        if end is not usage:
+            return shared
+        # Direct updates and unrelated workers have no known owner and keep their timing.
+        outside_end = usage_delta(local, root)
+        outside = usage_delta(outside_start, outside_end)
+        return usage_delta(outside, shared)
+
+    return delta
 
 
 def attach_usage_to_span(
