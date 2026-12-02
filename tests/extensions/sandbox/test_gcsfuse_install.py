@@ -23,7 +23,7 @@ from agents.extensions.sandbox.blaxel import mounts
         ("apk", "package"),
         ("apt", "package"),
         ("apt", "key"),
-        ("apt", "selected-package"),
+        ("apt", "wrong-archive"),
     ],
 )
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux shell/checksum fixture prerequisites")
@@ -68,27 +68,45 @@ def test_gcsfuse_installer_verifies_before_installing(
         path.chmod(0o755)
 
     stub("apk", "exit 0\n")
-    selected_corruption = (
-        'for archive in "$@"; do :; done; printf corrupted >> "$archive"; '
-        if corruption == "selected-package"
-        else ""
+    cached_name = (
+        "gcsfuse_4.0.1_amd64.deb" if corruption == "wrong-archive" else "gcsfuse_4.0.0_amd64.deb"
     )
+    download_args, install_args = tmp_path / "download-args", tmp_path / "install-args"
     stub(
         "apt-get",
-        'case "$*" in *--download-only*) '
-        + selected_corruption
-        + 'exit 0;; *--no-download*) printf "apt-package\\n" >> '
-        + shlex.quote(str(events))
-        + ";; esac\n",
+        f"""for arg in "$@"; do
+    case "$arg" in Dir::Cache::archives=*) cache=${{arg#*=}} ;; esac
+done
+case " $* " in
+    *" --download-only "*)
+        printf '%s\\n' "$@" > {shlex.quote(str(download_args))}
+        test "$(stat -c %a "$cache")" = 711
+        test ! -e "$cache/{cached_name}"
+        cp {shlex.quote(str(deb))} "$cache/{cached_name}"
+        ;;
+    *" --no-download "*)
+        printf '%s\\n' "$@" > {shlex.quote(str(install_args))}
+        cmp {shlex.quote(str(deb))} "$cache/gcsfuse_4.0.0_amd64.deb"
+        printf 'apt-package\\n' >> {shlex.quote(str(events))}
+        ;;
+esac
+""",
     )
     host = "github.com" if pkg_mgr == "apk" else "packages.cloud.google.com"
     stub(
         "curl",
-        'while [ $# -gt 0 ]; do url="$1";\n'
-        'if [ "$1" = --output ]; then shift; dest="$1"; fi; shift; done\n'
-        + f'case "$url" in https://{host}/*) ;; *) exit 22 ;; esac\n'
-        + f'case "$url" in */apt-key.gpg) cp {shlex.quote(str(key))} "$dest";; '
-        + f'*) cp {shlex.quote(str(deb))} "$dest";; esac\n',
+        f"""while [ $# -gt 0 ]; do
+    url="$1"
+    if [ "$1" = --output ]; then shift; dest="$1"; fi
+    shift
+done
+case "$url" in https://{host}/*) ;; *) exit 22 ;; esac
+case "$url" in
+    https://packages.cloud.google.com/apt/doc/apt-key.gpg) cp {shlex.quote(str(key))} "$dest" ;;
+    https://github.com/*) cp {shlex.quote(str(deb))} "$dest" ;;
+    *) exit 22 ;;
+esac
+""",
     )
     for name, executable in [("ar", ar), ("tar", tar)]:
         stub(
@@ -103,26 +121,26 @@ def test_gcsfuse_installer_verifies_before_installing(
     target.write_bytes(b"previous installation")
     keyring, repository = tmp_path / "trusted.asc", tmp_path / "gcsfuse.list"
     os_release = tmp_path / "os-release"
-    os_release.write_text("VERSION_CODENAME=bookworm\n")
+    os_release.write_text("VERSION_CODENAME=noble\n")
     downloads = tmp_path / "downloads"
     downloads.mkdir()
     command = mounts._gcsfuse_install_command(pkg_mgr, "amd64")
+    system_keyring = "/usr/share/keyrings/gcsfuse.asc"
     for old, new in [
         ("/usr/bin", target_dir),
         ("/sbin", helpers),
-        ("/usr/share/keyrings/gcsfuse.asc", keyring),
+        (system_keyring, keyring),
         ("/etc/apt/sources.list.d/gcsfuse.list", repository),
         ("/etc/os-release", os_release),
+        ("/tmp/gcsfuse.", downloads / "gcsfuse."),
     ]:
-        command = (
-            command.replace(" " + old, " " + str(new))
-            if old in ("/usr/bin", "/sbin")
-            else command.replace(old, str(new))
-        )
+        # The leading space keeps archive member names and the literal signed-by path intact.
+        command = command.replace(" " + old, " " + shlex.quote(str(new)))
     result = subprocess.run(
         [shell, "-c", command],
         env={
             **os.environ,
+            "LC_ALL": "C",
             "PATH": str(stubs) + os.pathsep + os.environ["PATH"],
             "TMPDIR": str(downloads),
         },
@@ -136,10 +154,13 @@ def test_gcsfuse_installer_verifies_before_installing(
         assert result.returncode == mounts._GCSFUSE_CHECKSUM_MISMATCH_EXIT
         assert target.read_bytes() == b"previous installation"
         assert not events.exists()
-        if corruption == "selected-package":
+        assert not install_args.exists()
+        if pkg_mgr == "apt" and corruption != "key":
             assert keyring.exists() and repository.exists()
+            assert download_args.exists()
         else:
             assert not keyring.exists() and not repository.exists()
+            assert not download_args.exists()
         assert list(helpers.iterdir()) == []
     else:
         assert result.returncode == 0, result.stderr
@@ -150,12 +171,24 @@ def test_gcsfuse_installer_verifies_before_installing(
             assert events.read_text().splitlines() == ["ar", "tar", "tar"]
         else:
             assert events.read_text().splitlines() == ["apt-package"]
+            download = download_args.read_text().splitlines()
+            install = install_args.read_text().splitlines()
+            for args in (download, install):
+                assert {"--reinstall", "--no-remove", "gcsfuse=4.0.0"} <= set(args)
+                assert "--allow-downgrades" not in args
+            cache_option = next(arg for arg in download if arg.startswith("Dir::Cache::archives="))
+            assert cache_option in install
+            cache = Path(cache_option.split("=", 1)[1])
+            assert cache.parent == downloads
+            assert result.stdout.splitlines() == [
+                f"{cache}/google.asc: OK",
+                f"{cache}/gcsfuse_4.0.0_amd64.deb: OK",
+            ]
             assert keyring.read_bytes() == key.read_bytes()
             assert keyring.stat().st_mode & 0o777 == 0o644
-            assert f"signed-by={keyring}" in repository.read_text()
+            assert f"[signed-by={system_keyring}]" in repository.read_text()
             assert (
-                "https://packages.cloud.google.com/apt gcsfuse-bookworm main"
-                in repository.read_text()
+                "https://packages.cloud.google.com/apt gcsfuse-noble main" in repository.read_text()
             )
 
 
@@ -170,13 +203,7 @@ def test_gcsfuse_installer_uses_published_pin(arch: str, pkg_mgr: str) -> None:
         assert command.index("sha256sum --check --strict") < command.index("ar p ")
         assert command.index("/sbin/mount.fuse.gcsfuse") < command.index('mv -f "$target_tmp"')
     else:
-        assert "https://packages.cloud.google.com/apt/pool/gcsfuse-bookworm/" in command
+        assert f"gcsfuse_4.0.0_{arch}.deb" in command
+        assert "/apt/pool/" not in command
         assert "github.com" not in command
         assert mounts._GCSFUSE_GOOGLE_KEY_SHA256 in command
-        assert command.index("sha256sum --check --strict") < command.index("/apt/doc/apt-key.gpg")
-        assert command.index(
-            "sha256sum --check --strict", command.index("/apt/doc/apt-key.gpg")
-        ) < command.index("install -m 0644")
-        assert command.index("install -m 0644") < command.index(
-            'install --download-only -y -qq "$tmp_dir/$archive"'
-        )
