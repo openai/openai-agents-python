@@ -17,6 +17,7 @@ import anyio
 if sys.version_info < (3, 11):
     from exceptiongroup import BaseExceptionGroup  # pyright: ignore[reportMissingImports]
 from anyio import ClosedResourceError
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp import ClientSession, StdioServerParameters, Tool as MCPTool, stdio_client
 from mcp.client.session import MessageHandlerFnT
 from mcp.client.sse import sse_client
@@ -1475,6 +1476,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         self,
         run_context: RunContextWrapper[Any] | None = None,
         agent: AgentBase | None = None,
+        *,
+        _page_check: Callable[[ListToolsResult], None] | None = None,
     ) -> list[MCPTool]:
         """List the tools available on the server."""
         if not self.session:
@@ -1486,7 +1489,12 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         transport_cause: Exception | None = None
         try:
             tools: list[MCPTool]
-            if self.cache_tools_list and not self._cache_dirty and self._tools_list is not None:
+            if (
+                _page_check is None
+                and self.cache_tools_list
+                and not self._cache_dirty
+                and self._tools_list is not None
+            ):
                 tools = self._tools_list
             else:
                 refresh_generation = self._tools_cache_generation
@@ -1496,7 +1504,9 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 cursor: str | None = None
                 seen_cursors: set[str | None] = set()
 
-                async def fetch_pages() -> Literal["complete", "repeated_cursor", "page_limit"]:
+                async def fetch_pages() -> Literal[
+                    "complete", "repeated_cursor", "page_limit", "metadata_limit"
+                ]:
                     nonlocal cursor
                     while True:
                         if (
@@ -1505,6 +1515,11 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                         ):
                             return "page_limit"
                         result = await self._list_tools_page(session, cursor)
+                        if _page_check is not None:
+                            try:
+                                _page_check(result)
+                            except ValueError:
+                                return "metadata_limit"
                         tools.extend(result.tools)
                         seen_cursors.add(cursor)
                         next_cursor = result_next_cursor(result)
@@ -1517,7 +1532,11 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 pagination_status: str | None = None
                 pagination_failure: BaseException | None = None
                 try:
-                    pagination_status = await self._run_with_retries(fetch_pages)
+                    pagination_status = (
+                        await self._run_with_retries(fetch_pages)
+                        if _page_check is None
+                        else await fetch_pages()
+                    )
                 except BaseException as error:
                     if cursor is None:
                         raise
@@ -1537,6 +1556,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                     del fetch_pages
                     if pagination_failure is not None:
                         raise pagination_failure from None
+                    if pagination_status == "metadata_limit":
+                        raise UserError("MCP discovery exceeded its metadata limit") from None
                     if pagination_status == "page_limit":
                         raise UserError(
                             "MCP tool listing exceeded max_list_pages. Increase max_list_pages "
@@ -1600,6 +1621,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         tool_name: str,
         arguments: dict[str, Any] | None,
         meta: dict[str, Any] | None = None,
+        *,
+        _dispatch_check: Callable[[], None] | None = None,
     ) -> CallToolResult:
         """Invoke a tool on the server."""
         if not self.session:
@@ -1611,17 +1634,21 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         transport_cause: Exception | None = None
         try:
             self._validate_required_parameters(tool_name=tool_name, arguments=arguments)
-            if meta is None:
-                return await self._run_with_retries(
-                    lambda: self._maybe_serialize_request(
-                        lambda: session.call_tool(tool_name, arguments)
-                    )
+
+            async def send() -> CallToolResult:
+                if _dispatch_check is not None:
+                    _dispatch_check()
+                if meta is None:
+                    return await session.call_tool(tool_name, arguments)
+                return cast(
+                    CallToolResult,
+                    await cast(Any, session).call_tool(tool_name, arguments, meta=meta),
                 )
-            return await self._run_with_retries(
-                lambda: self._maybe_serialize_request(
-                    lambda: cast(Any, session).call_tool(tool_name, arguments, meta=meta)
-                )
-            )
+
+            if _dispatch_check is not None:
+                # The guard authorizes one attempt, even if retry settings change mid-call.
+                return await self._maybe_serialize_request(send)
+            return await self._run_with_retries(lambda: self._maybe_serialize_request(send))
         except mcp_compat.HTTP_STATUS_ERROR_TYPES as e:
             status_code = http_status_code(e)
             transport_error = UserError(
@@ -1984,6 +2011,16 @@ class MCPServerStdio(_MCPServerWithClientSession):
         tool_input_guardrails: list[ToolInputGuardrail[Any]] | None = None,
         tool_output_guardrails: list[ToolOutputGuardrail[Any]] | None = None,
         max_list_pages: int | None = None,
+        streams_factory: Callable[
+            [],
+            AbstractAsyncContextManager[
+                tuple[
+                    MemoryObjectReceiveStream[SessionMessage | Exception],
+                    MemoryObjectSendStream[SessionMessage],
+                ]
+            ],
+        ]
+        | None = None,
     ):
         """Create a new MCP server based on the stdio transport.
 
@@ -1992,6 +2029,13 @@ class MCPServerStdio(_MCPServerWithClientSession):
                 start the server, the args to pass to the command, the environment variables to
                 set for the server, the working directory to use when spawning the process, and
                 the text encoding used when sending/receiving messages to the server.
+            streams_factory: Optional caller-owned transport factory, replacing the default
+                stdio launcher. Each call must return a fresh async context manager yielding
+                a connected (read, write) pair of MCP protocol streams. The factory owns launch
+                policy, credentials, and cleanup, including partial entry failure. The SDK enters
+                the context on connection and exits it after session cleanup. Factory failures
+                propagate without falling back to the default launcher. Params are not forwarded
+                to the factory; use a closure for explicit caller configuration.
             cache_tools_list: Whether to cache the tools list. If `True`, the tools list will be
                 cached and only fetched from the server once. If `False`, the tools list will be
                 fetched from the server on each call to `list_tools()`. The cache can be
@@ -2067,11 +2111,14 @@ class MCPServerStdio(_MCPServerWithClientSession):
         )
 
         self._name = name or f"stdio: {self.params.command}"
+        self._streams_factory = streams_factory
 
     def create_streams(
         self,
     ) -> AbstractAsyncContextManager[MCPStreamTransport]:
         """Create the streams for the server."""
+        if self._streams_factory is not None:
+            return self._streams_factory()
         return stdio_client(self.params)
 
     @property
@@ -2487,18 +2534,23 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
 
     async def _call_tool_with_shared_session(
         self,
+        session: ClientSession,
         tool_name: str,
         arguments: dict[str, Any] | None,
         meta: dict[str, Any] | None = None,
         *,
         allow_isolated_retry: bool,
+        dispatch_check: Callable[[], None] | None = None,
     ) -> CallToolResult:
-        session = self.session
-        assert session is not None
+        async def send() -> CallToolResult:
+            if self.session is not session:
+                raise UserError("MCP session changed before tool dispatch")
+            if dispatch_check is not None:
+                dispatch_check()
+            return await self._call_tool_with_session(session, tool_name, arguments, meta)
+
         try:
-            return await self._maybe_serialize_request(
-                lambda: self._call_tool_with_session(session, tool_name, arguments, meta)
-            )
+            return await self._maybe_serialize_request(send)
         except BaseException as exc:
             if allow_isolated_retry and self._should_retry_in_isolated_session(exc):
                 raise _SharedSessionRequestNeedsIsolation from exc
@@ -2511,13 +2563,21 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         meta: dict[str, Any] | None = None,
         *,
         allow_isolated_retry: bool,
+        dispatch_check: Callable[[], None] | None = None,
     ) -> tuple[CallToolResult, bool]:
+        # Capture the session before yielding to the request task. A reconnect
+        # cannot authorize a pending call against the replacement connection.
+        shared_session = self.session
+        if shared_session is None:
+            raise UserError("Server not initialized. Make sure you call `connect()` first.")
         request_task = asyncio.create_task(
             self._call_tool_with_shared_session(
+                shared_session,
                 tool_name,
                 arguments,
                 meta,
                 allow_isolated_retry=allow_isolated_retry,
+                dispatch_check=dispatch_check,
             )
         )
         try:
@@ -2556,6 +2616,8 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         tool_name: str,
         arguments: dict[str, Any] | None,
         meta: dict[str, Any] | None = None,
+        *,
+        _dispatch_check: Callable[[], None] | None = None,
     ) -> CallToolResult:
         if not self.session:
             raise UserError("Server not initialized. Make sure you call `connect()` first.")
@@ -2564,6 +2626,17 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         transport_cause: Exception | None = None
         try:
             self._validate_required_parameters(tool_name=tool_name, arguments=arguments)
+            if _dispatch_check is not None:
+                # Keep shared-session shielding and cancellation cleanup, but never
+                # replay an authorized effect on this or another connection.
+                result, _ = await self._call_tool_with_isolated_retry(
+                    tool_name,
+                    arguments,
+                    meta,
+                    allow_isolated_retry=False,
+                    dispatch_check=_dispatch_check,
+                )
+                return result
             retries_used = 0
             # `retries_used` measures the retry budget, not elapsed backoffs: it is
             # deliberately not advanced while `max_retry_attempts` is -1, and a single

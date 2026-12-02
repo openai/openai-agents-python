@@ -1,0 +1,903 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent, Tool
+
+from openai_agents import Agent, Runner
+from openai_agents.classic import UserError
+from openai_agents.classic.mcp import MCPServerStdio, MCPServerStreamableHttp
+from openai_agents.codex import ToolCallOutputItem, ToolError
+from openai_agents.codex.extensions.mcp import mcp_tools
+
+
+class ScriptedServer(MCPServerStdio):
+    """Control transport failures and cancellation without a subprocess timing race."""
+
+    def __init__(self, **settings: Any) -> None:
+        super().__init__({"command": "unused"}, cache_tools_list=True, max_list_pages=2, **settings)
+        self.session = object()  # type: ignore[assignment]
+        self.calls: list[tuple[str, dict[str, Any] | None]] = []
+        self.listings = 0
+        self.result = CallToolResult(content=[TextContent(type="text", text="safe")])
+        self.failure: BaseException | None = None
+
+        self.tools = [
+            Tool(
+                name="lookup",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"count": {"type": "integer", "minimum": 1}},
+                    "required": ["count"],
+                    "additionalProperties": False,
+                },
+            ),
+            Tool(name="hidden", inputSchema={"type": "object"}),
+        ]
+
+    async def list_tools(self, run_context=None, agent=None, *, _page_check=None) -> list[Tool]:
+        assert run_context is None and agent is None
+        self.listings += 1
+        if _page_check is not None:
+            _page_check(ListToolsResult(tools=self.tools))
+        return self.tools
+
+    async def call_tool(
+        self, tool_name, arguments, meta=None, *, _dispatch_check=None
+    ) -> CallToolResult:
+        assert meta is None
+        _dispatch_check()
+        self.calls.append((tool_name, arguments))
+        if self.failure is not None:
+            raise self.failure
+        return self.result
+
+
+async def discover(server, **kwargs):
+    return await mcp_tools(
+        server, server_name="catalog", allowed_tools={"lookup"}, max_output_chars=500, **kwargs
+    )
+
+
+async def invoke(tool, arguments=None):
+    assert tool.handler is not None
+    return await tool.handler({"count": 1} if arguments is None else arguments)
+
+
+def test_discovery_requires_a_page_limit_before_listing():
+    async def run():
+        server = ScriptedServer()
+        server.max_list_pages = None
+        with pytest.raises(ValueError, match="max_list_pages"):
+            await discover(server)
+        assert server.listings == 0
+
+    asyncio.run(run())
+
+
+def test_fresh_cursors_cannot_extend_discovery_past_the_limit():
+    cursors = []
+
+    class Peer:
+        async def list_tools(self, params=None):
+            cursors.append(params.cursor if params else None)
+            assert len(cursors) <= 2
+            return ListToolsResult(tools=[], nextCursor=str(len(cursors)))
+
+    async def run():
+        server = MCPServerStdio({"command": "unused"}, max_list_pages=2)
+        server.session = Peer()
+        with pytest.raises(UserError, match="max_list_pages"):
+            await discover(server)
+        assert cursors == [None, "1"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["description", "schema", "extra", "tools", "cursor"])
+def test_hidden_metadata_is_bounded_before_cache_filter_and_next_page(kind):
+    visible = Tool(name="lookup", inputSchema={"type": "object"})
+    hidden = Tool(name="hidden", inputSchema={"type": "object"})
+    page = ListToolsResult(tools=[visible, hidden], nextCursor="next")
+    if kind == "description":
+        hidden.description = "x" * 100_000
+    elif kind == "schema":
+        hidden.outputSchema = {"items": [0] * 3000}
+    elif kind == "extra":
+        hidden.vendor = {"nested": "x" * 100_000}
+    elif kind == "tools":
+        page.tools.extend([hidden] * 3000)
+    else:
+        page.nextCursor = "x" * 100_000
+
+    class Peer:
+        async def list_tools(self, params=None):
+            assert params is None, "Discovery requested another page after exceeding the limit"
+            return page
+
+    async def run():
+        server = MCPServerStdio(
+            {"command": "unused"},
+            max_list_pages=2,
+            cache_tools_list=True,
+            tool_filter={"allowed_tool_names": ["lookup"]},
+        )
+        server.session = Peer()
+        with pytest.raises((UserError, ValueError), match="limit"):
+            await discover(server)
+        assert server.cached_tools is None
+
+    asyncio.run(run())
+
+
+def test_discovery_budget_spans_pages_without_restricting_classic_listings():
+    class Peer:
+        async def list_tools(self, params=None):
+            tool = Tool(
+                name="lookup" if params is None else "hidden",
+                inputSchema={"type": "object"},
+                description="x" * 34_000,
+            )
+            return ListToolsResult(tools=[tool], nextCursor="next" if params is None else None)
+
+    async def run():
+        server = MCPServerStdio({"command": "unused"}, cache_tools_list=True, max_list_pages=2)
+        server.session = Peer()
+        with pytest.raises((UserError, ValueError), match="limit"):
+            await discover(server)
+        assert server.cached_tools is None
+        assert [tool.name for tool in await server.list_tools()] == ["lookup", "hidden"]
+        # A populated Classic cache cannot bypass fresh, bounded discovery.
+        with pytest.raises(UserError, match="metadata limit"):
+            await discover(server)
+
+    asyncio.run(run())
+
+
+def test_custom_discovery_requires_a_page_check_before_copying():
+    class Legacy(ScriptedServer):
+        async def list_tools(self, *_args, **_kwargs):
+            pytest.fail("Cannot call an override without the page guard")
+
+    class Unchecked(ScriptedServer):
+        async def list_tools(self, *, _page_check=None):
+            return self.tools
+
+    async def run():
+        with pytest.raises(TypeError, match="_page_check"):
+            await discover(Legacy())
+        with pytest.raises(ValueError, match="_page_check"):
+            await discover(Unchecked())
+
+    asyncio.run(run())
+
+
+def test_discovery_validation_and_metadata():
+    async def run():
+        server = ScriptedServer()
+        tools = await discover(server)
+        assert len(tools) == 1
+        assert server.listings == 1
+        assert server._cache_dirty
+        with pytest.raises(ValueError, match="arguments"):
+            await invoke(tools[0], {"count": "1"})
+        assert server.calls == []
+        server.result = CallToolResult.model_validate(
+            {
+                "content": [
+                    {"type": "text", "text": "visible", "_meta": {"ui": "synthetic_ui_only_5c90"}}
+                ],
+                "structuredContent": {"total": 7},
+                "isError": True,
+                "_meta": {"ui": "synthetic_ui_only_5c90"},
+            }
+        )
+        output = json.loads(await invoke(tools[0]))
+        assert output["isError"] is True
+        assert json.loads(output["output"]) == {
+            "content": ["visible"],
+            "structuredContent": {"total": 7},
+        }
+        assert "synthetic_ui_only_5c90" not in json.dumps(output)
+        assert server.calls == [("lookup", {"count": 1})]
+
+    asyncio.run(run())
+
+
+def test_qualification_is_unambiguous():
+    async def run():
+        server = ScriptedServer()
+        first = await mcp_tools(
+            server, server_name="a_b", allowed_tools={"lookup"}, max_output_chars=100
+        )
+        server.tools[0].name = "b_lookup"
+        second = await mcp_tools(
+            server, server_name="a", allowed_tools={"b_lookup"}, max_output_chars=100
+        )
+        assert first[0].name != second[0].name
+        with pytest.raises(ValueError, match="server_name"):
+            await mcp_tools(
+                server, server_name="bad/name", allowed_tools=set(), max_output_chars=100
+            )
+        with pytest.raises(ValueError, match="Unknown"):
+            await mcp_tools(
+                server, server_name="a", allowed_tools={"missing"}, max_output_chars=100
+            )
+
+    asyncio.run(run())
+
+
+def test_output_policy_fails_closed():
+    async def run():
+        server = ScriptedServer()
+        tool = (await discover(server))[0]
+        server.result = CallToolResult(content=[TextContent(type="text", text="x" * 600)])
+        with pytest.raises(ValueError, match="limit"):
+            await invoke(tool)
+
+        async def transform(payload):
+            assert payload["content"] == ["x" * 600]
+            return "bounded"
+
+        transformed = (await discover(server, output_transform=transform))[0]
+        assert json.loads(await invoke(transformed))["output"] == "bounded"
+
+        def fail(_payload):
+            raise ValueError("policy rejected output")
+
+        rejected = (await discover(server, output_transform=fail))[0]
+        with pytest.raises(ValueError, match="policy rejected"):
+            await invoke(rejected)
+        server.result = CallToolResult(
+            content=[ImageContent(type="image", data="AA==", mimeType="image/png")]
+        )
+        with pytest.raises(ValueError, match="text"):
+            await invoke(transformed)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "oversized",
+    ["x" * 600, {"x" * 600: 0}, [0] * 600, 1 << 2000],
+    ids=["text", "key", "array", "integer"],
+)
+def test_oversized_result_stops_before_encoding_later_values(oversized):
+    async def run():
+        server = ScriptedServer()
+        server.result = CallToolResult(
+            content=[], structuredContent={"first": oversized, "later": float("nan")}
+        )
+        with pytest.raises(ValueError, match="max_output_chars"):
+            await invoke((await discover(server))[0])
+        summarized = (await discover(server, output_transform=lambda _payload: "summary"))[0]
+        assert json.loads(await invoke(summarized))["output"] == "summary"
+
+    asyncio.run(run())
+
+
+def test_limit_counts_the_escaped_unicode_envelope():
+    async def run():
+        server = ScriptedServer()
+        text = '東京\n"\\' * 8
+        server.result = CallToolResult(content=[TextContent(type="text", text=text)])
+        inner = json.dumps({"content": [text], "structuredContent": None}, ensure_ascii=False)
+        expected = json.dumps({"isError": False, "output": inner}, ensure_ascii=False)
+
+        async def call(limit):
+            tools = await mcp_tools(
+                server, server_name="catalog", allowed_tools={"lookup"}, max_output_chars=limit
+            )
+            return await invoke(tools[0])
+
+        assert await call(len(expected)) == expected
+        with pytest.raises(ValueError, match="max_output_chars"):
+            await call(len(expected) - 1)
+        transformed = (await discover(server, output_transform=lambda _: "x" * 501))[0]
+        with pytest.raises(ValueError, match="max_output_chars"):
+            await invoke(transformed)
+
+    asyncio.run(run())
+
+
+def test_result_structure_is_bounded_before_copying_or_encoding():
+    async def run():
+        server = ScriptedServer()
+        tool = (await discover(server))[0]
+        server.result = CallToolResult(content=[TextContent(type="text", text="")] * 2049)
+        with pytest.raises(ValueError, match="content blocks"):
+            await invoke(tool)
+        nested = {}
+        for _ in range(40):
+            nested = {"k": nested}
+        server.result = CallToolResult(content=[], structuredContent=nested)
+        with pytest.raises(ValueError, match="depth"):
+            await invoke(tool)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("uncertain"), asyncio.CancelledError()])
+def test_uncertain_call_invalidates_discovery_without_replay(failure):
+    async def run():
+        server = ScriptedServer()
+        tool = (await discover(server))[0]
+        server.failure = failure
+        with pytest.raises(type(failure)):
+            await invoke(tool)
+        server.failure = None
+        with pytest.raises(RuntimeError, match="discovery"):
+            await invoke(tool)
+        assert len(server.calls) == 1
+        refreshed = (await discover(server))[0]
+        await invoke(refreshed)
+        assert len(server.calls) == 2
+        server.max_retry_attempts = 1
+        with pytest.raises(ValueError, match="retries"):
+            await invoke(refreshed)
+        assert len(server.calls) == 2
+
+    asyncio.run(run())
+
+
+def test_replaced_session_rejects_old_authorization():
+    async def run():
+        server = ScriptedServer()
+        tool = (await discover(server))[0]
+        server.session = object()  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="discovery"):
+            await invoke(tool)
+        assert not server.calls
+        await invoke((await discover(server))[0])
+
+    asyncio.run(run())
+
+
+def stdio_server(tmp_path: Path) -> MCPServerStdio:
+    script = tmp_path / "server.py"
+    script.write_text(
+        "from mcp.server.fastmcp import FastMCP\n"
+        "import os\n"
+        'server = FastMCP("synthetic")\n'
+        "@server.tool()\n"
+        "def lookup(count: int) -> str:\n"
+        "    if count == 99:\n"
+        "        os._exit(0)\n"
+        '    return "result:" + str(count)\n'
+        'server.run(transport="stdio")\n'
+    )
+    return MCPServerStdio(
+        {"command": sys.executable, "args": ["-I", str(script)]},
+        cache_tools_list=True,
+        max_list_pages=2,
+    )
+
+
+def test_stdio_death_requires_fresh_discovery(tmp_path):
+    async def run():
+        server = stdio_server(tmp_path)
+        async with server:
+            stale = (await discover(server))[0]
+            with pytest.raises(Exception):
+                await invoke(stale, {"count": 99})
+            with pytest.raises(RuntimeError, match="discovery"):
+                await invoke(stale)
+        async with server:
+            with pytest.raises(RuntimeError, match="discovery"):
+                await invoke(stale)
+            current = (await discover(server))[0]
+            assert "result:1" in await invoke(current)
+
+    asyncio.run(asyncio.wait_for(run(), 20))
+
+
+@pytest.mark.parametrize("server_requires", [False, True])
+def test_rejected_tool_never_reaches_the_server(mock_model, workspace, server_requires):
+    async def run():
+        server = ScriptedServer(require_approval="always" if server_requires else "never")
+        tools = await discover(server, needs_approval=not server_requires)
+        reviewed = []
+
+        def reject(request):
+            reviewed.append(request.details["arguments"])
+            return False
+
+        mock_model.call(tools[0].name, {"count": 3})
+        mock_model.reply("Declined.")
+        result = await Runner.run(
+            Agent(model="fixture", tools=[*tools], approval_handler=reject),
+            "Look up 3.",
+            workspace=workspace,
+        )
+        assert reviewed == [{"count": 3}]
+        assert server.calls == []
+        assert result.output_text == "Declined."
+
+    asyncio.run(run())
+
+
+def test_server_approval_applies_to_each_call_and_defaults_to_denial(mock_model, workspace):
+    async def run():
+        server = ScriptedServer(require_approval={"lookup": "always"})
+        tools = await discover(server)
+        for number in (1, 2, 3):
+            mock_model.call(tools[0].name, {"count": number})
+            if number != 2:
+                mock_model.reply("Done.")
+        denied = await Agent(model="fixture", tools=tools).run("Look up 1.", workspace=workspace)
+        assert not server.calls
+        reviewed = []
+
+        def approve(request):
+            reviewed.append(request.details["arguments"]["count"])
+            return len(reviewed) == 1
+
+        agent = Agent(model="fixture", tools=await discover(server), approval_handler=approve)
+        await agent.run("Look up 2 and 3.", workspace=workspace, state=denied.state)
+        assert reviewed == [2, 3]
+        assert server.calls == [("lookup", {"count": 2})]
+
+    asyncio.run(run())
+
+
+def test_server_approval_uses_original_names_and_fails_closed_without_classic_context():
+    async def run():
+        server = ScriptedServer(require_approval={"always": {"tool_names": ["lookup"]}})
+        tools = await mcp_tools(
+            server, server_name="catalog", allowed_tools={"lookup", "hidden"}, max_output_chars=500
+        )
+        assert [(tool.name, tool.needs_approval) for tool in tools] == [
+            ("mcp_7_catalog_lookup", True),
+            ("mcp_7_catalog_hidden", False),
+        ]
+
+        def requires_context(*_):
+            pytest.fail("Classic approval callbacks require a Classic agent")
+
+        server = ScriptedServer(require_approval=requires_context)
+        assert (await discover(server))[0].needs_approval is True
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "tool_input_guardrails",
+        "tool_output_guardrails",
+        "tool_filter",
+        "tool_meta_resolver",
+        "custom_data_extractor",
+        "failure_error_function",
+    ],
+)
+def test_classic_runner_callbacks_are_never_silently_bypassed(setting):
+    async def run():
+        def unsupported(*_):
+            pytest.fail("Unexpected Classic callback")
+
+        server = ScriptedServer(
+            **{setting: [unsupported] if setting.endswith("guardrails") else unsupported}
+        )
+        with pytest.raises(ValueError, match="Classic"):
+            await discover(server)
+        assert server.listings == 0 and not server.calls
+
+    asyncio.run(run())
+
+
+def test_tighter_server_policy_blocks_previously_discovered_tools():
+    async def run():
+        server = ScriptedServer()
+        tool = (await discover(server))[0]
+        server._needs_approval_policy = {"lookup": True}
+        with pytest.raises(ValueError, match="approval policy changed"):
+            await invoke(tool)
+        approved_only = (await discover(server))[0]
+        assert approved_only.needs_approval
+        server.tool_filter = {"blocked_tool_names": ["lookup"]}
+        with pytest.raises(ValueError, match="blocked"):
+            await invoke(approved_only)
+        assert not server.calls
+
+    asyncio.run(run())
+
+
+def test_adding_a_guardrail_after_discovery_prevents_dispatch():
+    async def run():
+        server = ScriptedServer()
+        tool = (await discover(server))[0]
+        server.tool_input_guardrails = [object()]
+        with pytest.raises(ValueError, match="Classic"):
+            await invoke(tool)
+        assert not server.calls
+
+    asyncio.run(run())
+
+
+def test_installed_root_runner_with_stock_harness(mock_model, workspace, tmp_path):
+    async def run():
+        async with stdio_server(tmp_path) as server:
+            tools = await discover(server)
+            mock_model.call(tools[0].name, {"count": 3})
+            mock_model.reply("Done.")
+            result = await Runner.run(
+                Agent(model="fixture", tools=[*tools]), "Look up 3.", workspace=workspace
+            )
+            assert any(
+                isinstance(item, ToolCallOutputItem) and "result:3" in item.output
+                for item in result.new_items
+            )
+            assert "isError" in json.dumps(mock_model.requests[1]["input"])
+
+    asyncio.run(run())
+
+
+def test_policy_failure_never_reaches_next_model_request(mock_model, workspace):
+    async def run():
+        server = ScriptedServer()
+        server.result = CallToolResult(content=[TextContent(type="text", text="x" * 600)])
+        tools = await discover(server)
+        mock_model.call(tools[0].name, {"count": 1})
+        with pytest.raises(ToolError, match="limit"):
+            await Runner.run(
+                Agent(model="fixture", tools=[*tools]), "Look up.", workspace=workspace
+            )
+        assert len(mock_model.requests) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        {"properties": {"title": {"pattern": "^x+$"}}},
+        {"patternProperties": {"^x+$": {"type": "integer"}}},
+        {"$defs": {"nested": {"anyOf": [{"pattern": "^x+$"}]}}},
+    ],
+)
+def test_regex_schemas_are_rejected_at_discovery(fragment):
+    async def run():
+        server = ScriptedServer()
+        server.tools[0].inputSchema = {"type": "object", **fragment}
+        with pytest.raises(ValueError, match="pattern"):
+            await discover(server)
+        assert not server.calls
+
+    asyncio.run(run())
+
+
+def test_http_reconnect_before_dispatch_cannot_redirect_a_call():
+    calls = []
+
+    class Peer:
+        async def call_tool(self, name, arguments):
+            assert (name, arguments) == ("lookup", {"count": 1})
+            calls.append(self)
+            return CallToolResult(content=[TextContent(type="text", text="safe")])
+
+    class Server(MCPServerStreamableHttp):
+        async def list_tools(self, run_context=None, agent=None, *, _page_check=None):
+            assert run_context is None and agent is None
+            page = ListToolsResult(tools=[Tool(name="lookup", inputSchema={"type": "object"})])
+            _page_check(page)
+            return page.tools
+
+    async def run():
+        server = Server({"url": "https://example.invalid/mcp"}, max_list_pages=2)
+        initial, replacement = Peer(), Peer()
+        server.session = initial
+        tool = (await discover(server))[0]
+        # Reconnect after validation, before the shared HTTP request task runs.
+        asyncio.get_running_loop().call_soon(setattr, server, "session", replacement)
+        with pytest.raises(Exception, match="session|discovery|connection"):
+            await invoke(tool)
+        assert calls == []
+        with pytest.raises(RuntimeError, match="discovery"):
+            await invoke(tool)
+        await invoke((await discover(server))[0])
+        assert calls == [replacement]
+
+    asyncio.run(run())
+
+
+def test_custom_dispatch_must_support_the_guard_and_is_never_bypassed():
+    async def run():
+        class Legacy(ScriptedServer):
+            async def call_tool(self, *_args, **_kwargs):
+                pytest.fail("Cannot invoke an unguarded override")
+
+        with pytest.raises(TypeError, match="_dispatch_check"):
+            await discover(Legacy())
+
+        events = []
+
+        class Peer:
+            async def list_tools(self):
+                return ListToolsResult(tools=[Tool(name="lookup", inputSchema={"type": "object"})])
+
+            async def call_tool(self, name, arguments):
+                assert (name, arguments) == ("lookup", {"count": 1})
+                events.append("peer")
+                return CallToolResult(content=[])
+
+        class Forwarding(MCPServerStdio):
+            async def call_tool(self, tool_name, arguments, meta=None, *, _dispatch_check=None):
+                events.append("override")
+                assert _dispatch_check is not None
+                return await super().call_tool(
+                    tool_name, arguments, meta, _dispatch_check=_dispatch_check
+                )
+
+        server = Forwarding({"command": "unused"}, max_list_pages=2)
+        server.session = Peer()
+        await invoke((await discover(server))[0])
+        assert events == ["override", "peer"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_http_policy_tightening_before_send_prevents_the_effect(queued):
+    calls = []
+
+    class Peer:
+        async def list_tools(self):
+            return ListToolsResult(tools=[Tool(name="lookup", inputSchema={"type": "object"})])
+
+        async def call_tool(self, name, arguments):
+            calls.append((name, arguments))
+            return CallToolResult(content=[])
+
+    async def run():
+        server = MCPServerStreamableHttp({"url": "https://example.invalid/mcp"}, max_list_pages=2)
+        server.session = Peer()
+        tool = (await discover(server))[0]
+
+        def block():
+            server.tool_filter = {"blocked_tool_names": ["lookup"]}
+
+        with pytest.raises(ValueError, match="blocked"):
+            if queued:
+                server._serialize_session_requests = True
+                async with server._request_lock:
+                    pending = asyncio.create_task(invoke(tool))
+                    # Let the handler and the shared HTTP request task reach the lock.
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    block()
+                await pending
+            else:
+                asyncio.get_running_loop().call_soon(block)
+                await invoke(tool)
+        assert calls == []
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+def test_enabling_retries_during_an_uncertain_call_never_replays_it(transport):
+    async def run():
+        if transport == "http":
+            server = MCPServerStreamableHttp(
+                {"url": "https://example.invalid/mcp"}, max_list_pages=2
+            )
+        else:
+            server = MCPServerStdio({"command": "unused"}, max_list_pages=2)
+        calls = []
+
+        class Peer:
+            async def list_tools(self):
+                return ListToolsResult(tools=[Tool(name="lookup", inputSchema={"type": "object"})])
+
+            async def call_tool(self, name, arguments):
+                calls.append((name, arguments))
+                server.max_retry_attempts = 1
+                raise RuntimeError("uncertain")
+
+        server.session = Peer()
+        server.retry_backoff_seconds_base = 0
+        tool = (await discover(server))[0]
+        with pytest.raises(RuntimeError, match="uncertain"):
+            await invoke(tool)
+        assert calls == [("lookup", {"count": 1})]
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_schema_references_and_dialects():
+    async def run():
+        server = ScriptedServer()
+        server.tools[0].inputSchema = {
+            "type": "object",
+            "$defs": {"count": {"type": "integer"}},
+            "properties": {"count": {"$ref": "#/$defs/count"}},
+        }
+        tool = (await discover(server))[0]
+        with pytest.raises(ValueError, match="arguments"):
+            await invoke(tool, {"count": "bad"})
+        await invoke(tool)
+        server.tools[0].inputSchema = {"$ref": "https://invalid.example/schema"}
+        with pytest.raises(ValueError, match="reference"):
+            await discover(server)
+        assert len(server.calls) == 1
+        server.tools[0].inputSchema = {"$schema": "http://json-schema.org/draft-07/schema#"}
+        with pytest.raises(ValueError, match="Draft 2020-12"):
+            await discover(server)
+
+    asyncio.run(run())
+
+
+def test_discovery_rejects_quadratic_array_validation():
+    async def run():
+        server = ScriptedServer()
+        server.tools[0].inputSchema = {
+            "type": "object",
+            "properties": {
+                "rows": {"type": "array", "items": {"type": "object"}, "uniqueItems": True}
+            },
+        }
+        with pytest.raises(ValueError, match="uniqueItems"):
+            await discover(server)
+        assert server.calls == []
+
+    asyncio.run(run())
+
+
+def test_schema_budget_counts_every_reference_and_allows_data_names():
+    async def run():
+        server = ScriptedServer()
+        definitions = {"entry": {"type": "object", "properties": {"pattern": {"type": "integer"}}}}
+        entry = {"$ref": "#/$defs/entry"}
+        schema = {
+            "type": "object",
+            "$defs": definitions,
+            "properties": {"uniqueItems": entry, "patternProperties": entry},
+        }
+        server.tools[0].inputSchema = schema
+        tool = (await discover(server))[0]
+        await invoke(tool, {"uniqueItems": {"pattern": 1}, "patternProperties": {"pattern": 2}})
+        with pytest.raises(ValueError, match="arguments"):
+            await invoke(tool, {"uniqueItems": {"pattern": "bad"}})
+        definitions["entry"] = entry
+        with pytest.raises(ValueError, match="complex"):
+            await discover(server)
+        definitions["entry"] = {"type": "integer"}
+        for index in range(12):
+            definitions[f"pair{index}"] = {"anyOf": [entry, entry]}
+            entry = {"$ref": f"#/$defs/pair{index}"}
+        schema["properties"]["uniqueItems"] = entry
+        with pytest.raises(ValueError, match="complex"):
+            await discover(server)
+        assert len(server.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_discovery_bounds_the_text_of_all_selected_tools_before_registration():
+    async def run():
+        server = ScriptedServer()
+        first, second = server.tools
+        first.description = "x" * 100_000
+        with pytest.raises(ValueError, match="text limit"):
+            await discover(server)
+        first.description = "é" * 20_000
+        second.description = "z" * 30_000
+        # This fits by character count, but exceeds the shared UTF-8 limit.
+        with pytest.raises(ValueError, match="text limit"):
+            await mcp_tools(
+                server,
+                server_name="catalog",
+                allowed_tools={"lookup", "hidden"},
+                max_output_chars=500,
+            )
+        # Filtering cannot bypass the discovery budget.
+        second.description = "x" * 100_000
+        with pytest.raises(ValueError, match="text limit"):
+            await discover(server)
+        second.description = "small"
+        tools = await discover(server)
+        assert tools[0].description == first.description
+        assert not server.calls
+
+    asyncio.run(run())
+
+
+def test_json_limits_apply_before_schema_validation_and_dispatch():
+    async def run():
+        server = ScriptedServer()
+        server.tools[0].inputSchema = {"type": "object", "description": "x" * 100_000}
+        with pytest.raises(ValueError, match="limit"):
+            await discover(server)
+        server.tools[0].inputSchema = {"type": "object"}
+        tool = (await discover(server))[0]
+        nested = {}
+        for _ in range(60):
+            nested = {"child": nested}
+        for arguments in (
+            nested,
+            {"rows": [{"x": i} for i in range(5000)]},
+            {"text": "a" * 100_000},
+        ):
+            with pytest.raises(ValueError, match="limit"):
+                await invoke(tool, arguments)
+        assert server.calls == []
+
+    asyncio.run(run())
+
+
+def test_schema_and_arguments_must_fit_the_combined_validation_limit():
+    async def run():
+        server = ScriptedServer()
+        server.tools[0].inputSchema = {
+            "type": "object",
+            "properties": {"rows": {"type": "array", "items": {"enum": list(range(64))}}},
+        }
+        tool = (await discover(server))[0]
+        with pytest.raises(ValueError, match="work limit"):
+            await invoke(tool, {"rows": [0] * 512})
+        assert not server.calls
+        assert "safe" in await invoke(tool, {"rows": [0, 1, 2]})
+
+    asyncio.run(run())
+
+
+def test_inflight_result_cannot_survive_failed_authorization():
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class ConcurrentServer(ScriptedServer):
+            async def call_tool(self, tool_name, arguments, meta=None, *, _dispatch_check=None):
+                assert meta is None
+                _dispatch_check()
+                self.calls.append((tool_name, arguments))
+                if arguments["count"] == 1:
+                    started.set()
+                    await release.wait()
+                    return self.result
+                raise RuntimeError("uncertain")
+
+        server = ConcurrentServer()
+        tool = (await discover(server))[0]
+        pending = asyncio.create_task(invoke(tool))
+        try:
+            await started.wait()
+            with pytest.raises(RuntimeError, match="uncertain"):
+                await invoke(tool, {"count": 2})
+        finally:
+            release.set()
+            with pytest.raises(RuntimeError, match="discovery"):
+                await pending
+        assert len(server.calls) == 2
+        await invoke((await discover(server))[0])
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_model_receives_mcp_error_status_without_metadata(mock_model, workspace):
+    async def run():
+        server = ScriptedServer()
+        server.result = CallToolResult(
+            content=[TextContent(type="text", text="unavailable")],
+            isError=True,
+            **{"_meta": {"ui": "synthetic_ui_only_5c90"}},
+        )
+        tools = await discover(server, output_transform=lambda _payload: "filtered")
+        mock_model.call(tools[0].name, {"count": 1})
+        mock_model.reply("Tool reported an error.")
+        await Runner.run(Agent(model="fixture", tools=[*tools]), "Look up.", workspace=workspace)
+        output = next(
+            item["output"]
+            for item in mock_model.requests[1]["input"]
+            if item["type"] == "function_call_output"
+        )
+        assert json.loads(output) == {"isError": True, "output": "filtered"}
+        assert "synthetic_ui_only_5c90" not in json.dumps(mock_model.requests)
+
+    asyncio.run(run())
