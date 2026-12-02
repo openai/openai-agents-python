@@ -289,6 +289,7 @@ class DockerSandboxSession(BaseSandboxSession):
     _cleanup_tasks: set[asyncio.Task[None]]
 
     state: DockerSandboxSessionState
+    _created_volume_names: tuple[str, ...] | None = None
     _ARCHIVE_STAGING_DIR: Path = posix_path_as_path(
         coerce_posix_path("/tmp/sandbox-docker-archive")
     )
@@ -1657,6 +1658,7 @@ class DockerSandboxClient(BaseSandboxClient[DockerSandboxClientOptions]):
                 state=state,
                 removal_service=self._removal_service,
             )
+            inner._created_volume_names = tuple(volume_names)
             return self._wrap_session(inner, instrumentation=self._instrumentation)
         except BaseException:
             self._cleanup_failed_create_resources(
@@ -1693,10 +1695,14 @@ class DockerSandboxClient(BaseSandboxClient[DockerSandboxClientOptions]):
         inner = session._inner
         if not isinstance(inner, DockerSandboxSession):
             raise TypeError("DockerSandboxClient.delete expects a DockerSandboxSession")
-        volume_names = _docker_volume_names_for_manifest(
-            inner.state.manifest,
-            session_id=inner.state.session_id,
-        )
+        container_id = inner._container.id
+        volume_names = inner._created_volume_names
+        if volume_names is None:
+            volume_names = tuple(
+                _docker_volume_names_for_manifest(
+                    inner.state.manifest, session_id=inner.state.session_id
+                )
+            )
         cleanup_error: BaseException | None = None
         try:
             await inner.shutdown()
@@ -1705,7 +1711,7 @@ class DockerSandboxClient(BaseSandboxClient[DockerSandboxClientOptions]):
 
         container_removed = False
         try:
-            container = self.docker_client.containers.get(inner.state.container_id)
+            container = self.docker_client.containers.get(container_id)
         except docker.errors.NotFound:
             container = None
             container_removed = True
@@ -1727,7 +1733,7 @@ class DockerSandboxClient(BaseSandboxClient[DockerSandboxClientOptions]):
         service = self._removal_service
         if container_removed and service is not None:
             try:
-                await run_blocking_workspace_io(lambda: service.release(inner.state.container_id))
+                await run_blocking_workspace_io(lambda: service.release(container_id))
             except (Exception, asyncio.CancelledError) as exc:
                 if cleanup_error is None:
                     cleanup_error = exc
@@ -1836,6 +1842,8 @@ class DockerSandboxClient(BaseSandboxClient[DockerSandboxClientOptions]):
                 state=state,
                 removal_service=self._removal_service,
             )
+            if owns_replacement:
+                inner._created_volume_names = tuple(replacement_volume_names)
             inner._resume_workspace_probe_pending = True
             inner._set_start_state_preserved(reused_existing_container)
             return self._wrap_session(inner, instrumentation=self._instrumentation)

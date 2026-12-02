@@ -64,6 +64,7 @@ from agents.sandbox.sandboxes.docker import (
     DockerSandboxSession,
     DockerSandboxSessionState,
 )
+from agents.sandbox.session import SandboxSession
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER
 from agents.sandbox.snapshot import NoopSnapshot
@@ -287,6 +288,8 @@ class _DeleteVolumeCollection:
 
 
 class _DeleteContainer:
+    id = "container"
+
     def __init__(self) -> None:
         self.status = "exited"
         self.remove_calls: list[dict[str, object]] = []
@@ -5239,3 +5242,79 @@ async def test_docker_pty_exec_waits_for_socket_drain_after_process_exit(
             "workdir": "/workspace",
         }
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acquisition", ["create", "replacement"])
+async def test_created_session_cleanup_keeps_acquired_resource_targets(
+    monkeypatch: pytest.MonkeyPatch,
+    acquisition: str,
+) -> None:
+    manifest = Manifest(
+        entries={
+            "data": S3Mount(
+                bucket="synthetic", mount_strategy=DockerVolumeMountStrategy(driver="rclone")
+            )
+        }
+    )
+    container = _StartedContainer()
+    volume = _DeleteVolume()
+    transport = _DeleteDockerClient(container=container, volumes={})
+    client = DockerSandboxClient(docker_client=cast(object, transport))
+    acquired_volumes: list[str] = []
+
+    async def create_container(
+        *args: object, session_id: uuid.UUID | None = None, **kwargs: object
+    ) -> _StartedContainer:
+        assert session_id is not None
+        acquired_volumes.extend(
+            docker_sandbox._docker_volume_names_for_manifest(manifest, session_id=session_id)
+        )
+        transport.volumes.set(acquired_volumes[0], volume)
+        return container
+
+    monkeypatch.setattr(client, "_create_container", create_container)
+    if acquisition == "create":
+        session = await client.create(
+            manifest=manifest, options=DockerSandboxClientOptions(DEFAULT_PYTHON_SANDBOX_IMAGE)
+        )
+    else:
+        monkeypatch.setattr(client, "get_container", lambda container_id: None)
+        session = await client.resume(
+            DockerSandboxSessionState(
+                image=DEFAULT_PYTHON_SANDBOX_IMAGE,
+                container_id="missing-original",
+                manifest=manifest,
+                snapshot=NoopSnapshot(id="synthetic"),
+            )
+        )
+    session.state.container_id = "updated-provider-state"
+    session.state.session_id = uuid.uuid4()
+    session.state.manifest = Manifest(root="/updated")
+    await client.delete(session)
+
+    assert transport.containers.get_calls == [container.id]
+    assert container.remove_calls == [{}]
+    assert transport.volumes.get_calls == acquired_volumes
+    assert volume.remove_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_existing_live_session_cleanup_keeps_live_container_target() -> None:
+    container = _DeleteContainer()
+    transport = _DeleteDockerClient(container=container, volumes={})
+    state = DockerSandboxSessionState(
+        image=DEFAULT_PYTHON_SANDBOX_IMAGE,
+        container_id=container.id,
+        manifest=Manifest(),
+        snapshot=NoopSnapshot(id="synthetic"),
+    )
+    session = SandboxSession(
+        DockerSandboxSession(
+            docker_client=cast(object, transport), container=cast(object, container), state=state
+        )
+    )
+    state.container_id = "updated-provider-state"
+    await DockerSandboxClient(docker_client=cast(object, transport)).delete(session)
+    assert transport.containers.get_calls == [container.id]
+    assert container.remove_calls == [{}]
