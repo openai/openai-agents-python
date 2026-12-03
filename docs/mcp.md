@@ -232,7 +232,6 @@ async def main() -> None:
             "timeout": 10,
         },
         cache_tools_list=True,
-        max_retry_attempts=3,
     ) as server:
         agent = Agent(
             name="Assistant",
@@ -252,7 +251,11 @@ The constructor accepts additional options:
 
 - `client_session_timeout_seconds` controls MCP ClientSession read timeouts and defaults to `5` seconds on `MCPServerStdio`, `MCPServerSse`, and `MCPServerStreamableHttp`. Positive finite values representable by `datetime.timedelta` and at least one microsecond set a finite timeout; `None` and `0` disable it. Other values are rejected when the server is constructed.
 - `use_structured_content` toggles whether `tool_result.structured_content` is preferred over textual output.
-- `max_retry_attempts` and `retry_backoff_seconds_base` add automatic retries for `list_tools()` and `call_tool()`.
+- `max_retry_attempts` limits how many times the SDK retries `list_tools()` and `call_tool()` on this server. The default (`0`) disables these retries. `-1` removes the limit.
+
+    If a tool issues a refund and the reply is lost, a retry can issue a second refund. Enable retries only when every tool you call on the server is safe to repeat. For example, a refund tool can reuse the same idempotency key on each attempt if the payment service issues only one refund per key. Otherwise, leave retries off. Before you try again, confirm that the service has finished processing the first request without applying the change.
+
+- `retry_backoff_seconds_base` sets the base delay in seconds for exponential backoff.
 - `retry_backoff_seconds_max` caps the delay between retries in seconds; `None` (the default) leaves exponential backoff uncapped.
 - `max_list_pages` limits successful pages per automatic `list_tools()` or `list_prompts()` call. `None` (the default) applies no page limit. With a positive integer limit, completion on the final permitted page succeeds; further continuation raises `UserError` without returning or caching a partial list.
 - `tool_filter` lets you expose only a subset of tools (see [Tool filtering](#tool-filtering)).
