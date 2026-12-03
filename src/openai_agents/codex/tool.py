@@ -86,8 +86,8 @@ class FunctionTool:
         """Bind this call's check without deciding where to schedule the handler."""
         handler = self.handler
         assert handler is not None
-        binding = getattr(handler, "_invoke_with_check", None)
-        if isinstance(binding, _FunctionHandler) and binding.handler is handler:
+        binding = self._decorated_handler()
+        if binding is not None:
 
             async def decorated(arguments: dict[str, Any]) -> str:
                 return await binding.invoke(arguments, check, recover_argument_errors)
@@ -102,6 +102,62 @@ class FunctionTool:
             return handler(arguments)
 
         return guarded
+
+    def _decorated_handler(self) -> _FunctionHandler | None:
+        binding = getattr(self.handler, "_invoke_with_check", None)
+        if isinstance(binding, _FunctionHandler) and binding.handler is self.handler:
+            return binding
+        return None
+
+    def _model_parameters(self) -> dict[str, Any]:
+        if self._decorated_handler() is None:
+            return self.parameters
+        return _model_schema(self.parameters)
+
+
+def _model_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Use enum and items where the native tool schema drops bounds and prefixItems."""
+    schema = schema.copy()
+    for key in ("properties", "$defs"):
+        if isinstance(fields := schema.get(key), dict):
+            schema[key] = {
+                k: _model_schema(v) if isinstance(v, dict) else v for k, v in fields.items()
+            }
+    for key in ("items", "additionalProperties"):
+        if isinstance(child := schema.get(key), dict):
+            schema[key] = _model_schema(child)
+    for key in ("anyOf", "oneOf", "allOf", "prefixItems"):
+        if isinstance(branches := schema.get(key), list):
+            schema[key] = [_model_schema(v) if isinstance(v, dict) else v for v in branches]
+
+    if schema.get("type") == "integer":
+        lower = "minimum" if "minimum" in schema else "exclusiveMinimum"
+        upper = "maximum" if "maximum" in schema else "exclusiveMaximum"
+        lo, hi = schema.get(lower), schema.get(upper)
+        if (
+            type(lo) is int
+            and type(hi) is int
+            and schema.keys()
+            <= {"type", lower, upper, "title", "description", "default", "examples"}
+        ):
+            lo += lower == "exclusiveMinimum"
+            hi -= upper == "exclusiveMaximum"
+            # Bound the catalog size and keep numeric literals exact in JavaScript.
+            if -(2**53) < lo <= hi < 2**53 and hi - lo < 16:
+                schema["enum"] = list(range(lo, hi + 1))
+    elif schema.get("type") == "array":
+        prefix = schema.get("prefixItems")
+        if (
+            isinstance(prefix, list)
+            and prefix
+            and "items" not in schema
+            and schema.get("minItems") == schema.get("maxItems") == len(prefix)
+        ):
+            del schema["prefixItems"]
+            schema["items"] = (
+                prefix[0] if all(item == prefix[0] for item in prefix) else {"anyOf": prefix}
+            )
+    return schema
 
 
 @dataclass(kw_only=True)

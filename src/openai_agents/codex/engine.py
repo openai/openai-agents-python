@@ -585,7 +585,7 @@ def _prepare_session(
                 "type": "function",
                 "name": f.name,
                 "description": f.description,
-                "inputSchema": f.parameters,
+                "inputSchema": f._model_parameters(),
             }
             for f in functions.values()
         ],

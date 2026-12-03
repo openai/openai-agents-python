@@ -1,8 +1,10 @@
 import asyncio
 import json
 from contextlib import AsyncExitStack
+from typing import Annotated
 
 import pytest
+from pydantic import Field
 
 from openai_agents.codex import (
     Agent,
@@ -112,6 +114,46 @@ def collaborate(mock_model, name, arguments):
             "arguments": json.dumps(arguments),
         }
     )
+
+
+def test_resumed_child_uses_current_tool_constraints(mock_model):
+    @function_tool
+    def record(value: Annotated[int, Field(ge=17, le=24)]) -> str:
+        return str(value)
+
+    @function_tool(name_override="record")
+    def changed(value: Annotated[int, Field(ge=30, le=31)]) -> str:
+        return str(value)
+
+    child = mock_model.subagent()
+
+    async def run():
+        agent = Agent(model="gpt-5.4", subagents=True, tools=[record])
+        collaborate(
+            mock_model,
+            "spawn_agent",
+            {"message": "Pick.", "task_name": "guide", "fork_turns": "none"},
+        )
+        child.reply("Picked.")
+        mock_model.reply("Done.")
+        state = (await agent.run("Ask.", environment=None)).state
+        for tools in ([changed], []):
+            collaborate(mock_model, "followup_task", {"target": "guide", "message": "Again."})
+            child.reply("Checked.")
+            mock_model.reply("Done.")
+            agent = Agent(model="gpt-5.4", subagents=True, tools=tools)
+            state = (await agent.run("Ask again.", state=state, environment=None)).state
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
+    declarations = [
+        [
+            tool["parameters"]["properties"]["value"]["enum"]
+            for tool in request.get("tools", [])
+            if tool.get("name") == "record"
+        ]
+        for request in child.requests
+    ]
+    assert declarations == [[list(range(17, 25))], [[30, 31]], []]
 
 
 @pytest.mark.parametrize("fork", ["none", "all"])
