@@ -4,7 +4,7 @@
 
 <a id="why-codex"></a>
 
-Build agents that answer questions and call your Python functions. In **v1 alpha**, Codex runs the agent loop inside your application.
+In **v1 alpha**, Codex runs the agent loop inside your Python application. It sends model requests and calls the functions you provide. You decide which calls need approval.
 
 <a id="installation"></a>
 
@@ -47,7 +47,9 @@ Run `python tutor.py`. The answer should identify 476 CE.
 - [Stream an answer](streaming.md) to display text as it arrives.
 - [Choose an execution environment](runtime.md#where-code-runs) for commands and file access.
 
-The examples use [v1.0.0-alpha.3](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3). The [API reference](https://openai.github.io/openai-agents-python/v1/ref/codex/) follows the `v1-alpha` branch and includes unreleased changes.
+These guides use [v1.0.0-alpha.3](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3). The [API reference](https://openai.github.io/openai-agents-python/v1/ref/codex/) follows the `v1-alpha` development branch.
+
+With a development build, you can also [call a specialist agent as a tool](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md#trace-a-reviewed-result-offline) or [choose which MCP tools to expose](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/tool_access.md#expose-selected-mcp-tools).
 
 <a id="choose-an-interface"></a>
 <a id="choose-an-agent-product"></a>

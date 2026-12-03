@@ -204,7 +204,8 @@ The store holds a transaction and connection for the turn. A competing worker re
 
 ## Hooks, approvals, and child agents
 
-For an approval example that works on alpha.3, see [approve or deny a call](../../docs/v1/tools.md#approve-or-deny-a-call).
+- **Alpha.3** supports [command hooks](#run-command-hooks-on-the-executor), [Python tool approvals](../../docs/v1/tools.md#approve-or-deny-a-call), and [native approvals](#review-native-requests). You can also [observe commands](#observe-streamed-items) and [configure child agents](#configure-child-agents).
+- **Development builds** add [tool transforms](#transform-tool-calls-on-the-development-branch), [output validation](#validate-final-text-after-the-turn), and [specialist agents as tools](../../examples/codex/README.md#trace-a-reviewed-result-offline).
 
 ### Run command hooks on the executor
 
@@ -291,13 +292,15 @@ For an unattended worker, return `False` for requests the application cannot app
 
 ### Observe streamed items
 
-Stream events report activity without authorizing calls. `HookStarted` and `HookCompleted` describe hook runs. A `PostToolUse` command hook receives JSON after a covered call, but its payload does not provide a structured command exit code. Match `CommandOutputDelta.item_id` to the completed `CommandExecutionItem.id` to associate output with a command. The completed item's `exit_code` can be `None`.
+Stream events report command activity. They don't grant permission to run a command. This alpha.3 example prints IDs, status, and exit codes. It omits the command and its output.
 
-This example uses the report agent on the **development branch**. It sends a billable request and grants command and file access to `./repo`. Run it only in a workspace the agent may change. It logs command status without logging command content or output.
+After [setting your API key and model](../../docs/v1/quickstart.md#4-run-the-tutor), save this as `observe.py`. Put a disposable project with tests in `./repo-copy`. The agent can modify that directory and may be able to read outside it. Review [local workspace permissions](../../docs/v1/runtime.md#where-code-runs) before running the script.
 
 ```python
 import asyncio
+import os
 
+from openai_agents import Agent
 from openai_agents.codex import (
     CommandExecutionItem,
     CommandOutputDelta,
@@ -305,20 +308,26 @@ from openai_agents.codex import (
     LocalEnvironment,
 )
 
+
 async def observe():
-    async with agent.stream(
-        "Run the tests.", environment=LocalEnvironment(workspace_directory="./repo")
-    ) as events:
+    agent = Agent(model=os.environ["OPENAI_MODEL"])
+    workspace = LocalEnvironment(workspace_directory="./repo-copy")
+    async with agent.stream("Run the tests.", environment=workspace) as events:
         async for event in events:
             if isinstance(event, CommandOutputDelta):
                 print("Command output received", event.item_id)
-            elif isinstance(event, ItemCompleted) and isinstance(event.item, CommandExecutionItem):
-                print("Command completed", event.item.id, event.item.exit_code)
+            elif isinstance(event, ItemCompleted):
+                item = event.item
+                if isinstance(item, CommandExecutionItem):
+                    print("Command", item.id, item.status, item.exit_code)
+
 
 asyncio.run(observe())
 ```
 
-To display text as it arrives, see [stream an answer](../../docs/v1/streaming.md).
+Run `python observe.py` from the directory containing `repo-copy`. It makes billable model requests. If the agent runs a command, match `CommandOutputDelta.item_id` to the completed item's `id` when present. If `exit_code` is `None`, don't assume the command succeeded.
+
+`HookStarted` and `HookCompleted` describe hook runs. A `PostToolUse` hook doesn't receive a structured command exit code. To show the model's reply, [stream the text](../../docs/v1/streaming.md).
 
 ### Validate final text after the turn
 

@@ -4,7 +4,7 @@
 
 <a id="why-codex"></a>
 
-Build agents that answer questions and call your Python functions. In **v1 alpha**, the [Codex runtime](https://github.com/openai/codex) runs the agent loop inside your application.
+In **v1 alpha**, [Codex](https://github.com/openai/codex) runs the agent loop inside your Python application. It sends model requests and calls the functions you provide. You decide which calls need approval.
 
 <a id="install"></a>
 <a id="installation"></a>
@@ -55,7 +55,7 @@ Run `python orders.py`. The answer should say Friday. In a real application, che
 - [Continue a conversation](docs/v1/sessions.md) or [stream an answer](docs/v1/streaming.md).
 - [Choose where commands run](docs/v1/runtime.md#where-code-runs) or explore the [sandbox examples](examples/codex/README.md).
 
-The [Codex guide](native/codex/README.md) also covers features on the `v1-alpha` development branch.
+With a [development build](native/codex/README.md#build-from-source), you can also [call a specialist agent as a tool](examples/codex/README.md#trace-a-reviewed-result-offline) or [choose which MCP tools to expose](examples/codex/tool_access.md#expose-selected-mcp-tools).
 
 <a id="choose-an-interface"></a>
 

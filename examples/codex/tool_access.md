@@ -41,7 +41,9 @@ The client verifies that the card advertises the approved JSON-RPC interface. It
 
 ## Expose selected MCP tools
 
-Connect and clean up the MCP server in the application's owning task. Configure `max_retry_attempts=0`, a positive `max_list_pages`, and transport read limits before connecting. This helper accepts an already connected `MCPServerStdio` whose server exposes a tool named `lookup`.
+This example exposes one tool, `lookup`, from a connected `MCPServerStdio`. Open and close the server in the same async task. Set `max_retry_attempts=0` and a positive `max_list_pages` before connecting.
+
+Limit how much data the transport can read. For a local stdio server, supply a transport with a read limit through `streams_factory`. The [sandbox transport](#run-the-stdio-server-on-a-sandbox-executor) limits each line to 8 MiB.
 
 ```python
 from collections.abc import Callable
@@ -67,12 +69,18 @@ async def lookup_agent(
     lookup_name = tools[0].name
 
     def approve(request: ApprovalRequest) -> bool:
-        return request.kind == "function_tool" and entitled(lookup_name)
+        return (
+            request.kind == "function_tool"
+            and request.details.get("tool") == lookup_name
+            and entitled(lookup_name)
+        )
 
     return Agent(model=model, tools=tools, approval_handler=approve)
 ```
 
-The allowlist uses original MCP tool names. The adapter exposes `lookup` as `mcp_7_catalog_lookup`. Use the returned tool's `name` for application policy, not a call ID. The approval handler checks current authorization for every proposed call. This example registers only one tool. With multiple tools, match each request to its approved tool before granting access.
+The allowlist uses the original MCP name, `lookup`. The adapter exposes it as `mcp_7_catalog_lookup`. The handler matches the request to the returned tool's `name` and checks the caller's current permission to use it. Other requests that reach this handler are denied.
+
+Tool approval alone doesn't authorize access to a catalog record. Enforce that check in the lookup service before reading or returning data.
 
 Discovery is eager and reads the server's tool metadata before applying the allowlist. Page and metadata limits also count tools hidden by a client filter. Configure the server to return only the required tools when discovery is too large. After a failed or cancelled call or a reconnect, discard the returned tools and discover them again.
 
