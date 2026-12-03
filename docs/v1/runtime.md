@@ -2,13 +2,15 @@
 
 Codex runs the agent loop inside your Python process. It sends requests to OpenAI's Responses API by default. Your Python worker runs application tools, and the model usually runs remotely.
 
-## Follow an order lookup through one turn
+<a id="follow-an-order-lookup-through-one-turn"></a>
 
-In the [order lookup example](tools.md), a customer asks when order A12 will arrive.
+## One turn of the agent loop
 
-1. Codex sends the question, the description of `delivery_date`, and its argument schema to the model. The function body stays in your application.
-2. If the model requests `delivery_date(order_id="A12")`, the SDK runs the function on your worker.
-3. Codex sends the result, `Friday`, back to the model. The model can request more tools before it answers.
+In the [shipping example](index.md#find-a-bug-in-a-python-function), one call to `agent.run()` lets the model test a rule against your Python code.
+
+1. Codex sends the prompt and the tool's name, description, and input schema to the model. The function body stays in your app.
+2. The model can request `shipping_fee(subtotal=50)`. The SDK runs the function on your worker. It prints the fee and returns `"$4.99"`.
+3. Codex sends the result back to the model. The model can test more subtotals or report that the $50 order should ship free.
 
 Use `await agent.run(prompt)` for a completed turn or [stream events](streaming.md) during the turn. [`RunResult`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/result/#openai_agents.codex.result.RunResult) includes the last assistant message's text, if available. It also includes items from the turn, token usage, and a conversation checkpoint.
 

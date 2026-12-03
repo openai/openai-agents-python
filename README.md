@@ -2,7 +2,7 @@
 
 # OpenAI Agents SDK for Python
 
-In v1 alpha, the **Codex harness** runs the agent loop in your Python app. [Track an order with two tools](#track-an-order-with-two-tools) in one `agent.run()`.
+In v1 alpha, the **Codex harness** runs the agent loop in your Python app. With one `agent.run()`, your agent can [find a bug in a Python function](#find-a-bug-in-a-python-function).
 
 ## Why Codex?
 
@@ -21,12 +21,13 @@ In v1 alpha, the **Codex harness** runs the agent loop in your Python app. [Trac
 <a id="example"></a>
 <a id="run-your-first-agent"></a>
 <a id="run-an-agent-with-a-python-tool"></a>
+<a id="track-an-order-with-two-tools"></a>
 
-## Track an order with two tools
+## Find a bug in a Python function
 
-One tool finds an order's tracking number. The other uses that number to look up the delivery day.
+Your store promises free shipping on orders of $50 or more. The model can't see the function body. It checks the rule by calling `shipping_fee` with different subtotals.
 
-Complete the [quickstart](docs/v1/quickstart.md), then save this as `track_order.py`. The script uses sample data and makes billable model requests.
+After the [quickstart](docs/v1/quickstart.md), save this as `check_fees.py`. Running it makes billable model requests.
 
 ```python
 import asyncio
@@ -37,29 +38,37 @@ from openai_agents.codex import function_tool
 
 
 @function_tool
-def find_tracking_number(order_id: str) -> str:
-    """Find the tracking number for an order."""
-    return {"A12": "PK47"}.get(order_id, "Unknown order")
-
-
-@function_tool
-def find_delivery_day(tracking: str) -> str:
-    """Find the delivery day using a tracking number."""
-    return {"PK47": "Friday"}.get(tracking, "Unknown package")
+def shipping_fee(subtotal: int) -> str:
+    """Quote shipping for a subtotal in whole dollars."""
+    fee = "free" if subtotal > 50 else "$4.99"
+    print(f"Shipping on ${subtotal}: {fee}")
+    return fee
 
 
 agent = Agent(
     model=os.environ["OPENAI_MODEL"],
-    instructions="Check both records. Report any missing data.",
-    tools=[find_tracking_number, find_delivery_day],
+    tools=[shipping_fee],
 )
-result = asyncio.run(agent.run("When will order A12 arrive?"))
+prompt = (
+    "Orders of $50 or more should ship free. "
+    "Test shipping_fee below, at, and above $50. "
+    "Report any mismatch."
+)
+result = asyncio.run(agent.run(prompt))
 print(result.output_text)
 ```
 
-Run `python track_order.py`. The agent should find tracking number `PK47` for order `A12` and tell you the package arrives **Friday**. Try changing `"Friday"` and running it again.
+Run `python check_fees.py`. The function prints each fee. The model chooses the inputs, so your output may vary.
 
-In a real application, check the customer's access before reading order data.
+```text
+Shipping on $49: $4.99
+Shipping on $50: $4.99
+Shipping on $51: free
+```
+
+The agent should flag the charge on the **$50 order**. Change `>` to `>=` and run the script again. Look for `Shipping on $50: free`.
+
+[Follow the agent loop](docs/v1/runtime.md#one-turn-of-the-agent-loop) to see how the model gets each fee. To let the agent fix the same bug in a temporary project, [get the sandbox examples](examples/codex/README.md) and try `local_single_turn.py`.
 
 <a id="start-here"></a>
 <a id="choose-your-path"></a>
@@ -70,7 +79,7 @@ In a real application, check the customer's access before reading order data.
 - [Continue a conversation](docs/v1/sessions.md) with `agent.session()`.
 - [Stream an answer](docs/v1/streaming.md) with `agent.stream()`.
 - [Validate a JSON answer](docs/v1/results.md) before using it in Python.
-- [Choose where commands run](docs/v1/runtime.md#where-code-runs) or explore the [sandbox examples](examples/codex/README.md).
+- [Choose where commands run](docs/v1/runtime.md#where-code-runs).
 
 With a [development build](native/codex/README.md#build-from-source), you can also [call a specialist agent as a tool](examples/codex/README.md#trace-a-reviewed-result-offline) or [choose which MCP tools to expose](examples/codex/tool_access.md#expose-selected-mcp-tools).
 

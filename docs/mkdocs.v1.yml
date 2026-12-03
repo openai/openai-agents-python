@@ -41,10 +41,10 @@ plugins:
   - search:
       # Match Agent.run() by name. Keep codex.agent.Runner distinct from Agent.run.
       separator: '[\s()-]+|openai_agents\.(?:codex\.(?=[A-Z]\w*\.))?|\.(?=\s|$)'
-      # Give module paths and bare names the same weight as the visible title.
+      # Rank headings above import paths so "Why Codex" outranks "codex.*".
       fields:
         names:
-          boost: 1000
+          boost: 50
   - mkdocstrings:
       handlers:
         python:
