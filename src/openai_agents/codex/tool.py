@@ -44,10 +44,18 @@ class FunctionTool:
     type: Literal["function"] = field(default="function", init=False)
 
     input_transform: InputTransform | None = None
-    """Replace decoded arguments before approval and execution; raise to reject."""
+    """Replace decoded arguments before approval and execution.
+
+    Raising stops the turn with ToolError.
+    To reject one call and continue, set needs_approval=True and return False from
+    the agent's approval handler.
+    """
 
     output_transform: OutputTransform | None = None
-    """Replace the handler's text before returning it to the engine; raise to reject."""
+    """Replace the handler's text before returning it to the engine.
+
+    Raising stops the turn with ToolError. The handler has already run.
+    """
 
     policy_timeout: float | None = None
     """Seconds for input transformation plus approval, and separately for output transformation.
