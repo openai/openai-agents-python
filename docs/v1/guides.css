@@ -147,6 +147,25 @@
     color: var(--muted);
 }
 
+@media screen and (max-width: 40em) {
+    /* Leave space for Material's copy and selection buttons. */
+    .js .md-typeset pre > code {
+        padding-top: 2rem;
+    }
+
+    /* Wrap reference signatures. Preserve indentation in runnable examples. */
+    .md-typeset .doc-signature pre > code {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+    }
+
+    .md-typeset .doc-signature pre > code > span[id] {
+        display: block;
+        padding-inline-start: 4ch;
+        text-indent: -4ch;
+    }
+}
+
 .md-typeset details.install {
     margin: 0.5rem 0;
     border: 1px solid var(--rule);
