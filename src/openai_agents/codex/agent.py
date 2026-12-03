@@ -168,9 +168,8 @@ class Agent:
         - `text=` → pass the prompt positionally or use `input=`.
         - `workspace=path` → use `environment=LocalEnvironment(workspace_directory=path)`.
         - `sandbox=box` → use `environment=box`.
-        - `store=` and `conversation_id=` → use `storage=` for a generated ID. To resume
-          an older key, pass `storage=`, `session_id=` and `environment=` (`environment=None`
-          for no executor). Session storage can checkpoint interrupted turns.
+        - `store=` and `conversation_id=` → start a session with `storage=`. To resume,
+          pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
         """
         text = _turn_input(input, text)
         return await _drain(
@@ -209,9 +208,8 @@ class Agent:
         - `text=` → pass the prompt positionally or use `input=`.
         - `workspace=path` → use `environment=LocalEnvironment(workspace_directory=path)`.
         - `sandbox=box` → use `environment=box`.
-        - `store=` and `conversation_id=` → use `storage=` for a generated ID. To resume
-          an older key, pass `storage=`, `session_id=` and `environment=` (`environment=None`
-          for no executor). Session storage can checkpoint interrupted turns.
+        - `store=` and `conversation_id=` → start a session with `storage=`. To resume,
+          pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
         """
         text = _turn_input(input, text)
         if store is not None and storage is not None:

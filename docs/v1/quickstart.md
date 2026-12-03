@@ -26,7 +26,7 @@ py -3 -m venv .venv
 
 If you need v0 and v1 installed side by side, use separate environments. Both versions use the `openai-agents` distribution name, so installing v1 replaces v0 in that environment.
 
-Open [GitHub Releases](https://github.com/openai/openai-agents-python/releases) and choose a v1 release whose examples import `openai_agents`. Earlier v1 releases use the old `agents` imports and cannot run this guide. If no compatible release exists, Linux x86-64 users can [build from source](#build-from-source), while other platforms need a matching release wheel.
+Open the latest v1 release on [GitHub Releases](https://github.com/openai/openai-agents-python/releases). Linux x86-64 users can also [build from source](#build-from-source).
 
 Use the wheel for the system running Python.
 

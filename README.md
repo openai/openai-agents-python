@@ -13,7 +13,7 @@ Build a Python agent powered by the **Codex harness**. Give your agent an [order
 ## Installation
 
 1. Use your project's Python environment, or [create one](native/codex/README.md#create-an-environment).
-2. Choose a v1 release from [GitHub Releases](https://github.com/openai/openai-agents-python/releases) whose example imports `openai_agents`.
+2. Find the latest v1 release on [GitHub Releases](https://github.com/openai/openai-agents-python/releases).
 3. Run the pip command for your platform from the release notes. The wheel includes the compiled Codex engine.
 4. Set `OPENAI_API_KEY` and `OPENAI_MODEL` as shown below.
 
@@ -89,7 +89,6 @@ The answer should report Friday as the delivery day.
 - Use `agent.stream(prompt)` for live output or `agent.session()` for follow-up questions. Try the [quickstart examples](docs/v1/quickstart.md#stream-the-answer).
 - Give an agent [access to files or commands](native/codex/README.md#choose-where-to-run-commands).
 - Continue or resume a conversation with [sessions and checkpoints](native/codex/README.md#run-and-resume-a-conversation).
-- Already using a v1 preview? Check the [deprecated Codex APIs and their replacements](docs/v1/migration.md#migrate-an-earlier-codex-preview).
 
 <a id="choose-an-interface"></a>
 

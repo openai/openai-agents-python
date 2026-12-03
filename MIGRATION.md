@@ -10,7 +10,7 @@ Keep your existing v0 dependency lock and [install v1](native/codex/README.md#in
 
 To retain the earlier Python loop, move imports to `openai_agents.classic`. Realtime has its own namespace and uses Classic tools. Voice pipelines remain under Classic.
 
-| Earlier import | v1 import |
+| v0 import | v1 import |
 | --- | --- |
 | `from agents import Agent, Runner` | `from openai_agents.classic import Agent, Runner` |
 | `from agents import function_tool` | `from openai_agents.classic import function_tool` |
@@ -25,7 +25,7 @@ To retain the earlier Python loop, move imports to `openai_agents.classic`. Real
 
 Install the [optional dependencies](native/codex/README.md#install-optional-dependencies) for the features you use, such as `voice`, `any-llm`, or `litellm`. Importing the SDK alone does not install those dependencies.
 
-The repository's historical v0 documentation, examples, and tests still use earlier imports in places. Apply this mapping to copied examples. If you used `agents.classic` from an earlier v1 build, replace that prefix with `openai_agents.classic`.
+Apply this mapping to imports in examples you copy from the v0 documentation.
 
 Check each import before replacing a prefix. An application can also have its own module named `agents`. Update dynamic imports and test patch targets, and check third-party libraries for dependencies on the old package path.
 
@@ -45,7 +45,7 @@ async def answer(model: str, prompt: str) -> str:
 
 ## Port a text turn to Codex
 
-Import `Agent` from `openai_agents` and run the turn with `await agent.run(prompt)`. If you used an earlier Codex build with `agents` imports, move its helpers to `openai_agents.codex`. Check the [deprecated Codex APIs and their replacements](docs/v1/migration.md#migrate-an-earlier-codex-preview).
+Import `Agent` from `openai_agents`, omit `name`, and replace `await Runner.run(agent, prompt)` with `await agent.run(prompt)`. Both `Runner` and `Agent.name` are deprecated in the v1 Codex runtime.
 
 If you use a Classic model adapter, review routing and credentials before you switch. Codex sends its own model requests.
 

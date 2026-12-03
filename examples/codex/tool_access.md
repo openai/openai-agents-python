@@ -82,7 +82,7 @@ For an agent that already runs in a trusted workspace, place reviewed project gu
 
 For a run with `environment=None`, pass reviewed text directly to `Agent(model=model, instructions=trusted_text)`. Enabling a workspace also grants access to shell and file tools.
 
-`load_project_instructions()` is deprecated. If your application relies on the loader's custom files, import grants, symlink checks, byte limits or source hashes, preserve those controls in your application before switching to trusted text. Native discovery follows Codex's own file selection and limits.
+If your application reads instructions from custom files, enforce its file access and size limits before passing the text to the agent.
 
 ## Handle structured gateway status
 

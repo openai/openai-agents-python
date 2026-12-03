@@ -33,7 +33,7 @@ py -3 -m venv .venv
 
 ### Install from a GitHub Release
 
-Open [GitHub Releases](https://github.com/openai/openai-agents-python/releases) and select a v1 release whose examples import `openai_agents`. Earlier v1 releases can use the old `agents` imports. If no release with the new imports has been published, [build from source](#build-from-source).
+Open the latest v1 release on [GitHub Releases](https://github.com/openai/openai-agents-python/releases).
 
 Copy the install command for your platform from the release notes and run it in your activated environment. The command pins the wheel URL and SHA-256 digest. pip checks the digest, then installs the wheel and its dependencies. [Check the installation](#check-the-installation) before running an example.
 
@@ -84,7 +84,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Use `agent.stream(prompt)` for live events or `agent.session()` to keep a conversation open across turns. Other Codex helpers live under `openai_agents.codex`. See the [v0 migration guide](../../MIGRATION.md) or the [migration notes for earlier Codex previews](../../docs/v1/migration.md#migrate-an-earlier-codex-preview).
+Use `agent.stream(prompt)` for live events or `agent.session()` to keep a conversation open across turns. Other Codex helpers live under `openai_agents.codex`. To port a v0 workflow, follow the [migration guide](../../MIGRATION.md).
 
 For Python application patterns on `v1-alpha`, see the [application workflow examples](./../../examples/codex/README.md#application-workflows).
 
@@ -116,7 +116,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Keep the database and its adjacent `sessions.db.locks/` directory private on a local filesystem. SQLite holds an exclusive lock per ID throughout each turn. A shared guard protects opening and removing temporary lock files. Normally, only the fixed gate file remains while the store is idle. Abrupt worker death releases ownership. The next owner of that ID can reclaim any unused file left behind. Upgrade all Codex workers sharing the database together. Older pre-release Codex workers did not use the guard.
+Keep the database and its adjacent `sessions.db.locks/` directory private on a local filesystem. SQLite holds an exclusive lock per ID throughout each turn. A shared guard protects opening and removing temporary lock files. Normally, only the fixed gate file remains while the store is idle. Abrupt worker death releases ownership. The next owner of that ID can reclaim any unused file left behind. Upgrade all Codex workers sharing the database together.
 
 Treat snapshots as trusted application data. They include conversation history and can include instructions and a local workspace path. For multiple hosts, use a shared `SessionStorage` implementation with an exclusive lock per ID.
 
@@ -185,7 +185,7 @@ Pass `Sandbox(id="build-7", url="wss://gateway.example.com/sandboxes/build-7", c
 
 ## Store sessions in Postgres
 
-Install the `postgres` extra as described under [optional dependencies](#install-optional-dependencies). Initialize the store at application startup. This example reopens a session by ID. To recover across workers, [save the ID in your application](../../docs/v1/migration.md#migrate-stored-conversations) before the first turn.
+Install the `postgres` extra as described under [optional dependencies](#install-optional-dependencies). Initialize the store at application startup. Workers can resume a session using the same database and session ID.
 
 ```python
 import asyncio

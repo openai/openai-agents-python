@@ -76,7 +76,6 @@ Check that the answer reports Friday as the delivery day. To see each step, [fol
 - [Stream the answer](quickstart.md#stream-the-answer) with `agent.stream(prompt)` or [ask a follow-up](quickstart.md#ask-a-follow-up) with `agent.session()`.
 - Give an agent access to files or commands by choosing [where code runs](runtime.md#where-code-runs).
 - Continue a conversation or resume it later with [sessions and checkpoints](runtime.md#what-survives-the-turn).
-- For an earlier v1 preview, check the [deprecated Codex APIs and their replacements](migration.md#migrate-an-earlier-codex-preview).
 - For a v0 workflow, start with [Compare v0 and v1](migration.md). If it uses a Python model adapter such as LiteLLM, keep it on the supported **Classic** subpackage, `openai_agents.classic`, while you migrate.
 
 <a id="choose-an-interface"></a>
