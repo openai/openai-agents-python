@@ -126,6 +126,26 @@
     letter-spacing: -0.02em;
 }
 
+.guide-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.8rem;
+    color: var(--muted);
+    font-size: 14px;
+}
+
+.guide-actions a {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+.guide-actions .md-icon {
+    display: flex;
+}
+
 /* Keep old heading targets without adding blank paragraphs. */
 .md-typeset p:has(> a[id]:empty) {
     margin: 0;

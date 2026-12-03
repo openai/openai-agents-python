@@ -123,6 +123,8 @@ print(result.output_text)
 
 In alpha.3, `instructions` adds to the default Codex prompt. `agent.run()` runs one turn. Read the answer from `result.output_text`.
 
+In an async function or a notebook cell that supports `await`, replace the `asyncio.run()` line with `result = await agent.run(question)`.
+
 The next command makes a billable request. By default, the SDK sends prompts and tool results to OpenAI's Responses API. See [data retention](runtime.md#zero-data-retention) for details.
 
 ```sh

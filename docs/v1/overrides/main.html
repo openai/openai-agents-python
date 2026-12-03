@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+
+{% block htmltitle %}
+  {% if page %}
+    <title>{{ (page.meta.title or page.title) | striptags | e }} (v1 alpha) - {{ config.site_name | e }}</title>
+  {% else %}
+    {{ super() }}
+  {% endif %}
+{% endblock %}
+
+{% block content %}
+  {% if guide_source %}
+    <div class="guide-actions">
+      <span>{{ page.parent.title | e }}</span>
+      <a href="{{ guide_source | url | e }}" download>
+        <span class="md-icon" aria-hidden="true">{% include ".icons/octicons/markdown-24.svg" %}</span>
+        Download Markdown
+      </a>
+    </div>
+  {% endif %}
+  {{ super() }}
+{% endblock %}

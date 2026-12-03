@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -254,6 +255,7 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
         shutil.copyfile(root / name, target)
     for name in ("docs/v1", "docs/assets", "docs/stylesheets"):
         shutil.copytree(root / name, tmp_path / name)
+    (tmp_path / "docs/v1/.draft.md").write_text("Excluded by MkDocs")
 
     package = tmp_path / "src/openai_agents/codex"
     package.mkdir(parents=True)
@@ -276,6 +278,7 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     assert "Agent from this checkout." in agent
     assert 'href="../../../quickstart/#5-run-the-tutor"' in agent
     assert 'blob/v1.0.0-alpha.3/src/openai_agents/codex/agent.py"' in agent
+    assert "Download Markdown" not in agent
     # A new module may appear in search before the sidebar lists it.
     new = (site / "ref/codex/new_feature/index.html").read_text()
     assert "Alpha.3 does not include" in new
@@ -293,6 +296,8 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     assert 'id="events"' in events
     search = json.loads((site / "search/search_index.json").read_text())
     assert "names" in search["config"]["fields"]
+    terms = re.split(search["config"]["separator"], "Call openai_agents.Agent.run().")
+    assert [term for term in terms if term] == ["Call", "Agent.run"]
     delta = next(
         entry
         for entry in search["docs"]
@@ -304,4 +309,13 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     home = (site / "index.html").read_text()
     assert 'href="assets/images/favicon-platform.svg"' in home
     assert (site / "assets/images/favicon-platform.svg").is_file()
-    assert (site / "quickstart/index.html").is_file()
+    assert not (site / ".draft.md").exists()
+    assert not (site / "overrides").exists()
+    quickstart = (site / "quickstart/index.html").read_text()
+    assert "<title>Quickstart (v1 alpha)" in quickstart
+    for name, page, href in (
+        ("index.md", home, "index.md"),
+        ("quickstart.md", quickstart, "../quickstart.md"),
+    ):
+        assert f'href="{href}" download' in page
+        assert (site / name).read_bytes() == (root / "docs/v1" / name).read_bytes()

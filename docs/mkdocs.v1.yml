@@ -1,9 +1,12 @@
 INHERIT: ../mkdocs.yml
 docs_dir: !ENV V1_DOCS_DIR
 site_dir: ../.tmp/v1-site
-exclude_docs: ''
+exclude_docs: /overrides/
 watch: []
+hooks:
+  - v1/overrides/guide_source.py
 theme:
+  custom_dir: v1/overrides
   favicon: assets/images/favicon-platform.svg
   icon:
     repo: fontawesome/brands/github
@@ -35,8 +38,8 @@ repo_name: GitHub
 repo_url: https://github.com/openai/openai-agents-python/tree/v1-alpha
 plugins:
   - search:
-      # Match Agent.run, agent.run() and openai_agents.Agent.run.
-      separator: '[\s()-]+|openai_agents\.(?:codex\.)?'
+      # Preserve dots in Agent.run but ignore periods at the end of sentences.
+      separator: '[\s()-]+|openai_agents\.(?:codex\.)?|\.(?=\s|$)'
       # Give module paths and bare names the same weight as the visible title.
       fields:
         names:
