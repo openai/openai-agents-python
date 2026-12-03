@@ -142,7 +142,7 @@ class Session:
                     elif self._storage is not None and record.state is not None:
                         raise EngineError(f"Session {self.id!r} already exists")
                     agent = self._bind()
-                    callbacks = await self._engine._open_session(
+                    callbacks, self._state = await self._engine._open_session(
                         agent,
                         self._environment,
                         self._state,

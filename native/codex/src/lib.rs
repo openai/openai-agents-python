@@ -185,6 +185,7 @@ async fn serve(
                     session = Some(opened);
                     reply
                 }),
+                ("model_step", None) => harness::step::run(params, &paths, &mut stopped, &output).await,
                 ("prepare", Some(opened)) => opened.prepare().await,
                 ("run", Some(opened)) => {
                     // A full event queue must never prevent shutdown.

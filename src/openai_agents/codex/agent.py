@@ -1,6 +1,7 @@
 import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from os import PathLike
 from types import EllipsisType
@@ -172,6 +173,17 @@ class Agent:
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
         """
         text = _turn_input(input, text)
+        run_steps = _model_steps.get()
+        if run_steps is not None:
+            options = (workspace, sandbox, state, storage, session_id, store, conversation_id)
+            if (environment is not ... and environment is not None) or any(
+                value is not None for value in options
+            ):
+                raise RunError(
+                    "Model steps require a fresh conversation without storage or an executor",
+                    code="unsupported_step",
+                )
+            return await run_steps(self, text)
         return await _drain(
             self.stream(
                 text,
@@ -244,6 +256,11 @@ class Agent:
         if isinstance(result, RunError):
             raise result
         yield result
+
+
+_model_steps: ContextVar[Callable[[Agent, str], Awaitable[RunResult]] | None] = ContextVar(
+    "codex_model_steps", default=None
+)
 
 
 @_deprecated("Use await agent.run(prompt).", category=None)

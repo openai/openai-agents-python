@@ -365,7 +365,7 @@ class Engine:
         try:
             async with _lock_conversation(store, conversation_id, state) as conversation:
                 target = _resolve_environment(environment, workspace, sandbox)
-                callbacks = await self._open_session(agent, target, conversation.state)
+                callbacks, _ = await self._open_session(agent, target, conversation.state)
                 async with aclosing(self._stream_turn(text, callbacks)) as events:
                     while True:
                         event = await _next_turn_event(events)
@@ -394,13 +394,18 @@ class Engine:
         state: ConversationState | None,
         *,
         save_settings: bool = False,
-    ) -> _Callbacks:
+    ) -> tuple[_Callbacks, ConversationState | None]:
         # Keep omission distinct from explicit None until resume checks have run.
         if environment is ...:
             environment = None
         params, functions = _prepare_session(agent, environment, state)
         self._settings = None
         if state is not None:
+            if "_step_context" in state:
+                from openai_agents.experimental._step_context import expand_context
+
+                state = ConversationState(await expand_context(self, params))
+                params["state"] = state
             saved = state.get("sdk_settings")
             protected = isinstance(saved, dict) and saved.get("version") == 2
             if protected or state.get("version") == 2:
@@ -432,7 +437,7 @@ class Engine:
         opened = await self._request("open", params)
         snapshot: dict[str, Any] = state or {}
         self._session_id = snapshot.get("session_id", opened["thread_id"])
-        return callbacks
+        return callbacks, state
 
     def _save_settings(self, state: dict[str, Any]) -> None:
         if self._settings is not None:
@@ -525,25 +530,7 @@ class Engine:
                 thread=TokenUsage(**counts) if counts is not None else None,
                 model_context_window=data["model_context_window"],
             )
-            state = ConversationState(data["state"])
-            if "refusal" in data:
-                refusal = data["refusal"]
-                if refusal["code"] != "cyber_policy":
-                    raise EngineError("Unexpected terminal refusal")
-                error = RunError(
-                    refusal["message"],
-                    code=refusal["code"],
-                    details={"response_id": refusal["response_id"]},
-                )
-                error.state = state
-                raise error
-            result = RunResult(
-                turn_id=turn_id,
-                final_output=data["final_output"],
-                new_items=items,
-                usage=usage,
-                state=state,
-            )
+            result = _turn_result(data, items, usage, ConversationState(data["state"]))
             finished = True
         except RunError as failure:
             finished = control is None or control.failure is None
@@ -559,6 +546,32 @@ class Engine:
             if not finished:
                 await self._close()
         yield result
+
+
+def _turn_result(
+    data: dict[str, Any], items: list[RunItem], usage: Usage, state: ConversationState
+) -> RunResult:
+    if "refusal" in data:
+        refusal = data["refusal"]
+        if refusal["code"] != "cyber_policy":
+            raise EngineError("Unexpected terminal refusal")
+        error = RunError(
+            refusal["message"],
+            code=refusal["code"],
+            details={"response_id": refusal["response_id"]},
+        )
+        error.turn_id = data["turn_id"]
+        error.new_items = items
+        error.usage = usage
+        error.state = state
+        raise error
+    return RunResult(
+        turn_id=data["turn_id"],
+        final_output=data["final_output"],
+        new_items=items,
+        usage=usage,
+        state=state,
+    )
 
 
 def _model_parameters(tool: FunctionTool) -> dict[str, Any]:
