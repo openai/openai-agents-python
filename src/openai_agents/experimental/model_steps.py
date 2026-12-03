@@ -6,7 +6,7 @@ example, given a host with a `schedule(name, argument)` function::
 
     from openai_agents import Agent
     from openai_agents.codex import FunctionTool
-    from openai_agents.experimental.durable import use_model_steps
+    from openai_agents.experimental.model_steps import use_model_steps
 
     async def answer(model, question, schedule):
         async def generate(request):
@@ -69,12 +69,12 @@ _Execute = Callable[[_Payload], Awaitable[_Payload]]
 def use_model_steps(
     execute: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
 ) -> Iterator[None]:
-    """Dispatch each Codex generation in Agent.run or Runner.run via execute.
+    """Dispatch each Codex generation in Agent.run via execute.
 
     Pass each opaque JSON request to run_model_step and return the matching
     result unchanged. A result can refer to tool outputs in its request.
-    Only Codex Agent.run and Runner.run use this scope. Streaming and session
-    methods bypass it. Child tasks inherit it. Await them before exiting.
+    The deprecated Codex Runner.run delegates to Agent.run. Streaming and session
+    methods bypass this scope. Child tasks inherit it. Await them before exiting.
 
     Use fresh text turns without an executor, policies or subagents. Calls in one model response
     run concurrently. Their results return in model order before the next step.

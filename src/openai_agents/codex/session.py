@@ -9,6 +9,8 @@ from types import EllipsisType
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from typing_extensions import deprecated as _deprecated
+
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
 from openai_agents.codex.environment import Environment, _resolve_environment
 from openai_agents.codex.errors import EngineError, RunError, _is_resumable_refusal
@@ -54,7 +56,11 @@ class _Turn:
 
 
 class Session:
-    """One live conversation. Open with `async with agent.session() as session`."""
+    """One live conversation. Open with `async with agent.session() as session`.
+
+    `workspace=path` and `sandbox=box` are deprecated. Use
+    `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
+    """
 
     def __init__(
         self,
@@ -195,6 +201,8 @@ class Session:
         before propagating, leaving the session usable after a successful interruption.
         Cleanup can exceed the deadline; callbacks must cooperate with cancellation.
         No successor turn is started automatically.
+
+        `text=` is deprecated. Pass the prompt positionally or use `input=`.
         """
         text = _turn_input(input, text)
         return await _drain(self.stream(text))
@@ -203,7 +211,10 @@ class Session:
     async def stream(
         self, input: str | None = None, *, text: str | None = None
     ) -> AsyncGenerator[RunEvent, None]:
-        """Yield one turn's events and final result. Closing the iterator stops that turn."""
+        """Yield one turn's events and final result. Closing the iterator stops that turn.
+
+        `text=` is deprecated. Pass the prompt positionally or use `input=`.
+        """
         text = _turn_input(input, text)
         if self._callbacks is None or self._closing is not None:
             raise EngineError("Session is closed. Open it with 'async with agent.session()'.")
@@ -277,8 +288,9 @@ class Session:
         if self._turn is not None:
             await self._turn.stop()
 
+    @_deprecated("Use await session.interrupt().", category=None)
     async def cancel(self) -> None:
-        """Cancel the current turn and wait for its snapshot to be saved."""
+        """Deprecated. Call `await session.interrupt()` to stop the turn and await its snapshot."""
         await self.interrupt()
 
     async def close(self) -> None:

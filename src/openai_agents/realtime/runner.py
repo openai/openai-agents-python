@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing_extensions import deprecated as _deprecated
+
 from ..classic.run_context import TContext
 from .agent import RealtimeAgent
 from .config import (
@@ -15,17 +17,9 @@ from .openai_realtime import OpenAIRealtimeWebSocketModel
 from .session import RealtimeSession
 
 
+@_deprecated("Use async with agent.start() as session.", category=None)
 class RealtimeRunner:
-    """A `RealtimeRunner` is the equivalent of `Runner` for realtime agents. It automatically
-    handles multiple turns by maintaining a persistent connection with the underlying model
-    layer.
-
-    The session manages the local history copy, executes tools, runs guardrails and facilitates
-    handoffs between agents.
-
-    Since this code runs on your server, it uses WebSockets by default. You can optionally create
-    your own custom model layer by implementing the `RealtimeModel` interface.
-    """
+    """Deprecated. Use `async with agent.start() as session`."""
 
     def __init__(
         self,
@@ -48,7 +42,7 @@ class RealtimeRunner:
     async def run(
         self, *, context: TContext | None = None, model_config: RealtimeModelConfig | None = None
     ) -> RealtimeSession:
-        """Start and returns a realtime session.
+        """Deprecated. Use `async with agent.start() as session`.
 
         Args:
             context: The context to use for the session.
@@ -57,23 +51,11 @@ class RealtimeRunner:
         Returns:
             RealtimeSession: A session object that allows bidirectional communication with the
             realtime model.
-
-        Example:
-            ```python
-            runner = RealtimeRunner(agent)
-            async with await runner.run() as session:
-                await session.send_message("Hello")
-                async for event in session:
-                    print(event)
-            ```
         """
-        # Create and return the connection
-        session = RealtimeSession(
+        return RealtimeSession(
             model=self._model,
             agent=self._starting_agent,
             context=context,
             model_config=model_config,
             run_config=self._config,
         )
-
-        return session

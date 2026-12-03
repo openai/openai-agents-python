@@ -17,7 +17,7 @@ from typing import Any
 
 from openai_agents import classic
 from openai_agents.codex import RunError
-from openai_agents.experimental.durable import run_model_step, use_model_steps
+from openai_agents.experimental.model_steps import run_model_step, use_model_steps
 
 __all__ = ["OpenAIAgentsPlugin"]
 

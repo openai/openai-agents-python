@@ -4,7 +4,7 @@ With Temporal 1.28.0, change one worker import to run Codex and Classic workflow
 
 ## Pin the alpha
 
-Use a fresh environment. You need a commit that contains both `openai_agents.experimental.durable` and `openai_agents.experimental.temporal`. The published `1.0.0a3` release lacks these modules. A source build can have the same version number. Check the [build prerequisites](../../native/codex/README.md#build-from-source) first.
+Use a fresh environment. You need a commit that contains both `openai_agents.experimental.model_steps` and `openai_agents.experimental.temporal`. The published `1.0.0a3` release lacks these modules. A source build can have the same version number. Check the [build prerequisites](../../native/codex/README.md#build-from-source) first.
 
 In your application, set `SDK_SHA` to the full 40-character commit ID from the adapter PR. After merge, you can use a tested commit from `v1-alpha` that contains both modules. Run these commands from the directory containing your application's `pyproject.toml`.
 
@@ -31,7 +31,7 @@ Import the adapter **before** any workflow module or other import of Temporal's 
 
 Temporal 1.28.0 imports the v0 `agents` namespace. Importing the adapter makes that name refer to v1 Classic for the life of the process. The adapter rejects a separate `agents` installation. A version pin alone cannot provide these imports or record Codex calls.
 
-To select **Codex** in a workflow, import `Agent` and `Runner` from `openai_agents`. Existing imports from `agents` still select **Classic**. Keep importing `activity_as_tool` from `temporalio.contrib.openai_agents.workflow`. Build each Codex agent with the activity tools it may call. You can create multiple agents inside a workflow and use either `await agent.run(prompt)` or `await Runner.run(agent, prompt)`.
+To select **Codex** in a workflow, import `Agent` from `openai_agents` and call `await agent.run(prompt)`. Existing imports from `agents` still select **Classic**. Keep importing `activity_as_tool` from `temporalio.contrib.openai_agents.workflow`. Build each Codex agent with the activity tools it may call. You can create multiple agents inside a workflow. The deprecated Codex `Runner.run(agent, prompt)` delegates to `agent.run` and gets the same per-call replay.
 
 ## Verify replay without an API key
 
@@ -46,7 +46,7 @@ The example starts a local Temporal server and a scripted model. The model reque
 
 ## Limits and upgrades
 
-- Use fresh text turns and activity tools. The adapter uses the [experimental model-step hooks](../../src/openai_agents/experimental/durable.py). They exclude executors, policies and subagents. Streaming and sessions bypass them. Keep those operations outside workflows.
+- Use fresh text turns and activity tools. The adapter uses the [experimental model-step hooks](../../src/openai_agents/experimental/model_steps.py). They exclude executors, policies and subagents. Streaming and sessions bypass them. Keep those operations outside workflows.
 - The plugin registers `codex_model` unless you set `register_activities=False`. In that case an activity worker on the model task queue must register it. Codex defaults to one attempt. An explicit model retry policy applies to both runtimes. Codex requires remote model activities without heartbeats or dynamic summaries. `model_provider` configures Classic only.
 - Replay reuses completed activities. Workflow code, including the callback that schedules a tool, runs again. Keep side effects in activities. If a worker crashes before Temporal records the result, a retry can repeat the effect. Use idempotency keys where needed.
 - Protect activity inputs and results as conversation data. Start the trial on a new task queue. Keep the pinned build available for histories it created. Before switching to a future Temporal plugin with native v1 support, test replay of those histories or let the old workflows finish.

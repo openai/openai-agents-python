@@ -33,7 +33,7 @@ py -3 -m venv .venv
 
 ### Install from a GitHub Release
 
-Open [GitHub Releases](https://github.com/openai/openai-agents-python/releases) and select a v1 release whose examples import `openai_agents`. Earlier v1 releases can use the old `agents` imports. If no release with the new imports has been published, [build from source](#build-from-source).
+Open the latest v1 release on [GitHub Releases](https://github.com/openai/openai-agents-python/releases).
 
 Copy the install command for your platform from the release notes and run it in your activated environment. The command pins the wheel URL and SHA-256 digest. pip checks the digest, then installs the wheel and its dependencies. [Check the installation](#check-the-installation) before running an example.
 
@@ -72,19 +72,19 @@ Save this as `first_turn.py` and run `python first_turn.py`. Expect a billable m
 import asyncio
 import os
 
-from openai_agents import Agent, Runner
+from openai_agents import Agent
 
 
 async def main():
     agent = Agent(model=os.environ["OPENAI_MODEL"])
-    result = await Runner.run(agent, "Pick a neighborhood in Lisbon.")
+    result = await agent.run("Pick a neighborhood in Lisbon.")
     print(result.output_text)
 
 
 asyncio.run(main())
 ```
 
-`await agent.run(...)` accepts the same run arguments and returns the same result as `await Runner.run(agent, ...)`. Both run Codex. Other Codex helpers live under `openai_agents.codex`. Classic uses its own `Agent`, `Runner`, and tools. See the [migration guide](../../MIGRATION.md).
+Use `agent.stream(prompt)` for live events or `agent.session()` to keep a conversation open across turns. Other Codex helpers live under `openai_agents.codex`. To port a v0 workflow, follow the [migration guide](../../MIGRATION.md).
 
 For Python application patterns on `v1-alpha`, see the [application workflow examples](./../../examples/codex/README.md#application-workflows).
 
@@ -116,7 +116,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Keep the database and its adjacent `sessions.db.locks/` directory private on a local filesystem. SQLite holds an exclusive lock per ID throughout each turn. A shared guard protects opening and removing temporary lock files. Normally, only the fixed gate file remains while the store is idle. Abrupt worker death releases ownership. The next owner of that ID can reclaim any unused file left behind. Upgrade all Codex workers sharing the database together. Older pre-release Codex workers did not use the guard.
+Keep the database and its adjacent `sessions.db.locks/` directory private on a local filesystem. SQLite holds an exclusive lock per ID throughout each turn. A shared guard protects opening and removing temporary lock files. Normally, only the fixed gate file remains while the store is idle. Abrupt worker death releases ownership. The next owner of that ID can reclaim any unused file left behind. Upgrade all Codex workers sharing the database together.
 
 Treat snapshots as trusted application data. They include conversation history and can include instructions and a local workspace path. For multiple hosts, use a shared `SessionStorage` implementation with an exclusive lock per ID.
 
@@ -187,7 +187,7 @@ Pass `Sandbox(id="build-7", url="wss://gateway.example.com/sandboxes/build-7", c
 
 ## Store sessions in Postgres
 
-Install the `postgres` extra as described under [optional dependencies](#install-optional-dependencies). Initialize the store once at application startup. Use the same database and conversation ID on each worker.
+Install the `postgres` extra as described under [optional dependencies](#install-optional-dependencies). Initialize the store at application startup. Workers can resume a session using the same database and session ID.
 
 ```python
 import asyncio
@@ -196,19 +196,23 @@ import os
 from openai_agents import Agent
 from openai_agents.codex.postgres import PostgresConversationStore
 
+
 async def main():
-    store = PostgresConversationStore(os.environ["DATABASE_URL"])
-    await store.initialize()
+    storage = PostgresConversationStore(os.environ["DATABASE_URL"])
+    await storage.initialize()
     agent = Agent(model=os.environ["OPENAI_MODEL"])
-    first = await agent.run("Pick a cafe.", store=store, conversation_id="booking-42")
-    second = await agent.run("Which one?", store=store, conversation_id="booking-42")
-    assert second.state.thread_id == first.state.thread_id
+    async with agent.session(storage=storage) as session:
+        session_id = session.id
+        # Save session_id in your application before starting the first turn.
+        await session.run("Pick a cafe in Lisbon.")
+    result = await agent.run("Why that one?", storage=storage, session_id=session_id)
+    print(result.output_text)
 
 
 asyncio.run(main())
 ```
 
-The store holds a transaction and connection for the turn. A competing worker receives `RunError(code="conversation_busy")`. If a commit fails, inspect the stored state before retrying because tools may already have performed side effects.
+The store holds a transaction and connection for each lock. If another worker holds the lock, the SDK raises `RunError` with code `conversation_busy`. If worker A opens a session and worker B updates it before worker A starts its turn, worker A receives `RunError` with code `session_changed`. Reopen the session by ID to read the latest checkpoint. If a commit fails, inspect the stored state before retrying because tools may already have performed side effects.
 
 ## Hooks, approvals, and child agents
 

@@ -13,7 +13,7 @@ Build a Python agent powered by the **Codex harness**. Give your agent an [order
 ## Installation
 
 1. Use your project's Python environment, or [create one](native/codex/README.md#create-an-environment).
-2. Choose a v1 release from [GitHub Releases](https://github.com/openai/openai-agents-python/releases) whose example imports `openai_agents`.
+2. Find the latest v1 release on [GitHub Releases](https://github.com/openai/openai-agents-python/releases).
 3. Run the pip command for your platform from the release notes. The wheel includes the compiled Codex engine.
 4. Set `OPENAI_API_KEY` and `OPENAI_MODEL` as shown below.
 
@@ -54,7 +54,7 @@ Save this order lookup as `orders.py`.
 import asyncio
 import os
 
-from openai_agents import Agent, Runner
+from openai_agents import Agent
 from openai_agents.codex import function_tool
 
 
@@ -69,7 +69,7 @@ agent = Agent(
     instructions="Use delivery_date to check the order before you answer.",
     tools=[delivery_date],
 )
-result = asyncio.run(Runner.run(agent, "When will order A12 arrive?"))
+result = asyncio.run(agent.run("When will order A12 arrive?"))
 print(result.output_text)
 ```
 
@@ -86,6 +86,7 @@ The answer should report Friday as the delivery day.
 
 ## Next steps
 
+- Use `agent.stream(prompt)` for live output or `agent.session()` for follow-up questions. Try the [quickstart examples](docs/v1/quickstart.md#stream-the-answer).
 - Give an agent [access to files or commands](native/codex/README.md#choose-where-to-run-commands).
 - Continue or resume a conversation with [sessions and checkpoints](native/codex/README.md#run-and-resume-a-conversation).
 

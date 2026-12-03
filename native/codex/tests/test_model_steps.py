@@ -7,7 +7,7 @@ import pytest
 
 from openai_agents import Agent, Runner
 from openai_agents.codex import ConversationState, FunctionTool, RunError, RunResult, function_tool
-from openai_agents.experimental.durable import (
+from openai_agents.experimental.model_steps import (
     _pack_records,
     _read_records,
     run_model_step,
@@ -592,7 +592,7 @@ def test_restore_preserves_tool_payloads_and_long_output_limits(mock_model):
 
 
 @pytest.mark.parametrize("has_tools", [False, True])
-def test_durable_context_expands_on_session_open_without_inference(mock_model, has_tools):
+def test_deferred_context_expands_on_session_open_without_inference(mock_model, has_tools):
     invoked = []
 
     async def lookup(args):
