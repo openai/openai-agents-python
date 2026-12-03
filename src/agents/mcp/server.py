@@ -356,7 +356,14 @@ def _validated_v2_http_client_factory(factory: Callable[..., Any]) -> Callable[.
 def _jsonrpc_message_payload(request: Any) -> dict[str, Any] | None:
     """Return the JSON-RPC message this request carries, or `None` for any other request."""
     try:
-        payload = json.loads(request.content)
+        try:
+            content = request.content
+        except MCP_HTTPX.RequestNotRead:
+            # Redirects can reuse a buffered ByteStream. Subclasses may consume data on read.
+            if type(request.stream) is not MCP_HTTPX.ByteStream:
+                return None
+            content = request.read()
+        payload = json.loads(content)
     except (TypeError, ValueError, UnicodeDecodeError):
         return None
     if not isinstance(payload, dict) or "jsonrpc" not in payload:
