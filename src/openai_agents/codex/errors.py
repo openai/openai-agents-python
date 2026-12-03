@@ -10,7 +10,12 @@ class EngineError(RuntimeError):
 
 
 class RunError(EngineError):
-    """A failed run with the items and usage observed before the failure."""
+    """A failed run with the items and usage observed before the failure.
+
+    For a settled ``cyber_policy`` failure, pass ``state`` to a new turn or continue
+    the open session. Usage covers completed responses. The failing response ID
+    is in ``details["response_id"]`` when available, otherwise it is ``None``.
+    """
 
     def __init__(self, message: str, *, code: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(message)
@@ -29,20 +34,8 @@ class RunError(EngineError):
         return status if type(status) is int else None
 
 
-class ModelRefusalError(RunError):
-    """A terminal ``cyber_policy`` error with a resumable conversation checkpoint.
-
-    ``response_id`` is None if the failing response did not expose an ID to the
-    SDK. Usage covers completed responses. The SDK does not retry the refusal.
-    Pass ``state`` to a new turn or continue the open session with new input.
-    """
-
-    state: ConversationState
-
-    def __init__(self, message: str, *, state: ConversationState, response_id: str | None) -> None:
-        super().__init__(message, code="cyber_policy", details={"response_id": response_id})
-        self.state = state
-        self.response_id = response_id
+def _is_resumable_refusal(error: RunError) -> bool:
+    return error.code == "cyber_policy" and error.state is not None
 
 
 class ToolError(RunError):

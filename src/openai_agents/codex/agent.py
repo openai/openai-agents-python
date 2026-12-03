@@ -8,7 +8,7 @@ from typing import Literal
 
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
-from openai_agents.codex.errors import EngineError, ModelRefusalError
+from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook
 from openai_agents.codex.result import ConversationState, RunResult
@@ -203,18 +203,18 @@ class Agent:
             ):
                 while True:
                     event = await _next_turn_event(events)
-                    if isinstance(event, (RunResult, ModelRefusalError)):
+                    if isinstance(event, (RunResult, RunError)):
                         result = event
                         break
                     yield event
                 conversation.state = result.state
-                if conversation_id is not None:
+                if conversation_id is not None and result.state is not None:
                     result.state["session_id"] = conversation_id
         except Exception as error:
-            if isinstance(result, ModelRefusalError):
+            if isinstance(result, RunError):
                 raise error from result
             raise
-        if isinstance(result, ModelRefusalError):
+        if isinstance(result, RunError):
             raise result
         yield result
 

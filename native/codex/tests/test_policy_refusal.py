@@ -8,7 +8,6 @@ from openai_agents.codex import (
     ConversationState,
     Engine,
     InMemorySessionStorage,
-    ModelRefusalError,
     ResponseCompleted,
     RunError,
     Runner,
@@ -52,7 +51,7 @@ def test_refusal_commits_completed_work_before_raising(mock_model: MockModel, ro
         store = InMemorySessionStorage()
         agent = Agent(model="offline-test", tools=[record])
         key = "owner"
-        with pytest.raises(ModelRefusalError, match="Synthetic policy refusal") as raised:
+        with pytest.raises(RunError, match="Synthetic policy refusal") as raised:
             if route == "session":
                 async with agent.session(storage=store) as session:
                     key = session.id
@@ -63,8 +62,10 @@ def test_refusal_commits_completed_work_before_raising(mock_model: MockModel, ro
             else:
                 await Runner.run(agent, "Record once", store=store, conversation_id=key)
         error = raised.value
-        assert isinstance(error, RunError) and error.code == "cyber_policy"
-        assert error.response_id == error.details["response_id"] == "resp_refused"
+        assert type(error) is RunError
+        assert error.code == "cyber_policy"
+        assert error.state is not None
+        assert error.details["response_id"] == "resp_refused"
         assert error.turn_id and error.new_items
         assert [r.response_id for r in error.usage.responses] == ["resp_1"]
         assert error.usage.turn is not None and error.usage.turn.total_tokens == 2
@@ -93,11 +94,13 @@ def test_refusal_never_reuses_a_previous_response_id(mock_model: MockModel) -> N
         async with Agent(model="offline-test").session() as session:
             first = await session.run("Start")
             for response_id in ("resp_refused", None):
-                with pytest.raises(ModelRefusalError) as raised:
+                with pytest.raises(RunError) as raised:
                     async for event in session.stream("Next"):
                         assert not isinstance(event, RunResult)
                 error = raised.value
-                assert error.response_id == response_id
+                assert error.code == "cyber_policy"
+                assert error.details["response_id"] == response_id
+                assert error.state is not None
                 assert error.usage.turn is None and not error.usage.responses
                 assert error.usage.thread == first.usage.thread
                 assert session.snapshot() == error.state
@@ -111,9 +114,11 @@ def test_only_settled_policy_refusals_can_resume(mock_model: MockModel) -> None:
 
     async def run() -> None:
         agent = Agent(model="offline-test")
-        with pytest.raises(ModelRefusalError) as raised:
+        with pytest.raises(RunError) as raised:
             await agent.run("Start")
+        assert raised.value.code == "cyber_policy"
         state = raised.value.state
+        assert state is not None
         terminal = state["items"][-1]["payload"]
         assert terminal["type"] == "task_complete"
         terminal["error"]["codex_error_info"] = "invalid_prompt"
@@ -158,8 +163,9 @@ def test_failed_refusal_commit_preserves_the_save_error_and_refusal(
             else:
                 await Runner.run(agent, "Start", store=filtered, conversation_id=key)
         refusal = raised.value.__cause__
-        assert isinstance(refusal, ModelRefusalError)
-        assert refusal.response_id == "resp_refused"
+        assert isinstance(refusal, RunError)
+        assert refusal.code == "cyber_policy"
+        assert refusal.details["response_id"] == "resp_refused"
         async with backend.lock(key) as record:
             assert record.state == before
 
@@ -172,8 +178,9 @@ def test_consumer_exception_cannot_supply_a_checkpoint(mock_model: MockModel) ->
 
     async def run() -> None:
         agent = Agent(model="offline-test")
-        with pytest.raises(ModelRefusalError) as previous:
+        with pytest.raises(RunError) as previous:
             await agent.run("First conversation")
+        assert previous.value.code == "cyber_policy" and previous.value.state is not None
         store = InMemorySessionStorage()
         async with agent.stream(
             "Second conversation", store=store, conversation_id="other"
@@ -181,8 +188,9 @@ def test_consumer_exception_cannot_supply_a_checkpoint(mock_model: MockModel) ->
             async for event in stream:
                 if isinstance(event, ResponseCompleted):
                     break
-            with pytest.raises(ModelRefusalError):
+            with pytest.raises(RunError) as thrown:
                 await stream.athrow(previous.value)
+            assert thrown.value is previous.value
         async with store.lock("other") as record:
             assert record.state is None
 

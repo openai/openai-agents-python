@@ -17,7 +17,6 @@ from openai_agents.codex.approvals import ApprovalHandler, ApprovalRequest, _app
 from openai_agents.codex.environment import Environment, LocalEnvironment, _resolve_environment
 from openai_agents.codex.errors import (
     EngineError,
-    ModelRefusalError,
     RunError,
     ToolError,
     _error_info,
@@ -350,21 +349,21 @@ class Engine:
                 async with aclosing(self._stream_turn(text, callbacks)) as events:
                     while True:
                         event = await _next_turn_event(events)
-                        if isinstance(event, (RunResult, ModelRefusalError)):
+                        if isinstance(event, (RunResult, RunError)):
                             result = event
                             break
                         yield event
                 await self._request("close", {})
                 conversation.state = result.state
-                if conversation_id is not None:
+                if conversation_id is not None and result.state is not None:
                     result.state["session_id"] = conversation_id
         except Exception as error:
-            if isinstance(result, ModelRefusalError):
+            if isinstance(result, RunError):
                 raise error from result
             raise
         finally:
             self._busy = False
-        if isinstance(result, ModelRefusalError):
+        if isinstance(result, RunError):
             raise result
         yield result
 
@@ -511,9 +510,13 @@ class Engine:
                 refusal = data["refusal"]
                 if refusal["code"] != "cyber_policy":
                     raise EngineError("Unexpected terminal refusal")
-                raise ModelRefusalError(
-                    refusal["message"], state=state, response_id=refusal["response_id"]
+                error = RunError(
+                    refusal["message"],
+                    code=refusal["code"],
+                    details={"response_id": refusal["response_id"]},
                 )
+                error.state = state
+                raise error
             result = RunResult(
                 turn_id=turn_id,
                 final_output=data["final_output"],

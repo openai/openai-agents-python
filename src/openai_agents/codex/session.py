@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
 from openai_agents.codex.environment import Environment, _resolve_environment
-from openai_agents.codex.errors import EngineError, ModelRefusalError, RunError
+from openai_agents.codex.errors import EngineError, RunError, _is_resumable_refusal
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -228,7 +228,7 @@ class Session:
     async def _read_turn(
         self, turn: _Turn, text: str, callbacks: _Callbacks
     ) -> BaseException | None:
-        outcome: RunResult | _Interrupted | ModelRefusalError | None = None
+        outcome: RunResult | RunError | None = None
         try:
             async with self._lock() as record:
                 if record.state != self._state:
@@ -237,14 +237,20 @@ class Session:
                     )
                 try:
                     outcome = await self._forward(turn, text, callbacks)
-                except (_Interrupted, ModelRefusalError) as stopped:
+                except RunError as stopped:
+                    if not isinstance(stopped, _Interrupted) and not _is_resumable_refusal(stopped):
+                        raise
                     outcome = stopped
                 record.state = deepcopy(outcome.state)
             self._state = record.state
             turn.events.put_nowait(outcome)
             return None
         except (Exception, asyncio.CancelledError) as failure:
-            if isinstance(outcome, ModelRefusalError) and isinstance(failure, Exception):
+            if (
+                isinstance(outcome, RunError)
+                and _is_resumable_refusal(outcome)
+                and isinstance(failure, Exception)
+            ):
                 failure.__cause__ = outcome
             # The live thread may have progressed beyond the last portable snapshot.
             self._callbacks = None
