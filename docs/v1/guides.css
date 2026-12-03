@@ -70,6 +70,12 @@
     color: var(--accent);
 }
 
+/* Only the desktop contents track the active heading. Keep the mobile list intact. */
+.js .md-sidebar--secondary li:not(:focus-within, :has(.md-nav__link--active))
+    > :is([href^="#openai_agents.codex.events."], [href^="#openai_agents.codex.items."]) + nav {
+    display: none;
+}
+
 @media (min-width: 76.25em) {
     .md-nav--primary > .md-nav__title {
         display: none;
@@ -190,6 +196,10 @@
     font-size: 14px;
     font-weight: 400;
     letter-spacing: normal;
+}
+
+.md-typeset .doc-label-class-attribute > code {
+    white-space: nowrap;
 }
 
 /* Keep the class-attribute badge for constants, but don't repeat it on instance fields. */
