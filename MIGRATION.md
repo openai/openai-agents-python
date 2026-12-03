@@ -1,37 +1,48 @@
 # Move a v0 workflow to v1
 
-The v1 SDK keeps the `openai-agents` distribution name and moves SDK imports from `agents` to `openai_agents`. Use Classic to keep a workflow on the Python loop, or port the workflow to Codex. v1 provides no `agents` alias and does not migrate code or conversations automatically.
+The v1 SDK keeps the `openai-agents` distribution name and moves imports from `agents` to `openai_agents`. Keep the Python loop with Classic, or port a text workflow to Codex. v1 has no `agents` alias and does not migrate code or conversations automatically.
 
-If you are choosing between running the loop in your application and using a hosted service, [compare the interfaces](README.md#choose-an-interface) first.
-
-Keep your existing v0 dependency lock and [install v1](native/codex/README.md#install-v1) in a separate virtual environment while testing the change. Classic support during v1.x focuses on major bugs and security fixes.
+Keep your v0 dependency lock. [Install v1.0.0-alpha.3](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3) in a separate virtual environment and test one workflow at a time. The examples below target alpha.3. Classic support during v1.x focuses on major bugs and security fixes. For a shorter overview, see [plan a v1 migration](docs/v1/migration.md).
 
 ## Update existing imports
 
-To retain the earlier Python loop, move imports to `openai_agents.classic`. Realtime has its own namespace and uses Classic tools. Voice pipelines remain under Classic.
+For most v0 imports, replace the `agents` prefix with `openai_agents.classic`. Realtime and the package version have their own paths.
 
-| Earlier import | v1 import |
+**v0**
+
+```python
+from agents import Agent, Runner, function_tool
+```
+
+**v1 Classic**
+
+```python
+from openai_agents.classic import Agent, Runner, function_tool
+```
+
+| For these v0 imports | Use this v1 module |
 | --- | --- |
-| `from agents import Agent, Runner` | `from openai_agents.classic import Agent, Runner` |
-| `from agents import function_tool` | `from openai_agents.classic import function_tool` |
-| `from agents.voice import VoicePipeline` | `from openai_agents.classic.voice import VoicePipeline` |
-| `from agents.realtime import RealtimeAgent, RealtimeRunner` | `from openai_agents.realtime import RealtimeAgent, RealtimeRunner` |
-| `from agents.extensions.models.any_llm_model import AnyLLMModel` | `from openai_agents.classic.extensions.models.any_llm_model import AnyLLMModel` |
-| `from agents.extensions.models.litellm_model import LitellmModel` | `from openai_agents.classic.extensions.models.litellm_model import LitellmModel` |
-| `from agents.sandbox import SandboxAgent` | `from openai_agents.classic.sandbox import SandboxAgent` |
-| `from agents.tracing import trace` | `from openai_agents.classic.tracing import trace` |
-| `from agents import __version__` | `from openai_agents import __version__` |
-| Other v0 SDK paths | Move `agents.realtime.*` to `openai_agents.realtime.*` and remaining v0 paths to `openai_agents.classic.*`. |
+| `VoicePipeline` | `openai_agents.classic.voice` |
+| `RealtimeAgent`, `RealtimeRunner` | `openai_agents.realtime` |
+| `SandboxAgent` | `openai_agents.classic.sandbox` |
+| `trace` | `openai_agents.classic.tracing` |
+| `__version__` | `openai_agents` |
 
-Install the [optional dependencies](native/codex/README.md#install-optional-dependencies) for the features you use, such as `voice`, `any-llm`, or `litellm`. Importing the SDK alone does not install those dependencies.
+Move all `agents.realtime.*` imports to `openai_agents.realtime.*`. For voice pipelines and model adapters, [install the extras you use](native/codex/README.md#install-optional-dependencies), such as `voice`, `any-llm`, or `litellm`. Each adapter needs its own extra.
 
-The repository's historical v0 documentation, examples, and tests still use earlier imports in places. Apply this mapping to copied examples. If you used `agents.classic` from an earlier v1 build, replace that prefix with `openai_agents.classic`.
+```python
+from openai_agents.classic.extensions.models.any_llm_model import AnyLLMModel
+```
 
-Check each import before replacing a prefix. An application can also have its own module named `agents`. Update dynamic imports and test patch targets, and check third-party libraries for dependencies on the old package path.
+```python
+from openai_agents.classic.extensions.models.litellm_model import LitellmModel
+```
 
-Classic and Voice share the Python tracing provider and OpenAI client defaults. Realtime uses Classic tools and Python tracing types and has its own server tracing settings. Codex uses its own tools, configuration and telemetry. Classic's experimental Codex extension stays under `openai_agents.classic.extensions.experimental.codex`.
+Check each import before replacing a prefix. Your application may have its own module named `agents`. Update dynamic imports and test patch targets. Check third-party libraries for dependencies on the old path. Apply the same mapping to historical v0 examples and tests. For earlier v1 builds, replace `agents.classic` with `openai_agents.classic` and move Codex helpers to `openai_agents.codex`.
 
-For a v0 text workflow, keep the Python loop and its `final_output` result.
+Classic and Voice share the Python tracing provider and OpenAI client defaults. Realtime uses Classic tools and Python tracing types, with separate server tracing settings. Codex has its own tools, configuration, and telemetry. Classic's experimental Codex extension remains at `openai_agents.classic.extensions.experimental.codex`.
+
+For example, a Classic text workflow still reads `result.final_output`.
 
 ```python
 from openai_agents.classic import Agent, Runner
@@ -45,11 +56,9 @@ async def answer(model: str, prompt: str) -> str:
 
 ## Port a text turn to Codex
 
-Import `Agent` and `Runner` from `openai_agents` to use Codex. These are the same classes exported by `openai_agents.codex`. If you used an earlier Codex build with `agents` imports, move its helpers to `openai_agents.codex` and check the current [session API](native/codex/README.md#run-and-resume-a-conversation).
+Import `Agent` and `Runner` from `openai_agents`. The same classes are available from `openai_agents.codex`. If the Classic workflow uses a model adapter, check routing and credentials before porting. Codex sends its own model requests.
 
-If you use a Classic model adapter, review routing and credentials before you switch. Codex sends its own model requests.
-
-Set `OPENAI_API_KEY` and `OPENAI_MODEL` in the v1 environment. Save this as `guide.py` and run `python guide.py`. The request can incur charges.
+Set `OPENAI_API_KEY` and `OPENAI_MODEL` in the v1 environment. Save the following as `guide.py`. Running `python guide.py` sends a billable model request.
 
 ```python
 import asyncio
@@ -67,29 +76,36 @@ async def answer(model: str, prompt: str) -> str | None:
 print(asyncio.run(answer(os.environ["OPENAI_MODEL"], "Suggest a walk in Lisbon.")))
 ```
 
-`await agent.run(prompt)` uses the same Codex API as `await Runner.run(agent, prompt)`. Read `output_text` for Codex and `final_output` for Classic. If Codex returns no final text, `output_text` is `None`.
+Codex returns `output_text`, which is `None` when there is no final text. `await agent.run(prompt)` also runs a Codex turn. See the [v1 quickstart](docs/v1/quickstart.md) for the basic API.
 
 ## Check what the workflow relies on
 
-| Existing behavior | Migration choice |
-| --- | --- |
-| Python function tools | Keep Classic tools with Classic and Realtime agents. For Codex, register a function with `openai_agents.codex.function_tool` and pass it in `Agent(tools=[...])`. Check arguments, results, and side effects. Bind application context in the function if it used a Classic run context. |
-| Streaming | For Codex, use `async with agent.stream(prompt) as events`. Iterate over the events and call `await events.get_final_result()`. Update consumers for the Codex event types. |
-| Shell and file tools | For Codex, [choose a workspace or sandbox](native/codex/README.md#choose-where-to-run-commands) and test approval and denial. Python function tools run on the worker even without workspace access. |
-| Typed output | Keep Classic structured output where required. Validate Codex `output_text` in application code before using it. |
-| Speech-to-speech with `RealtimeAgent` | Use `openai_agents.realtime` with Classic tools. Keep the Realtime connection, audio processing, and handoffs in that workflow. Port separate text workflows to Codex independently. |
-| Voice pipelines | Use `openai_agents.classic.voice` and the `voice` extra. |
-| AnyLLM, LiteLLM, and other Python model adapters | Use the adapters under `openai_agents.classic`. Codex takes a model ID and sends its own requests. |
-| Modal sandboxes | Use `modal` for Classic or `codex-modal` for the Codex VM executor. The two extras require separate environments. |
-| Guardrails, handoffs, and tracing | Retain Classic when the workflow needs its validation, routing, or trace records. Before porting to Codex, check when validation runs, which agent owns the next turn, and which records you need. |
-| Saved conversations | Classic retains its supported session and `RunState` formats. Restore approvals with the original agent graph and application callbacks. Keep existing Classic databases. For Codex, start new conversations in a separate store and resume them with [Codex checkpoints](native/codex/README.md#run-and-resume-a-conversation). |
+### Tools and output
+
+- **Python tools** · Keep Classic tools with Classic and Realtime agents. For Codex, register functions with `openai_agents.codex.function_tool` and pass them to `Agent(tools=[...])`. Bind application context in the function if it used Classic run context. Check arguments, results, and side effects. See [configure Codex tools](docs/v1/tools.md).
+- **Shell and files** · [Choose a workspace or sandbox](native/codex/README.md#choose-where-to-run-commands) and test approval and denial. Python tools run on the worker even without workspace access.
+- **Typed output** · Keep Classic structured output where required. Validate Codex `output_text` in application code before using it.
+- **Guardrails and handoffs** · Retain Classic when the workflow needs its validation or routing. Before porting, check when validation runs and which agent owns the next turn.
+
+### Streaming and saved state
+
+- **Streaming** · Use `async with agent.stream(prompt) as events`, iterate over events, and call `await events.get_final_result()`. Update consumers for Codex event types. See [consume Codex streams](docs/v1/streaming.md).
+- **Conversations** · Classic retains its supported session and `RunState` formats. Restore approvals with the original agent graph and application callbacks. Keep existing Classic databases. Start Codex conversations in a separate store and [resume Codex sessions](docs/v1/sessions.md).
+- **Tracing** · Retain Classic when the workflow requires its trace records. Check which records the Codex workflow needs and [configure its runtime](docs/v1/runtime.md).
+
+### Specialized integrations
+
+- **Realtime** · Use `openai_agents.realtime` with Classic tools. Keep the Realtime connection, audio processing, and handoffs in that workflow. Port separate text workflows independently.
+- **Voice** · Use `openai_agents.classic.voice` and the `voice` extra.
+- **Model adapters** · Use AnyLLM, LiteLLM, and other Python adapters under `openai_agents.classic`. Codex takes a model ID and sends its own requests.
+- **Modal** · Use `modal` for Classic or `codex-modal` for the Codex VM executor. Install them in separate environments.
 
 For JavaScript projects, see the [Vercel AI SDK adapter](https://openai.github.io/openai-agents-js/extensions/ai-sdk/).
 
 ## Roll out one workflow at a time
 
-1. Compare representative requests in the old and updated environments. Check results, tool effects, failures, approvals, latency, and token usage. Use test tools for actions that would change real data.
-2. Route new conversations to the updated workflow. Continue existing conversations on their original SDK version and loop until you have verified state compatibility. Record the SDK version and loop with each session ID.
+1. Compare representative requests in the old and updated environments. Check results, tool effects, failures, approvals, latency, and token usage. Use test tools for actions that change real data.
+2. Route new conversations to the updated workflow. Continue existing conversations on their original SDK version and loop until you verify state compatibility. Record the SDK version and loop with each session ID.
 3. For a Codex port, keep both stores until their conversations finish. To roll back, route new conversations to the original workflow and finish open Codex conversations on Codex.
 
-Use the [v0 SDK documentation](https://openai.github.io/openai-agents-python/) for Classic concepts, applying the import mapping above.
+Use the [v0 SDK documentation](https://openai.github.io/openai-agents-python/v0.html) for Classic concepts, with the import mappings above.

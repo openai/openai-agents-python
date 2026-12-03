@@ -10,6 +10,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
+REFERENCE_NOTE = (
+    "> This reference follows the [`v1-alpha` development branch]"
+    "(https://github.com/openai/openai-agents-python/tree/v1-alpha). "
+    "Some APIs are unavailable in the [alpha.3 release]"
+    "(https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3)."
+)
 
 
 def prepare(destination: Path) -> None:
@@ -21,7 +27,9 @@ def prepare(destination: Path) -> None:
         shutil.copytree(ROOT / "docs" / asset, destination / asset)
     reference = destination / "ref/codex"
     reference.mkdir(parents=True, exist_ok=True)
-    (reference / "index.md").write_text("# Codex\n\n::: openai_agents.codex\n", encoding="utf-8")
+    (reference / "index.md").write_text(
+        f"# Codex\n\n{REFERENCE_NOTE}\n\n::: openai_agents.codex\n", encoding="utf-8"
+    )
     for module in sorted(package.rglob("*.py")):
         relative = module.relative_to(package)
         if any(part.startswith("_") for part in relative.parts):
@@ -30,7 +38,8 @@ def prepare(destination: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         identifier = ".".join(("openai_agents", "codex", *relative.with_suffix("").parts))
         target.write_text(
-            f"# {module.stem.replace('_', ' ').title()}\n\n::: {identifier}\n", encoding="utf-8"
+            f"# {module.stem.replace('_', ' ').title()}\n\n{REFERENCE_NOTE}\n\n::: {identifier}\n",
+            encoding="utf-8",
         )
 
 

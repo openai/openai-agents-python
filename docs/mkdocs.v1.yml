@@ -5,6 +5,34 @@ exclude_docs: ''
 watch: []
 theme:
   favicon: assets/images/favicon-platform.svg
+  icon:
+    repo: fontawesome/brands/github
+  font: false
+  features:
+    - content.code.copy
+    - content.code.select
+    - content.code.annotate
+    - navigation.path
+    - navigation.sections
+    - navigation.footer
+    - toc.follow
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-night
+        name: Switch to light mode
+extra_css:
+  - stylesheets/extra.css
+  - guides.css
+repo_name: GitHub
+repo_url: https://github.com/openai/openai-agents-python/tree/v1-alpha
 plugins:
   - search
   - mkdocstrings:
@@ -25,28 +53,46 @@ extra:
   language: en
   alternate: []
 nav:
-  - Intro: index.md
-  - Quickstart: quickstart.md
-  - Runtime: runtime.md
-  - Compare v0 and v1: migration.md
-  - API Reference:
-      - Codex: ref/codex/index.md
-      - Agent: ref/codex/agent.md
-      - Session: ref/codex/session.md
-      - Tools: ref/codex/tool.md
-      - Results: ref/codex/result.md
-      - Environments: ref/codex/environment.md
-      - Events: ref/codex/events.md
-      - Stores: ref/codex/store.md
-      - Approvals: ref/codex/approvals.md
-      - Engine: ref/codex/engine.md
-      - Errors: ref/codex/errors.md
-      - Hooks: ref/codex/hooks.md
-      - Items: ref/codex/items.md
-      - PostgreSQL: ref/codex/postgres.md
-      - SQLite: ref/codex/sqlite.md
-      - Streaming: ref/codex/stream.md
-      - Usage: ref/codex/usage.md
-      - Version: ref/codex/version.md
-      - Modal extension: ref/codex/extensions/modal.md
-      - Sandbox gateway: ref/codex/sandbox/gateway.md
+  - Get started:
+      - Overview: index.md
+      - Quickstart: quickstart.md
+      - Migrate from v0: migration.md
+  - Build agents:
+      - Tools and approvals: tools.md
+      - Sessions: sessions.md
+      - Streaming: streaming.md
+      - Runtime and permissions: runtime.md
+  - API reference:
+      - Agents and runs:
+          - Codex package: ref/codex/index.md
+          - Agent and Runner: ref/codex/agent.md
+          - Results: ref/codex/result.md
+          - Items: ref/codex/items.md
+          - Usage: ref/codex/usage.md
+          - Streams: ref/codex/stream.md
+          - Events: ref/codex/events.md
+          - Errors: ref/codex/errors.md
+          - Engine: ref/codex/engine.md
+          - Version: ref/codex/version.md
+      - Tools and execution:
+          - Function tools: ref/codex/tool.md
+          - Approvals: ref/codex/approvals.md
+          - Hooks: ref/codex/hooks.md
+          - Environments: ref/codex/environment.md
+          - Sandbox gateway: ref/codex/sandbox/gateway.md
+          - Modal: ref/codex/extensions/modal.md
+      - Sessions and storage:
+          - Session: ref/codex/session.md
+          - Stores: ref/codex/store.md
+          - SQLite: ref/codex/sqlite.md
+          - PostgreSQL: ref/codex/postgres.md
+      - Added after alpha.3:
+          - Agent2Agent (A2A): ref/codex/extensions/a2a.md
+          - MCP: ref/codex/extensions/mcp.md
+          - Output validation: ref/codex/extensions/output.md
+          - JSON Schema: ref/codex/extensions/json_output.md
+          - Project instructions: ref/codex/extensions/project_instructions.md
+          - Redis: ref/codex/extensions/redis.md
+          - Snapshot filtering: ref/codex/extensions/store_filter.md
+          - Testing: ref/codex/testing.md
+          - Tracing: ref/codex/extensions/tracing.md

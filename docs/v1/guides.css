@@ -1,0 +1,204 @@
+/* Only the v1 site loads these styles. */
+[data-md-color-scheme="default"] {
+    --ink: #171717;
+    --muted: #525960;
+    --rule: #e2e4e5;
+    --accent: #006353;
+    --selected: #e8f5f2;
+    --md-code-bg-color: #f7f8f9;
+    --md-code-hl-keyword-color: #344fa2;
+    --md-code-hl-function-color: #783c90;
+    --md-code-hl-string-color: #166546;
+    --md-code-hl-name-color: #783c90;
+}
+
+[data-md-color-scheme="slate"] {
+    --ink: #f5f5f5;
+    --muted: #b3b8bf;
+    --rule: #35383c;
+    --accent: #75dfc7;
+    --selected: #163832;
+    --md-default-bg-color: #161718;
+    --md-code-bg-color: #202225;
+}
+
+[data-md-color-scheme][data-md-color-primary] {
+    --md-typeset-a-color: var(--accent);
+    --md-accent-fg-color: var(--accent);
+    --md-primary-fg-color: var(--md-default-bg-color);
+    --md-primary-bg-color: var(--ink);
+    --md-default-fg-color--light: var(--muted);
+}
+
+.md-grid {
+    max-width: 1440px;
+}
+
+.md-header {
+    color: var(--ink);
+    background: var(--md-default-bg-color);
+    border-bottom: 1px solid var(--rule);
+}
+
+.md-header__inner {
+    min-height: 3rem;
+}
+
+[data-md-color-scheme="default"] .md-logo img {
+    filter: invert(1);
+}
+
+.md-search__form,
+.md-search__form:hover {
+    background: var(--md-code-bg-color);
+    border: 1px solid var(--rule);
+    border-radius: 8px;
+}
+
+.md-search__input::placeholder,
+.md-nav__link {
+    color: var(--muted);
+}
+
+.md-nav__title,
+.md-nav__item--section > .md-nav__link,
+.md-content .md-typeset :is(h1, h2, h3, h4) {
+    color: var(--ink);
+}
+
+.md-nav__link--active {
+    color: var(--accent);
+}
+
+@media (min-width: 76.25em) {
+    .md-nav--primary > .md-nav__title {
+        display: none;
+    }
+
+    .md-nav--primary .md-nav__link {
+        margin-top: 0;
+        padding: 0.38rem 0.6rem;
+        border-radius: 6px;
+    }
+
+    .md-nav--primary .md-nav__link--active {
+        background: var(--selected);
+        font-weight: 600;
+    }
+
+    .md-header__source {
+        width: 6rem;
+    }
+
+    .md-sidebar--secondary .md-nav {
+        border-left: 1px solid var(--rule);
+    }
+}
+
+.md-content {
+    max-width: 736px;
+}
+
+.md-main__inner {
+    justify-content: center;
+    column-gap: clamp(0px, 2vw, 36px);
+}
+
+.md-typeset {
+    line-height: 1.7;
+}
+
+.md-typeset h1 {
+    margin-bottom: 0.55em;
+    font-size: clamp(1.6rem, 3vw, 2rem);
+    line-height: 1.2;
+    letter-spacing: -0.035em;
+}
+
+.md-typeset h2 {
+    margin: 1.7em 0 0.6em;
+    letter-spacing: -0.02em;
+}
+
+/* Keep old heading targets without adding blank paragraphs. */
+.md-typeset p:has(> a[id]:empty) {
+    margin: 0;
+}
+
+.md-typeset :is(p, li, td) a[href] {
+    text-decoration: underline;
+    text-underline-offset: 0.18em;
+}
+
+.md-typeset pre > code {
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    line-height: 1.6;
+    padding: 0.85rem;
+}
+
+.md-code__button {
+    color: var(--muted);
+}
+
+.md-typeset table:not([class]) {
+    border-color: var(--rule);
+    border-radius: 8px;
+    font-size: 14px;
+}
+
+.md-typeset .guide-links ul {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+    gap: 0.6rem;
+    margin: 1.5em 0;
+    list-style: none;
+}
+
+.md-typeset .guide-links ul li {
+    position: relative;
+    margin: 0;
+    padding: 0.85rem 1rem;
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    font-size: 14px;
+    line-height: 1.55;
+    color: var(--muted);
+}
+
+.md-typeset .guide-links li a {
+    display: block;
+    margin-bottom: 0.2rem;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--ink);
+    text-decoration: none;
+}
+
+.guide-links a::after {
+    content: "→" / "";
+    position: absolute;
+    inset: 0;
+    padding: 0.85rem 1rem;
+    color: var(--accent);
+    text-align: end;
+}
+
+.guide-links li:is(:hover, :focus-within) {
+    border-color: var(--accent);
+}
+
+.md-footer {
+    display: block;
+    color: var(--ink);
+    background: var(--md-default-bg-color);
+    border-top: 1px solid var(--rule);
+}
+
+.md-footer__inner {
+    max-width: 736px;
+}
+
+.md-footer-meta {
+    display: none;
+}
