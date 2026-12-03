@@ -376,6 +376,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#configure-concurrent-sessions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Configure concurrent sessions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#investigate-a-failing-test" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1117,6 +1128,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#configure-concurrent-sessions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Configure concurrent sessions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#investigate-a-failing-test" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1219,7 +1241,7 @@
 <li><strong>Python runs the tool.</strong> The SDK dispatches the call to <code>delivery_date</code> on your worker. Codex adds the returned value, <code>Friday</code>, to the conversation and sends the next request. A turn can include several tool calls.</li>
 <li><strong>Python receives the result.</strong> When the model finishes, the <a href="../ref/codex/result/">result</a> includes the reply, the items produced during the turn, usage, and a checkpoint. For a live UI, use <code>agent.stream(prompt)</code> to receive <a href="../ref/codex/events/">events</a> as the turn progresses.</li>
 </ol>
-<p>In a real application, check that the current user can access the order inside the tool. For a tool that changes an address, you can use <code>@function_tool(needs_approval=True)</code> and provide an <code>approval_handler</code> on the agent. The <a href="../ref/codex/approvals/">approval handler</a> decides whether to allow that invocation.</p>
+<p>In a real application, check that the current user can access the order inside the tool. For a tool that changes an address, you can use <code>@function_tool(needs_approval=True)</code> and provide an <code>approval_handler</code> on the agent. The <a href="../ref/codex/approvals/">approval handler</a> decides whether to allow that invocation. Return <code>False</code> to deny one call before the tool runs and let the agent continue. See the <a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#transform-and-approve-python-tool-calls">tool approval example on the development branch</a> for argument normalization and single-call denial.</p>
 <p>For the design behind the loop, see <a href="https://openai.com/index/unrolling-the-codex-agent-loop/">Unrolling the Codex agent loop</a> and <a href="https://openai.com/index/unlocking-the-codex-harness/">Unlocking the Codex harness</a>. The latter describes the App Server, another way to embed the same core. The Python SDK calls the core in process.</p>
 <h2 id="where-code-runs">Where code runs</h2>
 <p>The wheel embeds Codex in your Python worker, so you don't have to start a Codex service or manage a CLI process for each conversation. Sessions in a worker share a Rust async runtime (Tokio). Each session has its own history and callbacks. The model still runs remotely. Commands can use helper processes.</p>
@@ -1246,9 +1268,12 @@
 </tr>
 </tbody>
 </table>
-<p>Import <code>LocalEnvironment</code> and <code>Sandbox</code> from <code>openai_agents.codex</code>. In all three cases, Python function tools run on your worker with your application's permissions. A sandbox for commands does not move Python functions into that sandbox.</p>
+<p>Import <code>LocalEnvironment</code> and <code>Sandbox</code> from <code>openai_agents.codex</code>. In all three cases, Python function tools run on your worker with your application's permissions. Your approval handler also runs on the worker. If your application starts a stdio MCP server, choosing a command sandbox does not move that server into the sandbox.</p>
 <p>With <code>LocalEnvironment</code>, Codex uses a workspace-write permission profile that limits ordinary writes to the selected workspace and permitted temporary paths. Commands can generally read paths outside the workspace. Commands inherit a limited set of core environment variables rather than the worker's full environment.</p>
 <p>A linked Git worktree can need writes to Git metadata outside the workspace. Use a disposable repository copy or an executor configured for the required paths. Your application must enforce permissions inside Python functions and choose any additional host isolation it needs. The workspace setting alone does not guarantee containment of the worker.</p>
+<h3 id="configure-concurrent-sessions">Configure concurrent sessions</h3>
+<p>The SDK creates a separate temporary Codex home for each open session. You do not need to change <code>CODEX_HOME</code> for each session. The embedded runtime ignores the inherited Codex home and project configuration files. Configure agents through SDK arguments, and use <a href="#what-survives-the-turn">session storage</a> to retain conversation history after a session closes.</p>
+<p><code>OPENAI_API_KEY</code> and <code>OPENAI_BASE_URL</code> are process-wide environment variables. Set them before opening sessions, and leave them unchanged while sessions are running. For simultaneous sessions that need different credentials or endpoints, use separate worker processes.</p>
 <h3 id="investigate-a-failing-test">Investigate a failing test</h3>
 <p>Make a disposable copy of your repository at <code>./repo-copy</code>. Prepare the test dependencies in that copy. Set <code>OPENAI_API_KEY</code> and <code>OPENAI_MODEL</code> as in the <a href="../quickstart/#4-run-the-tutor">quickstart</a>, then save this script as <code>investigate.py</code> outside the copy. The agent can change files in <code>./repo-copy</code> and make billable model requests.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
