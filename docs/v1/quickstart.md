@@ -122,7 +122,7 @@ The next command makes a billable request. By default, the SDK sends prompts and
 python tutor.py
 ```
 
-Expect an answer such as “The Western Roman Empire fell in 476 CE.” Try changing the question and running the script again.
+Expect an answer such as "The Western Roman Empire fell in 476 CE." Try changing the question and running the script again. If you don't get an answer, [check your setup and handle a failed turn](runtime.md#when-a-turn-fails).
 
 Next, [add an order lookup tool](tools.md) or [compare the tutor with v0](migration.md).
 

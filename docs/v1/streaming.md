@@ -33,6 +33,8 @@ asyncio.run(main())
 
 Run `python stream.py`. The response appears as text updates arrive. The token count follows if the provider reports complete usage.
 
+The loop ignores other events. If you handle `RunRetrying`, keep reading the same stream. The runtime is already retrying. Wait for the result or [handle the error](runtime.md#when-a-turn-fails) before starting another turn.
+
 ## Use the completed result
 
 [`TextDelta`](https://openai.github.io/openai-agents-python/v1/ref/codex/events/#openai_agents.codex.events.TextDelta) events can include intermediate assistant text. For the final answer, read [`result.output_text`](https://openai.github.io/openai-agents-python/v1/ref/codex/result/#openai_agents.codex.result.RunResult.output_text). Its value is `None` if the turn produces no final text.

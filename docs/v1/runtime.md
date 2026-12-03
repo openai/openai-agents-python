@@ -76,6 +76,34 @@ With `storage=`, reopen the session by ID and call `session.snapshot()` before s
 
 Try [reopening a session with SQLite](sessions.md#reopen-a-session-with-sqlite) and see [how each storage option handles interruptions](sessions.md#choose-how-to-continue-later).
 
+## When a turn fails
+
+For the quickstart, check that the script can read `OPENAI_MODEL` and `OPENAI_API_KEY` and that your project can use the model. If you set `OPENAI_BASE_URL`, check the endpoint. The offline installation check doesn't test any of these settings.
+
+`ToolError` is a kind of `RunError`, and both are `EngineError` subclasses. Catch the most specific error first. In the [order lookup example](tools.md#add-an-order-lookup), replace the final two lines of `orders.py` with this block.
+
+```python
+from openai_agents.codex import EngineError, RunError, ToolError
+
+try:
+    result = asyncio.run(agent.run("When will order A12 arrive?"))
+except ToolError:
+    raise SystemExit("Tool failed. Check whether the action completed.")
+except RunError:
+    raise SystemExit("Turn failed. Check setup and any completed actions.")
+except EngineError:
+    raise SystemExit("Check the runtime and session setup.")
+
+if result.output_text is None:
+    print("The turn ended without a final answer.")
+else:
+    print(result.output_text)
+```
+
+A tool can finish its work and then fail to return a result. Check your application's records before repeating a call. Keep exception messages and tracebacks out of user-facing output because they can include private tool data.
+
+For sessions and streams, put the `async with` block inside `try`. Errors can occur when opening the session, reading events, or waiting for the final result.
+
 ## Zero Data Retention
 
 By default, the SDK sends prompts and tool results to OpenAI's Responses API. To use Zero Data Retention (ZDR), obtain OpenAI's approval, enable ZDR for your organization or project, and use [eligible endpoints and features](https://developers.openai.com/api/docs/guides/your-data).

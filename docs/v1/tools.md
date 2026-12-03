@@ -29,7 +29,7 @@ result = asyncio.run(agent.run("When will order A12 arrive?"))
 print(result.output_text)
 ```
 
-Run `python orders.py`. The answer should say Friday.
+Run `python orders.py`. The answer should say Friday. If a tool fails, [check whether its action completed](runtime.md#when-a-turn-fails) before retrying.
 
 ## Approve or deny a call
 
