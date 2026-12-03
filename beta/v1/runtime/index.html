@@ -1205,13 +1205,13 @@
 
 
 <h1 id="how-the-codex-runtime-works">How the Codex runtime works</h1>
-<p>The <strong>Codex harness</strong> runs the agent loop inside your Python process. In v1, <code>openai_agents.Runner</code> calls the Rust Codex core to send a request to the model. If the model requests a tool, the harness runs the tool and sends the result back to the model. This repeats until the turn ends.</p>
+<p>The <strong>Codex harness</strong> runs the agent loop inside your Python process. When you call <code>await agent.run(prompt)</code>, the Rust Codex core sends a request to the model. If the model requests a tool, the harness runs the tool and sends the result back to the model. This repeats until the turn ends.</p>
 <h2 id="follow-an-order-lookup-through-one-turn">Follow an order lookup through one turn</h2>
 <p>Suppose a customer asks when their order will arrive. Only your application knows how to look up an order. You can give Codex a Python function that does just that. After the <a href="../quickstart/#3-check-the-installation">installation check</a>, set <code>OPENAI_API_KEY</code> and <code>OPENAI_MODEL</code> as in the <a href="../quickstart/#4-run-the-tutor">quickstart</a>. Save the example as <code>orders.py</code> and run <code>python orders.py</code>. It uses sample order data and makes billable model requests.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents.codex</span><span class="w"> </span><span class="kn">import</span> <span class="n">function_tool</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>
@@ -1227,7 +1227,7 @@
 </span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>        <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use delivery_date to check the order before you answer.&quot;</span><span class="p">,</span>
 </span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>        <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">delivery_date</span><span class="p">],</span>
 </span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="p">)</span>
-</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;When will order A12 arrive?&quot;</span><span class="p">)</span>
+</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">agent</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="s2">&quot;When will order A12 arrive?&quot;</span><span class="p">)</span>
 </span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a>    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">output_text</span><span class="p">)</span>
 </span><span id="__span-0-22"><a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a>
 </span><span id="__span-0-23"><a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a>
@@ -1236,7 +1236,7 @@
 </span></code></pre></div>
 <p>When the model requests the lookup, the turn goes through four steps.</p>
 <ol>
-<li><strong>Python starts the turn.</strong> <code>Runner.run(agent, prompt)</code> passes the prompt, instructions, and tool definition through a Python binding (PyO3) to the Rust Codex engine in the same process. <code>agent.run(prompt)</code> takes the same path.</li>
+<li><strong>Python starts the turn.</strong> <code>agent.run(prompt)</code> passes the prompt, instructions, and tool definition through a Python binding (PyO3) to the Rust Codex engine in the same process.</li>
 <li><strong>Codex calls the model.</strong> The model sees the description and argument schema for <code>delivery_date</code>. It can request a call with <code>order_id="A12"</code>. The function body stays in your application.</li>
 <li><strong>Python runs the tool.</strong> The SDK dispatches the call to <code>delivery_date</code> on your worker. Codex adds the returned value, <code>Friday</code>, to the conversation and sends the next request. A turn can include several tool calls.</li>
 <li><strong>Python receives the result.</strong> When the model finishes, the <a href="../ref/codex/result/">result</a> includes the reply, the items produced during the turn, usage, and a checkpoint. For a live UI, use <code>agent.stream(prompt)</code> to receive <a href="../ref/codex/events/">events</a> as the turn progresses.</li>

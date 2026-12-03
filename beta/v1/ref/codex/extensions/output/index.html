@@ -1224,7 +1224,7 @@
     <div class="doc doc-contents ">
 
         <p>Consume one turn exclusively and return its text only after application acceptance.</p>
-<p>Pass an Agent/Session stream or a Runner/Agent/Session run awaitable.</p>
+<p>Pass a stream or a run awaitable from an Agent or Session.</p>
 <p>Each non-result stream event triggers on_progress without exposing event payloads.</p>
 <p>Progress conveys activity only, never accepted text or completion.</p>
 <p>Stream exhaustion, successful get_final_result(), and closure precede the check.</p>
@@ -1296,7 +1296,7 @@
 </span><span id="__span-0-30"><a id="__codelineno-0-30" name="__codelineno-0-30"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">AcceptedOutput</span><span class="p">:</span>
 </span><span id="__span-0-31"><a id="__codelineno-0-31" name="__codelineno-0-31"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Consume one turn exclusively and return its text only after application acceptance.</span>
 </span><span id="__span-0-32"><a id="__codelineno-0-32" name="__codelineno-0-32"></a>
-</span><span id="__span-0-33"><a id="__codelineno-0-33" name="__codelineno-0-33"></a><span class="sd">    Pass an Agent/Session stream or a Runner/Agent/Session run awaitable.</span>
+</span><span id="__span-0-33"><a id="__codelineno-0-33" name="__codelineno-0-33"></a><span class="sd">    Pass a stream or a run awaitable from an Agent or Session.</span>
 </span><span id="__span-0-34"><a id="__codelineno-0-34" name="__codelineno-0-34"></a>
 </span><span id="__span-0-35"><a id="__codelineno-0-35" name="__codelineno-0-35"></a><span class="sd">    Each non-result stream event triggers on_progress without exposing event payloads.</span>
 </span><span id="__span-0-36"><a id="__codelineno-0-36" name="__codelineno-0-36"></a>

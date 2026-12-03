@@ -386,6 +386,28 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#stream-the-answer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Stream the answer
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#ask-a-follow-up" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ask a follow-up
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1154,6 +1176,28 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#stream-the-answer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Stream the answer
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#ask-a-follow-up" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ask a follow-up
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1197,7 +1241,7 @@
 </span></code></pre></div>
 <h2 id="2-install-v1">2. Install v1</h2>
 <p>If you need v0 and v1 installed side by side, use separate environments. Both versions use the <code>openai-agents</code> distribution name, so installing v1 replaces v0 in that environment.</p>
-<p>Open <a href="https://github.com/openai/openai-agents-python/releases">GitHub Releases</a> and choose a v1 release whose examples import <code>openai_agents</code>. Earlier v1 releases use the old <code>agents</code> imports and cannot run this guide. If no compatible release exists, Linux x86-64 users can <a href="#build-from-source">build from source</a>, while other platforms need a matching release wheel.</p>
+<p>Open the latest v1 release on <a href="https://github.com/openai/openai-agents-python/releases">GitHub Releases</a>. Linux x86-64 users can also <a href="#build-from-source">build from source</a>.</p>
 <p>Use the wheel for the system running Python.</p>
 <table>
 <thead>
@@ -1243,7 +1287,7 @@
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>
-</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>
 </span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>
 </span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
@@ -1251,7 +1295,7 @@
 </span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>        <span class="n">model</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">[</span><span class="s2">&quot;OPENAI_MODEL&quot;</span><span class="p">],</span>
 </span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>        <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;You answer history questions clearly and concisely.&quot;</span><span class="p">,</span>
 </span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>    <span class="p">)</span>
-</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">tutor</span><span class="p">,</span> <span class="s2">&quot;When did the Roman Empire fall?&quot;</span><span class="p">)</span>
+</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">tutor</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="s2">&quot;When did the Roman Empire fall?&quot;</span><span class="p">)</span>
 </span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a>    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">output_text</span><span class="p">)</span>
 </span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a>
 </span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a>
@@ -1259,7 +1303,23 @@
 </span><span id="__span-4-17"><a id="__codelineno-4-17" name="__codelineno-4-17" href="#__codelineno-4-17"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 <p>Run <code>python tutor.py</code>. The tutor makes a billable model request and prints its answer. Codex runs the loop locally and calls the model over the network. This example grants no shell or file tools.</p>
-<p>Next, <a href="../runtime/">give the agent a Python tool</a> or <a href="../migration/">compare the same call in v0 and v1</a>.</p>
+<h2 id="stream-the-answer">Stream the answer</h2>
+<p>To print text as it arrives, add <code>from openai_agents.codex import TextDelta</code> to the imports in <code>tutor.py</code>. Replace the <code>tutor.run(...)</code> assignment and the <code>print(...)</code> line in <code>main()</code> with this block.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>    <span class="k">async</span> <span class="k">with</span> <span class="n">tutor</span><span class="o">.</span><span class="n">stream</span><span class="p">(</span><span class="s2">&quot;When did the Roman Empire fall?&quot;</span><span class="p">)</span> <span class="k">as</span> <span class="n">events</span><span class="p">:</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>        <span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">events</span><span class="p">:</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">event</span><span class="p">,</span> <span class="n">TextDelta</span><span class="p">):</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>                <span class="nb">print</span><span class="p">(</span><span class="n">event</span><span class="o">.</span><span class="n">delta</span><span class="p">,</span> <span class="n">end</span><span class="o">=</span><span class="s2">&quot;&quot;</span><span class="p">,</span> <span class="n">flush</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>    <span class="nb">print</span><span class="p">()</span>
+</span></code></pre></div>
+<h2 id="ask-a-follow-up">Ask a follow-up</h2>
+<p>To give the tutor access to the first question and its answer during the second turn, keep a session open. Replace the two lines after the tutor definition in the original <code>main()</code> with this block.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>    <span class="k">async</span> <span class="k">with</span> <span class="n">tutor</span><span class="o">.</span><span class="n">session</span><span class="p">()</span> <span class="k">as</span> <span class="n">session</span><span class="p">:</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>        <span class="n">first</span> <span class="o">=</span> <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="s2">&quot;When did the Western Roman Empire fall?&quot;</span><span class="p">)</span>
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>        <span class="nb">print</span><span class="p">(</span><span class="n">first</span><span class="o">.</span><span class="n">output_text</span><span class="p">)</span>
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>        <span class="n">second</span> <span class="o">=</span> <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="s2">&quot;Who was emperor at the time?&quot;</span><span class="p">)</span>
+</span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>        <span class="nb">print</span><span class="p">(</span><span class="n">second</span><span class="o">.</span><span class="n">output_text</span><span class="p">)</span>
+</span></code></pre></div>
+<p>Next, <a href="../runtime/">give the agent a Python tool</a>, <a href="../runtime/#what-survives-the-turn">save a conversation</a>, or <a href="../migration/">compare the same call in v0 and v1</a>.</p>
 
 
 

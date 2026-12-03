@@ -1129,7 +1129,7 @@
 <h1 id="compare-v0-and-v1">Compare v0 and v1</h1>
 <p>Both versions use the <code>openai-agents</code> distribution name. The <strong>import selects the runtime</strong>. A v0 release provides the Python agent loop, or harness, under <code>agents</code>. In v1, <code>openai_agents</code> runs the embedded Codex core. <strong>Classic</strong>, under <code>openai_agents.classic</code>, packages the v0 Python loop as a supported transition path. Classic is planned for removal in a future release. There is no <code>agents</code> alias in v1. <a href="../quickstart/">Install v1 in a separate environment</a> to try the same request with both versions.</p>
 <h2 id="the-same-tutor-side-by-side">The same tutor, side by side</h2>
-<p>Both examples use <code>Runner.run</code>. The import changes which code runs when you call it. Set <code>OPENAI_API_KEY</code> and <code>OPENAI_MODEL</code> in each environment as described in the <a href="../quickstart/#4-run-the-tutor">quickstart</a>.</p>
+<p>In v1, import <code>Agent</code> from <code>openai_agents</code> and call <code>await tutor.run(q)</code>. Set <code>OPENAI_API_KEY</code> and <code>OPENAI_MODEL</code> in each environment as described in the <a href="../quickstart/#4-run-the-tutor">quickstart</a>.</p>
 <div class="grid">
 <div class="language-python highlight"><span class="filename">v0 · Python</span><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
@@ -1140,12 +1140,12 @@
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
 </span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">model</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">[</span><span class="s2">&quot;OPENAI_MODEL&quot;</span><span class="p">]</span>
 </span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">tutor</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>        <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Tutor&quot;</span><span class="p">,</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>        <span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">,</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="hll">        <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Tutor&quot;</span><span class="p">,</span>
+</span></span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>        <span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">,</span>
 </span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="p">)</span>
 </span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">q</span> <span class="o">=</span> <span class="s2">&quot;Why was Rome built on hills?&quot;</span>
-</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">tutor</span><span class="p">,</span> <span class="n">q</span><span class="p">)</span>
-</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="hll">    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="hll">    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">tutor</span><span class="p">,</span> <span class="n">q</span><span class="p">)</span>
+</span></span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="hll">    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>
 </span></span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>
 </span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>
 </span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
@@ -1153,21 +1153,18 @@
 <div class="language-python highlight"><span class="filename">v1 · Codex</span><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
-</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="hll"><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="hll"><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span></span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>
 </span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>
 </span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
 </span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>    <span class="n">model</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">[</span><span class="s2">&quot;OPENAI_MODEL&quot;</span><span class="p">]</span>
-</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>    <span class="n">tutor</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>        <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Tutor&quot;</span><span class="p">,</span>
-</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>        <span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">,</span>
-</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>    <span class="p">)</span>
-</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>    <span class="n">q</span> <span class="o">=</span> <span class="s2">&quot;Why was Rome built on hills?&quot;</span>
-</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">tutor</span><span class="p">,</span> <span class="n">q</span><span class="p">)</span>
-</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="hll">    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">output_text</span><span class="p">)</span>
-</span></span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>
-</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a>
-</span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="hll">    <span class="n">tutor</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">)</span>
+</span></span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>    <span class="n">q</span> <span class="o">=</span> <span class="s2">&quot;Why was Rome built on hills?&quot;</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="hll">    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">tutor</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">q</span><span class="p">)</span>
+</span></span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="hll">    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">output_text</span><span class="p">)</span>
+</span></span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 </div>
 <p>Save either example as <code>tutor.py</code> and run <code>python tutor.py</code> in its environment. Each makes a billable request. To run the <strong>v0</strong> example with the v1 wheel, change its import to <code>from openai_agents.classic import Agent, Runner</code>.</p>
@@ -1184,22 +1181,22 @@
 <tr>
 <td>Define an agent</td>
 <td><code>Agent(name=...)</code> requires a name and can use a default model.</td>
-<td><a href="../ref/codex/agent/"><code>Agent(model=...)</code></a> requires a model ID. The name is optional. Instructions extend the Codex base instructions.</td>
+<td>Pass a model ID to <a href="../ref/codex/agent/"><code>Agent(model=...)</code></a> and omit the deprecated <code>name</code> argument. Codex appends <code>instructions</code> to its base instructions.</td>
 </tr>
 <tr>
 <td>Run a turn</td>
 <td><code>await Runner.run(agent, prompt)</code></td>
-<td>The same call, or <code>await agent.run(prompt)</code>.</td>
+<td>Call <code>await agent.run(prompt)</code> and drop the <code>Runner</code> import. The Codex <code>Runner</code> is deprecated.</td>
 </tr>
 <tr>
 <td>Read the answer</td>
 <td><code>result.final_output</code> can be text or a typed value.</td>
-<td><code>result.output_text</code> is text or <code>None</code>. <code>result.final_output</code> returns the same value.</td>
+<td><code>result.output_text</code> is text or <code>None</code>.</td>
 </tr>
 <tr>
 <td>Register a function</td>
-<td>Use a Python-loop tool, such as <code>agents.function_tool</code>.</td>
-<td>Use <a href="../ref/codex/tool/"><code>openai_agents.codex.function_tool</code></a>. Register the function with the Codex agent.</td>
+<td>Decorate the function with <code>agents.decorators.tool</code> or <code>agents.function_tool</code>.</td>
+<td>Decorate it with <a href="../ref/codex/tool/"><code>openai_agents.codex.function_tool</code></a> and pass it in <code>Agent(tools=[...])</code>.</td>
 </tr>
 <tr>
 <td>Stream a turn</td>
@@ -1242,7 +1239,7 @@
 </tbody>
 </table>
 <p>Keep Classic tools with Classic and Realtime agents. If a workflow depends on Python model adapters, handoffs, guardrails, typed outputs, or tracing, you can keep it on Classic while you decide what to port. Classic also retains the experimental <code>codex_tool</code> that lets the Python runner delegate a task to the Codex CLI. With the v1 root import, Codex runs the whole conversation.</p>
-<p>Changing imports doesn't convert tools or saved state. Keep existing sessions with their original loop and give new Codex conversations a separate store. See the <a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/MIGRATION.md#update-existing-imports">v1 migration guide</a> for optional dependencies and more import mappings, or <a href="../runtime/">follow a Codex tool call</a>.</p>
+<p>Changing imports doesn't convert tools or saved state. Keep existing sessions with their original loop and give new Codex conversations a separate store. See the <a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/MIGRATION.md#update-existing-imports">v1 migration guide</a> for Realtime session startup, optional dependencies, and more import mappings, or <a href="../runtime/">follow a Codex tool call</a>.</p>
 
 
 
