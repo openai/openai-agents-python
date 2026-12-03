@@ -580,14 +580,17 @@ def _prepare_session(
         policy = "on-request" if agent.guardian or agent.approval_handler is not None else "never"
     if policy not in ("never", "on-request", "untrusted"):
         raise ValueError(f"Unknown approval policy {policy!r}")
+    if agent.instructions_mode not in ("custom", "codex"):
+        raise ValueError("instructions_mode must be 'custom' or 'codex'")
+    append = agent.instructions_mode == "codex"
     params: dict[str, Any] = {
         "approval_policy": policy,
         "hooks": _hook_config(agent.hooks),
         "guardian": agent.guardian,
         "subagents": agent.subagents,
         "model": agent.model,
-        "base_instructions": agent.base_instructions,
-        "instructions": agent.instructions,
+        "base_instructions": None if append else agent.instructions,
+        "instructions": (agent.instructions or None) if append else None,
         "reasoning_effort": agent.reasoning.effort if agent.reasoning else None,
         "reasoning_summary": agent.reasoning.summary if agent.reasoning else None,
         "dynamic_tools": [
