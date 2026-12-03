@@ -38,8 +38,8 @@ The loop ignores other events. If you handle `RunRetrying`, keep reading the sam
 
 ## Use the completed result
 
-[`TextDelta`](https://openai.github.io/openai-agents-python/v1/ref/codex/events/#openai_agents.codex.events.TextDelta) events can include intermediate assistant text. For the final answer, read [`result.output_text`](https://openai.github.io/openai-agents-python/v1/ref/codex/result/#openai_agents.codex.result.RunResult.output_text). Its value is `None` if the turn produces no final text.
+[`TextDelta`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/events/#openai_agents.codex.events.TextDelta) events can include intermediate assistant text. For the final answer, read [`result.output_text`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/result/#openai_agents.codex.result.RunResult.output_text). Its value is `None` if the turn produces no final text.
 
-[`get_final_result()`](https://openai.github.io/openai-agents-python/v1/ref/codex/stream/#openai_agents.codex.stream.TurnStream.get_final_result) consumes any remaining events. If you leave the `async with` block early, the context manager closes the stream.
+[`get_final_result()`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/stream/#openai_agents.codex.stream.TurnStream.get_final_result) consumes any remaining events. If you leave the `async with` block early, the context manager closes the stream.
 
 If your application needs structured output, omit the `async for` loop. Wait for the result and [validate the final answer](results.md) before displaying it.

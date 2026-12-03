@@ -11,7 +11,7 @@ In **v1 alpha**, [Codex](https://github.com/openai/codex) runs the agent loop in
 
 - [Run your first agent](docs/v1/quickstart.md) with the [alpha.3 release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3).
 - [Migrate from v0](MIGRATION.md) to keep the Python loop or switch to Codex.
-- Browse the [v1 guides and API reference](https://openai.github.io/openai-agents-python/v1/).
+- Browse the [v1 guides and API reference](https://openai.github.io/openai-agents-python/beta/v1/).
 
 <a id="hello-world-example"></a>
 <a id="example"></a>

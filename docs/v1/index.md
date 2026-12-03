@@ -49,7 +49,7 @@ Run `python tutor.py`. The answer should identify 476 CE.
 - [Validate a JSON answer](results.md) before using it in Python.
 - [Choose an execution environment](runtime.md#where-code-runs) for commands and file access.
 
-These guides use [v1.0.0-alpha.3](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3). The [API reference](https://openai.github.io/openai-agents-python/v1/ref/codex/) follows the `v1-alpha` development branch.
+These guides use [v1.0.0-alpha.3](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3). The [API reference](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/) follows the `v1-alpha` development branch.
 
 With a development build, you can also [call a specialist agent as a tool](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md#trace-a-reviewed-result-offline) or [choose which MCP tools to expose](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/tool_access.md#expose-selected-mcp-tools).
 

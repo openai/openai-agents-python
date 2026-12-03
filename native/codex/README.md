@@ -360,7 +360,7 @@ By default, the SDK sends prompts and tool results to OpenAI's Responses API, ev
 
 In either case, check what your tools and application save, including checkpoints, logs, and traces.
 
-For Classic runs, set `OPENAI_AGENTS_DISABLE_TRACING=1` before application startup and keep [Python tracing](https://openai.github.io/openai-agents-python/tracing/) disabled in your code. Configure Codex telemetry separately, including any OpenTelemetry exporters in your application.
+For Classic runs, set `OPENAI_AGENTS_DISABLE_TRACING=1` before application startup and keep [Python tracing](https://openai.github.io/openai-agents-python/beta/tracing/) disabled in your code. Configure Codex telemetry separately, including any OpenTelemetry exporters in your application.
 
 ## Build from source
 

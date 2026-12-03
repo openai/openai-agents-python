@@ -76,6 +76,6 @@ Keep `tutor.db`, its `tutor.db.locks/` directory, and checkpoints private. A che
 
 See [what survives an interruption or crash](runtime.md#what-survives-the-turn). Confirm what each tool did before retrying.
 
-See the API reference for [session methods](https://openai.github.io/openai-agents-python/v1/ref/codex/session/#openai_agents.codex.session.Session) and [options for opening a session](https://openai.github.io/openai-agents-python/v1/ref/codex/agent/#openai_agents.codex.agent.Agent.session).
+See the API reference for [session methods](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/session/#openai_agents.codex.session.Session) and [options for opening a session](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/agent/#openai_agents.codex.agent.Agent.session).
 
 Next, [stream an answer](streaming.md) to display text as it arrives.

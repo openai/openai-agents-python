@@ -21,7 +21,7 @@ Keep workflows on Classic when they need Python model adapters, handoffs, guardr
 
 During v1.x, Classic support focuses on major bugs and security fixes. Classic is planned for removal in a future release.
 
-Continue using the [v0 guides](https://openai.github.io/openai-agents-python/v0.html) with the updated imports. The [repository migration guide](https://github.com/openai/openai-agents-python/blob/v1-alpha/MIGRATION.md#update-existing-imports) lists additional mappings and optional dependencies.
+Continue using the [v0 guides](https://openai.github.io/openai-agents-python/beta/v0.html) with the updated imports. The [repository migration guide](https://github.com/openai/openai-agents-python/blob/v1-alpha/MIGRATION.md#update-existing-imports) lists additional mappings and optional dependencies.
 
 <a id="the-same-tutor-side-by-side"></a>
 

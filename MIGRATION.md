@@ -108,4 +108,4 @@ For JavaScript projects, see the [Vercel AI SDK adapter](https://openai.github.i
 2. Route new conversations to the updated workflow. Continue existing conversations on their original SDK version and loop until you verify state compatibility. Record the SDK version and loop with each session ID.
 3. For a Codex port, keep both stores until their conversations finish. To roll back, route new conversations to the original workflow and finish open Codex conversations on Codex.
 
-Use the [v0 SDK documentation](https://openai.github.io/openai-agents-python/v0.html) for Classic concepts, with the import mappings above.
+Use the [v0 SDK documentation](https://openai.github.io/openai-agents-python/beta/v0.html) for Classic concepts, with the import mappings above.

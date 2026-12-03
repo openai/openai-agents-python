@@ -147,18 +147,21 @@ def test_v1_guide_links_stay_in_the_preview(tmp_path: Path) -> None:
     build_site(site, "stable", [""])
     build_site(alpha, "alpha", ["", "streaming", "ref/codex/events"])
     guide = alpha / "streaming/index.html"
-    published = "https://openai.github.io/openai-agents-python/"
+    production = "https://openai.github.io/openai-agents-python/"
+    published = production + "beta/"
     event = "v1/ref/codex/events/#openai_agents.codex.events.TextDelta"
     with guide.open("a", encoding="utf-8") as page:
         page.write(
             f'<a href="{published}{event}">TextDelta</a>'
             f'<a href="{published}v0.html">v0 guides</a>'
+            f'<a href="{production}">Production docs</a>'
             '<a href="https://github.com/openai/openai-agents-python/">GitHub</a>'
         )
     subprocess.run([sys.executable, str(SCRIPT), str(site), str(alpha)], check=True, timeout=30)
     html = (site / "v1/streaming/index.html").read_text(encoding="utf-8")
     assert f'href="../../{event}"' in html
     assert 'href="../../v0.html"' in html
+    assert f'href="{production}"' in html
     assert 'href="https://github.com/openai/openai-agents-python/"' in html
 
 
