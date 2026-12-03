@@ -4,6 +4,7 @@ mod children;
 mod events;
 mod graph;
 mod harness;
+mod mcp;
 mod state;
 
 use std::path::PathBuf;
@@ -112,6 +113,7 @@ impl Engine {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Engine>()?;
+    module.add_function(wrap_pyfunction!(mcp::open_mcp_stdio, module)?)?;
     module.add(
         "codex_version",
         codex_models_manager::client_version_to_whole(),
