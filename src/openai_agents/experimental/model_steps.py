@@ -496,7 +496,7 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
     return {
         "model": agent.model,
         "instructions": agent.instructions,
-        "base_instructions": agent.base_instructions,
+        "instructions_mode": agent.instructions_mode,
         "effort": agent.reasoning.effort if agent.reasoning else None,
         "summary": agent.reasoning.summary if agent.reasoning else None,
         "tools": tools,
@@ -508,7 +508,7 @@ def _params(settings: _Payload) -> _Payload:
     if set(settings) != {
         "model",
         "instructions",
-        "base_instructions",
+        "instructions_mode",
         "effort",
         "summary",
         "tools",
@@ -516,13 +516,13 @@ def _params(settings: _Payload) -> _Payload:
         raise ValueError("Unexpected agent settings")
     if not isinstance(settings["model"], str) or not settings["model"].strip():
         raise ValueError("Expected a model ID")
-    for key in ("instructions", "base_instructions", "effort", "summary"):
+    for key in ("instructions", "effort", "summary"):
         if settings[key] is not None and not isinstance(settings[key], str):
             raise ValueError("Invalid Codex agent settings")
     agent = Agent(
         model=settings["model"],
         instructions=settings["instructions"],
-        base_instructions=settings["base_instructions"],
+        instructions_mode=settings["instructions_mode"],
         reasoning=Reasoning(effort=settings["effort"], summary=settings["summary"]),
         subagents=False,
     )

@@ -266,7 +266,7 @@ async fn open_inner(
     let step_tools = step.as_ref().map(|s| s.tools);
     let initial_history = match params.state {
         Some(state) => state
-            .restore(&store, &graph, &config)
+            .restore(&store, &graph, &config, &params.dynamic_tools)
             .await
             .map_err(|e| RunFailure::new("invalid_state", format!("{e:#}")))?,
         None => InitialHistory::New,
@@ -381,10 +381,21 @@ async fn open_inner(
         .models_manager_for_config(&config)
         .get_model_info(&params.model, &config.to_models_manager_config())
         .await;
-    let custom = params.base_instructions.is_some() || params.instructions.is_some();
+    let bundled = params.base_instructions.is_none()
+        && config.base_instructions.is_none()
+        && config.model_catalog.is_none()
+        && config.model_provider.model_catalog_url.is_none();
+    let mut custom = params.base_instructions.is_some() || params.instructions.is_some();
     let mut prompt = params
         .base_instructions
         .unwrap_or_else(|| codex_prompts::render_model_instructions(&model_info));
+    if bundled && let Some(end) = prompt.find(". ") {
+        prompt.replace_range(..end, "You are an AI agent");
+        if !config.update_plan_enabled {
+            prompt = codex_prompts::without_update_plan_instructions(&prompt);
+        }
+        custom = true; // Keep the opening when Codex renders later turns.
+    }
     if let Some(instructions) = params.instructions {
         if !prompt.is_empty() {
             prompt.push_str("\n\n");
@@ -425,7 +436,8 @@ async fn open_inner(
                 tool_policy.clone(),
             )
             .await?;
-            crate::state::restore_step(history, &store, &options.config).await?
+            crate::state::restore_step(history, &store, &options.config, &options.dynamic_tools)
+                .await?
         }
         None => initial_history,
     };
