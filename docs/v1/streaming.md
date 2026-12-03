@@ -1,4 +1,4 @@
-# Stream an answer
+# Display streaming text
 
 A stream delivers events while the agent runs, including text updates and other activity.
 
@@ -16,7 +16,8 @@ from openai_agents.codex import TextDelta
 
 async def main():
     tutor = Agent(model=os.environ["OPENAI_MODEL"])
-    async with tutor.stream("When did the Western Roman Empire fall?") as stream:
+    question = "When did the Western Roman Empire fall?"
+    async with tutor.stream(question) as stream:
         async for event in stream:
             if isinstance(event, TextDelta):
                 print(event.delta, end="", flush=True)
@@ -41,4 +42,4 @@ The loop ignores other events. If you handle `RunRetrying`, keep reading the sam
 
 [`get_final_result()`](https://openai.github.io/openai-agents-python/v1/ref/codex/stream/#openai_agents.codex.stream.TurnStream.get_final_result) consumes any remaining events. If you leave the `async with` block early, the context manager closes the stream.
 
-Next, [choose where to run commands and edit files](runtime.md#where-code-runs).
+If your application needs structured output, omit the `async for` loop. Wait for the result and [validate the final answer](results.md) before displaying it.

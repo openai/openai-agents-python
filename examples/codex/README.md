@@ -25,7 +25,7 @@ To also check the native runtime, run `python -I -m openai_agents.codex`. Expect
 
 ## Run a sandbox example
 
-These four scripts work with the alpha.3 wheel. Set `OPENAI_API_KEY` and `OPENAI_MODEL` as in the [quickstart](../../docs/v1/quickstart.md#4-run-the-tutor). Each script makes billable model requests and checks its result.
+These four scripts work with the alpha.3 wheel. Set `OPENAI_API_KEY` and `OPENAI_MODEL` as in the [quickstart](../../docs/v1/quickstart.md#4-set-your-api-key-and-model). Each script makes billable model requests and checks its result.
 
 The local, direct, and resume examples use the Codex CLI that pip installs with the wheel. On Linux they also need user namespaces. The shipping examples need `python3` inside the sandbox.
 

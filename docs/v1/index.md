@@ -29,7 +29,8 @@ import os
 from openai_agents import Agent
 
 agent = Agent(model=os.environ["OPENAI_MODEL"])
-result = asyncio.run(agent.run("When did the Western Roman Empire fall?"))
+question = "When did the Western Roman Empire fall?"
+result = asyncio.run(agent.run(question))
 print(result.output_text)
 ```
 
@@ -45,6 +46,7 @@ Run `python tutor.py`. The answer should identify 476 CE.
 - [Add a Python tool](tools.md) to look up orders and approve individual calls.
 - [Keep a session open](sessions.md) for follow-up questions or save it for later.
 - [Stream an answer](streaming.md) to display text as it arrives.
+- [Validate a JSON answer](results.md) before using it in Python.
 - [Choose an execution environment](runtime.md#where-code-runs) for commands and file access.
 
 These guides use [v1.0.0-alpha.3](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3). The [API reference](https://openai.github.io/openai-agents-python/v1/ref/codex/) follows the `v1-alpha` development branch.

@@ -54,7 +54,7 @@ The command loads the native extension and prints the linked Codex version. It n
 
 ## Run your first turn
 
-[Set your API key and model](../../docs/v1/quickstart.md#4-run-the-tutor) and save this script as `first_turn.py`.
+[Set your API key and model](../../docs/v1/quickstart.md#4-set-your-api-key-and-model) and save this script as `first_turn.py`.
 
 Running `python first_turn.py` sends a billable model request. Shell and file tools are disabled by default.
 
@@ -294,7 +294,7 @@ For an unattended worker, return `False` for requests the application cannot app
 
 Stream events report command activity. They don't grant permission to run a command. This alpha.3 example prints IDs, status, and exit codes. It omits the command and its output.
 
-After [setting your API key and model](../../docs/v1/quickstart.md#4-run-the-tutor), save this as `observe.py`. Put a disposable project with tests in `./repo-copy`. The agent can modify that directory and may be able to read outside it. Review [local workspace permissions](../../docs/v1/runtime.md#where-code-runs) before running the script.
+After [setting your API key and model](../../docs/v1/quickstart.md#4-set-your-api-key-and-model), save this as `observe.py`. Put a disposable project with tests in `./repo-copy`. The agent can modify that directory and may be able to read outside it. Review [local workspace permissions](../../docs/v1/runtime.md#where-code-runs) before running the script.
 
 ```python
 import asyncio

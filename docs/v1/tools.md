@@ -1,4 +1,4 @@
-# Add a Python tool
+# Python tools and approvals
 
 A tool lets the model request data or actions from your application. The SDK runs the Python function on your worker.
 
@@ -22,7 +22,7 @@ def delivery_date(order_id: str) -> str:
 
 agent = Agent(
     model=os.environ["OPENAI_MODEL"],
-    instructions="Use delivery_date to check the order before you answer.",
+    instructions="Check the order with delivery_date first.",
     tools=[delivery_date],
 )
 result = asyncio.run(agent.run("When will order A12 arrive?"))
@@ -59,7 +59,7 @@ def approve(request: ApprovalRequest) -> bool:
 
 agent = Agent(
     model=os.environ["OPENAI_MODEL"],
-    instructions="Use delivery_date to check the order before you answer.",
+    instructions="Check the order with delivery_date first.",
     tools=[delivery_date],
     approval_handler=approve,
 )

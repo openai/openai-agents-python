@@ -37,7 +37,7 @@ def delivery_date(order_id: str) -> str:
 
 agent = Agent(
     model=os.environ["OPENAI_MODEL"],
-    instructions="Use delivery_date to check the order before you answer.",
+    instructions="Check the order with delivery_date first.",
     tools=[delivery_date],
 )
 result = asyncio.run(agent.run("When will order A12 arrive?"))
@@ -53,6 +53,7 @@ Run `python orders.py`. The answer should say Friday. In a real application, che
 
 - [Approve or deny a tool call](docs/v1/tools.md#approve-or-deny-a-call).
 - [Continue a conversation](docs/v1/sessions.md) or [stream an answer](docs/v1/streaming.md).
+- [Validate a JSON answer](docs/v1/results.md) before using it in Python.
 - [Choose where commands run](docs/v1/runtime.md#where-code-runs) or explore the [sandbox examples](examples/codex/README.md).
 
 With a [development build](native/codex/README.md#build-from-source), you can also [call a specialist agent as a tool](examples/codex/README.md#trace-a-reviewed-result-offline) or [choose which MCP tools to expose](examples/codex/tool_access.md#expose-selected-mcp-tools).

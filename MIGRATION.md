@@ -84,7 +84,7 @@ Read the answer from `result.output_text`. Its value is `None` if the turn produ
 
 - **Python tools** · Keep Classic tools with Classic and Realtime agents. For Codex, register functions with `openai_agents.codex.function_tool` and pass them to `Agent(tools=[...])`. Bind application context in the function if it used Classic run context. Check arguments, results, and side effects. See [configure Codex tools](docs/v1/tools.md).
 - **Shell and files** · [Choose a workspace or sandbox](native/codex/README.md#choose-where-to-run-commands) and test approval and denial. Python tools run on the worker even without workspace access.
-- **Typed output** · Keep Classic structured output where required. Validate Codex `output_text` in application code before using it.
+- **Typed output** · Keep `output_type` on Classic. For Codex, [validate the completed answer in Python](docs/v1/results.md).
 - **Guardrails and handoffs** · Retain Classic when the workflow needs its validation or routing. Before porting, check when validation runs and which agent owns the next turn.
 
 ### Streaming and saved state

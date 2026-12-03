@@ -76,7 +76,9 @@ python -I -m openai_agents.codex
 
 Expect `0.172.0`, the version of the embedded Codex runtime. If the check fails, run `python -m pip show openai-agents`. Confirm that the active environment contains SDK version `1.0.0a3`.
 
-## 4. Run the tutor
+<a id="4-run-the-tutor"></a>
+
+## 4. Set your API key and model
 
 Set the model and your [OpenAI API key](https://platform.openai.com/api-keys). Paste the key at the prompt so it stays out of your shell history.
 
@@ -93,10 +95,12 @@ printf 'OpenAI API key: ' && read -rs OPENAI_API_KEY && echo
 ```powershell
 $env:OPENAI_MODEL = "gpt-5.4"
 $key = Read-Host "OpenAI API key" -AsSecureString
-$env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new("", $key).Password
+$env:OPENAI_API_KEY = [Net.NetworkCredential]::new("", $key).Password
 ```
 
 The example uses `gpt-5.4`. If your project lacks access, change `OPENAI_MODEL` to another [model](https://developers.openai.com/api/docs/models) that your project can use with Codex.
+
+## 5. Run the tutor
 
 Save this as `tutor.py`. The tutor needs no access to your shell or files.
 
@@ -110,7 +114,8 @@ agent = Agent(
     model=os.environ["OPENAI_MODEL"],
     instructions="Answer history questions clearly and concisely.",
 )
-result = asyncio.run(agent.run("When did the Western Roman Empire fall?"))
+question = "When did the Western Roman Empire fall?"
+result = asyncio.run(agent.run(question))
 print(result.output_text)
 ```
 

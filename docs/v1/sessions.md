@@ -1,4 +1,4 @@
-# Continue a conversation
+# Open and resume sessions
 
 A session keeps conversation history available across turns.
 

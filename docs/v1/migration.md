@@ -38,7 +38,8 @@ import os
 from agents import Agent, Runner
 
 tutor = Agent(name="Tutor", model=os.environ["OPENAI_MODEL"])
-result = asyncio.run(Runner.run(tutor, "When did the Western Roman Empire fall?"))
+question = "When did the Western Roman Empire fall?"
+result = asyncio.run(Runner.run(tutor, question))
 print(result.final_output)
 ```
 
@@ -51,7 +52,8 @@ import os
 from openai_agents import Agent
 
 tutor = Agent(model=os.environ["OPENAI_MODEL"])
-result = asyncio.run(tutor.run("When did the Western Roman Empire fall?"))
+question = "When did the Western Roman Empire fall?"
+result = asyncio.run(tutor.run(question))
 print(result.output_text)
 ```
 
@@ -65,7 +67,7 @@ Work through one workflow at a time.
 
 1. **Set the model.** v0 requires a name and offers a default model. Codex requires a model ID. The name is optional. Your instructions extend the Codex base instructions.
 2. **Run a turn.** Use `await agent.run(prompt)`. In alpha.3, you can also import `Runner` from `openai_agents` and call `await Runner.run(agent, prompt)`.
-3. **Check the output.** In Codex, `output_text` and `final_output` both return text or `None`. If your v0 workflow returns a typed value, validate the text before using it.
+3. **Check the output.** In Codex, `output_text` and `final_output` both return text or `None`. For a typed value, [validate a JSON answer](results.md) or keep `output_type` on Classic.
 4. **Register tools.** Import `function_tool` from `openai_agents.codex`. Follow the [tool and approval example](tools.md) to register functions and check calls.
 5. **Update streaming.** Replace `Runner.run_streamed()` and `stream_events()` with `agent.stream()`. Handle [Codex events](streaming.md) and await `get_final_result()`.
 6. **Start a new conversation.** v0 can pass a session to `Runner.run()` or reuse `to_input_list()`. In Codex, [open a session, pass a checkpoint, or resume by ID](sessions.md).

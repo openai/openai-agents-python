@@ -34,7 +34,9 @@ extra_css:
 repo_name: GitHub
 repo_url: https://github.com/openai/openai-agents-python/tree/v1-alpha
 plugins:
-  - search
+  - search:
+      # Match both parts of a Python name such as Agent.run.
+      separator: '[\s.-]+'
   - mkdocstrings:
       handlers:
         python:
@@ -64,6 +66,7 @@ nav:
       - Tools and approvals: tools.md
       - Sessions: sessions.md
       - Streaming: streaming.md
+      - Structured output: results.md
       - Runtime and permissions: runtime.md
       - Migrate from v0: migration.md
   - API reference:

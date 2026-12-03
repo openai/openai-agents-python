@@ -43,8 +43,8 @@ from openai_agents.codex import LocalEnvironment
 async def main():
     agent = Agent(model=os.environ["OPENAI_MODEL"])
     result = await agent.run(
-        "Investigate the failing test, fix the cause, and rerun the test.",
-        environment=LocalEnvironment(workspace_directory="./repo-copy"),
+        "Investigate the failing test, fix its cause, and rerun it.",
+        environment=LocalEnvironment(workspace_directory="repo-copy"),
     )
     print(result.output_text)
 
@@ -88,9 +88,9 @@ from openai_agents.codex import EngineError, RunError, ToolError
 try:
     result = asyncio.run(agent.run("When will order A12 arrive?"))
 except ToolError:
-    raise SystemExit("Tool failed. Check whether the action completed.")
+    raise SystemExit("Tool failed. Check if the action completed.")
 except RunError:
-    raise SystemExit("Turn failed. Check setup and any completed actions.")
+    raise SystemExit("Turn failed. Check setup and prior actions.")
 except EngineError:
     raise SystemExit("Check the runtime and session setup.")
 
