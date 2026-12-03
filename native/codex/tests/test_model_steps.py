@@ -116,6 +116,8 @@ def test_unsupported_options_fail_before_dispatch():
             asyncio.run(Runner.run(agent, "hi", workspace="."))
         with pytest.raises(RunError, match="policy"):
             asyncio.run(Runner.run(replace(agent, guardian=True), "hi"))
+        with pytest.raises(RunError, match="instructions_mode"):
+            asyncio.run(replace(agent, instructions_mode="unknown").run("hi"))
         with pytest.raises(RunError, match="duplicate"):
             asyncio.run(Runner.run(replace(agent, tools=[tool, tool]), "hi"))
         with pytest.raises(RunError, match="without policies"):
@@ -591,15 +593,27 @@ def test_restore_preserves_tool_payloads_and_long_output_limits(mock_model):
     ]
 
 
-@pytest.mark.parametrize("has_tools", [False, True])
-def test_deferred_context_expands_on_session_open_without_inference(mock_model, has_tools):
+@pytest.mark.parametrize(
+    "has_tools,mode,instructions",
+    [
+        (False, "custom", "Historical prompt."),
+        (True, "custom", "Historical prompt."),
+        (True, "codex", "Historical prompt."),
+        (True, "custom", None),
+        (True, "custom", ""),
+        (True, "codex", ""),
+    ],
+)
+def test_deferred_context_expands_on_session_open_without_inference(
+    mock_model, has_tools, mode, instructions
+):
     invoked = []
 
     async def lookup(args):
         invoked.append(args)
         return "green"
 
-    agent = replace(_agent(lookup), base_instructions="Historical prompt.", instructions="More.")
+    agent = replace(_agent(lookup), instructions=instructions, instructions_mode=mode)
     replies = []
 
     async def dispatch(request):
@@ -629,9 +643,10 @@ def test_deferred_context_expands_on_session_open_without_inference(mock_model, 
     second = asyncio.run(materialize())
     assert first.to_json() == second.to_json()
     assert first.thread_id == saved.thread_id and first["version"] == 1
-    assert (
-        first["items"][0]["payload"]["base_instructions"]["text"] == "Historical prompt.\n\nMore."
-    )
+    prompt = first["items"][0]["payload"]["base_instructions"]["text"]
+    for request in mock_model.requests:
+        if prompt:
+            assert request["input"][0]["content"][0]["text"] == prompt
     assert first["items"][1] == saved["items"][0]
     assert first["items"][-len(saved["items"]) + 1 :] == saved["items"][1:]
     assert saved.to_json() == raw and len(mock_model.requests) == calls
@@ -641,6 +656,11 @@ def test_deferred_context_expands_on_session_open_without_inference(mock_model, 
     assert len(mock_model.requests) == calls + 1
     assert invoked == ([{"key": "kiwi"}] if has_tools else [])
 
+    # Compare with an ordinary run so the workflow and session use the same base prompt.
+    mock_model.reply("ordinary")
+    ordinary = asyncio.run(agent.run("Look up the color.", environment=None))
+    assert ordinary.state["items"][0]["payload"]["base_instructions"]["text"] == prompt
+
 
 def test_deferred_state_refuses_drift_and_corruption_before_inference(mock_model):
     agent = Agent(model="test", instructions="Original settings.")
@@ -648,11 +668,13 @@ def test_deferred_state_refuses_drift_and_corruption_before_inference(mock_model
     with use_model_steps(run_model_step):
         result = asyncio.run(Runner.run(agent, "Save the original settings."))
     original = result.state.to_json()
-    for change in ("instructions", "revision", "hash", "policy", "metadata"):
+    for change in ("instructions", "mode", "revision", "hash", "policy", "metadata"):
         current = agent
         saved = ConversationState.from_json(original)
         if change == "instructions":
             current = replace(agent, instructions="Changed settings.")
+        elif change == "mode":
+            current = replace(agent, instructions_mode="codex")
         elif change == "revision":
             saved["codex_revision"] = "unsupported"
         elif change == "hash":

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use codex_agent_graph_store::{AgentGraphStore, ThreadSpawnEdgeStatus};
 use codex_core::config::Config;
-use codex_core_api::{AbsolutePathBuf, CodexThread, EventMsg, ThreadManager};
+use codex_core_api::{AbsolutePathBuf, CodexThread, DynamicToolSpec, EventMsg, ThreadManager};
 use codex_history::{InitialHistory, ResumedHistory, RolloutItem};
 use codex_protocol::AgentPath;
 use codex_protocol::protocol::{
@@ -95,6 +95,7 @@ impl ConversationState {
         store: &InMemoryThreadStore,
         graph: &AgentGraph,
         config: &Config,
+        tools: &[DynamicToolSpec],
     ) -> Result<InitialHistory> {
         ensure!(
             self.version == STATE_VERSION,
@@ -105,7 +106,7 @@ impl ConversationState {
             prepared(&self.history.items) || resumable_turn(&self.history.items).is_some(),
             "state must end at a completed or interrupted turn"
         );
-        let (root, items) = bind_history(&mut self.history, config)?;
+        let (root, items) = bind_history(&mut self.history, config, tools)?;
         ensure!(
             self.children.is_empty() || root.multi_agent_version == Some(MultiAgentVersion::V2),
             "child histories require a V2 root"
@@ -116,7 +117,7 @@ impl ConversationState {
         let mut paths = HashMap::from([(root.id, AgentPath::root())]);
         let mut names = HashSet::new();
         for child in &mut self.children {
-            let (meta, items) = bind_history(child, config)?;
+            let (meta, items) = bind_history(child, config, tools)?;
             let parent = meta
                 .source
                 .parent_thread_id()
@@ -170,8 +171,9 @@ pub(crate) async fn restore_step(
     mut history: StoredThreadHistory,
     store: &InMemoryThreadStore,
     config: &Config,
+    tools: &[DynamicToolSpec],
 ) -> Result<InitialHistory> {
-    let (meta, items) = bind_history(&mut history, config)?;
+    let (meta, items) = bind_history(&mut history, config, tools)?;
     seed(store, meta, items, config).await?;
     Ok(InitialHistory::Resumed(ResumedHistory {
         conversation_id: history.thread_id,
@@ -184,7 +186,16 @@ pub(crate) async fn restore_step(
 fn bind_history<'a>(
     history: &'a mut StoredThreadHistory,
     config: &Config,
+    tools: &[DynamicToolSpec],
 ) -> Result<(&'a SessionMeta, &'a [RolloutItem])> {
+    // A suspended child reopens from its saved catalog. Use the current
+    // declarations so its constraints match the handlers bound on resume.
+    if codex_history::latest_dynamic_tools(&history.items).unwrap_or_default() != tools {
+        history.items.push(RolloutItem::DynamicToolsUpdated {
+            thread_id: history.thread_id,
+            tools: tools.to_vec(),
+        });
+    }
     let Some((RolloutItem::SessionMeta(header), items)) = history.items.split_first_mut() else {
         bail!(
             "missing matching session metadata for thread {}",

@@ -17,9 +17,7 @@ from openai_agents.codex import (
 from openai_agents.codex.testing import MockModel
 
 
-def test_base_instructions_replace_the_stock_prompt_and_survive_resume(
-    mock_model: MockModel,
-) -> None:
+def test_instructions_mode_survives_resume(mock_model: MockModel) -> None:
     for _ in range(3):
         mock_model.reply("OK.")
 
@@ -27,7 +25,7 @@ def test_base_instructions_replace_the_stock_prompt_and_survive_resume(
         storage = InMemorySessionStorage()
         agent = Agent(
             model="fixture-model",
-            base_instructions="You are a travel planner.",
+            instructions_mode="codex",
             instructions="Use metric units.",
         )
         first = await agent.run("Plan a walk.", storage=storage, environment=None)
@@ -38,43 +36,49 @@ def test_base_instructions_replace_the_stock_prompt_and_survive_resume(
         )
 
     asyncio.run(asyncio.wait_for(chat(), timeout=30))
-    first, resumed, default = mock_model.requests
-    stock_prefix = "You are a coding agent running in the Codex CLI"
+    first, resumed, replacement = mock_model.requests
     for request in (first, resumed):
         message = request["input"][0]
         assert message["role"] == "developer"
-        assert message["content"] == [
-            {"type": "input_text", "text": "You are a travel planner.\n\nUse metric units."}
-        ]
-        assert stock_prefix not in json.dumps(request)
-    message = default["input"][0]
+        assert message["content"][0]["text"].startswith("You are an AI agent. ")
+        assert message["content"][0]["text"].endswith("\n\nUse metric units.")
+    message = replacement["input"][0]
     assert message["role"] == "developer"
-    assert message["content"][0]["text"].startswith(stock_prefix)
-    assert message["content"][0]["text"].endswith("\n\nUse metric units.")
-    assert "You are a travel planner." not in json.dumps(default)
+    assert message["content"] == [{"type": "input_text", "text": "Use metric units."}]
+    assert "You are an AI agent." not in json.dumps(replacement)
 
 
-@pytest.mark.parametrize(
-    ("base", "instructions", "expected"),
-    [
-        ("You are a travel planner.", None, "You are a travel planner."),
-        ("", "Use metric units.", "Use metric units."),
-        ("", None, None),
-    ],
-    ids=["base-only", "suffix-only", "no-base-or-suffix"],
-)
-def test_base_instructions_keep_separate_codex_context(
-    mock_model: MockModel, base: str, instructions: str | None, expected: str | None
-) -> None:
-    mock_model.reply("OK.")
-    agent = Agent(model="fixture-model", base_instructions=base, instructions=instructions)
-    asyncio.run(asyncio.wait_for(agent.run("Plan a walk.", environment=None), timeout=20))
-    (request,) = mock_model.requests
-    assert "You are a coding agent running in the Codex CLI" not in json.dumps(request)
-    messages = [item for item in request["input"] if item.get("role") == "developer"]
-    if expected is not None:
-        assert messages.pop(0)["content"] == [{"type": "input_text", "text": expected}]
-    assert "<permissions instructions>" in json.dumps(messages)
+@pytest.mark.parametrize("model", ["fixture-model", "gpt-6.2-sol"])
+def test_instructions_mode_selects_the_base_prompt(mock_model: MockModel, model: str) -> None:
+    text = "You are Codex, an agent based on GPT-6. Use metric units."
+
+    async def chat() -> None:
+        for agent in (
+            Agent(model=model),
+            Agent(model=model, instructions=""),
+            Agent(model=model, instructions=text),
+            Agent(model=model, instructions_mode="codex", instructions=""),
+            Agent(model=model, instructions_mode="codex", instructions=text),
+        ):
+            mock_model.reply("OK.")
+            await agent.run("Plan a walk.", environment=None)
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
+    prompts = []
+    for request in mock_model.requests:
+        messages = [
+            item
+            for item in request["input"]
+            if item["type"] == "message" and item["role"] == "developer"
+        ]
+        assert "<permissions instructions>" in json.dumps(messages)
+        prompts.append(messages[0]["content"][0]["text"])
+    default, empty, custom, codex_empty, combined = prompts
+    assert default.startswith("You are an AI agent. ")
+    assert empty.startswith("<skills_instructions>")
+    assert custom == text
+    assert codex_empty == default
+    assert combined == f"{default}\n\n{text}"
 
 
 def test_prompt_cache_identity_survives_turns_and_reopen(mock_model: MockModel) -> None:

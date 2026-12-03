@@ -6,7 +6,7 @@ With Temporal 1.28.0, change one worker import to run Codex and Classic workflow
 
 Use a fresh environment. You need a commit that contains both `openai_agents.experimental.model_steps` and `openai_agents.experimental.temporal`. The published `1.0.0a3` release lacks these modules. A source build can have the same version number. Check the [build prerequisites](../../native/codex/README.md#build-from-source) first.
 
-In your application, set `SDK_SHA` to the full 40-character commit ID from the adapter PR. After merge, you can use a tested commit from `v1-alpha` that contains both modules. Run these commands from the directory containing your application's `pyproject.toml`.
+In your application, set `SDK_SHA` to the full 40-character commit ID under **Try this revision** in [the adapter PR](https://github.com/openai/openai-agents-python/pull/6402). After merge, you can use a tested commit from `v1-alpha` that contains both modules. Run these commands from the directory containing your application's `pyproject.toml`.
 
 ```sh
 : "${SDK_SHA:?Set SDK_SHA to the full SDK commit ID}"
@@ -32,6 +32,37 @@ Import the adapter **before** any workflow module or other import of Temporal's 
 Temporal 1.28.0 imports the v0 `agents` namespace. Importing the adapter makes that name refer to v1 Classic for the life of the process. The adapter rejects a separate `agents` installation. A version pin alone cannot provide these imports or record Codex calls.
 
 To select **Codex** in a workflow, import `Agent` from `openai_agents` and call `await agent.run(prompt)`. Existing imports from `agents` still select **Classic**. Keep importing `activity_as_tool` from `temporalio.contrib.openai_agents.workflow`. Build each Codex agent with the activity tools it may call. You can create multiple agents inside a workflow. The deprecated Codex `Runner.run(agent, prompt)` delegates to `agent.run` and gets the same per-call replay.
+
+## Upgrading from an earlier alpha
+
+For new workflows, check how you set the prompt. If you previously used `instructions` to **append** text, add `instructions_mode="codex"`. The bundled prompt now uses a generic agent identity, so the wording can still change.
+
+| Intended behavior | Codex agent arguments |
+| --- | --- |
+| Use the bundled prompt | Omit `instructions` |
+| Replace the bundled prompt (formerly `base_instructions`) | `instructions="Use metric units."` |
+| Append to the bundled prompt | `instructions="Use metric units.", instructions_mode="codex"` |
+| Clear the base prompt | `instructions=""` |
+
+For existing workflows, keep workers on their original build and use a new task queue for the upgrade. Offline replay can reuse completed activities even when a newer build cannot reconstruct the original prompt to open a saved state.
+
+To continue a saved conversation outside Temporal, first open its compact state on the **original** build with the matching agent settings and Codex tools. Save the full snapshot securely. This step makes no model call.
+
+```python
+async def export_snapshot(agent, saved_state):
+    async with agent.session(state=saved_state, environment=None) as session:
+        return session.snapshot().to_json()
+```
+
+On the **new** build, test the snapshot with your chosen prompt settings before switching. This continues a conversation. It does not move an in-flight Temporal workflow.
+
+```python
+from openai_agents.codex import ConversationState
+
+async def continue_conversation(agent, snapshot_json, prompt):
+    state = ConversationState.from_json(snapshot_json)
+    return await agent.run(prompt, state=state, environment=None)
+```
 
 ## Verify replay without an API key
 

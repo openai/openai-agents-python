@@ -38,7 +38,12 @@ from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.store import ConversationStore, _lock_conversation
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
-from openai_agents.codex.tool import FunctionTool, WebSearchTool, _InvalidToolArguments
+from openai_agents.codex.tool import (
+    FunctionTool,
+    WebSearchTool,
+    _InvalidToolArguments,
+    _model_schema,
+)
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
 
 if TYPE_CHECKING:
@@ -569,6 +574,20 @@ def _turn_result(
     )
 
 
+def _model_parameters(tool: FunctionTool) -> dict[str, Any]:
+    original = tool.parameters
+    if tool._decorated_handler() is None:
+        return original
+    # Keep tuple types even if adding enums would cost fields or descriptions.
+    for expand_ranges in (True, False):
+        candidate = _model_schema(original, expand_ranges)
+        if candidate == original:
+            break
+        if _native().tool_schema_fits(json.dumps(candidate)):
+            return candidate
+    return original
+
+
 def _prepare_session(
     agent: Agent,
     environment: Environment,
@@ -593,14 +612,17 @@ def _prepare_session(
         policy = "on-request" if agent.guardian or agent.approval_handler is not None else "never"
     if policy not in ("never", "on-request", "untrusted"):
         raise ValueError(f"Unknown approval policy {policy!r}")
+    if agent.instructions_mode not in ("custom", "codex"):
+        raise ValueError("instructions_mode must be 'custom' or 'codex'")
+    append = agent.instructions_mode == "codex"
     params: dict[str, Any] = {
         "approval_policy": policy,
         "hooks": _hook_config(agent.hooks),
         "guardian": agent.guardian,
         "subagents": agent.subagents,
         "model": agent.model,
-        "base_instructions": agent.base_instructions,
-        "instructions": agent.instructions,
+        "base_instructions": None if append else agent.instructions,
+        "instructions": (agent.instructions or None) if append else None,
         "reasoning_effort": agent.reasoning.effort if agent.reasoning else None,
         "reasoning_summary": agent.reasoning.summary if agent.reasoning else None,
         "dynamic_tools": [
@@ -608,7 +630,7 @@ def _prepare_session(
                 "type": "function",
                 "name": f.name,
                 "description": f.description,
-                "inputSchema": f.parameters,
+                "inputSchema": _model_parameters(f),
             }
             for f in functions.values()
         ],
