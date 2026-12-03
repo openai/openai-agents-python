@@ -109,28 +109,30 @@ class FunctionTool:
             return binding
         return None
 
-    def _model_parameters(self) -> dict[str, Any]:
-        if self._decorated_handler() is None:
-            return self.parameters
-        return _model_schema(self.parameters)
+
+# Code Mode spells out each choice in the generated function signature.
+_MAX_RANGE_ENUM_VALUES = 16
 
 
-def _model_schema(schema: dict[str, Any]) -> dict[str, Any]:
+def _model_schema(schema: dict[str, Any], expand_ranges: bool) -> dict[str, Any]:
     """Use enum and items where the native tool schema drops bounds and prefixItems."""
     schema = schema.copy()
     for key in ("properties", "$defs"):
         if isinstance(fields := schema.get(key), dict):
             schema[key] = {
-                k: _model_schema(v) if isinstance(v, dict) else v for k, v in fields.items()
+                k: _model_schema(v, expand_ranges) if isinstance(v, dict) else v
+                for k, v in fields.items()
             }
     for key in ("items", "additionalProperties"):
         if isinstance(child := schema.get(key), dict):
-            schema[key] = _model_schema(child)
+            schema[key] = _model_schema(child, expand_ranges)
     for key in ("anyOf", "oneOf", "allOf", "prefixItems"):
         if isinstance(branches := schema.get(key), list):
-            schema[key] = [_model_schema(v) if isinstance(v, dict) else v for v in branches]
+            schema[key] = [
+                _model_schema(v, expand_ranges) if isinstance(v, dict) else v for v in branches
+            ]
 
-    if schema.get("type") == "integer":
+    if expand_ranges and schema.get("type") == "integer":
         lower = "minimum" if "minimum" in schema else "exclusiveMinimum"
         upper = "maximum" if "maximum" in schema else "exclusiveMaximum"
         lo, hi = schema.get(lower), schema.get(upper)
@@ -143,7 +145,7 @@ def _model_schema(schema: dict[str, Any]) -> dict[str, Any]:
             lo += lower == "exclusiveMinimum"
             hi -= upper == "exclusiveMaximum"
             # Bound the catalog size and keep numeric literals exact in JavaScript.
-            if -(2**53) < lo <= hi < 2**53 and hi - lo < 16:
+            if -(2**53) < lo <= hi < 2**53 and hi - lo + 1 <= _MAX_RANGE_ENUM_VALUES:
                 schema["enum"] = list(range(lo, hi + 1))
     elif schema.get("type") == "array":
         prefix = schema.get("prefixItems")

@@ -110,9 +110,25 @@ impl Engine {
     }
 }
 
+#[pyfunction]
+fn tool_schema_survives_compaction(schema: &str) -> bool {
+    use codex_extension_api::{
+        parse_tool_input_schema, parse_tool_input_schema_without_compaction,
+    };
+
+    let Ok(value) = serde_json::from_str(schema) else {
+        return false;
+    };
+    matches!(
+        (parse_tool_input_schema(&value), parse_tool_input_schema_without_compaction(&value)),
+        (Ok(visible), Ok(full)) if visible == full
+    )
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Engine>()?;
+    module.add_function(wrap_pyfunction!(tool_schema_survives_compaction, module)?)?;
     module.add_function(wrap_pyfunction!(mcp::open_mcp_stdio, module)?)?;
     module.add(
         "codex_version",

@@ -1,9 +1,9 @@
 import asyncio
 from copy import deepcopy
-from typing import Annotated
+from typing import Annotated, Literal
 
 import pytest
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, create_model
 
 from openai_agents.codex import Agent, function_tool
 
@@ -59,6 +59,13 @@ def test_code_mode_advertises_numeric_literals_and_numeric_tuple(mock_model):
     assert "pair?: Array<number | string>" in catalog
 
 
+def _sent_parameters(mock_model, tool):
+    mock_model.reply("Done.")
+    asyncio.run(Agent(model="gpt-5.4", tools=[tool]).run("Choose.", environment=None))
+    (request,) = mock_model.requests
+    return next(t["parameters"] for t in request["tools"] if t.get("name") == tool.name)
+
+
 def test_only_small_contiguous_integer_ranges_become_enums(mock_model):
     @function_tool
     def choose(
@@ -71,12 +78,54 @@ def test_only_small_contiguous_integer_ranges_become_enums(mock_model):
     ) -> None:
         pass
 
-    mock_model.reply("Done.")
-    asyncio.run(Agent(model="gpt-5.4", tools=[choose]).run("Choose.", environment=None))
-    (request,) = mock_model.requests
-    tool = next(t for t in request["tools"] if t.get("name") == "choose")
-    params = tool["parameters"]["properties"]
+    params = _sent_parameters(mock_model, choose)["properties"]
     assert params["values"]["items"]["enum"] == list(range(-7, 9))
     assert all(
         "enum" not in params[k] for k in ("large", "sparse", "open_end", "decimal", "unsafe")
     )
+
+
+@pytest.mark.parametrize(
+    "count,minimum,description",
+    [(65, 0, None), (23, 1_700_000_000, None), (26, 0, "Rating. " * 12)],
+)
+def test_large_tools_skip_generated_enums_first(mock_model, count, minimum, description):
+    # Expanding these ranges would cost the nested fields or their descriptions.
+    ratings = create_model(
+        "Ratings",
+        **{
+            f"score_{i}": (int, Field(ge=minimum, le=minimum + 15, description=description))
+            for i in range(count)
+        },
+    )
+
+    @function_tool
+    def rate(
+        data: ratings,
+        point: tuple[int, int],
+        group: Literal["east", "west"],
+    ) -> str:
+        return f"{group} at {point} scored {data.score_0}"
+
+    schema = _sent_parameters(mock_model, rate)
+    fields = schema["$defs"]["Ratings"]["properties"]
+    assert set(fields) == set(ratings.model_fields)
+    assert all(field.get("description") == description for field in fields.values())
+    assert all("enum" not in field for field in fields.values())
+    assert schema["properties"]["group"]["enum"] == ["east", "west"]
+    assert schema["properties"]["point"]["items"]["type"] == "integer"
+
+
+def test_keep_original_schema_when_tuple_items_would_erase_a_description(mock_model):
+    @function_tool
+    def record(
+        value: Annotated[int, Field(ge=1, le=2, description="Bed number.")],
+        pair: tuple[Annotated[int, Field(description="First reading. " * 400)], str],
+    ) -> None:
+        pass
+
+    original = deepcopy(record.parameters)
+    params = _sent_parameters(mock_model, record)["properties"]
+    assert params["value"] == {"type": "integer", "description": "Bed number."}
+    assert "anyOf" not in params["pair"]["items"]
+    assert record.parameters == original
