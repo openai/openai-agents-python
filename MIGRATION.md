@@ -2,7 +2,7 @@
 
 The v1 SDK keeps the `openai-agents` distribution name and moves imports from `agents` to `openai_agents`. Keep the Python loop with Classic, or port a text workflow to Codex. v1 has no `agents` alias and does not migrate code or conversations automatically.
 
-Keep your v0 dependency lock. [Install v1.0.0-alpha.3](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3) in a separate virtual environment and test one workflow at a time. The examples below target alpha.3. Classic support during v1.x focuses on major bugs and security fixes. For a shorter overview, see [plan a v1 migration](docs/v1/migration.md).
+Keep your v0 dependency lock. [Install alpha.3 in a separate virtual environment](docs/v1/quickstart.md) and test one workflow at a time. Classic support during v1.x focuses on major bugs and security fixes. For a shorter overview, see [plan a v1 migration](docs/v1/migration.md).
 
 ## Update existing imports
 
@@ -56,7 +56,7 @@ async def answer(model: str, prompt: str) -> str:
 
 ## Port a text turn to Codex
 
-Import `Agent` and `Runner` from `openai_agents`. The same classes are available from `openai_agents.codex`. If the Classic workflow uses a model adapter, check routing and credentials before porting. Codex sends its own model requests.
+Import `Agent` from `openai_agents` and call `agent.run()`. If the Classic workflow uses a model adapter, check routing and credentials before porting. Codex sends its own model requests.
 
 Set `OPENAI_API_KEY` and `OPENAI_MODEL` in the v1 environment. Save the following as `guide.py`. Running `python guide.py` sends a billable model request.
 
@@ -64,19 +64,19 @@ Set `OPENAI_API_KEY` and `OPENAI_MODEL` in the v1 environment. Save the followin
 import asyncio
 import os
 
-from openai_agents import Agent, Runner
+from openai_agents import Agent
 
 
 async def answer(model: str, prompt: str) -> str | None:
     agent = Agent(name="Guide", model=model, instructions="Help plan a trip.")
-    result = await Runner.run(agent, prompt)
+    result = await agent.run(prompt)
     return result.output_text
 
 
 print(asyncio.run(answer(os.environ["OPENAI_MODEL"], "Suggest a walk in Lisbon.")))
 ```
 
-Codex returns `output_text`, which is `None` when there is no final text. `await agent.run(prompt)` also runs a Codex turn. See the [v1 quickstart](docs/v1/quickstart.md) for the basic API.
+Read the answer from `result.output_text`. Its value is `None` if the turn produces no final text. To keep the runner call in alpha.3, import `Runner` from `openai_agents` and use `await Runner.run(agent, prompt)`.
 
 ## Check what the workflow relies on
 

@@ -16,17 +16,17 @@ Use `await agent.run(prompt)` for a completed turn or [stream events](streaming.
 
 ## Where code runs
 
-The release wheel embeds the Rust Codex core in your Python worker. A new session has no built-in shell or file executor. Choose an environment when the agent needs commands or file operations.
+The release wheel embeds the Rust Codex core in your Python worker. Choose where the agent can run commands and work with files.
 
-| Environment | Execution |
-| --- | --- |
-| No environment | No built-in shell or file executor. Python tools still work. |
-| `LocalEnvironment(workspace_directory="./repo")` | Commands and file operations run on your worker. |
-| `Sandbox(...)` | Commands and file operations run on a connected Codex execution server. |
+- **No executor.** By default, a new session has no built-in shell or file tools. Python tools still work.
+- **Local workspace.** Use `LocalEnvironment` to run commands on your worker. Set `workspace_directory` to the project directory.
+- **Connected executor.** Use `Sandbox` to run commands on a [Codex execution server](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#choose-where-to-run-commands).
 
-Import these environments from `openai_agents.codex`. Python tools, approval handlers, and application-started stdio MCP servers run on the worker with its permissions.
+Import `LocalEnvironment` and `Sandbox` from `openai_agents.codex`.
 
-`LocalEnvironment` permits ordinary writes within the workspace and allowed temporary paths. Commands can generally read outside the workspace and inherit a limited set of core environment variables. Use additional host isolation when needed. Enforce application authorization inside Python tools.
+With `LocalEnvironment`, ordinary writes are limited to the workspace and allowed temporary paths. Commands can generally read outside the workspace and inherit a limited set of core environment variables. Use additional host isolation when needed.
+
+Python tools, approval handlers, and application-started stdio MCP servers run on your worker with its permissions, even when native commands run remotely. Enforce application authorization inside [Python tools](tools.md#approve-or-deny-a-call).
 
 ### Investigate a failing test
 
@@ -70,9 +70,11 @@ Use a [session](sessions.md) for follow-up turns. History stays in memory by def
 
 A checkpoint includes the conversation and the histories of open child agents. It doesn't copy workspace files. Keep checkpoints private. Supply the current agent's tools, approval policy, and environment when resuming by ID.
 
-During an active turn, `session.snapshot()` returns the previous checkpoint. Use `await session.interrupt()` to stop the turn and wait for its checkpoint before resuming.
+During a turn, `session.snapshot()` returns the previous checkpoint. To stop an active turn, call `await session.interrupt()`, then await the running task. An interrupted turn raises `RunError` with code `turn_aborted`.
 
-For a complete example, [save and reopen a session with SQLite](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#run-and-resume-a-conversation).
+With `storage=`, reopen the session by ID and call `session.snapshot()` before sending another prompt. After a worker crash, the snapshot may be missing the latest actions. Check whether a tool has already changed an external system before retrying it.
+
+Try [reopening a session with SQLite](sessions.md#reopen-a-session-with-sqlite) and see [how each storage option handles interruptions](sessions.md#choose-how-to-continue-later).
 
 ## Zero Data Retention
 

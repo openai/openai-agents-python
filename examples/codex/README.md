@@ -1,52 +1,95 @@
 # Codex examples
 
-[Install v1](../../native/codex/README.md#install-v1) in a virtual environment, then run these scripts from the repository root. Set `OPENAI_API_KEY` and `OPENAI_MODEL` for the agent examples. They make billable model requests.
+Try a sandbox workflow with the [alpha.3 wheel](../../docs/v1/quickstart.md), or [trace a run offline](#application-workflows) with a development build.
 
-| Script | What it checks |
-| --- | --- |
-| `python examples/codex/check_install.py` | The installed Codex runtime imports. |
-| `python examples/codex/local_single_turn.py` | An agent fixes a shipping calculation in a temporary local sandbox. The original check runs again in a fresh command sandbox. |
-| `python examples/codex/modal_single_turn.py` | The same fix and check run on a temporary Modal VM. Install the `codex-modal` extra and set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` first. |
-| `python examples/codex/direct_multi_turn.py` | Two turns inspect and clean a CSV through an authenticated loopback exec server. The second turn streams its reply. |
-| `python examples/codex/resume_after_shutdown.py` | A second Python process restores a trusted JSON checkpoint and uses the first turn's reporting rule in a new workspace. |
+## Get the examples
 
-On Linux, the local, direct, and resume examples require user namespaces. They also require the Codex CLI supplied with the wheel. The Modal example creates a VM and can incur Modal charges. Each example uses temporary files or a temporary VM and checks the result before reporting success.
+The scripts in `examples/codex/` come from the `v1-alpha` branch. The release tag and wheel don't include this directory.
+
+Keep the quickstart's virtual environment active. Clone `v1-alpha` and enter the repository root.
+
+```sh
+git clone --depth 1 --branch v1-alpha https://github.com/openai/openai-agents-python.git
+cd openai-agents-python
+```
+
+Run all example commands from this directory using the active environment's `python`.
+
+To check the import, run [`check_install.py`](check_install.py). It prints the location of the Python module.
+
+```sh
+python examples/codex/check_install.py
+```
+
+To also check the native runtime, run `python -I -m openai_agents.codex`. Expect `0.172.0` with alpha.3. Neither check needs an API key.
+
+## Run a sandbox example
+
+These four scripts work with the alpha.3 wheel. Set `OPENAI_API_KEY` and `OPENAI_MODEL` as in the [quickstart](../../docs/v1/quickstart.md#4-run-the-tutor). Each script makes billable model requests and checks its result.
+
+The local, direct, and resume examples use the Codex CLI that pip installs with the wheel. On Linux they also need user namespaces. The shipping examples need `python3` inside the sandbox.
+
+### Fix a shipping calculation
+
+The [local example](local_single_turn.py) copies a small Python project to a temporary directory. An agent fixes the bug, then the script checks fees below, at, and above $50 in a fresh sandbox.
+
+```sh
+python examples/codex/local_single_turn.py
+```
+
+To run [the same check on Modal](modal_single_turn.py), [install the `codex-modal` extra](../../native/codex/README.md#install-optional-dependencies) and set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`. The temporary VM can incur Modal charges.
+
+```sh
+python examples/codex/modal_single_turn.py
+```
+
+### Stream a second turn
+
+The [two-turn example](direct_multi_turn.py) connects to a local executor over an authenticated loopback connection. The agent finds duplicate orders in a CSV, then removes them and streams its reply. The script checks that three distinct orders remain in their original order.
+
+```sh
+python examples/codex/direct_multi_turn.py
+```
+
+### Resume after shutdown
+
+The [restart example](resume_after_shutdown.py) saves a JSON checkpoint. A second Python process restores the conversation and applies the same reporting rule to a new CSV in a fresh workspace. Only restore checkpoints you trust.
+
+```sh
+python examples/codex/resume_after_shutdown.py
+```
 
 ## Application workflows
 
-The examples above exercise released sandbox workflows. The offline examples and integration recipes below use APIs on `v1-alpha`. Use a checkout matching your installed package. Check the imports before running them. If your installation does not provide them, follow [Build from source](../../native/codex/README.md#build-from-source) for that checkout.
+The two offline scripts below use APIs added after alpha.3. [Build `v1-alpha` from source](../../native/codex/README.md#build-from-source) in a fresh environment. If you already have the checkout, start at the installation step.
 
-```sh
-python -c "from openai_agents.codex.testing import mock_responses; from openai_agents.codex.extensions.tracing import trace_stream"
-```
+Run each script in a separate process without an API key. Both use `mock_responses`, which changes process-wide settings and serves scripted model responses locally. Don't run it alongside live sessions.
 
 ### Trace a reviewed result offline
 
-Install `opentelemetry-sdk`, then run the example from the repository root.
+In the [tracing example](trace_workflow.py), a manager calls a specialist as a tool, checks its evidence, and writes one accepted answer to a local file. The application limits how long it waits, but that timeout doesn't limit the work the engine can perform.
 
 ```sh
 python -m pip install opentelemetry-sdk
 python examples/codex/trace_workflow.py
 ```
 
-A manager calls a specialist as a returning tool, checks the evidence, accepts one final answer, and delivers it locally. The application checks one deliverable and bounds its wait. That limit is not an engine execution budget.
+The script checks the trace in memory without sending it to a collector. It wraps `trace_stream` in a parent span and adds spans for routing, review, and delivery.
 
-The example wraps `trace_stream` in an application parent span and adds route, review, and delivery spans. It uses an in-memory exporter to verify the metadata and trace structure.
-
-The spans measure when Python observes public stream events, including time spent waiting for the consumer. They do not reveal missing native events or reconstruct child-agent execution. Metadata-only export does not guarantee privacy across the application, exceptions, or other telemetry.
-
-In production, the application owns the tracer provider, exporter configuration, and shutdown lifecycle. Monitor export errors, dropped spans, queue pressure, and backend receipt. A successful flush alone does not prove delivery.
+- Span timing reflects when Python receives events, including delays from a slow consumer. It can't reconstruct missing native events or child-agent activity.
+- The script checks that the trace omits sample inputs and answers. Logs, exceptions, and other telemetry can still contain them.
+- In production, configure and shut down the tracer provider and exporter in your application. Check export errors, dropped spans, queue pressure, and backend receipt. A successful flush alone doesn't prove delivery.
 
 ### Keep a session with one owner offline
+
+In the [live session example](live_session.py), one process owns the session. One client disconnects during a tool call. A second client reconnects over a trusted local channel and reads the result.
 
 ```sh
 python examples/codex/live_session.py
 ```
 
-One long-lived process owns the live session. Two child clients connect through a trusted local process channel. The first disconnects while a tool is running, and the second obtains the result. The example checks that the tool executes once. The session and active work stay with the owner. Reconnecting a client does not transfer in-flight work or automatically give that client control of the active turn.
+Expect `Two clients, one tool call.` The owner keeps working when a client disconnects. Reconnecting doesn't transfer the active turn or automatically grant control of it.
 
-Use [resume_after_shutdown.py](resume_after_shutdown.py) when you need to restore a checkpoint in a new process instead. The application must authenticate and authorize clients and reconcile uncertain outcomes after an owner crash.
+In your application, authenticate clients and check their access. If the owner crashes, confirm which actions completed before retrying. To restart Python from a saved checkpoint, try [resume after shutdown](#resume-after-shutdown).
 
-Both offline scripts use scripted Responses through `mock_responses`. Run each in an isolated process without an API key. They make no live model requests, and the tracing example uses no remote collector. `mock_responses` patches process-wide settings, so do not run it alongside real sessions.
-
-For application integrations with remote agents, MCP tools, project instructions, and gateway failures, see [Control tool access and handle failures](tool_access.md).
+For A2A, MCP, project instructions, and gateway errors, see [Control tool access and handle failures](tool_access.md).

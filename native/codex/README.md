@@ -21,29 +21,15 @@ Use standard 64-bit CPython 3.10 through 3.14. Choose the wheel for the system r
 
 ### Create an environment
 
-On Linux or macOS, open a terminal in your application directory.
-
-```sh
-python3 -m venv .venv
-. .venv/bin/activate
-```
-
-On Windows, open PowerShell in your application directory.
-
-```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-```
+v1 replaces v0 in the active Python environment. [Create and activate a separate virtual environment](../../docs/v1/quickstart.md#1-choose-a-python-environment) before installing v1.
 
 ### Install from a GitHub Release
 
-Open the [v1.0.0-alpha.3 release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3). Use a supported platform and a virtual environment. For newer branch behavior, [build from source](#build-from-source).
-
-Copy the install command for your platform from the release notes and run it in your activated environment. The command pins the wheel URL and SHA-256 digest. pip checks the digest, then installs the wheel and its dependencies. [Check the installation](#check-the-installation) before running an example.
+Run [your platform's install command](../../docs/v1/quickstart.md#2-install-v1) in the new environment. It downloads the [alpha.3 wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3) and checks its SHA-256 hash. Then [check the installation](#check-the-installation).
 
 ### Install optional dependencies
 
-Extras add dependencies for optional features. To add extras to a release installation, copy the quoted wheel URL from the release's installation command, including its `#sha256=` digest. Replace `WHEEL_URL` below with that complete URL and choose the extras you need.
+To add extras to alpha.3, copy the wheel URL from [your platform's command](../../docs/v1/quickstart.md#2-install-v1). Include the full `#sha256=` digest and omit the quotation marks. Replace `WHEEL_URL` in the command below and choose the extras you need.
 
 ```sh
 python -m pip install "openai-agents[voice,litellm] @ WHEEL_URL"
@@ -68,7 +54,7 @@ The command loads the native extension and prints the linked Codex version. It n
 
 ## Run your first turn
 
-Set `OPENAI_API_KEY` and `OPENAI_MODEL` in your application environment. Use a model ID your project can access. Save the alpha.3 example as `first_turn.py`.
+[Set your API key and model](../../docs/v1/quickstart.md#4-run-the-tutor) and save this script as `first_turn.py`.
 
 Running `python first_turn.py` sends a billable model request. Shell and file tools are disabled by default.
 
@@ -76,19 +62,19 @@ Running `python first_turn.py` sends a billable model request. Shell and file to
 import asyncio
 import os
 
-from openai_agents import Agent, Runner
+from openai_agents import Agent
 
 
 async def main():
     agent = Agent(model=os.environ["OPENAI_MODEL"])
-    result = await Runner.run(agent, "Pick a neighborhood in Lisbon.")
+    result = await agent.run("Pick a neighborhood in Lisbon.")
     print(result.output_text)
 
 
 asyncio.run(main())
 ```
 
-Use `result.output_text` for the reply. Continue with the [v1 quickstart](../../docs/v1/quickstart.md), [port a Classic workflow](../../MIGRATION.md), or explore the [application workflow examples](../../examples/codex/README.md#application-workflows) on newer source.
+Expect the name of a neighborhood, such as Alfama. To use the answer in a follow-up turn, keep the conversation in a session.
 
 ## Run and resume a conversation
 
@@ -130,7 +116,7 @@ During a turn, `session.snapshot()` returns the previous checkpoint. Use `await 
 
 Sessions share a Tokio runtime and keep separate histories and callbacks. A native crash can terminate the Python worker. Start workers before opening a session, or use the `spawn` multiprocessing context.
 
-See [save and resume sessions](../../docs/v1/sessions.md) for storage patterns. See [configure concurrent sessions](../../docs/v1/runtime.md#configure-concurrent-sessions) for temporary Codex homes, process-wide credentials, and endpoint settings.
+Try [reopening a SQLite session after Python exits](../../docs/v1/sessions.md#reopen-a-session-with-sqlite) or [compare storage options](../../docs/v1/sessions.md#choose-how-to-continue-later). See [configure concurrent sessions](../../docs/v1/runtime.md#configure-concurrent-sessions) for temporary Codex homes, process-wide credentials, and endpoint settings.
 
 ## Choose where to run commands
 
@@ -387,4 +373,6 @@ python -I -m openai_agents.codex
 
 ## Test without an API key
 
-From the repository root with the v1 SDK installed, run `python -m pip install pytest` and `python -I -m pytest native/codex/tests`. These tests use a loopback model server. The PostgreSQL tests also require `psycopg[binary]>=3.2,<4` and local PostgreSQL server tools.
+Use a checkout that matches the installed SDK. From the repository root, run `python -m pip install pytest` and `python -I -m pytest native/codex/tests`. These tests use a local model server. The PostgreSQL tests also require `psycopg[binary]>=3.2,<4` and local PostgreSQL server tools.
+
+For smaller examples on the development branch, [trace a run or reconnect to a live session offline](../../examples/codex/README.md#application-workflows).
