@@ -143,6 +143,19 @@ def test_switch_versions_under_project_path(tmp_path: Path) -> None:
     ]
 
 
+def test_v1_install_pages_offer_the_same_verified_wheels() -> None:
+    root = SCRIPT.parents[2]
+
+    def wheels(page: str) -> list[str]:
+        markdown = (root / page).read_text(encoding="utf-8")
+        return re.findall(r'https://[^\s"]+\.whl[^\s"]*', markdown)
+
+    expected = wheels("docs/v1/quickstart.md")
+    assert expected and all(re.search(r"#sha256=[a-f0-9]{64}$", url) for url in expected)
+    assert wheels("README.md") == expected
+    assert wheels("docs/v1/index.md") == expected
+
+
 def test_v1_guide_links_stay_in_the_preview(tmp_path: Path) -> None:
     site, alpha = tmp_path / "site", tmp_path / "alpha"
     build_site(site, "stable", [""])

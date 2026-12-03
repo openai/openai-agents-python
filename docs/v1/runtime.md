@@ -6,11 +6,11 @@ Codex runs the agent loop inside your Python process. It sends requests to OpenA
 
 ## One turn of the agent loop
 
-In the [shipping tool example](index.md#find-a-bug-in-a-python-function), one call to `agent.run()` lets the model test a rule against your Python code.
+In the [meeting example](index.md#find-a-meeting-time), one turn can include more than one tool call.
 
 1. Codex sends the prompt and the tool's name, description, and input schema to the model. The function body stays in your app.
-2. The model can request `shipping_fee(total=50)`. The SDK runs the function on your worker. It prints the fee and returns `"$4.99"`.
-3. Codex sends the result back to the model. The model can test more totals or report that the $50 order should ship free.
+2. The model can ask for `open_slots(person="Ana")` and `open_slots(person="Ben")`. The SDK runs the Python function for each person.
+3. Codex sends the available times back to the model. The model can use them to find the shared slot at 11:00 UTC.
 
 Use `await agent.run(prompt)` for a completed turn or [stream events](streaming.md) during the turn. [`RunResult`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/result/#openai_agents.codex.result.RunResult) includes the last assistant message's text, if available. It also includes items from the turn, token usage, and a conversation checkpoint.
 
@@ -37,7 +37,7 @@ The release wheel embeds the Rust Codex core in your Python worker. Choose where
 
 Import `LocalEnvironment`, `Sandbox`, and `local_sandbox` from `openai_agents.codex`.
 
-The [shipping repair](index.md#fix-a-failing-test) uses `async with local_sandbox(directory) as box` to start a local execution server. Pass the resulting `Sandbox` to `agent.run()` as `environment=box`. The server stops when the block ends.
+The [shipping example](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md#fix-a-shipping-calculation) uses `async with local_sandbox(directory) as box` to start a local execution server. Pass the resulting `Sandbox` to `agent.run()` as `environment=box`. The server stops when the block ends.
 
 ### Local shell and file permissions
 

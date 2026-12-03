@@ -104,7 +104,7 @@ $env:OPENAI_API_KEY = [Net.NetworkCredential]::new("", $key).Password
 
 The example uses `gpt-5.4`. If your project lacks access, change `OPENAI_MODEL` to another [model](https://developers.openai.com/api/docs/models) that your project can use with Codex.
 
-Setup is complete. In this terminal, you can [fix a bug in a sandbox](index.md#fix-a-failing-test), [investigate it with a Python tool](index.md#find-a-bug-in-a-python-function), or try the tutor below.
+Setup is complete. In this terminal, you can run the [meeting assistant](index.md#find-a-meeting-time) with `python meeting.py` or try the tutor below.
 
 ## 5. Run the tutor
 

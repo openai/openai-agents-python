@@ -8038,7 +8038,6 @@ dependencies = [
  "codex-agent-graph-store",
  "codex-app-server-protocol",
  "codex-async-utils",
- "codex-code-mode-protocol",
  "codex-core",
  "codex-core-api",
  "codex-exec-server",

@@ -63,7 +63,7 @@ When updating the guides to a new release, follow these steps.
 
 1. Compare `src/openai_agents/codex` at the release tag with the installed wheel. Mark only modules in the wheel as `released: true`. Update any caveats about individual methods or fields.
 2. Set `extra.release_tag` in [docs/mkdocs.v1.yml](docs/mkdocs.v1.yml). Update the **Added after** group, move newly released pages out of it, and update the [versioned documentation tests](tests/test_versioned_docs.py).
-3. Update the wheel URLs and SHA-256 hashes in the [quickstart](docs/v1/quickstart.md). Confirm the SDK and embedded runtime versions. Run the examples with the released wheel.
+3. Update the wheel URLs and SHA-256 hashes in the [quickstart](docs/v1/quickstart.md), [README](README.md#installation), and [overview](docs/v1/index.md#installation). Confirm the SDK and embedded runtime versions. Run the examples with the released wheel.
 4. Use `git grep -i` to search `README.md`, `MIGRATION.md`, `docs/v1/`, `examples/codex/`, and `native/codex/README.md` for the previous release tag, short alpha label, SDK and runtime versions, and development-only notices. Update current links and feature descriptions to match the new wheel. Keep historical references intact.
 
 ### Publish the beta site

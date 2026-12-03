@@ -2,7 +2,9 @@
 
 # OpenAI Agents SDK for Python
 
-In v1 alpha, the **Codex harness** runs the agent loop in your Python app. With one `agent.run()`, an agent can [fix a bug in a sandbox](#fix-a-failing-test) or [reproduce it with a Python tool](#find-a-bug-in-a-python-function).
+In v1 alpha, the **Codex harness** runs the agent loop in your Python app. Give the agent a task and a tool. Codex handles the calls between the model and your code.
+
+[Try the example](#find-a-meeting-time) · **[Install v1 alpha](#installation)**
 
 ## Why Codex?
 
@@ -10,68 +12,14 @@ In v1 alpha, the **Codex harness** runs the agent loop in your Python app. With 
 - **Proven in production.** Use the same loop as the [Codex app, CLI, and IDE extension](https://developers.openai.com/blog/codex-as-a-platform).
 - **Frontier model performance.** With supported models, Codex can retain reasoning across tool calls and compact long conversations. In a [Responses API experiment](https://openai.com/index/how-two-settings-tripled-our-arc-agi-3-scores/), combining the two raised scores and reduced output tokens.
 
-<a id="install"></a>
-<a id="installation"></a>
-
-- [Run your first agent](docs/v1/quickstart.md) with the [alpha.3 release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3).
-- [Migrate from v0](MIGRATION.md) to keep the Python loop or switch to Codex.
-- Browse the [v1 guides and API reference](https://openai.github.io/openai-agents-python/beta/v1/).
-
 <a id="hello-world-example"></a>
 <a id="example"></a>
 <a id="run-your-first-agent"></a>
-
-## Fix a failing test
-
-A $50 order should ship free, but checkout adds $4.99. The [full script](examples/codex/local_single_turn.py) gives the agent a temporary copy of the project to edit.
-
-[Local commands](docs/v1/runtime.md#local-shell-and-file-permissions) can read files outside the project. To avoid shell and file access, [try the Python tool](#find-a-bug-in-a-python-function).
-
-In this excerpt from `async def main()`, `directory` holds the copy.
-
-```python
-async with local_sandbox(directory) as box:
-    result = await agent.run(
-        "Run python3 check_shipping.py, "
-        "fix the bug in shipping.py, "
-        "and rerun the check.",  # One turn
-        environment=box,
-    )
-    print(result.final_output)
-```
-
-After the agent's turn, the script runs the [original tests](examples/codex/shipping/check_shipping.py) in a fresh sandbox, then discards the copy.
-
-<details class="exercise" markdown="1">
-<summary>Run the sandbox example</summary>
-
-[Set up the SDK and credentials](docs/v1/quickstart.md). The sandbox needs `python3` and, on Linux, user namespaces.
-
-The examples aren't in the Python package. If you don't have a `v1-alpha` checkout, clone it in the same terminal.
-
-```sh
-git clone --depth 1 --branch v1-alpha https://github.com/openai/openai-agents-python.git
-cd openai-agents-python
-```
-
-Run `local_single_turn.py` from the repository root. It makes billable model requests.
-
-```sh
-python examples/codex/local_single_turn.py
-```
-
-Check that the script exits successfully and prints `Verified shipping fees below, at, and above $50.` after the agent's answer.
-
-</details>
-
 <a id="run-an-agent-with-a-python-tool"></a>
-<a id="track-an-order-with-two-tools"></a>
 
-## Find a bug in a Python function
+## Find a meeting time
 
-Reproduce the same bug without granting shell or file access. The model gets a customer report and a Python tool. It chooses which order totals to try without seeing the function's source code.
-
-[Set up the SDK and credentials](docs/v1/quickstart.md), then save this as `check_fees.py`. Each run makes billable model requests.
+One `agent.run()` lets the agent check two calendars and find a time that works for both people. The tool uses sample data, so you don't need a calendar account.
 
 ```python
 import asyncio
@@ -81,51 +29,126 @@ from openai_agents import Agent, codex
 
 
 @codex.function_tool
-def shipping_fee(total: int) -> str:
-    """Quote shipping for a USD total."""
-    fee = "free" if total > 50 else "$4.99"
-    print(f"Shipping on ${total}: {fee}")
-    return fee
+def open_slots(person: str) -> list[str]:
+    """List today's free times in UTC."""
+    calendars = {
+        "Ana": ["10:00", "11:00"],
+        "Ben": ["11:00", "14:00"],
+    }
+    return calendars[person.title()]
 
 
 agent = Agent(
     model=os.environ["OPENAI_MODEL"],
-    tools=[shipping_fee],
+    tools=[open_slots],
 )
-task = (
-    "Orders of $50 or more ship free. "
-    "A customer says we charged them "
-    "for shipping anyway. Try up to "
-    "three totals to reproduce the bug."
-)
+task = "When can Ana and Ben both meet?"
 result = asyncio.run(agent.run(task))
 print(result.output_text)
 ```
 
-Run `python check_fees.py`. Your Python function prints the fee for each call. For example, you might see these lines before the agent's answer.
+**11:00 UTC** is the only time both people are free. The model gets the times by calling `open_slots` for each person. [See how the agent loop works](docs/v1/runtime.md#one-turn-of-the-agent-loop).
 
-```text
-Shipping on $49: $4.99
-Shipping on $50: $4.99
-Shipping on $51: free
+<a id="install"></a>
+
+## Installation
+
+Use standard 64-bit CPython 3.10–3.14. The [alpha.3 wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3) includes the Codex runtime. A plain `pip install openai-agents` can install v0.
+
+Open a terminal in a new folder. Choose your platform to create a virtual environment, install the SDK, and check it offline. The macOS wheel requires Apple Silicon.
+
+<details class="install" markdown="1">
+<summary>macOS 11 or newer · Apple Silicon</summary>
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-macosx_11_0_arm64.whl#sha256=cceaac9e998f590f91fd37e2292d807e246c3af1f24fbb49c3530f120c279ade"
+.venv/bin/python -I -m openai_agents.codex
 ```
 
-The **$50 order** should ship free. If the agent skips it, set `task = "Check shipping on a $50 order."` and run the script again.
+</details>
 
-[Follow the agent loop](docs/v1/runtime.md#one-turn-of-the-agent-loop) to see how the model gets each fee, or [let the agent fix the bug](#fix-a-failing-test).
+<details class="install" markdown="1">
+<summary>Linux · x86-64 · glibc 2.28 or newer</summary>
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=69aa2d66eb0fa87e480e6e563adb6e4b3676e004c1387833dbb27cf0f1e2d2d8"
+.venv/bin/python -I -m openai_agents.codex
+```
+
+</details>
+
+<details class="install" markdown="1">
+<summary>Linux · ARM64 · glibc 2.28 or newer</summary>
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=476146114344b2495cbd29e74dc9e42f225639575b0fb1af37ea4dcfa1e7c896"
+.venv/bin/python -I -m openai_agents.codex
+```
+
+</details>
+
+<details class="install" markdown="1">
+<summary>Windows · x64</summary>
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-win_amd64.whl#sha256=a23ef9969f083da80b3ec0d36f2f5451687da57f1ba0ccb40fb2887d0e6e37a9"
+.\.venv\Scripts\python.exe -I -m openai_agents.codex
+```
+
+</details>
+
+The last command should print `0.172.0`, the Codex runtime version. If a command fails, [troubleshoot setup](docs/v1/quickstart.md#troubleshoot-setup) before continuing.
+
+### Run the example
+
+Save [the example](#find-a-meeting-time) as `meeting.py` in that folder. In the same terminal, set `OPENAI_API_KEY` and `OPENAI_MODEL`.
+
+<details class="install" markdown="1">
+<summary>Set your API key and model</summary>
+
+Paste your [OpenAI API key](https://platform.openai.com/api-keys) at the prompt. If your project can't use `gpt-5.4`, choose another [model](https://developers.openai.com/api/docs/models) it can use with Codex.
+
+**macOS or Linux (Bash or Zsh)**
+
+```sh
+export OPENAI_MODEL="gpt-5.4"
+export OPENAI_API_KEY
+printf 'OpenAI API key: ' && read -rs OPENAI_API_KEY && echo
+```
+
+**Windows PowerShell**
+
+```powershell
+$env:OPENAI_MODEL = "gpt-5.4"
+$key = Read-Host "OpenAI API key" -AsSecureString
+$env:OPENAI_API_KEY = [Net.NetworkCredential]::new("", $key).Password
+```
+
+</details>
+
+Run the script with your virtual environment's Python. It sends the prompt and tool results to OpenAI and makes billable model requests.
+
+- **macOS or Linux** `.venv/bin/python meeting.py`
+- **Windows PowerShell** `.\.venv\Scripts\python.exe meeting.py`
 
 <a id="start-here"></a>
 <a id="choose-your-path"></a>
+<a id="moving-from-v0"></a>
 
 ## Next steps
 
-- [Approve or deny a tool call](docs/v1/tools.md#approve-or-deny-a-call).
+- [Follow the quickstart](docs/v1/quickstart.md) or [migrate from v0](MIGRATION.md).
+- [Require approval for a tool call](docs/v1/tools.md#approve-or-deny-a-call).
 - [Continue a conversation](docs/v1/sessions.md) with `agent.session()`.
 - [Stream an answer](docs/v1/streaming.md) with `agent.stream()`.
 - [Validate a JSON answer](docs/v1/results.md) before using it in Python.
 - [Choose where commands run](docs/v1/runtime.md#where-code-runs).
 
-On `v1-alpha`, [agent instructions](docs/v1/runtime.md#set-agent-instructions) replace the default Codex prompt. To append your text as in alpha.3, add `instructions_mode="codex"`.
+The [v1 guides](https://openai.github.io/openai-agents-python/beta/v1/) use alpha.3. The [API reference](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/) follows `v1-alpha`, where [agent instructions](docs/v1/runtime.md#set-agent-instructions) replace the default Codex prompt. To append your text as in alpha.3, add `instructions_mode="codex"`.
 
 With a [development build](native/codex/README.md#build-from-source), you can also [call a specialist agent as a tool](examples/codex/README.md#trace-a-reviewed-result-offline) or [choose which MCP tools to expose](examples/codex/tool_access.md#expose-selected-mcp-tools).
 
@@ -144,7 +167,3 @@ Use the [Agents API](https://developers.openai.com/api/docs/guides/agents-api/ov
 - **With OpenAI.** By default, the SDK sends prompts and tool results to the Responses API. For [Zero Data Retention (ZDR)](https://developers.openai.com/api/docs/guides/your-data), get OpenAI's approval, enable ZDR for your organization or project, and use eligible features.
 
 In either setup, [manage retention](docs/v1/runtime.md#zero-data-retention) for your app's checkpoints, logs, and traces.
-
-## Moving from v0
-
-v1 imports start with `openai_agents`. The alpha.3 wheel has no `agents` alias. Keep Python workflows on `openai_agents.classic` while migrating, or use `openai_agents.realtime` for speech-to-speech applications. Classic support during v1.x focuses on major bugs and security fixes.

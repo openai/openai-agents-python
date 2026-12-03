@@ -74,6 +74,14 @@ class FunctionTool:
     This policy does not redact native call history or model events.
     """
 
+    defer_loading: bool = False
+    """Omit the function definition from the initial model context.
+
+    In Code Mode, the model can still find the function in ``ALL_TOOLS`` and call it.
+    Only defer a function if the model has a way to discover it. Codex does not
+    automatically show the definition when discovery is unavailable.
+    """
+
     def __post_init__(self) -> None:
         if self.policy_timeout is not None and (
             not math.isfinite(self.policy_timeout) or self.policy_timeout <= 0
@@ -110,55 +118,38 @@ class FunctionTool:
         return None
 
 
-# Code Mode spells out each choice in the generated function signature.
-_MAX_RANGE_ENUM_VALUES = 16
-
-
-def _model_schema(schema: dict[str, Any], expand_ranges: bool) -> dict[str, Any]:
-    """Use enum and items where the native tool schema drops bounds and prefixItems."""
+def _with_numeric_tuple_items(schema: dict[str, Any]) -> dict[str, Any]:
+    """Give fixed numeric tuples an item type the native tool schema can represent."""
     schema = schema.copy()
     for key in ("properties", "$defs"):
         if isinstance(fields := schema.get(key), dict):
             schema[key] = {
-                k: _model_schema(v, expand_ranges) if isinstance(v, dict) else v
+                k: _with_numeric_tuple_items(v) if isinstance(v, dict) else v
                 for k, v in fields.items()
             }
     for key in ("items", "additionalProperties"):
         if isinstance(child := schema.get(key), dict):
-            schema[key] = _model_schema(child, expand_ranges)
-    for key in ("anyOf", "oneOf", "allOf", "prefixItems"):
+            schema[key] = _with_numeric_tuple_items(child)
+    for key in ("anyOf", "oneOf", "allOf"):
         if isinstance(branches := schema.get(key), list):
             schema[key] = [
-                _model_schema(v, expand_ranges) if isinstance(v, dict) else v for v in branches
+                _with_numeric_tuple_items(v) if isinstance(v, dict) else v for v in branches
             ]
 
-    if expand_ranges and schema.get("type") == "integer":
-        lower = "minimum" if "minimum" in schema else "exclusiveMinimum"
-        upper = "maximum" if "maximum" in schema else "exclusiveMaximum"
-        lo, hi = schema.get(lower), schema.get(upper)
-        if (
-            type(lo) is int
-            and type(hi) is int
-            and schema.keys()
-            <= {"type", lower, upper, "title", "description", "default", "examples"}
-        ):
-            lo += lower == "exclusiveMinimum"
-            hi -= upper == "exclusiveMaximum"
-            # Bound the catalog size and keep numeric literals exact in JavaScript.
-            if -(2**53) < lo <= hi < 2**53 and hi - lo + 1 <= _MAX_RANGE_ENUM_VALUES:
-                schema["enum"] = list(range(lo, hi + 1))
-    elif schema.get("type") == "array":
-        prefix = schema.get("prefixItems")
-        if (
-            isinstance(prefix, list)
-            and prefix
-            and "items" not in schema
-            and schema.get("minItems") == schema.get("maxItems") == len(prefix)
-        ):
-            del schema["prefixItems"]
-            schema["items"] = (
-                prefix[0] if all(item == prefix[0] for item in prefix) else {"anyOf": prefix}
-            )
+    # The native schema defaults missing items to strings. Plain numbers replace
+    # that type without growing the Code Mode signature or expanding references.
+    prefix = schema.get("prefixItems")
+    if (
+        schema.get("type") == "array"
+        and isinstance(prefix, list)
+        and prefix
+        and "items" not in schema
+        and schema.get("minItems") == schema.get("maxItems") == len(prefix)
+        and prefix[0] in ({"type": "integer"}, {"type": "number"})
+        and all(item == prefix[0] for item in prefix)
+    ):
+        del schema["prefixItems"]
+        schema["items"] = prefix[0]
     return schema
 
 
@@ -185,6 +176,7 @@ def function_tool(
     input_transform: InputTransform | None = None,
     output_transform: OutputTransform | None = None,
     policy_timeout: float | None = None,
+    defer_loading: bool = False,
 ) -> FunctionTool: ...
 
 
@@ -197,6 +189,7 @@ def function_tool(
     input_transform: InputTransform | None = None,
     output_transform: OutputTransform | None = None,
     policy_timeout: float | None = None,
+    defer_loading: bool = False,
 ) -> Callable[[_Function], FunctionTool]: ...
 
 
@@ -209,8 +202,13 @@ def function_tool(
     input_transform: InputTransform | None = None,
     output_transform: OutputTransform | None = None,
     policy_timeout: float | None = None,
+    defer_loading: bool = False,
 ) -> FunctionTool | Callable[[_Function], FunctionTool]:
-    """Turn a sync or async function into a tool using its signature and docstring."""
+    """Turn a sync or async function into a tool using its signature and docstring.
+
+    Set ``defer_loading=True`` to leave the definition out of the initial context.
+    With Code Mode, the model can look it up in ``ALL_TOOLS``.
+    """
 
     def decorate(fn: _Function) -> FunctionTool:
         name = fn.__name__ if name_override is None else name_override
@@ -270,6 +268,7 @@ def function_tool(
             input_transform=input_transform,
             output_transform=output_transform,
             policy_timeout=policy_timeout,
+            defer_loading=defer_loading,
         )
 
     return decorate if func is None else decorate(func)
