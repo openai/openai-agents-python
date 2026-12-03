@@ -6,7 +6,7 @@ Codex runs the agent loop inside your Python process. It sends requests to OpenA
 
 ## One turn of the agent loop
 
-In the [shipping example](index.md#find-a-bug-in-a-python-function), one call to `agent.run()` lets the model test a rule against your Python code.
+In the [shipping tool example](index.md#find-a-bug-in-a-python-function), one call to `agent.run()` lets the model test a rule against your Python code.
 
 1. Codex sends the prompt and the tool's name, description, and input schema to the model. The function body stays in your app.
 2. The model can request `shipping_fee(total=50)`. The SDK runs the function on your worker. It prints the fee and returns `"$4.99"`.
@@ -35,9 +35,15 @@ The release wheel embeds the Rust Codex core in your Python worker. Choose where
 - **Local workspace.** Use `LocalEnvironment` to run commands on your worker. Set `workspace_directory` to the project directory.
 - **Connected executor.** Use `Sandbox` to run commands on a [Codex execution server](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#choose-where-to-run-commands).
 
-Import `LocalEnvironment` and `Sandbox` from `openai_agents.codex`.
+Import `LocalEnvironment`, `Sandbox`, and `local_sandbox` from `openai_agents.codex`.
 
-With `LocalEnvironment`, ordinary writes are limited to the workspace and allowed temporary paths. Commands can generally read outside the workspace and inherit a limited set of core environment variables. Use additional host isolation when needed.
+The [shipping repair](index.md#fix-a-failing-test) uses `async with local_sandbox(directory) as box` to start a local execution server. Pass the resulting `Sandbox` to `agent.run()` as `environment=box`. The server stops when the block ends.
+
+### Local shell and file permissions
+
+Both `LocalEnvironment` and `local_sandbox()` can run commands that read files outside the workspace. To restrict which files an agent can read, run commands on an isolated host with only the files it needs.
+
+With `LocalEnvironment`, commands normally write only to the workspace and allowed temporary paths. They inherit a limited set of environment variables.
 
 Python tools, approval handlers, and application-started stdio MCP servers run on your worker with its permissions, even when native commands run remotely. Enforce application authorization inside [Python tools](tools.md#approve-or-deny-a-call).
 

@@ -2,7 +2,7 @@
 
 # OpenAI Agents SDK for Python
 
-In v1 alpha, the **Codex harness** runs the agent loop in your Python app. With one `agent.run()`, your agent can [find a bug in a Python function](#find-a-bug-in-a-python-function).
+In v1 alpha, the **Codex harness** runs the agent loop in your Python app. With one `agent.run()`, an agent can [fix a bug in a sandbox](#fix-a-failing-test) or [reproduce it with a Python tool](#find-a-bug-in-a-python-function).
 
 ## Why Codex?
 
@@ -22,12 +22,43 @@ In v1 alpha, the **Codex harness** runs the agent loop in your Python app. With 
 <a id="hello-world-example"></a>
 <a id="example"></a>
 <a id="run-an-agent"></a>
+
+## Fix a failing test
+
+A $50 order should ship free, but the checkout quotes $4.99. The [Python example](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/local_single_turn.py) asks the agent to run the failing test, fix `shipping.py`, and rerun the test.
+
+The script opens `local_sandbox(directory)` on a temporary copy of the project and passes the sandbox to `agent.run()` as `environment=box`. After the turn, the script runs the [original tests](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/shipping/check_shipping.py) in a fresh sandbox, then discards the copy.
+
+<details class="exercise" markdown="1">
+<summary>Run the sandbox example</summary>
+
+[Local commands](runtime.md#local-shell-and-file-permissions) can read files outside the project. To avoid shell and file access, [try the Python tool](#find-a-bug-in-a-python-function).
+
+[Set up the SDK and credentials](quickstart.md). The sandbox needs `python3` and, on Linux, user namespaces.
+
+The examples aren't in the Python package. If you don't have a `v1-alpha` checkout, clone it in the same terminal.
+
+```sh
+git clone --depth 1 --branch v1-alpha https://github.com/openai/openai-agents-python.git
+cd openai-agents-python
+```
+
+Run `local_single_turn.py` from the repository root. It makes billable model requests.
+
+```sh
+python examples/codex/local_single_turn.py
+```
+
+Check that the script exits successfully and prints `Verified shipping fees below, at, and above $50.` after the agent's answer.
+
+</details>
+
 <a id="run-an-agent-with-a-python-tool"></a>
 <a id="track-an-order-with-two-tools"></a>
 
 ## Find a bug in a Python function
 
-Give your agent a customer report and a Python tool. The model can call the tool but can't see its source code. It chooses which order totals to try.
+Reproduce the same bug without granting shell or file access. The model gets a customer report and a Python tool. It chooses which order totals to try without seeing the function's source code.
 
 [Set up the SDK and credentials](quickstart.md), then save this as `check_fees.py`. Each run makes billable model requests.
 
@@ -68,11 +99,9 @@ Shipping on $50: $4.99
 Shipping on $51: free
 ```
 
-The **$50 order** should ship free. To repeat that check, set `task = "Check shipping on a $50 order."` Change `>` to `>=` and run the script again. Look for `Shipping on $50: free`.
+The **$50 order** should ship free. If the agent skips it, set `task = "Check shipping on a $50 order."` and run the script again.
 
-[Follow the agent loop](runtime.md#one-turn-of-the-agent-loop) to see how the model gets each fee.
-
-**Let the agent fix it.** [Get the sandbox examples](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md) and run `python examples/codex/local_single_turn.py`. The agent edits a temporary project. The script verifies the fix with the original tests.
+[Follow the agent loop](runtime.md#one-turn-of-the-agent-loop) to see how the model gets each fee, or [let the agent fix the bug](#fix-a-failing-test).
 
 <a id="start-here"></a>
 <a id="choose-your-path"></a>

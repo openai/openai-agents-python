@@ -234,8 +234,9 @@
     display: none;
 }
 
-/* Let readers inspect the entire URL and digest before copying a command. */
-.md-typeset .install pre > code {
+/* Show the full command, including URLs and hashes, before readers copy it. */
+.md-typeset .install pre > code,
+.md-typeset .exercise .language-sh pre > code {
     padding-top: 2rem;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
