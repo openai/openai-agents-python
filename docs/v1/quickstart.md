@@ -1,6 +1,8 @@
 # Install v1 and run your first agent
 
-Build a history tutor with v1.0.0-alpha.3. The wheel includes the Python SDK and the Codex runtime. You don't need a separate Codex CLI or Rust toolchain.
+Steps 1–4 set up v1.0.0-alpha.3 without making a model request. Step 5 runs a history tutor.
+
+The wheel includes the Python SDK and the Codex runtime. You don't need a separate Codex CLI or Rust toolchain.
 
 <a id="1-create-a-separate-environment"></a>
 
@@ -102,6 +104,8 @@ $env:OPENAI_API_KEY = [Net.NetworkCredential]::new("", $key).Password
 
 The example uses `gpt-5.4`. If your project lacks access, change `OPENAI_MODEL` to another [model](https://developers.openai.com/api/docs/models) that your project can use with Codex.
 
+Setup is complete. In this terminal, you can [investigate the shipping charge](index.md#find-a-bug-in-a-python-function), run another guide's example, or try the tutor below.
+
 ## 5. Run the tutor
 
 Save this as `tutor.py`. The tutor needs no access to your shell or files.
@@ -121,7 +125,7 @@ result = asyncio.run(agent.run(question))
 print(result.output_text)
 ```
 
-In alpha.3, `instructions` adds to the default Codex prompt. `agent.run()` runs one turn. Read the answer from `result.output_text`.
+In alpha.3, [`instructions`](runtime.md#set-agent-instructions) adds to the default Codex prompt. `agent.run()` runs one turn. Read the answer from `result.output_text`.
 
 In an async function or a notebook cell that supports `await`, replace the `asyncio.run()` line with `result = await agent.run(question)`.
 
@@ -138,8 +142,8 @@ Expect an answer such as "The Western Roman Empire fell in 476 CE." Try changing
 <a id="stream-the-answer"></a>
 <a id="ask-a-follow-up"></a>
 
-- [Stream the answer](streaming.md#display-text-as-it-arrives) with `agent.stream()`.
-- [Ask a follow-up](sessions.md#keep-a-session-open-for-follow-up-questions) with `agent.session()` so the tutor can use its first answer.
+- [Stream a new answer](streaming.md#display-text-as-it-arrives) with `agent.stream()`.
+- [Ask a question and a follow-up](sessions.md#keep-a-session-open-for-follow-up-questions) in a single `agent.session()`.
 - [Add an order lookup tool](tools.md) or [compare the tutor with v0](migration.md).
 
 <a id="build-from-source"></a>

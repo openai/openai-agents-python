@@ -4,7 +4,7 @@ A session keeps conversation history available across turns.
 
 ## Keep a session open for follow-up questions
 
-Complete the [Quickstart](quickstart.md), then save this as `followup.py`. Running it makes billable model requests.
+[Set up the SDK and credentials](quickstart.md), then save this as `followup.py`. Running it makes billable model requests.
 
 ```python
 import asyncio

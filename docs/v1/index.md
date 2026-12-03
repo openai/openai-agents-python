@@ -29,7 +29,7 @@ In v1 alpha, the **Codex harness** runs the agent loop in your Python app. With 
 
 Give your agent a customer report and a Python tool. The model can call the tool but can't see its source code. It chooses which order totals to try.
 
-After the [quickstart](quickstart.md), save this as `check_fees.py`. Running it makes billable model requests.
+[Set up the SDK and credentials](quickstart.md), then save this as `check_fees.py`. Each run makes billable model requests.
 
 ```python
 import asyncio
@@ -80,6 +80,7 @@ The **$50 order** should ship free. To repeat that check, set `task = "Check shi
 
 ## Build your agent
 
+- [Set agent instructions](runtime.md#set-agent-instructions) for every turn.
 - [Require approval for a tool call](tools.md#approve-or-deny-a-call) before an order lookup.
 - [Continue a conversation](sessions.md) with `agent.session()`.
 - [Stream an answer](streaming.md) with `agent.stream()`.

@@ -27,7 +27,7 @@ In v1 alpha, the **Codex harness** runs the agent loop in your Python app. With 
 
 Give your agent a customer report and a Python tool. The model can call the tool but can't see its source code. It chooses which order totals to try.
 
-After the [quickstart](docs/v1/quickstart.md), save this as `check_fees.py`. Running it makes billable model requests.
+[Set up the SDK and credentials](docs/v1/quickstart.md), then save this as `check_fees.py`. Each run makes billable model requests.
 
 ```python
 import asyncio
@@ -82,6 +82,8 @@ The **$50 order** should ship free. To repeat that check, set `task = "Check shi
 - [Stream an answer](docs/v1/streaming.md) with `agent.stream()`.
 - [Validate a JSON answer](docs/v1/results.md) before using it in Python.
 - [Choose where commands run](docs/v1/runtime.md#where-code-runs).
+
+On `v1-alpha`, [agent instructions](docs/v1/runtime.md#set-agent-instructions) replace the default Codex prompt. To append your text as in alpha.3, add `instructions_mode="codex"`.
 
 With a [development build](native/codex/README.md#build-from-source), you can also [call a specialist agent as a tool](examples/codex/README.md#trace-a-reviewed-result-offline) or [choose which MCP tools to expose](examples/codex/tool_access.md#expose-selected-mcp-tools).
 

@@ -80,6 +80,8 @@ async def answer(model: str, prompt: str) -> str | None:
 print(asyncio.run(answer(os.environ["OPENAI_MODEL"], "Suggest a walk in Lisbon.")))
 ```
 
+In alpha.3, Codex appends "Help plan a trip." to its default prompt. On the development branch, that sentence replaces the prompt unless you [set `instructions_mode="codex"`](docs/v1/runtime.md#set-agent-instructions).
+
 `result.output_text` holds the last assistant message's text, or `None` if no text is available. [Check the message's phase](docs/v1/streaming.md#use-the-completed-result) if you need to exclude commentary.
 
 ## Check what the workflow relies on

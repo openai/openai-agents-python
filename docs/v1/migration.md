@@ -65,7 +65,7 @@ Save each example as `tutor.py` in its own environment and run `python tutor.py`
 
 Work through one workflow at a time.
 
-1. **Set the model.** Pass a model ID to `Agent` and omit `name`. Codex appends your instructions to its base instructions.
+1. **Set the model.** Pass a model ID to `Agent` and omit `name`. Check whether [your instructions](runtime.md#set-agent-instructions) extend or replace the default Codex prompt.
 2. **Run a turn.** Use `await agent.run(prompt)` and drop the Codex `Runner` import. The development branch deprecates Codex `Runner` and `Agent.name`. Classic still uses its own `Runner`.
 3. **Check the output.** Read `result.output_text`, which returns text or `None`. For a typed value, [validate a JSON answer](results.md) or keep `output_type` on Classic.
 4. **Register tools.** Import `function_tool` from `openai_agents.codex`. Follow the [tool and approval example](tools.md) to register functions and check calls.

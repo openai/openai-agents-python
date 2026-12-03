@@ -4,7 +4,7 @@ A stream delivers events while the agent runs. The example below displays every 
 
 ## Display text as it arrives
 
-Complete the [Quickstart](quickstart.md), then save this as `stream.py`. Running it makes a billable model request.
+[Set up the SDK and credentials](quickstart.md), then save this as `stream.py`. Running it makes a billable model request.
 
 ```python
 import asyncio

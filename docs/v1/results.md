@@ -4,7 +4,7 @@ In alpha.3, a Codex agent returns text or `None` in `result.output_text`. To get
 
 ## Read a year from JSON
 
-Complete the [Quickstart](quickstart.md), then save this as `tutor_year.py`. You already have Pydantic as an SDK dependency.
+[Set up the SDK and credentials](quickstart.md), then save this as `tutor_year.py`. You already have Pydantic as an SDK dependency.
 
 ```python
 import asyncio
@@ -51,8 +51,6 @@ print(answer.year)
 Run `python tutor_year.py`. This makes a billable model request. If the model returns `{"year": 476}`, the script prints `476`.
 
 ## What the check covers
-
-In alpha.3, `instructions` extends the model's default Codex prompt. Here the prompt asks for JSON.
 
 The script checks the last assistant message. If its `phase` is `"commentary"`, the script stops. Some providers omit the phase. The script accepts unlabeled text for validation. If you require an explicit final answer, accept only `phase == "final_answer"`.
 

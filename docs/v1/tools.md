@@ -4,7 +4,7 @@ A tool lets the model request data or actions from your application. The SDK run
 
 ## Add an order lookup
 
-Complete the [Quickstart](quickstart.md), then save this as `orders.py`. Running it makes billable model requests.
+[Set up the SDK and credentials](quickstart.md), then save this as `orders.py`. Running it makes billable model requests.
 
 ```python
 import asyncio
@@ -30,6 +30,8 @@ print(result.output_text)
 ```
 
 Run `python orders.py`. The answer should say Friday. If a tool fails, [check whether its action completed](runtime.md#when-a-turn-fails) before retrying.
+
+`@function_tool` uses the function's name, docstring, and type hints to describe it to the model. Before calling `delivery_date`, the SDK checks that the arguments include an `order_id` string.
 
 ## Approve or deny a call
 

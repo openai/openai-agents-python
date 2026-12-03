@@ -16,6 +16,17 @@ Use `await agent.run(prompt)` for a completed turn or [stream events](streaming.
 
 [Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) explains how the [Codex core](https://github.com/openai/codex) manages a turn. [Unlocking the Codex harness](https://openai.com/index/unlocking-the-codex-harness/) describes access to that core through the App Server. The Python SDK calls the core in process.
 
+## Set agent instructions
+
+Set `instructions` on `Agent` for guidance across turns. Pass each task to `agent.run()`.
+
+- **Alpha.3.** Setting `instructions="Use metric units."` adds that rule to the default Codex prompt.
+- **Development branch.** The same setting replaces the default prompt with just "Use metric units." To append the rule, add `instructions_mode="codex"`.
+
+Omit `instructions` or pass `None` to keep the default prompt. Only development builds support `Agent.instructions_mode`. In the default `"custom"` mode, `instructions=""` clears the base prompt. In `"codex"` mode, it keeps the prompt.
+
+The development build adapts the [bundled Codex prompts](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/models.json) to start with "You are an AI agent." Codex sends permission and skill instructions separately, even if you replace or clear the base prompt.
+
 ## Where code runs
 
 The release wheel embeds the Rust Codex core in your Python worker. Choose where the agent can run commands and work with files.
@@ -32,7 +43,7 @@ Python tools, approval handlers, and application-started stdio MCP servers run o
 
 ### Investigate a failing test
 
-Prepare a disposable repository copy at `./repo-copy` with its test dependencies installed. The agent can modify that copy and run commands. Keep secrets and valuable files out of it. After the [Quickstart](quickstart.md), save this as `investigate.py` outside the copy. Running it makes billable model requests.
+Prepare a disposable repository copy at `./repo-copy` with its test dependencies installed. The agent can modify that copy and run commands. Keep secrets and valuable files out of it. [Set up the SDK and credentials](quickstart.md), then save this as `investigate.py` outside the copy. Running it makes billable model requests.
 
 ```python
 import asyncio
