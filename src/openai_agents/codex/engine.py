@@ -400,12 +400,11 @@ class Engine:
             self._settings = settings_for(agent, environment)
             if use_saved_agent and state is not None and state["sdk_settings"]["version"] == 1:
                 # Bare resume keeps the original base + suffix on this and subsequent opens.
+                base = state["sdk_settings"]["agent"].get("base_instructions")
+                params.update(base_instructions=base, instructions=agent.instructions)
                 self._settings["version"] = 1
-                for target in (params, self._settings["agent"]):
-                    del target["instructions_mode"]
-                    target["base_instructions"] = state["sdk_settings"]["agent"].get(
-                        "base_instructions"
-                    )
+                del self._settings["agent"]["instructions_mode"]
+                self._settings["agent"]["base_instructions"] = base
         callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
         snapshot: dict[str, Any] = state or {}
@@ -549,14 +548,16 @@ def _prepare_session(
         policy = "on-request" if agent.guardian or agent.approval_handler is not None else "never"
     if policy not in ("never", "on-request", "untrusted"):
         raise ValueError(f"Unknown approval policy {policy!r}")
+    if agent.instructions_mode not in ("custom", "codex"):
+        raise ValueError("instructions_mode must be 'custom' or 'codex'")
     params: dict[str, Any] = {
         "approval_policy": policy,
         "hooks": _hook_config(agent.hooks),
         "guardian": agent.guardian,
         "subagents": agent.subagents,
         "model": agent.model,
-        "instructions_mode": agent.instructions_mode,
-        "instructions": agent.instructions,
+        "base_instructions": "" if agent.instructions_mode == "custom" else None,
+        "instructions": agent.instructions or None,
         "reasoning_effort": agent.reasoning.effort if agent.reasoning else None,
         "reasoning_summary": agent.reasoning.summary if agent.reasoning else None,
         "dynamic_tools": [

@@ -40,24 +40,11 @@ use crate::events::{RunFailure, TurnEvents};
 use crate::graph::AgentGraph;
 use crate::{Input, Output, state::ConversationState};
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum InstructionsMode {
-    Custom,
-    Codex,
-    // Only snapshots saved before instructions_mode omit the field.
-    #[default]
-    #[serde(skip)]
-    Legacy,
-}
-
 #[derive(Deserialize)]
 struct OpenParams {
     model: String,
     base_instructions: Option<String>,
     instructions: Option<String>,
-    #[serde(default)]
-    instructions_mode: InstructionsMode,
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
     dynamic_tools: Vec<DynamicToolSpec>,
@@ -329,26 +316,11 @@ pub async fn open(
         .models_manager_for_config(&config)
         .get_model_info(&params.model, &config.to_models_manager_config())
         .await;
-    let (base, suffix) = match params.instructions_mode {
-        InstructionsMode::Custom => (Some(params.instructions.unwrap_or_default()), None),
-        InstructionsMode::Codex => (None, params.instructions.filter(|text| !text.is_empty())),
-        InstructionsMode::Legacy => (params.base_instructions, params.instructions),
-    };
-    let custom = base.is_some() || suffix.is_some();
-    let mut prompt = base.unwrap_or_else(|| {
-        let template = codex_prompts::render_model_instructions(&model_info);
-        // Match Codex's model-owned prompt before the suffix makes its provenance custom.
-        if matches!(params.instructions_mode, InstructionsMode::Codex)
-            && suffix.is_some()
-            && !config.update_plan_enabled
-            && config.model_catalog.is_none()
-        {
-            codex_prompts::without_update_plan_instructions(&template)
-        } else {
-            template
-        }
-    });
-    if let Some(instructions) = suffix {
+    let custom = params.base_instructions.is_some() || params.instructions.is_some();
+    let mut prompt = params
+        .base_instructions
+        .unwrap_or_else(|| codex_prompts::render_model_instructions(&model_info));
+    if let Some(instructions) = params.instructions {
         if !prompt.is_empty() {
             prompt.push_str("\n\n");
         }

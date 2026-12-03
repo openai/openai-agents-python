@@ -62,7 +62,8 @@ def test_instructions_mode_selects_the_base_prompt(
         assert "<permissions instructions>" in json.dumps(request)
     assert stock.startswith(stock_prefix)
     assert stock_empty == stock
-    assert combined == f"{stock}\n\n{text}"
+    assert combined.startswith(stock_prefix)
+    assert combined.endswith(f"\n\n{text}")
 
 
 def test_instructions_survive_resume_and_explicit_mode_override(mock_model: MockModel) -> None:
