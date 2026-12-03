@@ -25,7 +25,7 @@ In v1 alpha, the **Codex harness** runs the agent loop in your Python app. With 
 
 ## Find a bug in a Python function
 
-Your store promises free shipping on orders of $50 or more. The model can't see the function body. It checks the rule by calling `shipping_fee` with different subtotals.
+Give your agent a customer report and a Python tool. The model can call the tool but can't see its source code. It chooses which order totals to try.
 
 After the [quickstart](docs/v1/quickstart.md), save this as `check_fees.py`. Running it makes billable model requests.
 
@@ -33,15 +33,14 @@ After the [quickstart](docs/v1/quickstart.md), save this as `check_fees.py`. Run
 import asyncio
 import os
 
-from openai_agents import Agent
-from openai_agents.codex import function_tool
+from openai_agents import Agent, codex
 
 
-@function_tool
-def shipping_fee(subtotal: int) -> str:
-    """Quote shipping for a subtotal in whole dollars."""
-    fee = "free" if subtotal > 50 else "$4.99"
-    print(f"Shipping on ${subtotal}: {fee}")
+@codex.function_tool
+def shipping_fee(total: int) -> str:
+    """Quote shipping for a USD total."""
+    fee = "free" if total > 50 else "$4.99"
+    print(f"Shipping on ${total}: {fee}")
     return fee
 
 
@@ -49,16 +48,17 @@ agent = Agent(
     model=os.environ["OPENAI_MODEL"],
     tools=[shipping_fee],
 )
-prompt = (
-    "Orders of $50 or more should ship free. "
-    "Test shipping_fee below, at, and above $50. "
-    "Report any mismatch."
+task = (
+    "Orders of $50 or more ship free. "
+    "A customer says we charged them "
+    "for shipping anyway. Try up to "
+    "three totals to reproduce the bug."
 )
-result = asyncio.run(agent.run(prompt))
+result = asyncio.run(agent.run(task))
 print(result.output_text)
 ```
 
-Run `python check_fees.py`. The function prints each fee. The model chooses the inputs, so your output may vary.
+Run `python check_fees.py`. Your Python function prints the fee for each call. For example, you might see these lines before the agent's answer.
 
 ```text
 Shipping on $49: $4.99
@@ -66,9 +66,11 @@ Shipping on $50: $4.99
 Shipping on $51: free
 ```
 
-The agent should flag the charge on the **$50 order**. Change `>` to `>=` and run the script again. Look for `Shipping on $50: free`.
+The **$50 order** should ship free. To repeat that check, set `task = "Check shipping on a $50 order."` Change `>` to `>=` and run the script again. Look for `Shipping on $50: free`.
 
-[Follow the agent loop](docs/v1/runtime.md#one-turn-of-the-agent-loop) to see how the model gets each fee. To let the agent fix the same bug in a temporary project, [get the sandbox examples](examples/codex/README.md) and try `local_single_turn.py`.
+[Follow the agent loop](docs/v1/runtime.md#one-turn-of-the-agent-loop) to see how the model gets each fee.
+
+**Let the agent fix it.** [Get the sandbox examples](examples/codex/README.md) and run `python examples/codex/local_single_turn.py`. The agent edits a temporary project. The script verifies the fix with the original tests.
 
 <a id="start-here"></a>
 <a id="choose-your-path"></a>
