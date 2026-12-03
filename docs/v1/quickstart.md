@@ -26,7 +26,7 @@ py -3 -m venv .venv
 
 If you need v0 and v1 installed side by side, use separate environments. Both versions use the `openai-agents` distribution name, so installing v1 replaces v0 in that environment.
 
-Open [GitHub Releases](https://github.com/openai/openai-agents-python/releases) and choose a v1 release whose examples import `openai_agents`. Earlier v1 releases use the old `agents` imports and cannot run this guide. If no compatible release exists, Linux x86-64 users can [build from source](#build-from-source), while other platforms need a matching release wheel.
+Open the latest v1 release on [GitHub Releases](https://github.com/openai/openai-agents-python/releases). Linux x86-64 users can also [build from source](#build-from-source).
 
 Use the wheel for the system running Python.
 
@@ -69,7 +69,7 @@ Save this as `tutor.py`.
 import asyncio
 import os
 
-from openai_agents import Agent, Runner
+from openai_agents import Agent
 
 
 async def main():
@@ -77,7 +77,7 @@ async def main():
         model=os.environ["OPENAI_MODEL"],
         instructions="You answer history questions clearly and concisely.",
     )
-    result = await Runner.run(tutor, "When did the Roman Empire fall?")
+    result = await tutor.run("When did the Roman Empire fall?")
     print(result.output_text)
 
 
@@ -87,4 +87,28 @@ if __name__ == "__main__":
 
 Run `python tutor.py`. The tutor makes a billable model request and prints its answer. Codex runs the loop locally and calls the model over the network. This example grants no shell or file tools.
 
-Next, [give the agent a Python tool](runtime.md) or [compare the same call in v0 and v1](migration.md).
+## Stream the answer
+
+To print text as it arrives, add `from openai_agents.codex import TextDelta` to the imports in `tutor.py`. Replace the `tutor.run(...)` assignment and the `print(...)` line in `main()` with this block.
+
+```python
+    async with tutor.stream("When did the Roman Empire fall?") as events:
+        async for event in events:
+            if isinstance(event, TextDelta):
+                print(event.delta, end="", flush=True)
+    print()
+```
+
+## Ask a follow-up
+
+To give the tutor access to the first question and its answer during the second turn, keep a session open. Replace the two lines after the tutor definition in the original `main()` with this block.
+
+```python
+    async with tutor.session() as session:
+        first = await session.run("When did the Western Roman Empire fall?")
+        print(first.output_text)
+        second = await session.run("Who was emperor at the time?")
+        print(second.output_text)
+```
+
+Next, [give the agent a Python tool](runtime.md), [save a conversation](runtime.md#what-survives-the-turn), or [compare the same call in v0 and v1](migration.md).

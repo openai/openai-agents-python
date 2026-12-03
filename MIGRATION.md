@@ -8,14 +8,14 @@ Keep your existing v0 dependency lock and [install v1](native/codex/README.md#in
 
 ## Update existing imports
 
-To retain the earlier Python loop, move imports to `openai_agents.classic`. Realtime has its own namespace and uses Classic tools. Voice pipelines remain under Classic.
+To retain the earlier Python loop, move imports to `openai_agents.classic`. For Realtime, move all imports from `agents.realtime` to `openai_agents.realtime` and keep using Classic tools. Voice pipelines remain under Classic.
 
-| Earlier import | v1 import |
+| v0 import | v1 import |
 | --- | --- |
 | `from agents import Agent, Runner` | `from openai_agents.classic import Agent, Runner` |
 | `from agents import function_tool` | `from openai_agents.classic import function_tool` |
 | `from agents.voice import VoicePipeline` | `from openai_agents.classic.voice import VoicePipeline` |
-| `from agents.realtime import RealtimeAgent, RealtimeRunner` | `from openai_agents.realtime import RealtimeAgent, RealtimeRunner` |
+| `from agents.realtime import RealtimeAgent` | `from openai_agents.realtime import RealtimeAgent` |
 | `from agents.extensions.models.any_llm_model import AnyLLMModel` | `from openai_agents.classic.extensions.models.any_llm_model import AnyLLMModel` |
 | `from agents.extensions.models.litellm_model import LitellmModel` | `from openai_agents.classic.extensions.models.litellm_model import LitellmModel` |
 | `from agents.sandbox import SandboxAgent` | `from openai_agents.classic.sandbox import SandboxAgent` |
@@ -23,9 +23,11 @@ To retain the earlier Python loop, move imports to `openai_agents.classic`. Real
 | `from agents import __version__` | `from openai_agents import __version__` |
 | Other v0 SDK paths | Move `agents.realtime.*` to `openai_agents.realtime.*` and remaining v0 paths to `openai_agents.classic.*`. |
 
+When porting a v0 Realtime session to a v1 build with `RealtimeAgent.start()`, drop the deprecated `RealtimeRunner` import and constructor. Replace `async with await runner.run() as session:` with `async with agent.start() as session:`. Pass any `model`, `config`, `context`, and `model_config` arguments directly to `start()`.
+
 Install the [optional dependencies](native/codex/README.md#install-optional-dependencies) for the features you use, such as `voice`, `any-llm`, or `litellm`. Importing the SDK alone does not install those dependencies.
 
-The repository's historical v0 documentation, examples, and tests still use earlier imports in places. Apply this mapping to copied examples. If you used `agents.classic` from an earlier v1 build, replace that prefix with `openai_agents.classic`.
+Apply this mapping to imports in examples you copy from the v0 documentation.
 
 Check each import before replacing a prefix. An application can also have its own module named `agents`. Update dynamic imports and test patch targets, and check third-party libraries for dependencies on the old package path.
 
@@ -45,7 +47,7 @@ async def answer(model: str, prompt: str) -> str:
 
 ## Port a text turn to Codex
 
-Import `Agent` and `Runner` from `openai_agents` to use Codex. These are the same classes exported by `openai_agents.codex`. If you used an earlier Codex build with `agents` imports, move its helpers to `openai_agents.codex` and check the current [session API](native/codex/README.md#run-and-resume-a-conversation).
+Import `Agent` from `openai_agents`, omit `name`, and replace `await Runner.run(agent, prompt)` with `await agent.run(prompt)`. Both `Runner` and `Agent.name` are deprecated in the v1 Codex runtime.
 
 If you use a Classic model adapter, review routing and credentials before you switch. Codex sends its own model requests.
 
@@ -55,19 +57,19 @@ Set `OPENAI_API_KEY` and `OPENAI_MODEL` in the v1 environment. Save this as `gui
 import asyncio
 import os
 
-from openai_agents import Agent, Runner
+from openai_agents import Agent
 
 
 async def answer(model: str, prompt: str) -> str | None:
-    agent = Agent(name="Guide", model=model, instructions="Help plan a trip.")
-    result = await Runner.run(agent, prompt)
+    agent = Agent(model=model, instructions="Help plan a trip.")
+    result = await agent.run(prompt)
     return result.output_text
 
 
 print(asyncio.run(answer(os.environ["OPENAI_MODEL"], "Suggest a walk in Lisbon.")))
 ```
 
-`await agent.run(prompt)` uses the same Codex API as `await Runner.run(agent, prompt)`. Read `output_text` for Codex and `final_output` for Classic. If Codex returns no final text, `output_text` is `None`.
+Read `output_text` for Codex and `final_output` for Classic. If Codex returns no final text, `output_text` is `None`.
 
 ## Check what the workflow relies on
 

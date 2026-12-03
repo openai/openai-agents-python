@@ -4,6 +4,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias, cast
 
+from typing_extensions import deprecated as _deprecated
+
 ExecutionStatus: TypeAlias = Literal["in_progress", "completed", "failed", "declined"]
 
 
@@ -79,11 +81,16 @@ class WebSearchItem(_Item):
     query: str
     action: dict[str, Any] | None
     results: list[dict[str, Any]] | None
+    """Deprecated. Hosted search sets this to `None`. Inspect `query` and `action`."""
+
     type: Literal["web_search"] = field(default="web_search", init=False)
 
 
+@_deprecated("Use MessageItem for plan text in assistant messages.", category=None)
 @dataclass(frozen=True, kw_only=True)
 class PlanItem(_Item):
+    """Deprecated. Read plans written as assistant text from `MessageItem.text`."""
+
     text: str
     type: Literal["plan"] = field(default="plan", init=False)
 

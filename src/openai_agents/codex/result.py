@@ -76,3 +76,4 @@ class RunResult:
 
 
 TurnResult = RunResult
+"""Deprecated. Use `RunResult`."""

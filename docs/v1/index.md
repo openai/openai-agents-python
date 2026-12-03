@@ -41,7 +41,7 @@ Save this order lookup as `orders.py`.
 import asyncio
 import os
 
-from openai_agents import Agent, Runner
+from openai_agents import Agent
 from openai_agents.codex import function_tool
 
 
@@ -56,7 +56,7 @@ agent = Agent(
     instructions="Use delivery_date to check the order before you answer.",
     tools=[delivery_date],
 )
-result = asyncio.run(Runner.run(agent, "When will order A12 arrive?"))
+result = asyncio.run(agent.run("When will order A12 arrive?"))
 print(result.output_text)
 ```
 
@@ -73,6 +73,7 @@ Check that the answer reports Friday as the delivery day. To see each step, [fol
 
 ## Next steps
 
+- [Stream the answer](quickstart.md#stream-the-answer) with `agent.stream(prompt)` or [ask a follow-up](quickstart.md#ask-a-follow-up) with `agent.session()`.
 - Give an agent access to files or commands by choosing [where code runs](runtime.md#where-code-runs).
 - Continue a conversation or resume it later with [sessions and checkpoints](runtime.md#what-survives-the-turn).
 - For a v0 workflow, start with [Compare v0 and v1](migration.md). If it uses a Python model adapter such as LiteLLM, keep it on the supported **Classic** subpackage, `openai_agents.classic`, while you migrate.

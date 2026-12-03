@@ -1,6 +1,6 @@
 # How the Codex runtime works
 
-The **Codex harness** runs the agent loop inside your Python process. In v1, `openai_agents.Runner` calls the Rust Codex core to send a request to the model. If the model requests a tool, the harness runs the tool and sends the result back to the model. This repeats until the turn ends.
+The **Codex harness** runs the agent loop inside your Python process. When you call `await agent.run(prompt)`, the Rust Codex core sends a request to the model. If the model requests a tool, the harness runs the tool and sends the result back to the model. This repeats until the turn ends.
 
 ## Follow an order lookup through one turn
 
@@ -10,7 +10,7 @@ Suppose a customer asks when their order will arrive. Only your application know
 import asyncio
 import os
 
-from openai_agents import Agent, Runner
+from openai_agents import Agent
 from openai_agents.codex import function_tool
 
 
@@ -26,7 +26,7 @@ async def main():
         instructions="Use delivery_date to check the order before you answer.",
         tools=[delivery_date],
     )
-    result = await Runner.run(agent, "When will order A12 arrive?")
+    result = await agent.run("When will order A12 arrive?")
     print(result.output_text)
 
 
@@ -36,7 +36,7 @@ if __name__ == "__main__":
 
 When the model requests the lookup, the turn goes through four steps.
 
-1. **Python starts the turn.** `Runner.run(agent, prompt)` passes the prompt, instructions, and tool definition through a Python binding (PyO3) to the Rust Codex engine in the same process. `agent.run(prompt)` takes the same path.
+1. **Python starts the turn.** `agent.run(prompt)` passes the prompt, instructions, and tool definition through a Python binding (PyO3) to the Rust Codex engine in the same process.
 2. **Codex calls the model.** The model sees the description and argument schema for `delivery_date`. It can request a call with `order_id="A12"`. The function body stays in your application.
 3. **Python runs the tool.** The SDK dispatches the call to `delivery_date` on your worker. Codex adds the returned value, `Friday`, to the conversation and sends the next request. A turn can include several tool calls.
 4. **Python receives the result.** When the model finishes, the [result](ref/codex/result.md) includes the reply, the items produced during the turn, usage, and a checkpoint. For a live UI, use `agent.stream(prompt)` to receive [events](ref/codex/events.md) as the turn progresses.

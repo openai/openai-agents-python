@@ -79,3 +79,27 @@ def test_realtime_uses_classic_tools():
         model.assert_complete()
 
     asyncio.run(connect())
+
+
+def test_realtime_agent_start():
+    async def connect():
+        agent = realtime.RealtimeAgent[str](
+            name="Helper", instructions=lambda ctx, agent: f"{agent.name} assists {ctx.context}."
+        )
+        model = ScriptedRealtimeModel()
+        session = agent.start(
+            model=model,
+            config={"model_settings": {"voice": "coral"}},
+            context="Kai",
+            model_config={"call_id": "test-call"},
+        )
+        assert not model.connect_calls
+        async with session:
+            (call,) = model.connect_calls
+            assert call["call_id"] == "test-call"
+            settings = call["initial_model_settings"]
+            assert settings["instructions"] == "Helper assists Kai."
+            assert settings["voice"] == "coral"
+        assert model.close_calls == 1
+
+    asyncio.run(connect())

@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from typing_extensions import deprecated as _deprecated
+
 __all__ = ["InstructionSource", "ProjectInstructions", "load_project_instructions"]
 
 
@@ -64,6 +66,7 @@ class ProjectInstructions:
         return hashlib.sha256(self.instructions.encode("utf-8")).hexdigest()
 
 
+@_deprecated("Use workspace AGENTS.md or pass trusted text to Agent.instructions.", category=None)
 def load_project_instructions(
     *,
     root: Path,
@@ -74,7 +77,12 @@ def load_project_instructions(
     allow_imports: bool = False,
     import_files: tuple[Path, ...] = (),
 ) -> ProjectInstructions:
-    """Load trusted user guidance, then each root-to-cwd directory's named files.
+    """Deprecated. Let Codex discover `AGENTS.md` in an existing workspace.
+
+    With `environment=None`, pass trusted text to `Agent(instructions=...)`.
+    Applications that load files must enforce their own source and size limits.
+
+    This loader reads trusted user guidance, then each root-to-cwd directory's named files.
 
     Paths must be absolute, without ``..`` or symlink components; cwd must be
     under root. All configured filenames are loaded in order in each directory.
