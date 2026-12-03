@@ -20,6 +20,8 @@ The examples above exercise released sandbox workflows. The offline examples and
 python -c "from openai_agents.codex.testing import mock_responses; from openai_agents.codex.extensions.tracing import trace_stream"
 ```
 
+For per-call replay on Temporal 1.28.0, see [Use Codex with existing Temporal activities](temporal.md).
+
 ### Trace a reviewed result offline
 
 Install `opentelemetry-sdk`, then run the example from the repository root.
