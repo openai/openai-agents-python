@@ -70,6 +70,12 @@ class Agent:
     Codex supplies separate permission and skill messages in either mode.
     """
 
+    allow_code_mode: bool = True
+    """Allow Codex to offer its ``exec`` and ``wait`` tools when the model uses Code Mode.
+
+    Set to ``False`` to offer tools for direct calls.
+    """
+
     def as_tool(
         self,
         tool_name: str,

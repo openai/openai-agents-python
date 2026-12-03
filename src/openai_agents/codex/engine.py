@@ -616,6 +616,7 @@ def _prepare_session(
         "hooks": _hook_config(agent.hooks),
         "guardian": agent.guardian,
         "subagents": agent.subagents,
+        "allow_code_mode": agent.allow_code_mode,
         "model": agent.model,
         "base_instructions": None if append else agent.instructions,
         "instructions": (agent.instructions or None) if append else None,

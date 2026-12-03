@@ -116,6 +116,56 @@ def test_prompt_cache_identity_survives_turns_and_reopen(mock_model: MockModel) 
     assert len({keys[0], *keys[4:]}) == 3
 
 
+def test_agent_can_opt_out_of_code_mode_for_direct_tool_calls(mock_model: MockModel) -> None:
+    @function_tool
+    def greet(name: str) -> str:
+        return f"Hello, {name}!"
+
+    agent = Agent(model="gpt-6.1-sol", tools=[greet], allow_code_mode=False)
+    mock_model.call("greet", {"name": "Jo"})
+    mock_model.reply("Done.")
+    asyncio.run(asyncio.wait_for(agent.run("Greet Jo.", environment=None), timeout=20))
+
+    first, second = mock_model.requests
+    tools = next(item["tools"] for item in first["input"] if item["type"] == "additional_tools")
+    functions = next(group["tools"] for group in tools if group.get("name") == "functions")
+    names = {tool["name"] for tool in functions}
+    assert "greet" in names
+    assert names.isdisjoint({"exec", "wait"})
+    output = next(
+        item["output"] for item in second["input"] if item["type"] == "function_call_output"
+    )
+    assert output == "Hello, Jo!"
+
+
+@pytest.mark.parametrize(("allow_code_mode", "expected"), [(False, "unsupported"), (True, "ran")])
+def test_prepared_session_restores_code_mode_after_rebind(
+    mock_model: MockModel, allow_code_mode: bool, expected: str
+) -> None:
+    mock_model.respond(
+        {"type": "custom_tool_call", "name": "exec", "call_id": "call_exec", "input": 'text("ran")'}
+    )
+    mock_model.reply("Done.")
+
+    async def chat() -> None:
+        storage = InMemorySessionStorage()
+        original = Agent(model="gpt-6.1-sol", allow_code_mode=not allow_code_mode)
+        async with original.session(storage=storage, environment=None) as session:
+            session_id = session.id
+        current = Agent(model="gpt-6.1-sol", allow_code_mode=allow_code_mode)
+        async with current.session(session_id=session_id, storage=storage):
+            pass
+        async with Session.resume(session_id, storage=storage) as session:
+            await session.run("Continue.")
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=20))
+    _, second = mock_model.requests
+    output = next(
+        item["output"] for item in second["input"] if item["type"] == "custom_tool_call_output"
+    )
+    assert expected in str(output)
+
+
 def test_application_search_uses_only_the_selected_backend(mock_model: MockModel) -> None:
     calls: list[str] = []
 
