@@ -47,11 +47,17 @@ def test_model_sees_the_signature_and_receives_the_result(mock_model, workspace)
     assert json.loads(output) == {"total": 25}
 
 
-def test_code_mode_can_call_an_async_tool_by_its_public_name(mock_model, workspace):
+@pytest.fixture
+def greeting_agent():
     @function_tool(name_override="welcome")
     async def greet(name: str) -> str:
+        """Welcome a guest by name."""
         return f"Hello, {name}!"
 
+    return Agent(model="gpt-6-sol", tools=[greet])
+
+
+def test_code_mode_can_call_an_async_tool_by_its_public_name(mock_model, workspace, greeting_agent):
     mock_model.respond(
         {
             "type": "custom_tool_call",
@@ -61,12 +67,43 @@ def test_code_mode_can_call_an_async_tool_by_its_public_name(mock_model, workspa
         }
     )
     mock_model.reply("Done.")
-    agent = Agent(model="gpt-6-sol", tools=[greet])
-    result = asyncio.run(agent.run("Welcome Jo.", workspace=workspace))
+    result = asyncio.run(greeting_agent.run("Welcome Jo.", workspace=workspace))
     assert any(
         isinstance(item, ToolCallOutputItem) and item.output == "Hello, Jo!"
         for item in result.new_items
     )
+
+
+def test_code_mode_can_discover_and_call_a_deferred_function(mock_model, greeting_agent):
+    @function_tool(defer_loading=True)
+    def translate_greeting(target_language: str) -> str:
+        """Translate a greeting."""
+        return f"Greeting in {target_language}"
+
+    greeting_agent.tools.append(translate_greeting)
+    mock_model.respond(
+        {
+            "type": "custom_tool_call",
+            "name": "exec",
+            "call_id": "translate",
+            "input": """
+                const match = ALL_TOOLS.find(t => t.description.includes("Translate a greeting"));
+                text(match.description);
+                text(await tools[match.name]({target_language: "French"}));
+            """,
+        }
+    )
+    mock_model.reply("Done.")
+    asyncio.run(greeting_agent.run("Say hello in French.", environment=None))
+
+    first, second = mock_model.requests
+    initial = json.dumps(first)
+    assert "Welcome a guest by name." in initial
+    assert "Translate a greeting." not in initial
+    assert "target_language" not in initial
+    output = next(i["output"] for i in second["input"] if i["type"] == "custom_tool_call_output")
+    assert "target_language" in str(output)
+    assert "Greeting in French" in str(output)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

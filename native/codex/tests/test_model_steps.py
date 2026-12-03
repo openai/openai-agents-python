@@ -123,6 +123,9 @@ def test_unsupported_options_fail_before_dispatch():
         with pytest.raises(RunError, match="without policies"):
             protected = replace(tool, needs_approval=True)
             asyncio.run(Runner.run(replace(agent, tools=[protected]), "hi"))
+        with pytest.raises(RunError, match="defer_loading"):
+            deferred = replace(tool, defer_loading=True)
+            asyncio.run(Runner.run(replace(agent, tools=[deferred]), "hi"))
 
         @function_tool
         def blocking() -> str:

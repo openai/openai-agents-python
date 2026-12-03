@@ -74,6 +74,14 @@ class FunctionTool:
     This policy does not redact native call history or model events.
     """
 
+    defer_loading: bool = False
+    """Omit the function definition from the initial model context.
+
+    In Code Mode, the model can still find the function in ``ALL_TOOLS`` and call it.
+    Only defer a function if the model has a way to discover it. Codex does not
+    automatically show the definition when discovery is unavailable.
+    """
+
     def __post_init__(self) -> None:
         if self.policy_timeout is not None and (
             not math.isfinite(self.policy_timeout) or self.policy_timeout <= 0
@@ -168,6 +176,7 @@ def function_tool(
     input_transform: InputTransform | None = None,
     output_transform: OutputTransform | None = None,
     policy_timeout: float | None = None,
+    defer_loading: bool = False,
 ) -> FunctionTool: ...
 
 
@@ -180,6 +189,7 @@ def function_tool(
     input_transform: InputTransform | None = None,
     output_transform: OutputTransform | None = None,
     policy_timeout: float | None = None,
+    defer_loading: bool = False,
 ) -> Callable[[_Function], FunctionTool]: ...
 
 
@@ -192,8 +202,13 @@ def function_tool(
     input_transform: InputTransform | None = None,
     output_transform: OutputTransform | None = None,
     policy_timeout: float | None = None,
+    defer_loading: bool = False,
 ) -> FunctionTool | Callable[[_Function], FunctionTool]:
-    """Turn a sync or async function into a tool using its signature and docstring."""
+    """Turn a sync or async function into a tool using its signature and docstring.
+
+    Set ``defer_loading=True`` to leave the definition out of the initial context.
+    With Code Mode, the model can look it up in ``ALL_TOOLS``.
+    """
 
     def decorate(fn: _Function) -> FunctionTool:
         name = fn.__name__ if name_override is None else name_override
@@ -253,6 +268,7 @@ def function_tool(
             input_transform=input_transform,
             output_transform=output_transform,
             policy_timeout=policy_timeout,
+            defer_loading=defer_loading,
         )
 
     return decorate if func is None else decorate(func)
