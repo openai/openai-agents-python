@@ -177,9 +177,9 @@ Pass `Sandbox(id="build-7", url="wss://gateway.example.com/sandboxes/build-7", c
 
 ## Store sessions in Postgres
 
-Install the `postgres` extra as described under [optional dependencies](#install-optional-dependencies). Set `DATABASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL`. Initialize the store once at application startup. Use the same database and conversation ID on each worker.
+Install the [`postgres` extra](#install-optional-dependencies) and set `DATABASE_URL` to the connection string for a private test database. [Set your API key and model](../../docs/v1/quickstart.md#4-set-your-api-key-and-model).
 
-The example creates database tables, saves conversation data, and sends two billable model requests. Keep database credentials and stored conversations private.
+Save this as `booking.py`. The script creates the `agents_codex_conversations` table if needed. It makes billable model requests and saves both turns.
 
 ```python
 import asyncio
@@ -188,19 +188,34 @@ import os
 from openai_agents import Agent
 from openai_agents.codex.postgres import PostgresConversationStore
 
+
 async def main():
     store = PostgresConversationStore(os.environ["DATABASE_URL"])
     await store.initialize()
     agent = Agent(model=os.environ["OPENAI_MODEL"])
-    first = await agent.run("Pick a cafe.", store=store, conversation_id="booking-42")
-    second = await agent.run("Which one?", store=store, conversation_id="booking-42")
+
+    first = await agent.run(
+        "I booked a table at Elm Cafe.",
+        store=store,
+        conversation_id="booking-42",
+    )
+    second = await agent.run(
+        "Which cafe did I book?",
+        store=store,
+        conversation_id="booking-42",
+    )
     assert second.state.thread_id == first.state.thread_id
+    print(second.output_text)
 
 
 asyncio.run(main())
 ```
 
-The store holds a transaction and connection for the turn. A competing worker receives `RunError(code="conversation_busy")`. If a commit fails, inspect the stored state before retrying because tools may already have performed side effects.
+Run `python booking.py`. The answer should name Elm Cafe. Running the script again continues the history for `booking-42`. A new ID starts a new conversation.
+
+Initialize the store at application startup. Workers can continue a conversation by using the same database and ID. Keep credentials and history private. Check the authenticated user's access before reusing an ID.
+
+The store holds a connection and a transaction for each turn. A competing worker using the same ID gets a `RunError` with code `conversation_busy`. If a commit fails, check the stored history and any actions the tools took before retrying.
 
 ## Hooks, approvals, and child agents
 
@@ -381,6 +396,14 @@ In a [fresh virtual environment](#create-an-environment), run the following comm
 python -m pip install .
 python -I -m openai_agents.codex
 ```
+
+The development build and alpha.3 can report the same SDK and Codex versions. Before running the offline examples, check that you can import their test helper.
+
+```sh
+python -I -c "from openai_agents.codex.testing import mock_responses"
+```
+
+If the import succeeds, the command exits without output. Alpha.3 raises `ModuleNotFoundError`. To run the examples, activate the environment where you installed `v1-alpha`.
 
 ## Test without an API key
 

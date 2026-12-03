@@ -48,8 +48,14 @@ RELEASE_MODULES = {
     "postgres": f"[Store conversations in PostgreSQL]({NATIVE_GUIDE}#store-sessions-in-postgres).",
     "sandbox/gateway": "[Connect through an outbound gateway]"
     f"({NATIVE_GUIDE}#connect-through-an-outbound-gateway).",
-    "engine": None,
-    "version": None,
+    "engine": "To see the embedded runtime version without opening a session, "
+    "call `codex_version()` from `openai_agents.codex` or run the "
+    "[offline installation check](../../quickstart.md#3-check-the-installation).",
+    "version": "Import the SDK version with `from openai_agents import __version__`. "
+    "The alpha.3 wheel and a newer source build can both report `1.0.0a3`. "
+    "Check whether you can import the feature you need. "
+    "The [offline installation check](../../quickstart.md#3-check-the-installation) "
+    "prints the Codex runtime version.",
 }
 
 DEVELOPMENT_EXAMPLES = {
@@ -63,6 +69,14 @@ DEVELOPMENT_EXAMPLES = {
     f"({EXAMPLES}/tool_access.md#expose-selected-mcp-tools).",
     "extensions/project_instructions": "[Load project instructions]"
     f"({EXAMPLES}/tool_access.md#load-explicit-project-guidance).",
+    "extensions/redis": "Pass a `RedisSessionStorage` instance as `storage=` to "
+    "[reopen a session by ID](../../../sessions.md#reopen-a-session-with-sqlite) "
+    "as in the SQLite example. Close the Redis client with `await client.aclose()` "
+    "when you finish using it.",
+    "extensions/store_filter": "Your async transform must return a `ConversationState` "
+    "to save the snapshot or raise an exception to reject it. Returning `None` raises "
+    "`TypeError`. To skip a write and preserve the existing snapshot, "
+    "set `record.state = None` inside the store lock.",
     "extensions/tracing": "[Trace a reviewed result offline]"
     f"({EXAMPLES}/README.md#trace-a-reviewed-result-offline).",
     "testing": "[Test a session offline]"
@@ -78,7 +92,12 @@ def reference_page(relative: Path) -> str:
     # Material uses the navigation label as the H1. Keep the original heading links.
     anchor = "codex" if name == "__init__" else relative.stem.replace("_", "-")
     path = f"src/openai_agents/codex/{relative.as_posix()}"
-    source = f"[`{module}`]({REPO_URL}/blob/v1-alpha/{path})"
+    label = f"`{module}`"
+    if "/" in name:
+        # Let long import paths wrap before the module name on phones.
+        package, leaf = module.rsplit(".", 1)
+        label = f"<code>{package}.<wbr>{leaf}</code>"
+    source = f"[{label}]({REPO_URL}/blob/v1-alpha/{path})"
     page = f'<a id="{anchor}"></a>\n\n'
     if name in RELEASE_MODULES:
         example = RELEASE_MODULES[name]
