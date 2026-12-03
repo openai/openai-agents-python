@@ -200,6 +200,7 @@ def function_tool(
 
 
 tool = function_tool
+"""Deprecated. Import `function_tool` from `openai_agents.codex`."""
 
 
 def _tool_arguments(

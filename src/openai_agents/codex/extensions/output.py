@@ -30,7 +30,7 @@ async def accept_output(
 ) -> AcceptedOutput:
     """Consume one turn exclusively and return its text only after application acceptance.
 
-    Pass an Agent/Session stream or a Runner/Agent/Session run awaitable.
+    Pass a stream or a run awaitable from an Agent or Session.
 
     Each non-result stream event triggers on_progress without exposing event payloads.
 

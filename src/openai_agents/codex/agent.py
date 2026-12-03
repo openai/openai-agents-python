@@ -6,6 +6,8 @@ from os import PathLike
 from types import EllipsisType
 from typing import Literal
 
+from typing_extensions import deprecated as _deprecated
+
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError
@@ -35,7 +37,7 @@ class Agent:
     """The model ID to use for inference."""
 
     name: str | None = None
-    """A human-readable name for the agent."""
+    """Deprecated. Omit `name` and keep any display label in your application."""
 
     instructions: str | None = None
     """Instructions to append to the default or custom base instructions."""
@@ -92,9 +94,12 @@ class Agent:
 
         A trusted output extractor can inspect the completed result and validate its returned text.
 
-        Errors and cancellation follow the existing function-tool and Runner lifecycle.
+        Errors and cancellation follow the function-tool and agent run lifecycle.
 
         The application owns durable nested resume, execution limits, and completion verification.
+
+        `workspace=path` and `sandbox=box` are deprecated. Use
+        `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
         """
 
         @function_tool(
@@ -127,7 +132,11 @@ class Agent:
         storage: SessionStorage | None = None,
         session_id: str | None = None,
     ) -> Session:
-        """Open a conversation for multiple turns with `async with`."""
+        """Open a conversation for multiple turns with `async with`.
+
+        `workspace=path` and `sandbox=box` are deprecated. Use
+        `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
+        """
         return Session(
             self,
             environment=environment,
@@ -152,7 +161,17 @@ class Agent:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
     ) -> RunResult:
-        """Run one turn in a fresh session from an explicit snapshot or a stored ID."""
+        """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
+
+        The following arguments are deprecated.
+
+        - `text=` → pass the prompt positionally or use `input=`.
+        - `workspace=path` → use `environment=LocalEnvironment(workspace_directory=path)`.
+        - `sandbox=box` → use `environment=box`.
+        - `store=` and `conversation_id=` → use `storage=` for a generated ID. To resume
+          an older key, pass `storage=`, `session_id=` and `environment=` (`environment=None`
+          for no executor). Session storage can checkpoint interrupted turns.
+        """
         text = _turn_input(input, text)
         return await _drain(
             self.stream(
@@ -183,7 +202,17 @@ class Agent:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
-        """Yield live events, then the result after shutdown and any store commit."""
+        """Yield live events, then the result after shutdown and any store commit.
+
+        The following arguments are deprecated.
+
+        - `text=` → pass the prompt positionally or use `input=`.
+        - `workspace=path` → use `environment=LocalEnvironment(workspace_directory=path)`.
+        - `sandbox=box` → use `environment=box`.
+        - `store=` and `conversation_id=` → use `storage=` for a generated ID. To resume
+          an older key, pass `storage=`, `session_id=` and `environment=` (`environment=None`
+          for no executor). Session storage can checkpoint interrupted turns.
+        """
         text = _turn_input(input, text)
         if store is not None and storage is not None:
             raise ValueError("Pass either store or storage")
@@ -212,8 +241,9 @@ class Agent:
         yield result
 
 
+@_deprecated("Use await agent.run(prompt).", category=None)
 class Runner:
-    """Run a turn with a Codex agent."""
+    """Deprecated. Use `await agent.run(prompt)` for a Codex turn."""
 
     @staticmethod
     async def run(
@@ -230,7 +260,7 @@ class Runner:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
     ) -> RunResult:
-        """Run the agent once, using the same session options as Agent.run."""
+        """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         if not isinstance(agent, Agent):
             raise TypeError("Use openai_agents.classic.Runner for Classic agents")
         return await agent.run(

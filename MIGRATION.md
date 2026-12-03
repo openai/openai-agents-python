@@ -45,7 +45,7 @@ async def answer(model: str, prompt: str) -> str:
 
 ## Port a text turn to Codex
 
-Import `Agent` and `Runner` from `openai_agents` to use Codex. These are the same classes exported by `openai_agents.codex`. If you used an earlier Codex build with `agents` imports, move its helpers to `openai_agents.codex` and check the current [session API](native/codex/README.md#run-and-resume-a-conversation).
+Import `Agent` from `openai_agents` and run the turn with `await agent.run(prompt)`. If you used an earlier Codex build with `agents` imports, move its helpers to `openai_agents.codex`. Check the [deprecated Codex APIs and their replacements](docs/v1/migration.md#migrate-an-earlier-codex-preview).
 
 If you use a Classic model adapter, review routing and credentials before you switch. Codex sends its own model requests.
 
@@ -55,19 +55,19 @@ Set `OPENAI_API_KEY` and `OPENAI_MODEL` in the v1 environment. Save this as `gui
 import asyncio
 import os
 
-from openai_agents import Agent, Runner
+from openai_agents import Agent
 
 
 async def answer(model: str, prompt: str) -> str | None:
-    agent = Agent(name="Guide", model=model, instructions="Help plan a trip.")
-    result = await Runner.run(agent, prompt)
+    agent = Agent(model=model, instructions="Help plan a trip.")
+    result = await agent.run(prompt)
     return result.output_text
 
 
 print(asyncio.run(answer(os.environ["OPENAI_MODEL"], "Suggest a walk in Lisbon.")))
 ```
 
-`await agent.run(prompt)` uses the same Codex API as `await Runner.run(agent, prompt)`. Read `output_text` for Codex and `final_output` for Classic. If Codex returns no final text, `output_text` is `None`.
+Read `output_text` for Codex and `final_output` for Classic. If Codex returns no final text, `output_text` is `None`.
 
 ## Check what the workflow relies on
 

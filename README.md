@@ -54,7 +54,7 @@ Save this order lookup as `orders.py`.
 import asyncio
 import os
 
-from openai_agents import Agent, Runner
+from openai_agents import Agent
 from openai_agents.codex import function_tool
 
 
@@ -69,7 +69,7 @@ agent = Agent(
     instructions="Use delivery_date to check the order before you answer.",
     tools=[delivery_date],
 )
-result = asyncio.run(Runner.run(agent, "When will order A12 arrive?"))
+result = asyncio.run(agent.run("When will order A12 arrive?"))
 print(result.output_text)
 ```
 
@@ -86,8 +86,10 @@ The answer should report Friday as the delivery day.
 
 ## Next steps
 
+- Use `agent.stream(prompt)` for live output or `agent.session()` for follow-up questions. Try the [quickstart examples](docs/v1/quickstart.md#stream-the-answer).
 - Give an agent [access to files or commands](native/codex/README.md#choose-where-to-run-commands).
 - Continue or resume a conversation with [sessions and checkpoints](native/codex/README.md#run-and-resume-a-conversation).
+- Already using a v1 preview? Check the [deprecated Codex APIs and their replacements](docs/v1/migration.md#migrate-an-earlier-codex-preview).
 
 <a id="choose-an-interface"></a>
 

@@ -78,29 +78,11 @@ Discovery is eager and reads the server's tool metadata before applying the allo
 
 ## Load explicit project guidance
 
-Choose trusted absolute paths for the project root, working directory, and optional user guidance. Review project files before treating their contents as instructions. The loader returns a `ProjectInstructions` snapshot containing `instructions`, `sources`, and hashes.
+For an agent that already runs in a trusted workspace, place reviewed project guidance in `AGENTS.md`. Codex discovers the file when it opens the workspace. Passing its contents through `Agent.instructions` as well would duplicate the guidance.
 
-```python
-from pathlib import Path
+For a run with `environment=None`, pass reviewed text directly to `Agent(model=model, instructions=trusted_text)`. Enabling a workspace also grants access to shell and file tools.
 
-from openai_agents import Agent
-from openai_agents.codex.extensions.project_instructions import load_project_instructions
-
-
-def project_agent(model: str, root: Path, cwd: Path, user_file: Path) -> Agent:
-    snapshot = load_project_instructions(
-        root=root,
-        cwd=cwd,
-        user_file=user_file,
-        filenames=("APP_GUIDE.md",),
-        max_bytes=32768,
-    )
-    return Agent(model=model, instructions=snapshot.instructions)
-```
-
-Place reviewed application guidance in `APP_GUIDE.md` under the selected root. The loader reads matching files from root to cwd, after the explicit user file. Imports remain disabled unless the application enables them and grants each imported file explicitly. Paths must not contain symlink components, and cwd must be under root.
-
-A workspace can independently discover `AGENTS.md` through the native engine. Passing the same file through `Agent.instructions` would duplicate it. The custom filename above avoids that duplication. The snapshot records what the loader read and does not attest to the engine's separate discovery settings.
+`load_project_instructions()` is deprecated. If your application relies on the loader's custom files, import grants, symlink checks, byte limits or source hashes, preserve those controls in your application before switching to trusted text. Native discovery follows Codex's own file selection and limits.
 
 ## Handle structured gateway status
 
