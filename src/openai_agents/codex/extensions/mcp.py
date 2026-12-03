@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Collection
 from copy import deepcopy
+from dataclasses import dataclass
 from io import StringIO
 from typing import Any, TypeAlias
 
@@ -21,10 +22,55 @@ from openai_agents.classic.mcp._compat import (
     result_structured_content,
     tool_input_schema,
 )
+from openai_agents.codex.items import ToolCallOutputItem
 from openai_agents.codex.tool import FunctionTool
 
 _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
 _OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
+
+
+@dataclass(frozen=True, kw_only=True)
+class MCPToolOutcome:
+    """Represent an MCP call's identifier and statuses without retaining its output.
+
+    callback_success reports SDK callback success. mcp_is_error reports the MCP
+    error status when known. Either status can be None.
+    """
+
+    call_id: str | None
+    callback_success: bool | None
+    mcp_is_error: bool | None
+
+
+def mcp_tool_outcome(item: ToolCallOutputItem) -> MCPToolOutcome:
+    """Extract the outcome of an identified MCP tool call.
+
+    Match item.call_id to a tool call from mcp_tools before calling this function.
+    The application owns this identification. JSON content alone cannot identify
+    an MCP tool. callback_success copies the SDK callback status. mcp_is_error
+    is None for rejected calls and missing or malformed result envelopes.
+
+    The returned outcome retains neither output text nor MCP metadata. The
+    original item remains unchanged. Handle Python callback failures through
+    ToolError.call_id and command failures through CommandExecutionItem.status
+    and exit_code.
+    """
+    is_error = None
+    if item.success is not False and isinstance(item.output, str):
+        try:
+            envelope = json.loads(item.output)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if (
+                isinstance(envelope, dict)
+                and type(envelope.get("isError")) is bool
+                and isinstance(envelope.get("output"), str)
+            ):
+                is_error = envelope["isError"]
+    return MCPToolOutcome(
+        call_id=item.call_id, callback_success=item.success, mcp_is_error=is_error
+    )
 
 
 class _JsonBudget:
