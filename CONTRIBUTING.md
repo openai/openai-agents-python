@@ -60,6 +60,7 @@ Edit the [guides](docs/v1/) and [navigation](docs/mkdocs.v1.yml) in this checkou
 1. Compare `src/openai_agents/codex` at the release tag with the installed wheel. Update `RELEASE` and `RELEASE_MODULES` in the [reference builder](docs/scripts/build_v1_docs.py). For each newly released module, move its link from `DEVELOPMENT_EXAMPLES` or use `None` if it has no example. Unlisted modules get a development-only notice.
 2. Check the API notices and move newly released pages out of the **Added after** group. Update the group's version and the [versioned documentation tests](tests/test_versioned_docs.py).
 3. Update the wheel URLs and SHA-256 hashes in the [quickstart](docs/v1/quickstart.md). Confirm the SDK and embedded runtime versions. Run the examples with the released wheel.
+4. Use `git grep -i` to search `README.md`, `MIGRATION.md`, `docs/v1/`, `examples/codex/`, and `native/codex/README.md` for the previous release tag, short alpha label, SDK and runtime versions, and development-only notices. Update current links and feature descriptions to match the new wheel. Keep historical references intact.
 
 ### Publish the beta site
 
