@@ -412,6 +412,8 @@ _Invoke = Callable[[str, _Payload], Awaitable[Any]]
 
 def _tool(tool: object) -> tuple[_Payload, _Invoke]:
     if type(tool) is FunctionTool:
+        if tool.defer_loading:
+            raise ValueError("Model steps do not support defer_loading")
         handler = tool.handler
         # A decorated synchronous tool may offload work to an executor during replay.
         if (

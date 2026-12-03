@@ -631,6 +631,7 @@ def _prepare_session(
                 "name": f.name,
                 "description": f.description,
                 "inputSchema": _model_parameters(f),
+                "deferLoading": f.defer_loading,
             }
             for f in functions.values()
         ],
