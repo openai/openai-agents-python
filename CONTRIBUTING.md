@@ -55,10 +55,14 @@ Stop if the commit check fails. CI uses the same full commit SHA. `make build-do
 
 ### Update the v1 guides and reference
 
-Edit the [guides](docs/v1/) and [navigation](docs/mkdocs.v1.yml) in this checkout. The reference includes APIs from the development branch. When the guides move to a new alpha release, check the following.
+Edit the [guides](docs/v1/) and [navigation](docs/mkdocs.v1.yml) in this checkout. Each reference page keeps its prose, links, and mkdocstrings options together. For example, [agent.md](docs/v1/ref/codex/agent.md) uses `::: openai_agents.codex.agent` to show signatures and docstrings from the checkout.
 
-1. Compare `src/openai_agents/codex` at the release tag with the installed wheel. Update `RELEASE` and `RELEASE_MODULES` in the [reference builder](docs/scripts/build_v1_docs.py). For each newly released module, move its link from `DEVELOPMENT_EXAMPLES` or use `None` if it has no example. Unlisted modules get a development-only notice.
-2. Check the API notices and move newly released pages out of the **Added after** group. Update the group's version and the [versioned documentation tests](tests/test_versioned_docs.py).
+The build discovers new public modules without importing the SDK. To customize a page, add a Markdown file at the matching path under `docs/v1/ref/codex/` and include the module's `:::` directive. The [shared notice](docs/v1/overrides/reference.jinja.md) labels the module as development-only unless its page has `released: true` in the front matter.
+
+When updating the guides to a new release, follow these steps.
+
+1. Compare `src/openai_agents/codex` at the release tag with the installed wheel. Mark only modules in the wheel as `released: true`. Update any caveats about individual methods or fields.
+2. Set `extra.release_tag` in [docs/mkdocs.v1.yml](docs/mkdocs.v1.yml). Update the **Added after** group, move newly released pages out of it, and update the [versioned documentation tests](tests/test_versioned_docs.py).
 3. Update the wheel URLs and SHA-256 hashes in the [quickstart](docs/v1/quickstart.md). Confirm the SDK and embedded runtime versions. Run the examples with the released wheel.
 4. Use `git grep -i` to search `README.md`, `MIGRATION.md`, `docs/v1/`, `examples/codex/`, and `native/codex/README.md` for the previous release tag, short alpha label, SDK and runtime versions, and development-only notices. Update current links and feature descriptions to match the new wheel. Keep historical references intact.
 

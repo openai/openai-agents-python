@@ -254,7 +254,14 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / name, target)
     for name in ("docs/v1", "docs/assets", "docs/stylesheets"):
-        shutil.copytree(root / name, tmp_path / name)
+        shutil.copytree(root / name, tmp_path / name, ignore=shutil.ignore_patterns("ref"))
+    # Keep the real Markdown for the modules in this small synthetic package.
+    ref = Path("docs/v1/ref/codex")
+    (tmp_path / ref).mkdir(parents=True)
+    for name in ("index.md", "agent.md", "events.md", "testing.md"):
+        shutil.copyfile(root / ref / name, tmp_path / ref / name)
+    with (tmp_path / ref / "testing.md").open("a") as page:
+        page.write("\nAn authored note with literal `{{ example }}` text.\n")
     (tmp_path / "docs/v1/.draft.md").write_text("Excluded by MkDocs")
 
     package = tmp_path / "src/openai_agents/codex"
@@ -296,6 +303,7 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     testing = (site / "ref/codex/testing/index.html").read_text()
     assert "Alpha.3 does not include" in testing
     assert 'examples/codex/README.md#keep-a-session-with-one-owner-offline"' in testing
+    assert "An authored note with literal <code>{{ example }}</code> text." in testing
     events = (site / "ref/codex/events/index.html").read_text()
     assert 'id="openai_agents.codex.events.TextDelta"' in events
     assert 'id="openai_agents.codex.events.TextDelta.delta"' in events
@@ -338,6 +346,7 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     assert (site / "assets/images/favicon-platform.svg").is_file()
     assert not (site / ".draft.md").exists()
     assert not (site / "overrides").exists()
+    assert not (site / "reference.jinja.md").exists()
     quickstart = (site / "quickstart/index.html").read_text()
     assert "<title>Quickstart (v1 alpha)" in quickstart
     for name, page, href in (

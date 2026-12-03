@@ -5,6 +5,7 @@ exclude_docs: /overrides/
 watch: []
 hooks:
   - v1/overrides/guide_source.py
+  - v1/overrides/reference.py
 theme:
   custom_dir: v1/overrides
   favicon: assets/images/favicon-platform.svg
@@ -65,6 +66,7 @@ extra:
   generator: false
   language: en
   alternate: []
+  release_tag: v1.0.0-alpha.3
 nav:
   - Get started:
       - Overview: index.md
