@@ -64,7 +64,7 @@ struct OpenParams {
 }
 
 #[derive(Deserialize)]
-struct Sandbox {
+pub(crate) struct Sandbox {
     id: String,
     url: String,
     cwd: PathUri,
@@ -72,11 +72,10 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    async fn connect(
+    pub(crate) async fn connect(
         self,
-        config: &Config,
-    ) -> Result<(EnvironmentManager, TurnEnvironmentRequest)> {
-        let manager = EnvironmentManager::without_environments(config.http_client_factory());
+        manager: &EnvironmentManager,
+    ) -> Result<TurnEnvironmentRequest> {
         manager.upsert_environment_with_options(
             self.id.clone(),
             RemoteEnvironmentOptions {
@@ -110,7 +109,7 @@ impl Sandbox {
             cwd,
             config: EnvironmentConfigState::FromThread,
         };
-        Ok((manager, selection))
+        Ok(selection)
     }
 }
 
@@ -285,9 +284,11 @@ pub async fn open(
 
     let (environments, mut selection) = match params.sandbox {
         Some(sandbox) => {
-            let (environments, selection) = tokio::select! {
+            let environments =
+                EnvironmentManager::without_environments(config.http_client_factory());
+            let selection = tokio::select! {
                 _ = stopped => bail!("engine closed while connecting"),
-                result = sandbox.connect(&config) => result.map_err(|err|
+                result = sandbox.connect(&environments) => result.map_err(|err|
                     RunFailure::new("sandbox_unavailable", format!("{err:#}")))?,
             };
             (environments, Some(selection))
