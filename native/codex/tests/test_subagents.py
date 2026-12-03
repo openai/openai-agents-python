@@ -1,10 +1,8 @@
 import asyncio
 import json
 from contextlib import AsyncExitStack
-from typing import Annotated
 
 import pytest
-from pydantic import Field
 
 from openai_agents.codex import (
     Agent,
@@ -116,13 +114,13 @@ def collaborate(mock_model, name, arguments):
     )
 
 
-def test_resumed_child_uses_current_tool_constraints(mock_model):
+def test_resumed_child_uses_current_tool_schema(mock_model):
     @function_tool
-    def record(value: Annotated[int, Field(ge=17, le=24)]) -> str:
+    def record(value: tuple[int, int]) -> str:
         return str(value)
 
     @function_tool(name_override="record")
-    def changed(value: Annotated[int, Field(ge=30, le=31)]) -> str:
+    def changed(value: tuple[float, float]) -> str:
         return str(value)
 
     child = mock_model.subagent()
@@ -147,13 +145,13 @@ def test_resumed_child_uses_current_tool_constraints(mock_model):
     asyncio.run(asyncio.wait_for(run(), timeout=30))
     declarations = [
         [
-            tool["parameters"]["properties"]["value"]["enum"]
+            tool["parameters"]["properties"]["value"]["items"]["type"]
             for tool in request.get("tools", [])
             if tool.get("name") == "record"
         ]
         for request in child.requests
     ]
-    assert declarations == [[list(range(17, 25))], [[30, 31]], []]
+    assert declarations == [["integer"], ["number"], []]
 
 
 @pytest.mark.parametrize("fork", ["none", "all"])

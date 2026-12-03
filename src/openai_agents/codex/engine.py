@@ -42,7 +42,7 @@ from openai_agents.codex.tool import (
     FunctionTool,
     WebSearchTool,
     _InvalidToolArguments,
-    _model_schema,
+    _with_numeric_tuple_items,
 )
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
 
@@ -578,13 +578,9 @@ def _model_parameters(tool: FunctionTool) -> dict[str, Any]:
     original = tool.parameters
     if tool._decorated_handler() is None:
         return original
-    # Keep tuple types even if adding enums would cost fields or descriptions.
-    for expand_ranges in (True, False):
-        candidate = _model_schema(original, expand_ranges)
-        if candidate == original:
-            break
-        if _native().tool_schema_fits(json.dumps(candidate)):
-            return candidate
+    candidate = _with_numeric_tuple_items(original)
+    if candidate != original and _native().tool_schema_survives_compaction(json.dumps(candidate)):
+        return candidate
     return original
 
 
