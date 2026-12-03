@@ -22,21 +22,27 @@ Keep changes focused on the agreed outcome. Add regression coverage for changed 
 
 ## Preview both documentation versions
 
-The combined beta site opens v1 by default. Within beta, v1 lives at `v1/` and the v0 home at `v0.html`. Existing v0 deep links and translations remain available. The version menu lists v1 first and switches to the matching page when available. Each version has its own search index. Old root bookmarks with fragments route to the v0 home when JavaScript is enabled. Edit v1 guides in `docs/v1/` and navigation in `docs/mkdocs.v1.yml`. The current checkout supplies the Markdown and v1 API source. A separate pinned v0 checkout supplies the v0 API source and frozen documentation dependencies. The build does not install v1 or compile Rust.
+The beta site opens v1 at `v1/` by default. The version menu lists v1 first and switches to the matching page when available. Each version has its own search index.
+
+The v0 home is `v0.html`. Existing v0 deep links and translations remain available. With JavaScript enabled, old bookmarks for sections of the home page open in v0.
 
 ### Preview a pull request
 
-Download the `docs-preview` artifact from the **Tests** workflow for a documentation pull request. The PR build has read-only permissions and cannot publish. Unzip the artifact, then serve its directory:
+Download `docs-preview` from the pull request's **Tests** run. The preview expires after seven days. The PR build has read-only permissions and cannot publish.
+
+Extract the archive into a new directory named `site`. From its parent directory, run this command.
 
 ```sh
-python -m http.server 8000 --bind 127.0.0.1
+python -m http.server 8000 --bind 127.0.0.1 --directory site
 ```
 
 Open the [local site](http://127.0.0.1:8000/) or [v0 home](http://127.0.0.1:8000/v0.html).
 
 ### Build locally
 
-From the repository root, clone v0.26.2 and verify its immutable commit before building:
+The current checkout supplies the Markdown and v1 API source. A pinned v0 checkout supplies the v0 API source and frozen documentation dependencies. The build does not install v1 or compile Rust.
+
+From the repository root, clone v0.26.2 and verify its commit before building.
 
 ```sh
 git clone --depth 1 --branch v0.26.2 https://github.com/openai/openai-agents-python.git .tmp/v0 && \
@@ -46,6 +52,14 @@ git clone --depth 1 --branch v0.26.2 https://github.com/openai/openai-agents-pyt
 ```
 
 Stop if the commit check fails. CI uses the same full commit SHA. `make build-docs` installs the frozen documentation dependencies automatically. `make build-versioned-docs` is an alias. To use an existing checkout, verify its commit and pass `V0_DIR=/path/to/checkout`.
+
+### Update the v1 guides and reference
+
+Edit the [guides](docs/v1/) and [navigation](docs/mkdocs.v1.yml) in this checkout. The reference includes APIs from the development branch. When the guides move to a new alpha release, check the following.
+
+1. Compare `src/openai_agents/codex` at the release tag with the installed wheel. Update `RELEASE` and `RELEASE_MODULES` in the [reference builder](docs/scripts/build_v1_docs.py). List each released public module with an example link or `None`. Unlisted modules get a development-only notice.
+2. Check the API notices and move newly released pages out of the **Added after** group. Update the group's version and the [versioned documentation tests](tests/test_versioned_docs.py).
+3. Update the wheel URLs and SHA-256 hashes in the [quickstart](docs/v1/quickstart.md). Confirm the SDK and embedded runtime versions. Run the examples with the released wheel.
 
 ### Publish the beta site
 
