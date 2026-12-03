@@ -264,6 +264,7 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
         "from pathlib import Path\nclass TextDelta:\n    delta: str\n    def _internal(self): ...\n"
     )
     (package / "new_feature.py").write_text("class NewFeature: pass\n")
+    (package / "testing.py").write_text("class MockModel: pass\n")
     subprocess.run(
         [sys.executable, str(tmp_path / "docs/scripts/build_v1_docs.py")],
         cwd=tmp_path,
@@ -280,6 +281,10 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     assert "Alpha.3 does not include" in new
     assert 'blob/v1-alpha/src/openai_agents/codex/new_feature.py"' in new
     assert 'blob/v1.0.0-alpha.3/src/openai_agents/codex/new_feature.py"' not in new
+    # A worked example does not mean the module ships in the wheel.
+    testing = (site / "ref/codex/testing/index.html").read_text()
+    assert "Alpha.3 does not include" in testing
+    assert 'examples/codex/README.md#keep-a-session-with-one-owner-offline"' in testing
     events = (site / "ref/codex/events/index.html").read_text()
     assert 'id="openai_agents.codex.events.TextDelta"' in events
     assert 'id="openai_agents.codex.events.TextDelta.delta"' in events

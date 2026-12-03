@@ -129,10 +129,25 @@ The next command makes a billable request. By default, the SDK sends prompts and
 python tutor.py
 ```
 
-Expect an answer such as "The Western Roman Empire fell in 476 CE." Try changing the question and running the script again. If you don't get an answer, [check your setup and handle a failed turn](runtime.md#when-a-turn-fails).
+Expect an answer such as "The Western Roman Empire fell in 476 CE." Try changing the question and running the script again. If you don't get an answer, [check your setup](#troubleshoot-setup) or [handle a failed turn](runtime.md#when-a-turn-fails).
 
 Next, [add an order lookup tool](tools.md) or [compare the tutor with v0](migration.md).
 
 <a id="build-from-source"></a>
 
 For a Linux x86-64 source build, follow the [source build instructions](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#build-from-source).
+
+## Troubleshoot setup
+
+### ModuleNotFoundError
+
+- For `No module named 'openai_agents'`, activate your v1 environment and [check the installed version](#3-check-the-installation). If you have v0, [install v1 in a separate environment](#1-choose-a-python-environment).
+- For `No module named 'agents'` with v1 installed, [update your v0 imports](migration.md#keep-an-existing-workflow-on-classic).
+
+### Missing model
+
+If you get `KeyError: 'OPENAI_MODEL'`, [set your model and API key](#4-set-your-api-key-and-model) in the terminal where you run the tutor.
+
+### The wheel is not supported on this platform
+
+Run `python -m pip debug --verbose` and look under **Compatible tags**. [Choose a wheel](#2-install-v1) whose filename ends in a listed tag followed by `.whl`. For example, the Linux x86-64 wheel uses `cp310-abi3-manylinux_2_28_x86_64`.

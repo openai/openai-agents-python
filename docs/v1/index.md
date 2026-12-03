@@ -48,6 +48,7 @@ Run `python tutor.py`. The answer should identify 476 CE.
 - [Stream an answer](streaming.md) to display text as it arrives.
 - [Validate a JSON answer](results.md) before using it in Python.
 - [Choose an execution environment](runtime.md#where-code-runs) for commands and file access.
+- [Try a sandbox example](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md) to fix a bug in a disposable workspace.
 
 These guides use [v1.0.0-alpha.3](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3). The [API reference](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/) follows the `v1-alpha` development branch.
 

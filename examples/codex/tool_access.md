@@ -134,7 +134,9 @@ A workspace can independently discover `AGENTS.md` through the native engine. Pa
 
 ## Handle structured gateway status
 
-Use `RunRetrying` for retry observations and `RunError` for a failed turn. Both expose `http_status_code`, which can be `None`. Classify the status without parsing exception messages or logging prompts, tool arguments, or raw errors.
+This example requires a development build. In alpha.3, neither `RunRetrying` nor `RunError` exposes `http_status_code`.
+
+Use `RunRetrying` to observe engine retries and `RunError` to handle a failed turn. Read `http_status_code` to classify the failure. The value can be `None`. Avoid parsing exception messages or logging prompts, tool arguments, or raw errors.
 
 ```python
 from openai_agents.codex import RunError, RunRetrying, Session

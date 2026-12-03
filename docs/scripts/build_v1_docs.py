@@ -13,6 +13,8 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[2]
 REPO_URL = "https://github.com/openai/openai-agents-python"
 RELEASE = "alpha.3"
+NATIVE_GUIDE = f"{REPO_URL}/blob/v1-alpha/native/codex/README.md"
+EXAMPLES = f"{REPO_URL}/blob/v1-alpha/examples/codex"
 
 # Public modules in v1.0.0-alpha.3, with a guide link where we have an example.
 # New modules can appear in search before they appear in the navigation.
@@ -29,19 +31,36 @@ RELEASE_MODULES = {
     "from [`RunResult`](#openai_agents.codex.result.RunResult).",
     "items": "[Check the last assistant message](../../results.md#read-a-year-from-json).",
     "stream": "[Display text as it arrives](../../streaming.md#display-text-as-it-arrives).",
-    "events": "[Display streaming text](../../streaming.md#display-text-as-it-arrives).",
+    "events": "[Display streaming text](../../streaming.md#display-text-as-it-arrives). "
+    "In alpha.3, `RunRetrying` has no `details`, `http_status_code`, or `retryable`.",
     "usage": "[Read token usage after streaming](../../streaming.md#display-text-as-it-arrives).",
     "session": "[Keep a session open for follow-up questions](../../sessions.md).",
     "store": "[Choose how to save a session](../../sessions.md#choose-how-to-continue-later).",
     "sqlite": "[Save and reopen a conversation](../../sessions.md#reopen-a-session-with-sqlite).",
     "environment": "[Investigate a failing test](../../runtime.md#investigate-a-failing-test).",
-    "errors": "[Handle a failed turn](../../runtime.md#when-a-turn-fails).",
+    "errors": "[Handle a failed turn](../../runtime.md#when-a-turn-fails). "
+    "In alpha.3, `RunError` has no `state`, `http_status_code`, or `retryable`.",
+    "extensions/modal": f"[Fix a shipping bug on Modal]({EXAMPLES}/modal_single_turn.py).",
+    "hooks": "[Run command hooks on the executor]"
+    f"({NATIVE_GUIDE}#run-command-hooks-on-the-executor).",
+    "postgres": f"[Store conversations in PostgreSQL]({NATIVE_GUIDE}#store-sessions-in-postgres).",
+    "sandbox/gateway": "[Connect through an outbound gateway]"
+    f"({NATIVE_GUIDE}#connect-through-an-outbound-gateway).",
     "engine": None,
-    "extensions/modal": None,
-    "hooks": None,
-    "postgres": None,
-    "sandbox/gateway": None,
     "version": None,
+}
+
+DEVELOPMENT_EXAMPLES = {
+    "extensions/a2a": "[Call an approved A2A agent]"
+    f"({EXAMPLES}/tool_access.md#dispatch-to-an-approved-a2a-agent).",
+    "extensions/mcp": "[Expose selected MCP tools]"
+    f"({EXAMPLES}/tool_access.md#expose-selected-mcp-tools).",
+    "extensions/project_instructions": "[Load project instructions]"
+    f"({EXAMPLES}/tool_access.md#load-explicit-project-guidance).",
+    "extensions/tracing": "[Trace a reviewed result offline]"
+    f"({EXAMPLES}/README.md#trace-a-reviewed-result-offline).",
+    "testing": "[Test a session offline]"
+    f"({EXAMPLES}/README.md#keep-a-session-with-one-owner-offline).",
 }
 
 
@@ -56,18 +75,20 @@ def reference_page(relative: Path) -> str:
     source = f"[`{module}`]({REPO_URL}/blob/v1-alpha/{path})"
     page = f'<a id="{anchor}"></a>\n\n'
     if name in RELEASE_MODULES:
+        example = RELEASE_MODULES[name]
         page += (
             f"> This reference follows {source} on `v1-alpha`. "
             f"Check the [{RELEASE} source]({REPO_URL}/blob/v1.0.0-{RELEASE}/{path}) "
             "for released APIs.\n\n"
         )
     else:
+        example = DEVELOPMENT_EXAMPLES.get(name)
         page += (
             f"> {RELEASE.capitalize()} does not include {source}. "
             f"On Linux x86-64, [build `v1-alpha` from source]"
-            f"({REPO_URL}/blob/v1-alpha/native/codex/README.md#build-from-source).\n\n"
+            f"({NATIVE_GUIDE}#build-from-source).\n\n"
         )
-    if example := RELEASE_MODULES.get(name):
+    if example:
         page += example + "\n\n"
     if name == "__init__":
         page += (
