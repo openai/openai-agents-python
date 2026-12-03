@@ -103,7 +103,7 @@ nav:
           - SQLite: ref/codex/sqlite.md
           - PostgreSQL: ref/codex/postgres.md
       - Added after alpha.3:
-          - Agent2Agent (A2A): ref/codex/extensions/a2a.md
+          - Agent2Agent: ref/codex/extensions/a2a.md
           - MCP: ref/codex/extensions/mcp.md
           - Output validation: ref/codex/extensions/output.md
           - JSON Schema: ref/codex/extensions/json_output.md
