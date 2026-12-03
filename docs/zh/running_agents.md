@@ -580,6 +580,10 @@ print(result.final_output)
 
 有关工具审批暂停/恢复模式，请先参阅专门的[人在回路指南](human_in_the_loop.md)。以下集成适用于运行可能经历长时间等待、重试或进程重启的持久编排。
 
+### Apache Airflow {#apache-airflow}
+
+可以使用 Agents SDK的 [Apache Airflow](https://airflow.apache.org/) 集成，将智能体作为 Airflow 任务运行。智能体可以通过 Airflow 连接查询数据仓库，并从存储桶中读取文件。重试时，任务可以复用已完成的模型调用和函数工具调用的结果。你可以在 Airflow 界面中审阅待审批的工具调用。有关设置方法和支持的版本，请参阅[Airflow 集成指南](https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/frameworks/openai_agents.html)。
+
 ### Dapr {#dapr}
 
 可以使用 Agents SDK的 [Dapr](https://dapr.io) Diagrid 集成来运行持久的长期智能体，使其能够自动从故障中恢复，并支持人在回路工作流。Dapr 是一个供应商中立的 [CNCF](https://cncf.io) 工作流编排器。请从[此处](https://docs.diagrid.io/getting-started/quickstarts/ai-agents/?agentframework=openai)开始使用 Dapr 和OpenAI智能体。

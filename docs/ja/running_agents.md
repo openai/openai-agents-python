@@ -580,6 +580,10 @@ print(result.final_output)
 
 ツール承認の一時停止と再開のパターンについては、専用の [Human-in-the-loop ガイド](human_in_the_loop.md)から始めてください。以下の統合は、実行が長時間の待機、再試行、またはプロセスの再起動にまたがる可能性がある場合の、永続的なオーケストレーションを対象としています。
 
+### Apache Airflow {#apache-airflow}
+
+Agents SDK の [Apache Airflow](https://airflow.apache.org/) 統合を使用すると、エージェントを Airflow のタスクとして実行できます。エージェントは Airflow の接続を通じて、データウェアハウスにクエリを発行したり、ストレージバケットからファイルを読み取ったりできます。再試行時には、タスクは完了済みのモデル呼び出しと関数ツール呼び出しの実行結果を再利用できます。承認が必要なツール呼び出しは Airflow の UI で確認できます。セットアップとサポート対象のバージョンについては、[Airflow 統合ガイド](https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/frameworks/openai_agents.html)を参照してください。
+
 ### Dapr {#dapr}
 
 Agents SDK の [Dapr](https://dapr.io) Diagrid 統合を使用すると、障害から自動的に復旧し、Human-in-the-loop ワークフローをサポートする、永続的で長時間実行されるエージェントを実行できます。Dapr はベンダー中立の [CNCF](https://cncf.io) ワークフローオーケストレーターです。Dapr と OpenAI エージェントの使用を開始するには、[こちら](https://docs.diagrid.io/getting-started/quickstarts/ai-agents/?agentframework=openai)を参照してください。
