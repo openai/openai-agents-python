@@ -141,6 +141,30 @@
     color: var(--muted);
 }
 
+.md-typeset details.install {
+    margin: 0.5rem 0;
+    border: 1px solid var(--rule);
+    box-shadow: none;
+    font-size: 14px;
+}
+
+.md-typeset details.install summary {
+    padding-inline-start: 0.8rem;
+    background: transparent;
+    color: var(--ink);
+}
+
+.md-typeset details.install summary::before {
+    display: none;
+}
+
+/* Let readers inspect the entire URL and digest before copying a command. */
+.md-typeset .install pre > code {
+    padding-top: 2rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
 .md-typeset table:not([class]) {
     border-color: var(--rule);
     border-radius: 8px;

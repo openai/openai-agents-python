@@ -33,9 +33,13 @@ Run `python orders.py`. The answer should say Friday.
 
 ## Approve or deny a call
 
-Set `needs_approval=True` on the tool and register an `approval_handler` on the agent. In `orders.py`, replace everything from the `openai_agents.codex` import through the `agent` definition. Keep the other imports and the last two lines.
+To check a call before the tool runs, set `needs_approval=True` and give the agent an `approval_handler`. This example allows only lookups for order A12. Save it as `approve.py`.
 
 ```python
+import asyncio
+import os
+
+from openai_agents import Agent
 from openai_agents.codex import ApprovalRequest, function_tool
 
 
@@ -59,10 +63,14 @@ agent = Agent(
     tools=[delivery_date],
     approval_handler=approve,
 )
+result = asyncio.run(agent.run("When will order A12 arrive?"))
+print(result.output_text)
 ```
 
-Run the script again. The handler approves only the lookup for A12. To try a denial, change A12 to B34 in the prompt and run it again. If the model requests that lookup, the handler returns `False` and the function does not run. The agent can continue after the denial.
+Run `python approve.py`. To try a denial, change A12 to B34 in the question and run it again. If the model requests B34, the handler returns `False` and the function does not run. The agent can continue after the denial.
 
 Approval decides whether a proposed tool call may run. In a real application, separately check the authenticated user's access to the order before reading protected data. Python tools run with the worker's permissions, even when native commands use a sandbox.
 
 See the [function tool reference](https://openai.github.io/openai-agents-python/v1/ref/codex/tool/) and [approval reference](https://openai.github.io/openai-agents-python/v1/ref/codex/approvals/) for other options.
+
+Next, [keep a session open](sessions.md) so a follow-up question can use the previous answer.

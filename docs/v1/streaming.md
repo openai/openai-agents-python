@@ -38,3 +38,5 @@ Run `python stream.py`. The response appears as text updates arrive. The token c
 `TextDelta` events can include intermediate assistant text. Use `result.output_text` when you need the final answer, which can be `None` if the turn produces no final text. The context manager closes the stream if your consumer exits early.
 
 See the [event reference](https://openai.github.io/openai-agents-python/v1/ref/codex/events/) and [stream reference](https://openai.github.io/openai-agents-python/v1/ref/codex/stream/).
+
+Next, [choose where to run commands and edit files](runtime.md#where-code-runs).

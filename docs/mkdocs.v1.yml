@@ -56,12 +56,12 @@ nav:
   - Get started:
       - Overview: index.md
       - Quickstart: quickstart.md
-      - Migrate from v0: migration.md
-  - Build agents:
+  - Guides:
       - Tools and approvals: tools.md
       - Sessions: sessions.md
       - Streaming: streaming.md
       - Runtime and permissions: runtime.md
+      - Migrate from v0: migration.md
   - API reference:
       - Agents and runs:
           - Codex package: ref/codex/index.md
