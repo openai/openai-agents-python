@@ -49,11 +49,9 @@ def test_instructions_mode_selects_the_base_prompt(mock_model: MockModel, model:
     omitted, empty, custom, stock, stock_empty, combined = _first_developer_messages(mock_model)
     assert omitted == stock == stock_empty
     assert omitted.startswith("You are an AI agent. ")
-    assert "As Codex," not in omitted
     assert empty.startswith("<skills_instructions>")
     assert custom == text
-    assert combined.startswith("You are an AI agent. ")
-    assert combined.endswith(f"\n\n{text}")
+    assert combined == f"{omitted}\n\n{text}"
     for request in mock_model.requests:
         assert "<permissions instructions>" in json.dumps(request)
 

@@ -312,23 +312,30 @@ pub async fn open(
         config.features.set_enabled(Feature::ShellTool, false)?;
         config.features.set_enabled(Feature::ViewImage, false)?;
     }
-    let manager = thread_manager(
-        &config,
-        store,
-        graph.clone(),
-        environments,
-        params.legacy_prompt,
-    )
-    .await?;
+    let manager = thread_manager(&config, store, graph.clone(), environments).await?;
     // Set the prompt on open so a resumed session gets this agent's instructions.
     let model_info = manager
         .models_manager_for_config(&config)
         .get_model_info(&params.model, &config.to_models_manager_config())
         .await;
-    let custom = params.base_instructions.is_some() || params.instructions.is_some();
-    let mut prompt = params
-        .base_instructions
-        .unwrap_or_else(|| codex_prompts::render_model_instructions(&model_info));
+    let mut custom = params.base_instructions.is_some() || params.instructions.is_some();
+    let mut prompt = params.base_instructions.unwrap_or_else(|| {
+        let mut stock = codex_prompts::render_model_instructions(&model_info);
+        let bundled = config.base_instructions.is_none()
+            && config.model_catalog.is_none()
+            && config.model_provider.model_catalog_url.is_none();
+        if bundled
+            && !params.legacy_prompt
+            && let Some(end) = stock.find(". ")
+        {
+            stock.replace_range(..end, "You are an AI agent");
+            if !config.update_plan_enabled {
+                stock = codex_prompts::without_update_plan_instructions(&stock);
+            }
+            custom = true; // Keep the opening when Codex renders later turns.
+        }
+        stock
+    });
     if let Some(instructions) = params.instructions {
         if !prompt.is_empty() {
             prompt.push_str("\n\n");
@@ -406,7 +413,6 @@ async fn thread_manager(
     store: Arc<InMemoryThreadStore>,
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
-    legacy_prompt: bool,
 ) -> Result<Arc<ThreadManager>> {
     let key = std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?;
     ensure!(!key.trim().is_empty(), "OPENAI_API_KEY is empty");
@@ -421,11 +427,7 @@ async fn thread_manager(
         config,
         auth,
         resolve_installation_id(&config.codex_home).await?,
-        if legacy_prompt {
-            Arc::new(ModelCatalogSettings::default())
-        } else {
-            Arc::new(crate::models::AgentCatalog::default())
-        },
+        Arc::new(ModelCatalogSettings::default()),
     );
 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();

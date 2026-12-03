@@ -28,7 +28,6 @@ codex-exec-server = { git = "https://github.com/openai/codex", tag = "rust-v0.17
 codex-extension-api = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-guardian-v2 = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-history = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
-codex-http-client = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-login = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-models-manager = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-prompts = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
