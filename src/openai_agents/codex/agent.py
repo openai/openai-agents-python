@@ -115,6 +115,8 @@ class Agent:
                 raise EngineError("Agent tool completed without a final message")
             return result.final_output
 
+        # Bind the strict handler before returning this agent as a tool.
+        run_agent.handler = run_agent._handler_for_call(None)
         return run_agent
 
     def session(

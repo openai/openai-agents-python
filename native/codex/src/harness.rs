@@ -470,6 +470,7 @@ async fn thread_manager(
 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     extensions.model_request_contributor(refusals);
+    extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
     let providers = SkillProviders::new()
         .with_executor_provider(Arc::new(
             ExecutorSkillProvider::new_with_restriction_product(
