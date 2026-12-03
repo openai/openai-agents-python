@@ -10,7 +10,12 @@ class EngineError(RuntimeError):
 
 
 class RunError(EngineError):
-    """A failed run with the items and usage observed before the failure."""
+    """A failed run with the items and usage observed before the failure.
+
+    For a settled ``cyber_policy`` failure, pass ``state`` to a new turn or continue
+    the open session. Usage covers completed responses. The failing response ID
+    is in ``details["response_id"]`` when available, otherwise it is ``None``.
+    """
 
     def __init__(self, message: str, *, code: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(message)
@@ -20,7 +25,7 @@ class RunError(EngineError):
         self.new_items: list[RunItem] = []
         self.usage = Usage(responses=[])
         self.state: ConversationState | None = None
-        """Snapshot returned for a requested interruption; absent on native failure."""
+        """Snapshot for a settled interruption or supported terminal refusal, when available."""
 
     @property
     def http_status_code(self) -> int | None:
@@ -38,6 +43,10 @@ class RunError(EngineError):
         replaying the turn or tool call is safe, even when the value is True.
         """
         return _retryable(self.code, self.http_status_code)
+
+
+def _is_resumable_refusal(error: RunError) -> bool:
+    return error.code == "cyber_policy" and error.state is not None
 
 
 class ToolError(RunError):

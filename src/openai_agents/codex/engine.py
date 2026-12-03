@@ -15,7 +15,12 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalRequest, _approve
 from openai_agents.codex.environment import Environment, LocalEnvironment, _resolve_environment
-from openai_agents.codex.errors import EngineError, RunError, ToolError, _error_info
+from openai_agents.codex.errors import (
+    EngineError,
+    RunError,
+    ToolError,
+    _error_info,
+)
 from openai_agents.codex.events import (
     ItemCompleted,
     ResponseCompleted,
@@ -30,7 +35,7 @@ from openai_agents.codex.items import RunItem
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.store import ConversationStore, _lock_conversation
-from openai_agents.codex.stream import _turn_stream
+from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import FunctionTool, WebSearchTool
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
 
@@ -336,24 +341,30 @@ class Engine:
         if self._busy:
             raise EngineError("Engine is already busy")
         self._busy = True
+        result = None
         try:
             async with _lock_conversation(store, conversation_id, state) as conversation:
                 target = _resolve_environment(environment, workspace, sandbox)
                 callbacks = await self._open_session(agent, target, conversation.state)
                 async with aclosing(self._stream_turn(text, callbacks)) as events:
-                    async for event in events:
-                        if isinstance(event, RunResult):
+                    while True:
+                        event = await _next_turn_event(events)
+                        if isinstance(event, (RunResult, RunError)):
                             result = event
                             break
                         yield event
-                    else:
-                        raise EngineError("Stream ended before the result")
                 await self._request("close", {})
                 conversation.state = result.state
-                if conversation_id is not None:
+                if conversation_id is not None and result.state is not None:
                     result.state["session_id"] = conversation_id
+        except Exception as error:
+            if isinstance(result, RunError):
+                raise error from result
+            raise
         finally:
             self._busy = False
+        if isinstance(result, RunError):
+            raise result
         yield result
 
     async def _open_session(
@@ -446,6 +457,7 @@ class Engine:
         items: list[RunItem] = []
         responses: list[ResponseUsage] = []
         turn_id = None
+        usage = Usage(responses=responses)
         finished = False
         try:
             native = self._start_request("run", {"text": text})
@@ -488,23 +500,36 @@ class Engine:
             if turn_id is None or data["turn_id"] != turn_id:
                 raise EngineError("Unexpected completed turn")
             counts = data["thread_usage"]
+            usage = Usage(
+                responses=responses,
+                thread=TokenUsage(**counts) if counts is not None else None,
+                model_context_window=data["model_context_window"],
+            )
+            state = ConversationState(data["state"])
+            if "refusal" in data:
+                refusal = data["refusal"]
+                if refusal["code"] != "cyber_policy":
+                    raise EngineError("Unexpected terminal refusal")
+                error = RunError(
+                    refusal["message"],
+                    code=refusal["code"],
+                    details={"response_id": refusal["response_id"]},
+                )
+                error.state = state
+                raise error
             result = RunResult(
                 turn_id=turn_id,
                 final_output=data["final_output"],
                 new_items=items,
-                usage=Usage(
-                    responses=responses,
-                    thread=TokenUsage(**counts) if counts is not None else None,
-                    model_context_window=data["model_context_window"],
-                ),
-                state=ConversationState(data["state"]),
+                usage=usage,
+                state=state,
             )
             finished = True
         except RunError as failure:
             finished = control is None or control.failure is None
             failure.turn_id = turn_id
             failure.new_items = items
-            failure.usage = Usage(responses=responses)
+            failure.usage = usage
             raise
         except (KeyError, TypeError, ValueError, OSError) as error:
             raise EngineError(f"Engine exchange failed: {error}") from error
