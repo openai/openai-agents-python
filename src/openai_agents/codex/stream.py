@@ -1,12 +1,23 @@
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from functools import wraps
 from typing import Any, ParamSpec
 
-from openai_agents.codex.errors import EngineError
+from openai_agents.codex.errors import EngineError, ModelRefusalError
 from openai_agents.codex.events import RunEvent
 from openai_agents.codex.result import RunResult
+
+
+async def _next_turn_event(events: AsyncIterator[RunEvent]) -> RunEvent | ModelRefusalError:
+    # Only the inner turn can supply a checkpoint. Don't catch exceptions thrown
+    # by the stream consumer or by the surrounding store and shutdown code.
+    try:
+        return await anext(events)
+    except ModelRefusalError as refusal:
+        return refusal
+    except StopAsyncIteration:
+        raise EngineError("Stream ended before the result") from None
 
 
 class TurnStream(AsyncGenerator[RunEvent, None]):

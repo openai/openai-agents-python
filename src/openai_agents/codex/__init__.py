@@ -4,7 +4,7 @@ from openai_agents.codex.agent import Agent, Reasoning, Runner
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy, ApprovalRequest
 from openai_agents.codex.engine import Engine, codex_version
 from openai_agents.codex.environment import Environment, LocalEnvironment
-from openai_agents.codex.errors import EngineError, RunError, ToolError
+from openai_agents.codex.errors import EngineError, ModelRefusalError, RunError, ToolError
 from openai_agents.codex.events import (
     CommandOutputDelta,
     GuardianAssessment,
@@ -81,6 +81,7 @@ __all__ = [
     "ItemCompleted",
     "ItemStarted",
     "MessageItem",
+    "ModelRefusalError",
     "PlanDelta",
     "PlanItem",
     "Reasoning",

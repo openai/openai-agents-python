@@ -218,7 +218,14 @@ fn prepared(items: &[RolloutItem]) -> bool {
 fn resumable_turn(items: &[RolloutItem]) -> Option<&str> {
     for item in items.iter().rev() {
         match item {
-            RolloutItem::EventMsg(EventMsg::TurnComplete(event)) if event.error.is_none() => {
+            RolloutItem::EventMsg(EventMsg::TurnComplete(event))
+                if event.error.as_ref().is_none_or(|err| {
+                    matches!(
+                        err.codex_error_info,
+                        Some(codex_protocol::protocol::CodexErrorInfo::CyberPolicy)
+                    )
+                }) =>
+            {
                 return Some(&event.turn_id);
             }
             RolloutItem::EventMsg(EventMsg::TurnAborted(event))

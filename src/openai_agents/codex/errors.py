@@ -20,13 +20,29 @@ class RunError(EngineError):
         self.new_items: list[RunItem] = []
         self.usage = Usage(responses=[])
         self.state: ConversationState | None = None
-        """Snapshot returned for a requested interruption; absent on native failure."""
+        """Snapshot for a settled interruption or supported terminal refusal, when available."""
 
     @property
     def http_status_code(self) -> int | None:
         """The structured HTTP status supplied by Codex, when available."""
         status = self.details.get("http_status_code")
         return status if type(status) is int else None
+
+
+class ModelRefusalError(RunError):
+    """A terminal ``cyber_policy`` error with a resumable conversation checkpoint.
+
+    ``response_id`` is None if the failing response did not expose an ID to the
+    SDK. Usage covers completed responses. The SDK does not retry the refusal.
+    Pass ``state`` to a new turn or continue the open session with new input.
+    """
+
+    state: ConversationState
+
+    def __init__(self, message: str, *, state: ConversationState, response_id: str | None) -> None:
+        super().__init__(message, code="cyber_policy", details={"response_id": response_id})
+        self.state = state
+        self.response_id = response_id
 
 
 class ToolError(RunError):
