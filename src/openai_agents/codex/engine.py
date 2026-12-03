@@ -36,7 +36,7 @@ from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.store import ConversationStore, _lock_conversation
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
-from openai_agents.codex.tool import FunctionTool, WebSearchTool
+from openai_agents.codex.tool import FunctionTool, WebSearchTool, _InvalidToolArguments
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
 
 if TYPE_CHECKING:
@@ -171,7 +171,12 @@ class _TurnControl:
                     "success": False,
                     "contentItems": [{"type": "inputText", "text": "Rejected by application"}],
                 }
-        return await _call_function(tool, call["arguments"], request.call_id)
+        return await _call_function(
+            tool,
+            call["arguments"],
+            request.call_id,
+            recover_argument_errors=not tool.needs_approval,
+        )
 
     async def _invoke_with_policy(
         self, key: str, callbacks: _Callbacks, request: ApprovalRequest, tool: FunctionTool
@@ -619,8 +624,9 @@ async def _call_function(
     call_id: str,
     *,
     check: Callable[[], None] | None = None,
+    recover_argument_errors: bool = False,
 ) -> dict[str, Any]:
-    handler = tool._handler_for_call(check)
+    handler = tool._handler_for_call(check, recover_argument_errors=recover_argument_errors)
     try:
         output: str | Awaitable[str]
         output = handler(arguments)
@@ -628,6 +634,20 @@ async def _call_function(
             output = await output
         if not isinstance(output, str):
             raise TypeError("Handler must return text")
+    except _InvalidToolArguments:
+        return {
+            "success": False,
+            "invalidArguments": True,
+            "contentItems": [
+                {
+                    "type": "inputText",
+                    "text": (
+                        f"Invalid tool arguments for {tool.name}. The tool did not run. "
+                        "Check the parameter types and constraints, then try again."
+                    ),
+                }
+            ],
+        }
     except Exception as error:
         raise ToolError(
             f"Function tool {tool.name!r} failed: {error}", tool_name=tool.name, call_id=call_id
