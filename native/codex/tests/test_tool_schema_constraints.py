@@ -41,11 +41,11 @@ def test_native_tool_keeps_small_range_and_tuple_element_type(mock_model):
             asyncio.run(locate.handler({**valid, **invalid}))
 
 
-def test_code_mode_advertises_numeric_literals_and_numeric_tuple(mock_model):
+def _code_mode_catalog(mock_model, tool):
     mock_model.reply("Done.")
-    asyncio.run(Agent(model="gpt-6-sol", tools=[locate]).run("Locate.", environment=None))
+    asyncio.run(Agent(model="gpt-6-sol", tools=[tool]).run("Choose.", environment=None))
     (request,) = mock_model.requests
-    catalog = next(
+    return next(
         tool["description"]
         for item in request["input"]
         if item["type"] == "additional_tools"
@@ -54,6 +54,10 @@ def test_code_mode_advertises_numeric_literals_and_numeric_tuple(mock_model):
         for tool in ns["tools"]
         if tool.get("name") == "exec"
     )
+
+
+def test_code_mode_advertises_numeric_literals_and_numeric_tuple(mock_model):
+    catalog = _code_mode_catalog(mock_model, locate)
     assert "value: 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24" in catalog
     assert "point: Array<number>" in catalog
     assert "pair?: Array<number | string>" in catalog
@@ -129,3 +133,57 @@ def test_keep_original_schema_when_tuple_items_would_erase_a_description(mock_mo
     assert params["value"] == {"type": "integer", "description": "Bed number."}
     assert "anyOf" not in params["pair"]["items"]
     assert record.parameters == original
+
+
+@pytest.mark.parametrize("pairs", [False, True], ids=["range-enums", "tuple-items"])
+def test_code_mode_keeps_signature_when_expanding_shared_types(mock_model, pairs):
+    # A small JSON definition can expand into a much larger TypeScript signature.
+    field = Field(description="Monthly score. " * 7) if pairs else Field(ge=0, le=15)
+    ratings = create_model("Ratings", **{f"score_{i}": (int, field) for i in range(12)})
+    monthly = tuple[ratings, ratings] if pairs else ratings
+    year = create_model("Year", **{f"month_{i}": (monthly, ...) for i in range(12)})
+
+    @function_tool
+    def submit(
+        report: year,
+        point: tuple[int, int],
+        note: Annotated[str, Field(description="Customer note.")],
+    ) -> None:
+        pass
+
+    catalog = _code_mode_catalog(mock_model, submit)
+    assert "Customer note." in catalog
+    assert all(f"month_{i}:" in catalog for i in range(12))
+    if not pairs:
+        assert "point: Array<number>" in catalog
+        assert all(catalog.count(f"score_{i}: number;") == 12 for i in range(12))
+
+
+def test_code_mode_keeps_unrelated_fields_when_tuple_items_use_many_references(mock_model):
+    rating = create_model("Rating", quantity=(int, ...))
+    report = create_model("Report", **{f"day_{i}": (tuple[rating, rating], ...) for i in range(31)})
+    address = create_model("Address", postal_code=(str, ...))
+
+    @function_tool
+    def submit(readings: report, shipping: address) -> None:
+        pass
+
+    catalog = _code_mode_catalog(mock_model, submit)
+    assert "postal_code: string" in catalog
+    assert all(f"day_{i}:" in catalog for i in range(31))
+
+
+def test_code_mode_keeps_types_with_an_authored_unknown_choice(mock_model):
+    rating = create_model("Rating", score=(int, Field(ge=1, le=3)))
+
+    @function_tool
+    def submit(
+        readings: tuple[rating, rating],
+        status: Annotated[Literal["known", "unknown"], Field(description="Use unknown if unsure.")],
+    ) -> None:
+        pass
+
+    catalog = _code_mode_catalog(mock_model, submit)
+    assert "readings: Array<{ score: 1 | 2 | 3; }>" in catalog
+    assert 'status: "known" | "unknown"' in catalog
+    assert "Use unknown if unsure." in catalog

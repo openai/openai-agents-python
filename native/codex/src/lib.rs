@@ -111,7 +111,8 @@ impl Engine {
 }
 
 #[pyfunction]
-fn tool_schema_survives_compaction(schema: &str) -> bool {
+fn tool_schema_fits(schema: &str) -> bool {
+    use codex_code_mode_protocol::render_json_schema_to_typescript;
     use codex_extension_api::{
         parse_tool_input_schema, parse_tool_input_schema_without_compaction,
     };
@@ -119,16 +120,29 @@ fn tool_schema_survives_compaction(schema: &str) -> bool {
     let Ok(value) = serde_json::from_str(schema) else {
         return false;
     };
-    matches!(
-        (parse_tool_input_schema(&value), parse_tool_input_schema_without_compaction(&value)),
-        (Ok(visible), Ok(full)) if visible == full
-    )
+    let (Ok(visible), Ok(full)) = (
+        parse_tool_input_schema(&value),
+        parse_tool_input_schema_without_compaction(&value),
+    ) else {
+        return false;
+    };
+    if visible != full {
+        return false;
+    }
+    // Code Mode can fall back to `unknown` for the entire input or a nested
+    // reference. Ignore description comments and the literal choice "unknown".
+    let input = render_json_schema_to_typescript(&json!(visible));
+    !input
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| line.split([' ', ';', '<', '>', '(', ')', '[', ']', ',']))
+        .any(|word| word == "unknown")
 }
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Engine>()?;
-    module.add_function(wrap_pyfunction!(tool_schema_survives_compaction, module)?)?;
+    module.add_function(wrap_pyfunction!(tool_schema_fits, module)?)?;
     module.add_function(wrap_pyfunction!(mcp::open_mcp_stdio, module)?)?;
     module.add(
         "codex_version",

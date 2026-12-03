@@ -560,7 +560,7 @@ def _model_parameters(tool: FunctionTool) -> dict[str, Any]:
         candidate = _model_schema(original, expand_ranges)
         if candidate == original:
             break
-        if _native().tool_schema_survives_compaction(json.dumps(candidate)):
+        if _native().tool_schema_fits(json.dumps(candidate)):
             return candidate
     return original
 
