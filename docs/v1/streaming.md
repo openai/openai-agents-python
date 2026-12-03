@@ -35,8 +35,8 @@ Run `python stream.py`. The response appears as text updates arrive. The token c
 
 ## Use the completed result
 
-`TextDelta` events can include intermediate assistant text. Use `result.output_text` when you need the final answer, which can be `None` if the turn produces no final text. The context manager closes the stream if your consumer exits early.
+[`TextDelta`](https://openai.github.io/openai-agents-python/v1/ref/codex/events/#openai_agents.codex.events.TextDelta) events can include intermediate assistant text. For the final answer, read [`result.output_text`](https://openai.github.io/openai-agents-python/v1/ref/codex/result/#openai_agents.codex.result.RunResult.output_text). Its value is `None` if the turn produces no final text.
 
-See the [event reference](https://openai.github.io/openai-agents-python/v1/ref/codex/events/) and [stream reference](https://openai.github.io/openai-agents-python/v1/ref/codex/stream/).
+[`get_final_result()`](https://openai.github.io/openai-agents-python/v1/ref/codex/stream/#openai_agents.codex.stream.TurnStream.get_final_result) consumes any remaining events. If you leave the `async with` block early, the context manager closes the stream.
 
 Next, [choose where to run commands and edit files](runtime.md#where-code-runs).

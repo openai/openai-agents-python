@@ -237,6 +237,9 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     (package.parent / "__init__.py").write_text('raise AssertionError("must not import v1")')
     (package / "__init__.py").write_text('"""Test Codex package."""')
     (package / "agent.py").write_text('class Agent:\n    """Agent from this checkout."""\n')
+    (package / "events.py").write_text(
+        "from pathlib import Path\nclass TextDelta:\n    delta: str\n    def _internal(self): ...\n"
+    )
     subprocess.run(
         [sys.executable, str(tmp_path / "docs/scripts/build_v1_docs.py")],
         cwd=tmp_path,
@@ -245,6 +248,12 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     )
     site = tmp_path / ".tmp/v1-site"
     assert "Agent from this checkout." in (site / "ref/codex/agent/index.html").read_text()
+    events = (site / "ref/codex/events/index.html").read_text()
+    assert 'id="openai_agents.codex.events.TextDelta"' in events
+    assert 'id="openai_agents.codex.events.TextDelta.delta"' in events
+    assert 'id="openai_agents.codex.events.TextDelta._internal"' not in events
+    assert 'id="openai_agents.codex.events.Path"' not in events
+    assert 'id="events"' in events
     home = (site / "index.html").read_text()
     assert 'href="assets/images/favicon-platform.svg"' in home
     assert (site / "assets/images/favicon-platform.svg").is_file()

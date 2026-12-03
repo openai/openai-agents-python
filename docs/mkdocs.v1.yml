@@ -46,8 +46,12 @@ plugins:
             members_order: source
             separate_signature: true
             show_signature_annotations: true
-            heading_level: 3
+            heading_level: 2
             inherited_members: true
+            group_by_category: false
+            filters: ["!^_"]
+            show_if_no_docstring: true
+            show_source: false
 extra:
   generator: false
   language: en
@@ -63,8 +67,8 @@ nav:
       - Runtime and permissions: runtime.md
       - Migrate from v0: migration.md
   - API reference:
+      - Codex package: ref/codex/index.md
       - Agents and runs:
-          - Codex package: ref/codex/index.md
           - Agent and Runner: ref/codex/agent.md
           - Results: ref/codex/result.md
           - Items: ref/codex/items.md

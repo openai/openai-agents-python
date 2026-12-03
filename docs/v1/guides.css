@@ -165,6 +165,40 @@
     overflow-wrap: anywhere;
 }
 
+/* Group fields under their type and wrap long inline signatures on mobile. */
+.md-typeset .doc-class .doc-children {
+    padding-inline-start: 0.85rem;
+    border-inline-start: 1px solid var(--rule);
+}
+
+.md-typeset .doc-heading > code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.md-typeset .doc-attribute > h3 {
+    margin: 0.6em 0;
+}
+
+.md-typeset .doc-attribute > .doc-heading > code {
+    background: none;
+    font-size: 14px;
+    font-weight: 400;
+}
+
+.md-typeset .doc-label {
+    font-size: 14px;
+    font-weight: 400;
+    letter-spacing: normal;
+}
+
+/* Keep the class-attribute badge for constants, but don't repeat it on instance fields. */
+.md-typeset .doc-label-instance-attribute,
+.md-typeset .doc-label-module-attribute,
+.md-typeset .doc-labels:has(.doc-label-instance-attribute) .doc-label-class-attribute {
+    display: none;
+}
+
 .md-typeset table:not([class]) {
     border-color: var(--rule);
     border-radius: 8px;

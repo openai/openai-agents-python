@@ -10,12 +10,49 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
-REFERENCE_NOTE = (
-    "> This reference follows the [`v1-alpha` development branch]"
-    "(https://github.com/openai/openai-agents-python/tree/v1-alpha). "
-    "Some APIs are unavailable in the [alpha.3 release]"
-    "(https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3)."
-)
+REPO_URL = "https://github.com/openai/openai-agents-python"
+
+
+def reference_page(relative: Path) -> str:
+    name = relative.with_suffix("").as_posix()
+    module = "openai_agents.codex"
+    if name != "__init__":
+        module += "." + name.replace("/", ".")
+    # Material uses the navigation label as the H1. Keep the original heading links.
+    anchor = "codex" if name == "__init__" else relative.stem.replace("_", "-")
+    source = f"{REPO_URL}/blob/v1-alpha/src/openai_agents/codex/{relative.as_posix()}"
+    page = (
+        f'<a id="{anchor}"></a>\n\n'
+        f"> View [`{module}`]({source}) on `v1-alpha`. "
+        f"Some APIs are unavailable in [alpha.3]({REPO_URL}/releases/tag/v1.0.0-alpha.3).\n\n"
+    )
+    if name == "__init__":
+        page += (
+            "Choose a topic for field types and method signatures.\n\n"
+            "- Configure an [agent](agent.md) and read its [results](result.md), "
+            "[events](events.md), and [usage](usage.md).\n"
+            "- Add [tools](tool.md), check [approvals](approvals.md), "
+            "and choose an [environment](environment.md).\n"
+            "- Open a [session](session.md) and choose [storage](store.md).\n\n"
+        )
+    page += f"::: {module}\n"
+    # Keep the package overview short and the gateway CLI out of the Python API.
+    if name in {"__init__", "sandbox/gateway"}:
+        page += "    options:\n      show_if_no_docstring: false\n"
+    elif name == "version":
+        page += "    options:\n      members: [__version__]\n"
+    elif name == "testing":
+        page += '    options:\n      filters: ["!^_", "!^JsonObject$"]\n'
+    elif name in {"approvals", "events", "items", "result", "usage"}:
+        # Keep the field name and type together on data classes.
+        page += "    options:\n      separate_signature: false\n"
+    elif name == "environment":
+        page += (
+            "\nImport `Sandbox` and `local_sandbox` from `openai_agents.codex`.\n"
+            "\n::: openai_agents.codex.sandbox\n"
+            "    options:\n      members: [Sandbox, local_sandbox]\n"
+        )
+    return page
 
 
 def prepare(destination: Path) -> None:
@@ -27,20 +64,14 @@ def prepare(destination: Path) -> None:
         shutil.copytree(ROOT / "docs" / asset, destination / asset)
     reference = destination / "ref/codex"
     reference.mkdir(parents=True, exist_ok=True)
-    (reference / "index.md").write_text(
-        f"# Codex\n\n{REFERENCE_NOTE}\n\n::: openai_agents.codex\n", encoding="utf-8"
-    )
+    (reference / "index.md").write_text(reference_page(Path("__init__.py")), encoding="utf-8")
     for module in sorted(package.rglob("*.py")):
         relative = module.relative_to(package)
         if any(part.startswith("_") for part in relative.parts):
             continue
         target = reference / relative.with_suffix(".md")
         target.parent.mkdir(parents=True, exist_ok=True)
-        identifier = ".".join(("openai_agents", "codex", *relative.with_suffix("").parts))
-        target.write_text(
-            f"# {module.stem.replace('_', ' ').title()}\n\n{REFERENCE_NOTE}\n\n::: {identifier}\n",
-            encoding="utf-8",
-        )
+        target.write_text(reference_page(relative), encoding="utf-8")
 
 
 def main() -> None:

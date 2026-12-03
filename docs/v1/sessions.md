@@ -34,6 +34,6 @@ Run `python followup.py`. The second answer should identify the fifth century us
 
 History stays in memory by default. Keep stored conversations, checkpoints, and SQLite lock directories private. A checkpoint contains history but does not copy workspace files.
 
-See the [session reference](https://openai.github.io/openai-agents-python/v1/ref/codex/session/) for session methods and resume options.
+See the API reference for [session methods](https://openai.github.io/openai-agents-python/v1/ref/codex/session/#openai_agents.codex.session.Session) and [options for opening a session](https://openai.github.io/openai-agents-python/v1/ref/codex/agent/#openai_agents.codex.agent.Agent.session).
 
 Next, [stream an answer](streaming.md) to display text as it arrives.
