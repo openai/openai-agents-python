@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -119,6 +120,27 @@ def prepare(destination: Path) -> None:
         target.write_text(reference_page(relative), encoding="utf-8")
 
 
+def label_api_search_results(index: Path) -> None:
+    """Distinguish fields such as RunResult.state and RunError.state in search."""
+    data = json.loads(index.read_text(encoding="utf-8"))
+    for entry in data["docs"]:
+        page, _, anchor = entry["location"].partition("#")
+        if not page.startswith("ref/codex/") or not anchor.startswith("openai_agents.codex."):
+            continue
+        module = page.removeprefix("ref/codex/").replace("/", ".")
+        symbol = anchor.removeprefix("openai_agents.codex.").removeprefix(module)
+        if module == "environment.":
+            symbol = symbol.removeprefix("sandbox.")
+        entry["names"] = f"{anchor} {symbol.rsplit('.', 1)[-1]}"
+
+        # Move inline signatures into the excerpt and drop mkdocstrings badges.
+        signature, end, _ = entry["title"].partition("</code>")
+        if end and signature.startswith("<code>") and signature != f"<code>{symbol}":
+            entry["text"] += f"<p>{signature}</code></p>"
+        entry["title"] = symbol
+    index.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+
 def main() -> None:
     with TemporaryDirectory(prefix="agents-v1-docs-") as temp:
         docs = Path(temp) / "docs"
@@ -136,6 +158,7 @@ def main() -> None:
             env={**os.environ, "V1_DOCS_SRC": str(ROOT / "src"), "V1_DOCS_DIR": str(docs)},
             check=True,
         )
+        label_api_search_results(ROOT / ".tmp/v1-site/search/search_index.json")
 
 
 if __name__ == "__main__":

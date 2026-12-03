@@ -35,8 +35,12 @@ repo_name: GitHub
 repo_url: https://github.com/openai/openai-agents-python/tree/v1-alpha
 plugins:
   - search:
-      # Match both parts of a Python name such as Agent.run.
-      separator: '[\s.-]+'
+      # Match Agent.run, agent.run() and openai_agents.Agent.run.
+      separator: '[\s()-]+|openai_agents\.(?:codex\.)?'
+      # Give module paths and bare names the same weight as the visible title.
+      fields:
+        names:
+          boost: 1000
   - mkdocstrings:
       handlers:
         python:

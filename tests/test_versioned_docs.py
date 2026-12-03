@@ -286,6 +286,16 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     assert 'id="openai_agents.codex.events.TextDelta._internal"' not in events
     assert 'id="openai_agents.codex.events.Path"' not in events
     assert 'id="events"' in events
+    search = json.loads((site / "search/search_index.json").read_text())
+    assert "names" in search["config"]["fields"]
+    delta = next(
+        entry
+        for entry in search["docs"]
+        if entry["location"] == "ref/codex/events/#openai_agents.codex.events.TextDelta.delta"
+    )
+    assert delta["title"] == "TextDelta.delta"
+    assert delta["names"].split() == ["openai_agents.codex.events.TextDelta.delta", "delta"]
+    assert "delta: str" in delta["text"]
     home = (site / "index.html").read_text()
     assert 'href="assets/images/favicon-platform.svg"' in home
     assert (site / "assets/images/favicon-platform.svg").is_file()

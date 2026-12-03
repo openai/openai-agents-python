@@ -147,13 +147,19 @@
     color: var(--muted);
 }
 
+/* Prefer the API description unless the search term appears in the signature. */
+.md-search-result [href*="#openai_agents.codex."] pre:has(+ p):not(:has(mark)) {
+    display: none;
+}
+
 @media screen and (max-width: 40em) {
     /* Leave space for Material's copy and selection buttons. */
-    .js .md-typeset pre > code {
+    .js .md-content .md-typeset pre > code {
         padding-top: 2rem;
     }
 
     /* Wrap reference signatures. Preserve indentation in runnable examples. */
+    .md-search-result [href*="#openai_agents.codex."] pre > code,
     .md-typeset .doc-signature pre > code {
         white-space: pre-wrap;
         overflow-wrap: anywhere;
