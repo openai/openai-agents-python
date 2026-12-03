@@ -41,7 +41,7 @@ When the model requests the lookup, the turn goes through four steps.
 3. **Python runs the tool.** The SDK dispatches the call to `delivery_date` on your worker. Codex adds the returned value, `Friday`, to the conversation and sends the next request. A turn can include several tool calls.
 4. **Python receives the result.** When the model finishes, the [result](ref/codex/result.md) includes the reply, the items produced during the turn, usage, and a checkpoint. For a live UI, use `agent.stream(prompt)` to receive [events](ref/codex/events.md) as the turn progresses.
 
-In a real application, check that the current user can access the order inside the tool. For a tool that changes an address, you can use `@function_tool(needs_approval=True)` and provide an `approval_handler` on the agent. The [approval handler](ref/codex/approvals.md) decides whether to allow that invocation.
+In a real application, check that the current user can access the order inside the tool. For a tool that changes an address, you can use `@function_tool(needs_approval=True)` and provide an `approval_handler` on the agent. The [approval handler](ref/codex/approvals.md) decides whether to allow that invocation. Return `False` to deny one call before the tool runs and let the agent continue. See the [tool approval example on the development branch](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#transform-and-approve-python-tool-calls) for argument normalization and single-call denial.
 
 For the design behind the loop, see [Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) and [Unlocking the Codex harness](https://openai.com/index/unlocking-the-codex-harness/). The latter describes the App Server, another way to embed the same core. The Python SDK calls the core in process.
 
@@ -57,11 +57,17 @@ A new session starts without built-in shell or file tools. Pass an [environment]
 | `LocalEnvironment(workspace_directory="./repo")` | On the worker, in the workspace you select. |
 | `Sandbox(...)` | On the Codex execution server you connect to. |
 
-Import `LocalEnvironment` and `Sandbox` from `openai_agents.codex`. In all three cases, Python function tools run on your worker with your application's permissions. A sandbox for commands does not move Python functions into that sandbox.
+Import `LocalEnvironment` and `Sandbox` from `openai_agents.codex`. In all three cases, Python function tools run on your worker with your application's permissions. Your approval handler also runs on the worker. If your application starts a stdio MCP server, choosing a command sandbox does not move that server into the sandbox.
 
 With `LocalEnvironment`, Codex uses a workspace-write permission profile that limits ordinary writes to the selected workspace and permitted temporary paths. Commands can generally read paths outside the workspace. Commands inherit a limited set of core environment variables rather than the worker's full environment.
 
 A linked Git worktree can need writes to Git metadata outside the workspace. Use a disposable repository copy or an executor configured for the required paths. Your application must enforce permissions inside Python functions and choose any additional host isolation it needs. The workspace setting alone does not guarantee containment of the worker.
+
+### Configure concurrent sessions
+
+The SDK creates a separate temporary Codex home for each open session. You do not need to change `CODEX_HOME` for each session. The embedded runtime ignores the inherited Codex home and project configuration files. Configure agents through SDK arguments, and use [session storage](#what-survives-the-turn) to retain conversation history after a session closes.
+
+`OPENAI_API_KEY` and `OPENAI_BASE_URL` are process-wide environment variables. Set them before opening sessions, and leave them unchanged while sessions are running. For simultaneous sessions that need different credentials or endpoints, use separate worker processes.
 
 ### Investigate a failing test
 

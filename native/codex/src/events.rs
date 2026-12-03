@@ -18,6 +18,10 @@ pub struct TurnEvents {
 }
 
 impl TurnEvents {
+    pub fn is_nested_call(&self, call_id: &str) -> bool {
+        !self.model_calls.contains(call_id)
+    }
+
     pub fn new(output: Output) -> Self {
         Self {
             output,

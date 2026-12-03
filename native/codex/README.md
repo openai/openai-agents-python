@@ -128,6 +128,8 @@ During a turn, `session.snapshot()` returns the previous checkpoint. Use `await 
 
 Sessions share a Tokio runtime and keep separate histories and callbacks. A native crash can terminate the Python worker. Start workers before opening a session, or use the `spawn` multiprocessing context.
 
+See [configure concurrent sessions](../../docs/v1/runtime.md#configure-concurrent-sessions) for temporary Codex homes, process-wide credentials, and endpoint settings.
+
 ## Choose where to run commands
 
 New sessions start without shell or file access. To grant access to the worker's current directory, pass `environment=LocalEnvironment()`. On resume by ID, supply the executor again or pass `environment=None` to disable it.
@@ -247,7 +249,9 @@ Branch examples can also use `PreModelRequest` and `PostModelRequest` around log
 
 For Python tools, request approval with `needs_approval=True` and provide a handler that returns a boolean. The handler runs on the Python worker, even when command hooks run on a remote executor.
 
-This branch example normalizes the report name before the approval handler reviews it.
+Return `False` from `approval_handler` to deny one call and let the agent continue. On this branch, the handler reviews the arguments after `input_transform`. Raising an exception in `input_transform` stops the turn with `ToolError`.
+
+In this example, the handler approves `" public "` after normalization and rejects `"internal"` before `read_report` runs.
 
 ```python
 import os
@@ -275,7 +279,7 @@ def review(request: ApprovalRequest) -> bool:
 agent = Agent(model=os.environ["OPENAI_MODEL"], tools=[read_report], approval_handler=review)
 ```
 
-A handler can be synchronous or async. Returning `False` rejects the call and lets the model continue. Without transforms or `policy_timeout`, a handler exception or non-boolean return stops the turn with `RunError(code="approval_error")`. Interrupting a session cancels pending async handlers.
+A handler can be synchronous or async. For MCP tools on this branch, pass `needs_approval=True` to `openai_agents.codex.extensions.mcp.mcp_tools(...)` and check the returned tool name in your approval handler. Without transforms or `policy_timeout`, a handler exception or non-boolean return stops the turn with `RunError(code="approval_error")`. Interrupting a session cancels pending async handlers.
 
 On this branch, `input_transform` replaces arguments before review and execution. `output_transform` filters returned text before Codex receives it. The original model call remains in history and events.
 

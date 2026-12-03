@@ -10,14 +10,14 @@ from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
-from openai_agents.codex.errors import EngineError
+from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.session import Session
 from openai_agents.codex.store import ConversationStore, SessionStorage, _lock_conversation
-from openai_agents.codex.stream import _turn_stream
+from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import FunctionTool, Tool, function_tool
 
 
@@ -120,6 +120,8 @@ class Agent:
                 raise EngineError("Agent tool completed without a final message")
             return result.final_output
 
+        # Bind the strict handler before returning this agent as a tool.
+        run_agent.handler = run_agent._handler_for_call(None)
         return run_agent
 
     def session(
@@ -214,28 +216,35 @@ class Agent:
         text = _turn_input(input, text)
         if store is not None and storage is not None:
             raise ValueError("Pass either store or storage")
-        async with (
-            _lock_conversation(store, conversation_id, state) as conversation,
-            self.session(
-                environment=environment,
-                workspace=workspace,
-                sandbox=sandbox,
-                state=conversation.state,
-                storage=storage,
-                session_id=session_id,
-            ) as session,
-            aclosing(session.stream(text)) as events,
-        ):
-            async for event in events:
-                if isinstance(event, RunResult):
-                    result = event
-                    break
-                yield event
-            else:
-                raise EngineError("Stream ended before the result")
-            conversation.state = result.state
-            if conversation_id is not None:
-                result.state["session_id"] = conversation_id
+        result = None
+        try:
+            async with (
+                _lock_conversation(store, conversation_id, state) as conversation,
+                self.session(
+                    environment=environment,
+                    workspace=workspace,
+                    sandbox=sandbox,
+                    state=conversation.state,
+                    storage=storage,
+                    session_id=session_id,
+                ) as session,
+                aclosing(session.stream(text)) as events,
+            ):
+                while True:
+                    event = await _next_turn_event(events)
+                    if isinstance(event, (RunResult, RunError)):
+                        result = event
+                        break
+                    yield event
+                conversation.state = result.state
+                if conversation_id is not None and result.state is not None:
+                    result.state["session_id"] = conversation_id
+        except Exception as error:
+            if isinstance(result, RunError):
+                raise error from result
+            raise
+        if isinstance(result, RunError):
+            raise result
         yield result
 
 

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
 use codex_app_server_protocol::{JSONRPCMessage, RequestId};
@@ -13,6 +13,10 @@ use codex_core_api::{
     UserInput, build_startup_models, passthrough_image_store, resolve_installation_id,
 };
 use codex_exec_server::RemoteEnvironmentOptions;
+use codex_extension_api::{
+    ModelRequestContributor, ModelRequestInput, ModelRequestKind, ModelResponseError,
+    ModelResponseInterceptor, ModelResponseStream, ResponseEvent,
+};
 use codex_history::InitialHistory;
 use codex_login::AuthRuntimeConfig;
 use codex_protocol::ThreadId;
@@ -23,7 +27,7 @@ use codex_protocol::models::{
 };
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::{
-    EnvironmentConfig, EnvironmentConfigState, ThreadSource, TurnAbortReason,
+    CodexErrorInfo, EnvironmentConfig, EnvironmentConfigState, ThreadSource, TurnAbortReason,
     TurnEnvironmentRequest,
 };
 use codex_skills_extension::{
@@ -31,6 +35,7 @@ use codex_skills_extension::{
 };
 use codex_thread_store::InMemoryThreadStore;
 use codex_utils_path_uri::PathUri;
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -59,7 +64,7 @@ struct OpenParams {
 }
 
 #[derive(Deserialize)]
-struct Sandbox {
+pub(crate) struct Sandbox {
     id: String,
     url: String,
     cwd: PathUri,
@@ -67,11 +72,10 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    async fn connect(
+    pub(crate) async fn connect(
         self,
-        config: &Config,
-    ) -> Result<(EnvironmentManager, TurnEnvironmentRequest)> {
-        let manager = EnvironmentManager::without_environments(config.http_client_factory());
+        manager: &EnvironmentManager,
+    ) -> Result<TurnEnvironmentRequest> {
         manager.upsert_environment_with_options(
             self.id.clone(),
             RemoteEnvironmentOptions {
@@ -105,11 +109,48 @@ impl Sandbox {
             cwd,
             config: EnvironmentConfigState::FromThread,
         };
-        Ok((manager, selection))
+        Ok(selection)
+    }
+}
+
+// Each session has one root and at most one active root turn. Keep only the
+// ID observed on the same generation stream as the terminal policy error.
+#[derive(Debug, Default)]
+struct RefusalIds {
+    root: OnceLock<String>,
+    failed: Arc<Mutex<Option<String>>>,
+}
+
+struct Attempt(Arc<Mutex<Option<String>>>);
+
+impl ModelRequestContributor for RefusalIds {
+    fn request(&self, input: ModelRequestInput<'_>) -> Option<Box<dyn ModelResponseInterceptor>> {
+        if input.kind != ModelRequestKind::Generation
+            || self.root.get()?.as_str() != input.thread_id
+        {
+            return None;
+        }
+        Some(Box::new(Attempt(self.failed.clone())))
+    }
+}
+
+impl ModelResponseInterceptor for Attempt {
+    fn intercept(self: Box<Self>, stream: ModelResponseStream) -> ModelResponseStream {
+        let mut id = None;
+        Box::pin(stream.inspect(move |event| match event {
+            Ok(ResponseEvent::Created { response_id }) => id.clone_from(response_id),
+            Err(ModelResponseError::CyberPolicy { .. }) => {
+                if let Ok(mut failed) = self.0.lock() {
+                    *failed = id.take();
+                }
+            }
+            _ => {}
+        }))
     }
 }
 
 pub struct Session {
+    refusals: Arc<RefusalIds>,
     thread: Arc<CodexThread>,
     pub thread_id: ThreadId,
     manager: Arc<ThreadManager>,
@@ -243,9 +284,11 @@ pub async fn open(
 
     let (environments, mut selection) = match params.sandbox {
         Some(sandbox) => {
-            let (environments, selection) = tokio::select! {
+            let environments =
+                EnvironmentManager::without_environments(config.http_client_factory());
+            let selection = tokio::select! {
                 _ = stopped => bail!("engine closed while connecting"),
-                result = sandbox.connect(&config) => result.map_err(|err|
+                result = sandbox.connect(&environments) => result.map_err(|err|
                     RunFailure::new("sandbox_unavailable", format!("{err:#}")))?,
             };
             (environments, Some(selection))
@@ -310,7 +353,15 @@ pub async fn open(
         config.features.set_enabled(Feature::ShellTool, false)?;
         config.features.set_enabled(Feature::ViewImage, false)?;
     }
-    let manager = thread_manager(&config, store, graph.clone(), environments).await?;
+    let refusals = Arc::new(RefusalIds::default());
+    let manager = thread_manager(
+        &config,
+        store,
+        graph.clone(),
+        environments,
+        refusals.clone(),
+    )
+    .await?;
     // Set the prompt on open so a resumed session gets this agent's instructions.
     let model_info = manager
         .models_manager_for_config(&config)
@@ -349,7 +400,9 @@ pub async fn open(
         .start_thread(options)
         .await
         .context("start Codex thread")?;
+    let _ = refusals.root.set(session.thread_id.to_string());
     Ok(Session {
+        refusals,
         thread: session.thread,
         thread_id: session.thread_id,
         manager,
@@ -397,6 +450,7 @@ async fn thread_manager(
     store: Arc<InMemoryThreadStore>,
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
+    refusals: Arc<RefusalIds>,
 ) -> Result<Arc<ThreadManager>> {
     let key = std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?;
     ensure!(!key.trim().is_empty(), "OPENAI_API_KEY is empty");
@@ -415,6 +469,8 @@ async fn thread_manager(
     );
 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.model_request_contributor(refusals);
+    extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
     let providers = SkillProviders::new()
         .with_executor_provider(Arc::new(
             ExecutorSkillProvider::new_with_restriction_product(
@@ -481,6 +537,10 @@ pub async fn run_turn(
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| RunFailure::new("invalid_input", "turn input is required"))?
         .to_owned();
+    // Clear before submission. A response can arrive before the submitter wakes up.
+    if let Ok(mut failed) = session.refusals.failed.lock() {
+        *failed = None;
+    }
     let submission = thread
         .start_turn_if_idle(TurnInputRequest::user_input(vec![UserInput::Text {
             text,
@@ -495,6 +555,7 @@ pub async fn run_turn(
     let mut events = TurnEvents::new(output.clone());
     let mut callbacks = Callbacks::new(request_id, output);
     let mut completed = None;
+    let mut policy_error = None;
     let mut stopping = false;
     loop {
         let (id, source, msg) = tokio::select! {
@@ -547,17 +608,39 @@ pub async fn run_turn(
                 source.submit(Op::Interrupt).await?;
             }
             EventMsg::TurnComplete(event) if root => {
-                if let Some(error) = event.error {
-                    return Err(RunFailure::from(error).into());
-                }
                 ensure!(
                     events.turn_id.as_ref() == Some(&event.turn_id) && event.turn_id == turn_id,
                     "unexpected completed turn"
                 );
-                completed = Some(json!({"final_output": event.last_agent_message}));
+                completed = Some(if let Some(error) = event.error {
+                    if !matches!(error.codex_error_info, Some(CodexErrorInfo::CyberPolicy)) {
+                        return Err(RunFailure::from(error).into());
+                    }
+                    let response_id = session
+                        .refusals
+                        .failed
+                        .lock()
+                        .ok()
+                        .and_then(|mut id| id.take());
+                    json!({"refusal": {
+                        "message": error.message,
+                        "code": error.codex_error_info,
+                        "response_id": response_id,
+                    }})
+                } else if let Some(error) = policy_error.take() {
+                    return Err(RunFailure::from(error).into());
+                } else {
+                    json!({"final_output": event.last_agent_message})
+                });
                 children.refresh(stopping).await?;
             }
-            EventMsg::Error(error) if root => return Err(RunFailure::from(error).into()),
+            EventMsg::Error(error) if root => {
+                if !matches!(error.codex_error_info, Some(CodexErrorInfo::CyberPolicy)) {
+                    return Err(RunFailure::from(error).into());
+                }
+                // Wait for the matching terminal event before capturing a snapshot.
+                policy_error = Some(error);
+            }
             EventMsg::TurnAborted(event) if root => {
                 if stopping && event.reason == TurnAbortReason::Interrupted && event.error.is_none()
                 {

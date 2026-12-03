@@ -1,10 +1,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use codex_app_server_protocol::RequestId;
 use codex_core_api::{CodexThread, EventMsg, Op};
+use codex_extension_api::{
+    ContextContributor, ExtensionFuture, RenderedWorldStateFragment, WorldStateContributionInput,
+    WorldStateSectionContribution,
+};
 use codex_protocol::ThreadId;
+use codex_protocol::models::input_text;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::request_permissions::{
     PermissionGrantScope, RequestPermissionProfile, RequestPermissionsResponse,
@@ -12,6 +18,38 @@ use codex_protocol::request_permissions::{
 use serde_json::{Value, json};
 
 use crate::{Output, events::TurnEvents, send};
+
+// Scripts can discard nested tool results. A queued notice may miss the first
+// request after compaction, so render it once when preparing the next step.
+#[derive(Default)]
+struct InvalidArguments(AtomicBool);
+
+pub struct ToolFeedback;
+
+impl ContextContributor for ToolFeedback {
+    fn contribute_world_state<'a>(
+        &'a self,
+        input: WorldStateContributionInput<'a>,
+    ) -> ExtensionFuture<'a, Vec<WorldStateSectionContribution>> {
+        let pending = input.turn_store.get_or_init(InvalidArguments::default);
+        Box::pin(async move {
+            if !pending.0.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            vec![WorldStateSectionContribution::new("sdk_tool_validation", move |_| {
+                if !pending.0.swap(false, Ordering::Relaxed) {
+                    return (None, None);
+                }
+                // Only SDK-owned text belongs in developer context.
+                (None, Some(RenderedWorldStateFragment::new(
+                    "developer",
+                    ("<tool_validation>", "</tool_validation>"),
+                    input_text("Invalid tool arguments. At least one requested tool did not run. Check its parameter types and constraints."),
+                )))
+            }).without_full_context()]
+        })
+    }
+}
 
 enum Action {
     Tool { root: bool },
@@ -167,6 +205,14 @@ impl<'a> Callbacks<'a> {
         };
         let op = match action {
             Action::Tool { root } => {
+                if result["invalidArguments"] == true
+                    && (!root || events.is_nested_call(&id))
+                    && let Some(pending) = thread
+                        .current_turn_extension_data::<InvalidArguments>(&turn_id)
+                        .await
+                {
+                    pending.0.store(true, Ordering::Relaxed);
+                }
                 let response = serde_json::from_value(result)?;
                 if root {
                     events.tool_response(&id, &response).await?;

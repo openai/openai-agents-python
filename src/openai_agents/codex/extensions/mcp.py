@@ -5,8 +5,9 @@ from __future__ import annotations
 import inspect
 import json
 import re
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from io import StringIO
 from typing import Any, TypeAlias
 
@@ -21,10 +22,57 @@ from openai_agents.classic.mcp._compat import (
     result_structured_content,
     tool_input_schema,
 )
+from openai_agents.codex.extensions._mcp_stdio import sandbox_streams
+from openai_agents.codex.items import ToolCallOutputItem
+from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.tool import FunctionTool
 
 _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
 _OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
+
+
+@dataclass(frozen=True, kw_only=True)
+class MCPToolOutcome:
+    """Represent an MCP call's identifier and statuses without retaining its output.
+
+    callback_success reports SDK callback success. mcp_is_error reports the MCP
+    error status when known. Either status can be None.
+    """
+
+    call_id: str | None
+    callback_success: bool | None
+    mcp_is_error: bool | None
+
+
+def mcp_tool_outcome(item: ToolCallOutputItem) -> MCPToolOutcome:
+    """Extract the outcome of an identified MCP tool call.
+
+    Match item.call_id to a tool call from mcp_tools before calling this function.
+    The application owns this identification. JSON content alone cannot identify
+    an MCP tool. callback_success copies the SDK callback status. mcp_is_error
+    is None for rejected calls and missing or malformed result envelopes.
+
+    The returned outcome retains neither output text nor MCP metadata. The
+    original item remains unchanged. Handle Python callback failures through
+    ToolError.call_id and command failures through CommandExecutionItem.status
+    and exit_code.
+    """
+    is_error = None
+    if item.success is not False and isinstance(item.output, str):
+        try:
+            envelope = json.loads(item.output)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if (
+                isinstance(envelope, dict)
+                and type(envelope.get("isError")) is bool
+                and isinstance(envelope.get("output"), str)
+            ):
+                is_error = envelope["isError"]
+    return MCPToolOutcome(
+        call_id=item.call_id, callback_success=item.success, mcp_is_error=is_error
+    )
 
 
 class _JsonBudget:
@@ -188,6 +236,43 @@ def _check_server_policy(server: _Server, tool: MCPTool | None = None) -> None:
     if tool is not None and tool_filter is not None:
         if not server._apply_static_tool_filter([tool], tool_filter):
             raise ValueError("MCP tool blocked by server filter")
+
+
+def sandbox_stdio_server(
+    sandbox: Sandbox,
+    *,
+    command: str,
+    args: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+    max_list_pages: int,
+    client_session_timeout_seconds: float | None = 5,
+) -> MCPServerStdio:
+    """Run a trusted stdio MCP command on a specific sandbox's executor.
+
+    Enter the returned server in the task that owns the connection. Each connection
+    starts a fresh process in the sandbox's working directory. The child receives
+    the executor's core environment and explicit overrides. A failed launch never
+    falls back to the application host.
+
+    The command runs with the executor's privileges. Choose an isolated executor
+    for untrusted workloads. Tool approvals apply to calls after startup. Pass the
+    same sandbox to the agent to run its built-in commands there too.
+
+    Each incoming UTF-8 JSON line can contain up to 8 MiB. Invalid or oversized
+    messages close the transport. Discover tools again after reconnecting.
+    """
+    if not isinstance(sandbox, Sandbox):
+        raise TypeError("Expected a Sandbox")
+    if isinstance(args, str):
+        raise TypeError("Pass command arguments as a sequence of strings")
+    argv = [command, *args]
+    overrides = dict(env or {})
+    return MCPServerStdio(
+        params={"command": command, "args": argv[1:]},
+        max_list_pages=max_list_pages,
+        client_session_timeout_seconds=client_session_timeout_seconds,
+        streams_factory=lambda: sandbox_streams(sandbox, argv, overrides),
+    )
 
 
 async def mcp_tools(

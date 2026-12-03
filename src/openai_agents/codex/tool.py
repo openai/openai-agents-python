@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, TypeAlias, cast, get_type_hints, overload
 
 import docstring_parser
-from pydantic import Field, TypeAdapter
+from pydantic import Field, TypeAdapter, ValidationError
 from pydantic.fields import FieldInfo
 from typing_extensions import TypedDict
 
@@ -16,10 +16,14 @@ InputTransform: TypeAlias = Callable[[dict[str, Any]], dict[str, Any] | Awaitabl
 OutputTransform: TypeAlias = Callable[[str], str | Awaitable[str]]
 
 
+class _InvalidToolArguments(Exception):
+    """A decorated model invocation failed argument validation before dispatch."""
+
+
 @dataclass(frozen=True)
 class _FunctionHandler:
     handler: Callable[[dict[str, Any]], Awaitable[str]]
-    invoke: Callable[[dict[str, Any], Callable[[], None] | None], Awaitable[str]]
+    invoke: Callable[[dict[str, Any], Callable[[], None] | None, bool], Awaitable[str]]
 
 
 @dataclass(kw_only=True)
@@ -44,10 +48,18 @@ class FunctionTool:
     type: Literal["function"] = field(default="function", init=False)
 
     input_transform: InputTransform | None = None
-    """Replace decoded arguments before approval and execution; raise to reject."""
+    """Replace decoded arguments before approval and execution.
+
+    Raising stops the turn with ToolError.
+    To reject one call and continue, set needs_approval=True and return False from
+    the agent's approval handler.
+    """
 
     output_transform: OutputTransform | None = None
-    """Replace the handler's text before returning it to the engine; raise to reject."""
+    """Replace the handler's text before returning it to the engine.
+
+    Raising stops the turn with ToolError. The handler has already run.
+    """
 
     policy_timeout: float | None = None
     """Seconds for input transformation plus approval, and separately for output transformation.
@@ -69,7 +81,7 @@ class FunctionTool:
             raise ValueError("policy_timeout must be finite and greater than zero")
 
     def _handler_for_call(
-        self, check: Callable[[], None] | None
+        self, check: Callable[[], None] | None, *, recover_argument_errors: bool = False
     ) -> Callable[[dict[str, Any]], str | Awaitable[str]]:
         """Bind this call's check without deciding where to schedule the handler."""
         handler = self.handler
@@ -78,7 +90,7 @@ class FunctionTool:
         if isinstance(binding, _FunctionHandler) and binding.handler is handler:
 
             async def decorated(arguments: dict[str, Any]) -> str:
-                return await binding.invoke(arguments, check)
+                return await binding.invoke(arguments, check, recover_argument_errors)
 
             return decorated
         if check is None or inspect.iscoroutinefunction(handler):
@@ -157,11 +169,17 @@ def function_tool(
         adapter, kwargs_name = _tool_arguments(fn, signature, descriptions)
 
         async def invoke_with_check(
-            arguments: dict[str, Any], check: Callable[[], None] | None
+            arguments: dict[str, Any],
+            check: Callable[[], None] | None,
+            recover_argument_errors: bool,
         ) -> str:
-            bound = inspect.BoundArguments(
-                signature, OrderedDict(adapter.validate_python(arguments))
-            )
+            try:
+                validated = adapter.validate_python(arguments)
+            except ValidationError:
+                if not recover_argument_errors:
+                    raise
+                raise _InvalidToolArguments from None
+            bound = inspect.BoundArguments(signature, OrderedDict(validated))
             # Expand **kwargs separately so Python catches duplicate keywords.
             extra = bound.arguments.pop(kwargs_name) if kwargs_name else {}
 
@@ -181,7 +199,7 @@ def function_tool(
             return _result_adapter.dump_json(result).decode()
 
         async def handler(arguments: dict[str, Any]) -> str:
-            return await invoke_with_check(arguments, None)
+            return await invoke_with_check(arguments, None, False)
 
         handler.__dict__["_invoke_with_check"] = _FunctionHandler(handler, invoke_with_check)
 

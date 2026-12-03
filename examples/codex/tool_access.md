@@ -76,6 +76,28 @@ The allowlist uses original MCP tool names. The adapter exposes `lookup` as `mcp
 
 Discovery is eager and reads the server's tool metadata before applying the allowlist. Page and metadata limits also count tools hidden by a client filter. Configure the server to return only the required tools when discovery is too large. After a failed or cancelled call or a reconnect, discard the returned tools and discover them again.
 
+### Run the stdio server on a sandbox executor
+
+Pass a `Sandbox` to `sandbox_stdio_server` to launch the server in the executor's working directory. The example uses `lookup_agent` above and assumes the executor has Python and a trusted `/opt/catalog/server.py` that provides `lookup`. Pass the same sandbox to `agent.run` to run built-in commands there too.
+
+```python
+from openai_agents.codex import Sandbox
+from openai_agents.codex.extensions.mcp import sandbox_stdio_server
+
+
+async def lookup_in_sandbox(
+    sandbox: Sandbox, model: str, entitled: Callable[[str], bool]
+) -> str | None:
+    async with sandbox_stdio_server(
+        sandbox, command="python", args=["/opt/catalog/server.py"], max_list_pages=2
+    ) as server:
+        agent = await lookup_agent(server, model, entitled)
+        result = await agent.run("Look up the latest entry.", environment=sandbox)
+        return result.output_text
+```
+
+The command starts before tool approval and runs with the executor's privileges. Use an isolated executor for untrusted workloads. `local_sandbox` runs on the application host. The child inherits the executor's core environment and any values you pass in `env`. A failed connection never falls back to a host launch. Leaving the block stops the server.
+
 ## Load explicit project guidance
 
 For an agent that already runs in a trusted workspace, place reviewed project guidance in `AGENTS.md`. Codex discovers the file when it opens the workspace. Passing its contents through `Agent.instructions` as well would duplicate the guidance.

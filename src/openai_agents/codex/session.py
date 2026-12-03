@@ -13,7 +13,7 @@ from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
 from openai_agents.codex.environment import Environment, _resolve_environment
-from openai_agents.codex.errors import EngineError, RunError
+from openai_agents.codex.errors import EngineError, RunError, _is_resumable_refusal
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -163,6 +163,9 @@ class Session:
                         if new_record or (settings is not None and settings["version"] == 2):
                             self._engine._save_settings(self._state)
                         record.state = self._state
+                # A store may replace the checkpoint at commit, just as it can after a turn.
+                if record.state is not None:
+                    self._state = record.state
                 self._callbacks = callbacks
             except BaseException:
                 await self._engine._close()
@@ -187,7 +190,7 @@ class Session:
         return self._id
 
     def snapshot(self) -> ConversationState | None:
-        """Copy the last completed or interrupted state, or the initial state before any turns."""
+        """Copy the latest committed snapshot, including a settled policy refusal."""
         return deepcopy(self._state)
 
     async def run(self, input: str | None = None, *, text: str | None = None) -> RunResult:
@@ -236,6 +239,7 @@ class Session:
     async def _read_turn(
         self, turn: _Turn, text: str, callbacks: _Callbacks
     ) -> BaseException | None:
+        outcome: RunResult | RunError | None = None
         try:
             async with self._lock() as record:
                 if record.state != self._state:
@@ -243,14 +247,22 @@ class Session:
                         "Stored session changed. Reopen it by ID.", code="session_changed"
                     )
                 try:
-                    outcome: RunResult | _Interrupted = await self._forward(turn, text, callbacks)
-                except _Interrupted as stopped:
+                    outcome = await self._forward(turn, text, callbacks)
+                except RunError as stopped:
+                    if not isinstance(stopped, _Interrupted) and not _is_resumable_refusal(stopped):
+                        raise
                     outcome = stopped
                 record.state = deepcopy(outcome.state)
             self._state = record.state
             turn.events.put_nowait(outcome)
             return None
         except (Exception, asyncio.CancelledError) as failure:
+            if (
+                isinstance(outcome, RunError)
+                and _is_resumable_refusal(outcome)
+                and isinstance(failure, Exception)
+            ):
+                failure.__cause__ = outcome
             # The live thread may have progressed beyond the last portable snapshot.
             self._callbacks = None
             turn.events.put_nowait(failure)
