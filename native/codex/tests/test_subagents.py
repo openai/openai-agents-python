@@ -114,6 +114,43 @@ def collaborate(mock_model, name, arguments):
     )
 
 
+def test_child_uses_its_model_prompt_and_keeps_the_agent_identity_on_resume(mock_model):
+    child = mock_model.subagent()
+    model = "gpt-6.1-sol"
+    collaborate(
+        mock_model,
+        "spawn_agent",
+        {"task_name": "guide", "model": model, "message": "Pick a city.", "fork_turns": "none"},
+    )
+    child.reply("Lisbon.")
+    mock_model.reply("Delegated.")
+
+    async def run():
+        parent = Agent(model="gpt-6.2-sol", subagents=True)
+        first = await parent.run("Ask a guide.", environment=None)
+        collaborate(mock_model, "followup_task", {"target": "guide", "message": "Suggest a walk."})
+        child.reply("Alfama.")
+        mock_model.reply("Asked.")
+        updated = Agent(model=parent.model, subagents=True, instructions="Use metric units.")
+        await updated.run("Follow up.", environment=None, state=first.state)
+        mock_model.reply("Lisbon.")
+        await Agent(model=model).run("Pick a city.", environment=None)
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
+
+    expected = next(
+        item["content"]
+        for item in mock_model.requests[-1]["input"]
+        if item["type"] == "message" and item["role"] == "developer"
+    )
+    assert expected[0]["text"].startswith("You are an AI agent. ")
+    first, resumed = child.requests
+    assert first["model"] == model
+    assert any(item.get("content") == expected for item in first["input"])
+    assert "You are an AI agent." in json.dumps(resumed)
+    assert "You are Codex" not in json.dumps(resumed)
+
+
 @pytest.mark.parametrize("fork", ["none", "all"])
 def test_resume_child_by_name_with_its_history(mock_model, fork):
     child = mock_model.subagent()

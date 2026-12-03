@@ -81,7 +81,7 @@ python orders.py
 
 The answer should report Friday as the delivery day.
 
-In source builds, `instructions` is the entire base prompt by default, and `instructions_mode="codex"` prepends the [Codex prompt for your model](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/models.json).
+In source builds, pass `instructions` to replace the default [Codex prompt](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/models.json) or add `instructions_mode="codex"` to append your text to it.
 
 <a id="start-here"></a>
 <a id="choose-your-path"></a>

@@ -43,6 +43,8 @@ use crate::{Input, Output, state::ConversationState};
 #[derive(Deserialize)]
 struct OpenParams {
     model: String,
+    #[serde(default)]
+    legacy_prompt: bool,
     base_instructions: Option<String>,
     instructions: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
@@ -310,7 +312,14 @@ pub async fn open(
         config.features.set_enabled(Feature::ShellTool, false)?;
         config.features.set_enabled(Feature::ViewImage, false)?;
     }
-    let manager = thread_manager(&config, store, graph.clone(), environments).await?;
+    let manager = thread_manager(
+        &config,
+        store,
+        graph.clone(),
+        environments,
+        params.legacy_prompt,
+    )
+    .await?;
     // Set the prompt on open so a resumed session gets this agent's instructions.
     let model_info = manager
         .models_manager_for_config(&config)
@@ -397,6 +406,7 @@ async fn thread_manager(
     store: Arc<InMemoryThreadStore>,
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
+    legacy_prompt: bool,
 ) -> Result<Arc<ThreadManager>> {
     let key = std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?;
     ensure!(!key.trim().is_empty(), "OPENAI_API_KEY is empty");
@@ -411,7 +421,11 @@ async fn thread_manager(
         config,
         auth,
         resolve_installation_id(&config.codex_home).await?,
-        Arc::new(ModelCatalogSettings::default()),
+        if legacy_prompt {
+            Arc::new(ModelCatalogSettings::default())
+        } else {
+            Arc::new(crate::models::AgentCatalog::default())
+        },
     );
 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();

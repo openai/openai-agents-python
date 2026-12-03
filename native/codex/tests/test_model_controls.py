@@ -28,17 +28,10 @@ def _first_developer_messages(model: MockModel) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize(
-    ("model", "stock_prefix"),
-    [
-        ("fixture-model", "You are a coding agent running in the Codex CLI"),
-        ("gpt-6.2-sol", "You are Codex"),
-    ],
-)
-def test_instructions_mode_selects_the_base_prompt(
-    mock_model: MockModel, model: str, stock_prefix: str
-) -> None:
-    text = "  Use metric units.\nKeep it short.  "
+@pytest.mark.parametrize("model", ["fixture-model", "gpt-6.2-sol"])
+def test_instructions_mode_selects_the_base_prompt(mock_model: MockModel, model: str) -> None:
+    # Identity substitution must leave caller-supplied text intact.
+    text = "You are Codex, an agent based on GPT-6. As Codex, you use metric units.\n"
 
     async def chat() -> None:
         for agent in (
@@ -54,16 +47,15 @@ def test_instructions_mode_selects_the_base_prompt(
 
     asyncio.run(asyncio.wait_for(chat(), timeout=30))
     omitted, empty, custom, stock, stock_empty, combined = _first_developer_messages(mock_model)
-    for message in (omitted, empty):
-        assert message.startswith("<skills_instructions>")
+    assert omitted == stock == stock_empty
+    assert omitted.startswith("You are an AI agent. ")
+    assert "As Codex," not in omitted
+    assert empty.startswith("<skills_instructions>")
     assert custom == text
-    for request in mock_model.requests[:3]:
-        assert stock_prefix not in json.dumps(request)
-        assert "<permissions instructions>" in json.dumps(request)
-    assert stock.startswith(stock_prefix)
-    assert stock_empty == stock
-    assert combined.startswith(stock_prefix)
+    assert combined.startswith("You are an AI agent. ")
     assert combined.endswith(f"\n\n{text}")
+    for request in mock_model.requests:
+        assert "<permissions instructions>" in json.dumps(request)
 
 
 def test_instructions_survive_resume_and_explicit_mode_override(mock_model: MockModel) -> None:
@@ -90,7 +82,7 @@ def test_instructions_survive_resume_and_explicit_mode_override(mock_model: Mock
     first, resumed, updated, resumed_updated = _first_developer_messages(mock_model)
     assert first == resumed == "You are a travel planner."
     assert updated == resumed_updated
-    assert updated.startswith("You are a coding agent running in the Codex CLI")
+    assert updated.startswith("You are an AI agent. ")
     assert updated.endswith("\n\nUse metric units.")
     assert first not in updated
 

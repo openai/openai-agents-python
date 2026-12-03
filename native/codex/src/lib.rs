@@ -4,6 +4,7 @@ mod children;
 mod events;
 mod graph;
 mod harness;
+mod models;
 mod state;
 
 use std::path::PathBuf;

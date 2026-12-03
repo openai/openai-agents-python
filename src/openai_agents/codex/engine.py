@@ -401,7 +401,9 @@ class Engine:
             if use_saved_agent and state is not None and state["sdk_settings"]["version"] == 1:
                 # Bare resume keeps the original base + suffix on this and subsequent opens.
                 base = state["sdk_settings"]["agent"].get("base_instructions")
-                params.update(base_instructions=base, instructions=agent.instructions)
+                params.update(
+                    legacy_prompt=True, base_instructions=base, instructions=agent.instructions
+                )
                 self._settings["version"] = 1
                 del self._settings["agent"]["instructions_mode"]
                 self._settings["agent"]["base_instructions"] = base
@@ -550,14 +552,15 @@ def _prepare_session(
         raise ValueError(f"Unknown approval policy {policy!r}")
     if agent.instructions_mode not in ("custom", "codex"):
         raise ValueError("instructions_mode must be 'custom' or 'codex'")
+    append = agent.instructions_mode == "codex"
     params: dict[str, Any] = {
         "approval_policy": policy,
         "hooks": _hook_config(agent.hooks),
         "guardian": agent.guardian,
         "subagents": agent.subagents,
         "model": agent.model,
-        "base_instructions": "" if agent.instructions_mode == "custom" else None,
-        "instructions": agent.instructions or None,
+        "base_instructions": None if append else agent.instructions,
+        "instructions": (agent.instructions or None) if append else None,
         "reasoning_effort": agent.reasoning.effort if agent.reasoning else None,
         "reasoning_summary": agent.reasoning.summary if agent.reasoning else None,
         "dynamic_tools": [

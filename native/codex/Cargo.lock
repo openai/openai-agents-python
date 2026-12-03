@@ -8044,6 +8044,7 @@ dependencies = [
  "codex-extension-api",
  "codex-guardian-v2",
  "codex-history",
+ "codex-http-client",
  "codex-login",
  "codex-models-manager",
  "codex-prompts",
