@@ -91,6 +91,24 @@ RunErrorDetails:
 """)
 
 
+def test_run_error_details_str_escapes_terminal_controls():
+    name = "世界\t\n\x1b[2J\x7f\x9b31m"
+    details = RunErrorDetails(
+        input="Hello",
+        new_items=[],
+        raw_responses=[],
+        last_agent=Agent(name=name),
+        context_wrapper=RunContextWrapper(context=None),
+        input_guardrail_results=[],
+        output_guardrail_results=[],
+    )
+
+    rendered = str(details)
+    assert 'Agent(name="世界\t\n\\x1b[2J\\x7f\\x9b31m", ...)' in rendered
+    assert not any(char in rendered for char in "\x1b\x7f\x9b")
+    assert details.last_agent.name == name
+
+
 @pytest.mark.asyncio
 async def test_pretty_run_result_streaming():
     model = ScriptedModel()
