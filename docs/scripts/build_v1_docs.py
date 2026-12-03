@@ -11,6 +11,37 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO_URL = "https://github.com/openai/openai-agents-python"
+RELEASE = "alpha.3"
+
+# Public modules in v1.0.0-alpha.3, with a guide link where we have an example.
+# New modules can appear in search before they appear in the navigation.
+RELEASE_MODULES = {
+    "__init__": None,
+    "agent": "[Run a history tutor](../../quickstart.md#5-run-the-tutor) "
+    "with [`Agent`](#openai_agents.codex.agent.Agent). In alpha.3, the Codex `Agent` "
+    "does not accept `base_instructions` and has no `as_tool()` method.",
+    "tool": "[Add an order lookup](../../tools.md#add-an-order-lookup) "
+    "with [`function_tool`](#openai_agents.codex.tool.function_tool). "
+    "Alpha.3 doesn't accept `input_transform`, `output_transform`, or `policy_timeout`.",
+    "approvals": "[Approve or deny an order lookup](../../tools.md#approve-or-deny-a-call).",
+    "result": "[Validate a JSON answer](../../results.md#read-a-year-from-json) "
+    "from [`RunResult`](#openai_agents.codex.result.RunResult).",
+    "items": "[Check the last assistant message](../../results.md#read-a-year-from-json).",
+    "stream": "[Display text as it arrives](../../streaming.md#display-text-as-it-arrives).",
+    "events": "[Display streaming text](../../streaming.md#display-text-as-it-arrives).",
+    "usage": "[Read token usage after streaming](../../streaming.md#display-text-as-it-arrives).",
+    "session": "[Keep a session open for follow-up questions](../../sessions.md).",
+    "store": "[Choose how to save a session](../../sessions.md#choose-how-to-continue-later).",
+    "sqlite": "[Save and reopen a conversation](../../sessions.md#reopen-a-session-with-sqlite).",
+    "environment": "[Investigate a failing test](../../runtime.md#investigate-a-failing-test).",
+    "errors": "[Handle a failed turn](../../runtime.md#when-a-turn-fails).",
+    "engine": None,
+    "extensions/modal": None,
+    "hooks": None,
+    "postgres": None,
+    "sandbox/gateway": None,
+    "version": None,
+}
 
 
 def reference_page(relative: Path) -> str:
@@ -20,12 +51,23 @@ def reference_page(relative: Path) -> str:
         module += "." + name.replace("/", ".")
     # Material uses the navigation label as the H1. Keep the original heading links.
     anchor = "codex" if name == "__init__" else relative.stem.replace("_", "-")
-    source = f"{REPO_URL}/blob/v1-alpha/src/openai_agents/codex/{relative.as_posix()}"
-    page = (
-        f'<a id="{anchor}"></a>\n\n'
-        f"> View [`{module}`]({source}) on `v1-alpha`. "
-        f"Some APIs are unavailable in [alpha.3]({REPO_URL}/releases/tag/v1.0.0-alpha.3).\n\n"
-    )
+    path = f"src/openai_agents/codex/{relative.as_posix()}"
+    source = f"[`{module}`]({REPO_URL}/blob/v1-alpha/{path})"
+    page = f'<a id="{anchor}"></a>\n\n'
+    if name in RELEASE_MODULES:
+        page += (
+            f"> This reference follows {source} on `v1-alpha`. "
+            f"Check the [{RELEASE} source]({REPO_URL}/blob/v1.0.0-{RELEASE}/{path}) "
+            "for released APIs.\n\n"
+        )
+    else:
+        page += (
+            f"> {RELEASE.capitalize()} does not include {source}. "
+            f"On Linux x86-64, [build `v1-alpha` from source]"
+            f"({REPO_URL}/blob/v1-alpha/native/codex/README.md#build-from-source).\n\n"
+        )
+    if example := RELEASE_MODULES.get(name):
+        page += example + "\n\n"
     if name == "__init__":
         page += (
             "Choose a topic for field types and method signatures.\n\n"
@@ -43,6 +85,9 @@ def reference_page(relative: Path) -> str:
         page += "    options:\n      members: [__version__]\n"
     elif name == "testing":
         page += '    options:\n      filters: ["!^_", "!^JsonObject$"]\n'
+    elif name == "tool":
+        # Distinguish the module from the decorator alias also named tool.
+        page += "    options:\n      toc_label: Tool module\n"
     elif name in {"approvals", "events", "items", "result", "usage"}:
         # Keep the field name and type together on data classes.
         page += "    options:\n      separate_signature: false\n"

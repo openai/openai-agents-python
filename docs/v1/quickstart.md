@@ -121,7 +121,7 @@ result = asyncio.run(agent.run(question))
 print(result.output_text)
 ```
 
-`Agent` defines the model and instructions. `agent.run()` runs one turn. Read the answer from `result.output_text`.
+In alpha.3, `instructions` adds to the default Codex prompt. `agent.run()` runs one turn. Read the answer from `result.output_text`.
 
 The next command makes a billable request. By default, the SDK sends prompts and tool results to OpenAI's Responses API. See [data retention](runtime.md#zero-data-retention) for details.
 

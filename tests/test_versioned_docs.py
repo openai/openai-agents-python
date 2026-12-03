@@ -263,6 +263,7 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     (package / "events.py").write_text(
         "from pathlib import Path\nclass TextDelta:\n    delta: str\n    def _internal(self): ...\n"
     )
+    (package / "new_feature.py").write_text("class NewFeature: pass\n")
     subprocess.run(
         [sys.executable, str(tmp_path / "docs/scripts/build_v1_docs.py")],
         cwd=tmp_path,
@@ -270,7 +271,15 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
         timeout=60,
     )
     site = tmp_path / ".tmp/v1-site"
-    assert "Agent from this checkout." in (site / "ref/codex/agent/index.html").read_text()
+    agent = (site / "ref/codex/agent/index.html").read_text()
+    assert "Agent from this checkout." in agent
+    assert 'href="../../../quickstart/#5-run-the-tutor"' in agent
+    assert 'blob/v1.0.0-alpha.3/src/openai_agents/codex/agent.py"' in agent
+    # A new module may appear in search before the sidebar lists it.
+    new = (site / "ref/codex/new_feature/index.html").read_text()
+    assert "Alpha.3 does not include" in new
+    assert 'blob/v1-alpha/src/openai_agents/codex/new_feature.py"' in new
+    assert 'blob/v1.0.0-alpha.3/src/openai_agents/codex/new_feature.py"' not in new
     events = (site / "ref/codex/events/index.html").read_text()
     assert 'id="openai_agents.codex.events.TextDelta"' in events
     assert 'id="openai_agents.codex.events.TextDelta.delta"' in events
