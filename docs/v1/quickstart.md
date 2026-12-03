@@ -6,7 +6,9 @@ Build a history tutor with v1.0.0-alpha.3. The wheel includes the Python SDK and
 
 ## 1. Choose a Python environment
 
-Use standard 64-bit CPython 3.10 through 3.14. In a new project directory, create and activate a virtual environment. Keep this terminal open for the rest of the guide.
+Use standard 64-bit CPython 3.10 through 3.14. Check for a [wheel for your platform](#2-install-v1) before you start. On macOS, use ARM64 Python on Apple Silicon. Alpha.3 has no Intel Mac wheel.
+
+In a new project directory, create and activate a virtual environment. Keep this terminal open for the rest of the guide.
 
 Both v0 and v1 use the package name `openai-agents`. Installing v1 replaces v0 in the active environment. If you already have a `.venv`, choose a new directory name in both commands.
 
@@ -28,7 +30,7 @@ If activation fails, stop here. Before installing, run `python -c "import sys; p
 
 ## 2. Install v1
 
-Select your platform and run its command. Each command verifies the SHA-256 hash of the [alpha.3 wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3). A plain `pip install openai-agents` can select v0.
+With your [virtual environment](#1-choose-a-python-environment) active, run the command for your platform. Each command verifies the SHA-256 hash of the [alpha.3 wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3). A plain `pip install openai-agents` can select v0.
 
 <details class="install" markdown="1">
 <summary>macOS 11 or newer · Apple Silicon</summary>

@@ -10,7 +10,7 @@ In the [order lookup example](tools.md), a customer asks when order A12 will arr
 2. If the model requests `delivery_date(order_id="A12")`, the SDK runs the function on your worker.
 3. Codex sends the result, `Friday`, back to the model. The model can request more tools before it answers.
 
-Use `await agent.run(prompt)` for a completed turn or [stream events](streaming.md) during the turn. [`RunResult`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/result/#openai_agents.codex.result.RunResult) includes the final answer, items from the turn, token usage, and a conversation checkpoint.
+Use `await agent.run(prompt)` for a completed turn or [stream events](streaming.md) during the turn. [`RunResult`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/result/#openai_agents.codex.result.RunResult) includes the last assistant message's text, if available. It also includes items from the turn, token usage, and a conversation checkpoint.
 
 [Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) explains how the [Codex core](https://github.com/openai/codex) manages a turn. [Unlocking the Codex harness](https://openai.com/index/unlocking-the-codex-harness/) describes access to that core through the App Server. The Python SDK calls the core in process.
 

@@ -14,6 +14,7 @@ import sys
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from openai_agents import Agent
+from openai_agents.codex import MessageItem
 
 
 class HistoryAnswer(BaseModel):
@@ -27,11 +28,19 @@ tutor = Agent(
 )
 question = "When did the Western Roman Empire fall?"
 result = asyncio.run(tutor.run(question))
-if result.output_text is None:
+messages = [
+    item
+    for item in result.items
+    if isinstance(item, MessageItem) and item.role == "assistant"
+]
+if not messages or result.output_text is None:
     sys.exit("No answer returned.")
+last = messages[-1]
+if last.phase == "commentary":
+    sys.exit("The turn ended with commentary.")
 
 try:
-    answer = HistoryAnswer.model_validate_json(result.output_text)
+    answer = HistoryAnswer.model_validate_json(last.text)
 except ValidationError:
     sys.exit("Invalid answer format.")
 
@@ -42,10 +51,13 @@ Run `python tutor_year.py`. This makes a billable model request. If the model re
 
 ## What the check covers
 
-In alpha.3, `instructions` extends the model's default Codex prompt. Here the prompt asks for JSON. After the turn, Pydantic checks the answer against `HistoryAnswer`.
+In alpha.3, `instructions` extends the model's default Codex prompt. Here the prompt asks for JSON.
+
+The script checks the last assistant message. If its `phase` is `"commentary"`, the script stops. Some providers omit the phase. The script accepts unlabeled text for validation. If you require an explicit final answer, accept only `phase == "final_answer"`.
+
+Pydantic checks the text against `HistoryAnswer`.
 
 - `strict=True` rejects a string such as `"476"` in place of an integer.
 - `extra="forbid"` rejects fields other than `year`.
-- Missing text or failed validation stops the script without printing the response or retrying.
 
-The check can't tell whether the year is correct or undo a tool call. If you [stream an answer](streaming.md#use-the-completed-result), wait for the final result and validate it before displaying it.
+On failure, the script exits without printing the rejected text or retrying. The check can't tell whether the year is correct or undo a tool call. For [streaming](streaming.md#use-the-completed-result), check the completed result before displaying any text.

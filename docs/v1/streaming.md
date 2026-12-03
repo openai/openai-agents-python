@@ -1,6 +1,6 @@
 # Display streaming text
 
-A stream delivers events while the agent runs, including text updates and other activity.
+A stream delivers events while the agent runs. The example below displays every [`TextDelta`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/events/#openai_agents.codex.events.TextDelta), including intermediate assistant text. To review text before showing it to users, skip the display loop and [check the completed result](#use-the-completed-result).
 
 ## Display text as it arrives
 
@@ -38,8 +38,8 @@ The loop ignores other events. If you handle `RunRetrying`, keep reading the sam
 
 ## Use the completed result
 
-[`TextDelta`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/events/#openai_agents.codex.events.TextDelta) events can include intermediate assistant text. For the final answer, read [`result.output_text`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/result/#openai_agents.codex.result.RunResult.output_text). Its value is `None` if the turn produces no final text.
+[`result.output_text`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/result/#openai_agents.codex.result.RunResult.output_text) holds the last assistant message's text, or `None` if no text is available. A turn can end with a message labeled `commentary`.
 
 [`get_final_result()`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/stream/#openai_agents.codex.stream.TurnStream.get_final_result) consumes any remaining events. If you leave the `async with` block early, the context manager closes the stream.
 
-If your application needs structured output, omit the `async for` loop. Wait for the result and [validate the final answer](results.md) before displaying it.
+To check the answer first, omit the `async for` loop and keep the call to `get_final_result()`. Check the last assistant message's `phase` in `result.items`. See how to [reject commentary and validate a JSON answer](results.md).

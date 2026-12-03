@@ -76,7 +76,9 @@ async def answer(model: str, prompt: str) -> str | None:
 print(asyncio.run(answer(os.environ["OPENAI_MODEL"], "Suggest a walk in Lisbon.")))
 ```
 
-Read the answer from `result.output_text`. Its value is `None` if the turn produces no final text. To keep the runner call in alpha.3, import `Runner` from `openai_agents` and use `await Runner.run(agent, prompt)`.
+`result.output_text` holds the last assistant message's text, or `None` if no text is available. [Check the message's phase](docs/v1/streaming.md#use-the-completed-result) if you need to exclude commentary.
+
+To keep the runner call in alpha.3, import `Runner` from `openai_agents` and use `await Runner.run(agent, prompt)`.
 
 ## Check what the workflow relies on
 
