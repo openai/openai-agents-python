@@ -154,7 +154,12 @@ class Session:
                     if self._state is not None:
                         new_record = self._storage is not None and not self._resuming
                         settings = self._engine._settings
-                        if new_record or (settings is not None and settings["version"] == 2):
+                        saved = self._state.get("sdk_settings")
+                        saved_version = saved.get("version", 1) if isinstance(saved, dict) else 1
+                        if new_record or (
+                            settings is not None
+                            and (settings["version"] == 2 or settings["version"] != saved_version)
+                        ):
                             self._engine._save_settings(self._state)
                         record.state = self._state
                 # A store may replace the checkpoint at commit, just as it can after a turn.

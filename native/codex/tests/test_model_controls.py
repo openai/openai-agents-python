@@ -134,7 +134,10 @@ def test_agent_can_opt_out_of_code_mode_for_direct_tool_calls(mock_model: MockMo
     assert output == "Hello, Jo!"
 
 
-def test_stored_agent_keeps_code_mode_disabled_on_resume(mock_model: MockModel) -> None:
+@pytest.mark.parametrize(("allow_code_mode", "expected"), [(False, "unsupported"), (True, "ran")])
+def test_prepared_session_restores_code_mode_after_rebind(
+    mock_model: MockModel, allow_code_mode: bool, expected: str
+) -> None:
     mock_model.respond(
         {"type": "custom_tool_call", "name": "exec", "call_id": "call_exec", "input": 'text("ran")'}
     )
@@ -142,9 +145,12 @@ def test_stored_agent_keeps_code_mode_disabled_on_resume(mock_model: MockModel) 
 
     async def chat() -> None:
         storage = InMemorySessionStorage()
-        agent = Agent(model="gpt-6.1-sol", allow_code_mode=False)
-        async with agent.session(storage=storage, environment=None) as session:
+        original = Agent(model="gpt-6.1-sol", allow_code_mode=not allow_code_mode)
+        async with original.session(storage=storage, environment=None) as session:
             session_id = session.id
+        current = Agent(model="gpt-6.1-sol", allow_code_mode=allow_code_mode)
+        async with current.session(session_id=session_id, storage=storage):
+            pass
         async with Session.resume(session_id, storage=storage) as session:
             await session.run("Continue.")
 
@@ -153,7 +159,7 @@ def test_stored_agent_keeps_code_mode_disabled_on_resume(mock_model: MockModel) 
     output = next(
         item["output"] for item in second["input"] if item["type"] == "custom_tool_call_output"
     )
-    assert "unsupported" in output
+    assert expected in str(output)
 
 
 def test_application_search_uses_only_the_selected_backend(mock_model: MockModel) -> None:
