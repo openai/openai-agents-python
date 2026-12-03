@@ -65,6 +65,8 @@ The two offline scripts below use APIs added after alpha.3. [Build `v1-alpha` fr
 
 Run each script in a separate process without an API key. Both use `mock_responses`, which changes process-wide settings and serves scripted model responses locally. Don't run it alongside live sessions.
 
+For a shorter exercise, [check a streamed JSON answer offline](../../docs/v1/results.md#try-json-validation-offline).
+
 ### Trace a reviewed result offline
 
 In the [tracing example](trace_workflow.py), a manager calls a specialist as a tool, checks its evidence, and writes one accepted answer to a local file. The application limits how long it waits, but that timeout doesn't limit the work the engine can perform.

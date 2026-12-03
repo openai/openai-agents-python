@@ -331,7 +331,9 @@ Run `python observe.py` from the directory containing `repo-copy`. It makes bill
 
 ### Validate final text after the turn
 
-On the **development branch**, `accept_output` from `openai_agents.codex.extensions.output` checks the completed turn and returns the accepted text. It rejects a turn that ends in commentary. Rejection does not undo the turn or any tool effects. See the [offline output acceptance example](../../examples/codex/README.md#trace-a-reviewed-result-offline).
+On the **development branch**, pass a stream or a run awaitable to `accept_output` from `openai_agents.codex.extensions.output`. It waits for the completed turn, rejects missing text or trailing commentary, and runs your async `check` function. On success, read `text` from the returned `AcceptedOutput`. Rejection leaves history and tool effects in place.
+
+Try [checking a JSON answer offline](../../docs/v1/results.md#try-json-validation-offline) or [tracing an accepted answer](../../examples/codex/README.md#trace-a-reviewed-result-offline).
 
 ### Configure child agents
 
@@ -366,10 +368,10 @@ For Classic runs, set `OPENAI_AGENTS_DISABLE_TRACING=1` before application start
 
 To try unreleased changes on Linux x86-64, use Git, Rust 1.99.1 or later with Cargo, a C/C++ compiler, CMake, pkg-config and OpenSSL development headers. Allow access to GitHub, crates.io and your Python package index.
 
-Choose a v1 tag or branch that contains `src/openai_agents/`. Replace `V1_REF` with that tag or branch name.
+Clone the development branch. To build a specific release, replace `v1-alpha` with its v1 tag.
 
 ```sh
-git clone --depth 1 --branch V1_REF https://github.com/openai/openai-agents-python.git
+git clone --depth 1 --branch v1-alpha https://github.com/openai/openai-agents-python.git
 cd openai-agents-python
 ```
 

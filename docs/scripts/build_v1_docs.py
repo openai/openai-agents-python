@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import shutil
 import subprocess
 import sys
+from importlib.util import resolve_name
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -51,6 +53,10 @@ RELEASE_MODULES = {
 }
 
 DEVELOPMENT_EXAMPLES = {
+    "extensions/json_output": "[Try JSON Schema validation offline]"
+    "(../../../results.md#try-json-validation-offline).",
+    "extensions/output": "[Check a streamed answer offline]"
+    "(../../../results.md#try-json-validation-offline).",
     "extensions/a2a": "[Call an approved A2A agent]"
     f"({EXAMPLES}/tool_access.md#dispatch-to-an-approved-a2a-agent).",
     "extensions/mcp": "[Expose selected MCP tools]"
@@ -141,9 +147,24 @@ def prepare(destination: Path) -> None:
         target.write_text(reference_page(relative), encoding="utf-8")
 
 
+def package_imports() -> dict[str, set[str]]:
+    """Read direct re-exports without importing the native SDK."""
+    package = ROOT / "src/openai_agents/codex/__init__.py"
+    imports: dict[str, set[str]] = {}
+    for node in ast.parse(package.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            module = resolve_name("." * node.level + node.module, "openai_agents.codex")
+            for name in node.names:
+                if not name.asname:
+                    imports.setdefault(name.name, set()).add(module)
+    return imports
+
+
 def label_api_search_results(index: Path) -> None:
-    """Distinguish fields such as RunResult.state and RunError.state in search."""
+    """Send searches for a symbol and its package alias to the same API page."""
     data = json.loads(index.read_text(encoding="utf-8"))
+    imports = package_imports()
+    aliases = set()
     for entry in data["docs"]:
         page, _, anchor = entry["location"].partition("#")
         if not page.startswith("ref/codex/") or not anchor.startswith("openai_agents.codex."):
@@ -153,12 +174,23 @@ def label_api_search_results(index: Path) -> None:
         if module == "environment.":
             symbol = symbol.removeprefix("sandbox.")
         entry["names"] = f"{anchor} {symbol.rsplit('.', 1)[-1]}"
+        owner = symbol.partition(".")[0]
+        if module and imports.get(owner) == {anchor.removesuffix(f".{symbol}")}:
+            alias = f"openai_agents.codex.{symbol}"
+            entry["names"] += f" {alias}"
+            aliases.add(f"ref/codex/#{alias}")
+        # Prefer classes over their fields, especially the two SDK entry points.
+        if "." in symbol:
+            entry["boost"] = 0.5
+        elif module == "agent." and symbol in {"Agent", "Runner"}:
+            entry["boost"] = 3
 
         # Move inline signatures into the excerpt and drop mkdocstrings badges.
         signature, end, _ = entry["title"].partition("</code>")
         if end and signature.startswith("<code>") and signature != f"<code>{symbol}":
             entry["text"] += f"<p>{signature}</code></p>"
         entry["title"] = symbol
+    data["docs"] = [entry for entry in data["docs"] if entry["location"] not in aliases]
     index.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 

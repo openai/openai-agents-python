@@ -260,8 +260,16 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     package = tmp_path / "src/openai_agents/codex"
     package.mkdir(parents=True)
     (package.parent / "__init__.py").write_text('raise AssertionError("must not import v1")')
-    (package / "__init__.py").write_text('"""Test Codex package."""')
-    (package / "agent.py").write_text('class Agent:\n    """Agent from this checkout."""\n')
+    (package / "__init__.py").write_text(
+        '"""Test Codex package."""\n'
+        "from .agent import Agent\n"
+        'class NewFeature:\n    """A package-only class."""\n'
+        '__all__ = ["Agent", "NewFeature"]\n'
+    )
+    (package / "agent.py").write_text(
+        'class Agent:\n    """Agent from this checkout."""\n'
+        '    model: str\n    """The model ID."""\n'
+    )
     (package / "events.py").write_text(
         "from pathlib import Path\nclass TextDelta:\n    delta: str\n    def _internal(self): ...\n"
     )
@@ -296,8 +304,27 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     assert 'id="events"' in events
     search = json.loads((site / "search/search_index.json").read_text())
     assert "names" in search["config"]["fields"]
-    terms = re.split(search["config"]["separator"], "Call openai_agents.Agent.run().")
-    assert [term for term in terms if term] == ["Call", "Agent.run"]
+    terms = re.split(
+        search["config"]["separator"],
+        "Call openai_agents.Agent.run(). "
+        "openai_agents.codex.Agent.run openai_agents.codex.agent.Runner",
+    )
+    assert [term for term in terms if term] == [
+        "Call",
+        "Agent.run",
+        "Agent.run",
+        "codex.agent.Runner",
+    ]
+    package_page = (site / "ref/codex/index.html").read_text()
+    assert 'id="openai_agents.codex.Agent.model"' in package_page
+    fields = [entry for entry in search["docs"] if entry["title"] == "Agent.model"]
+    assert len(fields) == 1
+    assert fields[0]["location"] == "ref/codex/agent/#openai_agents.codex.agent.Agent.model"
+    assert "openai_agents.codex.Agent.model" in fields[0]["names"].split()
+    assert {entry["location"] for entry in search["docs"] if entry["title"] == "NewFeature"} == {
+        "ref/codex/#openai_agents.codex.NewFeature",
+        "ref/codex/new_feature/#openai_agents.codex.new_feature.NewFeature",
+    }
     delta = next(
         entry
         for entry in search["docs"]

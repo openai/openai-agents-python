@@ -38,8 +38,8 @@ repo_name: GitHub
 repo_url: https://github.com/openai/openai-agents-python/tree/v1-alpha
 plugins:
   - search:
-      # Preserve dots in Agent.run but ignore periods at the end of sentences.
-      separator: '[\s()-]+|openai_agents\.(?:codex\.)?|\.(?=\s|$)'
+      # Match Agent.run() by name. Keep codex.agent.Runner distinct from Agent.run.
+      separator: '[\s()-]+|openai_agents\.(?:codex\.(?=[A-Z]\w*\.))?|\.(?=\s|$)'
       # Give module paths and bare names the same weight as the visible title.
       fields:
         names:

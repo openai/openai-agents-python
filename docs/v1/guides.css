@@ -167,6 +167,32 @@
     color: var(--muted);
 }
 
+/* Make page and symbol names easier to scan above the matching excerpt. */
+.md-search-result__article.md-typeset h1 {
+    font-weight: 600;
+    letter-spacing: normal;
+}
+
+.md-search-result__article.md-typeset h2 {
+    font-size: 15px;
+    letter-spacing: normal;
+}
+
+.md-search-result__article.md-typeset :is(p, li) {
+    font-size: 14px;
+    line-height: 1.6;
+}
+
+.md-search-result__article.md-typeset p {
+    margin: 0.6em 0;
+}
+
+/* A search result is a link. Keyboard users can't scroll the code inside it. */
+.md-search-result pre > code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
 /* Prefer the API description unless the search term appears in the signature. */
 .md-search-result [href*="#openai_agents.codex."] pre:has(+ p):not(:has(mark)) {
     display: none;
@@ -179,7 +205,6 @@
     }
 
     /* Wrap reference signatures. Preserve indentation in runnable examples. */
-    .md-search-result [href*="#openai_agents.codex."] pre > code,
     .md-typeset .doc-signature pre > code {
         white-space: pre-wrap;
         overflow-wrap: anywhere;
@@ -192,20 +217,20 @@
     }
 }
 
-.md-typeset details.install {
+.md-typeset details:is(.install, .exercise) {
     margin: 0.5rem 0;
     border: 1px solid var(--rule);
     box-shadow: none;
     font-size: 14px;
 }
 
-.md-typeset details.install summary {
+.md-typeset details:is(.install, .exercise) summary {
     padding-inline-start: 0.8rem;
     background: transparent;
     color: var(--ink);
 }
 
-.md-typeset details.install summary::before {
+.md-typeset details:is(.install, .exercise) summary::before {
     display: none;
 }
 
