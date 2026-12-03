@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/codex-sessions.yml'
+      - 'examples/codex/temporal_replay.py'
       - 'native/codex/**'
       - 'src/openai_agents/**'
       - 'Makefile'
@@ -59,3 +60,16 @@ jobs:
               readiness_probe=Probe.with_tcp(9000), timeout=300,
           )
           PY
+      - name: Replay Temporal 1.28.0 activities against the installed wheel
+        env:
+          OPENAI_AGENTS_DISABLE_TRACING: '1'
+        run: |
+          cli="$RUNNER_TEMP/temporal-cli"
+          mkdir -p "$cli"
+          curl -fsSL --retry 3 https://github.com/temporalio/cli/releases/download/v1.6.2/temporal_cli_1.6.2_linux_amd64.tar.gz -o "$cli/temporal.tar.gz"
+          echo "31705ce8cb83d9144bc798fb0cf60405133b7a52ac970ccc8c6338e2fd1b1b0a  $cli/temporal.tar.gz" | sha256sum --check
+          tar -xzf "$cli/temporal.tar.gz" -C "$cli" temporal
+          wheel=(dist/*.whl)
+          PATH="$cli:$PATH" uv run --isolated --no-project --with "${wheel[0]}" \
+            --with 'temporalio[openai-agents,opentelemetry]==1.28.0' \
+            python -I examples/codex/temporal_replay.py
