@@ -59,6 +59,7 @@ On the **new** build, test the snapshot with your chosen prompt settings before 
 ```python
 from openai_agents.codex import ConversationState
 
+
 async def continue_conversation(agent, snapshot_json, prompt):
     state = ConversationState.from_json(snapshot_json)
     return await agent.run(prompt, state=state, environment=None)
