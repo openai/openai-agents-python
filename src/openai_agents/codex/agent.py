@@ -69,6 +69,12 @@ class Agent:
     or on earlier prompts retained in conversation history.
     """
 
+    allow_code_mode: bool = True
+    """Allow Codex to offer its ``exec`` and ``wait`` tools when the model uses Code Mode.
+
+    Set to ``False`` to offer tools for direct calls.
+    """
+
     def as_tool(
         self,
         tool_name: str,

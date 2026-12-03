@@ -53,6 +53,7 @@ struct OpenParams {
     approval_policy: AskForApproval,
     guardian: bool,
     subagents: Option<bool>,
+    allow_code_mode: bool,
     workspace: Option<PathBuf>,
     sandbox: Option<Sandbox>,
     state: Option<ConversationState>,
@@ -220,6 +221,7 @@ pub async fn open(
 
     config.model_reasoning_effort = params.reasoning_effort;
     config.model_reasoning_summary = params.reasoning_summary;
+    config.code_mode.allowed = params.allow_code_mode;
     config.experimental_request_user_input_enabled = false;
     config.features.set_enabled(
         Feature::MultiAgentV2DynamicTools,

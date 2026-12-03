@@ -545,6 +545,7 @@ def _prepare_session(
         "hooks": _hook_config(agent.hooks),
         "guardian": agent.guardian,
         "subagents": agent.subagents,
+        "allow_code_mode": agent.allow_code_mode,
         "model": agent.model,
         "base_instructions": agent.base_instructions,
         "instructions": agent.instructions,

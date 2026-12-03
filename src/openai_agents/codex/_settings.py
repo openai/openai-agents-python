@@ -16,7 +16,7 @@ from openai_agents.codex.tool import FunctionTool
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2]
+    version: Literal[1, 2, 3]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
@@ -119,9 +119,15 @@ def settings_for(agent: Agent, environment: Environment) -> dict[str, Any]:
     elif isinstance(environment, Sandbox):
         sandbox_id = environment.id
         directory = fspath(environment.cwd)
+    # Version 2 requires an explicit agent with policy callbacks. For a bare resume,
+    # version 3 prevents older readers from silently re-enabling Code Mode.
+    version: Literal[1, 2, 3] = 1
+    if policies:
+        version = 2
+    elif not agent.allow_code_mode:
+        version = 3
     settings = SessionSettings(
-        # Earlier readers must reject snapshots that require policy callbacks.
-        version=2 if policies else 1,
+        version=version,
         tool_policies=policies,
         agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
         needs_approval_handler=agent.approval_handler is not None,

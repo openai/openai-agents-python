@@ -112,6 +112,50 @@ def test_prompt_cache_identity_survives_turns_and_reopen(mock_model: MockModel) 
     assert len({keys[0], *keys[4:]}) == 3
 
 
+def test_agent_can_opt_out_of_code_mode_for_direct_tool_calls(mock_model: MockModel) -> None:
+    @function_tool
+    def greet(name: str) -> str:
+        return f"Hello, {name}!"
+
+    agent = Agent(model="gpt-6.1-sol", tools=[greet], allow_code_mode=False)
+    mock_model.call("greet", {"name": "Jo"})
+    mock_model.reply("Done.")
+    asyncio.run(asyncio.wait_for(agent.run("Greet Jo.", environment=None), timeout=20))
+
+    first, second = mock_model.requests
+    tools = next(item["tools"] for item in first["input"] if item["type"] == "additional_tools")
+    functions = next(group["tools"] for group in tools if group.get("name") == "functions")
+    names = {tool["name"] for tool in functions}
+    assert "greet" in names
+    assert names.isdisjoint({"exec", "wait"})
+    output = next(
+        item["output"] for item in second["input"] if item["type"] == "function_call_output"
+    )
+    assert output == "Hello, Jo!"
+
+
+def test_stored_agent_keeps_code_mode_disabled_on_resume(mock_model: MockModel) -> None:
+    mock_model.respond(
+        {"type": "custom_tool_call", "name": "exec", "call_id": "call_exec", "input": 'text("ran")'}
+    )
+    mock_model.reply("Done.")
+
+    async def chat() -> None:
+        storage = InMemorySessionStorage()
+        agent = Agent(model="gpt-6.1-sol", allow_code_mode=False)
+        async with agent.session(storage=storage, environment=None) as session:
+            session_id = session.id
+        async with Session.resume(session_id, storage=storage) as session:
+            await session.run("Continue.")
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=20))
+    _, second = mock_model.requests
+    output = next(
+        item["output"] for item in second["input"] if item["type"] == "custom_tool_call_output"
+    )
+    assert "unsupported" in output
+
+
 def test_application_search_uses_only_the_selected_backend(mock_model: MockModel) -> None:
     calls: list[str] = []
 
