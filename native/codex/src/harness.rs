@@ -1,3 +1,5 @@
+pub(crate) mod step;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -156,6 +158,7 @@ pub struct Session {
     manager: Arc<ThreadManager>,
     graph: Arc<AgentGraph>,
     _scratch: tempfile::TempDir,
+    restored_items: usize,
 }
 
 impl Session {
@@ -184,6 +187,15 @@ pub async fn open(
     let params: OpenParams = serde_json::from_value(params).map_err(|e| {
         RunFailure::new("invalid_input", format!("invalid session parameters: {e}"))
     })?;
+    open_inner(params, paths, stopped, None).await
+}
+
+async fn open_inner(
+    params: OpenParams,
+    paths: &Arg0DispatchPaths,
+    stopped: &mut tokio::sync::oneshot::Receiver<()>,
+    step: Option<step::Options<'_>>,
+) -> Result<Session> {
     if params.model.trim().is_empty() {
         return Err(RunFailure::new("invalid_input", "model is required").into());
     }
@@ -251,6 +263,7 @@ pub async fn open(
         .await?;
     let store = Arc::new(InMemoryThreadStore::default());
     let graph = Arc::new(AgentGraph::default());
+    let step_tools = step.as_ref().map(|s| s.tools);
     let initial_history = match params.state {
         Some(state) => state
             .restore(&store, &graph, &config, &params.dynamic_tools)
@@ -356,10 +369,11 @@ pub async fn open(
     let refusals = Arc::new(RefusalIds::default());
     let manager = thread_manager(
         &config,
-        store,
+        store.clone(),
         graph.clone(),
         environments,
         refusals.clone(),
+        step_tools.is_some(),
     )
     .await?;
     // Set the prompt on open so a resumed session gets this agent's instructions.
@@ -396,17 +410,44 @@ pub async fn open(
         }
     });
     config.base_instructions = Some(prompt);
-    let tool_policy = selection
-        .is_none()
-        .then(|| conversation_tools(&config, &params.dynamic_tools));
+    let tool_policy = selection.is_none().then(|| match step_tools {
+        Some(names) => codex_extension_api::ToolPolicy {
+            allowed_tools: Some(
+                names
+                    .iter()
+                    .map(|name| codex_extension_api::ToolName::plain(name.as_str()))
+                    .collect(),
+            ),
+            ..Default::default()
+        },
+        None => conversation_tools(&config, &params.dynamic_tools),
+    });
     let mut options = StartThreadOptions::new(config);
-    if let Some(policy) = tool_policy {
-        options.thread_extension_init.insert(policy);
-    }
     options.environments = Some(selection.into_iter().collect());
     options.thread_source = Some(ThreadSource::User);
     options.dynamic_tools = params.dynamic_tools;
-    options.initial_history = initial_history;
+    options.initial_history = match step.and_then(|s| s.history) {
+        Some(transcript) => {
+            let history = step::restore(
+                transcript,
+                &manager,
+                &options.config,
+                &options.dynamic_tools,
+                tool_policy.clone(),
+            )
+            .await?;
+            crate::state::restore_step(history, &store, &options.config, &options.dynamic_tools)
+                .await?
+        }
+        None => initial_history,
+    };
+    if let Some(policy) = tool_policy {
+        options.thread_extension_init.insert(policy);
+    }
+    let restored_items = match &options.initial_history {
+        InitialHistory::Resumed(history) => history.history.len(),
+        _ => 0,
+    };
     let session = manager
         .start_thread(options)
         .await
@@ -419,6 +460,7 @@ pub async fn open(
         manager,
         graph,
         _scratch: scratch,
+        restored_items,
     })
 }
 
@@ -462,6 +504,7 @@ async fn thread_manager(
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
     refusals: Arc<RefusalIds>,
+    single_step: bool,
 ) -> Result<Arc<ThreadManager>> {
     let key = std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?;
     ensure!(!key.trim().is_empty(), "OPENAI_API_KEY is empty");
@@ -482,6 +525,9 @@ async fn thread_manager(
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     extensions.model_request_contributor(refusals);
     extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
+    if single_step {
+        extensions.model_request_contributor(Arc::new(step::OneGeneration::default()));
+    }
     let providers = SkillProviders::new()
         .with_executor_provider(Arc::new(
             ExecutorSkillProvider::new_with_restriction_product(
@@ -624,20 +670,7 @@ pub async fn run_turn(
                     "unexpected completed turn"
                 );
                 completed = Some(if let Some(error) = event.error {
-                    if !matches!(error.codex_error_info, Some(CodexErrorInfo::CyberPolicy)) {
-                        return Err(RunFailure::from(error).into());
-                    }
-                    let response_id = session
-                        .refusals
-                        .failed
-                        .lock()
-                        .ok()
-                        .and_then(|mut id| id.take());
-                    json!({"refusal": {
-                        "message": error.message,
-                        "code": error.codex_error_info,
-                        "response_id": response_id,
-                    }})
+                    refusal(session, error)?
                 } else if let Some(error) = policy_error.take() {
                     return Err(RunFailure::from(error).into());
                 } else {
@@ -671,10 +704,36 @@ pub async fn run_turn(
             msg => events.publish(msg, &id.to_string(), root).await?,
         }
     }
+    finish_turn(
+        session,
+        turn_id,
+        completed.context("missing terminal event")?,
+    )
+    .await
+}
+
+fn refusal(session: &Session, error: codex_protocol::protocol::ErrorEvent) -> Result<Value> {
+    if !matches!(error.codex_error_info, Some(CodexErrorInfo::CyberPolicy)) {
+        return Err(RunFailure::from(error).into());
+    }
+    let response_id = session
+        .refusals
+        .failed
+        .lock()
+        .ok()
+        .and_then(|mut id| id.take());
+    Ok(json!({"refusal": {
+        "message": error.message,
+        "code": error.codex_error_info,
+        "response_id": response_id,
+    }}))
+}
+
+async fn finish_turn(session: &Session, turn_id: String, mut result: Value) -> Result<Value> {
+    let thread = &session.thread;
     let state =
         ConversationState::capture(thread, Some(&turn_id), &session.manager, &session.graph)
             .await?;
-    let mut result = completed.context("missing terminal event")?;
     result["turn_id"] = json!(turn_id);
     result["thread_usage"] = json!(state.thread_usage());
     result["model_context_window"] = json!(

@@ -2,7 +2,7 @@
 
 # Migrating from v0
 
-v0 and v1 use the same `openai-agents` distribution name. Keep your v0 dependency lock and [install alpha.3 in a separate environment](quickstart.md) to try v1. The import selects the runtime. v1 uses `openai_agents` and has no `agents` alias.
+v0 and v1 use the same `openai-agents` distribution name. Keep your v0 dependency lock and [install alpha.3 in a separate environment](quickstart.md) to try v1. The import selects the runtime. The alpha.3 wheel uses `openai_agents` and has no `agents` alias.
 
 <a id="keep-a-workflow-on-the-python-loop"></a>
 
@@ -16,6 +16,7 @@ from openai_agents.classic import Agent, Runner, function_tool
 
 - For Realtime, change `agents.realtime` to `openai_agents.realtime`. Keep `RealtimeRunner` in alpha.3. On the development branch, open the session with `async with agent.start() as session`.
 - For `VoicePipeline`, change `agents.voice` to `openai_agents.classic.voice` and [install the `voice` extra](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#install-optional-dependencies).
+- For Temporal 1.28.0, [load the experimental adapter](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/temporal.md) from a development build before you import workflows or Temporal's Agents plugin. It maps `agents` to Classic for the life of the process.
 
 Keep workflows on Classic when they need Python model adapters, handoffs, guardrails, typed outputs, or Python tracing. Classic also retains the experimental `codex_tool` for delegating tasks to the Codex CLI. Use Classic Python tools with Classic and Realtime agents.
 

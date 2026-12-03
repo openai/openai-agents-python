@@ -67,6 +67,8 @@ Run each script in a separate process without an API key. Both use `mock_respons
 
 For a shorter exercise, [check a streamed JSON answer offline](../../docs/v1/results.md#try-json-validation-offline).
 
+For per-call replay on Temporal 1.28.0, see [Use Codex with existing Temporal activities](temporal.md).
+
 ### Trace a reviewed result offline
 
 In the [tracing example](trace_workflow.py), a manager calls a specialist as a tool, checks its evidence, and writes one accepted answer to a local file. The application limits how long it waits, but that timeout doesn't limit the work the engine can perform.

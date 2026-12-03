@@ -25,14 +25,27 @@ In v1 alpha, the **Codex harness** runs the agent loop in your Python app. With 
 
 ## Fix a failing test
 
-A $50 order should ship free, but the checkout quotes $4.99. The [Python example](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/local_single_turn.py) asks the agent to run the failing test, fix `shipping.py`, and rerun the test.
+A $50 order should ship free, but checkout adds $4.99. The [full script](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/local_single_turn.py) gives the agent a temporary copy of the project to edit.
 
-The script opens `local_sandbox(directory)` on a temporary copy of the project and passes the sandbox to `agent.run()` as `environment=box`. After the turn, the script runs the [original tests](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/shipping/check_shipping.py) in a fresh sandbox, then discards the copy.
+[Local commands](runtime.md#local-shell-and-file-permissions) can read files outside the project. To avoid shell and file access, [try the Python tool](#find-a-bug-in-a-python-function).
+
+In this excerpt from `async def main()`, `directory` holds the copy.
+
+```python
+async with local_sandbox(directory) as box:
+    result = await agent.run(
+        "Run python3 check_shipping.py, "
+        "fix the bug in shipping.py, "
+        "and rerun the check.",
+        environment=box,
+    )
+    print(result.final_output)
+```
+
+After the agent's turn, the script runs the [original tests](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/shipping/check_shipping.py) in a fresh sandbox, then discards the copy.
 
 <details class="exercise" markdown="1">
 <summary>Run the sandbox example</summary>
-
-[Local commands](runtime.md#local-shell-and-file-permissions) can read files outside the project. To avoid shell and file access, [try the Python tool](#find-a-bug-in-a-python-function).
 
 [Set up the SDK and credentials](quickstart.md). The sandbox needs `python3` and, on Linux, user namespaces.
 

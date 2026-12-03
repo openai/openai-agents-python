@@ -1,6 +1,6 @@
 # Move a v0 workflow to v1
 
-The v1 SDK keeps the `openai-agents` distribution name and moves imports from `agents` to `openai_agents`. Keep the Python loop with Classic, or port a text workflow to Codex. v1 has no `agents` alias and does not migrate code or conversations automatically.
+The v1 SDK keeps the `openai-agents` distribution name and moves imports from `agents` to `openai_agents`. Keep the Python loop with Classic, or port a text workflow to Codex. The alpha.3 wheel has no `agents` alias. Changing imports doesn't migrate code or conversations automatically.
 
 Keep your v0 dependency lock. [Install alpha.3 in a separate virtual environment](docs/v1/quickstart.md) and test one workflow at a time. Classic support during v1.x focuses on major bugs and security fixes. For a shorter overview, see [plan a v1 migration](docs/v1/migration.md).
 
@@ -41,6 +41,8 @@ from openai_agents.classic.extensions.models.litellm_model import LitellmModel
 ```
 
 Check each import before replacing a prefix. Your application may have its own module named `agents`. Update dynamic imports and test patch targets. Check third-party libraries for dependencies on the old path. Apply the mapping to examples you copy from the v0 docs.
+
+For Temporal 1.28.0, [load the experimental adapter](examples/codex/temporal.md) from a development build before you import workflows or Temporal's Agents plugin. It maps `agents` to Classic for the life of the process.
 
 Classic and Voice share the Python tracing provider and OpenAI client defaults. Realtime uses Classic tools and Python tracing types, with separate server tracing settings. Codex has its own tools, configuration, and telemetry. Classic's experimental Codex extension remains at `openai_agents.classic.extensions.experimental.codex`.
 
