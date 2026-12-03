@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Generic
 
+import openai_agents.realtime as realtime
 from openai_agents.classic.prompts import Prompt
 
 from ..classic import _debug
@@ -98,6 +99,32 @@ class RealtimeAgent(AgentBase, Generic[TContext]):
                 f"RealtimeAgent instructions must be a string, callable, or None, "
                 f"got {type(self.instructions).__name__}"
             )
+
+    def start(
+        self,
+        *,
+        model: realtime.RealtimeModel | None = None,
+        config: realtime.RealtimeRunConfig | None = None,
+        context: TContext | None = None,
+        model_config: realtime.RealtimeModelConfig | None = None,
+    ) -> realtime.RealtimeSession:
+        """Create a session that connects on entry and closes on exit.
+
+        Use `async with agent.start() as session` to send messages and receive events.
+
+        Args:
+            model: Model to connect to. Defaults to a new OpenAI WebSocket model.
+            config: Run settings for this session.
+            context: Application context for dynamic instructions and tools.
+            model_config: Connection settings to pass to the model.
+        """
+        return realtime.RealtimeSession(
+            model=model if model is not None else realtime.OpenAIRealtimeWebSocketModel(),
+            agent=self,
+            context=context,
+            model_config=model_config,
+            run_config=config,
+        )
 
     def clone(self, **kwargs: Any) -> RealtimeAgent[TContext]:
         """Make a copy of the agent, with the given arguments changed.

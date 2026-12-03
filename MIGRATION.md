@@ -8,20 +8,22 @@ Keep your existing v0 dependency lock and [install v1](native/codex/README.md#in
 
 ## Update existing imports
 
-To retain the earlier Python loop, move imports to `openai_agents.classic`. Realtime has its own namespace and uses Classic tools. Voice pipelines remain under Classic.
+To retain the earlier Python loop, move imports to `openai_agents.classic`. For Realtime, move all imports from `agents.realtime` to `openai_agents.realtime` and keep using Classic tools. Voice pipelines remain under Classic.
 
 | v0 import | v1 import |
 | --- | --- |
 | `from agents import Agent, Runner` | `from openai_agents.classic import Agent, Runner` |
 | `from agents import function_tool` | `from openai_agents.classic import function_tool` |
 | `from agents.voice import VoicePipeline` | `from openai_agents.classic.voice import VoicePipeline` |
-| `from agents.realtime import RealtimeAgent, RealtimeRunner` | `from openai_agents.realtime import RealtimeAgent, RealtimeRunner` |
+| `from agents.realtime import RealtimeAgent` | `from openai_agents.realtime import RealtimeAgent` |
 | `from agents.extensions.models.any_llm_model import AnyLLMModel` | `from openai_agents.classic.extensions.models.any_llm_model import AnyLLMModel` |
 | `from agents.extensions.models.litellm_model import LitellmModel` | `from openai_agents.classic.extensions.models.litellm_model import LitellmModel` |
 | `from agents.sandbox import SandboxAgent` | `from openai_agents.classic.sandbox import SandboxAgent` |
 | `from agents.tracing import trace` | `from openai_agents.classic.tracing import trace` |
 | `from agents import __version__` | `from openai_agents import __version__` |
 | Other v0 SDK paths | Move `agents.realtime.*` to `openai_agents.realtime.*` and remaining v0 paths to `openai_agents.classic.*`. |
+
+When porting a v0 Realtime session to a v1 build with `RealtimeAgent.start()`, drop the deprecated `RealtimeRunner` import and constructor. Replace `async with await runner.run() as session:` with `async with agent.start() as session:`. Pass any `model`, `config`, `context`, and `model_config` arguments directly to `start()`.
 
 Install the [optional dependencies](native/codex/README.md#install-optional-dependencies) for the features you use, such as `voice`, `any-llm`, or `litellm`. Importing the SDK alone does not install those dependencies.
 
