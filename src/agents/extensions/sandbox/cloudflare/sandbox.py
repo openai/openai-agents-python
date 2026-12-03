@@ -78,6 +78,7 @@ from ....sandbox.util.retry import retry_async
 from ....sandbox.util.tar_utils import UnsafeTarMemberError, validate_tar_bytes
 from ....sandbox.workspace_paths import coerce_posix_path, posix_path_as_path, sandbox_path_str
 
+_SSE_FILE_PREFIX = b"data: {"
 _DEFAULT_EXEC_TIMEOUT_S = 30.0
 _DEFAULT_REQUEST_TIMEOUT_S = 120.0
 _MAX_ERROR_BODY_CHARS = 2000
@@ -127,6 +128,13 @@ def _truncate_error_body(value: str) -> str:
 def _looks_like_sse_stream(body: bytes) -> bool:
     text = body.decode("utf-8", errors="replace").lstrip()
     return text.startswith(("event:", "data:", "id:", "retry:", ":"))
+
+
+async def _read_file_prefix(content: aiohttp.StreamReader) -> bytes:
+    try:
+        return await content.readexactly(len(_SSE_FILE_PREFIX))
+    except asyncio.IncompleteReadError as error:
+        return error.partial
 
 
 async def _read_cloudflare_response_body(resp: aiohttp.ClientResponse) -> str | None:
@@ -419,6 +427,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
         self.state = state
         self._api_key = api_key
         self._http = http
+        self._http_injected = http is not None
         self._exec_timeout_s = exec_timeout_s
         self._request_timeout_s = request_timeout_s
         self._pty_lock = asyncio.Lock()
@@ -604,7 +613,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
         return aiohttp.ClientTimeout(total=total)
 
     def _decode_streamed_payload(self, body: bytes) -> bytes:
-        if not body.startswith(b"data: {"):
+        if not body.startswith(_SSE_FILE_PREFIX):
             return body
 
         try:
@@ -1283,11 +1292,8 @@ class CloudflareSandboxSession(BaseSandboxSession):
                 )
             # Existing Workers return either bytes or an SSE-encoded file. Bound
             # the wire representation too, before the existing decoder allocates.
-            try:
-                prefix = await response.content.readexactly(7)
-            except asyncio.IncompleteReadError as error:
-                prefix = error.partial
-            if prefix != b"data: {":
+            prefix = await _read_file_prefix(response.content)
+            if prefix != _SSE_FILE_PREFIX:
                 if len(prefix) >= max_bytes:
                     return prefix[:max_bytes]
                 return prefix + await collect_bounded(
@@ -1303,7 +1309,23 @@ class CloudflareSandboxSession(BaseSandboxSession):
                 )
             return self._decode_streamed_payload(body)[:max_bytes]
 
+    async def _read_for_availability(
+        self, path: Path, *, user: str | User | None = None
+    ) -> io.IOBase:
+        # Injected clients may rely on response.read() for callbacks and tracing.
+        if user is not None or self._http_injected or self.read != self._original_read:
+            return await super()._read_for_availability(path, user=user)
+        return await self._read_file(path, user=None, availability_only=True)
+
     async def read(self, path: Path | str, *, user: str | User | None = None) -> io.IOBase:
+        return await self._read_file(path, user=user, availability_only=False)
+
+    # Keep the original method so class-level wrappers also use the public read path.
+    _original_read = read
+
+    async def _read_file(
+        self, path: Path | str, *, user: str | User | None, availability_only: bool
+    ) -> io.IOBase:
         if user is not None:
             await self._check_read_with_exec(path, user=user)
 
@@ -1354,7 +1376,19 @@ class CloudflareSandboxSession(BaseSandboxSession):
                         },
                         retryable=_cloudflare_retryability_for_status(resp.status),
                     )
-                return io.BytesIO(self._decode_streamed_payload(await resp.read()))
+                if not availability_only:
+                    return io.BytesIO(self._decode_streamed_payload(await resp.read()))
+
+                # The decoder treats only this prefix as a possible SSE response.
+                prefix = await _read_file_prefix(resp.content)
+                if prefix == _SSE_FILE_PREFIX:
+                    payload = prefix + await resp.content.read()
+                    return io.BytesIO(self._decode_streamed_payload(payload)[:1])
+
+                # Drain plain files so a late read error still makes the skill unavailable.
+                async for _ in resp.content.iter_chunked(65536):
+                    pass
+                return io.BytesIO(prefix[:1])
         except (WorkspaceReadNotFoundError, WorkspaceArchiveReadError):
             raise
         except aiohttp.ClientError as e:

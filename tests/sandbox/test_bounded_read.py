@@ -134,6 +134,7 @@ def _session(provider: str, content: _Content, *, status: int = 200) -> Any:
             )
         )
     else:
+        session._http_injected = False
         session._session = lambda: SimpleNamespace(get=MagicMock(return_value=content))
         session._url = lambda p: "https://example.invalid/" + p
         session._request_timeout = lambda: None
@@ -652,9 +653,9 @@ async def test_blaxel_bounded_read_preserves_existing_status_policy(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["e2b", "vercel"])
+@pytest.mark.parametrize("provider", ["e2b", "vercel", "cloudflare"])
 @pytest.mark.parametrize("payload", [b"", b"x" * (1024 * 1024)], ids=["empty", "large"])
-async def test_declared_skill_availability_bounds_provider_read_and_caches(
+async def test_declared_skill_availability_streams_provider_read_and_caches(
     provider: str, payload: bytes
 ) -> None:
     from agents.sandbox.capabilities import Skills
@@ -684,7 +685,10 @@ async def test_declared_skill_availability_bounds_provider_read_and_caches(
     assert instructions is not None
     assert "- demo: A demo (file: .agents/demo)" in instructions
     inner._validate_path_access.assert_awaited_once_with(Path("/workspace/.agents/demo/SKILL.md"))
-    assert content.offset <= 3
+    if provider == "cloudflare":
+        assert content.offset == len(payload)  # Preserve errors through the end of the response.
+    else:
+        assert content.offset <= 3
     assert content.closed
     assert await capability.instructions(manifest) == instructions
     assert inner._validate_path_access.await_count == 1
@@ -692,7 +696,7 @@ async def test_declared_skill_availability_bounds_provider_read_and_caches(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["e2b", "vercel"])
+@pytest.mark.parametrize("provider", ["e2b", "vercel", "cloudflare"])
 @pytest.mark.parametrize("customization", ["instance", "subclass"])
 async def test_skill_availability_keeps_customized_ordinary_read(
     provider: str, customization: str
@@ -717,7 +721,25 @@ async def test_skill_availability_keeps_customized_ordinary_read(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["e2b", "vercel"])
+async def test_cloudflare_availability_respects_class_read_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    content = _Content(b"provider data")
+    session = _session("cloudflare", content)
+
+    async def wrapped_read(self: object, path: Path, *, user: object = None) -> io.BytesIO:
+        return io.BytesIO(b"custom data")
+
+    monkeypatch.setattr(type(session), "read", wrapped_read)
+    with await session._read_for_availability(Path("custom/SKILL.md")) as handle:
+        assert handle.read(1) == b"c"
+    assert content.offset == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["e2b", "vercel", "cloudflare"])
 async def test_skill_availability_explicit_user_keeps_released_read_route(provider: str) -> None:
     from agents.sandbox.errors import ConfigurationError
 
@@ -732,3 +754,88 @@ async def test_skill_availability_explicit_user_keeps_released_read_route(provid
             Path("demo/SKILL.md"), user="sandbox-user"
         )
     assert content.offset == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (b"", b""),
+        (b"abc", b"a"),
+        (b"x" * 8192, b"x"),
+        (b"data: {plain bytes", b"d"),
+        (
+            b'data: {"type":"metadata"}\n\n'
+            b'data: {"type":"chunk","data":"hello"}\n\n'
+            b'data: {"type":"complete"}\n\n',
+            b"h",
+        ),
+    ],
+    ids=["empty", "short", "plain", "sse-like-plain", "sse"],
+)
+async def test_cloudflare_availability_retains_prefix_and_consumes_response(
+    payload: bytes, expected: bytes
+) -> None:
+    class FileContent(_Content):
+        async def read(self) -> bytes:
+            # Only the existing SSE decoder needs the rest of the body at once.
+            assert self.data.startswith(b"data: {")
+            rest = self.data[self.offset :]
+            self.offset = len(self.data)
+            return rest
+
+    content = FileContent(payload)
+    session = _session("cloudflare", content)
+    with await session._read_for_availability(Path("demo/SKILL.md")) as handle:
+        assert handle.read() == expected
+    assert content.offset == len(payload)
+    assert content.closed
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_availability_preserves_late_read_errors() -> None:
+    class InterruptedContent(_Content):
+        async def chunks(self, chunk_size: int = 3) -> AsyncIterator[bytes]:
+            yield b"more"
+            raise ConnectionError("stream interrupted")
+
+    content = InterruptedContent(b"first bytes")
+    session = _session("cloudflare", content)
+    with pytest.raises(WorkspaceArchiveReadError) as error:
+        await session._read_for_availability(Path("demo/SKILL.md"))
+    assert isinstance(error.value.__cause__, ConnectionError)
+    assert content.closed
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_availability_preserves_injected_http_response_read() -> None:
+    content = _Content(b"whole response")
+    content.read = AsyncMock(return_value=content.data)  # type: ignore[attr-defined]
+    session = _session("cloudflare", content)
+    session._http_injected = True
+    with await session._read_for_availability(Path("demo/SKILL.md")) as handle:
+        assert handle.read(1) == b"w"
+    content.read.assert_awaited_once()
+    assert content.closed
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_availability_closes_response_on_cancellation() -> None:
+    draining = asyncio.Event()
+
+    class PausedContent(_Content):
+        async def chunks(self, chunk_size: int = 3) -> AsyncIterator[bytes]:
+            draining.set()
+            await asyncio.Event().wait()
+            yield b"never reached"
+
+    content = PausedContent(b"first bytes")
+    session = _session("cloudflare", content)
+    task = asyncio.create_task(session._read_for_availability(Path("demo/SKILL.md")))
+    try:
+        await asyncio.wait_for(draining.wait(), timeout=5)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert content.closed
