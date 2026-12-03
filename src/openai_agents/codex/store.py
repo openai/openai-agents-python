@@ -19,6 +19,11 @@ class StoredConversation:
 
 
 class ConversationStore(Protocol):
+    """Session storage with an exclusive lock per ID.
+
+    The `ConversationStore` name is deprecated. Import this protocol as `SessionStorage`.
+    """
+
     def lock(self, conversation_id: str) -> AbstractAsyncContextManager[StoredConversation]:
         """Acquire exclusive access to the ID before reading its last committed state.
 
@@ -31,6 +36,7 @@ class ConversationStore(Protocol):
 
 
 SessionStorage = ConversationStore
+"""Protocol for reading and saving session snapshots under an exclusive lock per ID."""
 
 
 class SessionNotFound(RunError):

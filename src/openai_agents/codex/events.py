@@ -3,6 +3,8 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, TypeAlias
 
+from typing_extensions import deprecated as _deprecated
+
 from openai_agents.codex.errors import EngineError, _error_info, _retryable
 from openai_agents.codex.items import RunItem, _parse_item
 from openai_agents.codex.result import RunResult
@@ -55,8 +57,11 @@ class CommandOutputDelta:
     type: Literal["command_output_delta"] = field(default="command_output_delta", init=False)
 
 
+@_deprecated("Use TextDelta for streamed plan text.", category=None)
 @dataclass(frozen=True, kw_only=True)
 class PlanDelta:
+    """Deprecated. Plans written as assistant text stream as `TextDelta` events."""
+
     api_type: ClassVar[str | None] = None
     item_id: str
     delta: str
