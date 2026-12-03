@@ -34,7 +34,7 @@ async with local_sandbox(directory) as box:
     result = await agent.run(
         "Run python3 check_shipping.py, "
         "fix the bug in shipping.py, "
-        "and rerun the check.",
+        "and rerun the check.",  # One turn
         environment=box,
     )
     print(result.final_output)
