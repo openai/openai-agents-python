@@ -165,6 +165,22 @@ impl ConversationState {
     }
 }
 
+// A private, single-root checkpoint for the step experiment only.
+pub(crate) async fn restore_step(
+    mut history: StoredThreadHistory,
+    store: &InMemoryThreadStore,
+    config: &Config,
+) -> Result<InitialHistory> {
+    let (meta, items) = bind_history(&mut history, config)?;
+    seed(store, meta, items, config).await?;
+    Ok(InitialHistory::Resumed(ResumedHistory {
+        conversation_id: history.thread_id,
+        history: Arc::new(history.items),
+        history_revision: None,
+        rollout_path: None,
+    }))
+}
+
 fn bind_history<'a>(
     history: &'a mut StoredThreadHistory,
     config: &Config,
