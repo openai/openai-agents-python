@@ -28,14 +28,15 @@ tutor = Agent(
 )
 question = "When did the Western Roman Empire fall?"
 result = asyncio.run(tutor.run(question))
-messages = [
-    item
-    for item in result.items
-    if isinstance(item, MessageItem) and item.role == "assistant"
-]
-if not messages or result.output_text is None:
+
+last = None
+for item in reversed(result.items):
+    if isinstance(item, MessageItem) and item.role == "assistant":
+        last = item
+        break
+
+if last is None or result.output_text is None:
     sys.exit("No answer returned.")
-last = messages[-1]
 if last.phase == "commentary":
     sys.exit("The turn ended with commentary.")
 
