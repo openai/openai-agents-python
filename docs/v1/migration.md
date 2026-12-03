@@ -14,7 +14,7 @@ Classic keeps the v0 Python loop. To keep using `Agent`, `Runner`, and `function
 from openai_agents.classic import Agent, Runner, function_tool
 ```
 
-- For `RealtimeAgent`, change `agents.realtime` to `openai_agents.realtime`.
+- For Realtime, change `agents.realtime` to `openai_agents.realtime`. Keep `RealtimeRunner` in alpha.3. On the development branch, open the session with `async with agent.start() as session`.
 - For `VoicePipeline`, change `agents.voice` to `openai_agents.classic.voice` and [install the `voice` extra](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#install-optional-dependencies).
 
 Keep workflows on Classic when they need Python model adapters, handoffs, guardrails, typed outputs, or Python tracing. Classic also retains the experimental `codex_tool` for delegating tasks to the Codex CLI. Use Classic Python tools with Classic and Realtime agents.
@@ -65,9 +65,9 @@ Save each example as `tutor.py` in its own environment and run `python tutor.py`
 
 Work through one workflow at a time.
 
-1. **Set the model.** v0 requires a name and offers a default model. Codex requires a model ID. The name is optional. Your instructions extend the Codex base instructions.
-2. **Run a turn.** Use `await agent.run(prompt)`. In alpha.3, you can also import `Runner` from `openai_agents` and call `await Runner.run(agent, prompt)`.
-3. **Check the output.** In Codex, `output_text` and `final_output` both return text or `None`. For a typed value, [validate a JSON answer](results.md) or keep `output_type` on Classic.
+1. **Set the model.** Pass a model ID to `Agent` and omit `name`. Codex appends your instructions to its base instructions.
+2. **Run a turn.** Use `await agent.run(prompt)` and drop the Codex `Runner` import. The development branch deprecates Codex `Runner` and `Agent.name`. Classic still uses its own `Runner`.
+3. **Check the output.** Read `result.output_text`, which returns text or `None`. For a typed value, [validate a JSON answer](results.md) or keep `output_type` on Classic.
 4. **Register tools.** Import `function_tool` from `openai_agents.codex`. Follow the [tool and approval example](tools.md) to register functions and check calls.
 5. **Update streaming.** Replace `Runner.run_streamed()` and `stream_events()` with `agent.stream()`. Handle [Codex events](streaming.md) and await `get_final_result()`.
 6. **Start a new conversation.** v0 can pass a session to `Runner.run()` or reuse `to_input_list()`. In Codex, [open a session, pass a checkpoint, or resume by ID](sessions.md).

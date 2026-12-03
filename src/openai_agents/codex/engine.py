@@ -13,6 +13,8 @@ from pathlib import Path
 from types import EllipsisType, ModuleType
 from typing import TYPE_CHECKING, Any, Protocol
 
+from typing_extensions import deprecated as _deprecated
+
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalRequest, _approve
 from openai_agents.codex.environment import Environment, LocalEnvironment, _resolve_environment
 from openai_agents.codex.errors import (
@@ -267,8 +269,13 @@ class _TurnControl:
         return output
 
 
+@_deprecated("Use agent.run(), agent.stream(), or agent.session().", category=None)
 class Engine:
-    """An embedded Codex engine. Open with `async with Engine()` and run one turn at a time."""
+    """Deprecated. Use `agent.run()` or `agent.stream()` for one turn.
+
+    Use `agent.session()` for a live conversation and `openai_agents.codex.codex_version()`
+    to check the embedded runtime version.
+    """
 
     def __init__(self) -> None:
         self.codex_version: str | None = None
@@ -312,7 +319,7 @@ class Engine:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
     ) -> RunResult:
-        """Run one turn from an explicit snapshot or a conversation in a store."""
+        """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         text = _turn_input(input, text)
         return await _drain(
             self.stream(
@@ -341,7 +348,10 @@ class Engine:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
-        """Yield live events followed by a RunResult. Closing early shuts down this engine."""
+        """Deprecated. Use `agent.stream(prompt)` and see `Agent.stream` for keyword migrations.
+
+        Closing this stream early shuts down the engine.
+        """
         text = _turn_input(input, text)
         if self._busy:
             raise EngineError("Engine is already busy")

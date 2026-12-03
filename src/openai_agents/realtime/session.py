@@ -198,8 +198,7 @@ class RealtimeSession(RealtimeModelListener):
 
     Example:
         ```python
-        runner = RealtimeRunner(agent)
-        async with await runner.run() as session:
+        async with agent.start() as session:
             # Send messages
             await session.send_message("Hello")
             await session.send_audio(audio_bytes)

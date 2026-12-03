@@ -66,9 +66,10 @@ An unknown ID raises `SessionNotFound`. Check the ID and the database path. In a
 
 ## Choose how to continue later
 
-- **Reopen by SDK session ID.** Use `storage=` as in the SQLite example. After a graceful interruption, the SDK can save a checkpoint of the interrupted turn.
+- **Reopen by SDK session ID.** Use `storage=` as in the SQLite example. Save `session.id` before the first turn. After a graceful interruption, the SDK can save a checkpoint of the interrupted turn.
 - **Continue from a checkpoint.** Pass `state=result.state` to the next run. This leaves the original stored session unchanged. Add `storage=db` to save the copy under a new ID.
-- **Use your own conversation ID.** Pass `store=db` and a key such as `conversation_id="lesson-1"` to `agent.run()` or `agent.stream()`. An unknown ID starts a new conversation. Only completed turns update the stored history.
+
+The development branch deprecates `store=` and `conversation_id=`. With these older arguments, an unknown key starts a new conversation, and the SDK saves only completed turns. For new sessions, save the SDK's `session.id` alongside your application's record ID. An existing conversation key may differ from the SDK session ID.
 
 Recreate the agent with the tools, approval checks, and execution permissions you want to allow. In alpha.3, `state=` and `store=` skip the checks for missing callbacks or executors that apply when you resume with `session_id=`. The example uses `environment=None` to disable built-in shell and file access.
 

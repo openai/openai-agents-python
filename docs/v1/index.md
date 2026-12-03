@@ -2,9 +2,13 @@
 
 # OpenAI Agents SDK for Python
 
-<a id="why-codex"></a>
+In v1 alpha, the **Codex harness** runs the agent loop in your Python app. [Track an order with two tools](#track-an-order-with-two-tools) in one `agent.run()`.
 
-In **v1 alpha**, Codex runs the agent loop inside your Python application. It sends model requests and calls the functions you provide. You decide which calls need approval.
+## Why Codex?
+
+- **Open source.** [See how Codex](https://github.com/openai/codex) calls your tools and sends results to the model.
+- **Proven in production.** Use the same loop as the [Codex app, CLI, and IDE extension](https://developers.openai.com/blog/codex-as-a-platform).
+- **Frontier model performance.** With supported models, Codex can retain reasoning across tool calls and compact long conversations. In a [Responses API experiment](https://openai.com/index/how-two-settings-tripled-our-arc-agi-3-scores/), combining the two raised scores and reduced output tokens.
 
 <a id="installation"></a>
 
@@ -17,35 +21,57 @@ In **v1 alpha**, Codex runs the agent loop inside your Python application. It se
 
 <a id="hello-world-example"></a>
 <a id="example"></a>
+<a id="run-an-agent"></a>
+<a id="run-an-agent-with-a-python-tool"></a>
 
-## Run an agent
+## Track an order with two tools
 
-After setup, save this as `tutor.py`. The agent sends a billable model request and prints the answer.
+One tool finds an order's tracking number. The other uses that number to look up the delivery day.
+
+Complete the [quickstart](quickstart.md), then save this as `track_order.py`. The script uses sample data and makes billable model requests.
 
 ```python
 import asyncio
 import os
 
 from openai_agents import Agent
+from openai_agents.codex import function_tool
 
-agent = Agent(model=os.environ["OPENAI_MODEL"])
-question = "When did the Western Roman Empire fall?"
-result = asyncio.run(agent.run(question))
+
+@function_tool
+def find_tracking_number(order_id: str) -> str:
+    """Find the tracking number for an order."""
+    return {"A12": "PK47"}.get(order_id, "Unknown order")
+
+
+@function_tool
+def find_delivery_day(tracking: str) -> str:
+    """Find the delivery day using a tracking number."""
+    return {"PK47": "Friday"}.get(tracking, "Unknown package")
+
+
+agent = Agent(
+    model=os.environ["OPENAI_MODEL"],
+    instructions="Check both records. Report any missing data.",
+    tools=[find_tracking_number, find_delivery_day],
+)
+result = asyncio.run(agent.run("When will order A12 arrive?"))
 print(result.output_text)
 ```
 
-Run `python tutor.py`. The answer should identify 476 CE.
+Run `python track_order.py`. The agent should find tracking number `PK47` for order `A12` and tell you the package arrives **Friday**. Try changing `"Friday"` and running it again.
+
+In a real application, check the customer's access before reading order data.
 
 <a id="start-here"></a>
 <a id="choose-your-path"></a>
 <a id="next-steps"></a>
-<a id="run-an-agent-with-a-python-tool"></a>
 
 ## Build your agent
 
-- [Add a Python tool](tools.md) to look up orders and approve individual calls.
-- [Keep a session open](sessions.md) for follow-up questions or save it for later.
-- [Stream an answer](streaming.md) to display text as it arrives.
+- [Require approval for a tool call](tools.md#approve-or-deny-a-call) before an order lookup.
+- [Continue a conversation](sessions.md) with `agent.session()`.
+- [Stream an answer](streaming.md) with `agent.stream()`.
 - [Validate a JSON answer](results.md) before using it in Python.
 - [Choose an execution environment](runtime.md#where-code-runs) for commands and file access.
 - [Try a sandbox example](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md) to fix a bug in a disposable workspace.
@@ -59,8 +85,13 @@ With a development build, you can also [call a specialist agent as a tool](https
 
 ## Where the agent runs
 
-Use the SDK when your Python application owns the agent loop and tools. Choose the [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) for an OpenAI-hosted loop and managed sessions, or the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/) for direct model calls.
+We recommend the [Agents SDK](quickstart.md) for most Python agents. Your app runs the loop and can require approval for actions like changing a delivery address.
 
-<a id="hosting-and-data-retention"></a>
+Use the [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) for an OpenAI-hosted loop and managed sessions. Use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/) to call a model directly or build your own loop.
 
-By default, the SDK sends prompts and tool results to OpenAI. Review [data retention](runtime.md#zero-data-retention) for both the model endpoint and your application.
+## Hosting and data retention
+
+- **On your infrastructure.** Host both the agent and a Responses-compatible model endpoint to keep model requests on your network.
+- **With OpenAI.** By default, the SDK sends prompts and tool results to the Responses API. For [Zero Data Retention (ZDR)](https://developers.openai.com/api/docs/guides/your-data), get OpenAI's approval, enable ZDR for your organization or project, and use eligible features.
+
+In either setup, [manage retention](runtime.md#zero-data-retention) for your app's checkpoints, logs, and traces.

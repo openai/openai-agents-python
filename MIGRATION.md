@@ -28,7 +28,9 @@ from openai_agents.classic import Agent, Runner, function_tool
 | `trace` | `openai_agents.classic.tracing` |
 | `__version__` | `openai_agents` |
 
-Move all `agents.realtime.*` imports to `openai_agents.realtime.*`. For voice pipelines and model adapters, [install the extras you use](native/codex/README.md#install-optional-dependencies), such as `voice`, `any-llm`, or `litellm`. Each adapter needs its own extra.
+Move all `agents.realtime.*` imports to `openai_agents.realtime.*`. In alpha.3, keep using `RealtimeRunner`. On the development branch, drop the deprecated runner and replace `async with await runner.run() as session` with `async with agent.start() as session`. Pass any `model`, `config`, `context`, and `model_config` arguments to `start()`.
+
+For voice pipelines and model adapters, [install the extras you use](native/codex/README.md#install-optional-dependencies), such as `voice`, `any-llm`, or `litellm`. Each adapter needs its own extra.
 
 ```python
 from openai_agents.classic.extensions.models.any_llm_model import AnyLLMModel
@@ -38,7 +40,7 @@ from openai_agents.classic.extensions.models.any_llm_model import AnyLLMModel
 from openai_agents.classic.extensions.models.litellm_model import LitellmModel
 ```
 
-Check each import before replacing a prefix. Your application may have its own module named `agents`. Update dynamic imports and test patch targets. Check third-party libraries for dependencies on the old path. Apply the same mapping to historical v0 examples and tests. For earlier v1 builds, replace `agents.classic` with `openai_agents.classic` and move Codex helpers to `openai_agents.codex`.
+Check each import before replacing a prefix. Your application may have its own module named `agents`. Update dynamic imports and test patch targets. Check third-party libraries for dependencies on the old path. Apply the mapping to examples you copy from the v0 docs.
 
 Classic and Voice share the Python tracing provider and OpenAI client defaults. Realtime uses Classic tools and Python tracing types, with separate server tracing settings. Codex has its own tools, configuration, and telemetry. Classic's experimental Codex extension remains at `openai_agents.classic.extensions.experimental.codex`.
 
@@ -56,7 +58,9 @@ async def answer(model: str, prompt: str) -> str:
 
 ## Port a text turn to Codex
 
-Import `Agent` from `openai_agents` and call `agent.run()`. If the Classic workflow uses a model adapter, check routing and credentials before porting. Codex sends its own model requests.
+Import `Agent` from `openai_agents` and call `await agent.run(prompt)`. Drop the Codex `Runner` import and omit `name`. The development branch deprecates both. Classic's `Runner` is unchanged.
+
+If the Classic workflow uses a model adapter, check routing and credentials before porting. Codex sends its own model requests.
 
 Set `OPENAI_API_KEY` and `OPENAI_MODEL` in the v1 environment. Save the following as `guide.py`. Running `python guide.py` sends a billable model request.
 
@@ -68,7 +72,7 @@ from openai_agents import Agent
 
 
 async def answer(model: str, prompt: str) -> str | None:
-    agent = Agent(name="Guide", model=model, instructions="Help plan a trip.")
+    agent = Agent(model=model, instructions="Help plan a trip.")
     result = await agent.run(prompt)
     return result.output_text
 
@@ -77,8 +81,6 @@ print(asyncio.run(answer(os.environ["OPENAI_MODEL"], "Suggest a walk in Lisbon."
 ```
 
 `result.output_text` holds the last assistant message's text, or `None` if no text is available. [Check the message's phase](docs/v1/streaming.md#use-the-completed-result) if you need to exclude commentary.
-
-To keep the runner call in alpha.3, import `Runner` from `openai_agents` and use `await Runner.run(agent, prompt)`.
 
 ## Check what the workflow relies on
 

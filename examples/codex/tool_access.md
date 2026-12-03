@@ -1,10 +1,10 @@
 # Control tool access and handle failures
 
-These recipes use APIs added after alpha.3. [Build `v1-alpha` from source](../../native/codex/README.md#build-from-source), then copy the functions you need into your application.
+The Agent2Agent, MCP, and HTTP status examples require a [development build](../../native/codex/README.md#build-from-source). The project guidance also applies to alpha.3.
 
 - [Send a request to an approved agent](#dispatch-to-an-approved-a2a-agent).
 - [Expose a single MCP tool](#expose-selected-mcp-tools) on the worker or a [sandbox executor](#run-the-stdio-server-on-a-sandbox-executor).
-- [Choose which project files to load](#load-explicit-project-guidance).
+- [Provide reviewed project guidance](#load-explicit-project-guidance).
 - [Check HTTP status during a retry or failure](#handle-structured-gateway-status).
 
 ## Dispatch to an approved A2A agent
@@ -123,31 +123,11 @@ Call `await lookup_in_sandbox(sandbox, model, entitled)`. The server starts in t
 
 ## Load explicit project guidance
 
-Put reviewed guidance in `APP_GUIDE.md` files between the project root and the working directory. Use trusted absolute paths without `..` or symlinks. The working directory must be inside the root.
+If the agent already uses a trusted workspace, put reviewed guidance in `AGENTS.md`. Codex reads the file when it opens the workspace. Passing the same text through `Agent.instructions` would duplicate it.
 
-```python
-from pathlib import Path
+If the agent only needs instructions, pass trusted text to `Agent(model=model, instructions=trusted_text)` and use `await agent.run(prompt, environment=None)`. A workspace also grants access to built-in shell and file tools. Python tools can run in either setup.
 
-from openai_agents import Agent
-from openai_agents.codex.extensions.project_instructions import load_project_instructions
-
-
-def project_agent(model: str, root: Path, cwd: Path, user_file: Path) -> Agent:
-    snapshot = load_project_instructions(
-        root=root,
-        cwd=cwd,
-        user_file=user_file,
-        filenames=("APP_GUIDE.md",),
-        max_bytes=32768,
-    )
-    return Agent(model=model, instructions=snapshot.instructions)
-```
-
-Call `project_agent(model, root, cwd, user_file)` with an existing user file. The loader reads that file first, then each matching file from `root` to `cwd`. It returns a `ProjectInstructions` snapshot with source paths and hashes.
-
-If the files exceed 32 KiB in total, the call fails. Imports stay disabled unless your application enables them and grants access to each imported file.
-
-To limit project guidance to the snapshot, use `await agent.run(prompt, environment=None)`. A native workspace can also load `AGENTS.md`, outside the loader's file list and byte limit. Python can't disable that separate discovery. The snapshot doesn't restrict tools.
+The development branch deprecates `load_project_instructions`. If you read custom files, enforce your application's file permissions and size limits before passing the text to the agent.
 
 ## Handle structured gateway status
 

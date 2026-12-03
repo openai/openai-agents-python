@@ -133,7 +133,14 @@ python tutor.py
 
 Expect an answer such as "The Western Roman Empire fell in 476 CE." Try changing the question and running the script again. If you don't get an answer, [check your setup](#troubleshoot-setup) or [handle a failed turn](runtime.md#when-a-turn-fails).
 
-Next, [add an order lookup tool](tools.md) or [compare the tutor with v0](migration.md).
+## Try another turn
+
+<a id="stream-the-answer"></a>
+<a id="ask-a-follow-up"></a>
+
+- [Stream the answer](streaming.md#display-text-as-it-arrives) with `agent.stream()`.
+- [Ask a follow-up](sessions.md#keep-a-session-open-for-follow-up-questions) with `agent.session()` so the tutor can use its first answer.
+- [Add an order lookup tool](tools.md) or [compare the tutor with v0](migration.md).
 
 <a id="build-from-source"></a>
 

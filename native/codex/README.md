@@ -74,7 +74,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Expect the name of a neighborhood, such as Alfama. To use the answer in a follow-up turn, keep the conversation in a session.
+Expect the name of a neighborhood, such as Alfama. Use [`agent.stream()`](../../docs/v1/streaming.md) for live events or `agent.session()` for follow-up turns.
 
 ## Run and resume a conversation
 
@@ -104,7 +104,7 @@ async def main():
 asyncio.run(main())
 ```
 
-SQLite holds an exclusive lock per ID throughout each turn. On the **development branch**, a worker can reclaim unused lock files left by another worker that exited unexpectedly. Upgrade all workers sharing the database together because older pre-release workers do not use the same lock guard.
+SQLite holds an exclusive lock per ID throughout each turn. On the **development branch**, a worker can reclaim unused lock files left by another worker that exited unexpectedly. Upgrade all workers sharing the database together.
 
 Treat snapshots as trusted application data. They include conversation history and can include instructions and a local workspace path. For multiple hosts, use a shared `SessionStorage` implementation with an exclusive lock per ID.
 
@@ -177,7 +177,7 @@ Pass `Sandbox(id="build-7", url="wss://gateway.example.com/sandboxes/build-7", c
 
 ## Store sessions in Postgres
 
-Install the [`postgres` extra](#install-optional-dependencies) and set `DATABASE_URL` to the connection string for a private test database. [Set your API key and model](../../docs/v1/quickstart.md#4-set-your-api-key-and-model).
+Install the [`postgres` extra](#install-optional-dependencies), set `DATABASE_URL` to a private test database, and [set your API key and model](../../docs/v1/quickstart.md#4-set-your-api-key-and-model).
 
 Save this as `booking.py`. The script creates the `agents_codex_conversations` table if needed. It makes billable model requests and saves both turns.
 
@@ -190,32 +190,37 @@ from openai_agents.codex.postgres import PostgresConversationStore
 
 
 async def main():
-    store = PostgresConversationStore(os.environ["DATABASE_URL"])
-    await store.initialize()
+    storage = PostgresConversationStore(os.environ["DATABASE_URL"])
+    await storage.initialize()
     agent = Agent(model=os.environ["OPENAI_MODEL"])
 
-    first = await agent.run(
-        "I booked a table at Elm Cafe.",
-        store=store,
-        conversation_id="booking-42",
-    )
-    second = await agent.run(
+    async with agent.session(storage=storage, environment=None) as session:
+        session_id = session.id
+        print("Session ID:", session_id, flush=True)
+        await session.run("I booked a table at Elm Cafe.")
+
+    result = await agent.run(
         "Which cafe did I book?",
-        store=store,
-        conversation_id="booking-42",
+        storage=storage,
+        session_id=session_id,
+        environment=None,
     )
-    assert second.state.thread_id == first.state.thread_id
-    print(second.output_text)
+    print(result.output_text)
 
 
 asyncio.run(main())
 ```
 
-Run `python booking.py`. The answer should name Elm Cafe. Running the script again continues the history for `booking-42`. A new ID starts a new conversation.
+Run `python booking.py`. Expect an answer naming Elm Cafe. Each run starts a new session.
 
-Initialize the store at application startup. Workers can continue a conversation by using the same database and ID. Keep credentials and history private. Check the authenticated user's access before reusing an ID.
+Initialize storage at application startup. Save `session.id` in your application before starting the first turn. Workers can resume using the same database and SDK session ID. Keep credentials and history private. Check the authenticated caller's access before opening a session.
 
-The store holds a connection and a transaction for each turn. A competing worker using the same ID gets a `RunError` with code `conversation_busy`. If a commit fails, check the stored history and any actions the tools took before retrying.
+The store holds a connection and transaction for each lock. Handle `RunError` according to its code.
+
+- `conversation_busy` means another worker holds the lock. Retry after that worker releases it.
+- `session_changed` means another worker updated the checkpoint after your session opened. Reopen by ID to read the latest checkpoint.
+
+If a commit fails, inspect the stored state and any tool effects before retrying.
 
 ## Hooks, approvals, and child agents
 
