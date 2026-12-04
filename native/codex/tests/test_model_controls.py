@@ -8,13 +8,71 @@ import pytest
 from openai_agents.codex import (
     Agent,
     InMemorySessionStorage,
+    LocalEnvironment,
     Reasoning,
     Runner,
     Session,
     ToolCallOutputItem,
     function_tool,
+    local_sandbox,
 )
 from openai_agents.codex.testing import MockModel
+
+
+def _write_skill(root: Path, name: str) -> None:
+    directory = root / ".agents" / "skills" / name
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Run {name} checks.\n---\nInstructions for {name}.\n"
+    )
+
+
+def test_resume_reuses_unchanged_skill_instructions(mock_model: MockModel, workspace: Path) -> None:
+    _write_skill(workspace, "buildcheck")
+    for _ in range(3):
+        mock_model.reply("OK.")
+
+    async def chat() -> None:
+        agent = Agent(model="fixture-model", instructions="")
+        storage = InMemorySessionStorage()
+        env = LocalEnvironment(workspace_directory=workspace)
+        first = await agent.run("Start.", environment=env, storage=storage)
+        await agent.run("Continue.", environment=env, storage=storage, session_id=first.session_id)
+        _write_skill(workspace, "lintcheck")
+        await agent.run(
+            "Check again.", environment=env, storage=storage, session_id=first.session_id
+        )
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
+    first, resumed, changed = (json.dumps(request["input"]) for request in mock_model.requests)
+    for prompt in (first, resumed):
+        assert prompt.count("<skills_instructions>") == 1
+        assert "buildcheck" in prompt
+        assert "lintcheck" not in prompt
+    assert "lintcheck" in changed
+
+
+def test_sandbox_only_advertises_workspace_skills(mock_model: MockModel, workspace: Path) -> None:
+    _write_skill(workspace, "buildcheck")
+    _write_skill(Path(os.environ["HOME"]), "hostonly")
+    mock_model.reply("OK.")
+    mock_model.reply("OK.")
+
+    async def chat() -> None:
+        agent = Agent(model="fixture-model")
+        async with local_sandbox(workspace) as box:
+            first = await agent.run("Start.", environment=box)
+            await agent.run("Use $buildcheck and $hostonly.", environment=box, state=first.state)
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
+    first, resumed = (json.dumps(request["input"]) for request in mock_model.requests)
+    for prompt in (first, resumed):
+        assert prompt.count("<skills_instructions>") == 1
+        assert "buildcheck/SKILL.md" in prompt
+        assert "hostonly/SKILL.md" not in prompt
+        assert "skills/.system" not in prompt
+    assert "Instructions for buildcheck." in resumed
+    assert "Instructions for hostonly." not in resumed
 
 
 def test_instructions_mode_survives_resume(mock_model: MockModel) -> None:
@@ -75,7 +133,7 @@ def test_instructions_mode_selects_the_base_prompt(mock_model: MockModel, model:
         prompts.append(messages[0]["content"][0]["text"])
     default, empty, custom, codex_empty, combined = prompts
     assert default.startswith("You are an AI agent. ")
-    assert empty.startswith("<skills_instructions>")
+    assert empty.startswith("<permissions instructions>")
     assert custom == text
     assert codex_empty == default
     assert combined == f"{default}\n\n{text}"

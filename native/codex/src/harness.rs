@@ -16,8 +16,9 @@ use codex_core_api::{
 };
 use codex_exec_server::RemoteEnvironmentOptions;
 use codex_extension_api::{
-    ModelRequestContributor, ModelRequestInput, ModelRequestKind, ModelResponseError,
-    ModelResponseInterceptor, ModelResponseStream, ResponseEvent,
+    ExtensionFuture, ModelRequestContributor, ModelRequestInput, ModelRequestKind,
+    ModelResponseError, ModelResponseInterceptor, ModelResponseStream, ResponseEvent,
+    StepPreparationInput, ToolContributor,
 };
 use codex_history::InitialHistory;
 use codex_login::AuthRuntimeConfig;
@@ -29,11 +30,12 @@ use codex_protocol::models::{
 };
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::{
-    CodexErrorInfo, EnvironmentConfig, EnvironmentConfigState, ThreadSource, TurnAbortReason,
-    TurnEnvironmentRequest,
+    CodexErrorInfo, EnvironmentConfig, EnvironmentConfigState, SkillScope, ThreadSource,
+    TurnAbortReason, TurnEnvironmentRequest,
 };
 use codex_skills_extension::{
-    ExecutorSkillProvider, HostSkillProvider, SkillProviders, SkillsExtensionConfig,
+    ExecutorSkillProvider, HostSkillProvider, HostSkillsSnapshot, SkillProviders,
+    SkillsExtensionConfig,
 };
 use codex_thread_store::InMemoryThreadStore;
 use codex_utils_path_uri::PathUri;
@@ -112,6 +114,35 @@ impl Sandbox {
             config: EnvironmentConfigState::FromThread,
         };
         Ok(selection)
+    }
+}
+
+// Core's host snapshot also contains repository skills read through the selected executor.
+struct RepositorySkillsOnly;
+
+impl ToolContributor for RepositorySkillsOnly {
+    fn prepare_for_step<'a>(&'a self, input: StepPreparationInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(snapshot) = HostSkillsSnapshot::for_step(input.step_store, input.turn_store)
+            else {
+                return;
+            };
+            let outcome = snapshot.outcome();
+            if outcome
+                .skills
+                .iter()
+                .all(|skill| skill.scope == SkillScope::Repo)
+            {
+                return;
+            }
+            let mut scoped = outcome.clone();
+            scoped
+                .skills
+                .retain(|skill| skill.scope == SkillScope::Repo);
+            input
+                .step_store
+                .insert(HostSkillsSnapshot::new(Arc::new(scoped)));
+        })
     }
 }
 
@@ -225,6 +256,8 @@ async fn open_inner(
     };
     let mut overrides = vec![
         ("web_search".into(), search.into()),
+        // Bundles installed in the temporary Codex home get a new path on every reopen.
+        ("skills.bundled.enabled".into(), false.into()),
         ("allow_login_shell".into(), false.into()),
         ("shell_environment_policy.inherit".into(), "core".into()),
         (
@@ -527,6 +560,10 @@ async fn thread_manager(
     extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
     if single_step {
         extensions.model_request_contributor(Arc::new(step::OneGeneration::default()));
+    }
+    if environments.try_local_environment().is_none() {
+        // Scope the step snapshot before the skills extension builds its catalog.
+        extensions.tool_contributor(Arc::new(RepositorySkillsOnly));
     }
     let providers = SkillProviders::new()
         .with_executor_provider(Arc::new(
