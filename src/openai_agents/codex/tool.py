@@ -145,11 +145,12 @@ def _with_numeric_tuple_items(schema: dict[str, Any]) -> dict[str, Any]:
         and prefix
         and "items" not in schema
         and schema.get("minItems") == schema.get("maxItems") == len(prefix)
-        and prefix[0] in ({"type": "integer"}, {"type": "number"})
-        and all(item == prefix[0] for item in prefix)
     ):
-        del schema["prefixItems"]
-        schema["items"] = prefix[0]
+        for kind in ("integer", "number"):
+            if all(isinstance(item, dict) and item.get("type") == kind for item in prefix):
+                del schema["prefixItems"]
+                schema["items"] = {"type": kind}
+                break
     return schema
 
 
