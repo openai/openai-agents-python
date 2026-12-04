@@ -1,6 +1,7 @@
 """Exercise terminal detection through the production OpenAI SSE parser and Runner."""
 
 import json
+import traceback
 from typing import Any
 
 import httpx2
@@ -47,6 +48,43 @@ def _sse_body(delta: dict[str, Any] | None, finish_reason: str | None) -> bytes:
         )
     body = "".join(f"data: {json.dumps(payload)}\n\n" for payload in payloads)
     return body.encode()
+
+
+@pytest.mark.parametrize("live_stream", [False, True], ids=["buffered", "live"])
+async def test_non_streaming_run_rejects_unexpected_sse(live_stream: bool) -> None:
+    response = httpx2.Response(
+        200,
+        stream=httpx2.ByteStream(
+            _sse_body({"content": "private response"}, "stop") + b"data: [DONE]\n\n"
+        ),
+        headers={"content-type": "text/event-stream"},
+    )
+    requests = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content).get("stream", False))
+        return response
+
+    async with AsyncOpenAI(
+        api_key="synthetic",
+        base_url="https://provider.example/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
+    ) as client:
+        agent = Agent(
+            name="Synthetic",
+            model=OpenAIChatCompletionsModel("provider-model", client),
+            model_settings=ModelSettings(extra_args={"stream": True} if live_stream else None),
+        )
+        try:
+            with pytest.raises(ModelBehaviorError, match="non-streaming") as exc:
+                await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+            error = traceback.TracebackException.from_exception(exc.value, capture_locals=True)
+            assert "private response" not in "".join(error.format())
+            assert requests == [live_stream]
+            assert response.is_closed
+            assert response.is_stream_consumed is not live_stream
+        finally:
+            await response.aclose()
 
 
 @pytest.mark.parametrize("tool_name", ["web_search", "mcp", "file_search"])

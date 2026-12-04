@@ -810,6 +810,20 @@ class OpenAIChatCompletionsModel(Model):
         if isinstance(ret, ChatCompletion):
             return ret
 
+        if not stream:
+            try:
+                if callable(getattr(ret, "aclose", None)) or callable(getattr(ret, "close", None)):
+                    await self._close_stream_allowing_background_completion(ret)
+            except Exception:
+                # Keep the provider response error primary even if closing the stream fails.
+                pass
+            # Avoid retaining the raw provider payload in traceback locals.
+            del ret
+            raise ModelBehaviorError(
+                "Provider returned an unexpected response for a non-streaming Chat Completions "
+                "request. Expected a ChatCompletion."
+            )
+
         response = Response(
             id=FAKE_RESPONSES_ID,
             created_at=time.time(),
