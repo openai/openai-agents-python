@@ -1,6 +1,6 @@
 # Install v1 and run your first agent
 
-Steps 1–4 set up v1.0.0-alpha.3 without making a model request. Step 5 runs a history tutor.
+Steps 1–4 set up the OpenAI Agents SDK without making a model request. Step 5 runs a history tutor.
 
 The wheel includes the Python SDK and the Codex runtime. You don't need a separate Codex CLI or Rust toolchain.
 
@@ -8,7 +8,7 @@ The wheel includes the Python SDK and the Codex runtime. You don't need a separa
 
 ## 1. Choose a Python environment
 
-Use standard 64-bit CPython 3.10 through 3.14. Check for a [wheel for your platform](#2-install-v1) before you start. On macOS, use ARM64 Python on Apple Silicon. Alpha.3 has no Intel Mac wheel.
+Use standard 64-bit CPython 3.10 through 3.14. Check for a [wheel for your platform](#2-install-v1) before you start. On macOS, use ARM64 Python on Apple Silicon. The release has no Intel Mac wheel.
 
 In a new project directory, create and activate a virtual environment. Keep this terminal open for the rest of the guide.
 
@@ -32,40 +32,40 @@ If activation fails, stop here. Before installing, run `python -c "import sys; p
 
 ## 2. Install v1
 
-With your [virtual environment](#1-choose-a-python-environment) active, run the command for your platform. Each command verifies the SHA-256 hash of the [alpha.3 wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3). A plain `pip install openai-agents` can select v0.
+With your [virtual environment](#1-choose-a-python-environment) active, run the command for your platform. Each command verifies the SHA-256 hash of its [GitHub release wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.4). A plain `pip install openai-agents` can select v0.
 
 <details class="install" markdown="1">
-<summary>macOS 11 or newer · Apple Silicon</summary>
+<summary>macOS 11 or newer (Apple Silicon)</summary>
 
 ```sh
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-macosx_11_0_arm64.whl#sha256=cceaac9e998f590f91fd37e2292d807e246c3af1f24fbb49c3530f120c279ade"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-macosx_11_0_arm64.whl#sha256=f70e1696a01c83a8082e8e3fed676022005681e6d1987e3d18a9fe77baf6dd6e"
 ```
 
 </details>
 
 <details class="install" markdown="1">
-<summary>Linux · x86-64 · glibc 2.28 or newer</summary>
+<summary>Linux x86-64 (glibc 2.28 or newer)</summary>
 
 ```sh
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=69aa2d66eb0fa87e480e6e563adb6e4b3676e004c1387833dbb27cf0f1e2d2d8"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=d2a45e49bae501d10a196b812ae3ba2b252be384e3e60891b9c51158fb7017e9"
 ```
 
 </details>
 
 <details class="install" markdown="1">
-<summary>Linux · ARM64 · glibc 2.28 or newer</summary>
+<summary>Linux ARM64 (glibc 2.28 or newer)</summary>
 
 ```sh
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=476146114344b2495cbd29e74dc9e42f225639575b0fb1af37ea4dcfa1e7c896"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=dd4589c1ebac43b76d4f85036725092fa153788fce28c5b993a26f46cf94014d"
 ```
 
 </details>
 
 <details class="install" markdown="1">
-<summary>Windows · x64</summary>
+<summary>Windows x64</summary>
 
 ```powershell
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-win_amd64.whl#sha256=a23ef9969f083da80b3ec0d36f2f5451687da57f1ba0ccb40fb2887d0e6e37a9"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-win_amd64.whl#sha256=1295f9d12af5fbb447b6e71757a71a38513c7e8e6591a9336c00f32388d270b0"
 ```
 
 </details>
@@ -78,7 +78,7 @@ Run the offline check. It needs no API key and makes no model request.
 python -I -m openai_agents.codex
 ```
 
-Expect `0.172.0`, the version of the embedded Codex runtime. If the check fails, run `python -m pip show openai-agents`. Confirm that the active environment contains SDK version `1.0.0a3`.
+Expect `0.172.0`, the version of the embedded Codex runtime. If the check fails, run `python -m pip show openai-agents`. Confirm that the active environment contains SDK version `1.0.0a4`.
 
 <a id="4-run-the-tutor"></a>
 
@@ -125,7 +125,7 @@ result = asyncio.run(agent.run(question))
 print(result.output_text)
 ```
 
-In alpha.3, [`instructions`](runtime.md#set-agent-instructions) adds to the default Codex prompt. `agent.run()` runs one turn. Read the answer from `result.output_text`.
+The tutor's [`instructions`](runtime.md#set-agent-instructions) replace the default Codex prompt. `agent.run()` runs one turn. Read the answer from `result.output_text`.
 
 In an async function or a notebook cell that supports `await`, replace the `asyncio.run()` line with `result = await agent.run(question)`.
 
