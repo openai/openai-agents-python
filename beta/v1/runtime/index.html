@@ -9,7 +9,7 @@
       
       
       
-        <link rel="prev" href="../quickstart/">
+        <link rel="prev" href="../results/">
       
       
         <link rel="next" href="../migration/">
@@ -22,10 +22,10 @@
       <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.7">
     
     
-      
-        <title>Runtime - OpenAI Agents SDK</title>
-      
-    
+  
+    <title>Runtime and permissions (v1 alpha) - OpenAI Agents SDK</title>
+  
+
     
       <link rel="stylesheet" href="../assets/stylesheets/main.ec1eaa64.min.css">
       
@@ -41,17 +41,13 @@
     
     
       
-        
-        
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
-        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
-      
     
     
       <link rel="stylesheet" href="../assets/_mkdocstrings.css">
     
       <link rel="stylesheet" href="../stylesheets/extra.css">
+    
+      <link rel="stylesheet" href="../guides.css">
     
     <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
@@ -64,10 +60,12 @@
   
     
     
+      
     
     
     
-    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="black" data-md-color-accent="indigo">
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
   
     
     <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
@@ -111,7 +109,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Runtime
+              Runtime and permissions
             
           </span>
         </div>
@@ -119,7 +117,33 @@
     </div>
     
       
+        <form class="md-header__option" data-md-component="palette">
+  
     
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
     
     
     
@@ -174,13 +198,13 @@
     
     
       <div class="md-header__source">
-        <a href="https://github.com/openai/openai-agents-python" title="Go to repository" class="md-source" data-md-component="source">
+        <a href="https://github.com/openai/openai-agents-python/tree/v1-alpha" title="Go to repository" class="md-source" data-md-component="source">
   <div class="md-source__icon md-icon">
     
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
   </div>
   <div class="md-source__repository">
-    openai-agents-python
+    GitHub
   </div>
 </a>
       </div>
@@ -219,13 +243,13 @@
   </label>
   
     <div class="md-nav__source">
-      <a href="https://github.com/openai/openai-agents-python" title="Go to repository" class="md-source" data-md-component="source">
+      <a href="https://github.com/openai/openai-agents-python/tree/v1-alpha" title="Go to repository" class="md-source" data-md-component="source">
   <div class="md-source__icon md-icon">
     
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
   </div>
   <div class="md-source__repository">
-    openai-agents-python
+    GitHub
   </div>
 </a>
     </div>
@@ -238,6 +262,58 @@
   
   
   
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_1" >
+        
+          
+          <label class="md-nav__link" for="__nav_1" id="__nav_1_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Get started
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_1">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Get started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
     <li class="md-nav__item">
       <a href=".." class="md-nav__link">
         
@@ -246,7 +322,7 @@
   <span class="md-ellipsis">
     
   
-    Intro
+    Overview
   
 
     
@@ -258,9 +334,10 @@
     </li>
   
 
-    
-      
-      
+              
+            
+              
+                
   
   
   
@@ -285,9 +362,183 @@
     </li>
   
 
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
     
       
       
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Guides
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Guides
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tools and approvals
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../sessions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sessions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Streaming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../results/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Structured output
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
   
   
     
@@ -309,7 +560,7 @@
   <span class="md-ellipsis">
     
   
-    Runtime
+    Runtime and permissions
   
 
     
@@ -327,7 +578,7 @@
   <span class="md-ellipsis">
     
   
-    Runtime
+    Runtime and permissions
   
 
     
@@ -353,10 +604,21 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#follow-an-order-lookup-through-one-turn" class="md-nav__link">
+  <a href="#one-turn-of-the-agent-loop" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Follow an order lookup through one turn
+        One turn of the agent loop
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#set-agent-instructions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Set agent instructions
       
     </span>
   </a>
@@ -376,10 +638,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#configure-concurrent-sessions" class="md-nav__link">
+  <a href="#local-shell-and-file-permissions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Configure concurrent sessions
+        Local shell and file permissions
       
     </span>
   </a>
@@ -397,6 +659,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#configure-workers-and-sessions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Configure workers and sessions
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -407,6 +680,17 @@
     <span class="md-ellipsis">
       
         What survives the turn
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#when-a-turn-fails" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When a turn fails
       
     </span>
   </a>
@@ -431,9 +715,10 @@
     </li>
   
 
-    
-      
-      
+              
+            
+              
+                
   
   
   
@@ -446,7 +731,7 @@
   <span class="md-ellipsis">
     
   
-    Compare v0 and v1
+    Migrate from v0
   
 
     
@@ -455,6 +740,14 @@
   
 
       </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -479,17 +772,17 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
         
           
-          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="">
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
             
   
   
   <span class="md-ellipsis">
     
   
-    API Reference
+    API reference
   
 
     
@@ -500,12 +793,12 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
             <span class="md-nav__icon md-icon"></span>
             
   
-    API Reference
+    API reference
   
 
           </label>
@@ -525,7 +818,7 @@
   <span class="md-ellipsis">
     
   
-    Codex
+    Codex package
   
 
     
@@ -538,6 +831,55 @@
   
 
               
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_3_2" id="__nav_3_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Agents and runs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_3_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Agents and runs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
             
               
                 
@@ -553,63 +895,7 @@
   <span class="md-ellipsis">
     
   
-    Agent
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../ref/codex/session/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Session
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../ref/codex/tool/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Tools
+    Agent and Runner
   
 
     
@@ -658,202 +944,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../ref/codex/environment/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Environments
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../ref/codex/events/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Events
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../ref/codex/store/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Stores
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../ref/codex/approvals/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Approvals
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../ref/codex/engine/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Engine
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../ref/codex/errors/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Errors
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../ref/codex/hooks/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Hooks
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../ref/codex/items/" class="md-nav__link">
         
   
@@ -862,90 +952,6 @@
     
   
     Items
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../ref/codex/postgres/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    PostgreSQL
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../ref/codex/sqlite/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    SQLite
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../ref/codex/stream/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Streaming
   
 
     
@@ -994,6 +1000,118 @@
   
   
     <li class="md-nav__item">
+      <a href="../ref/codex/stream/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Streams
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/events/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Events
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/errors/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Errors
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../ref/codex/version/" class="md-nav__link">
         
   
@@ -1015,6 +1133,63 @@
 
               
             
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3_3" id="__nav_3_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tools and execution
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_3_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Tools and execution
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
               
                 
   
@@ -1022,14 +1197,98 @@
   
   
     <li class="md-nav__item">
-      <a href="../ref/codex/extensions/modal/" class="md-nav__link">
+      <a href="../ref/codex/tool/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    Modal extension
+    Function tools
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/approvals/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Approvals
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/hooks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hooks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/environment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Environments
   
 
     
@@ -1071,6 +1330,520 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/extensions/modal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Modal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_3_4" id="__nav_3_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sessions and storage
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_3_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Sessions and storage
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/session/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Session
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/store/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Stores
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/sqlite/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SQLite
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/postgres/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PostgreSQL
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_3_5" id="__nav_3_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Added after alpha.3
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_3_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Added after alpha.3
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/extensions/a2a/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Agent2Agent
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/extensions/mcp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MCP
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/extensions/output/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Output validation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/extensions/json_output/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    JSON Schema
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/extensions/project_instructions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Project instructions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/extensions/redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/extensions/store_filter/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Snapshot filtering
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Testing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/extensions/tracing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tracing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1105,10 +1878,21 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#follow-an-order-lookup-through-one-turn" class="md-nav__link">
+  <a href="#one-turn-of-the-agent-loop" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Follow an order lookup through one turn
+        One turn of the agent loop
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#set-agent-instructions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Set agent instructions
       
     </span>
   </a>
@@ -1128,10 +1912,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#configure-concurrent-sessions" class="md-nav__link">
+  <a href="#local-shell-and-file-permissions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Configure concurrent sessions
+        Local shell and file permissions
       
     </span>
   </a>
@@ -1149,6 +1933,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#configure-workers-and-sessions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Configure workers and sessions
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1159,6 +1954,17 @@
     <span class="md-ellipsis">
       
         What survives the turn
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#when-a-turn-fails" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When a turn fails
       
     </span>
   </a>
@@ -1191,12 +1997,20 @@
 
 
 
-  
-
 
               
               <article class="md-content__inner md-typeset">
                 
+  
+    <div class="guide-actions">
+      <span>Guides</span>
+      <a href="../runtime.md" download>
+        <span class="md-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M22.289 4.5A1.71 1.71 0 0 1 24 6.226v11.557c0 .946-.766 1.726-1.726 1.726H1.726A1.74 1.74 0 0 1 0 17.768V6.226C0 5.28.78 4.5 1.726 4.5Zm-8.781 12.007V7.501h-3.002l-2.251 3.002-2.252-3.002H3.002v9.006h3.001v-4.503l2.252 2.882 2.251-2.882v4.503Zm4.489.75 3.767-5.253h-2.251V7.501h-3.002v4.503h-2.252Z"/></svg></span>
+        Download Markdown
+      </a>
+    </div>
+  
+  
                   
 
 
@@ -1205,113 +2019,95 @@
 
 
 <h1 id="how-the-codex-runtime-works">How the Codex runtime works</h1>
-<p>The <strong>Codex harness</strong> runs the agent loop inside your Python process. When you call <code>await agent.run(prompt)</code>, the Rust Codex core sends a request to the model. If the model requests a tool, the harness runs the tool and sends the result back to the model. This repeats until the turn ends.</p>
-<h2 id="follow-an-order-lookup-through-one-turn">Follow an order lookup through one turn</h2>
-<p>Suppose a customer asks when their order will arrive. Only your application knows how to look up an order. You can give Codex a Python function that does just that. After the <a href="../quickstart/#3-check-the-installation">installation check</a>, set <code>OPENAI_API_KEY</code> and <code>OPENAI_MODEL</code> as in the <a href="../quickstart/#4-run-the-tutor">quickstart</a>. Save the example as <code>orders.py</code> and run <code>python orders.py</code>. It uses sample order data and makes billable model requests.</p>
+<p>Codex runs the agent loop inside your Python process. It sends requests to OpenAI's Responses API by default. Your Python worker runs application tools, and the model usually runs remotely.</p>
+<p><a id="follow-an-order-lookup-through-one-turn"></a></p>
+<h2 id="one-turn-of-the-agent-loop">One turn of the agent loop</h2>
+<p>In the <a href="../#find-a-meeting-time">meeting example</a>, one turn can include more than one tool call.</p>
+<ol>
+<li>Codex sends the prompt and the tool's name, description, and input schema to the model. The function body stays in your app.</li>
+<li>The model can ask for <code>open_slots(person="Ana")</code> and <code>open_slots(person="Ben")</code>. The SDK runs the Python function for each person.</li>
+<li>Codex sends the available times back to the model. The model can use them to find the shared slot at 11:00 UTC.</li>
+</ol>
+<p>Use <code>await agent.run(prompt)</code> for a completed turn or <a href="../streaming/">stream events</a> during the turn. <a href="../../v1/ref/codex/result/#openai_agents.codex.result.RunResult"><code>RunResult</code></a> includes the last assistant message's text, if available. It also includes items from the turn, token usage, and a conversation checkpoint.</p>
+<p><a href="https://openai.com/index/unrolling-the-codex-agent-loop/">Unrolling the Codex agent loop</a> explains how the <a href="https://github.com/openai/codex">Codex core</a> manages a turn. <a href="https://openai.com/index/unlocking-the-codex-harness/">Unlocking the Codex harness</a> describes access to that core through the App Server. The Python SDK calls the core in process.</p>
+<h2 id="set-agent-instructions">Set agent instructions</h2>
+<p>Set <code>instructions</code> on <code>Agent</code> for guidance across turns. Pass each task to <code>agent.run()</code>.</p>
+<ul>
+<li><strong>Alpha.3.</strong> Setting <code>instructions="Use metric units."</code> adds that rule to the default Codex prompt.</li>
+<li><strong>Development branch.</strong> The same setting replaces the default prompt with just "Use metric units." To append the rule, add <code>instructions_mode="codex"</code>.</li>
+</ul>
+<p>Omit <code>instructions</code> or pass <code>None</code> to keep the default prompt. Only development builds support <code>Agent.instructions_mode</code>. In the default <code>"custom"</code> mode, <code>instructions=""</code> clears the base prompt. In <code>"codex"</code> mode, it keeps the prompt.</p>
+<p>The development build adapts the <a href="https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/models.json">bundled Codex prompts</a> to start with "You are an AI agent." Codex sends permission and skill instructions separately, even if you replace or clear the base prompt.</p>
+<h2 id="where-code-runs">Where code runs</h2>
+<p>The release wheel embeds the Rust Codex core in your Python worker. Choose where the agent can run commands and work with files.</p>
+<ul>
+<li><strong>No executor.</strong> By default, a new session has no built-in shell or file tools. Python tools still work.</li>
+<li><strong>Local workspace.</strong> Use <code>LocalEnvironment</code> to run commands on your worker. Set <code>workspace_directory</code> to the project directory.</li>
+<li><strong>Connected executor.</strong> Use <code>Sandbox</code> to run commands on a <a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#choose-where-to-run-commands">Codex execution server</a>.</li>
+</ul>
+<p>Import <code>LocalEnvironment</code>, <code>Sandbox</code>, and <code>local_sandbox</code> from <code>openai_agents.codex</code>.</p>
+<p>The <a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md#fix-a-shipping-calculation">shipping example</a> uses <code>async with local_sandbox(directory) as box</code> to start a local execution server. Pass the resulting <code>Sandbox</code> to <code>agent.run()</code> as <code>environment=box</code>. The server stops when the block ends.</p>
+<h3 id="local-shell-and-file-permissions">Local shell and file permissions</h3>
+<p>Both <code>LocalEnvironment</code> and <code>local_sandbox()</code> can run commands that read files outside the workspace. To restrict which files an agent can read, run commands on an isolated host with only the files it needs.</p>
+<p>With <code>LocalEnvironment</code>, commands normally write only to the workspace and allowed temporary paths. They inherit a limited set of environment variables.</p>
+<p>Python tools, approval handlers, and application-started stdio MCP servers run on your worker with its permissions, even when native commands run remotely. Enforce application authorization inside <a href="../tools/#approve-or-deny-a-call">Python tools</a>.</p>
+<h3 id="investigate-a-failing-test">Investigate a failing test</h3>
+<p>Prepare a disposable repository copy at <code>./repo-copy</code> with its test dependencies installed. The agent can modify that copy and run commands. Keep secrets and valuable files out of it. <a href="../quickstart/">Set up the SDK and credentials</a>, then save this as <code>investigate.py</code> outside the copy. Running it makes billable model requests.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
-</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents.codex</span><span class="w"> </span><span class="kn">import</span> <span class="n">function_tool</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents.codex</span><span class="w"> </span><span class="kn">import</span> <span class="n">LocalEnvironment</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="nd">@function_tool</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="k">def</span><span class="w"> </span><span class="nf">delivery_date</span><span class="p">(</span><span class="n">order_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Look up the expected delivery date for an order.&quot;&quot;&quot;</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="k">return</span> <span class="p">{</span><span class="s2">&quot;A12&quot;</span><span class="p">:</span> <span class="s2">&quot;Friday&quot;</span><span class="p">}</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">order_id</span><span class="p">,</span> <span class="s2">&quot;Unknown order&quot;</span><span class="p">)</span>
-</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>
-</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
-</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>        <span class="n">model</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">[</span><span class="s2">&quot;OPENAI_MODEL&quot;</span><span class="p">],</span>
-</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>        <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use delivery_date to check the order before you answer.&quot;</span><span class="p">,</span>
-</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>        <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">delivery_date</span><span class="p">],</span>
-</span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="p">)</span>
-</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">agent</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="s2">&quot;When will order A12 arrive?&quot;</span><span class="p">)</span>
-</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a>    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">output_text</span><span class="p">)</span>
-</span><span id="__span-0-22"><a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a>
-</span><span id="__span-0-23"><a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a>
-</span><span id="__span-0-24"><a id="__codelineno-0-24" name="__codelineno-0-24" href="#__codelineno-0-24"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
-</span><span id="__span-0-25"><a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">[</span><span class="s2">&quot;OPENAI_MODEL&quot;</span><span class="p">])</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">agent</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>        <span class="s2">&quot;Investigate the failing test, fix its cause, and rerun it.&quot;</span><span class="p">,</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>        <span class="n">environment</span><span class="o">=</span><span class="n">LocalEnvironment</span><span class="p">(</span><span class="n">workspace_directory</span><span class="o">=</span><span class="s2">&quot;repo-copy&quot;</span><span class="p">),</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="p">)</span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">output_text</span><span class="p">)</span>
+</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>
+</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>
+</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
-<p>When the model requests the lookup, the turn goes through four steps.</p>
-<ol>
-<li><strong>Python starts the turn.</strong> <code>agent.run(prompt)</code> passes the prompt, instructions, and tool definition through a Python binding (PyO3) to the Rust Codex engine in the same process.</li>
-<li><strong>Codex calls the model.</strong> The model sees the description and argument schema for <code>delivery_date</code>. It can request a call with <code>order_id="A12"</code>. The function body stays in your application.</li>
-<li><strong>Python runs the tool.</strong> The SDK dispatches the call to <code>delivery_date</code> on your worker. Codex adds the returned value, <code>Friday</code>, to the conversation and sends the next request. A turn can include several tool calls.</li>
-<li><strong>Python receives the result.</strong> When the model finishes, the <a href="../ref/codex/result/">result</a> includes the reply, the items produced during the turn, usage, and a checkpoint. For a live UI, use <code>agent.stream(prompt)</code> to receive <a href="../ref/codex/events/">events</a> as the turn progresses.</li>
-</ol>
-<p>In a real application, check that the current user can access the order inside the tool. For a tool that changes an address, you can use <code>@function_tool(needs_approval=True)</code> and provide an <code>approval_handler</code> on the agent. The <a href="../ref/codex/approvals/">approval handler</a> decides whether to allow that invocation. Return <code>False</code> to deny one call before the tool runs and let the agent continue. See the <a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#transform-and-approve-python-tool-calls">tool approval example on the development branch</a> for argument normalization and single-call denial.</p>
-<p>For the design behind the loop, see <a href="https://openai.com/index/unrolling-the-codex-agent-loop/">Unrolling the Codex agent loop</a> and <a href="https://openai.com/index/unlocking-the-codex-harness/">Unlocking the Codex harness</a>. The latter describes the App Server, another way to embed the same core. The Python SDK calls the core in process.</p>
-<h2 id="where-code-runs">Where code runs</h2>
-<p>The wheel embeds Codex in your Python worker, so you don't have to start a Codex service or manage a CLI process for each conversation. Sessions in a worker share a Rust async runtime (Tokio). Each session has its own history and callbacks. The model still runs remotely. Commands can use helper processes.</p>
-<p>A new session starts without built-in shell or file tools. Pass an <a href="../ref/codex/environment/">environment</a> to <code>agent.run()</code> or <code>agent.session()</code> when the task needs them.</p>
-<table>
-<thead>
-<tr>
-<th>Environment</th>
-<th>Where shell commands and file operations run</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>Omitted on a new session, or <code>None</code></td>
-<td>No built-in shell or file executor. The order lookup above works in this mode.</td>
-</tr>
-<tr>
-<td><code>LocalEnvironment(workspace_directory="./repo")</code></td>
-<td>On the worker, in the workspace you select.</td>
-</tr>
-<tr>
-<td><code>Sandbox(...)</code></td>
-<td>On the Codex execution server you connect to.</td>
-</tr>
-</tbody>
-</table>
-<p>Import <code>LocalEnvironment</code> and <code>Sandbox</code> from <code>openai_agents.codex</code>. In all three cases, Python function tools run on your worker with your application's permissions. Your approval handler also runs on the worker. If your application starts a stdio MCP server, choosing a command sandbox does not move that server into the sandbox.</p>
-<p>With <code>LocalEnvironment</code>, Codex uses a workspace-write permission profile that limits ordinary writes to the selected workspace and permitted temporary paths. Commands can generally read paths outside the workspace. Commands inherit a limited set of core environment variables rather than the worker's full environment.</p>
-<p>A linked Git worktree can need writes to Git metadata outside the workspace. Use a disposable repository copy or an executor configured for the required paths. Your application must enforce permissions inside Python functions and choose any additional host isolation it needs. The workspace setting alone does not guarantee containment of the worker.</p>
-<h3 id="configure-concurrent-sessions">Configure concurrent sessions</h3>
-<p>The SDK creates a separate temporary Codex home for each open session. You do not need to change <code>CODEX_HOME</code> for each session. The embedded runtime ignores the inherited Codex home and project configuration files. Configure agents through SDK arguments, and use <a href="#what-survives-the-turn">session storage</a> to retain conversation history after a session closes.</p>
-<p><code>OPENAI_API_KEY</code> and <code>OPENAI_BASE_URL</code> are process-wide environment variables. Set them before opening sessions, and leave them unchanged while sessions are running. For simultaneous sessions that need different credentials or endpoints, use separate worker processes.</p>
-<h3 id="investigate-a-failing-test">Investigate a failing test</h3>
-<p>Make a disposable copy of your repository at <code>./repo-copy</code>. Prepare the test dependencies in that copy. Set <code>OPENAI_API_KEY</code> and <code>OPENAI_MODEL</code> as in the <a href="../quickstart/#4-run-the-tutor">quickstart</a>, then save this script as <code>investigate.py</code> outside the copy. The agent can change files in <code>./repo-copy</code> and make billable model requests.</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
-</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
-</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents.codex</span><span class="w"> </span><span class="kn">import</span> <span class="n">LocalEnvironment</span>
-</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>
-</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>
-</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
-</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>    <span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">[</span><span class="s2">&quot;OPENAI_MODEL&quot;</span><span class="p">])</span>
-</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">agent</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
-</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>        <span class="s2">&quot;Investigate the failing test, fix the cause, and rerun the test.&quot;</span><span class="p">,</span>
-</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>        <span class="n">environment</span><span class="o">=</span><span class="n">LocalEnvironment</span><span class="p">(</span><span class="n">workspace_directory</span><span class="o">=</span><span class="s2">&quot;./repo-copy&quot;</span><span class="p">),</span>
-</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>    <span class="p">)</span>
-</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">output_text</span><span class="p">)</span>
-</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>
-</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>
-</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
-</span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
-</span></code></pre></div>
-<p>Run <code>python investigate.py</code> from the directory containing <code>repo-copy</code>. Codex can give the test output to the model, apply a requested edit, and rerun the test. Inspect the resulting diff and test output before using the changes.</p>
-<p>Set <code>approval_handler</code> if your application needs to review commands or patches that Codex asks to approve. If you omit <code>approval_policy</code>, Codex uses <code>on-request</code> when you provide an <code>approval_handler</code> or set <code>guardian=True</code>. Otherwise, it uses <code>never</code>. For native commands and patches, <code>never</code> means Codex does not request approval. The <code>never</code> policy does not by itself determine whether a command is allowed or blocked.</p>
+<p>Run <code>python investigate.py</code>. Inspect the changes and test output before using the fix. A linked Git worktree can require writes to metadata outside the workspace, so use a disposable repository copy for this example.</p>
+<p>For commands and patches, <code>approval_policy</code> defaults to <code>on-request</code> with an <code>approval_handler</code> or <code>guardian=True</code>. Otherwise, it defaults to <code>never</code>. With <code>never</code>, Codex skips approval requests and can still run commands allowed by the execution environment. <a href="../tools/#approve-or-deny-a-call">Python tools</a> marked <code>needs_approval=True</code> require a separate handler decision.</p>
+<p><a id="configure-concurrent-sessions"></a></p>
+<h3 id="configure-workers-and-sessions">Configure workers and sessions</h3>
+<p>Sessions in a worker share a Tokio async runtime, with separate history and callbacks per session. Each open session gets a temporary Codex home. The embedded runtime ignores inherited <code>CODEX_HOME</code> and project configuration files, so configure agents through SDK arguments.</p>
+<p>Set <code>OPENAI_API_KEY</code> and any <code>OPENAI_BASE_URL</code> override before opening sessions. Keep these process-wide values unchanged while sessions run. Use separate workers for different credentials or endpoints. Start forked workers before opening Codex sessions, or use Python's <code>spawn</code> multiprocessing context.</p>
 <h2 id="what-survives-the-turn">What survives the turn</h2>
-<p>By default, the SDK keeps Codex session history in memory and doesn't retain it after your Python process exits.</p>
-<p>Use <code>agent.run()</code> for one completed turn or <code>agent.stream()</code> for live events. For follow-up turns, keep <code>async with agent.session() as session</code> open and use <code>session.run()</code> or <code>session.stream()</code>. Codex manages the context across turns.</p>
-<p>To continue after closing the session or moving to another worker, use a <a href="../ref/codex/store/">session store</a> such as <code>SQLiteSessionStorage</code>, or save <code>result.state</code> and reopen with <code>agent.session(state=..., environment=...)</code>. During a running turn, <code>session.snapshot()</code> returns the previous checkpoint. Call <code>await session.interrupt()</code> to stop the turn and wait for its checkpoint before resuming.</p>
-<p>A checkpoint includes conversation history, including the histories of open child agents. It doesn't copy workspace files. Keep checkpoints private. When resuming by ID with <code>agent.session(storage=..., session_id=..., environment=...)</code>, supply the current agent's tools, approval policy, and execution environment. See the <a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#run-and-resume-a-conversation">two-turn SQLite example</a>.</p>
-<p>If your server forks workers, start them before opening Codex sessions or use Python's <code>spawn</code> multiprocessing context. The native runtime shares the worker's lifetime.</p>
+<p>Use a <a href="../sessions/">session</a> for follow-up turns. History stays in memory by default. Save <code>result.state</code> for a checkpoint, or use session storage to resume by ID.</p>
+<p>A checkpoint includes the conversation and the histories of open child agents. It doesn't copy workspace files. Keep checkpoints private. Supply the current agent's tools, approval policy, and environment when resuming by ID.</p>
+<p>During a turn, <code>session.snapshot()</code> returns the previous checkpoint. To stop an active turn, call <code>await session.interrupt()</code>, then await the running task. An interrupted turn raises <code>RunError</code> with code <code>turn_aborted</code>.</p>
+<p>With <code>storage=</code>, reopen the session by ID and call <code>session.snapshot()</code> before sending another prompt. After a worker crash, the snapshot may be missing the latest actions. Check whether a tool has already changed an external system before retrying it.</p>
+<p>Try <a href="../sessions/#reopen-a-session-with-sqlite">reopening a session with SQLite</a> and see <a href="../sessions/#choose-how-to-continue-later">how each storage option handles interruptions</a>.</p>
+<h2 id="when-a-turn-fails">When a turn fails</h2>
+<p>For the quickstart, check that the script can read <code>OPENAI_MODEL</code> and <code>OPENAI_API_KEY</code> and that your project can use the model. If you set <code>OPENAI_BASE_URL</code>, check the endpoint. The offline installation check doesn't test any of these settings.</p>
+<p><code>ToolError</code> is a kind of <code>RunError</code>, and both are <code>EngineError</code> subclasses. Catch the most specific error first. In the <a href="../tools/#add-an-order-lookup">order lookup example</a>, replace the final two lines of <code>orders.py</code> with this block.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents.codex</span><span class="w"> </span><span class="kn">import</span> <span class="n">EngineError</span><span class="p">,</span> <span class="n">RunError</span><span class="p">,</span> <span class="n">ToolError</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="k">try</span><span class="p">:</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    <span class="n">result</span> <span class="o">=</span> <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="s2">&quot;When will order A12 arrive?&quot;</span><span class="p">))</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="k">except</span> <span class="n">ToolError</span><span class="p">:</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="k">raise</span> <span class="ne">SystemExit</span><span class="p">(</span><span class="s2">&quot;Tool failed. Check if the action completed.&quot;</span><span class="p">)</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="k">except</span> <span class="n">RunError</span><span class="p">:</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>    <span class="k">raise</span> <span class="ne">SystemExit</span><span class="p">(</span><span class="s2">&quot;Turn failed. Check setup and prior actions.&quot;</span><span class="p">)</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="k">except</span> <span class="n">EngineError</span><span class="p">:</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>    <span class="k">raise</span> <span class="ne">SystemExit</span><span class="p">(</span><span class="s2">&quot;Check the runtime and session setup.&quot;</span><span class="p">)</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">output_text</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>    <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;The turn ended without a final answer.&quot;</span><span class="p">)</span>
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="k">else</span><span class="p">:</span>
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">output_text</span><span class="p">)</span>
+</span></code></pre></div>
+<p>A tool can finish its work and then fail to return a result. Check your application's records before repeating a call. Keep exception messages and tracebacks out of user-facing output because they can include private tool data.</p>
+<p>For sessions and streams, put the <code>async with</code> block inside <code>try</code>. Errors can occur when opening the session, reading events, or waiting for the final result.</p>
 <h2 id="zero-data-retention">Zero Data Retention</h2>
-<p>If your application requires <strong>Zero Data Retention (ZDR)</strong>, you can use the Agents SDK in two ways.</p>
-<ul>
-<li><strong>Run the Agents SDK on your own infrastructure.</strong> For the Codex runtime, set <code>OPENAI_BASE_URL</code> to the base URL of a Responses-compatible endpoint you host. Set <code>OPENAI_API_KEY</code> to a key for that endpoint. Configure the endpoint to discard prompts and outputs after processing.</li>
-<li><strong>Use the Agents SDK with a <a href="https://developers.openai.com/api/docs/guides/your-data">ZDR-eligible OpenAI endpoint</a>, such as the Responses API.</strong> With OpenAI's approval, enable ZDR for your organization or project and use eligible features.</li>
-</ul>
-<p>By default, the SDK sends prompts and tool results to OpenAI's Responses API, even when you host the agent loop yourself. The same ZDR requirements apply to those requests.</p>
-<p>In either case, check what your tools and application save, including checkpoints, logs, and traces.</p>
-<p>For Classic runs, set <code>OPENAI_AGENTS_DISABLE_TRACING=1</code> before application startup and keep <a href="https://openai.github.io/openai-agents-python/tracing/">Python tracing</a> disabled in your code. Configure Codex telemetry separately, including any OpenTelemetry exporters in your application.</p>
+<p>By default, the SDK sends prompts and tool results to OpenAI's Responses API. To use Zero Data Retention (ZDR), obtain OpenAI's approval, enable ZDR for your organization or project, and use <a href="https://developers.openai.com/api/docs/guides/your-data">eligible endpoints and features</a>.</p>
+<p>If you host your own Responses-compatible endpoint, set <code>OPENAI_BASE_URL</code> and <code>OPENAI_API_KEY</code> for that endpoint before opening sessions. Configure retention on your server.</p>
+<p>Review application retention separately, including tool data, checkpoints, logs, and traces. For Classic, set <code>OPENAI_AGENTS_DISABLE_TRACING=1</code> before startup and keep <a href="../../tracing/">Python tracing</a> disabled in code. Configure Codex telemetry and application OpenTelemetry exporters separately.</p>
 
 
 
@@ -1325,6 +2121,7 @@
 
 
                 
+
               </article>
             </div>
           
@@ -1335,6 +2132,46 @@
       </main>
       
         <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../results/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Structured output">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Structured output
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../migration/" class="md-footer__link md-footer__link--next" aria-label="Next: Migrate from v0">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Migrate from v0
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
   
   <div class="md-footer-meta md-typeset">
     <div class="md-footer-meta__inner md-grid">
@@ -1356,7 +2193,7 @@
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["content.code.copy", "content.code.select", "navigation.path", "navigation.sections", "content.code.annotate"], "search": "../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["content.code.copy", "content.code.select", "content.code.annotate", "navigation.path", "navigation.sections", "navigation.footer", "toc.follow", "search.highlight"], "search": "../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
       <script src="../assets/javascripts/bundle.d7400e89.min.js"></script>
