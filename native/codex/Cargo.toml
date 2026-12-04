@@ -22,6 +22,7 @@ codex-utils-rustls-provider = { git = "https://github.com/openai/codex", tag = "
 anyhow = "1"
 codex-agent-graph-store = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-app-server-protocol = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
+codex-code-mode-protocol = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-core = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-core-api = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-exec-server = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
@@ -42,6 +43,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
+tokio-util = "0.7"
 
 # Cargo only applies patches from the root workspace. Match the codex-core
 # dependencies in codex-rs/Cargo.toml at the tag above.

@@ -42,6 +42,7 @@ from openai_agents.codex.tool import (
     FunctionTool,
     WebSearchTool,
     _InvalidToolArguments,
+    _MCPResultTool,
     _with_numeric_tuple_items,
 )
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
@@ -634,6 +635,9 @@ def _prepare_session(
         "web_search": web_search,
         "state": state,
     }
+    mcp_results = [f.name for f in functions.values() if isinstance(f, _MCPResultTool)]
+    if mcp_results:
+        params["mcp_result_tools"] = mcp_results
     if isinstance(environment, LocalEnvironment):
         params["workspace"] = str(Path(environment.workspace_directory).resolve())
     elif isinstance(environment, Sandbox):

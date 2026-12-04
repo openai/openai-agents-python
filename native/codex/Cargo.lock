@@ -8048,6 +8048,7 @@ dependencies = [
  "codex-agent-graph-store",
  "codex-app-server-protocol",
  "codex-async-utils",
+ "codex-code-mode-protocol",
  "codex-core",
  "codex-core-api",
  "codex-exec-server",
@@ -8072,6 +8073,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml_edit 0.23.10+spec-1.0.0",
 ]
 

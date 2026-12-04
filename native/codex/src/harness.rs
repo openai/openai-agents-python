@@ -1,5 +1,7 @@
+mod mcp_results;
 pub(crate) mod step;
 
+use std::collections::HashSet;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -61,6 +63,8 @@ struct OpenParams {
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
     dynamic_tools: Vec<DynamicToolSpec>,
+    #[serde(default)]
+    mcp_result_tools: HashSet<String>,
     web_search: bool,
     hooks: HookEventsToml,
     approval_policy: AskForApproval,
@@ -462,6 +466,7 @@ async fn open_inner(
         graph.clone(),
         environments,
         refusals.clone(),
+        params.mcp_result_tools,
         step.as_ref(),
     )
     .await?;
@@ -608,6 +613,7 @@ async fn thread_manager(
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
     refusals: Arc<RefusalIds>,
+    mcp_result_tools: HashSet<String>,
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
     let key = std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?;
@@ -684,7 +690,7 @@ async fn thread_manager(
             None,
             None,
         )
-        .with_code_mode_session_provider(Arc::new(provider))
+        .with_code_mode_session_provider(mcp_results::provider(provider, mcp_result_tools))
     }))
 }
 
