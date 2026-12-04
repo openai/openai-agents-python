@@ -1,6 +1,6 @@
 # Install v1 and run a Codex session
 
-The [alpha.3 wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3) includes the Codex engine. pip installs the matching helper binaries. Features marked **development branch** require a [source build](#build-from-source) of `v1-alpha`.
+The [OpenAI Agents SDK GitHub release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.4) provides platform wheels with the Codex engine. pip installs the matching helper binaries.
 
 - [Install v1](#install-v1) and [run a first turn](#run-your-first-turn).
 - [Save conversations](#run-and-resume-a-conversation) and [choose an executor](#choose-where-to-run-commands).
@@ -25,11 +25,11 @@ v1 replaces v0 in the active Python environment. [Create and activate a separate
 
 ### Install from a GitHub Release
 
-Run [your platform's install command](../../docs/v1/quickstart.md#2-install-v1) in the new environment. It downloads the [alpha.3 wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3) and checks its SHA-256 hash. Then [check the installation](#check-the-installation).
+Run [your platform's install command](../../docs/v1/quickstart.md#2-install-v1) in the new environment. It downloads the release wheel and checks its SHA-256 hash. Then [check the installation](#check-the-installation).
 
 ### Install optional dependencies
 
-To add extras to alpha.3, copy the wheel URL from [your platform's command](../../docs/v1/quickstart.md#2-install-v1). Include the full `#sha256=` digest and omit the quotation marks. Replace `WHEEL_URL` in the command below and choose the extras you need.
+To add extras, copy the wheel URL from [your platform's command](../../docs/v1/quickstart.md#2-install-v1). Include the full `#sha256=` digest and omit the quotation marks. Replace `WHEEL_URL` in the command below and choose the extras you need.
 
 ```sh
 python -m pip install "openai-agents[voice,litellm] @ WHEEL_URL"
@@ -50,7 +50,7 @@ These Modal releases expose different sandbox APIs. Use separate virtual environ
 python -I -m openai_agents.codex
 ```
 
-The command loads the native extension and prints the linked Codex version. It needs no API key and makes no model request.
+The command loads the native extension and prints `0.172.0`, the linked Codex version. It needs no API key and makes no model request. The SDK package version is `1.0.0a4`.
 
 ## Run your first turn
 
@@ -75,6 +75,8 @@ asyncio.run(main())
 ```
 
 Expect the name of a neighborhood, such as Alfama. Use [`agent.stream()`](../../docs/v1/streaming.md) for live events or `agent.session()` for follow-up turns.
+
+Custom `instructions` replace the default Codex prompt. Omit `instructions` or set it to `None` to keep the default. To preserve the append behavior from alpha.3, set `instructions_mode="codex"`.
 
 ## Run and resume a conversation
 
@@ -104,7 +106,7 @@ async def main():
 asyncio.run(main())
 ```
 
-SQLite holds an exclusive lock per ID throughout each turn. On the **development branch**, a worker can reclaim unused lock files left by another worker that exited unexpectedly. Upgrade all workers sharing the database together.
+SQLite holds an exclusive lock per ID throughout each turn. A worker can reclaim unused lock files left by another worker that exited unexpectedly. Upgrade all workers sharing the database together.
 
 Treat snapshots as trusted application data. They include conversation history and can include instructions and a local workspace path. For multiple hosts, use a shared `SessionStorage` implementation with an exclusive lock per ID.
 
@@ -224,8 +226,8 @@ If a commit fails, inspect the stored state and any tool effects before retrying
 
 ## Hooks, approvals, and child agents
 
-- **Alpha.3** supports [command hooks](#run-command-hooks-on-the-executor), [Python tool approvals](../../docs/v1/tools.md#approve-or-deny-a-call), and [native approvals](#review-native-requests). You can also [observe commands](#observe-streamed-items) and [configure child agents](#configure-child-agents).
-- **Development builds** add [tool transforms](#transform-tool-calls-on-the-development-branch), [output validation](#validate-final-text-after-the-turn), and [specialist agents as tools](../../examples/codex/README.md#trace-a-reviewed-result-offline).
+- Configure [command hooks](#run-command-hooks-on-the-executor), [Python tool approvals](../../docs/v1/tools.md#approve-or-deny-a-call), and [native approvals](#review-native-requests).
+- Use [tool transforms](#transform-tool-calls), [output validation](#validate-final-text-after-the-turn), and [specialist agents as tools](../../examples/codex/README.md#trace-a-reviewed-result-offline). You can also [observe commands](#observe-streamed-items) and [configure child agents](#configure-child-agents).
 
 ### Run command hooks on the executor
 
@@ -260,11 +262,13 @@ Use `PreModelRequest` and `PostModelRequest` around a model request. These hooks
 
 For Python tools, request approval with `needs_approval=True` and provide a handler that returns a boolean. The handler runs on the Python worker, even when command hooks run on a remote executor.
 
-Return `False` from `approval_handler` to deny one call and let the agent continue. A handler can be synchronous or async. In alpha.3, an exception or a non-boolean return stops the turn with `RunError(code="approval_error")`. Interrupting a session cancels pending async handlers.
+Return `False` from `approval_handler` to deny one call and let the agent continue. A handler can be synchronous or async. Without a transform or policy timeout, an exception or a non-boolean return stops the turn with `RunError(code="approval_error")`. Interrupting a session cancels pending async handlers.
 
-#### Transform tool calls on the development branch
+<a id="transform-tool-calls-on-the-development-branch"></a>
 
-`input_transform`, `output_transform`, and `policy_timeout` require a [source build](#build-from-source). With an input transform, the approval handler reviews the modified arguments. Raising an exception in the transform stops the turn with `ToolError`.
+#### Transform tool calls
+
+Use `input_transform`, `output_transform`, and `policy_timeout` to control Python tool calls. With an input transform, the approval handler reviews the modified arguments. Raising an exception in the transform stops the turn with `ToolError`.
 
 In this example, the handler approves `" public "` after normalization and rejects `"internal"` before `read_report` runs.
 
@@ -312,7 +316,7 @@ For an unattended worker, return `False` for requests the application cannot app
 
 ### Observe streamed items
 
-Stream events report command activity. They don't grant permission to run a command. This alpha.3 example prints IDs, status, and exit codes. It omits the command and its output.
+Stream events report command activity. They don't grant permission to run a command. This example prints IDs, status, and exit codes. It omits the command and its output.
 
 After [setting your API key and model](../../docs/v1/quickstart.md#4-set-your-api-key-and-model), save this as `observe.py`. Put a disposable project with tests in `./repo-copy`. The agent can modify that directory and may be able to read outside it. Review [local workspace permissions](../../docs/v1/runtime.md#where-code-runs) before running the script.
 
@@ -351,7 +355,7 @@ Run `python observe.py` from the directory containing `repo-copy`. It makes bill
 
 ### Validate final text after the turn
 
-On the **development branch**, pass a stream or a run awaitable to `accept_output` from `openai_agents.codex.extensions.output`. It waits for the completed turn, rejects missing text or trailing commentary, and runs your async `check` function. On success, read `text` from the returned `AcceptedOutput`. Rejection leaves history and tool effects in place.
+Pass a stream or a run awaitable to `accept_output` from `openai_agents.codex.extensions.output`. It waits for the completed turn, rejects missing text or trailing commentary, and runs your async `check` function. On success, read `text` from the returned `AcceptedOutput`. Rejection leaves history and tool effects in place.
 
 Try [checking a JSON answer offline](../../docs/v1/results.md#try-json-validation-offline) or [tracing an accepted answer](../../examples/codex/README.md#trace-a-reviewed-result-offline).
 
@@ -359,13 +363,13 @@ Try [checking a JSON answer offline](../../docs/v1/results.md#try-json-validatio
 
 Set `subagents=True` on the agent to enable Codex collaboration tools. Native children share the execution environment and inherit hooks, the reviewer, and Python tools. They can call those Python tools on the worker. A handler can receive concurrent requests from multiple threads, so use `request.thread_id` to distinguish them. The parent stream omits most child events, including child text and command output, although hook and Guardian events can include child thread IDs.
 
-The parent can use `wait_agent` to collect a child's answer and send follow-ups while the session remains open. Closing the session closes the child tree. Checkpoints retain child histories. Supply current tools, hooks, and permissions again when resuming. On the **development branch**, use `Agent.as_tool()` to expose a separately configured specialist.
+The parent can use `wait_agent` to collect a child's answer and send follow-ups while the session remains open. Closing the session closes the child tree. Checkpoints retain child histories. Supply current tools, hooks, and permissions again when resuming. Use `Agent.as_tool()` to expose a separately configured specialist.
 
 ## Hosting and data retention
 
 ### Run the loop on your infrastructure
 
-You can run the Agents SDK entirely on your own infrastructure. By default, the SDK keeps Codex session history in memory and does not retain it after your Python process exits. To keep that history, [save a checkpoint or use a persistent session store](#run-and-resume-a-conversation).
+You can run the OpenAI Agents SDK entirely on your own infrastructure. By default, the SDK keeps Codex session history in memory and does not retain it after your Python process exits. To keep that history, [save a checkpoint or use a persistent session store](#run-and-resume-a-conversation).
 
 The Codex loop and Python function tools run in your Python worker. The tools use your application's permissions. A workspace or sandbox selects where shell commands and file operations run.
 
@@ -373,10 +377,10 @@ With the hosted [Agents API](https://developers.openai.com/api/docs/guides/agent
 
 ### Zero Data Retention
 
-If your application requires **Zero Data Retention (ZDR)**, you can use the Agents SDK in two ways.
+If your application requires **Zero Data Retention (ZDR)**, you can use the OpenAI Agents SDK in two ways.
 
-- **Run the Agents SDK on your own infrastructure.** For the Codex runtime, set `OPENAI_BASE_URL` to the base URL of a Responses-compatible endpoint you host. Set `OPENAI_API_KEY` to a key for that endpoint. Configure the endpoint to discard prompts and outputs after processing.
-- **Use the Agents SDK with a [ZDR-eligible OpenAI endpoint](https://developers.openai.com/api/docs/guides/your-data), such as the Responses API.** With OpenAI's approval, enable ZDR for your organization or project and use eligible features.
+- **Run the SDK on your own infrastructure.** For the Codex runtime, set `OPENAI_BASE_URL` to the base URL of a Responses-compatible endpoint you host. Set `OPENAI_API_KEY` to a key for that endpoint. Configure the endpoint to discard prompts and outputs after processing.
+- **Use the SDK with a [ZDR-eligible OpenAI endpoint](https://developers.openai.com/api/docs/guides/your-data), such as the Responses API.** With OpenAI's approval, enable ZDR for your organization or project and use eligible features.
 
 By default, the SDK sends prompts and tool results to OpenAI's Responses API, even when you host the agent loop yourself. The same ZDR requirements apply to those requests.
 
@@ -402,16 +406,8 @@ python -m pip install .
 python -I -m openai_agents.codex
 ```
 
-The development build and alpha.3 can report the same SDK and Codex versions. Before running the offline examples, check that you can import their test helper.
-
-```sh
-python -I -c "from openai_agents.codex.testing import mock_responses"
-```
-
-If the import succeeds, the command exits without output. Alpha.3 raises `ModuleNotFoundError`. To run the examples, activate the environment where you installed `v1-alpha`.
-
 ## Test without an API key
 
 Use a checkout that matches the installed SDK. From the repository root, run `python -m pip install pytest` and `python -I -m pytest native/codex/tests`. These tests use a local model server. The PostgreSQL tests also require `psycopg[binary]>=3.2,<4` and local PostgreSQL server tools.
 
-For smaller examples on the development branch, [trace a run or reconnect to a live session offline](../../examples/codex/README.md#application-workflows).
+For smaller examples, [trace a run or reconnect to a live session offline](../../examples/codex/README.md#application-workflows).

@@ -73,6 +73,6 @@ Run `python approve.py`. To try a denial, change A12 to B34 in the question and 
 
 Approval decides whether a proposed tool call may run. In a real application, separately check the authenticated user's access to the order before reading protected data. Python tools run with the worker's permissions, even when native commands use a sandbox.
 
-See [`ApprovalRequest`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/approvals/#openai_agents.codex.approvals.ApprovalRequest) for the fields your handler can inspect. The [`function_tool` reference](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/tool/#openai_agents.codex.tool.function_tool) also shows options from the development branch. Alpha.3 doesn't accept `input_transform`, `output_transform`, `policy_timeout`, or `defer_loading`.
+See [`ApprovalRequest`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/approvals/#openai_agents.codex.approvals.ApprovalRequest) for the fields your handler can inspect. The [`function_tool` reference](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/tool/#openai_agents.codex.tool.function_tool) describes additional options, including `input_transform`, `output_transform`, `policy_timeout`, and `defer_loading`.
 
 Next, [keep a session open](sessions.md) so a follow-up question can use the previous answer.

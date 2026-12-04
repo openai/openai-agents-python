@@ -1,15 +1,15 @@
 # Codex examples
 
-Try a sandbox workflow with the [alpha.3 wheel](../../docs/v1/quickstart.md), or [trace a run offline](#application-workflows) with a development build.
+Install the OpenAI Agents SDK from the [GitHub release wheel](../../docs/v1/quickstart.md), then try a sandbox workflow or [trace a run offline](#application-workflows).
 
 ## Get the examples
 
-The scripts in `examples/codex/` come from the `v1-alpha` branch. The release tag and wheel don't include this directory.
+The release tag includes the scripts in `examples/codex/`. The wheel does not include this directory.
 
-Keep the quickstart's virtual environment active. Clone `v1-alpha` and enter the repository root.
+Keep the quickstart's virtual environment active. Clone the release tag and enter the repository root.
 
 ```sh
-git clone --depth 1 --branch v1-alpha https://github.com/openai/openai-agents-python.git
+git clone --depth 1 --branch v1.0.0-alpha.4 https://github.com/openai/openai-agents-python.git
 cd openai-agents-python
 ```
 
@@ -21,11 +21,11 @@ To check the import, run [`check_install.py`](check_install.py). It prints the l
 python examples/codex/check_install.py
 ```
 
-To also check the native runtime, run `python -I -m openai_agents.codex`. Expect `0.172.0` with alpha.3. Neither check needs an API key.
+To also check the native runtime, run `python -I -m openai_agents.codex`. Expect `0.172.0`. Neither check needs an API key.
 
 ## Run a sandbox example
 
-These four scripts work with the alpha.3 wheel. Set `OPENAI_API_KEY` and `OPENAI_MODEL` as in the [quickstart](../../docs/v1/quickstart.md#4-set-your-api-key-and-model). Each script makes billable model requests and checks its result.
+Set `OPENAI_API_KEY` and `OPENAI_MODEL` as in the [quickstart](../../docs/v1/quickstart.md#4-set-your-api-key-and-model). Each script makes billable model requests and checks its result.
 
 The local, direct, and resume examples use the Codex CLI that pip installs with the wheel. On Linux they also need user namespaces. The shipping examples need `python3` inside the sandbox.
 
@@ -61,7 +61,7 @@ python examples/codex/resume_after_shutdown.py
 
 ## Application workflows
 
-The two offline scripts below use APIs added after alpha.3. [Build `v1-alpha` from source](../../native/codex/README.md#build-from-source) in a fresh environment. If you already have the checkout, start at the installation step.
+The two offline scripts work with the release wheel and the matching example checkout.
 
 Run each script in a separate process without an API key. Both use `mock_responses`, which changes process-wide settings and serves scripted model responses locally. Don't run it alongside live sessions.
 

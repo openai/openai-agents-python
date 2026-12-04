@@ -1,6 +1,6 @@
 # Control tool access and handle failures
 
-The Agent2Agent, MCP, and HTTP status examples require a [development build](../../native/codex/README.md#build-from-source). The project guidance also applies to alpha.3.
+Install the OpenAI Agents SDK from the [GitHub release wheel](../../native/codex/README.md#install-v1) before using these examples.
 
 - [Send a request to an approved agent](#dispatch-to-an-approved-a2a-agent).
 - [Expose a single MCP tool](#expose-selected-mcp-tools) on the worker or a [sandbox executor](#run-the-stdio-server-on-a-sandbox-executor).
@@ -125,13 +125,11 @@ Call `await lookup_in_sandbox(sandbox, model, entitled)`. The server starts in t
 
 If the agent already uses a trusted workspace, put reviewed guidance in `AGENTS.md`. Codex reads the file when it opens the workspace. Passing the same text through `Agent.instructions` would duplicate it.
 
-If the agent only needs instructions, pass trusted text to `Agent(model=model, instructions=trusted_text)` and use `await agent.run(prompt, environment=None)`. A workspace also grants access to built-in shell and file tools. Python tools can run in either setup.
+If the agent only needs instructions, pass trusted text to `Agent(model=model, instructions=trusted_text)` and use `await agent.run(prompt, environment=None)`. Custom instructions replace the default Codex prompt. Add `instructions_mode="codex"` to append the text to that prompt. A workspace also grants access to built-in shell and file tools. Python tools can run in either setup.
 
-The development branch deprecates `load_project_instructions`. If you read custom files, enforce your application's file permissions and size limits before passing the text to the agent.
+`load_project_instructions` is deprecated. If you read custom files, enforce your application's file permissions and size limits before passing the text to the agent.
 
 ## Handle structured gateway status
-
-This example requires a development build. In alpha.3, neither `RunRetrying` nor `RunError` exposes `http_status_code`.
 
 Use `http_status_code` to classify retries and failures without parsing error messages. The status can be `None`.
 

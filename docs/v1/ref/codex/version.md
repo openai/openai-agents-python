@@ -2,7 +2,7 @@
 released: true
 ---
 
-Import the SDK version with `from openai_agents import __version__`. The alpha.3 wheel and a newer source build can both report `1.0.0a3`. Check whether you can import the feature you need. The [offline installation check](../../quickstart.md#3-check-the-installation) prints the Codex runtime version.
+Import the OpenAI Agents SDK version with `from openai_agents import __version__`. The package version is `1.0.0a4`, and the embedded Codex version is `0.172.0`. The [offline installation check](../../quickstart.md#3-check-the-installation) prints the Codex version.
 
 ::: openai_agents.codex.version
     options:

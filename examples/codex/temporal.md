@@ -4,21 +4,18 @@ With Temporal 1.28.0, change one worker import to run Codex and Classic workflow
 
 ## Pin the alpha
 
-Use a fresh environment. You need a commit that contains both `openai_agents.experimental.model_steps` and `openai_agents.experimental.temporal`. The published `1.0.0a3` release lacks these modules. A source build can have the same version number. Check the [build prerequisites](../../native/codex/README.md#build-from-source) first.
-
-In your application, set `SDK_SHA` to the full 40-character commit ID under **Try this revision** in [the adapter PR](https://github.com/openai/openai-agents-python/pull/6402). After merge, you can use a tested commit from `v1-alpha` that contains both modules. Run these commands from the directory containing your application's `pyproject.toml`.
+Use a fresh environment. Copy your platform's wheel URL, including its `#sha256=` digest, from the [OpenAI Agents SDK installation instructions](../../docs/v1/quickstart.md#2-install-v1). Set `WHEEL_URL` to that URL. Run these commands from the directory containing your application's `pyproject.toml`.
 
 ```sh
-: "${SDK_SHA:?Set SDK_SHA to the full SDK commit ID}"
-uv add --raw "openai-agents @ git+https://github.com/openai/openai-agents-python.git@$SDK_SHA" \
+uv add --raw "openai-agents @ ${WHEEL_URL:?Set WHEEL_URL to your release wheel URL}" \
   'temporalio[openai-agents,opentelemetry]==1.28.0'
 uv pip check
 uv run --locked python -I -c 'from openai_agents.experimental.temporal import OpenAIAgentsPlugin'
 ```
 
-`--raw` replaces an existing `openai-agents==0.22.2` pin with the Git URL. Remove any other constraints on v0. Temporal 1.28.0 imports OpenTelemetry even when tracing is off, so include its `opentelemetry` extra. Omit the SDK's `openai-agents[temporal]` extra, which pins Temporal 1.34.0.
+`--raw` records the wheel URL in your project. Remove any other constraints on v0. The experimental adapter requires `temporalio[openai-agents,opentelemetry]==1.28.0`. Temporal imports OpenTelemetry even when tracing is off. Omit the SDK's `openai-agents[temporal]` extra, which pins Temporal 1.34.0.
 
-Commit `pyproject.toml` and `uv.lock`. Use `uv sync --locked` to install the same build wherever you run a worker or replay its history.
+Commit `pyproject.toml` and `uv.lock`. The pinned wheel is platform-specific. Use `uv sync --locked` only on workers or replay systems with a platform compatible with that wheel.
 
 ## Change the worker import
 
@@ -31,15 +28,15 @@ Import the adapter **before** any workflow module or other import of Temporal's 
 
 Temporal 1.28.0 imports the v0 `agents` namespace. Importing the adapter makes that name refer to v1 Classic for the life of the process. The adapter rejects a separate `agents` installation. A version pin alone cannot provide these imports or record Codex calls.
 
-To select **Codex** in a workflow, import `Agent` from `openai_agents` and call `await agent.run(prompt)`. Existing imports from `agents` still select **Classic**. Keep importing `activity_as_tool` from `temporalio.contrib.openai_agents.workflow`. Build each Codex agent with the activity tools it may call. You can create multiple agents inside a workflow. The deprecated Codex `Runner.run(agent, prompt)` delegates to `agent.run` and gets the same per-call replay.
+To select **Codex** in a workflow, import `Agent` from `openai_agents` and call `await agent.run(prompt)`. Use `openai_agents.classic` for Classic code. Temporal's existing imports from `agents` resolve to Classic after you import the adapter. Keep importing `activity_as_tool` from `temporalio.contrib.openai_agents.workflow`. Build each Codex agent with the activity tools it may call. You can create multiple agents inside a workflow.
 
 ## Upgrading from an earlier alpha
 
-For new workflows, check how you set the prompt. If you previously used `instructions` to **append** text, add `instructions_mode="codex"`. The bundled prompt now uses a generic agent identity, so the wording can still change.
+For new workflows, check how you set the prompt. Custom instructions now replace the bundled prompt by default. To keep the append behavior from alpha.3, add `instructions_mode="codex"`. The bundled prompt uses a generic agent identity, so its wording can still change.
 
 | Intended behavior | Codex agent arguments |
 | --- | --- |
-| Use the bundled prompt | Omit `instructions` |
+| Use the bundled prompt | Omit `instructions` or set `instructions=None` |
 | Replace the bundled prompt (formerly `base_instructions`) | `instructions="Use metric units."` |
 | Append to the bundled prompt | `instructions="Use metric units.", instructions_mode="codex"` |
 | Clear the base prompt | `instructions=""` |
@@ -67,7 +64,7 @@ async def continue_conversation(agent, snapshot_json, prompt):
 
 ## Verify replay without an API key
 
-Put the [Temporal CLI](https://github.com/temporalio/cli/releases/tag/v1.6.2) on your `PATH`. From your application directory, run [temporal_replay.py](temporal_replay.py) from an SDK checkout at the pinned commit.
+Put the [Temporal CLI](https://github.com/temporalio/cli/releases/tag/v1.6.2) on your `PATH`. Get the [matching example checkout](README.md#get-the-examples). From your application directory, run [temporal_replay.py](temporal_replay.py) from that checkout.
 
 ```sh
 OPENAI_AGENTS_DISABLE_TRACING=1 uv run --locked python -I \
