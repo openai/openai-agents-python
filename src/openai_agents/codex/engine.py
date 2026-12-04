@@ -34,6 +34,7 @@ from openai_agents.codex.events import (
 )
 from openai_agents.codex.hooks import _hook_config
 from openai_agents.codex.items import RunItem
+from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.store import ConversationStore, _lock_conversation
@@ -323,6 +324,7 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
+        provider: ModelProvider | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         text = _turn_input(input, text)
@@ -336,6 +338,7 @@ class Engine:
                 state=state,
                 store=store,
                 conversation_id=conversation_id,
+                provider=provider,
             )
         )
 
@@ -352,6 +355,7 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
+        provider: ModelProvider | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Deprecated. Use `agent.stream(prompt)` and see `Agent.stream` for keyword migrations.
 
@@ -365,7 +369,9 @@ class Engine:
         try:
             async with _lock_conversation(store, conversation_id, state) as conversation:
                 target = _resolve_environment(environment, workspace, sandbox)
-                callbacks, _ = await self._open_session(agent, target, conversation.state)
+                callbacks, _ = await self._open_session(
+                    agent, target, conversation.state, provider=_provider(provider)
+                )
                 async with aclosing(self._stream_turn(text, callbacks)) as events:
                     while True:
                         event = await _next_turn_event(events)
@@ -394,11 +400,14 @@ class Engine:
         state: ConversationState | None,
         *,
         save_settings: bool = False,
+        provider: ModelProvider | None = None,
     ) -> tuple[_Callbacks, ConversationState | None]:
         # Keep omission distinct from explicit None until resume checks have run.
         if environment is ...:
             environment = None
         params, functions = _prepare_session(agent, environment, state)
+        if provider is not None:
+            params["provider"] = {"base_url": provider.base_url, "api_key": provider.api_key}
         self._settings = None
         if state is not None:
             if "_step_context" in state:
@@ -407,21 +416,27 @@ class Engine:
                 state = ConversationState(await expand_context(self, params))
                 params["state"] = state
             saved = state.get("sdk_settings")
-            protected = isinstance(saved, dict) and saved.get("version") == 2
-            if protected or state.get("version") == 2:
+            saved_version = saved.get("version") if isinstance(saved, dict) else None
+            protected = saved_version in (2, 3)
+            if protected or state.get("version") in (2, 3):
                 from openai_agents.codex._settings import SessionSettings
 
-                if not protected or state.get("version") != 2:
+                if not protected or state.get("version") != saved_version:
                     raise RunError("Invalid policy snapshot", code="invalid_state")
                 settings = SessionSettings.read(saved)
-                if not settings.tool_policies:
+                if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
+                if settings.version == 3 and provider is None:
+                    raise RunError(
+                        "Supply provider= to resume this session", code="session_bindings_required"
+                    )
                 settings.bind(agent)
-                # Only a policy-aware reader may unwrap this snapshot for the
+                # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
                 params["state"] = {**state, "version": 1}
         if (
             save_settings
+            or provider is not None
             or (state is not None and "sdk_settings" in state)
             or any(
                 t.input_transform is not None
@@ -432,7 +447,9 @@ class Engine:
         ):
             from openai_agents.codex._settings import settings_for
 
-            self._settings = settings_for(agent, environment)
+            self._settings = settings_for(
+                agent, environment, provider_required=provider is not None
+            )
         callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
         snapshot: dict[str, Any] = state or {}
@@ -442,10 +459,10 @@ class Engine:
     def _save_settings(self, state: dict[str, Any]) -> None:
         if self._settings is not None:
             state["sdk_settings"] = deepcopy(self._settings)
-            if self._settings["version"] == 2:
+            if self._settings["version"] in (2, 3):
                 # Older explicit-state readers skip sdk_settings. Their native
-                # version gate must reject a snapshot that requires policies.
-                state["version"] = 2
+                # version gate must reject snapshots that require live bindings.
+                state["version"] = self._settings["version"]
 
     async def _request(self, method: str, params: dict[str, Any]) -> Any:
         try:

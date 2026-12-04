@@ -14,6 +14,7 @@ from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook
+from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.session import Session
@@ -132,6 +133,7 @@ class Agent:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
+        provider: ModelProvider | None = None,
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
 
@@ -146,6 +148,7 @@ class Agent:
             state=state,
             storage=storage,
             session_id=session_id,
+            provider=provider,
         )
 
     async def run(
@@ -161,6 +164,7 @@ class Agent:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
+        provider: ModelProvider | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
@@ -175,7 +179,16 @@ class Agent:
         text = _turn_input(input, text)
         run_steps = _model_steps.get()
         if run_steps is not None:
-            options = (workspace, sandbox, state, storage, session_id, store, conversation_id)
+            options = (
+                workspace,
+                sandbox,
+                state,
+                storage,
+                session_id,
+                store,
+                conversation_id,
+                provider,
+            )
             if (environment is not ... and environment is not None) or any(
                 value is not None for value in options
             ):
@@ -193,6 +206,7 @@ class Agent:
                 state=state,
                 storage=storage,
                 session_id=session_id,
+                provider=provider,
                 store=store,
                 conversation_id=conversation_id,
             )
@@ -212,6 +226,7 @@ class Agent:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
+        provider: ModelProvider | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
@@ -237,6 +252,7 @@ class Agent:
                     state=conversation.state,
                     storage=storage,
                     session_id=session_id,
+                    provider=provider,
                 ) as session,
                 aclosing(session.stream(text)) as events,
             ):
@@ -281,6 +297,7 @@ class Runner:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
+        provider: ModelProvider | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         if not isinstance(agent, Agent):
@@ -294,6 +311,7 @@ class Runner:
             state=state,
             storage=storage,
             session_id=session_id,
+            provider=provider,
             store=store,
             conversation_id=conversation_id,
         )

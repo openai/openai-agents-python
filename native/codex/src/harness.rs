@@ -56,6 +56,7 @@ use crate::{Input, Output, state::ConversationState};
 #[derive(Deserialize)]
 struct OpenParams {
     model: String,
+    provider: Option<ModelProvider>,
     base_instructions: Option<String>,
     instructions: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
@@ -69,6 +70,12 @@ struct OpenParams {
     workspace: Option<PathBuf>,
     sandbox: Option<Sandbox>,
     state: Option<ConversationState>,
+}
+
+#[derive(Deserialize)]
+struct ModelProvider {
+    base_url: String,
+    api_key: String,
 }
 
 #[derive(Deserialize)]
@@ -326,7 +333,9 @@ async fn open_inner(
     if let Some(enabled) = params.subagents {
         overrides.push(("agents.enabled".into(), enabled.into()));
     }
-    if let Ok(base_url) = std::env::var("OPENAI_BASE_URL") {
+    if let Some(provider) = &params.provider {
+        overrides.push(("openai_base_url".into(), provider.base_url.clone().into()));
+    } else if let Ok(base_url) = std::env::var("OPENAI_BASE_URL") {
         overrides.push(("openai_base_url".into(), base_url.into()));
     }
     let mut config = ConfigBuilder::default()
@@ -350,6 +359,14 @@ async fn open_inner(
         })
         .build()
         .await?;
+    if let Some(provider) = &params.provider {
+        // A managed provider override must never receive a different endpoint's key.
+        ensure!(
+            config.model_provider_id == "openai"
+                && config.model_provider.base_url.as_ref() == Some(&provider.base_url),
+            "the configured provider does not match the requested endpoint"
+        );
+    }
     let store = Arc::new(InMemoryThreadStore::default());
     let graph = Arc::new(AgentGraph::default());
     let step_tools = step.as_ref().map(|s| s.tools);
@@ -458,6 +475,7 @@ async fn open_inner(
     let refusals = Arc::new(RefusalIds::default());
     let manager = thread_manager(
         &config,
+        params.provider,
         store.clone(),
         graph.clone(),
         environments,
@@ -604,13 +622,17 @@ fn conversation_tools(
 
 async fn thread_manager(
     config: &Config,
+    provider: Option<ModelProvider>,
     store: Arc<InMemoryThreadStore>,
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
     refusals: Arc<RefusalIds>,
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
-    let key = std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?;
+    let key = match provider {
+        Some(provider) => provider.api_key,
+        None => std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?,
+    };
     ensure!(!key.trim().is_empty(), "OPENAI_API_KEY is empty");
     let auth = AuthManager::from_api_key(
         &key,
