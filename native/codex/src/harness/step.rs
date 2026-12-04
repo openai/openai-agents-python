@@ -2,17 +2,64 @@
 use super::*;
 use codex_core_api::RecoverTurnRequest;
 use codex_extension_api::{
-    ExtensionFuture, ModelRequestContributor, ModelRequestInput, ModelRequestKind,
-    ModelResponseInterceptor,
+    ExtensionData, ExtensionFuture, ModelRequestContributor, ModelRequestInput, ModelRequestKind,
+    ModelResponseInterceptor, ResponsesApiTool, ToolCall, ToolContributor, ToolExecutor,
+    ToolExecutorFuture, ToolName, ToolSpec, parse_tool_input_schema_without_compaction,
 };
 use codex_history::RolloutItem;
 use codex_protocol::DEFAULT_FUNCTION_NAMESPACE;
 use codex_protocol::models::{FunctionCallOutputPayload, ResponseInputItem, ResponseItem};
-use codex_protocol::protocol::{CodexErrorInfo, ErrorEvent, SessionContextWindow};
+use codex_protocol::protocol::{
+    CodexErrorInfo, ErrorEvent, SessionContextWindow, TruncationPolicy,
+};
 use codex_protocol::turn_input::SuspendTurnOutcome;
 use codex_thread_store::StoredThreadHistory;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
+
+// Core's dynamic functions always advertise strict=false. A step can declare
+// a strict function through the extension API without running host code here.
+struct StrictFunction {
+    spec: ResponsesApiTool,
+    parked: Arc<Notify>,
+}
+
+impl<'call> ToolExecutor<ToolCall<'call>> for StrictFunction {
+    fn tool_name(&self) -> ToolName {
+        ToolName::plain(&self.spec.name)
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::Function(self.spec.clone())
+    }
+
+    fn supports_parallel_tool_calls(&self) -> bool {
+        true
+    }
+
+    fn handle<'a>(&'a self, _call: ToolCall<'call>) -> ToolExecutorFuture<'a>
+    where
+        'call: 'a,
+    {
+        // Suspension cancels this future. The workflow owns the actual call.
+        self.parked.notify_one();
+        Box::pin(std::future::pending())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct StrictFunctions(Vec<Arc<dyn for<'a> ToolExecutor<ToolCall<'a>>>>);
+
+impl ToolContributor for StrictFunctions {
+    fn tools(
+        &self,
+        _session: &ExtensionData,
+        _thread: &ExtensionData,
+    ) -> Vec<Arc<dyn for<'a> ToolExecutor<ToolCall<'a>>>> {
+        self.0.clone()
+    }
+}
 
 // A step owns its engine. Core can otherwise repair unknown tool calls by sampling
 // again before the host consumes the first response. Warmup is not generation.
@@ -35,6 +82,8 @@ impl ModelRequestContributor for OneGeneration {
 #[derive(Deserialize)]
 struct Request {
     agent: OpenParams,
+    #[serde(default)]
+    strict_tools: Vec<String>,
     input: Step,
     history: Option<Transcript>,
 }
@@ -50,6 +99,7 @@ pub(super) struct Transcript {
 
 pub(super) struct Options<'a> {
     pub tools: &'a [String],
+    pub strict: Arc<StrictFunctions>,
     pub direct_functions: bool,
     pub history: Option<Transcript>,
 }
@@ -74,6 +124,7 @@ enum Step {
 struct ToolOutput {
     call_id: String,
     output: String,
+    success: Option<bool>,
 }
 
 #[derive(serde::Serialize)]
@@ -90,7 +141,8 @@ pub(crate) async fn run(
     output: &Output,
 ) -> Result<Value> {
     let Request {
-        agent,
+        mut agent,
+        strict_tools,
         input,
         history,
     } = serde_json::from_value(params)?;
@@ -106,8 +158,10 @@ pub(crate) async fn run(
         "step requires a standalone conversation"
     );
     let mut names = Vec::new();
-    for tool in &agent.dynamic_tools {
-        let DynamicToolSpec::Function(function) = tool else {
+    let parked = Arc::new(Notify::new());
+    let mut strict = StrictFunctions::default();
+    for tool in std::mem::take(&mut agent.dynamic_tools) {
+        let DynamicToolSpec::Function(function) = &tool else {
             bail!("step supports only plain functions");
         };
         ensure!(
@@ -115,7 +169,26 @@ pub(crate) async fn run(
             "empty or duplicate function name"
         );
         names.push(function.name.clone());
+        if strict_tools.contains(&function.name) {
+            strict.0.push(Arc::new(StrictFunction {
+                spec: ResponsesApiTool {
+                    name: function.name.clone(),
+                    description: function.description.clone(),
+                    strict: true,
+                    parameters: parse_tool_input_schema_without_compaction(&function.input_schema)?,
+                    defer_loading: None,
+                    output_schema: None,
+                },
+                parked: parked.clone(),
+            }));
+        } else {
+            agent.dynamic_tools.push(tool);
+        }
     }
+    ensure!(
+        strict.0.len() == strict_tools.len(),
+        "unknown strict function"
+    );
     match (&input, &history) {
         (Step::Start { text }, None) if !text.trim().is_empty() => {}
         (Step::Context { .. }, Some(prefix)) if prefix.items.len() == 2 => {}
@@ -154,6 +227,7 @@ pub(crate) async fn run(
     }
     let options = Options {
         tools: &names,
+        strict: Arc::new(strict),
         direct_functions: match &input {
             Step::Context { direct_functions } => *direct_functions,
             Step::Start { .. } | Step::Resume { .. } => true,
@@ -163,7 +237,7 @@ pub(crate) async fn run(
     let session = open_inner(agent, paths, stopped, Some(options)).await?;
     let result = tokio::select! {
         _ = stopped => Err(anyhow::anyhow!("step cancelled")),
-        result = sample(&session, input, &names, output) => result,
+        result = sample(&session, input, &names, &parked, output) => result,
     };
     session.close().await?;
     result
@@ -285,6 +359,7 @@ async fn sample(
     session: &Session,
     input: Step,
     tools: &[String],
+    strict_call: &Notify,
     output: &Output,
 ) -> Result<Value> {
     let thread = &session.thread;
@@ -323,7 +398,7 @@ async fn sample(
                     ResponseInputItem::FunctionCallOutput {
                         call_id: result.call_id,
                         output: FunctionCallOutputPayload {
-                            success: Some(true),
+                            success: Some(result.success.unwrap_or(true)),
                             ..FunctionCallOutputPayload::from_text(result.output)
                         },
                     }
@@ -351,8 +426,14 @@ async fn sample(
     let mut policy_error = None;
     let mut parked = false;
     let mut completed = false;
-    loop {
-        let event = thread.next_event().await?.msg;
+    while !completed || !parked {
+        let event = tokio::select! {
+            event = thread.next_event() => event?.msg,
+            _ = strict_call.notified(), if !parked => {
+                parked = true;
+                continue;
+            }
+        };
         match event {
             EventMsg::DynamicToolCallRequest(call) => {
                 ensure!(
@@ -441,57 +522,93 @@ async fn sample(
             EventMsg::TurnAborted(_) | EventMsg::ShutdownComplete => bail!("step stopped"),
             _ => {}
         }
-        if completed && parked {
-            // The callback is parked. Suspension itself records a canceled function
-            // output, so checkpoint first and only return after the writer has stopped.
-            thread.flush_rollout().await?;
-            let mut history = thread.load_history(false).await?;
-            let Some(RolloutItem::SessionMeta(header)) = history.items.first() else {
-                bail!("missing session header");
-            };
-            let context_window = header
-                .meta
-                .context_window
-                .clone()
-                .context("missing context window")?;
-            // Only new conversation records cross the boundary. The workflow
-            // assembles the input for the next worker from completed activities.
-            let mut transcript = Vec::new();
-            let mut ready = !first;
-            for item in history.items.drain(session.restored_items..) {
-                match item {
-                    RolloutItem::EventMsg(EventMsg::TurnStarted(_)) if first => {
-                        transcript.push(item)
-                    }
-                    RolloutItem::TurnContext(_) => ready = true,
-                    RolloutItem::ResponseItem(_) if ready => transcript.push(item),
-                    RolloutItem::TokenUsageRecord(_)
-                    | RolloutItem::EventMsg(EventMsg::UserMessage(_)) => transcript.push(item),
-                    RolloutItem::Compacted(_) => {
-                        return Err(RunFailure::new(
-                            "unsupported_step",
-                            "step cannot restore compacted history",
-                        )
-                        .into());
-                    }
-                    _ => {}
-                }
+    }
+    // The callback is parked. Suspension itself records a canceled function
+    // output, so checkpoint first and only return after the writer has stopped.
+    thread.flush_rollout().await?;
+    let mut history = thread.load_history(false).await?;
+    let Some(RolloutItem::SessionMeta(header)) = history.items.first() else {
+        bail!("missing session header");
+    };
+    let context_window = header
+        .meta
+        .context_window
+        .clone()
+        .context("missing context window")?;
+    // Only new conversation records cross the boundary. The workflow
+    // assembles the input for the next worker from completed activities.
+    let mut transcript = Vec::new();
+    let mut ready = !first;
+    for item in history.items.drain(session.restored_items..) {
+        match item {
+            RolloutItem::EventMsg(EventMsg::TurnStarted(_)) if first => transcript.push(item),
+            RolloutItem::TurnContext(_) => ready = true,
+            RolloutItem::ResponseItem(_) if ready => transcript.push(item),
+            RolloutItem::TokenUsageRecord(_) | RolloutItem::EventMsg(EventMsg::UserMessage(_)) => {
+                transcript.push(item)
             }
-            let history = Transcript {
-                thread_id: history.thread_id,
-                context_window,
-                items: transcript,
-            };
-            let calls = pending_calls(&history.items, tools)?;
-            let outcome = thread.suspend_turn_and_shutdown().await?;
-            ensure!(
-                outcome
-                    == SuspendTurnOutcome::Suspended {
-                        turn_id: turn_id.clone()
-                    },
-                "suspend failed"
-            );
-            return Ok(json!({"turn_id": turn_id, "history": history, "calls": calls}));
+            RolloutItem::Compacted(_) => {
+                return Err(RunFailure::new(
+                    "unsupported_step",
+                    "step cannot restore compacted history",
+                )
+                .into());
+            }
+            _ => {}
         }
     }
+    let history = Transcript {
+        thread_id: history.thread_id,
+        context_window,
+        items: transcript,
+    };
+    let calls = pending_calls(&history.items, tools)?;
+    let mut reply = json!({"turn_id": turn_id, "history": history, "calls": calls});
+    if !first {
+        // Rollouts keep the original output. Only the live model window knows
+        // the exact text Core retained, including its truncation marker.
+        let original: HashMap<_, _> = history
+            .items
+            .iter()
+            .filter_map(|item| {
+                let RolloutItem::ResponseItem(row) = item else {
+                    return None;
+                };
+                let ResponseItem::FunctionCallOutput {
+                    call_id: Some(id),
+                    output,
+                    ..
+                } = &row.item
+                else {
+                    return None;
+                };
+                Some((id, output.text_content()?))
+            })
+            .collect();
+        let window = thread.conversation_history_snapshot().await;
+        for item in window.items() {
+            if let ResponseItem::FunctionCallOutput {
+                call_id: Some(id),
+                output,
+                ..
+            } = item
+                && let Some(text) = output.text_content()
+                && original.get(id).is_some_and(|&raw| raw != text)
+            {
+                // The marker sits outside the original budget. Include it when
+                // replaying the projection so it isn't truncated a second time.
+                let budget = TruncationPolicy::Bytes(text.len()).token_budget();
+                reply["prompt_outputs"][id] = json!([text, budget]);
+            }
+        }
+    }
+    let outcome = thread.suspend_turn_and_shutdown().await?;
+    ensure!(
+        outcome
+            == SuspendTurnOutcome::Suspended {
+                turn_id: turn_id.clone()
+            },
+        "suspend failed"
+    );
+    Ok(reply)
 }

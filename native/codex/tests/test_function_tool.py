@@ -166,6 +166,57 @@ def test_model_steps_reopen_alpha4_code_mode_context(mock_model, step_greeting_a
     assert len(mock_model.requests) == 1
 
 
+def test_strict_activity_tools_keep_their_schema_and_reopen(mock_model, step_greeting_agent):
+    from openai_agents.classic import FunctionTool as ClassicTool
+    from openai_agents.codex import RunError
+
+    invoked = []
+
+    async def schedule(ctx, arguments):
+        invoked.append(ctx.tool_call_id)
+        return json.loads(arguments)["name"]
+
+    (function,) = step_greeting_agent.tools
+    strict = ClassicTool(
+        name=function.name,
+        description=function.description,
+        params_json_schema=function.parameters,
+        on_invoke_tool=schedule,
+    )
+    agent = replace(step_greeting_agent, tools=[strict])
+    mock_model.call("welcome", {}, call_id="missing")
+    mock_model.call("welcome", {"name": "Jo"}, call_id="corrected")
+    mock_model.reply("Done.")
+    with use_model_steps(run_model_step):
+        result = asyncio.run(agent.run("Welcome Jo."))
+
+    assert invoked == ["corrected"]
+    for request in mock_model.requests:
+        (catalog,) = [item for item in request["input"] if item["type"] == "additional_tools"]
+        (namespace,) = catalog["tools"]
+        (spec,) = namespace["tools"]
+        assert spec["strict"] is True
+        assert spec["parameters"]["required"] == ["name"]
+    outputs = [item for item in result.items if item.type == "tool_call_output"]
+    assert [(item.call_id, item.success) for item in outputs] == [
+        ("missing", False),
+        ("corrected", True),
+    ]
+
+    async def reopen():
+        matching = replace(function, parameters=strict.params_json_schema)
+        native = replace(step_greeting_agent, tools=[matching])
+        async with native.session(state=result.state, environment=None) as session:
+            assert session.snapshot().thread_id == result.state.thread_id
+        changed = replace(native, tools=[replace(matching, description="Changed")])
+        with pytest.raises(RunError, match="reproduced"):
+            async with changed.session(state=result.state, environment=None):
+                pytest.fail("Changed declarations must invalidate the snapshot.")
+
+    asyncio.run(reopen())
+    assert len(mock_model.requests) == 3
+
+
 def test_code_mode_can_discover_and_call_a_deferred_function(mock_model, greeting_agent):
     @function_tool(defer_loading=True)
     def translate_greeting(target_language: str) -> str:

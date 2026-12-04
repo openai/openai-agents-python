@@ -373,7 +373,7 @@ async fn open_inner(
         graph.clone(),
         environments,
         refusals.clone(),
-        step_tools.is_some(),
+        step.as_ref().map(|s| s.strict.clone()),
     )
     .await?;
     // Set the prompt on open so a resumed session gets this agent's instructions.
@@ -520,7 +520,7 @@ async fn thread_manager(
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
     refusals: Arc<RefusalIds>,
-    single_step: bool,
+    step_functions: Option<Arc<step::StrictFunctions>>,
 ) -> Result<Arc<ThreadManager>> {
     let key = std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?;
     ensure!(!key.trim().is_empty(), "OPENAI_API_KEY is empty");
@@ -541,8 +541,9 @@ async fn thread_manager(
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     extensions.model_request_contributor(refusals);
     extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
-    if single_step {
+    if let Some(functions) = step_functions {
         extensions.model_request_contributor(Arc::new(step::OneGeneration::default()));
+        extensions.tool_contributor(functions);
     }
     let providers = SkillProviders::new()
         .with_executor_provider(Arc::new(

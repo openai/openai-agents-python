@@ -152,6 +152,7 @@ def test_plain_classic_activity_tool_keeps_its_callback_and_id(mock_model):
         params_json_schema={"type": "object", "properties": {"key": {"type": "string"}}},
         on_invoke_tool=schedule,
     )
+    relaxed = replace(tool, name="other", strict_json_schema=False)
     mock_model.respond(_call("kiwi"))
     mock_model.reply("done")
     with use_model_steps(run_model_step):
@@ -159,10 +160,39 @@ def test_plain_classic_activity_tool_keeps_its_callback_and_id(mock_model):
             protected = replace(tool, needs_approval=True)
             asyncio.run(Agent(model="test", tools=[protected]).run("Look up a key."))
         assert not mock_model.requests and not calls
-        result = asyncio.run(Agent(model="test", tools=[tool]).run("Look up a key."))
+        result = asyncio.run(Agent(model="test", tools=[tool, relaxed]).run("Look up a key."))
     assert result.final_output == "done"
     assert calls == [("lookup", "kiwi", {"key": "kiwi"})]
     assert len(mock_model.requests) == 2
+    for request in mock_model.requests:
+        tools = {spec["name"]: spec for spec in request["tools"]}
+        assert tools["lookup"]["strict"] is True
+        assert tools["lookup"]["parameters"]["additionalProperties"] is False
+        assert tools["lookup"]["parameters"]["required"] == ["key"]
+        assert tools["other"]["strict"] is False
+
+
+def test_missing_strict_arguments_allow_one_correction_before_the_batch_runs(mock_model):
+    from openai_agents.classic import FunctionTool as ClassicTool
+
+    async def unexpected(*_args):
+        pytest.fail("A rejected batch must not run any callbacks.")
+
+    tool = ClassicTool(
+        name="lookup",
+        description="Look up a key.",
+        params_json_schema={"type": "object", "properties": {"key": {"type": "string"}}},
+        on_invoke_tool=unexpected,
+    )
+    mock_model.respond(_call("valid"), {**_call("invalid"), "arguments": "{}"})
+    mock_model.call("lookup", {}, call_id="still_missing")
+    with use_model_steps(run_model_step), pytest.raises(RunError, match="Missing required"):
+        asyncio.run(Agent(model="test", tools=[tool]).run("Look up two keys."))
+    first, retry = mock_model.requests
+    assert first["tools"] == retry["tools"]
+    errors = [item for item in retry["input"] if item["type"] == "function_call_output"]
+    assert [item["call_id"] for item in errors] == ["valid", "invalid"]
+    assert all("required arguments" in item["output"] for item in errors)
 
 
 @pytest.mark.parametrize("response", ["unknown", "empty", "reasoning"])
@@ -566,16 +596,23 @@ def test_workflow_owns_cumulative_usage_and_final_state(mock_model, missing):
 
 
 def test_restore_preserves_tool_payloads_and_long_output_limits(mock_model):
-    long_text = "123456 abcde " * 6500
+    long_text = "123456 🍐 " * 50_000
+    sizes = []
 
     async def lookup(args):
-        return long_text if args["key"] == "first" else "second"
+        return args["key"] + long_text
+
+    async def dispatch(request):
+        encoded = json.dumps(request)
+        sizes.append(len(encoded))
+        return await run_model_step(json.loads(encoded))
 
     mock_model.respond(_call("first"))
     mock_model.respond(_call("second"))
+    mock_model.respond(_call("third"))
     mock_model.reply("done")
-    with use_model_steps(run_model_step):
-        result = asyncio.run(Runner.run(_agent(lookup), "Check both lookups."))
+    with use_model_steps(dispatch):
+        result = asyncio.run(Runner.run(_agent(lookup), "Check all three lookups."))
 
     def tool_items(request):
         return [
@@ -586,15 +623,20 @@ def test_restore_preserves_tool_payloads_and_long_output_limits(mock_model):
 
     old = tool_items(mock_model.requests[1])
     assert len(old) == 2 and len(old[1]["output"]) < len(long_text)
-    assert tool_items(mock_model.requests[2])[:2] == old
-    assert [item.output for item in result.items if item.type == "tool_call_output"] == [
-        long_text,
-        "second",
-    ]
+    assert tool_items(mock_model.requests[2])[:2] == tool_items(mock_model.requests[3])[:2] == old
+    assert max(sizes) < 2 * 1024 * 1024
     assert [item.call_id for item in result.items if item.type == "tool_call"] == [
         "first",
         "second",
+        "third",
     ]
+    expected = [key + long_text for key in ("first", "second", "third")]
+    assert [item.output for item in result.items if item.type == "tool_call_output"] == expected
+    assert [
+        row["payload"]["output"]
+        for row in result.state["items"]
+        if row["payload"].get("type") == "function_call_output"
+    ] == expected
 
 
 @pytest.mark.parametrize(
