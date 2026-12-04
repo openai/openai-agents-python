@@ -1,6 +1,9 @@
 pub(crate) mod step;
 
-use std::path::PathBuf;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -16,8 +19,9 @@ use codex_core_api::{
 };
 use codex_exec_server::RemoteEnvironmentOptions;
 use codex_extension_api::{
-    ModelRequestContributor, ModelRequestInput, ModelRequestKind, ModelResponseError,
-    ModelResponseInterceptor, ModelResponseStream, ResponseEvent,
+    ExtensionFuture, ModelRequestContributor, ModelRequestInput, ModelRequestKind,
+    ModelResponseError, ModelResponseInterceptor, ModelResponseStream, ResponseEvent,
+    StepPreparationInput, ToolContributor,
 };
 use codex_history::InitialHistory;
 use codex_login::AuthRuntimeConfig;
@@ -29,11 +33,13 @@ use codex_protocol::models::{
 };
 use codex_protocol::openai_models::{ModelsResponse, ReasoningEffort, ToolMode};
 use codex_protocol::protocol::{
-    CodexErrorInfo, EnvironmentConfig, EnvironmentConfigState, ThreadSource, TurnAbortReason,
-    TurnEnvironmentRequest,
+    CodexErrorInfo, EnvironmentConfig, EnvironmentConfigState, SkillScope, ThreadSource,
+    TurnAbortReason, TurnEnvironmentRequest,
 };
+use codex_skills::{install_system_skills, system_cache_root_dir};
 use codex_skills_extension::{
-    ExecutorSkillProvider, HostSkillProvider, SkillProviders, SkillsExtensionConfig,
+    ExecutorSkillProvider, HostSkillProvider, HostSkillsSnapshot, SkillProviders,
+    SkillsExtensionConfig,
 };
 use codex_thread_store::InMemoryThreadStore;
 use codex_utils_path_uri::PathUri;
@@ -112,6 +118,82 @@ impl Sandbox {
             config: EnvironmentConfigState::FromThread,
         };
         Ok(selection)
+    }
+}
+
+// Core canonicalizes skill roots before rendering their paths in the prompt. Give only
+// the embedded files a stable location, keeping every session's Codex home private.
+fn link_bundled_skills(home: &Path) -> Result<()> {
+    let cache = dirs::cache_dir()
+        .context("missing user cache directory")?
+        .join("openai-agents");
+    let mut directory = fs::DirBuilder::new();
+    #[cfg(unix)]
+    directory.mode(0o700);
+    directory.recursive(true).create(&cache)?;
+    let metadata = fs::symlink_metadata(&cache)?;
+    ensure!(metadata.is_dir(), "invalid bundle cache");
+    #[cfg(unix)]
+    ensure!(
+        metadata.uid() == fs::metadata(home)?.uid() && metadata.mode() & 0o022 == 0,
+        "unsafe bundle cache permissions"
+    );
+
+    // Core checks its embedded fingerprint and repairs an incomplete installation.
+    // Serialize that check across processes before linking the resulting directory.
+    let lock_path = cache.join("skills.lock");
+    let lock = fs::File::open(&lock_path).or_else(|_| {
+        fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+    })?;
+    lock.lock()?;
+    let revision = AbsolutePathBuf::from_absolute_path(cache.join(env!("CODEX_REVISION")))?;
+    let bundles = system_cache_root_dir(&revision);
+    ensure!(
+        !revision.is_symlink()
+            && !bundles.parent().is_some_and(|p| p.is_symlink())
+            && !bundles.is_symlink(),
+        "unexpected link in bundle cache"
+    );
+    install_system_skills(&revision)?;
+    let link = system_cache_root_dir(&AbsolutePathBuf::from_absolute_path(home)?);
+    fs::create_dir_all(link.parent().context("missing skills directory")?)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&bundles, &link)?;
+    #[cfg(windows)]
+    junction::create(&bundles, &link)?;
+    Ok(())
+}
+
+// Core's host snapshot also contains repository skills read through the selected executor.
+struct RepositorySkillsOnly;
+
+impl ToolContributor for RepositorySkillsOnly {
+    fn prepare_for_step<'a>(&'a self, input: StepPreparationInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(snapshot) = HostSkillsSnapshot::for_step(input.step_store, input.turn_store)
+            else {
+                return;
+            };
+            let outcome = snapshot.outcome();
+            if outcome
+                .skills
+                .iter()
+                .all(|skill| skill.scope == SkillScope::Repo)
+            {
+                return;
+            }
+            let mut scoped = outcome.clone();
+            scoped
+                .skills
+                .retain(|skill| skill.scope == SkillScope::Repo);
+            input
+                .step_store
+                .insert(HostSkillsSnapshot::new(Arc::new(scoped)));
+        })
     }
 }
 
@@ -218,6 +300,9 @@ async fn open_inner(
             );
         }
     };
+    // As in Core, unavailable bundled skills must not prevent workspace skill discovery.
+    let bundled_skills = local_workspace
+        && tokio::task::block_in_place(|| link_bundled_skills(scratch.path())).is_ok();
     let search = if params.web_search {
         "live"
     } else {
@@ -225,6 +310,7 @@ async fn open_inner(
     };
     let mut overrides = vec![
         ("web_search".into(), search.into()),
+        ("skills.bundled.enabled".into(), bundled_skills.into()),
         ("allow_login_shell".into(), false.into()),
         ("shell_environment_policy.inherit".into(), "core".into()),
         (
@@ -543,6 +629,10 @@ async fn thread_manager(
     extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
     if single_step {
         extensions.model_request_contributor(Arc::new(step::OneGeneration::default()));
+    }
+    if environments.try_local_environment().is_none() {
+        // Scope the step snapshot before the skills extension builds its catalog.
+        extensions.tool_contributor(Arc::new(RepositorySkillsOnly));
     }
     let providers = SkillProviders::new()
         .with_executor_provider(Arc::new(

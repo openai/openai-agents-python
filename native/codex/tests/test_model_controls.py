@@ -1,20 +1,150 @@
 import asyncio
 import json
 import os
+import re
+import sys
 from pathlib import Path
 
 import pytest
 
 from openai_agents.codex import (
     Agent,
+    ConversationState,
     InMemorySessionStorage,
+    LocalEnvironment,
     Reasoning,
     Runner,
     Session,
     ToolCallOutputItem,
     function_tool,
+    local_sandbox,
 )
 from openai_agents.codex.testing import MockModel
+
+
+def _write_skill(root: Path, name: str) -> None:
+    directory = root / ".agents" / "skills" / name
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Run {name} checks.\n---\nInstructions for {name}.\n"
+    )
+
+
+def test_resume_reuses_unchanged_skill_instructions(mock_model: MockModel, workspace: Path) -> None:
+    _write_skill(workspace, "buildcheck")
+    _write_skill(Path(os.environ["HOME"]), "hostonly")
+    for _ in range(3):
+        mock_model.reply("OK.")
+
+    async def chat() -> None:
+        agent = Agent(model="fixture-model", instructions="")
+        storage = InMemorySessionStorage()
+        env = LocalEnvironment(workspace_directory=workspace)
+        first = await agent.run("Start.", environment=env, storage=storage)
+        await agent.run(
+            "Use $skill-creator and $hostonly.",
+            environment=env,
+            storage=storage,
+            session_id=first.session_id,
+        )
+        _write_skill(workspace, "lintcheck")
+        await agent.run(
+            "Check again.", environment=env, storage=storage, session_id=first.session_id
+        )
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
+    first, resumed, changed = (json.dumps(request["input"]) for request in mock_model.requests)
+    for prompt in (first, resumed):
+        assert prompt.count("<skills_instructions>") == 1
+        assert "skill-creator/SKILL.md" in prompt
+        assert "hostonly/SKILL.md" in prompt
+        assert "buildcheck" in prompt
+        assert "lintcheck" not in prompt
+    assert "# Skill Creator" in resumed
+    assert "Instructions for hostonly." in resumed
+    assert "lintcheck" in changed
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_first_resume_of_alpha4_skill_instructions(
+    mock_model: MockModel, workspace: Path, changed: bool
+) -> None:
+    _write_skill(workspace, "buildcheck")
+    old_root = "/tmp/.tmpAb12cd/skills/.system"
+    literal = f"Keep the original path `{old_root}` in the report."
+    for _ in range(3):
+        mock_model.reply("OK.")
+
+    async def chat() -> None:
+        agent = Agent(model="fixture-model", instructions="")
+        env = LocalEnvironment(workspace_directory=workspace)
+        first = await agent.run(literal, environment=env)
+        # alpha.4 saved the temporary root in both the developer message and world state.
+        saved = first.state.to_json()
+        root = re.search(r"= `([^`]+/skills/\.system)`", saved)
+        assert root is not None
+        legacy = ConversationState.from_json(saved.replace(root[1], old_root))
+        if changed:
+            _write_skill(workspace, "lintcheck")
+        resumed = await agent.run("Use $skill-creator.", environment=env, state=legacy)
+        await agent.run("Continue.", environment=env, state=resumed.state)
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
+    first, resumed, reopened = mock_model.requests
+    original = first["input"][0]["content"]
+    for request in (resumed, reopened):
+        prompt = json.dumps(request["input"])
+        assert prompt.count("<skills_instructions>") == (2 if changed else 1)
+        assert ("lintcheck/SKILL.md" in prompt) == changed
+        assert request["input"][0]["content"] == original
+        assert literal in prompt
+        assert "# Skill Creator" in prompt
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses the XDG cache directory")
+def test_local_workspace_skills_survive_an_unusable_bundle_cache(
+    mock_model: MockModel, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = workspace / "cache"
+    cache.touch()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    _write_skill(workspace, "buildcheck")
+    mock_model.reply("OK.")
+    asyncio.run(
+        Agent(model="fixture-model").run(
+            "Use $buildcheck.", environment=LocalEnvironment(workspace_directory=workspace)
+        )
+    )
+    prompt = json.dumps(mock_model.requests[0]["input"])
+    assert "Instructions for buildcheck." in prompt
+    assert "skill-creator/SKILL.md" not in prompt
+
+
+def test_sandbox_only_advertises_workspace_skills(mock_model: MockModel, workspace: Path) -> None:
+    _write_skill(workspace, "buildcheck")
+    _write_skill(Path(os.environ["HOME"]), "hostonly")
+    mock_model.reply("OK.")
+    mock_model.reply("OK.")
+
+    async def chat() -> None:
+        agent = Agent(model="fixture-model")
+        async with local_sandbox(workspace) as box:
+            first = await agent.run("Start.", environment=box)
+            await agent.run(
+                "Use $buildcheck, $hostonly and $skill-creator.", environment=box, state=first.state
+            )
+
+    asyncio.run(asyncio.wait_for(chat(), timeout=30))
+    first, resumed = (json.dumps(request["input"]) for request in mock_model.requests)
+    for prompt in (first, resumed):
+        assert prompt.count("<skills_instructions>") == 1
+        assert "buildcheck/SKILL.md" in prompt
+        assert "hostonly/SKILL.md" not in prompt
+        assert "skill-creator/SKILL.md" not in prompt
+        assert "skills/.system" not in prompt
+    assert "Instructions for buildcheck." in resumed
+    assert "Instructions for hostonly." not in resumed
+    assert "# Skill Creator" not in resumed
 
 
 def test_instructions_mode_survives_resume(mock_model: MockModel) -> None:
@@ -75,7 +205,7 @@ def test_instructions_mode_selects_the_base_prompt(mock_model: MockModel, model:
         prompts.append(messages[0]["content"][0]["text"])
     default, empty, custom, codex_empty, combined = prompts
     assert default.startswith("You are an AI agent. ")
-    assert empty.startswith("<skills_instructions>")
+    assert empty.startswith("<permissions instructions>")
     assert custom == text
     assert codex_empty == default
     assert combined == f"{default}\n\n{text}"
