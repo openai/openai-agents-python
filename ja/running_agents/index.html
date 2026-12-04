@@ -1433,6 +1433,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#apache-airflow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Apache Airflow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#dapr" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2465,6 +2476,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#apache-airflow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Apache Airflow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#dapr" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3312,6 +3334,8 @@
 </span></code></pre></div>
 <h2 id="durable-execution-integrations-and-human-in-the-loop">永続的実行の統合と Human-in-the-loop</h2>
 <p>ツール承認の一時停止と再開のパターンについては、専用の <a href="../human_in_the_loop/">Human-in-the-loop ガイド</a>から始めてください。以下の統合は、実行が長時間の待機、再試行、またはプロセスの再起動にまたがる可能性がある場合の、永続的なオーケストレーションを対象としています。</p>
+<h3 id="apache-airflow">Apache Airflow</h3>
+<p>Agents SDK の <a href="https://airflow.apache.org/">Apache Airflow</a> 統合を使用すると、エージェントを Airflow のタスクとして実行できます。エージェントは Airflow の接続を通じて、データウェアハウスにクエリを発行したり、ストレージバケットからファイルを読み取ったりできます。再試行時には、タスクは完了済みのモデル呼び出しと関数ツール呼び出しの実行結果を再利用できます。承認が必要なツール呼び出しは Airflow の UI で確認できます。セットアップとサポート対象のバージョンについては、<a href="https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/frameworks/openai_agents.html">Airflow 統合ガイド</a>を参照してください。</p>
 <h3 id="dapr">Dapr</h3>
 <p>Agents SDK の <a href="https://dapr.io">Dapr</a> Diagrid 統合を使用すると、障害から自動的に復旧し、Human-in-the-loop ワークフローをサポートする、永続的で長時間実行されるエージェントを実行できます。Dapr はベンダー中立の <a href="https://cncf.io">CNCF</a> ワークフローオーケストレーターです。Dapr と OpenAI エージェントの使用を開始するには、<a href="https://docs.diagrid.io/getting-started/quickstarts/ai-agents/?agentframework=openai">こちら</a>を参照してください。</p>
 <h3 id="temporal">Temporal</h3>
