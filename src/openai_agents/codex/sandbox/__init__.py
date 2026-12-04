@@ -9,9 +9,10 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from os import PathLike, fspath
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Literal
 from urllib.parse import urlsplit
 
-from openai_agents.codex.sandbox._server import digest, loopback_server
+from openai_agents.codex.sandbox._server import PRIVATE_ENV, digest, loopback_server
 
 __all__ = ["Sandbox", "local_sandbox"]
 
@@ -55,12 +56,20 @@ def _cwd_uri(cwd: str | PathLike[str]) -> str:
 
 @dataclass(frozen=True, kw_only=True)
 class Sandbox:
-    """An executor address. Supply it each time you open or restore a conversation."""
+    """An executor address. Supply it each time you open or restore a conversation.
+
+    Native commands and command hooks inherit core executor variables by default.
+    With `inherit_env="all"`, they can read the executor's other variables,
+    including tool credentials, except for reserved SDK and runtime variables.
+    Use this only with an executor environment prepared for model-run commands.
+    Stdio MCP servers have their own environment settings.
+    """
 
     id: str
     url: str
     cwd: str | PathLike[str]
     token: str = field(repr=False)
+    inherit_env: Literal["core", "all"] = "core"
 
     def __post_init__(self) -> None:
         if not self.id.strip() or self.id == "local":
@@ -68,9 +77,19 @@ class Sandbox:
         validate_url(self.url)
         validate_token(self.token)
         _cwd_uri(self.cwd)
+        if self.inherit_env not in ("core", "all"):
+            raise ValueError("inherit_env must be 'core' or 'all'")
 
-    def _params(self) -> dict[str, str]:
-        return {"id": self.id, "url": self.url, "cwd": _cwd_uri(self.cwd), "token": self.token}
+    def _params(self) -> dict[str, str | tuple[str, ...]]:
+        params: dict[str, str | tuple[str, ...]] = {
+            "id": self.id,
+            "url": self.url,
+            "cwd": _cwd_uri(self.cwd),
+            "token": self.token,
+        }
+        if self.inherit_env == "all":
+            params["inherit_env_except"] = PRIVATE_ENV
+        return params
 
 
 @asynccontextmanager
