@@ -121,7 +121,13 @@ def test_recovery_does_not_publish_custom_validator_error_text(mock_model):
 
 
 @pytest.mark.parametrize(
-    "policy", [{"needs_approval": True}, {"input_transform": lambda args: args}]
+    "policy",
+    [
+        pytest.param({"needs_approval": True}, id="approval"),
+        pytest.param({"input_transform": lambda args: args}, id="input_transform"),
+        pytest.param({"output_transform": lambda output: output}, id="output_transform"),
+        pytest.param({"policy_timeout": 5}, id="policy_timeout"),
+    ],
 )
 def test_policy_argument_validation_remains_terminal(mock_model, policy):
     @function_tool(**policy)
