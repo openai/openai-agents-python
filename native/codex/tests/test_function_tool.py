@@ -11,8 +11,18 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import BaseModel
 
-from openai_agents.codex import Agent, FunctionTool, ToolCallOutputItem, function_tool
+from openai_agents.codex import (
+    Agent,
+    ConversationState,
+    Engine,
+    FunctionTool,
+    ToolCallOutputItem,
+    function_tool,
+)
+from openai_agents.codex.engine import _prepare_session
 from openai_agents.codex.tool import tool
+from openai_agents.experimental._step_context import defer_context
+from openai_agents.experimental.model_steps import run_model_step, use_model_steps
 
 
 class LineItem(BaseModel):
@@ -72,6 +82,88 @@ def test_code_mode_can_call_an_async_tool_by_its_public_name(mock_model, workspa
         isinstance(item, ToolCallOutputItem) and item.output == "Hello, Jo!"
         for item in result.new_items
     )
+
+
+@pytest.fixture
+def step_greeting_agent(greeting_agent):
+    async def welcome(arguments):
+        return f"Hello, {arguments['name']}!"
+
+    # Model steps require a plain async handler.
+    tool = replace(greeting_agent.tools[0], handler=welcome)
+    return replace(greeting_agent, tools=[tool], subagents=False)
+
+
+def test_model_steps_advertise_functions_directly_on_code_mode_models(
+    mock_model, step_greeting_agent
+):
+    mock_model.respond(
+        {
+            "type": "function_call",
+            "namespace": "functions",
+            "name": "welcome",
+            "arguments": '{"name": "Jo"}',
+            "call_id": "call_welcome",
+        }
+    )
+    mock_model.reply("Done.")
+    with use_model_steps(run_model_step):
+        result = asyncio.run(step_greeting_agent.run("Welcome Jo."))
+
+    # A scripted response can request a function even when the request omits it.
+    first, resumed = mock_model.requests
+    for request in (first, resumed):
+        (catalog,) = [item for item in request["input"] if item["type"] == "additional_tools"]
+        (namespace,) = catalog["tools"]
+        assert namespace["name"] == "functions"
+        (spec,) = namespace["tools"]
+        assert (spec["type"], spec["name"]) == ("function", "welcome")
+        assert spec["parameters"]["properties"]["name"]["type"] == "string"
+    assert any(item.get("output") == "Hello, Jo!" for item in resumed["input"])
+
+    async def reopen():
+        async with step_greeting_agent.session(state=result.state, environment=None) as session:
+            assert session.snapshot().thread_id == result.state.thread_id
+
+    asyncio.run(reopen())
+    assert len(mock_model.requests) == 2
+
+
+def test_model_steps_reopen_alpha4_code_mode_context(mock_model, step_greeting_agent):
+    agent = replace(step_greeting_agent, instructions="Greet the user.")
+    mock_model.reply("Hello!")
+    with use_model_steps(run_model_step):
+        result = asyncio.run(agent.run("Hi."))
+
+    async def restore():
+        # Render the alpha.4 prefix locally because its hash covers host-specific context.
+        state = ConversationState.from_json(result.state.to_json())
+        start, *rest = state["items"]
+        user = next(row for row in rest if row["type"] == "response_item")
+        params, _ = _prepare_session(agent, None, None)
+        async with Engine() as engine:
+            context = await engine._request(
+                "model_step",
+                {
+                    "agent": params,
+                    "input": {"kind": "context", "direct_functions": False},
+                    "history": {
+                        "thread_id": state.thread_id,
+                        "context_window": state["_step_context"]["window"],
+                        "items": [start, user],
+                    },
+                },
+            )
+        prefix = context["items"]
+        assert prefix[2]["payload"]["content"][0]["text"] == agent.instructions
+        state.update(version=1, items=[*prefix, *rest])
+        defer_context(state)
+        del state["_step_context"]["direct_functions"]
+        async with agent.session(state=state, environment=None) as session:
+            assert session.snapshot()["items"] == [*prefix, *rest]
+
+    asyncio.run(restore())
+    assert len(mock_model.requests) == 1
 
 
 def test_code_mode_can_discover_and_call_a_deferred_function(mock_model, greeting_agent):

@@ -6,6 +6,7 @@ use codex_extension_api::{
     ModelResponseInterceptor,
 };
 use codex_history::RolloutItem;
+use codex_protocol::DEFAULT_FUNCTION_NAMESPACE;
 use codex_protocol::models::{FunctionCallOutputPayload, ResponseInputItem, ResponseItem};
 use codex_protocol::protocol::{CodexErrorInfo, ErrorEvent, SessionContextWindow};
 use codex_protocol::turn_input::SuspendTurnOutcome;
@@ -49,13 +50,16 @@ pub(super) struct Transcript {
 
 pub(super) struct Options<'a> {
     pub tools: &'a [String],
+    pub direct_functions: bool,
     pub history: Option<Transcript>,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Step {
-    Context,
+    Context {
+        direct_functions: bool,
+    },
     Start {
         text: String,
     },
@@ -114,7 +118,7 @@ pub(crate) async fn run(
     }
     match (&input, &history) {
         (Step::Start { text }, None) if !text.trim().is_empty() => {}
-        (Step::Context, Some(prefix)) if prefix.items.len() == 2 => {}
+        (Step::Context { .. }, Some(prefix)) if prefix.items.len() == 2 => {}
         (Step::Resume { turn_id, outputs }, Some(checkpoint)) => {
             let Some(RolloutItem::EventMsg(EventMsg::TurnStarted(start))) =
                 checkpoint.items.first()
@@ -150,6 +154,10 @@ pub(crate) async fn run(
     }
     let options = Options {
         tools: &names,
+        direct_functions: match &input {
+            Step::Context { direct_functions } => *direct_functions,
+            Step::Start { .. } | Step::Resume { .. } => true,
+        },
         history,
     };
     let session = open_inner(agent, paths, stopped, Some(options)).await?;
@@ -246,7 +254,11 @@ fn pending_calls<'a>(items: &'a [RolloutItem], tools: &[String]) -> Result<Vec<P
         } = &envelope.item
         {
             ensure!(
-                namespace.is_none() && tools.contains(name) && !call_id.is_empty(),
+                matches!(
+                    namespace.as_deref(),
+                    None | Some(DEFAULT_FUNCTION_NAMESPACE)
+                ) && tools.contains(name)
+                    && !call_id.is_empty(),
                 RunFailure::new("unsupported_step", "unknown function or empty call ID")
             );
             let arguments: Value = serde_json::from_str(arguments)
@@ -281,7 +293,7 @@ async fn sample(
     let mut injected = VecDeque::new();
     let first = matches!(input, Step::Start { .. });
     let submission = match input {
-        Step::Context => {
+        Step::Context { .. } => {
             // Restore prepared the prefix from the turn start and user item.
             // Return before starting a turn or requesting a generation.
             let history = thread.load_history(false).await?;

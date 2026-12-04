@@ -46,6 +46,7 @@ def defer_context(state: _Row) -> None:
     messages = [row["payload"] for row in prefix[2:-2]]
     state["_step_context"] = {
         "sha256": _digest(prefix),
+        "direct_functions": True,
         "cwd": header["cwd"],
         "window": header["context_window"],
         "date": world["environments"]["current_date"],
@@ -109,6 +110,13 @@ async def expand_context(engine: Engine, params: _Row) -> _Row:
         raise RunError("Invalid deferred Codex state", code="invalid_state")
     try:
         facts = state["_step_context"]
+        if not isinstance(facts, dict):
+            raise ValueError("Invalid context facts")
+        # Before direct function declarations, Code Mode kept the base prompt
+        # in the recorded prefix. Rebuild that layout only for those snapshots.
+        direct_functions = facts.get("direct_functions", False)
+        if not isinstance(direct_functions, bool):
+            raise ValueError("Invalid function layout")
         start, *rest = state["items"]
         user = next(r for r in rest if r["type"] == "response_item")
         # Only live, caller-supplied settings configure the native worker.
@@ -116,7 +124,7 @@ async def expand_context(engine: Engine, params: _Row) -> _Row:
             "model_step",
             {
                 "agent": {**params, "subagents": False, "state": None},
-                "input": {"kind": "context"},
+                "input": {"kind": "context", "direct_functions": direct_functions},
                 "history": {
                     "thread_id": state["thread_id"],
                     "context_window": facts["window"],

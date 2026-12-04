@@ -27,7 +27,7 @@ use codex_protocol::hooks::HookEventsToml;
 use codex_protocol::models::{
     BaseInstructionsProvenance, PermissionProfile, PermissionProfileSnapshot,
 };
-use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::openai_models::{ModelsResponse, ReasoningEffort, ToolMode};
 use codex_protocol::protocol::{
     CodexErrorInfo, EnvironmentConfig, EnvironmentConfigState, ThreadSource, TurnAbortReason,
     TurnEnvironmentRequest,
@@ -410,6 +410,22 @@ async fn open_inner(
         }
     });
     config.base_instructions = Some(prompt);
+    if step
+        .as_ref()
+        .is_some_and(|s| s.direct_functions && !s.tools.is_empty())
+        && model_info.tool_mode == Some(ToolMode::CodeModeOnly)
+    {
+        // Steps replay direct calls. Send the fixed tool list with each request
+        // so incremental catalog updates stay out of the replay history.
+        config
+            .features
+            .set_enabled(Feature::IncrementalTools, false)?;
+        let mut model = Arc::unwrap_or_clone(model_info.model);
+        model.tool_mode = Some(ToolMode::Direct);
+        config.model_catalog = Some(ModelsResponse {
+            models: vec![model],
+        });
+    }
     let tool_policy = selection.is_none().then(|| match step_tools {
         Some(names) => codex_extension_api::ToolPolicy {
             allowed_tools: Some(
