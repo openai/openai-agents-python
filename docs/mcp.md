@@ -323,6 +323,14 @@ server = MCPServerStreamableHttp(
 
 If your run context is a Pydantic model, dataclass, or custom class, read the tenant ID with attribute access instead.
 
+### Credentials across handoffs
+
+If two agents share an `MCPServerStreamableHttp` instance with a fixed `Authorization` header in `params["headers"]`, the MCP server receives the same credential before and after a handoff.
+
+If the server needs to tell the agents apart, create a separate `MCPServerStreamableHttp` instance for each agent. Both instances can use the same URL. Give each instance a credential that the server can verify as belonging to that agent. Pass each instance in its agent's `mcp_servers` list.
+
+For every tool call, the MCP server must validate the credential and check whether the caller can use the tool on the requested resource. The client can supply any agent name in `_meta` through `tool_meta_resolver`. Use that unsigned label for logging and never grant access based on it.
+
 ### MCP tool outputs: text, images, and other content
 
 When an MCP result uses its content blocks, the SDK forwards text content as text output and maps image content to image-type entries in the tool output. For other MCP content block types, including audio and resource blocks, the SDK forwards a text output whose value is the block's valid JSON serialization. Responses that contain multiple content blocks are forwarded as a list of output items. If `use_structured_content=True` selects a non-empty, non-error `structuredContent` payload, that structured payload takes precedence over these content blocks. Missing or empty structured content falls back to the content blocks.
