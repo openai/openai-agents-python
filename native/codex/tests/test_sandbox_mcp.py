@@ -12,8 +12,7 @@ import pytest
 from openai_agents.codex import Agent, local_sandbox
 from openai_agents.codex.extensions.mcp import mcp_tools, sandbox_stdio_server
 
-# Control the wire bytes and the point at which initialization stalls. A real
-# exec-server launches this peer so the test can distinguish host and executor.
+# A real executor launches this peer to preserve wire, cancellation, and process boundaries.
 _PEER = r"""
 import json, os, sys, time
 from pathlib import Path
@@ -21,6 +20,11 @@ from pathlib import Path
 Path("starting").write_text(str(os.getpid()))
 Path("starting").replace("pid")
 print("diagnostic only", file=sys.stderr, flush=True)
+if sys.argv[1] == "early_exit":
+    print("private-startup-detail", file=sys.stderr, flush=True)
+    sys.exit(23)
+if sys.argv[1] == "malformed_startup":
+    print("private-startup-detail", flush=True)
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:
@@ -34,6 +38,12 @@ for line in sys.stdin:
             time.sleep(60)
         result = {"protocolVersion": request["params"]["protocolVersion"],
                   "serverInfo": {"name": "test", "version": "1"}, "capabilities": {"tools": {}}}
+        if sys.argv[1] == "bad_initialize":
+            result = {"private-startup-detail": "private-startup-detail"}
+        if sys.argv[1] == "reject_initialize":
+            error = {"code": -32603, "message": "private-startup-detail"}
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": error}), flush=True)
+            continue
     elif request["method"] == "tools/list":
         result = {"tools": [{"name": name, "inputSchema": {"type": "object"}}
                             for name in ("lookup", "hidden")]}
@@ -138,11 +148,51 @@ def test_sandbox_stdio_refuses_invalid_credentials_and_cwd(workspace):
                     ],
                     max_list_pages=1,
                 )
-                with pytest.raises(RuntimeError, match="Cannot start MCP server") as exc:
+                with pytest.raises(RuntimeError, match="executor connection failed") as exc:
                     async with server:
                         pytest.fail("unexpected connection")
                 assert bad.token not in str(exc.value)
                 assert not marker.exists()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("argument", "reason"),
+    [
+        ("missing_command", "process launch failed"),
+        ("early_exit", "process exited with code 23"),
+        ("malformed_startup", "malformed MCP protocol message"),
+        ("bad_initialize", "invalid MCP initialization response"),
+        ("reject_initialize", "MCP initialization rejected by server"),
+        ("stall", "MCP initialization timed out"),
+    ],
+)
+def test_sandbox_stdio_reports_safe_startup_reasons(workspace, argument, reason):
+    (workspace / "peer.py").write_text(_PEER)
+
+    async def run():
+        async with local_sandbox(workspace) as box:
+            command = "private-startup-detail" if argument == "missing_command" else sys.executable
+            server = sandbox_stdio_server(
+                box,
+                command=command,
+                args=["-I", "peer.py", argument],
+                env={"PRIVATE": "private-startup-detail"},
+                client_session_timeout_seconds=0.2 if argument == "stall" else 5,
+                max_list_pages=1,
+            )
+            with pytest.raises(RuntimeError, match=reason) as exc:
+                async with server:
+                    pytest.fail("unexpected connection")
+            assert server.session is None
+            assert "private-startup-detail" not in str(exc.value)
+            assert box.token not in str(exc.value)
+            assert box.url not in str(exc.value)
+            assert exc.value.__context__ is None
+            assert exc.value.__cause__ is None
+            if (workspace / "pid").exists():
+                await wait_for_exit(int((workspace / "pid").read_text()))
 
     asyncio.run(run())
 
