@@ -1,5 +1,7 @@
 # OpenAI Agents SDK
 
+> **v1 alpha is available.** Build Python agents with the Codex harness. [Explore the v1 docs](https://openai.github.io/openai-agents-python/beta/v1/).
+
 The [OpenAI Agents SDK](https://github.com/openai/openai-agents-python) enables you to build agentic AI apps in a lightweight, easy-to-use package with very few abstractions. It's a production-ready upgrade of our previous experimentation for agents, [Swarm](https://github.com/openai/swarm/tree/main). The Agents SDK has a very small set of primitives:
 
 -   **Agents**, which are LLMs equipped with instructions and tools
