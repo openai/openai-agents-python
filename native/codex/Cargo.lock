@@ -7071,6 +7071,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "junction"
+version = "1.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cfc352a66ba903c23239ef51e809508b6fc2b0f90e3476ac7a9ff47e863ae95"
+dependencies = [
+ "scopeguard",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "keccak"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8048,11 +8058,14 @@ dependencies = [
  "codex-models-manager",
  "codex-prompts",
  "codex-protocol",
+ "codex-skills",
  "codex-skills-extension",
  "codex-thread-store",
  "codex-utils-path-uri",
  "codex-utils-rustls-provider",
+ "dirs",
  "futures",
+ "junction",
  "pyo3",
  "pyo3-async-runtimes",
  "serde",

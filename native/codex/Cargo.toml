@@ -31,10 +31,12 @@ codex-history = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0"
 codex-login = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-models-manager = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-prompts = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
+codex-skills = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-skills-extension = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-protocol = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-thread-store = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-utils-path-uri = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
+dirs = "6"
 futures = "0.3"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -54,3 +56,6 @@ debug = 0
 
 [profile.release]
 strip = "symbols"
+
+[target."cfg(windows)".dependencies]
+junction = "1"

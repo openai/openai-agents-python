@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,7 @@ def _write_skill(root: Path, name: str) -> None:
 
 def test_resume_reuses_unchanged_skill_instructions(mock_model: MockModel, workspace: Path) -> None:
     _write_skill(workspace, "buildcheck")
+    _write_skill(Path(os.environ["HOME"]), "hostonly")
     for _ in range(3):
         mock_model.reply("OK.")
 
@@ -37,7 +39,12 @@ def test_resume_reuses_unchanged_skill_instructions(mock_model: MockModel, works
         storage = InMemorySessionStorage()
         env = LocalEnvironment(workspace_directory=workspace)
         first = await agent.run("Start.", environment=env, storage=storage)
-        await agent.run("Continue.", environment=env, storage=storage, session_id=first.session_id)
+        await agent.run(
+            "Use $skill-creator and $hostonly.",
+            environment=env,
+            storage=storage,
+            session_id=first.session_id,
+        )
         _write_skill(workspace, "lintcheck")
         await agent.run(
             "Check again.", environment=env, storage=storage, session_id=first.session_id
@@ -47,9 +54,32 @@ def test_resume_reuses_unchanged_skill_instructions(mock_model: MockModel, works
     first, resumed, changed = (json.dumps(request["input"]) for request in mock_model.requests)
     for prompt in (first, resumed):
         assert prompt.count("<skills_instructions>") == 1
+        assert "skill-creator/SKILL.md" in prompt
+        assert "hostonly/SKILL.md" in prompt
         assert "buildcheck" in prompt
         assert "lintcheck" not in prompt
+    assert "# Skill Creator" in resumed
+    assert "Instructions for hostonly." in resumed
     assert "lintcheck" in changed
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses the XDG cache directory")
+def test_local_workspace_skills_survive_an_unusable_bundle_cache(
+    mock_model: MockModel, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = workspace / "cache"
+    cache.touch()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    _write_skill(workspace, "buildcheck")
+    mock_model.reply("OK.")
+    asyncio.run(
+        Agent(model="fixture-model").run(
+            "Use $buildcheck.", environment=LocalEnvironment(workspace_directory=workspace)
+        )
+    )
+    prompt = json.dumps(mock_model.requests[0]["input"])
+    assert "Instructions for buildcheck." in prompt
+    assert "skill-creator/SKILL.md" not in prompt
 
 
 def test_sandbox_only_advertises_workspace_skills(mock_model: MockModel, workspace: Path) -> None:
@@ -62,7 +92,9 @@ def test_sandbox_only_advertises_workspace_skills(mock_model: MockModel, workspa
         agent = Agent(model="fixture-model")
         async with local_sandbox(workspace) as box:
             first = await agent.run("Start.", environment=box)
-            await agent.run("Use $buildcheck and $hostonly.", environment=box, state=first.state)
+            await agent.run(
+                "Use $buildcheck, $hostonly and $skill-creator.", environment=box, state=first.state
+            )
 
     asyncio.run(asyncio.wait_for(chat(), timeout=30))
     first, resumed = (json.dumps(request["input"]) for request in mock_model.requests)
@@ -70,9 +102,11 @@ def test_sandbox_only_advertises_workspace_skills(mock_model: MockModel, workspa
         assert prompt.count("<skills_instructions>") == 1
         assert "buildcheck/SKILL.md" in prompt
         assert "hostonly/SKILL.md" not in prompt
+        assert "skill-creator/SKILL.md" not in prompt
         assert "skills/.system" not in prompt
     assert "Instructions for buildcheck." in resumed
     assert "Instructions for hostonly." not in resumed
+    assert "# Skill Creator" not in resumed
 
 
 def test_instructions_mode_survives_resume(mock_model: MockModel) -> None:
