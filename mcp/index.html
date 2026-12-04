@@ -1594,6 +1594,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#credentials-across-handoffs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Credentials across handoffs
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#mcp-tool-outputs-text-images-and-other-content" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5367,6 +5378,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#credentials-across-handoffs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Credentials across handoffs
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#mcp-tool-outputs-text-images-and-other-content" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5928,6 +5950,10 @@ consume incremental MCP output while the model is still working:</p>
 </span><span id="__span-8-16"><a id="__codelineno-8-16" name="__codelineno-8-16" href="#__codelineno-8-16"></a><span class="p">)</span>
 </span></code></pre></div>
 <p>If your run context is a Pydantic model, dataclass, or custom class, read the tenant ID with attribute access instead.</p>
+<h3 id="credentials-across-handoffs">Credentials across handoffs</h3>
+<p>If two agents share an <code>MCPServerStreamableHttp</code> instance with a fixed <code>Authorization</code> header in <code>params["headers"]</code>, the MCP server receives the same credential before and after a handoff.</p>
+<p>If the server needs to tell the agents apart, create a separate <code>MCPServerStreamableHttp</code> instance for each agent. Both instances can use the same URL. Give each instance a credential that the server can verify as belonging to that agent. Pass each instance in its agent's <code>mcp_servers</code> list.</p>
+<p>For every tool call, the MCP server must validate the credential and check whether the caller can use the tool on the requested resource. The client can supply any agent name in <code>_meta</code> through <code>tool_meta_resolver</code>. Use that unsigned label for logging and never grant access based on it.</p>
 <h3 id="mcp-tool-outputs-text-images-and-other-content">MCP tool outputs: text, images, and other content</h3>
 <p>When an MCP result uses its content blocks, the SDK forwards text content as text output and maps image content to image-type entries in the tool output. For other MCP content block types, including audio and resource blocks, the SDK forwards a text output whose value is the block's valid JSON serialization. Responses that contain multiple content blocks are forwarded as a list of output items. If <code>use_structured_content=True</code> selects a non-empty, non-error <code>structuredContent</code> payload, that structured payload takes precedence over these content blocks. Missing or empty structured content falls back to the content blocks.</p>
 <h2 id="3-http-with-sse-mcp-servers">3. HTTP with SSE MCP servers</h2>
