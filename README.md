@@ -4,7 +4,7 @@
 
 In v1 alpha, the **Codex harness** runs the agent loop in your Python app. Give the agent a task and a tool. Codex handles the calls between the model and your code.
 
-[Try the example](#find-a-meeting-time) · **[Install v1 alpha](#installation)**
+[Try the example](#find-a-meeting-time) · **[Install v1 alpha](#installation)** · [Read the docs](https://openai.github.io/openai-agents-python/beta/v1/)
 
 ## Why Codex?
 
