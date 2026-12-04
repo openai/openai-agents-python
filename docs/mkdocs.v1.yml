@@ -66,7 +66,7 @@ extra:
   generator: false
   language: en
   alternate: []
-  release_tag: v1.0.0-alpha.3
+  release_tag: v1.0.0-alpha.4
 nav:
   - Get started:
       - Overview: index.md
@@ -83,6 +83,8 @@ nav:
       - Agents and runs:
           - Agent and Runner: ref/codex/agent.md
           - Results: ref/codex/result.md
+          - Output validation: ref/codex/extensions/output.md
+          - JSON Schema: ref/codex/extensions/json_output.md
           - Items: ref/codex/items.md
           - Usage: ref/codex/usage.md
           - Streams: ref/codex/stream.md
@@ -92,6 +94,9 @@ nav:
           - Version: ref/codex/version.md
       - Tools and execution:
           - Function tools: ref/codex/tool.md
+          - Agent2Agent: ref/codex/extensions/a2a.md
+          - MCP: ref/codex/extensions/mcp.md
+          - Project instructions: ref/codex/extensions/project_instructions.md
           - Approvals: ref/codex/approvals.md
           - Hooks: ref/codex/hooks.md
           - Environments: ref/codex/environment.md
@@ -102,13 +107,8 @@ nav:
           - Stores: ref/codex/store.md
           - SQLite: ref/codex/sqlite.md
           - PostgreSQL: ref/codex/postgres.md
-      - Added after alpha.3:
-          - Agent2Agent: ref/codex/extensions/a2a.md
-          - MCP: ref/codex/extensions/mcp.md
-          - Output validation: ref/codex/extensions/output.md
-          - JSON Schema: ref/codex/extensions/json_output.md
-          - Project instructions: ref/codex/extensions/project_instructions.md
           - Redis: ref/codex/extensions/redis.md
           - Snapshot filtering: ref/codex/extensions/store_filter.md
+      - Testing and tracing:
           - Testing: ref/codex/testing.md
           - Tracing: ref/codex/extensions/tracing.md

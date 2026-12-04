@@ -1,6 +1,6 @@
 # Validate structured output
 
-In alpha.3, a Codex agent returns text or `None` in `result.output_text`. To get a typed value, ask for JSON and check the answer in Python. If you need to keep using `output_type`, [stay on Classic](migration.md#keep-an-existing-workflow-on-classic).
+A Codex agent returns text or `None` in `result.output_text`. To get a typed value, ask for JSON and check the answer in Python. If you need to keep using `output_type`, [stay on Classic](migration.md#keep-an-existing-workflow-on-classic).
 
 ## Read a year from JSON
 
@@ -64,9 +64,7 @@ On failure, the script exits without printing the rejected text or retrying. The
 ## Try JSON validation offline
 
 <details class="exercise" markdown="1">
-<summary>Development build · Check a streamed answer with JSON Schema</summary>
-
-Alpha.3 doesn't include `accept_output` or `json_schema_check`. [Build `v1-alpha` from source on Linux x86-64](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#build-from-source) to try them.
+<summary>Check a streamed answer with JSON Schema</summary>
 
 Save this as `tutor_check.py`. Run it in a separate process because `mock_responses` changes process-wide settings. It serves a scripted answer locally, so you don't need an API key.
 

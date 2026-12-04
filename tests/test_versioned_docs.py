@@ -305,16 +305,15 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     agent = (site / "ref/codex/agent/index.html").read_text()
     assert "Agent from this checkout." in agent
     assert 'href="../../../quickstart/#5-run-the-tutor"' in agent
-    assert 'blob/v1.0.0-alpha.3/src/openai_agents/codex/agent.py"' in agent
+    assert 'blob/v1.0.0-alpha.4/src/openai_agents/codex/agent.py"' in agent
     assert "Download Markdown" not in agent
     # A new module may appear in search before the sidebar lists it.
     new = (site / "ref/codex/new_feature/index.html").read_text()
-    assert "Alpha.3 does not include" in new
+    assert "Alpha.4 does not include" in new
     assert 'blob/v1-alpha/src/openai_agents/codex/new_feature.py"' in new
-    assert 'blob/v1.0.0-alpha.3/src/openai_agents/codex/new_feature.py"' not in new
-    # A worked example does not mean the module ships in the wheel.
+    assert 'blob/v1.0.0-alpha.4/src/openai_agents/codex/new_feature.py"' not in new
     testing = (site / "ref/codex/testing/index.html").read_text()
-    assert "Alpha.3 does not include" in testing
+    assert 'blob/v1.0.0-alpha.4/src/openai_agents/codex/testing.py"' in testing
     assert 'examples/codex/README.md#keep-a-session-with-one-owner-offline"' in testing
     assert "An authored note with literal <code>{{ example }}</code> text." in testing
     events = (site / "ref/codex/events/index.html").read_text()

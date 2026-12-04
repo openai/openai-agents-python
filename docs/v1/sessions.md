@@ -64,14 +64,18 @@ Each run makes a billable model request. Run the script twice from the same dire
 
 An unknown ID raises `SessionNotFound`. Check the ID and the database path. In a shared application, check that the caller can access the session before opening it.
 
+When upgrading from alpha.3, stop and upgrade all workers that share a Codex SQLite database together. The storage implementation now reclaims unused lock files. Back up the database before upgrading, and keep Classic session databases separate.
+
 ## Choose how to continue later
 
 - **Reopen by SDK session ID.** Use `storage=` as in the SQLite example. Save `session.id` before the first turn. After a graceful interruption, the SDK can save a checkpoint of the interrupted turn.
 - **Continue from a checkpoint.** Pass `state=result.state` to the next run. This leaves the original stored session unchanged. Add `storage=db` to save the copy under a new ID.
 
-The development branch deprecates `store=` and `conversation_id=`. With these older arguments, an unknown key starts a new conversation, and the SDK saves only completed turns. For new sessions, save the SDK's `session.id` alongside your application's record ID. An existing conversation key may differ from the SDK session ID.
+The `store=` and `conversation_id=` arguments are deprecated. With these older arguments, an unknown key starts a new conversation, and the SDK saves only completed turns. For new sessions, save the SDK's `session.id` alongside your application's record ID. An existing conversation key may differ from the SDK session ID.
 
-Recreate the agent with the tools, approval checks, and execution permissions you want to allow. In alpha.3, `state=` and `store=` skip the checks for missing callbacks or executors that apply when you resume with `session_id=`. The example uses `environment=None` to disable built-in shell and file access.
+Recreate the agent with the tools, approval checks, and execution permissions you want to allow. Resuming with `session_id=` checks saved requirements for callbacks and executors. The older `state=` and `store=` paths do not perform all of those checks. Snapshots that require tool transforms or policy timeouts use version 2 and require the saved tool policies on every resume path. Earlier SDK versions cannot read those snapshots. The example uses `environment=None` to disable built-in shell and file access.
+
+If an earlier alpha saved a compact conversation state, open that state on the original SDK with its matching agent settings and tools. Export `session.snapshot().to_json()` from the open session. On the new SDK, load the JSON with `ConversationState.from_json()` from `openai_agents.codex` and pass the state to `agent.session(state=..., environment=None)` to test it with your chosen prompt settings. Keep the original state until you verify the upgrade.
 
 Keep `tutor.db`, its `tutor.db.locks/` directory, and checkpoints private. A checkpoint can contain instructions, tool data, and workspace paths. It doesn't include the files in that workspace.
 
