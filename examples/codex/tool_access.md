@@ -1,10 +1,17 @@
 # Control tool access and handle failures
 
-Use these recipes with a `v1-alpha` installation that provides the extension imports. See [Application workflows](README.md#application-workflows) for setup. The functions below accept application-owned inputs and can be copied into an application.
+The Agent2Agent, MCP, and HTTP status examples require a [development build](../../native/codex/README.md#build-from-source). The project guidance also applies to alpha.3.
+
+- [Send a request to an approved agent](#dispatch-to-an-approved-a2a-agent).
+- [Expose a single MCP tool](#expose-selected-mcp-tools) on the worker or a [sandbox executor](#run-the-stdio-server-on-a-sandbox-executor).
+- [Provide reviewed project guidance](#load-explicit-project-guidance).
+- [Check HTTP status during a retry or failure](#handle-structured-gateway-status).
 
 ## Dispatch to an approved A2A agent
 
-Keep the card bytes and approved RPC URL in a trusted registry. Select one registry entry using an application-approved key. Do not derive the destination from a URL supplied by the card or by a model. Supply a nonblocking credential callback. On every request, it checks the caller's current entitlement and obtains a fresh token for the approved URL.
+For each Agent2Agent (A2A) peer, store the agent card as JSON bytes and the approved RPC URL in a trusted registry. Choose the registry key in your application. Never let the card or the model choose the destination.
+
+Supply two nonblocking functions. `entitled(url)` checks the caller's current access. `fresh_token(url)` returns a token for that URL.
 
 ```python
 from collections.abc import Callable, Mapping
@@ -37,11 +44,17 @@ async def status(client: A2AClient, owned_task: dict) -> dict:
     return await client.refresh_task(owned_task)
 ```
 
-The client verifies that the card advertises the approved JSON-RPC interface. Its credential callback runs before dispatch and status requests, so revocation stops subsequent requests. Keep task references bound to the same client and authenticated owner. The peer must enforce task ownership. Handle `A2AError.reason` without logging private peer data. A timeout or transport failure can leave delivery uncertain. Reconcile using an owned task reference when available instead of blindly sending the message again.
+Create the client with `approved_client(...)`, then call `await dispatch(client, text)`. The client checks that the card lists the approved JSON-RPC interface and sends the message once. The reply is a message or task dictionary.
+
+For a task, call `await status(client, owned_task)` with the same client and authenticated owner. The peer must enforce ownership. The client checks access again before each request.
+
+Handle `A2AError.reason` without logging private peer data. After a timeout or connection failure, the peer may still have received the message. If you have a task reference, check its status before sending again.
 
 ## Expose selected MCP tools
 
-Connect and clean up the MCP server in the application's owning task. Configure `max_retry_attempts=0`, a positive `max_list_pages`, and transport read limits before connecting. This helper accepts an already connected `MCPServerStdio` whose server exposes a tool named `lookup`.
+Choose a Model Context Protocol (MCP) server that provides `lookup`. Before connecting `MCPServerStdio`, set `max_retry_attempts=0` and a positive `max_list_pages`.
+
+For local stdio, supply a transport with a read limit through `streams_factory`. The [sandbox transport](#run-the-stdio-server-on-a-sandbox-executor) limits each line to 8 MiB.
 
 ```python
 from collections.abc import Callable
@@ -67,18 +80,28 @@ async def lookup_agent(
     lookup_name = tools[0].name
 
     def approve(request: ApprovalRequest) -> bool:
-        return request.kind == "function_tool" and entitled(lookup_name)
+        return (
+            request.kind == "function_tool"
+            and request.details.get("tool") == lookup_name
+            and entitled(lookup_name)
+        )
 
     return Agent(model=model, tools=tools, approval_handler=approve)
 ```
 
-The allowlist uses original MCP tool names. The adapter exposes `lookup` as `mcp_7_catalog_lookup`. Use the returned tool's `name` for application policy, not a call ID. The approval handler checks current authorization for every proposed call. This example registers only one tool. With multiple tools, match each request to its approved tool before granting access.
+Open and close the server in the same async task. While connected, call `await lookup_agent(server, model, entitled)` and run the returned agent.
 
-Discovery is eager and reads the server's tool metadata before applying the allowlist. Page and metadata limits also count tools hidden by a client filter. Configure the server to return only the required tools when discovery is too large. After a failed or cancelled call or a reconnect, discard the returned tools and discover them again.
+- **Discovery.** Use the original tool name, `lookup`, in `allowed_tools`. The SDK reads the metadata before filtering. Hidden tools count toward the limits too. If discovery exceeds them, reduce the tool list on the server.
+- **Approval.** Check the returned name, `mcp_7_catalog_lookup`, and the caller's current permission. The handler denies other requests. Check access to each record in the lookup service before reading or returning data.
+- **Output.** The 4,096-character limit applies to the whole JSON response, including the error flag. The transport reads the data before this check.
+
+After a failed or cancelled call or a reconnect, discard the old tools and call `lookup_agent` again.
 
 ### Run the stdio server on a sandbox executor
 
-Pass a `Sandbox` to `sandbox_stdio_server` to launch the server in the executor's working directory. The example uses `lookup_agent` above and assumes the executor has Python and a trusted `/opt/catalog/server.py` that provides `lookup`. Pass the same sandbox to `agent.run` to run built-in commands there too.
+Add this function to the `lookup_agent` example. The executor needs Python and a trusted `/opt/catalog/server.py` that exposes `lookup`.
+
+The server starts before tool approval, with the executor's privileges. It inherits the executor's core environment and any values you pass in `env`. Use an isolated executor for untrusted workloads. `local_sandbox` runs on the application host.
 
 ```python
 from openai_agents.codex import Sandbox
@@ -96,19 +119,21 @@ async def lookup_in_sandbox(
         return result.output_text
 ```
 
-The command starts before tool approval and runs with the executor's privileges. Use an isolated executor for untrusted workloads. `local_sandbox` runs on the application host. The child inherits the executor's core environment and any values you pass in `env`. A failed connection never falls back to a host launch. Leaving the block stops the server.
+Call `await lookup_in_sandbox(sandbox, model, entitled)`. The server starts in the executor's working directory. Built-in commands use the same sandbox. Leaving the block stops the server. A failed connection never falls back to a host launch.
 
 ## Load explicit project guidance
 
-For an agent that already runs in a trusted workspace, place reviewed project guidance in `AGENTS.md`. Codex discovers the file when it opens the workspace. Passing its contents through `Agent.instructions` as well would duplicate the guidance.
+If the agent already uses a trusted workspace, put reviewed guidance in `AGENTS.md`. Codex reads the file when it opens the workspace. Passing the same text through `Agent.instructions` would duplicate it.
 
-For a run with `environment=None`, pass reviewed text directly to `Agent(model=model, instructions=trusted_text)`. Enabling a workspace also grants access to shell and file tools.
+If the agent only needs instructions, pass trusted text to `Agent(model=model, instructions=trusted_text)` and use `await agent.run(prompt, environment=None)`. A workspace also grants access to built-in shell and file tools. Python tools can run in either setup.
 
-If your application reads instructions from custom files, enforce its file access and size limits before passing the text to the agent.
+The development branch deprecates `load_project_instructions`. If you read custom files, enforce your application's file permissions and size limits before passing the text to the agent.
 
 ## Handle structured gateway status
 
-Use `RunRetrying` for retry observations and `RunError` for a failed turn. Both expose `http_status_code`, which can be `None`. Classify the status without parsing exception messages or logging prompts, tool arguments, or raw errors.
+This example requires a development build. In alpha.3, neither `RunRetrying` nor `RunError` exposes `http_status_code`.
+
+Use `http_status_code` to classify retries and failures without parsing error messages. The status can be `None`.
 
 ```python
 from openai_agents.codex import RunError, RunRetrying, Session
@@ -136,4 +161,6 @@ async def observe(session: Session, prompt: str) -> list[tuple[str, str]]:
     return observations
 ```
 
-A retry event reports an engine retry already in progress. It does not authorize another application request. Treat an unknown status as an uncertain outcome. If a turn can write data or invoke tools, reconcile its side effects before retrying. Limit retries to operations that can safely be repeated, and bound the number of attempts.
+Call `await observe(session, prompt)` with an open session. A 401 response can produce `[("failure", "authorization")]` even if the engine made several HTTP requests. The stream doesn't report every attempt. Keep prompts, tool arguments, and raw errors out of logs.
+
+On `RunRetrying`, keep reading the stream. The engine is already retrying. If the turn fails, check for completed writes or tool calls even when the status is unknown. Retry only operations you can safely repeat, and limit the number of attempts.

@@ -1,12 +1,18 @@
 # Install v1 and run your first agent
 
-Install v1, check that the embedded Codex runtime loads, and run the history tutor from the v0 quickstart. A release wheel contains the Python SDK and compiled Rust runtime. pip installs the matching helper binaries. Installing a wheel needs Python and pip, without a Rust toolchain or separate Codex CLI installation. Building from source requires additional tools.
+Steps 1–4 set up v1.0.0-alpha.3 without making a model request. Step 5 runs a history tutor.
 
-<span id="1-create-a-separate-environment"></span>
+The wheel includes the Python SDK and the Codex runtime. You don't need a separate Codex CLI or Rust toolchain.
+
+<a id="1-create-a-separate-environment"></a>
 
 ## 1. Choose a Python environment
 
-Use your project's Python environment with 64-bit CPython 3.10–3.14. If you are starting a new project, you can create and activate a virtual environment.
+Use standard 64-bit CPython 3.10 through 3.14. Check for a [wheel for your platform](#2-install-v1) before you start. On macOS, use ARM64 Python on Apple Silicon. Alpha.3 has no Intel Mac wheel.
+
+In a new project directory, create and activate a virtual environment. Keep this terminal open for the rest of the guide.
+
+Both v0 and v1 use the package name `openai-agents`. Installing v1 replaces v0 in the active environment. If you already have a `.venv`, choose a new directory name in both commands.
 
 **macOS or Linux**
 
@@ -22,48 +28,87 @@ py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
+If activation fails, stop here. Before installing, run `python -c "import sys; print(sys.prefix)"` and check that the path points to the environment you just created.
+
 ## 2. Install v1
 
-If you need v0 and v1 installed side by side, use separate environments. Both versions use the `openai-agents` distribution name, so installing v1 replaces v0 in that environment.
+With your [virtual environment](#1-choose-a-python-environment) active, run the command for your platform. Each command verifies the SHA-256 hash of the [alpha.3 wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3). A plain `pip install openai-agents` can select v0.
 
-Open the latest v1 release on [GitHub Releases](https://github.com/openai/openai-agents-python/releases). Linux x86-64 users can also [build from source](#build-from-source).
-
-Use the wheel for the system running Python.
-
-| System | Platform tag |
-| --- | --- |
-| Linux x86-64, glibc 2.28 or newer | `manylinux_2_28_x86_64` |
-| Linux ARM64, glibc 2.28 or newer | `manylinux_2_28_aarch64` |
-| macOS 11 or newer, Apple Silicon | `macosx_11_0_arm64` |
-| Windows x64 | `win_amd64` |
-
-Copy the install command for your platform from the release notes and run it in your active environment. The command pins the wheel URL and SHA-256 digest. pip verifies the digest and installs the wheel and dependencies. An unpinned install by distribution name can still select v0.
-
-### Build from source
-
-For a source build on Linux x86-64, install Git, Rust 1.99.1 or later with Cargo, a C/C++ compiler, CMake, pkg-config, and OpenSSL development headers. The build also needs access to GitHub, crates.io, and your Python package index. Choose a v1 tag or branch containing `src/openai_agents/`. Replace `V1_REF` with that ref. For example, use the `v1-alpha` branch. Run the following commands in your project environment.
+<details class="install" markdown="1">
+<summary>macOS 11 or newer · Apple Silicon</summary>
 
 ```sh
-git clone --depth 1 --branch V1_REF https://github.com/openai/openai-agents-python.git
-cd openai-agents-python
-python -m pip install .
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-macosx_11_0_arm64.whl#sha256=cceaac9e998f590f91fd37e2292d807e246c3af1f24fbb49c3530f120c279ade"
 ```
 
-This compiles the Rust extension. See the [source build instructions](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#build-from-source) for prerequisites and supported build steps.
+</details>
+
+<details class="install" markdown="1">
+<summary>Linux · x86-64 · glibc 2.28 or newer</summary>
+
+```sh
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=69aa2d66eb0fa87e480e6e563adb6e4b3676e004c1387833dbb27cf0f1e2d2d8"
+```
+
+</details>
+
+<details class="install" markdown="1">
+<summary>Linux · ARM64 · glibc 2.28 or newer</summary>
+
+```sh
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=476146114344b2495cbd29e74dc9e42f225639575b0fb1af37ea4dcfa1e7c896"
+```
+
+</details>
+
+<details class="install" markdown="1">
+<summary>Windows · x64</summary>
+
+```powershell
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-win_amd64.whl#sha256=a23ef9969f083da80b3ec0d36f2f5451687da57f1ba0ccb40fb2887d0e6e37a9"
+```
+
+</details>
 
 ## 3. Check the installation
+
+Run the offline check. It needs no API key and makes no model request.
 
 ```sh
 python -I -m openai_agents.codex
 ```
 
-This loads the native extension and prints the linked **Codex runtime version**, not the Agents SDK version. It needs no API key and makes no model request. If Python cannot find `openai_agents`, run `python -m pip show openai-agents` in the active environment and check the release or source ref you installed.
+Expect `0.172.0`, the version of the embedded Codex runtime. If the check fails, run `python -m pip show openai-agents`. Confirm that the active environment contains SDK version `1.0.0a3`.
 
-## 4. Run the tutor
+<a id="4-run-the-tutor"></a>
 
-Set [`OPENAI_API_KEY`](https://platform.openai.com/docs/quickstart#create-and-export-an-api-key) in your environment. Set `OPENAI_MODEL` to a model ID your project can use with Codex. For example, use `export OPENAI_MODEL=gpt-5.4` in a POSIX shell or `$env:OPENAI_MODEL = "gpt-5.4"` in PowerShell.
+## 4. Set your API key and model
 
-Save this as `tutor.py`.
+Set the model and your [OpenAI API key](https://platform.openai.com/api-keys). Paste the key at the prompt so it stays out of your shell history.
+
+**macOS or Linux (Bash or Zsh)**
+
+```sh
+export OPENAI_MODEL="gpt-5.4"
+export OPENAI_API_KEY
+printf 'OpenAI API key: ' && read -rs OPENAI_API_KEY && echo
+```
+
+**Windows PowerShell**
+
+```powershell
+$env:OPENAI_MODEL = "gpt-5.4"
+$key = Read-Host "OpenAI API key" -AsSecureString
+$env:OPENAI_API_KEY = [Net.NetworkCredential]::new("", $key).Password
+```
+
+The example uses `gpt-5.4`. If your project lacks access, change `OPENAI_MODEL` to another [model](https://developers.openai.com/api/docs/models) that your project can use with Codex.
+
+Setup is complete. In this terminal, you can run the [meeting assistant](index.md#find-a-meeting-time) with `python meeting.py` or try the tutor below.
+
+## 5. Run the tutor
+
+Save this as `tutor.py`. The tutor needs no access to your shell or files.
 
 ```python
 import asyncio
@@ -71,44 +116,51 @@ import os
 
 from openai_agents import Agent
 
-
-async def main():
-    tutor = Agent(
-        model=os.environ["OPENAI_MODEL"],
-        instructions="You answer history questions clearly and concisely.",
-    )
-    result = await tutor.run("When did the Roman Empire fall?")
-    print(result.output_text)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+agent = Agent(
+    model=os.environ["OPENAI_MODEL"],
+    instructions="Answer history questions clearly and concisely.",
+)
+question = "When did the Western Roman Empire fall?"
+result = asyncio.run(agent.run(question))
+print(result.output_text)
 ```
 
-Run `python tutor.py`. The tutor makes a billable model request and prints its answer. Codex runs the loop locally and calls the model over the network. This example grants no shell or file tools.
+In alpha.3, [`instructions`](runtime.md#set-agent-instructions) adds to the default Codex prompt. `agent.run()` runs one turn. Read the answer from `result.output_text`.
 
-## Stream the answer
+In an async function or a notebook cell that supports `await`, replace the `asyncio.run()` line with `result = await agent.run(question)`.
 
-To print text as it arrives, add `from openai_agents.codex import TextDelta` to the imports in `tutor.py`. Replace the `tutor.run(...)` assignment and the `print(...)` line in `main()` with this block.
+The next command makes a billable request. By default, the SDK sends prompts and tool results to OpenAI's Responses API. See [data retention](runtime.md#zero-data-retention) for details.
 
-```python
-    async with tutor.stream("When did the Roman Empire fall?") as events:
-        async for event in events:
-            if isinstance(event, TextDelta):
-                print(event.delta, end="", flush=True)
-    print()
+```sh
+python tutor.py
 ```
 
-## Ask a follow-up
+Expect an answer such as "The Western Roman Empire fell in 476 CE." Try changing the question and running the script again. If you don't get an answer, [check your setup](#troubleshoot-setup) or [handle a failed turn](runtime.md#when-a-turn-fails).
 
-To give the tutor access to the first question and its answer during the second turn, keep a session open. Replace the two lines after the tutor definition in the original `main()` with this block.
+## Try another turn
 
-```python
-    async with tutor.session() as session:
-        first = await session.run("When did the Western Roman Empire fall?")
-        print(first.output_text)
-        second = await session.run("Who was emperor at the time?")
-        print(second.output_text)
-```
+<a id="stream-the-answer"></a>
+<a id="ask-a-follow-up"></a>
 
-Next, [give the agent a Python tool](runtime.md), [save a conversation](runtime.md#what-survives-the-turn), or [compare the same call in v0 and v1](migration.md).
+- [Stream a new answer](streaming.md#display-text-as-it-arrives) with `agent.stream()`.
+- [Ask a question and a follow-up](sessions.md#keep-a-session-open-for-follow-up-questions) in a single `agent.session()`.
+- [Add an order lookup tool](tools.md) or [compare the tutor with v0](migration.md).
+
+<a id="build-from-source"></a>
+
+For a Linux x86-64 source build, follow the [source build instructions](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#build-from-source).
+
+## Troubleshoot setup
+
+### ModuleNotFoundError
+
+- For `No module named 'openai_agents'`, activate your v1 environment and [check the installed version](#3-check-the-installation). If you have v0, [install v1 in a separate environment](#1-choose-a-python-environment).
+- For `No module named 'agents'` with v1 installed, [update your v0 imports](migration.md#keep-an-existing-workflow-on-classic).
+
+### Missing model
+
+If you get `KeyError: 'OPENAI_MODEL'`, [set your model and API key](#4-set-your-api-key-and-model) in the terminal where you run the tutor.
+
+### The wheel is not supported on this platform
+
+Run `python -m pip debug --verbose` and look under **Compatible tags**. [Choose a wheel](#2-install-v1) whose filename ends in a listed tag followed by `.whl`. For example, the Linux x86-64 wheel uses `cp310-abi3-manylinux_2_28_x86_64`.

@@ -1,6 +1,10 @@
 # Install v1 and run a Codex session
 
-The `openai-agents` wheel includes the compiled Codex engine. pip installs the matching helper binaries for commands and code mode.
+The [alpha.3 wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3) includes the Codex engine. pip installs the matching helper binaries. Features marked **development branch** require a [source build](#build-from-source) of `v1-alpha`.
+
+- [Install v1](#install-v1) and [run a first turn](#run-your-first-turn).
+- [Save conversations](#run-and-resume-a-conversation) and [choose an executor](#choose-where-to-run-commands).
+- [Configure hooks and approvals](#hooks-approvals-and-child-agents) and [review data retention](#hosting-and-data-retention).
 
 ## Install v1
 
@@ -17,29 +21,15 @@ Use standard 64-bit CPython 3.10 through 3.14. Choose the wheel for the system r
 
 ### Create an environment
 
-On Linux or macOS, open a terminal in your application directory.
-
-```sh
-python3 -m venv .venv
-. .venv/bin/activate
-```
-
-On Windows, open PowerShell in your application directory.
-
-```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-```
+v1 replaces v0 in the active Python environment. [Create and activate a separate virtual environment](../../docs/v1/quickstart.md#1-choose-a-python-environment) before installing v1.
 
 ### Install from a GitHub Release
 
-Open the latest v1 release on [GitHub Releases](https://github.com/openai/openai-agents-python/releases).
-
-Copy the install command for your platform from the release notes and run it in your activated environment. The command pins the wheel URL and SHA-256 digest. pip checks the digest, then installs the wheel and its dependencies. [Check the installation](#check-the-installation) before running an example.
+Run [your platform's install command](../../docs/v1/quickstart.md#2-install-v1) in the new environment. It downloads the [alpha.3 wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3) and checks its SHA-256 hash. Then [check the installation](#check-the-installation).
 
 ### Install optional dependencies
 
-Extras add dependencies for optional features. To add extras to a release installation, copy the quoted wheel URL from the release's installation command, including its `#sha256=` digest. Replace `WHEEL_URL` below with that complete URL and choose the extras you need.
+To add extras to alpha.3, copy the wheel URL from [your platform's command](../../docs/v1/quickstart.md#2-install-v1). Include the full `#sha256=` digest and omit the quotation marks. Replace `WHEEL_URL` in the command below and choose the extras you need.
 
 ```sh
 python -m pip install "openai-agents[voice,litellm] @ WHEEL_URL"
@@ -64,9 +54,9 @@ The command loads the native extension and prints the linked Codex version. It n
 
 ## Run your first turn
 
-Set `OPENAI_API_KEY` in your application environment. For the examples below, set `OPENAI_MODEL` to a model ID your project can use.
+[Set your API key and model](../../docs/v1/quickstart.md#4-set-your-api-key-and-model) and save this script as `first_turn.py`.
 
-Save this as `first_turn.py` and run `python first_turn.py`. Expect a billable model request and a printed reply. The built-in shell and file tools are disabled by default.
+Running `python first_turn.py` sends a billable model request. Shell and file tools are disabled by default.
 
 ```python
 import asyncio
@@ -84,13 +74,11 @@ async def main():
 asyncio.run(main())
 ```
 
-Use `agent.stream(prompt)` for live events or `agent.session()` to keep a conversation open across turns. Other Codex helpers live under `openai_agents.codex`. To port a v0 workflow, follow the [migration guide](../../MIGRATION.md).
-
-For Python application patterns on `v1-alpha`, see the [application workflow examples](./../../examples/codex/README.md#application-workflows).
+Expect the name of a neighborhood, such as Alfama. Use [`agent.stream()`](../../docs/v1/streaming.md) for live events or `agent.session()` for follow-up turns.
 
 ## Run and resume a conversation
 
-Save this as `resume.py` and run `python resume.py` with the same environment variables. Expect two billable turns. The example saves the first turn to SQLite and opens a fresh session by ID.
+Save this as `resume.py` and run `python resume.py` with the same environment variables. The example sends two billable requests and writes conversation data to SQLite. Keep `sessions.db` and its adjacent `sessions.db.locks/` directory private on a local filesystem.
 
 ```python
 import asyncio
@@ -116,7 +104,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Keep the database and its adjacent `sessions.db.locks/` directory private on a local filesystem. SQLite holds an exclusive lock per ID throughout each turn. A shared guard protects opening and removing temporary lock files. Normally, only the fixed gate file remains while the store is idle. Abrupt worker death releases ownership. The next owner of that ID can reclaim any unused file left behind. Upgrade all Codex workers sharing the database together.
+SQLite holds an exclusive lock per ID throughout each turn. On the **development branch**, a worker can reclaim unused lock files left by another worker that exited unexpectedly. Upgrade all workers sharing the database together.
 
 Treat snapshots as trusted application data. They include conversation history and can include instructions and a local workspace path. For multiple hosts, use a shared `SessionStorage` implementation with an exclusive lock per ID.
 
@@ -128,7 +116,7 @@ During a turn, `session.snapshot()` returns the previous checkpoint. Use `await 
 
 Sessions share a Tokio runtime and keep separate histories and callbacks. A native crash can terminate the Python worker. Start workers before opening a session, or use the `spawn` multiprocessing context.
 
-See [configure concurrent sessions](../../docs/v1/runtime.md#configure-concurrent-sessions) for temporary Codex homes, process-wide credentials, and endpoint settings.
+Try [reopening a SQLite session after Python exits](../../docs/v1/sessions.md#reopen-a-session-with-sqlite) or [compare storage options](../../docs/v1/sessions.md#choose-how-to-continue-later). See [configure concurrent sessions](../../docs/v1/runtime.md#configure-concurrent-sessions) for temporary Codex homes, process-wide credentials, and endpoint settings.
 
 ## Choose where to run commands
 
@@ -148,7 +136,7 @@ See the [runnable sandbox examples](../../examples/codex/README.md) for local an
 
 ### Start a direct listener
 
-Set `AGENTS_CODEX_SANDBOX_TOKEN_SHA256` on the executor to the SHA-256 hex digest of a random sandbox token, then start the listener.
+Set `AGENTS_CODEX_SANDBOX_TOKEN_SHA256` on the executor to the SHA-256 hex digest of a random sandbox token. The following command starts a network listener that can execute commands with the executor user's permissions.
 
 ```sh
 python -I -m openai_agents.codex.sandbox --listen ws://127.0.0.1:9000
@@ -160,7 +148,7 @@ Keep the raw token on the application worker and pass it as `Sandbox.token`. For
 
 Generate a random sandbox token and a separate registration token. Keep the raw sandbox token on the application worker. On the executor, set `AGENTS_CODEX_SANDBOX_TOKEN_SHA256` to its SHA-256 hex digest and `AGENTS_CODEX_GATEWAY_TOKEN` to the registration token. Put the registration token's SHA-256 digest in a JSON file on the gateway, keyed by sandbox ID.
 
-Start the gateway behind a TLS proxy that forwards WebSocket upgrades.
+The gateway accepts executor registrations and routes command traffic. Start it behind a TLS proxy that forwards WebSocket upgrades.
 
 ```sh
 python -m openai_agents.codex.sandbox.gateway --credentials registrations.json --port 8765
@@ -171,8 +159,10 @@ To embed the gateway in an application, keep `serve_gateway` open for the applic
 ```python
 from openai_agents.codex.sandbox.gateway import serve_gateway
 
-async with serve_gateway({"build-7": registration_digest}, port=8765):
-    await serve_application()
+
+async def run_server(registration_digest, serve_application):
+    async with serve_gateway({"build-7": registration_digest}, port=8765):
+        await serve_application()
 ```
 
 Here, `registration_digest` is the registration token's SHA-256 hex digest, and `serve_application` is your application's async entry point. The listener binds to loopback by default. You can also provide an `ssl.SSLContext` through `ssl` when serving TLS directly.
@@ -187,7 +177,9 @@ Pass `Sandbox(id="build-7", url="wss://gateway.example.com/sandboxes/build-7", c
 
 ## Store sessions in Postgres
 
-Install the `postgres` extra as described under [optional dependencies](#install-optional-dependencies). Initialize the store at application startup. Workers can resume a session using the same database and session ID.
+Install the [`postgres` extra](#install-optional-dependencies), set `DATABASE_URL` to a private test database, and [set your API key and model](../../docs/v1/quickstart.md#4-set-your-api-key-and-model).
+
+Save this as `booking.py`. The script creates the `agents_codex_conversations` table if needed. It makes billable model requests and saves both turns.
 
 ```python
 import asyncio
@@ -201,20 +193,39 @@ async def main():
     storage = PostgresConversationStore(os.environ["DATABASE_URL"])
     await storage.initialize()
     agent = Agent(model=os.environ["OPENAI_MODEL"])
-    async with agent.session(storage=storage) as session:
+
+    async with agent.session(storage=storage, environment=None) as session:
         session_id = session.id
-        # Save session_id in your application before starting the first turn.
-        await session.run("Pick a cafe in Lisbon.")
-    result = await agent.run("Why that one?", storage=storage, session_id=session_id)
+        print("Session ID:", session_id, flush=True)
+        await session.run("I booked a table at Elm Cafe.")
+
+    result = await agent.run(
+        "Which cafe did I book?",
+        storage=storage,
+        session_id=session_id,
+        environment=None,
+    )
     print(result.output_text)
 
 
 asyncio.run(main())
 ```
 
-The store holds a transaction and connection for each lock. If another worker holds the lock, the SDK raises `RunError` with code `conversation_busy`. If worker A opens a session and worker B updates it before worker A starts its turn, worker A receives `RunError` with code `session_changed`. Reopen the session by ID to read the latest checkpoint. If a commit fails, inspect the stored state before retrying because tools may already have performed side effects.
+Run `python booking.py`. Expect an answer naming Elm Cafe. Each run starts a new session.
+
+Initialize storage at application startup. Save `session.id` in your application before starting the first turn. Workers can resume using the same database and SDK session ID. Keep credentials and history private. Check the authenticated caller's access before opening a session.
+
+The store holds a connection and transaction for each lock. Handle `RunError` according to its code.
+
+- `conversation_busy` means another worker holds the lock. Retry after that worker releases it.
+- `session_changed` means another worker updated the checkpoint after your session opened. Reopen by ID to read the latest checkpoint.
+
+If a commit fails, inspect the stored state and any tool effects before retrying.
 
 ## Hooks, approvals, and child agents
+
+- **Alpha.3** supports [command hooks](#run-command-hooks-on-the-executor), [Python tool approvals](../../docs/v1/tools.md#approve-or-deny-a-call), and [native approvals](#review-native-requests). You can also [observe commands](#observe-streamed-items) and [configure child agents](#configure-child-agents).
+- **Development builds** add [tool transforms](#transform-tool-calls-on-the-development-branch), [output validation](#validate-final-text-after-the-turn), and [specialist agents as tools](../../examples/codex/README.md#trace-a-reviewed-result-offline).
 
 ### Run command hooks on the executor
 
@@ -243,13 +254,17 @@ agent = Agent(
 
 A `PreToolUse` hook can deny a covered call by exiting with code 2 and writing a reason to stderr. A command hook timeout can let the command proceed, so do not use hooks as the sole authorization control. A `PermissionRequest` hook can veto a native request before review. An allow result still proceeds to Guardian or your approval handler.
 
-Branch examples can also use `PreModelRequest` and `PostModelRequest` around logical model request attempts, rather than every HTTP retry. Use `SubagentStart` and `SubagentStop` for child lifecycle hooks. A `Stop` hook can provide feedback that requests continuation. Your application remains responsible for execution limits.
+Use `PreModelRequest` and `PostModelRequest` around a model request. These hooks do not run for every HTTP retry. Use `SubagentStart` and `SubagentStop` for child agents. A `Stop` hook can ask Codex to continue. Set execution limits in your application.
 
 ### Transform and approve Python tool calls
 
 For Python tools, request approval with `needs_approval=True` and provide a handler that returns a boolean. The handler runs on the Python worker, even when command hooks run on a remote executor.
 
-Return `False` from `approval_handler` to deny one call and let the agent continue. On this branch, the handler reviews the arguments after `input_transform`. Raising an exception in `input_transform` stops the turn with `ToolError`.
+Return `False` from `approval_handler` to deny one call and let the agent continue. A handler can be synchronous or async. In alpha.3, an exception or a non-boolean return stops the turn with `RunError(code="approval_error")`. Interrupting a session cancels pending async handlers.
+
+#### Transform tool calls on the development branch
+
+`input_transform`, `output_transform`, and `policy_timeout` require a [source build](#build-from-source). With an input transform, the approval handler reviews the modified arguments. Raising an exception in the transform stops the turn with `ToolError`.
 
 In this example, the handler approves `" public "` after normalization and rejects `"internal"` before `read_report` runs.
 
@@ -279,25 +294,33 @@ def review(request: ApprovalRequest) -> bool:
 agent = Agent(model=os.environ["OPENAI_MODEL"], tools=[read_report], approval_handler=review)
 ```
 
-A handler can be synchronous or async. For MCP tools on this branch, pass `needs_approval=True` to `openai_agents.codex.extensions.mcp.mcp_tools(...)` and check the returned tool name in your approval handler. Without transforms or `policy_timeout`, a handler exception or non-boolean return stops the turn with `RunError(code="approval_error")`. Interrupting a session cancels pending async handlers.
+For a decorated function without approval or an input transform, the model can correct invalid arguments in the same turn. Invalid arguments for a tool with approval or an input transform still stop the turn with `ToolError`.
 
-On this branch, `input_transform` replaces arguments before review and execution. `output_transform` filters returned text before Codex receives it. The original model call remains in history and events.
+For MCP tools, pass `needs_approval=True` to `openai_agents.codex.extensions.mcp.mcp_tools(...)` and check the returned tool name in your handler.
 
-The input transform and approval share one `policy_timeout` deadline, which also bounds dispatch to the function. The output transform gets a separate deadline after the function returns. Both deadlines use the same duration, which defaults to 30 seconds when transforms are enabled. Policy failures stop the turn with `ToolError`. Keep policy callbacks free of protected side effects because a timeout cannot stop all callback code.
+`input_transform` replaces arguments before review and execution. `output_transform` filters returned text before Codex receives it. The original model call remains in history and events.
+
+The input transform, approval, and dispatch to the function share one `policy_timeout` deadline. The output transform gets a separate deadline after the function returns. Both use the same duration, which defaults to 30 seconds with transforms enabled.
+
+With transforms or a timeout, policy failures stop the turn with `ToolError`. Otherwise, a handler exception or a non-boolean return still raises `RunError(code="approval_error")`. Keep protected actions out of these callbacks. A timeout cannot stop all callback code.
 
 ### Review native requests
 
 For native command, patch, or permission requests, inspect the request's `kind` and `details`. Set `guardian=True` for automatic review of eligible native requests. Guardian makes a separate model request. Stream `GuardianAssessment` events to observe its decision. Use `approval_policy="untrusted"` to request review for commands outside Codex's trusted set. The default native approval policy is `on-request` with a handler or Guardian and `never` otherwise.
 
-For an unattended worker, return `False` for requests the application cannot approve. The native `never` policy suppresses approval requests rather than denying every command. Commands allowed by the execution profile can still run. Python functions marked `needs_approval=True` require their own handler decision regardless of the native policy.
+For an unattended worker, return `False` for requests the application cannot approve. The native `never` policy suppresses approval requests. It does not deny every command. Commands allowed by the execution profile can still run. Python functions marked `needs_approval=True` require their own handler decision regardless of the native policy.
 
 ### Observe streamed items
 
-Stream events report activity without authorizing calls. `HookStarted` and `HookCompleted` describe hook runs. A `PostToolUse` command hook receives JSON after a covered call, but its payload does not provide a structured command exit code. Match `CommandOutputDelta.item_id` to the completed `CommandExecutionItem.id` to associate output with a command. The completed item's `exit_code` can be `None`. With the report agent above, observe command status without logging command content or output.
+Stream events report command activity. They don't grant permission to run a command. This alpha.3 example prints IDs, status, and exit codes. It omits the command and its output.
+
+After [setting your API key and model](../../docs/v1/quickstart.md#4-set-your-api-key-and-model), save this as `observe.py`. Put a disposable project with tests in `./repo-copy`. The agent can modify that directory and may be able to read outside it. Review [local workspace permissions](../../docs/v1/runtime.md#where-code-runs) before running the script.
 
 ```python
 import asyncio
+import os
 
+from openai_agents import Agent
 from openai_agents.codex import (
     CommandExecutionItem,
     CommandOutputDelta,
@@ -305,34 +328,44 @@ from openai_agents.codex import (
     LocalEnvironment,
 )
 
+
 async def observe():
-    async with agent.stream(
-        "Run the tests.", environment=LocalEnvironment(workspace_directory="./repo")
-    ) as events:
+    agent = Agent(model=os.environ["OPENAI_MODEL"])
+    workspace = LocalEnvironment(workspace_directory="./repo-copy")
+    async with agent.stream("Run the tests.", environment=workspace) as events:
         async for event in events:
             if isinstance(event, CommandOutputDelta):
                 print("Command output received", event.item_id)
-            elif isinstance(event, ItemCompleted) and isinstance(event.item, CommandExecutionItem):
-                print("Command completed", event.item.id, event.item.exit_code)
+            elif isinstance(event, ItemCompleted):
+                item = event.item
+                if isinstance(item, CommandExecutionItem):
+                    print("Command", item.id, item.status, item.exit_code)
+
 
 asyncio.run(observe())
 ```
 
+Run `python observe.py` from the directory containing `repo-copy`. It makes billable model requests. If the agent runs a command, match `CommandOutputDelta.item_id` to the completed item's `id` when present. If `exit_code` is `None`, don't assume the command succeeded.
+
+`HookStarted` and `HookCompleted` describe hook runs. A `PostToolUse` hook doesn't receive a structured command exit code. To show the model's reply, [stream the text](../../docs/v1/streaming.md).
+
 ### Validate final text after the turn
 
-The branch helper `accept_output` from `openai_agents.codex.extensions.output` checks settled text after the turn and returns the accepted text. Rejection does not undo history or tool effects. See the offline trace example in the application workflows linked above.
+On the **development branch**, pass a stream or a run awaitable to `accept_output` from `openai_agents.codex.extensions.output`. It waits for the completed turn, rejects missing text or trailing commentary, and runs your async `check` function. On success, read `text` from the returned `AcceptedOutput`. Rejection leaves history and tool effects in place.
+
+Try [checking a JSON answer offline](../../docs/v1/results.md#try-json-validation-offline) or [tracing an accepted answer](../../examples/codex/README.md#trace-a-reviewed-result-offline).
 
 ### Configure child agents
 
 Set `subagents=True` on the agent to enable Codex collaboration tools. Native children share the execution environment and inherit hooks, the reviewer, and Python tools. They can call those Python tools on the worker. A handler can receive concurrent requests from multiple threads, so use `request.thread_id` to distinguish them. The parent stream omits most child events, including child text and command output, although hook and Guardian events can include child thread IDs.
 
-The parent can use `wait_agent` to collect a child's answer and send follow-ups while the session remains open. Closing the session closes the child tree. Checkpoints retain child histories. Supply current tools, hooks, and permissions again when resuming. As a branch example, expose a separately configured specialist through `Agent.as_tool()`.
+The parent can use `wait_agent` to collect a child's answer and send follow-ups while the session remains open. Closing the session closes the child tree. Checkpoints retain child histories. Supply current tools, hooks, and permissions again when resuming. On the **development branch**, use `Agent.as_tool()` to expose a separately configured specialist.
 
 ## Hosting and data retention
 
 ### Run the loop on your infrastructure
 
-You can run the Agents SDK entirely on your own infrastructure. By default, the SDK keeps Codex session history in memory and doesn't retain it after your Python process exits. To keep that history, [save a checkpoint or use a persistent session store](#run-and-resume-a-conversation).
+You can run the Agents SDK entirely on your own infrastructure. By default, the SDK keeps Codex session history in memory and does not retain it after your Python process exits. To keep that history, [save a checkpoint or use a persistent session store](#run-and-resume-a-conversation).
 
 The Codex loop and Python function tools run in your Python worker. The tools use your application's permissions. A workspace or sandbox selects where shell commands and file operations run.
 
@@ -349,16 +382,16 @@ By default, the SDK sends prompts and tool results to OpenAI's Responses API, ev
 
 In either case, check what your tools and application save, including checkpoints, logs, and traces.
 
-For Classic runs, set `OPENAI_AGENTS_DISABLE_TRACING=1` before application startup and keep [Python tracing](https://openai.github.io/openai-agents-python/tracing/) disabled in your code. Configure Codex telemetry separately, including any OpenTelemetry exporters in your application.
+For Classic runs, set `OPENAI_AGENTS_DISABLE_TRACING=1` before application startup and keep [Python tracing](https://openai.github.io/openai-agents-python/beta/tracing/) disabled in your code. Configure Codex telemetry separately, including any OpenTelemetry exporters in your application.
 
 ## Build from source
 
 To try unreleased changes on Linux x86-64, use Git, Rust 1.99.1 or later with Cargo, a C/C++ compiler, CMake, pkg-config and OpenSSL development headers. Allow access to GitHub, crates.io and your Python package index.
 
-Choose a v1 tag or branch that contains `src/openai_agents/`. Replace `V1_REF` with that tag or branch name.
+Clone the development branch. To build a specific release, replace `v1-alpha` with its v1 tag.
 
 ```sh
-git clone --depth 1 --branch V1_REF https://github.com/openai/openai-agents-python.git
+git clone --depth 1 --branch v1-alpha https://github.com/openai/openai-agents-python.git
 cd openai-agents-python
 ```
 
@@ -369,6 +402,16 @@ python -m pip install .
 python -I -m openai_agents.codex
 ```
 
+The development build and alpha.3 can report the same SDK and Codex versions. Before running the offline examples, check that you can import their test helper.
+
+```sh
+python -I -c "from openai_agents.codex.testing import mock_responses"
+```
+
+If the import succeeds, the command exits without output. Alpha.3 raises `ModuleNotFoundError`. To run the examples, activate the environment where you installed `v1-alpha`.
+
 ## Test without an API key
 
-From the repository root with the v1 SDK installed, run `python -m pip install pytest` and `python -I -m pytest native/codex/tests`. These tests use a loopback model server. The PostgreSQL tests also require `psycopg[binary]>=3.2,<4` and local PostgreSQL server tools.
+Use a checkout that matches the installed SDK. From the repository root, run `python -m pip install pytest` and `python -I -m pytest native/codex/tests`. These tests use a local model server. The PostgreSQL tests also require `psycopg[binary]>=3.2,<4` and local PostgreSQL server tools.
+
+For smaller examples on the development branch, [trace a run or reconnect to a live session offline](../../examples/codex/README.md#application-workflows).

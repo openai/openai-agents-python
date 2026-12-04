@@ -114,6 +114,14 @@ def combine(site: Path, v1_site: Path) -> None:
             )
             if label == "v0":
                 html = redirect_v0_home_links(html, relative, directory, site)
+            else:
+                # GitHub Markdown links to the combined site under /beta/.
+                # Resolve those links inside this build and leave production links alone.
+                site_root = Path(os.path.relpath(site, directory)).as_posix()
+                html = html.replace(
+                    '<a href="https://openai.github.io/openai-agents-python/beta/',
+                    f'<a href="{site_root}/',
+                )
             v1_link = page_link(directory, v1, v1_pages, relative)
             v0_link = page_link(directory, site, v0_pages, relative, home=site / V0_HOME)
             menu = f"""<div class="md-version" style="position: relative">

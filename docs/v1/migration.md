@@ -1,78 +1,76 @@
-# Compare v0 and v1
+<a id="compare-v0-and-v1"></a>
 
-Both versions use the `openai-agents` distribution name. The **import selects the runtime**. A v0 release provides the Python agent loop, or harness, under `agents`. In v1, `openai_agents` runs the embedded Codex core. **Classic**, under `openai_agents.classic`, packages the v0 Python loop as a supported transition path. Classic is planned for removal in a future release. There is no `agents` alias in v1. [Install v1 in a separate environment](quickstart.md) to try the same request with both versions.
+# Migrating from v0
 
-## The same tutor, side by side
+v0 and v1 use the same `openai-agents` distribution name. Keep your v0 dependency lock and [install alpha.3 in a separate environment](quickstart.md) to try v1. The import selects the runtime. The alpha.3 wheel uses `openai_agents` and has no `agents` alias.
 
-In v1, import `Agent` from `openai_agents` and call `await tutor.run(q)`. Set `OPENAI_API_KEY` and `OPENAI_MODEL` in each environment as described in the [quickstart](quickstart.md#4-run-the-tutor).
+<a id="keep-a-workflow-on-the-python-loop"></a>
 
-<div class="grid" markdown>
+## Keep an existing workflow on Classic
 
-```python title="v0 · Python" hl_lines="4 10 14 15"
+Classic keeps the v0 Python loop. To keep using `Agent`, `Runner`, and `function_tool`, update your import.
+
+```python
+from openai_agents.classic import Agent, Runner, function_tool
+```
+
+- For Realtime, change `agents.realtime` to `openai_agents.realtime`. Keep `RealtimeRunner` in alpha.3. On the development branch, open the session with `async with agent.start() as session`.
+- For `VoicePipeline`, change `agents.voice` to `openai_agents.classic.voice` and [install the `voice` extra](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#install-optional-dependencies).
+- For Temporal 1.28.0, [load the experimental adapter](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/temporal.md) from a development build before you import workflows or Temporal's Agents plugin. It maps `agents` to Classic for the life of the process.
+
+Keep workflows on Classic when they need Python model adapters, handoffs, guardrails, typed outputs, or Python tracing. Classic also retains the experimental `codex_tool` for delegating tasks to the Codex CLI. Use Classic Python tools with Classic and Realtime agents.
+
+During v1.x, Classic support focuses on major bugs and security fixes. Classic is planned for removal in a future release.
+
+Continue using the [v0 guides](https://openai.github.io/openai-agents-python/beta/v0.html) with the updated imports. The [repository migration guide](https://github.com/openai/openai-agents-python/blob/v1-alpha/MIGRATION.md#update-existing-imports) lists additional mappings and optional dependencies.
+
+<a id="the-same-tutor-side-by-side"></a>
+
+## Compare a tutor run
+
+Set `OPENAI_API_KEY` and `OPENAI_MODEL` in each environment. Both examples make billable model requests.
+
+The v0 tutor uses the Python runner and reads `final_output`.
+
+```python
 import asyncio
 import os
 
 from agents import Agent, Runner
 
-
-async def main():
-    model = os.environ["OPENAI_MODEL"]
-    tutor = Agent(
-        name="Tutor",
-        model=model,
-    )
-    q = "Why was Rome built on hills?"
-    result = await Runner.run(tutor, q)
-    print(result.final_output)
-
-
-asyncio.run(main())
+tutor = Agent(name="Tutor", model=os.environ["OPENAI_MODEL"])
+question = "When did the Western Roman Empire fall?"
+result = asyncio.run(Runner.run(tutor, question))
+print(result.final_output)
 ```
 
-```python title="v1 · Codex" hl_lines="4 9 11 12"
+The v1 tutor uses Codex and reads `output_text`.
+
+```python
 import asyncio
 import os
 
 from openai_agents import Agent
 
-
-async def main():
-    model = os.environ["OPENAI_MODEL"]
-    tutor = Agent(model=model)
-    q = "Why was Rome built on hills?"
-    result = await tutor.run(q)
-    print(result.output_text)
-
-
-asyncio.run(main())
+tutor = Agent(model=os.environ["OPENAI_MODEL"])
+question = "When did the Western Roman Empire fall?"
+result = asyncio.run(tutor.run(question))
+print(result.output_text)
 ```
 
-</div>
+Save each example as `tutor.py` in its own environment and run `python tutor.py`. Each answer should identify 476 CE. To keep the first example on Classic with v1 installed, change its import to `from openai_agents.classic import Agent, Runner`.
 
-Save either example as `tutor.py` and run `python tutor.py` in its environment. Each makes a billable request. To run the **v0** example with the v1 wheel, change its import to `from openai_agents.classic import Agent, Runner`.
+<a id="what-changes-when-you-choose-codex"></a>
 
-## What changes when you choose Codex?
+## Port a workflow to Codex
 
-| Task | Python loop (v0) | Codex runtime (v1 default) |
-| --- | --- | --- |
-| Define an agent | `Agent(name=...)` requires a name and can use a default model. | Pass a model ID to [`Agent(model=...)`](ref/codex/agent.md) and omit the deprecated `name` argument. Codex appends `instructions` to its base instructions. |
-| Run a turn | `await Runner.run(agent, prompt)` | Call `await agent.run(prompt)` and drop the `Runner` import. The Codex `Runner` is deprecated. |
-| Read the answer | `result.final_output` can be text or a typed value. | `result.output_text` is text or `None`. |
-| Register a function | Decorate the function with `agents.decorators.tool` or `agents.function_tool`. | Decorate it with [`openai_agents.codex.function_tool`](ref/codex/tool.md) and pass it in `Agent(tools=[...])`. |
-| Stream a turn | `Runner.run_streamed(agent, prompt)`, then iterate over `result.stream_events()`. | `async with agent.stream(prompt) as events`, then iterate over `events`. Use `await events.get_final_result()` for the result. The event types differ. |
-| Continue a conversation | Pass a session to `Runner.run` or reuse `result.to_input_list()`. | Open a [Codex session](ref/codex/session.md) for multiple turns, pass `state=result.state` to the next run, or resume by ID with Codex storage. |
+Work through one workflow at a time.
 
-## Keep a workflow on the Python loop
+1. **Set the model.** Pass a model ID to `Agent` and omit `name`. Check whether [your instructions](runtime.md#set-agent-instructions) extend or replace the default Codex prompt.
+2. **Run a turn.** Use `await agent.run(prompt)` and drop the Codex `Runner` import. The development branch deprecates Codex `Runner` and `Agent.name`. Classic still uses its own `Runner`.
+3. **Check the output.** Read `result.output_text`, which returns text or `None`. For a typed value, [validate a JSON answer](results.md) or keep `output_type` on Classic.
+4. **Register tools.** Import `function_tool` from `openai_agents.codex`. Follow the [tool and approval example](tools.md) to register functions and check calls.
+5. **Update streaming.** Replace `Runner.run_streamed()` and `stream_events()` with `agent.stream()`. Handle [Codex events](streaming.md) and await `get_final_result()`.
+6. **Start a new conversation.** v0 can pass a session to `Runner.run()` or reuse `to_input_list()`. In Codex, [open a session, pass a checkpoint, or resume by ID](sessions.md).
 
-Classic lets you move one workflow at a time. Support during v1.x focuses on major bugs and security fixes. For an existing v0 installation, the version menu takes you back to the v0 guides and their original imports. If you've installed v1, use the following paths for the Python APIs.
-
-| v0 import | v1 import |
-| --- | --- |
-| `from agents import Agent, Runner` | `from openai_agents.classic import Agent, Runner` |
-| `from agents import function_tool` | `from openai_agents.classic import function_tool` |
-| `from agents.voice import VoicePipeline` | `from openai_agents.classic.voice import VoicePipeline` |
-| `from agents.realtime import RealtimeAgent` | `from openai_agents.realtime import RealtimeAgent` |
-
-Keep Classic tools with Classic and Realtime agents. If a workflow depends on Python model adapters, handoffs, guardrails, typed outputs, or tracing, you can keep it on Classic while you decide what to port. Classic also retains the experimental `codex_tool` that lets the Python runner delegate a task to the Codex CLI. With the v1 root import, Codex runs the whole conversation.
-
-Changing imports doesn't convert tools or saved state. Keep existing sessions with their original loop and give new Codex conversations a separate store. See the [v1 migration guide](https://github.com/openai/openai-agents-python/blob/v1-alpha/MIGRATION.md#update-existing-imports) for Realtime session startup, optional dependencies, and more import mappings, or [follow a Codex tool call](runtime.md).
+Changing imports doesn't convert tools or saved conversations. Keep v0 and Classic sessions in their existing stores. Start Codex conversations in a separate store.

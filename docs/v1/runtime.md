@@ -1,77 +1,55 @@
 # How the Codex runtime works
 
-The **Codex harness** runs the agent loop inside your Python process. When you call `await agent.run(prompt)`, the Rust Codex core sends a request to the model. If the model requests a tool, the harness runs the tool and sends the result back to the model. This repeats until the turn ends.
+Codex runs the agent loop inside your Python process. It sends requests to OpenAI's Responses API by default. Your Python worker runs application tools, and the model usually runs remotely.
 
-## Follow an order lookup through one turn
+<a id="follow-an-order-lookup-through-one-turn"></a>
 
-Suppose a customer asks when their order will arrive. Only your application knows how to look up an order. You can give Codex a Python function that does just that. After the [installation check](quickstart.md#3-check-the-installation), set `OPENAI_API_KEY` and `OPENAI_MODEL` as in the [quickstart](quickstart.md#4-run-the-tutor). Save the example as `orders.py` and run `python orders.py`. It uses sample order data and makes billable model requests.
+## One turn of the agent loop
 
-```python
-import asyncio
-import os
+In the [meeting example](index.md#find-a-meeting-time), one turn can include more than one tool call.
 
-from openai_agents import Agent
-from openai_agents.codex import function_tool
+1. Codex sends the prompt and the tool's name, description, and input schema to the model. The function body stays in your app.
+2. The model can ask for `open_slots(person="Ana")` and `open_slots(person="Ben")`. The SDK runs the Python function for each person.
+3. Codex sends the available times back to the model. The model can use them to find the shared slot at 11:00 UTC.
 
+Use `await agent.run(prompt)` for a completed turn or [stream events](streaming.md) during the turn. [`RunResult`](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/result/#openai_agents.codex.result.RunResult) includes the last assistant message's text, if available. It also includes items from the turn, token usage, and a conversation checkpoint.
 
-@function_tool
-def delivery_date(order_id: str) -> str:
-    """Look up the expected delivery date for an order."""
-    return {"A12": "Friday"}.get(order_id, "Unknown order")
+[Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) explains how the [Codex core](https://github.com/openai/codex) manages a turn. [Unlocking the Codex harness](https://openai.com/index/unlocking-the-codex-harness/) describes access to that core through the App Server. The Python SDK calls the core in process.
 
+## Set agent instructions
 
-async def main():
-    agent = Agent(
-        model=os.environ["OPENAI_MODEL"],
-        instructions="Use delivery_date to check the order before you answer.",
-        tools=[delivery_date],
-    )
-    result = await agent.run("When will order A12 arrive?")
-    print(result.output_text)
+Set `instructions` on `Agent` for guidance across turns. Pass each task to `agent.run()`.
 
+- **Alpha.3.** Setting `instructions="Use metric units."` adds that rule to the default Codex prompt.
+- **Development branch.** The same setting replaces the default prompt with just "Use metric units." To append the rule, add `instructions_mode="codex"`.
 
-if __name__ == "__main__":
-    asyncio.run(main())
-```
+Omit `instructions` or pass `None` to keep the default prompt. Only development builds support `Agent.instructions_mode`. In the default `"custom"` mode, `instructions=""` clears the base prompt. In `"codex"` mode, it keeps the prompt.
 
-When the model requests the lookup, the turn goes through four steps.
-
-1. **Python starts the turn.** `agent.run(prompt)` passes the prompt, instructions, and tool definition through a Python binding (PyO3) to the Rust Codex engine in the same process.
-2. **Codex calls the model.** The model sees the description and argument schema for `delivery_date`. It can request a call with `order_id="A12"`. The function body stays in your application.
-3. **Python runs the tool.** The SDK dispatches the call to `delivery_date` on your worker. Codex adds the returned value, `Friday`, to the conversation and sends the next request. A turn can include several tool calls.
-4. **Python receives the result.** When the model finishes, the [result](ref/codex/result.md) includes the reply, the items produced during the turn, usage, and a checkpoint. For a live UI, use `agent.stream(prompt)` to receive [events](ref/codex/events.md) as the turn progresses.
-
-In a real application, check that the current user can access the order inside the tool. For a tool that changes an address, you can use `@function_tool(needs_approval=True)` and provide an `approval_handler` on the agent. The [approval handler](ref/codex/approvals.md) decides whether to allow that invocation. Return `False` to deny one call before the tool runs and let the agent continue. See the [tool approval example on the development branch](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#transform-and-approve-python-tool-calls) for argument normalization and single-call denial.
-
-For the design behind the loop, see [Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) and [Unlocking the Codex harness](https://openai.com/index/unlocking-the-codex-harness/). The latter describes the App Server, another way to embed the same core. The Python SDK calls the core in process.
+The development build adapts the [bundled Codex prompts](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/models.json) to start with "You are an AI agent." Codex sends permission and skill instructions separately, even if you replace or clear the base prompt.
 
 ## Where code runs
 
-The wheel embeds Codex in your Python worker, so you don't have to start a Codex service or manage a CLI process for each conversation. Sessions in a worker share a Rust async runtime (Tokio). Each session has its own history and callbacks. The model still runs remotely. Commands can use helper processes.
+The release wheel embeds the Rust Codex core in your Python worker. Choose where the agent can run commands and work with files.
 
-A new session starts without built-in shell or file tools. Pass an [environment](ref/codex/environment.md) to `agent.run()` or `agent.session()` when the task needs them.
+- **No executor.** By default, a new session has no built-in shell or file tools. Python tools still work.
+- **Local workspace.** Use `LocalEnvironment` to run commands on your worker. Set `workspace_directory` to the project directory.
+- **Connected executor.** Use `Sandbox` to run commands on a [Codex execution server](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#choose-where-to-run-commands).
 
-| Environment | Where shell commands and file operations run |
-| --- | --- |
-| Omitted on a new session, or `None` | No built-in shell or file executor. The order lookup above works in this mode. |
-| `LocalEnvironment(workspace_directory="./repo")` | On the worker, in the workspace you select. |
-| `Sandbox(...)` | On the Codex execution server you connect to. |
+Import `LocalEnvironment`, `Sandbox`, and `local_sandbox` from `openai_agents.codex`.
 
-Import `LocalEnvironment` and `Sandbox` from `openai_agents.codex`. In all three cases, Python function tools run on your worker with your application's permissions. Your approval handler also runs on the worker. If your application starts a stdio MCP server, choosing a command sandbox does not move that server into the sandbox.
+The [shipping example](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md#fix-a-shipping-calculation) uses `async with local_sandbox(directory) as box` to start a local execution server. Pass the resulting `Sandbox` to `agent.run()` as `environment=box`. The server stops when the block ends.
 
-With `LocalEnvironment`, Codex uses a workspace-write permission profile that limits ordinary writes to the selected workspace and permitted temporary paths. Commands can generally read paths outside the workspace. Commands inherit a limited set of core environment variables rather than the worker's full environment.
+### Local shell and file permissions
 
-A linked Git worktree can need writes to Git metadata outside the workspace. Use a disposable repository copy or an executor configured for the required paths. Your application must enforce permissions inside Python functions and choose any additional host isolation it needs. The workspace setting alone does not guarantee containment of the worker.
+Both `LocalEnvironment` and `local_sandbox()` can run commands that read files outside the workspace. To restrict which files an agent can read, run commands on an isolated host with only the files it needs.
 
-### Configure concurrent sessions
+With `LocalEnvironment`, commands normally write only to the workspace and allowed temporary paths. They inherit a limited set of environment variables.
 
-The SDK creates a separate temporary Codex home for each open session. You do not need to change `CODEX_HOME` for each session. The embedded runtime ignores the inherited Codex home and project configuration files. Configure agents through SDK arguments, and use [session storage](#what-survives-the-turn) to retain conversation history after a session closes.
-
-`OPENAI_API_KEY` and `OPENAI_BASE_URL` are process-wide environment variables. Set them before opening sessions, and leave them unchanged while sessions are running. For simultaneous sessions that need different credentials or endpoints, use separate worker processes.
+Python tools, approval handlers, and application-started stdio MCP servers run on your worker with its permissions, even when native commands run remotely. Enforce application authorization inside [Python tools](tools.md#approve-or-deny-a-call).
 
 ### Investigate a failing test
 
-Make a disposable copy of your repository at `./repo-copy`. Prepare the test dependencies in that copy. Set `OPENAI_API_KEY` and `OPENAI_MODEL` as in the [quickstart](quickstart.md#4-run-the-tutor), then save this script as `investigate.py` outside the copy. The agent can change files in `./repo-copy` and make billable model requests.
+Prepare a disposable repository copy at `./repo-copy` with its test dependencies installed. The agent can modify that copy and run commands. Keep secrets and valuable files out of it. [Set up the SDK and credentials](quickstart.md), then save this as `investigate.py` outside the copy. Running it makes billable model requests.
 
 ```python
 import asyncio
@@ -84,41 +62,71 @@ from openai_agents.codex import LocalEnvironment
 async def main():
     agent = Agent(model=os.environ["OPENAI_MODEL"])
     result = await agent.run(
-        "Investigate the failing test, fix the cause, and rerun the test.",
-        environment=LocalEnvironment(workspace_directory="./repo-copy"),
+        "Investigate the failing test, fix its cause, and rerun it.",
+        environment=LocalEnvironment(workspace_directory="repo-copy"),
     )
     print(result.output_text)
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+asyncio.run(main())
 ```
 
-Run `python investigate.py` from the directory containing `repo-copy`. Codex can give the test output to the model, apply a requested edit, and rerun the test. Inspect the resulting diff and test output before using the changes.
+Run `python investigate.py`. Inspect the changes and test output before using the fix. A linked Git worktree can require writes to metadata outside the workspace, so use a disposable repository copy for this example.
 
-Set `approval_handler` if your application needs to review commands or patches that Codex asks to approve. If you omit `approval_policy`, Codex uses `on-request` when you provide an `approval_handler` or set `guardian=True`. Otherwise, it uses `never`. For native commands and patches, `never` means Codex does not request approval. The `never` policy does not by itself determine whether a command is allowed or blocked.
+For commands and patches, `approval_policy` defaults to `on-request` with an `approval_handler` or `guardian=True`. Otherwise, it defaults to `never`. With `never`, Codex skips approval requests and can still run commands allowed by the execution environment. [Python tools](tools.md#approve-or-deny-a-call) marked `needs_approval=True` require a separate handler decision.
+
+<a id="configure-concurrent-sessions"></a>
+
+### Configure workers and sessions
+
+Sessions in a worker share a Tokio async runtime, with separate history and callbacks per session. Each open session gets a temporary Codex home. The embedded runtime ignores inherited `CODEX_HOME` and project configuration files, so configure agents through SDK arguments.
+
+Set `OPENAI_API_KEY` and any `OPENAI_BASE_URL` override before opening sessions. Keep these process-wide values unchanged while sessions run. Use separate workers for different credentials or endpoints. Start forked workers before opening Codex sessions, or use Python's `spawn` multiprocessing context.
 
 ## What survives the turn
 
-By default, the SDK keeps Codex session history in memory and doesn't retain it after your Python process exits.
+Use a [session](sessions.md) for follow-up turns. History stays in memory by default. Save `result.state` for a checkpoint, or use session storage to resume by ID.
 
-Use `agent.run()` for one completed turn or `agent.stream()` for live events. For follow-up turns, keep `async with agent.session() as session` open and use `session.run()` or `session.stream()`. Codex manages the context across turns.
+A checkpoint includes the conversation and the histories of open child agents. It doesn't copy workspace files. Keep checkpoints private. Supply the current agent's tools, approval policy, and environment when resuming by ID.
 
-To continue after closing the session or moving to another worker, use a [session store](ref/codex/store.md) such as `SQLiteSessionStorage`, or save `result.state` and reopen with `agent.session(state=..., environment=...)`. During a running turn, `session.snapshot()` returns the previous checkpoint. Call `await session.interrupt()` to stop the turn and wait for its checkpoint before resuming.
+During a turn, `session.snapshot()` returns the previous checkpoint. To stop an active turn, call `await session.interrupt()`, then await the running task. An interrupted turn raises `RunError` with code `turn_aborted`.
 
-A checkpoint includes conversation history, including the histories of open child agents. It doesn't copy workspace files. Keep checkpoints private. When resuming by ID with `agent.session(storage=..., session_id=..., environment=...)`, supply the current agent's tools, approval policy, and execution environment. See the [two-turn SQLite example](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#run-and-resume-a-conversation).
+With `storage=`, reopen the session by ID and call `session.snapshot()` before sending another prompt. After a worker crash, the snapshot may be missing the latest actions. Check whether a tool has already changed an external system before retrying it.
 
-If your server forks workers, start them before opening Codex sessions or use Python's `spawn` multiprocessing context. The native runtime shares the worker's lifetime.
+Try [reopening a session with SQLite](sessions.md#reopen-a-session-with-sqlite) and see [how each storage option handles interruptions](sessions.md#choose-how-to-continue-later).
+
+## When a turn fails
+
+For the quickstart, check that the script can read `OPENAI_MODEL` and `OPENAI_API_KEY` and that your project can use the model. If you set `OPENAI_BASE_URL`, check the endpoint. The offline installation check doesn't test any of these settings.
+
+`ToolError` is a kind of `RunError`, and both are `EngineError` subclasses. Catch the most specific error first. In the [order lookup example](tools.md#add-an-order-lookup), replace the final two lines of `orders.py` with this block.
+
+```python
+from openai_agents.codex import EngineError, RunError, ToolError
+
+try:
+    result = asyncio.run(agent.run("When will order A12 arrive?"))
+except ToolError:
+    raise SystemExit("Tool failed. Check if the action completed.")
+except RunError:
+    raise SystemExit("Turn failed. Check setup and prior actions.")
+except EngineError:
+    raise SystemExit("Check the runtime and session setup.")
+
+if result.output_text is None:
+    print("The turn ended without a final answer.")
+else:
+    print(result.output_text)
+```
+
+A tool can finish its work and then fail to return a result. Check your application's records before repeating a call. Keep exception messages and tracebacks out of user-facing output because they can include private tool data.
+
+For sessions and streams, put the `async with` block inside `try`. Errors can occur when opening the session, reading events, or waiting for the final result.
 
 ## Zero Data Retention
 
-If your application requires **Zero Data Retention (ZDR)**, you can use the Agents SDK in two ways.
+By default, the SDK sends prompts and tool results to OpenAI's Responses API. To use Zero Data Retention (ZDR), obtain OpenAI's approval, enable ZDR for your organization or project, and use [eligible endpoints and features](https://developers.openai.com/api/docs/guides/your-data).
 
-- **Run the Agents SDK on your own infrastructure.** For the Codex runtime, set `OPENAI_BASE_URL` to the base URL of a Responses-compatible endpoint you host. Set `OPENAI_API_KEY` to a key for that endpoint. Configure the endpoint to discard prompts and outputs after processing.
-- **Use the Agents SDK with a [ZDR-eligible OpenAI endpoint](https://developers.openai.com/api/docs/guides/your-data), such as the Responses API.** With OpenAI's approval, enable ZDR for your organization or project and use eligible features.
+If you host your own Responses-compatible endpoint, set `OPENAI_BASE_URL` and `OPENAI_API_KEY` for that endpoint before opening sessions. Configure retention on your server.
 
-By default, the SDK sends prompts and tool results to OpenAI's Responses API, even when you host the agent loop yourself. The same ZDR requirements apply to those requests.
-
-In either case, check what your tools and application save, including checkpoints, logs, and traces.
-
-For Classic runs, set `OPENAI_AGENTS_DISABLE_TRACING=1` before application startup and keep [Python tracing](https://openai.github.io/openai-agents-python/tracing/) disabled in your code. Configure Codex telemetry separately, including any OpenTelemetry exporters in your application.
+Review application retention separately, including tool data, checkpoints, logs, and traces. For Classic, set `OPENAI_AGENTS_DISABLE_TRACING=1` before startup and keep [Python tracing](https://openai.github.io/openai-agents-python/beta/tracing/) disabled in code. Configure Codex telemetry and application OpenTelemetry exporters separately.

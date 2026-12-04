@@ -1,105 +1,172 @@
-# OpenAI Agents SDK
+<a id="openai-agents-sdk"></a>
 
-Build a Python agent powered by the **Codex harness**. Give your agent an [order lookup](#run-an-agent-with-a-python-tool) so it can answer "When will order A12 arrive?" The v1 Agents SDK runs the harness inside your Python app to handle calls between the model and your function.
+# OpenAI Agents SDK for Python
+
+In v1 alpha, the **Codex harness** runs the agent loop in your Python app. Give the agent a task and a tool. Codex handles the calls between the model and your code.
+
+[Try the example](#find-a-meeting-time) · **[Install v1 alpha](#installation)**
 
 ## Why Codex?
 
-- **Open agent harness.** Explore the [open-source code](https://github.com/openai/codex) to see how Codex calls tools and manages conversation history.
-- **Battle-tested in production.** Your agent uses the [same core loop as the Codex app, CLI, and IDE extension](https://developers.openai.com/blog/codex-as-a-platform).
-- **Frontier model performance.** Codex can retain reasoning across tool calls and [compact long conversations](https://openai.com/index/unrolling-the-codex-agent-loop/) so the model can build on earlier work. In [a separate Responses API experiment](https://openai.com/index/how-two-settings-tripled-our-arc-agi-3-scores/), these techniques raised GPT-5.6 Sol's score on the public ARC-AGI-3 tasks from 13.3% to 38.3% while using one-sixth as many output tokens.
-
-## Installation
-
-[Install v1](quickstart.md#2-install-v1) in your project's Python environment. If you are starting fresh, you can [create a virtual environment](quickstart.md#1-choose-a-python-environment). Set `OPENAI_API_KEY` to your API key and `OPENAI_MODEL` to an OpenAI model ID your project can use.
-
-??? note "Set the API key and model"
-
-    Replace `your_api_key_here` with your [OpenAI API key](https://platform.openai.com/docs/quickstart#create-and-export-an-api-key).
-
-    **macOS or Linux**
-
-    ```sh
-    export OPENAI_API_KEY="your_api_key_here"
-    export OPENAI_MODEL="gpt-5.4"
-    ```
-
-    **Windows PowerShell**
-
-    ```powershell
-    $env:OPENAI_API_KEY = "your_api_key_here"
-    $env:OPENAI_MODEL = "gpt-5.4"
-    ```
+- **Open source.** [See how Codex](https://github.com/openai/codex) calls your tools and sends results to the model.
+- **Proven in production.** Use the same loop as the [Codex app, CLI, and IDE extension](https://developers.openai.com/blog/codex-as-a-platform).
+- **Frontier model performance.** With supported models, Codex can retain reasoning across tool calls and compact long conversations. In a [Responses API experiment](https://openai.com/index/how-two-settings-tripled-our-arc-agi-3-scores/), combining the two raised scores and reduced output tokens.
 
 <a id="hello-world-example"></a>
 <a id="example"></a>
+<a id="run-an-agent"></a>
+<a id="run-an-agent-with-a-python-tool"></a>
 
-## Run an agent with a Python tool
+## Find a meeting time
 
-Save this order lookup as `orders.py`.
+One `agent.run()` lets the agent check two calendars and find a time that works for both people. The tool uses sample data, so you don't need a calendar account.
 
 ```python
 import asyncio
 import os
 
-from openai_agents import Agent
-from openai_agents.codex import function_tool
+from openai_agents import Agent, codex
 
 
-@function_tool
-def delivery_date(order_id: str) -> str:
-    """Look up the expected delivery date for an order."""
-    return {"A12": "Friday"}.get(order_id, "Unknown order")
+@codex.function_tool
+def open_slots(person: str) -> list[str]:
+    """List today's free times in UTC."""
+    calendars = {
+        "Ana": ["10:00", "11:00"],
+        "Ben": ["11:00", "14:00"],
+    }
+    return calendars[person.title()]
 
 
 agent = Agent(
     model=os.environ["OPENAI_MODEL"],
-    instructions="Use delivery_date to check the order before you answer.",
-    tools=[delivery_date],
+    tools=[open_slots],
 )
-result = asyncio.run(agent.run("When will order A12 arrive?"))
+task = "When can Ana and Ben both meet?"
+result = asyncio.run(agent.run(task))
 print(result.output_text)
 ```
 
-The run makes billable model requests. Run the script.
+**11:00 UTC** is the only time both people are free. The model gets the times by calling `open_slots` for each person. [See how the agent loop works](runtime.md#one-turn-of-the-agent-loop).
+
+## Installation
+
+Use standard 64-bit CPython 3.10–3.14. The [alpha.3 wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.3) includes the Codex runtime. A plain `pip install openai-agents` can install v0.
+
+Open a terminal in a new folder. Choose your platform to create a virtual environment, install the SDK, and check it offline. The macOS wheel requires Apple Silicon.
+
+<details class="install" markdown="1">
+<summary>macOS 11 or newer · Apple Silicon</summary>
 
 ```sh
-python orders.py
+python3 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-macosx_11_0_arm64.whl#sha256=cceaac9e998f590f91fd37e2292d807e246c3af1f24fbb49c3530f120c279ade"
+.venv/bin/python -I -m openai_agents.codex
 ```
 
-Check that the answer reports Friday as the delivery day. To see each step, [follow the order lookup through one turn](runtime.md#follow-an-order-lookup-through-one-turn).
+</details>
+
+<details class="install" markdown="1">
+<summary>Linux · x86-64 · glibc 2.28 or newer</summary>
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=69aa2d66eb0fa87e480e6e563adb6e4b3676e004c1387833dbb27cf0f1e2d2d8"
+.venv/bin/python -I -m openai_agents.codex
+```
+
+</details>
+
+<details class="install" markdown="1">
+<summary>Linux · ARM64 · glibc 2.28 or newer</summary>
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=476146114344b2495cbd29e74dc9e42f225639575b0fb1af37ea4dcfa1e7c896"
+.venv/bin/python -I -m openai_agents.codex
+```
+
+</details>
+
+<details class="install" markdown="1">
+<summary>Windows · x64</summary>
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.3/openai_agents-1.0.0a3-cp310-abi3-win_amd64.whl#sha256=a23ef9969f083da80b3ec0d36f2f5451687da57f1ba0ccb40fb2887d0e6e37a9"
+.\.venv\Scripts\python.exe -I -m openai_agents.codex
+```
+
+</details>
+
+The last command should print `0.172.0`, the Codex runtime version. If a command fails, [troubleshoot setup](quickstart.md#troubleshoot-setup) before continuing.
+
+### Run the example
+
+Save [the example](#find-a-meeting-time) as `meeting.py` in that folder. In the same terminal, set `OPENAI_API_KEY` and `OPENAI_MODEL`.
+
+<details class="install" markdown="1">
+<summary>Set your API key and model</summary>
+
+Paste your [OpenAI API key](https://platform.openai.com/api-keys) at the prompt. If your project can't use `gpt-5.4`, choose another [model](https://developers.openai.com/api/docs/models) it can use with Codex.
+
+**macOS or Linux (Bash or Zsh)**
+
+```sh
+export OPENAI_MODEL="gpt-5.4"
+export OPENAI_API_KEY
+printf 'OpenAI API key: ' && read -rs OPENAI_API_KEY && echo
+```
+
+**Windows PowerShell**
+
+```powershell
+$env:OPENAI_MODEL = "gpt-5.4"
+$key = Read-Host "OpenAI API key" -AsSecureString
+$env:OPENAI_API_KEY = [Net.NetworkCredential]::new("", $key).Password
+```
+
+</details>
+
+Run the script with your virtual environment's Python. It sends the prompt and tool results to OpenAI and makes billable model requests.
+
+- **macOS or Linux** `.venv/bin/python meeting.py`
+- **Windows PowerShell** `.\.venv\Scripts\python.exe meeting.py`
 
 <a id="start-here"></a>
 <a id="choose-your-path"></a>
 
 ## Next steps
 
-- [Stream the answer](quickstart.md#stream-the-answer) with `agent.stream(prompt)` or [ask a follow-up](quickstart.md#ask-a-follow-up) with `agent.session()`.
-- Give an agent access to files or commands by choosing [where code runs](runtime.md#where-code-runs).
-- Continue a conversation or resume it later with [sessions and checkpoints](runtime.md#what-survives-the-turn).
-- For a v0 workflow, start with [Compare v0 and v1](migration.md). If it uses a Python model adapter such as LiteLLM, keep it on the supported **Classic** subpackage, `openai_agents.classic`, while you migrate.
+<div class="guide-links" markdown="1">
 
-<a id="choose-an-interface"></a>
-
-## Choose an agent product
-
-**We recommend the [Agents SDK](quickstart.md) for most Python agents.**
-
-<div class="product-choice-table" markdown="1">
-
-| Product | When to use it | Who runs the agent loop | Example |
-| --- | --- | --- | --- |
-| [Agents SDK](quickstart.md) | Build a custom agent in Python. | Your Python process, with the Codex harness. | Look up an order and require approval before changing the delivery address. |
-| [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Have OpenAI run your agent and manage its sessions. | OpenAI, even with a [self-hosted sandbox](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted). | Investigate an alert and resume the same session later. |
+- [Quickstart](quickstart.md) Walk through setup and run your first agent.
+- [Migrate from v0](migration.md) Keep the Python loop or switch to Codex.
 
 </div>
 
-To call a model directly or write your own agent loop, use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/).
+- [Require approval for a tool call](tools.md#approve-or-deny-a-call).
+- [Continue a conversation](sessions.md) with `agent.session()`.
+- [Stream an answer](streaming.md) with `agent.stream()`.
+- [Validate a JSON answer](results.md) before using it in Python.
+- [Choose where commands run](runtime.md#where-code-runs).
+
+These guides use alpha.3. The [API reference](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/) follows `v1-alpha`, where [agent instructions](runtime.md#set-agent-instructions) replace the default Codex prompt. To append your text as in alpha.3, add `instructions_mode="codex"`.
+
+With a development build, you can also [call a specialist agent as a tool](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md#trace-a-reviewed-result-offline) or [choose which MCP tools to expose](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/tool_access.md#expose-selected-mcp-tools).
+
+<a id="choose-an-interface"></a>
+<a id="choose-an-agent-product"></a>
+
+## Where the agent runs
+
+We recommend the [Agents SDK](quickstart.md) for most Python agents. Your app runs the loop and can require approval for actions like changing a delivery address.
+
+Use the [Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) for an OpenAI-hosted loop and managed sessions. Use the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create/) to call a model directly or build your own loop.
 
 ## Hosting and data retention
 
-If your application requires **Zero Data Retention (ZDR)**, you can use the Agents SDK in two ways.
+- **On your infrastructure.** Host both the agent and a Responses-compatible model endpoint to keep model requests on your network.
+- **With OpenAI.** By default, the SDK sends prompts and tool results to the Responses API. For [Zero Data Retention (ZDR)](https://developers.openai.com/api/docs/guides/your-data), get OpenAI's approval, enable ZDR for your organization or project, and use eligible features.
 
-- **Run the Agents SDK on your own infrastructure.** To keep model requests on your network, use a compatible model endpoint you host.
-- **Use the Agents SDK with a [ZDR-eligible OpenAI endpoint](https://developers.openai.com/api/docs/guides/your-data), such as the Responses API.** With OpenAI's approval, enable ZDR for your organization or project and use eligible features.
-
-[Review ZDR requirements and tracing settings](runtime.md#zero-data-retention).
+In either setup, [manage retention](runtime.md#zero-data-retention) for your app's checkpoints, logs, and traces.

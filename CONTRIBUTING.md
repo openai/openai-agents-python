@@ -22,21 +22,27 @@ Keep changes focused on the agreed outcome. Add regression coverage for changed 
 
 ## Preview both documentation versions
 
-The combined beta site opens v1 by default. Within beta, v1 lives at `v1/` and the v0 home at `v0.html`. Existing v0 deep links and translations remain available. The version menu lists v1 first and switches to the matching page when available. Each version has its own search index. Old root bookmarks with fragments route to the v0 home when JavaScript is enabled. Edit v1 guides in `docs/v1/` and navigation in `docs/mkdocs.v1.yml`. The current checkout supplies the Markdown and v1 API source. A separate pinned v0 checkout supplies the v0 API source and frozen documentation dependencies. The build does not install v1 or compile Rust.
+The beta site opens v1 at `v1/` by default. The version menu lists v1 first and switches to the matching page when available. Each version has its own search index.
+
+The v0 home is `v0.html`. Existing v0 deep links and translations remain available. With JavaScript enabled, old bookmarks for sections of the home page open in v0.
 
 ### Preview a pull request
 
-Download the `docs-preview` artifact from the **Tests** workflow for a documentation pull request. The PR build has read-only permissions and cannot publish. Unzip the artifact, then serve its directory:
+Download `docs-preview` from the pull request's **Tests** run. The preview expires after seven days. The PR build has read-only permissions and cannot publish.
+
+Extract the archive into a new directory named `site`. From its parent directory, run this command.
 
 ```sh
-python -m http.server 8000 --bind 127.0.0.1
+python -m http.server 8000 --bind 127.0.0.1 --directory site
 ```
 
 Open the [local site](http://127.0.0.1:8000/) or [v0 home](http://127.0.0.1:8000/v0.html).
 
 ### Build locally
 
-From the repository root, clone v0.26.2 and verify its immutable commit before building:
+The current checkout supplies the Markdown and v1 API source. A pinned v0 checkout supplies the v0 API source and frozen documentation dependencies. The build does not install v1 or compile Rust.
+
+From the repository root, clone v0.26.2 and verify its commit before building.
 
 ```sh
 git clone --depth 1 --branch v0.26.2 https://github.com/openai/openai-agents-python.git .tmp/v0 && \
@@ -46,6 +52,19 @@ git clone --depth 1 --branch v0.26.2 https://github.com/openai/openai-agents-pyt
 ```
 
 Stop if the commit check fails. CI uses the same full commit SHA. `make build-docs` installs the frozen documentation dependencies automatically. `make build-versioned-docs` is an alias. To use an existing checkout, verify its commit and pass `V0_DIR=/path/to/checkout`.
+
+### Update the v1 guides and reference
+
+Edit the [guides](docs/v1/) and [navigation](docs/mkdocs.v1.yml) in this checkout. Each reference page keeps its prose, links, and mkdocstrings options together. For example, [agent.md](docs/v1/ref/codex/agent.md) uses `::: openai_agents.codex.agent` to show signatures and docstrings from the checkout.
+
+The build discovers new public modules without importing the SDK. To customize a page, add a Markdown file at the matching path under `docs/v1/ref/codex/` and include the module's `:::` directive. The [shared notice](docs/v1/overrides/reference.jinja.md) labels the module as development-only unless its page has `released: true` in the front matter.
+
+When updating the guides to a new release, follow these steps.
+
+1. Compare `src/openai_agents/codex` at the release tag with the installed wheel. Mark only modules in the wheel as `released: true`. Update any caveats about individual methods or fields.
+2. Set `extra.release_tag` in [docs/mkdocs.v1.yml](docs/mkdocs.v1.yml). Update the **Added after** group, move newly released pages out of it, and update the [versioned documentation tests](tests/test_versioned_docs.py).
+3. Update the wheel URLs and SHA-256 hashes in the [quickstart](docs/v1/quickstart.md), [README](README.md#installation), and [overview](docs/v1/index.md#installation). Confirm the SDK and embedded runtime versions. Run the examples with the released wheel.
+4. Use `git grep -i` to search `README.md`, `MIGRATION.md`, `docs/v1/`, `examples/codex/`, and `native/codex/README.md` for the previous release tag, short alpha label, SDK and runtime versions, and development-only notices. Update current links and feature descriptions to match the new wheel. Keep historical references intact.
 
 ### Publish the beta site
 

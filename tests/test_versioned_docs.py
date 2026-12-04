@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -142,6 +143,42 @@ def test_switch_versions_under_project_path(tmp_path: Path) -> None:
     ]
 
 
+def test_v1_install_pages_offer_the_same_verified_wheels() -> None:
+    root = SCRIPT.parents[2]
+
+    def wheels(page: str) -> list[str]:
+        markdown = (root / page).read_text(encoding="utf-8")
+        return re.findall(r'https://[^\s"]+\.whl[^\s"]*', markdown)
+
+    expected = wheels("docs/v1/quickstart.md")
+    assert expected and all(re.search(r"#sha256=[a-f0-9]{64}$", url) for url in expected)
+    assert wheels("README.md") == expected
+    assert wheels("docs/v1/index.md") == expected
+
+
+def test_v1_guide_links_stay_in_the_preview(tmp_path: Path) -> None:
+    site, alpha = tmp_path / "site", tmp_path / "alpha"
+    build_site(site, "stable", [""])
+    build_site(alpha, "alpha", ["", "streaming", "ref/codex/events"])
+    guide = alpha / "streaming/index.html"
+    production = "https://openai.github.io/openai-agents-python/"
+    published = production + "beta/"
+    event = "v1/ref/codex/events/#openai_agents.codex.events.TextDelta"
+    with guide.open("a", encoding="utf-8") as page:
+        page.write(
+            f'<a href="{published}{event}">TextDelta</a>'
+            f'<a href="{published}v0.html">v0 guides</a>'
+            f'<a href="{production}">Production docs</a>'
+            '<a href="https://github.com/openai/openai-agents-python/">GitHub</a>'
+        )
+    subprocess.run([sys.executable, str(SCRIPT), str(site), str(alpha)], check=True, timeout=30)
+    html = (site / "v1/streaming/index.html").read_text(encoding="utf-8")
+    assert f'href="../../{event}"' in html
+    assert 'href="../../v0.html"' in html
+    assert f'href="{production}"' in html
+    assert 'href="https://github.com/openai/openai-agents-python/"' in html
+
+
 @pytest.mark.parametrize("problem", ["missing home", "missing header"])
 def test_incomplete_version_fails_the_build(tmp_path: Path, problem: str) -> None:
     site, alpha = tmp_path / "site", tmp_path / "alpha"
@@ -230,13 +267,34 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / name, target)
     for name in ("docs/v1", "docs/assets", "docs/stylesheets"):
-        shutil.copytree(root / name, tmp_path / name)
+        shutil.copytree(root / name, tmp_path / name, ignore=shutil.ignore_patterns("ref"))
+    # Keep the real Markdown for the modules in this small synthetic package.
+    ref = Path("docs/v1/ref/codex")
+    (tmp_path / ref).mkdir(parents=True)
+    for name in ("index.md", "agent.md", "events.md", "testing.md"):
+        shutil.copyfile(root / ref / name, tmp_path / ref / name)
+    with (tmp_path / ref / "testing.md").open("a") as page:
+        page.write("\nAn authored note with literal `{{ example }}` text.\n")
+    (tmp_path / "docs/v1/.draft.md").write_text("Excluded by MkDocs")
 
     package = tmp_path / "src/openai_agents/codex"
     package.mkdir(parents=True)
     (package.parent / "__init__.py").write_text('raise AssertionError("must not import v1")')
-    (package / "__init__.py").write_text('"""Test Codex package."""')
-    (package / "agent.py").write_text('class Agent:\n    """Agent from this checkout."""\n')
+    (package / "__init__.py").write_text(
+        '"""Test Codex package."""\n'
+        "from .agent import Agent\n"
+        'class NewFeature:\n    """A package-only class."""\n'
+        '__all__ = ["Agent", "NewFeature"]\n'
+    )
+    (package / "agent.py").write_text(
+        'class Agent:\n    """Agent from this checkout."""\n'
+        '    model: str\n    """The model ID."""\n'
+    )
+    (package / "events.py").write_text(
+        "from pathlib import Path\nclass TextDelta:\n    delta: str\n    def _internal(self): ...\n"
+    )
+    (package / "new_feature.py").write_text("class NewFeature: pass\n")
+    (package / "testing.py").write_text("class MockModel: pass\n")
     subprocess.run(
         [sys.executable, str(tmp_path / "docs/scripts/build_v1_docs.py")],
         cwd=tmp_path,
@@ -244,8 +302,69 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
         timeout=60,
     )
     site = tmp_path / ".tmp/v1-site"
-    assert "Agent from this checkout." in (site / "ref/codex/agent/index.html").read_text()
+    agent = (site / "ref/codex/agent/index.html").read_text()
+    assert "Agent from this checkout." in agent
+    assert 'href="../../../quickstart/#5-run-the-tutor"' in agent
+    assert 'blob/v1.0.0-alpha.3/src/openai_agents/codex/agent.py"' in agent
+    assert "Download Markdown" not in agent
+    # A new module may appear in search before the sidebar lists it.
+    new = (site / "ref/codex/new_feature/index.html").read_text()
+    assert "Alpha.3 does not include" in new
+    assert 'blob/v1-alpha/src/openai_agents/codex/new_feature.py"' in new
+    assert 'blob/v1.0.0-alpha.3/src/openai_agents/codex/new_feature.py"' not in new
+    # A worked example does not mean the module ships in the wheel.
+    testing = (site / "ref/codex/testing/index.html").read_text()
+    assert "Alpha.3 does not include" in testing
+    assert 'examples/codex/README.md#keep-a-session-with-one-owner-offline"' in testing
+    assert "An authored note with literal <code>{{ example }}</code> text." in testing
+    events = (site / "ref/codex/events/index.html").read_text()
+    assert 'id="openai_agents.codex.events.TextDelta"' in events
+    assert 'id="openai_agents.codex.events.TextDelta.delta"' in events
+    assert 'id="openai_agents.codex.events.TextDelta._internal"' not in events
+    assert 'id="openai_agents.codex.events.Path"' not in events
+    assert 'id="events"' in events
+    search = json.loads((site / "search/search_index.json").read_text())
+    assert "names" in search["config"]["fields"]
+    terms = re.split(
+        search["config"]["separator"],
+        "Call openai_agents.Agent.run(). "
+        "openai_agents.codex.Agent.run openai_agents.codex.agent.Runner",
+    )
+    assert [term for term in terms if term] == [
+        "Call",
+        "Agent.run",
+        "Agent.run",
+        "codex.agent.Runner",
+    ]
+    package_page = (site / "ref/codex/index.html").read_text()
+    assert 'id="openai_agents.codex.Agent.model"' in package_page
+    fields = [entry for entry in search["docs"] if entry["title"] == "Agent.model"]
+    assert len(fields) == 1
+    assert fields[0]["location"] == "ref/codex/agent/#openai_agents.codex.agent.Agent.model"
+    assert "openai_agents.codex.Agent.model" in fields[0]["names"].split()
+    assert {entry["location"] for entry in search["docs"] if entry["title"] == "NewFeature"} == {
+        "ref/codex/#openai_agents.codex.NewFeature",
+        "ref/codex/new_feature/#openai_agents.codex.new_feature.NewFeature",
+    }
+    delta = next(
+        entry
+        for entry in search["docs"]
+        if entry["location"] == "ref/codex/events/#openai_agents.codex.events.TextDelta.delta"
+    )
+    assert delta["title"] == "TextDelta.delta"
+    assert delta["names"].split() == ["openai_agents.codex.events.TextDelta.delta", "delta"]
+    assert "delta: str" in delta["text"]
     home = (site / "index.html").read_text()
     assert 'href="assets/images/favicon-platform.svg"' in home
     assert (site / "assets/images/favicon-platform.svg").is_file()
-    assert (site / "quickstart/index.html").is_file()
+    assert not (site / ".draft.md").exists()
+    assert not (site / "overrides").exists()
+    assert not (site / "reference.jinja.md").exists()
+    quickstart = (site / "quickstart/index.html").read_text()
+    assert "<title>Quickstart (v1 alpha)" in quickstart
+    for name, page, href in (
+        ("index.md", home, "index.md"),
+        ("quickstart.md", quickstart, "../quickstart.md"),
+    ):
+        assert f'href="{href}" download' in page
+        assert (site / name).read_bytes() == (root / "docs/v1" / name).read_bytes()
