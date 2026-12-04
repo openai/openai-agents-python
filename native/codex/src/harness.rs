@@ -300,9 +300,12 @@ async fn open_inner(
             );
         }
     };
-    // As in Core, unavailable bundled skills must not prevent workspace skill discovery.
-    let bundled_skills = local_workspace
-        && tokio::task::block_in_place(|| link_bundled_skills(scratch.path())).is_ok();
+    // The alpha.4 digest covers skills rendered under the temporary Codex home.
+    // Use Core's original layout for that prefix, without linking the shared cache.
+    let legacy_context = step.as_ref().is_some_and(|s| s.legacy_context);
+    let bundled_skills = legacy_context
+        || (local_workspace
+            && tokio::task::block_in_place(|| link_bundled_skills(scratch.path())).is_ok());
     let search = if params.web_search {
         "live"
     } else {
@@ -459,7 +462,7 @@ async fn open_inner(
         graph.clone(),
         environments,
         refusals.clone(),
-        step.as_ref().map(|s| s.strict.clone()),
+        step.as_ref(),
     )
     .await?;
     // Set the prompt on open so a resumed session gets this agent's instructions.
@@ -496,9 +499,8 @@ async fn open_inner(
         }
     });
     config.base_instructions = Some(prompt);
-    if step
-        .as_ref()
-        .is_some_and(|s| s.direct_functions && !s.tools.is_empty())
+    if !legacy_context
+        && step_tools.is_some_and(|tools| !tools.is_empty())
         && model_info.tool_mode == Some(ToolMode::CodeModeOnly)
     {
         // Steps replay direct calls. Send the fixed tool list with each request
@@ -606,7 +608,7 @@ async fn thread_manager(
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
     refusals: Arc<RefusalIds>,
-    step_functions: Option<Arc<step::StrictFunctions>>,
+    step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
     let key = std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?;
     ensure!(!key.trim().is_empty(), "OPENAI_API_KEY is empty");
@@ -627,11 +629,11 @@ async fn thread_manager(
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     extensions.model_request_contributor(refusals);
     extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
-    if let Some(functions) = step_functions {
+    if let Some(step) = step {
         extensions.model_request_contributor(Arc::new(step::OneGeneration::default()));
-        extensions.tool_contributor(functions);
+        extensions.tool_contributor(step.strict.clone());
     }
-    if environments.try_local_environment().is_none() {
+    if environments.try_local_environment().is_none() && !step.is_some_and(|s| s.legacy_context) {
         // Scope the step snapshot before the skills extension builds its catalog.
         extensions.tool_contributor(Arc::new(RepositorySkillsOnly));
     }

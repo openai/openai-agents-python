@@ -100,7 +100,7 @@ pub(super) struct Transcript {
 pub(super) struct Options<'a> {
     pub tools: &'a [String],
     pub strict: Arc<StrictFunctions>,
-    pub direct_functions: bool,
+    pub legacy_context: bool,
     pub history: Option<Transcript>,
 }
 
@@ -228,10 +228,13 @@ pub(crate) async fn run(
     let options = Options {
         tools: &names,
         strict: Arc::new(strict),
-        direct_functions: match &input {
-            Step::Context { direct_functions } => *direct_functions,
-            Step::Start { .. } | Step::Resume { .. } => true,
-        },
+        // Only the non-sampling context request can reconstruct an alpha.4 prefix.
+        legacy_context: matches!(
+            input,
+            Step::Context {
+                direct_functions: false
+            }
+        ),
         history,
     };
     let session = open_inner(agent, paths, stopped, Some(options)).await?;
