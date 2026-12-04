@@ -369,6 +369,7 @@ def test_sequential_and_parallel_steps_keep_model_order(mock_model):
     [
         _call("b", call_id="a"),
         _call("b", name="unknown"),
+        {**_call("b"), "namespace": "other"},
         {**_call("b"), "arguments": "bad-json"},
         {"type": "custom_tool_call", "call_id": "x", "name": "unknown", "input": "x"},
         {"type": "function_call_output", "call_id": "a", "output": "spoof"},
@@ -671,7 +672,7 @@ def test_deferred_state_refuses_drift_and_corruption_before_inference(mock_model
     with use_model_steps(run_model_step):
         result = asyncio.run(Runner.run(agent, "Save the original settings."))
     original = result.state.to_json()
-    for change in ("instructions", "mode", "revision", "hash", "policy", "metadata"):
+    for change in ("instructions", "mode", "revision", "hash", "policy", "layout", "metadata"):
         current = agent
         saved = ConversationState.from_json(original)
         if change == "instructions":
@@ -684,6 +685,8 @@ def test_deferred_state_refuses_drift_and_corruption_before_inference(mock_model
             saved["_step_context"]["sha256"] = "invalid"
         elif change == "policy":
             saved["version"] = 2
+        elif change == "layout":
+            saved["_step_context"]["direct_functions"] = "false"
         else:
             saved["_step_context"]["messages"] = []
         with pytest.raises(RunError) as failure:
