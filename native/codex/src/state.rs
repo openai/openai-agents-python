@@ -5,11 +5,14 @@ use anyhow::{Context, Result, bail, ensure};
 use codex_agent_graph_store::{AgentGraphStore, ThreadSpawnEdgeStatus};
 use codex_core::config::Config;
 use codex_core_api::{AbsolutePathBuf, CodexThread, DynamicToolSpec, EventMsg, ThreadManager};
-use codex_history::{InitialHistory, ResumedHistory, RolloutItem};
+use codex_history::{InitialHistory, ResponseItemEnvelope, ResumedHistory, RolloutItem};
 use codex_protocol::AgentPath;
+use codex_protocol::models::{ContentItem, ContentItemMetadata, ResponseItem};
 use codex_protocol::protocol::{
-    MultiAgentVersion, SessionMeta, ThreadMemoryMode, TokenUsage, TurnAbortReason,
+    MultiAgentVersion, SKILLS_INSTRUCTIONS_CLOSE_TAG, SKILLS_INSTRUCTIONS_OPEN_TAG, SessionMeta,
+    ThreadMemoryMode, TokenUsage, TurnAbortReason,
 };
+use codex_skills::system_cache_root_dir;
 use codex_thread_store::{
     AppendThreadItemsParams, CreateThreadParams, InMemoryThreadStore, LoadThreadHistoryParams,
     StoredThreadHistory, ThreadMetadataPatch, ThreadPersistenceMetadata, ThreadStore,
@@ -218,7 +221,108 @@ fn bind_history<'a>(
             .collect(),
     );
     header.meta.model_provider = Some(config.model_provider_id.clone());
+    if config.bundled_skills_enabled() {
+        rebind_bundled_skills(items, config);
+    }
     Ok((&header.meta, items))
+}
+
+// alpha.4 rendered the temporary Codex home in the host skill roots table.
+// Core requires both the retained developer fragment and its comparison snapshot
+// to match. Change only that alias and let discovery report any real catalog edits.
+fn rebind_bundled_skills(items: &mut [RolloutItem], config: &Config) {
+    let mut history = items.iter_mut().rev();
+    let Some(RolloutItem::WorldState(snapshot)) = history.find(|item| match item {
+        RolloutItem::WorldState(s) => s.full || s.state.contains_key("host_skills"),
+        RolloutItem::Compacted(_) => true,
+        _ => false,
+    }) else {
+        return;
+    };
+    let Some(serde_json::Value::String(body)) = snapshot
+        .state
+        .get_mut("host_skills")
+        .and_then(|section| section.get_mut("body"))
+    else {
+        return;
+    };
+    let Some(old) = legacy_bundle_root(body) else {
+        return;
+    };
+    let mut retained = None;
+    for item in history {
+        match item {
+            RolloutItem::ResponseItem(message) => retained = host_skill_text(message),
+            RolloutItem::Compacted(compacted) => {
+                retained = compacted
+                    .replacement_history
+                    .as_mut()
+                    .and_then(|items| items.iter_mut().rev().find_map(host_skill_text));
+                break;
+            }
+            _ => continue,
+        }
+        if retained.is_some() {
+            break;
+        }
+    }
+    let Some(text) = retained else { return };
+    if text
+        .strip_prefix(SKILLS_INSTRUCTIONS_OPEN_TAG)
+        .and_then(|s| s.strip_suffix(SKILLS_INSTRUCTIONS_CLOSE_TAG))
+        != Some(body.as_str())
+    {
+        return;
+    }
+    // Never resolve a path supplied by saved history.
+    let Ok(current) = system_cache_root_dir(&config.codex_home)
+        .canonicalize()
+        .and_then(AbsolutePathBuf::from_absolute_path)
+    else {
+        return;
+    };
+    let current = current.to_string_lossy().replace('\\', "/");
+    *body = body.replacen(&format!("= `{old}`"), &format!("= `{current}`"), 1);
+    *text = format!("{SKILLS_INSTRUCTIONS_OPEN_TAG}{body}{SKILLS_INSTRUCTIONS_CLOSE_TAG}");
+}
+
+fn legacy_bundle_root(body: &str) -> Option<&str> {
+    let (_, roots) = body.split_once("\n### Skill roots\n")?;
+    roots
+        .lines()
+        .take_while(|line| line.starts_with("- `r"))
+        .find_map(|line| {
+            let (_, value) = line.split_once("` = `")?;
+            let path = value.strip_suffix('`')?;
+            let (_, suffix) = path.strip_suffix("/skills/.system")?.rsplit_once("/.tmp")?;
+            (suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(path)
+        })
+}
+
+fn host_skill_text(message: &mut ResponseItemEnvelope) -> Option<&mut String> {
+    let ResponseItem::Message {
+        role,
+        content,
+        internal_chat_message_metadata_passthrough: Some(metadata),
+        ..
+    } = &mut message.item
+    else {
+        return None;
+    };
+    let index = metadata
+        .content_item_kinds
+        .as_ref()?
+        .iter()
+        .position(|kind| kind.as_str() == "host_skills.instructions")?;
+    if role != "developer"
+        || metadata.content_item_metadata.as_ref()?.get(index)? != &ContentItemMetadata::skills()
+    {
+        return None;
+    }
+    match content.get_mut(index)? {
+        ContentItem::InputText { text } => Some(text),
+        _ => None,
+    }
 }
 
 async fn seed(
