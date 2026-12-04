@@ -580,6 +580,10 @@ print(result.final_output)
 
 도구 승인 일시 중지/재개 패턴은 전용 [휴먼인더루프 (HITL) 가이드](human_in_the_loop.md)부터 참고하세요. 아래 통합은 실행이 긴 대기, 재시도 또는 프로세스 재시작에 걸쳐 지속될 수 있는 내구성 오케스트레이션을 위한 것입니다.
 
+### Apache Airflow {#apache-airflow}
+
+Agents SDK [Apache Airflow](https://airflow.apache.org/) 통합을 사용하면 에이전트를 Airflow 태스크로 실행할 수 있습니다. 에이전트는 Airflow 연결을 통해 데이터 웨어하우스에 쿼리를 실행하고 스토리지 버킷에서 파일을 읽을 수 있습니다. 재시도 시 태스크는 이미 완료된 모델 호출과 함수 도구 호출의 결과를 재사용할 수 있습니다. 승인이 필요한 도구 호출은 Airflow UI에서 검토할 수 있습니다. 설정 방법과 지원 버전은 [Airflow 통합 가이드](https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/frameworks/openai_agents.html)를 참고하세요.
+
 ### Dapr {#dapr}
 
 Agents SDK [Dapr](https://dapr.io) Diagrid 통합을 사용하면 장애로부터 자동으로 복구되고 휴먼인더루프 (HITL) 워크플로를 지원하는 내구성 있는 장기 실행 에이전트를 실행할 수 있습니다. Dapr은 공급업체 중립적인 [CNCF](https://cncf.io) 워크플로 오케스트레이터입니다. Dapr 및 OpenAI 에이전트는 [여기](https://docs.diagrid.io/getting-started/quickstarts/ai-agents/?agentframework=openai)에서 시작할 수 있습니다.
