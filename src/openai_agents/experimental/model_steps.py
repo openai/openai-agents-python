@@ -79,10 +79,13 @@ def use_model_steps(
     Use fresh text turns without an executor, policies or subagents. Calls in one model response
     run concurrently. Their results return in model order before the next step.
     Use a manual async Codex FunctionTool or a plain Classic function tool.
+    If a strict Classic call omits a required top-level argument, the model
+    gets one chance per turn to correct the batch before any callback runs.
     Tool callbacks replay in the calling context. Schedule side effects as
     activities. Protect recorded inputs and outputs as conversation data.
     The workflow retains full records for usage and the final state. A worker
     receives only the prompt history and the pending results for its next step.
+    Keep each new batch and the retained prompt within the host's payload limit.
     The returned state omits a reproducible part of the native context.
     Open agent.session(state=result.state) outside the workflow to get a full
     snapshot without another model request. Use the same settings and matching
@@ -117,7 +120,12 @@ async def run_model_step(request: dict[str, Any]) -> dict[str, Any]:
         history = request.get("history")
         if history is not None:
             history = _restore_input(history, step["turn_id"])
-        data = {"agent": params, "input": step, "history": history}
+        required = {
+            t["name"]: t["inputSchema"].get("required", ())
+            for t in params["dynamic_tools"]
+            if t.get("strict")
+        }
+        data = {"agent": params, "input": step, "history": history, "strict_tools": list(required)}
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("Invalid model step request") from exc
     events: list[_Payload] = []
@@ -127,10 +135,25 @@ async def run_model_step(request: dict[str, Any]) -> dict[str, Any]:
             reply = await _receive(native)
             if "method" not in reply:
                 result: _Payload = engine._result(reply)
+                # Record this decision with the generation. Replaying older results
+                # must never skip a callback that scheduled a recorded activity.
+                if any(
+                    key not in call["arguments"]
+                    for call in result.get("calls", ())
+                    for key in required.get(call["name"], ())
+                ):
+                    result["missing_arguments"] = True
                 if history is not None and "state" in result:
                     _split_state(result, history)
                 if "state" in result:
                     try:
+                        if required:
+                            # Only the sampling worker uses extension tools. Restoring
+                            # this state uses the caller's regular Codex functions.
+                            result["state"]["items"][0]["payload"]["dynamic_tools"] = [
+                                {k: v for k, v in tool.items() if k != "strict"}
+                                for tool in params["dynamic_tools"]
+                            ]
                         defer_context(result["state"])
                     except (KeyError, TypeError, ValueError, IndexError) as exc:
                         # Retrying a completed generation cannot fix the context format.
@@ -163,10 +186,14 @@ _TOOL_FIELDS = {
 }
 
 
-def _model_item(row: _Payload, turn: str) -> list[Any]:
+def _model_item(row: _Payload, turn: str, prompt_outputs: _Payload | None = None) -> list[Any]:
     item = row["payload"]
     meta = row.get("metadata", {})
     kind = item["type"]
+    if kind == "function_call_output" and prompt_outputs and item["call_id"] in prompt_outputs:
+        text, limit = prompt_outputs[item["call_id"]]
+        item = {**item, "output": text}
+        meta = {**meta, "fallback_token_limit_override": limit}
     fields = _TOOL_FIELDS.get(kind)
     if fields and item.keys() == {"type", *fields, _CHAT} and isinstance(item[_CHAT], dict):
         chat = item[_CHAT]
@@ -473,6 +500,7 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
         "description": tool.description,
         "type": "function",
         "inputSchema": tool.params_json_schema,
+        "strict": tool.strict_json_schema,
     }, invoke_classic
 
 
@@ -533,7 +561,8 @@ def _params(settings: _Payload) -> _Payload:
     for spec in settings["tools"]:
         if (
             not isinstance(spec, dict)
-            or set(spec) != {"type", "name", "description", "inputSchema"}
+            or set(spec) - {"strict"} != {"type", "name", "description", "inputSchema"}
+            or not isinstance(spec.get("strict", False), bool)
             or spec["type"] != "function"
             or not isinstance(spec["name"], str)
             or not isinstance(spec["description"], str)
@@ -586,18 +615,36 @@ async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
     records: list[_Payload] = []
     prompt_items: list[list[Any]] = []
     seen: set[str] = set()
+    corrected = False
     while "state" not in final:
         calls = final["calls"]
         for call in calls:
             if call["call_id"] in seen:
                 raise RunError("Duplicate function call ID", code="unsupported_step")
             seen.add(call["call_id"])
-        outputs = await _invoke_batch(calls, invokers)
+        if final.get("missing_arguments"):
+            # Give the model one chance to replace the entire batch before any
+            # callbacks run. A failure inside a callback may have had side effects.
+            if corrected:
+                raise RunError("Missing required workflow tool arguments", code="invalid_step")
+            corrected = True
+            outputs = [
+                {
+                    "call_id": call["call_id"],
+                    "output": "No tools ran. Retry the batch with all required arguments.",
+                    "success": False,
+                }
+                for call in calls
+            ]
+        else:
+            outputs = await _invoke_batch(calls, invokers)
         history = final["history"]
         batch = history["items"]
         records.extend(batch)
         prompt_items.extend(
-            _model_item(row, turn_id) for row in batch if row["type"] == "response_item"
+            _model_item(row, turn_id, final.get("prompt_outputs"))
+            for row in batch
+            if row["type"] == "response_item"
         )
         final = await execute(
             {
