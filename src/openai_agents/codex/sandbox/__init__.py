@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from os import PathLike, fspath
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Literal
 from urllib.parse import urlsplit
 
 from openai_agents.codex.sandbox._server import digest, loopback_server
@@ -55,12 +56,20 @@ def _cwd_uri(cwd: str | PathLike[str]) -> str:
 
 @dataclass(frozen=True, kw_only=True)
 class Sandbox:
-    """An executor address. Supply it each time you open or restore a conversation."""
+    """An executor address. Supply it each time you open or restore a conversation.
+
+    Set `isolation="external"` only when the executor already restricts filesystem
+    and network access for every command. This delegates isolation to that executor
+    and can reduce approval prompts under `on-request`. Use `untrusted` for review
+    of untrusted commands. Managed restrictions still apply. Never select external
+    isolation for a development server running directly on your host.
+    """
 
     id: str
     url: str
     cwd: str | PathLike[str]
     token: str = field(repr=False)
+    isolation: Literal["workspace-write", "external"] = "workspace-write"
 
     def __post_init__(self) -> None:
         if not self.id.strip() or self.id == "local":
@@ -68,9 +77,19 @@ class Sandbox:
         validate_url(self.url)
         validate_token(self.token)
         _cwd_uri(self.cwd)
+        if self.isolation not in ("workspace-write", "external"):
+            raise ValueError("isolation must be 'workspace-write' or 'external'")
 
-    def _params(self) -> dict[str, str]:
-        return {"id": self.id, "url": self.url, "cwd": _cwd_uri(self.cwd), "token": self.token}
+    def _params(self) -> dict[str, str | bool]:
+        params: dict[str, str | bool] = {
+            "id": self.id,
+            "url": self.url,
+            "cwd": _cwd_uri(self.cwd),
+            "token": self.token,
+        }
+        if self.isolation == "external":
+            params["external_sandbox"] = True
+        return params
 
 
 @asynccontextmanager
