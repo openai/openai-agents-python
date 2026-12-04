@@ -298,7 +298,7 @@ def review(request: ApprovalRequest) -> bool:
 agent = Agent(model=os.environ["OPENAI_MODEL"], tools=[read_report], approval_handler=review)
 ```
 
-For a decorated function without approval or an input transform, the model can correct invalid arguments in the same turn. Invalid arguments for a tool with approval or an input transform still stop the turn with `ToolError`.
+By default, the model can correct invalid arguments to a function decorated with `@function_tool` in the same turn. If you set `needs_approval=True`, `input_transform`, `output_transform`, or `policy_timeout`, argument validation failures stop the turn with `ToolError`.
 
 For MCP tools, pass `needs_approval=True` to `openai_agents.codex.extensions.mcp.mcp_tools(...)` and check the returned tool name in your handler.
 
