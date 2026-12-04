@@ -135,6 +135,8 @@ def test_model_steps_reopen_alpha4_code_mode_context(mock_model, step_greeting_a
     with use_model_steps(run_model_step):
         result = asyncio.run(agent.run("Hi."))
 
+    assert "<skills_instructions>" not in json.dumps(mock_model.requests[0]["input"])
+
     async def restore():
         # Render the alpha.4 prefix locally because its hash covers host-specific context.
         state = ConversationState.from_json(result.state.to_json())
@@ -156,11 +158,21 @@ def test_model_steps_reopen_alpha4_code_mode_context(mock_model, step_greeting_a
             )
         prefix = context["items"]
         assert prefix[2]["payload"]["content"][0]["text"] == agent.instructions
+        # Both the developer message and the world state contribute to the saved hash.
+        skills = prefix[-2]["payload"]["state"]["host_skills"]["body"]
+        assert skills and "skill-creator/SKILL.md" in skills
+        assert any(
+            part["text"] == f"<skills_instructions>{skills}</skills_instructions>"
+            for row in prefix[2:-2]
+            for part in row["payload"]["content"]
+        )
         state.update(version=1, items=[*prefix, *rest])
         defer_context(state)
         del state["_step_context"]["direct_functions"]
         async with agent.session(state=state, environment=None) as session:
-            assert session.snapshot()["items"] == [*prefix, *rest]
+            snapshot = session.snapshot()
+            assert snapshot.thread_id == result.state.thread_id
+            assert snapshot["items"] == [*prefix, *rest]
 
     asyncio.run(restore())
     assert len(mock_model.requests) == 1
