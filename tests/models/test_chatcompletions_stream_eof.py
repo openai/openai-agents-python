@@ -1,6 +1,7 @@
 """Exercise terminal detection through the production OpenAI SSE parser and Runner."""
 
 import json
+import sys
 import traceback
 from typing import Any
 
@@ -9,9 +10,9 @@ import pytest
 from openai import AsyncOpenAI
 from openai.types.responses import ToolChoiceFunction
 
-from agents import Agent, ModelSettings, RunConfig, Runner
+from agents import Agent, ModelRetrySettings, ModelSettings, RunConfig, Runner
 from agents.decorators import tool
-from agents.exceptions import ModelBehaviorError
+from agents.exceptions import AgentsException, ModelBehaviorError
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from tests.testing_processor import fetch_ordered_spans
 
@@ -76,8 +77,24 @@ async def test_non_streaming_run_rejects_unexpected_sse(live_stream: bool) -> No
             model_settings=ModelSettings(extra_args={"stream": True} if live_stream else None),
         )
         try:
-            with pytest.raises(ModelBehaviorError, match="non-streaming") as exc:
+            with pytest.raises(AttributeError) as exc:
                 await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+            message = "'tuple' object has no attribute 'choices'"
+            assert type(exc.value) is AttributeError
+            assert str(exc.value) == message
+            assert exc.value.args == (message,)
+            assert exc.value.name == "choices"
+            assert exc.value.obj is None
+            assert exc.value.__cause__ is None
+            assert exc.value.__context__ is None
+            if sys.version_info >= (3, 11):
+                (note,) = exc.value.__notes__
+                assert "non-streaming Chat Completions" in note
+                assert "ChatCompletion" in note
+                assert "provider" in note.lower()
+                assert "Runner.run_streamed()" in note
+            else:
+                assert not hasattr(exc.value, "__notes__")
             error = traceback.TracebackException.from_exception(exc.value, capture_locals=True)
             assert "private response" not in "".join(error.format())
             assert requests == [live_stream]
@@ -85,6 +102,55 @@ async def test_non_streaming_run_rejects_unexpected_sse(live_stream: bool) -> No
             assert response.is_stream_consumed is not live_stream
         finally:
             await response.aclose()
+
+
+@pytest.mark.parametrize(
+    ("retry_on", "expected_requests"),
+    [
+        (AttributeError, [False, False, True]),
+        (ModelBehaviorError, [False, True]),
+        (AgentsException, [False, True]),
+    ],
+)
+async def test_non_streaming_sse_retry_and_caller_streamed_fallback(
+    retry_on: type[Exception], expected_requests: list[bool]
+) -> None:
+    requests = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content).get("stream", False))
+        return httpx2.Response(
+            200,
+            content=_sse_body({"content": "Answer"}, "stop") + b"data: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with AsyncOpenAI(
+        api_key="synthetic",
+        base_url="https://provider.example/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
+    ) as client:
+        agent = Agent(
+            name="Synthetic",
+            model=OpenAIChatCompletionsModel("provider-model", client),
+            model_settings=ModelSettings(
+                retry=ModelRetrySettings(
+                    max_retries=1,
+                    backoff={"initial_delay": 0},
+                    policy=lambda context: isinstance(context.error, retry_on),
+                ),
+            ),
+        )
+        config = RunConfig(tracing_disabled=True)
+        try:
+            await Runner.run(agent, "hi", run_config=config)
+        except AttributeError:
+            result = Runner.run_streamed(agent, "hi", run_config=config)
+            async for _ in result.stream_events():
+                pass
+            assert result.final_output == "Answer"
+
+    assert requests == expected_requests
 
 
 @pytest.mark.parametrize("tool_name", ["web_search", "mcp", "file_search"])

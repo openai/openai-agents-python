@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import sys
 import time
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
@@ -195,6 +196,8 @@ class OpenAIChatCompletionsModel(Model):
             await asyncio.shield(close_task)
         except asyncio.CancelledError:
             self._detach_stream_close(close_task)
+            # The detached task owns the stream. Do not retain either in the cancellation traceback.
+            del iterator, close_task
             raise
 
     def _detach_stream_close(self, close_task: asyncio.Future[None]) -> None:
@@ -817,12 +820,19 @@ class OpenAIChatCompletionsModel(Model):
             except Exception:
                 # Keep the provider response error primary even if closing the stream fails.
                 pass
-            # Avoid retaining the raw provider payload in traceback locals.
-            del ret
-            raise ModelBehaviorError(
-                "Provider returned an unexpected response for a non-streaming Chat Completions "
-                "request. Expected a ChatCompletion."
-            )
+            finally:
+                # Avoid retaining the rejected response in traceback locals, even on cancellation.
+                del ret
+            # Preserve the AttributeError callers handle without attaching the response as .obj.
+            error = AttributeError("'tuple' object has no attribute 'choices'", name="choices")
+            if sys.version_info >= (3, 11):
+                error.add_note(
+                    "Expected a ChatCompletion for a non-streaming Chat Completions request. "
+                    "Remove any 'stream' override from ModelSettings.extra_args. "
+                    "Configure the provider to return a non-streaming completion or use "
+                    "Runner.run_streamed()."
+                )
+            raise error
 
         response = Response(
             id=FAKE_RESPONSES_ID,
