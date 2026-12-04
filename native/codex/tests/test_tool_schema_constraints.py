@@ -93,6 +93,24 @@ def test_numeric_tuples_keep_nested_types_and_authored_constraints(mock_model):
     assert "anyOf" not in params["mixed"]["items"]
 
 
+def test_constrained_tuple_advertises_only_the_shared_numeric_type(mock_model):
+    @function_tool
+    def plot(
+        pixel: tuple[Annotated[int, Field(ge=0)], Annotated[int, Field(ge=1)]],
+        location: tuple[
+            Annotated[float, Field(ge=-90, le=90)], Annotated[float, Field(ge=-180, le=180)]
+        ],
+    ) -> None:
+        pass
+
+    params = _sent_parameters(mock_model, plot)["properties"]
+    assert params["pixel"]["items"] == {"type": "integer"}
+    assert params["location"]["items"] == {"type": "number"}
+    asyncio.run(plot.handler({"pixel": [0, 1], "location": [45, 120]}))
+    with pytest.raises(ValidationError):
+        asyncio.run(plot.handler({"pixel": [0, 1], "location": [120, 45]}))
+
+
 @pytest.mark.parametrize("length, item_type", [(4804, "integer"), (4805, "string")])
 def test_numeric_tuple_preserves_description_at_compaction_limit(mock_model, length, item_type):
     # At the compaction boundary, changing "string" to "integer" adds one byte.
