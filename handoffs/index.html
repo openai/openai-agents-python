@@ -5328,7 +5328,7 @@
 <li><code>input_history</code>: the input history before <code>Runner.run(...)</code> started.</li>
 <li><code>pre_handoff_items</code>: items generated before the agent turn where the handoff was invoked.</li>
 <li><code>new_items</code>: items generated during the current turn, including the handoff call and handoff output items.</li>
-<li><code>input_items</code>: optional items to forward to the next agent instead of <code>new_items</code>, allowing you to filter model input while keeping <code>new_items</code> intact for session history.</li>
+<li><code>input_items</code>: optional items to forward to the next agent instead of <code>new_items</code>, allowing you to filter model input while keeping <code>new_items</code> intact for streaming and session history.</li>
 <li><code>run_context</code>: the active <a class="autorefs autorefs-internal" title="RunContextWrapper
 
 
@@ -5403,6 +5403,7 @@
 <li>This will automatically remove all tool-related items from the history when <code>FAQ agent</code> is called.</li>
 </ol>
 <p><code>remove_all_tools</code> removes structured tool items. It does not redact tool arguments or results already copied into ordinary messages or nested-history summaries. Use a custom input filter to remove or redact those message contents when needed.</p>
+<p>With <code>Runner.run_streamed</code>, the runner can emit <code>tool_called</code> and <code>handoff_requested</code> before <code>remove_all_tools</code> runs. The filter removes the output items from <code>new_items</code>, so you can see those calls without the corresponding <code>tool_output</code> and <code>handoff_occured</code> events. To track the active agent, read <code>new_agent</code> on <code>agent_updated_stream_event</code>.</p>
 <h2 id="recommended-prompts">Recommended prompts</h2>
 <p>To make sure that LLMs understand handoffs properly, we recommend including information about handoffs in your agents. We have a suggested prefix in <a class="autorefs autorefs-internal" title="RECOMMENDED_PROMPT_PREFIX
 
