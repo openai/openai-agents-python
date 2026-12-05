@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
@@ -12,6 +13,18 @@ from ..tracing import SpanError
 from ._error_tracing import attach_error_to_current_span
 
 T = TypeVar("T")
+
+
+def json_dumps(value: Any, *, indent: int | None = None) -> str:
+    """Render readable JSON while keeping surrogate code units escaped for UTF-8 transport."""
+    rendered = json.dumps(value, ensure_ascii=False, indent=indent)
+    if rendered.isascii():
+        return rendered
+    try:
+        rendered.encode("utf-8")
+    except UnicodeEncodeError:
+        return rendered.encode("utf-8", "backslashreplace").decode("utf-8")
+    return rendered
 
 
 def validate_json(
