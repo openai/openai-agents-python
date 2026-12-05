@@ -14,11 +14,15 @@ use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio as py_async;
 use tokio::sync::Mutex;
 
-use crate::{check_runtime, harness::Sandbox};
+use crate::{
+    check_runtime,
+    harness::{Sandbox, SandboxCwdError},
+};
 
 struct Output {
     events: ExecProcessEventReceiver,
     seq: u64,
+    exit_code: Option<i32>,
 }
 
 #[pyclass(module = "openai_agents.codex._native")]
@@ -53,10 +57,15 @@ async fn launch(
     let factory = resolve_bootstrap_http_client_factory(&Default::default(), None)
         .map_err(|_| connection_error())?;
     let manager = EnvironmentManager::without_environments(factory);
-    let selection = sandbox
-        .connect(&manager)
-        .await
-        .map_err(|_| connection_error())?;
+    let selection = sandbox.connect(&manager).await.map_err(|error| {
+        if error.is::<SandboxCwdError>() {
+            PyRuntimeError::new_err(
+                "Cannot start MCP server on sandbox: working directory unavailable",
+            )
+        } else {
+            connection_error()
+        }
+    })?;
     let environment = manager
         .get_environment(&selection.environment_id)
         .ok_or_else(connection_error)?;
@@ -93,11 +102,15 @@ async fn launch(
             })
             .await
             .map_err(|_| {
-                PyRuntimeError::new_err("Cannot start MCP server on sandbox: process launch failed")
+                PyRuntimeError::new_err("Cannot start MCP server on sandbox: process launch failed. Check the executable and its permissions.")
             })?;
         let events = started.process.subscribe_events();
         Ok(McpStdio {
-            output: Arc::new(Mutex::new(Output { events, seq: 0 })),
+            output: Arc::new(Mutex::new(Output {
+                events,
+                seq: 0,
+                exit_code: None,
+            })),
             process: Some(started.process),
         })
     })
@@ -145,11 +158,17 @@ impl McpStdio {
                         if seq == output.seq + 1 =>
                     {
                         output.seq = seq;
-                        return Err(PyRuntimeError::new_err(format!(
-                            "Sandbox MCP process exited with code {exit_code}"
-                        )));
+                        // Descendants can still hold stdout open after the launcher exits.
+                        output.exit_code = Some(exit_code);
                     }
-                    Ok(ExecProcessEvent::Closed { .. }) => return Ok(None),
+                    Ok(ExecProcessEvent::Closed { .. }) => {
+                        return match output.exit_code {
+                            Some(exit_code) => Err(PyRuntimeError::new_err(format!(
+                                "Sandbox MCP process exited with code {exit_code}"
+                            ))),
+                            None => Ok(None),
+                        };
+                    }
                     // A missing chunk could turn two partial JSON messages into a different one.
                     _ => return Err(PyRuntimeError::new_err("Lost sandbox MCP output")),
                 }

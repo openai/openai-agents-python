@@ -79,6 +79,17 @@ pub(crate) struct Sandbox {
     token: String,
 }
 
+#[derive(Debug)]
+pub(crate) struct SandboxCwdError(&'static str);
+
+impl std::fmt::Display for SandboxCwdError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for SandboxCwdError {}
+
 impl Sandbox {
     pub(crate) async fn connect(
         self,
@@ -104,12 +115,13 @@ impl Sandbox {
         let cwd = fs
             .canonicalize(&self.cwd, None)
             .await
-            .context("resolve sandbox cwd")?;
+            .context(SandboxCwdError("resolve sandbox cwd"))?;
         ensure!(
             fs.get_metadata(&cwd, Default::default(), None)
-                .await?
+                .await
+                .context(SandboxCwdError("inspect sandbox cwd"))?
                 .is_directory,
-            "sandbox cwd must be a directory"
+            SandboxCwdError("sandbox cwd must be a directory")
         );
         let selection = TurnEnvironmentRequest {
             environment_id: self.id,
