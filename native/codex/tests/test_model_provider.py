@@ -25,13 +25,19 @@ def provider_server(key: str, barrier: Barrier | None = None) -> Iterator[tuple]
     # This server records authentication and controls concurrent requests, which
     # the public scripted model's process-wide environment helper cannot do.
     model = MockModel()
-    authorization = []
+    headers = []
     base_handler = _handler(model)
 
     class Handler(base_handler):
         def do_POST(self) -> None:
-            authorization.append(self.headers.get("Authorization"))
-            if barrier is not None and len(authorization) == 1:
+            headers.append(
+                (
+                    self.headers.get("Authorization"),
+                    self.headers.get("OpenAI-Organization"),
+                    self.headers.get("OpenAI-Project"),
+                )
+            )
+            if barrier is not None and len(headers) == 1:
                 barrier.wait(timeout=10)
             super().do_POST()
 
@@ -42,7 +48,7 @@ def provider_server(key: str, barrier: Barrier | None = None) -> Iterator[tuple]
             yield (
                 ModelProvider(base_url=f"http://127.0.0.1:{server.server_port}/v1", api_key=key),
                 model,
-                authorization,
+                headers,
             )
         finally:
             server.shutdown()
@@ -50,11 +56,13 @@ def provider_server(key: str, barrier: Barrier | None = None) -> Iterator[tuple]
     model.assert_finished()
 
 
-def test_concurrent_sessions_use_separate_providers_without_process_changes(mock_model):
+def test_concurrent_providers_keep_their_keys_and_ignore_ambient_routing(mock_model, monkeypatch):
+    monkeypatch.setenv("OPENAI_ORGANIZATION", "default-org")
+    monkeypatch.setenv("OPENAI_PROJECT", "default-project")
     barrier = Barrier(2)
     with (
-        provider_server("synthetic-left", barrier) as (left_provider, left_model, left_auth),
-        provider_server("synthetic-right", barrier) as (right_provider, right_model, right_auth),
+        provider_server("synthetic-left", barrier) as (left_provider, left_model, left_headers),
+        provider_server("synthetic-right", barrier) as (right_provider, right_model, right_headers),
     ):
         left_model.reply("Left answer.")
         right_model.reply("Right answer.")
@@ -86,15 +94,15 @@ def test_concurrent_sessions_use_separate_providers_without_process_changes(mock
             assert dict(os.environ) == environment
 
         asyncio.run(asyncio.wait_for(chat(), timeout=30))
-        assert left_auth == ["Bearer synthetic-left"]
-        assert right_auth == ["Bearer synthetic-right", "Bearer synthetic-right"]
+        assert left_headers == [("Bearer synthetic-left", None, None)]
+        assert right_headers == [("Bearer synthetic-right", None, None)] * 2
         assert not mock_model.requests
 
 
 def test_provider_restore_requires_fresh_binding_for_raw_and_stored_state(mock_model):
     with (
-        provider_server("synthetic-original") as (original, first_model, first_auth),
-        provider_server("synthetic-fresh") as (fresh, next_model, next_auth),
+        provider_server("synthetic-original") as (original, first_model, first_headers),
+        provider_server("synthetic-fresh") as (fresh, next_model, next_headers),
     ):
         first_model.reply("Original.")
         next_model.reply("Raw restore.")
@@ -130,14 +138,14 @@ def test_provider_restore_requires_fresh_binding_for_raw_and_stored_state(mock_m
             assert fresh.api_key not in snapshot.to_json()
 
         asyncio.run(asyncio.wait_for(chat(), timeout=30))
-        assert first_auth == ["Bearer synthetic-original"]
-        assert next_auth == ["Bearer synthetic-fresh", "Bearer synthetic-fresh"]
+        assert first_headers == [("Bearer synthetic-original", None, None)]
+        assert next_headers == [("Bearer synthetic-fresh", None, None)] * 2
         assert not mock_model.requests
 
 
 @pytest.mark.parametrize("caller", ["agent", "runner", "engine"])
 def test_provider_reaches_standard_one_turn_callers(mock_model, caller):
-    with provider_server("synthetic-caller") as (provider, model, authorization):
+    with provider_server("synthetic-caller") as (provider, model, headers):
         model.reply("Custom endpoint.")
 
         async def chat():
@@ -150,13 +158,11 @@ def test_provider_reaches_standard_one_turn_callers(mock_model, caller):
             return await agent.run("Hello.", provider=provider)
 
         assert asyncio.run(chat()).output_text == "Custom endpoint."
-        assert authorization == ["Bearer synthetic-caller"]
+        assert headers == [("Bearer synthetic-caller", None, None)]
         assert not mock_model.requests
 
 
-def test_default_provider_keeps_environment_and_snapshot_behavior(mock_model):
-    mock_model.reply("Default.")
-
+def test_default_provider_keeps_environment_and_snapshot_behavior(mock_model, monkeypatch):
     async def chat():
         agent = Agent(model="offline-test")
         storage = InMemorySessionStorage()
@@ -165,8 +171,15 @@ def test_default_provider_keeps_environment_and_snapshot_behavior(mock_model):
         assert "provider" not in result.state["sdk_settings"]
         assert "provider_required" not in result.state["sdk_settings"]
 
-    asyncio.run(chat())
-    assert len(mock_model.requests) == 1
+    with provider_server("synthetic-default") as (provider, model, headers):
+        monkeypatch.setenv("OPENAI_BASE_URL", provider.base_url)
+        monkeypatch.setenv("OPENAI_API_KEY", provider.api_key)
+        monkeypatch.setenv("OPENAI_ORGANIZATION", "default-org")
+        monkeypatch.setenv("OPENAI_PROJECT", "default-project")
+        model.reply("Default.")
+        asyncio.run(chat())
+        assert headers == [("Bearer synthetic-default", "default-org", "default-project")]
+        assert not mock_model.requests
 
 
 @pytest.mark.parametrize(

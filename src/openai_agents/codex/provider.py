@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 class ModelProvider:
     """A Responses-compatible endpoint and credential for one live session.
 
+    Requests ignore OPENAI_ORGANIZATION and OPENAI_PROJECT from the process.
     Supply fresh settings when restoring a session. HTTPS is required except
     for loopback HTTP endpoints. URLs cannot contain user information, a query,
     or a fragment. Endpoints and keys are not saved in conversation state.

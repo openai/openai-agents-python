@@ -366,6 +366,12 @@ async fn open_inner(
                 && config.model_provider.base_url.as_ref() == Some(&provider.base_url),
             "the configured provider does not match the requested endpoint"
         );
+        // The built-in provider reads organization and project headers from the process.
+        config.model_provider.env_http_headers = None;
+        config.model_providers.insert(
+            config.model_provider_id.clone(),
+            config.model_provider.clone(),
+        );
     }
     let store = Arc::new(InMemoryThreadStore::default());
     let graph = Arc::new(AgentGraph::default());
