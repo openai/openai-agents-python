@@ -500,6 +500,38 @@ for tool in agent.tools:
     }
     ```
 
+### Decorating an async function tool
+
+If the model receives text like `<coroutine object ...>` as a tool result, check your decorator. `functools.wraps` preserves the signature the SDK uses for the input schema. When a plain synchronous wrapper returns a coroutine, the SDK doesn't await it. The model can receive the coroutine's string representation without the tool body running.
+
+Keep `@tool` (or `@function_tool`) outermost. Define the wrapper with `async def` and await the tool function. This decorator checks that the caller supplied a nonblank city name.
+
+```python
+import functools
+
+from agents.decorators import tool
+
+
+def require_city(func):
+    @functools.wraps(func)
+    async def wrapper(city: str):
+        if not city.strip():
+            raise ValueError("A city is required.")
+        return await func(city)
+
+    return wrapper
+
+
+@tool
+@require_city
+async def weather_for_city(city: str) -> str:
+    return f"sunny in {city}"
+```
+
+For `city="Tokyo"`, the model receives `sunny in Tokyo`. If the wrapper opens a transaction, await the function inside the transaction so it stays open while the tool runs.
+
+The async wrapper runs on the event loop. Move blocking work off the event loop with `asyncio.to_thread` if it's safe to run in a worker thread.
+
 ### Returning images or files from function tools
 
 In addition to returning text outputs, you can return one or many images or files as the output of a function tool. To do so, you can return any of:
