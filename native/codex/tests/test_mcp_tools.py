@@ -217,6 +217,35 @@ def test_discovery_validation_and_metadata():
     asyncio.run(run())
 
 
+def test_mcp_result_uses_only_transformed_content_and_bounds_the_final_encoding():
+    async def run():
+        server = ScriptedServer()
+        server.result = CallToolResult.model_validate(
+            {
+                "content": [{"type": "text", "text": "original"}],
+                "structuredContent": {"private": True},
+                "isError": True,
+            }
+        )
+        (tool,) = await discover(server, result_format="mcp", output_transform=lambda _: "safe")
+        text = await invoke(tool)
+        assert json.loads(text) == {"content": [{"type": "text", "text": "safe"}], "isError": True}
+        (limited,) = await mcp_tools(
+            server,
+            server_name="catalog",
+            allowed_tools={"lookup"},
+            result_format="mcp",
+            output_transform=lambda _: "safe",
+            max_output_chars=len(text) - 1,
+        )
+        with pytest.raises(ValueError, match="max_output_chars"):
+            await invoke(limited)
+        with pytest.raises(ValueError, match="result_format"):
+            await discover(server, result_format="unknown")
+
+    asyncio.run(run())
+
+
 def test_qualification_is_unambiguous():
     async def run():
         server = ScriptedServer()
@@ -951,6 +980,9 @@ def test_model_receives_mcp_status_without_metadata(mock_model, workspace, is_er
         '{"isError": true}',
         '{"isError": "false", "output": "private"}',
         '{"isError": false, "output": []}',
+        '{"isError": true, "content": [3]}',
+        '{"isError": false, "content": [{"type": "text"}]}',
+        '{"isError": true, "content": [], "structuredContent": "invalid"}',
         [{"type": "input_text", "text": "private"}],
     ],
 )

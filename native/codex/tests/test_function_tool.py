@@ -84,6 +84,64 @@ def test_code_mode_can_call_an_async_tool_by_its_public_name(mock_model, workspa
     )
 
 
+def test_code_mode_returns_objects_only_for_opted_in_mcp_tools(
+    mock_model, workspace, greeting_agent
+):
+    from openai_agents.codex import local_sandbox
+    from openai_agents.codex.extensions.mcp import mcp_tool_outcome, mcp_tools
+
+    from .test_sandbox_mcp import _PEER, server_for
+
+    (workspace / "peer.py").write_text(_PEER)
+
+    async def run():
+        async with local_sandbox(workspace) as box, server_for(box, "structured") as server:
+            options = {"allowed_tools": {"lookup"}, "max_output_chars": 1024}
+            (original,) = await mcp_tools(server, server_name="original", **options)
+            (typed,) = await mcp_tools(
+                server, server_name="typed", result_format="mcp", needs_approval=True, **options
+            )
+            approvals = iter([False, True])
+            agent = replace(
+                greeting_agent,
+                tools=[original, typed],
+                approval_handler=lambda _: next(approvals),
+            )
+            mock_model.respond(
+                {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "read",
+                    "input": f"""
+                        const original = await tools.{original.name}({{}});
+                        const denied = await tools.{typed.name}({{}});
+                        const typed = await tools.{typed.name}({{}});
+                        text([typeof original, denied, typeof typed, typed.content[0].type,
+                            typed.content[0].text, typed.structuredContent.count,
+                            typed.isError, "_meta" in typed].join("|"));
+                    """,
+                }
+            )
+            mock_model.reply("Done.")
+            result = await agent.run("Look up.", environment=box)
+            outputs = [item for item in result.new_items if isinstance(item, ToolCallOutputItem)]
+            assert [mcp_tool_outcome(item).mcp_is_error for item in outputs[:3]] == [
+                True,
+                None,
+                True,
+            ]
+            assert len((workspace / "calls").read_text().splitlines()) == 2
+            assert "hidden-transport-data" not in result.state.to_json()
+
+    asyncio.run(run())
+    output = next(
+        i["output"]
+        for i in mock_model.requests[-1]["input"]
+        if i["type"] == "custom_tool_call_output"
+    )
+    assert "string|Rejected by application|object|text|worker result|3|true|false" in str(output)
+
+
 @pytest.fixture
 def step_greeting_agent(greeting_agent):
     async def welcome(arguments):

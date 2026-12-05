@@ -46,6 +46,9 @@ for line in sys.stdin:
             print("invalid protocol data", flush=True)
             continue
         result = {"content": [{"type": "text", "text": "worker result"}]}
+        if sys.argv[1] == "structured":
+            result.update(structuredContent={"count": 3}, isError=True,
+                          _meta={"private": "hidden-transport-data"})
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 """
 
