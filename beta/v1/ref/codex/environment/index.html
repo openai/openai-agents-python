@@ -1443,6 +1443,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.sandbox.Sandbox.inherit_env" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        inherit_env
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2018,6 +2029,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.sandbox.Sandbox.inherit_env" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        inherit_env
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2324,6 +2346,11 @@
 
 
         <p>An executor address. Supply it each time you open or restore a conversation.</p>
+<p>Native commands and command hooks inherit core executor variables by default.
+With <code>inherit_env="all"</code>, they can read the executor's other variables,
+including tool credentials, except for reserved SDK and runtime variables.
+Use this only with an executor environment prepared for model-run commands.
+Stdio MCP servers have their own environment settings.</p>
 
 
 
@@ -2439,6 +2466,34 @@
 
 </h3>
 <div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">token</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">=</span> <span class="n"><span title="dataclasses.field">field</span></span><span class="p">(</span><span class="n"><span title="dataclasses.field(repr)">repr</span></span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.sandbox.Sandbox.inherit_env" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">inherit_env</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">inherit_env</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">&#39;core&#39;</span><span class="p">,</span> <span class="s1">&#39;all&#39;</span><span class="p">]</span> <span class="o">=</span> <span class="s1">&#39;core&#39;</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">

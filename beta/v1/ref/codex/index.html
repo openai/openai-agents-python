@@ -6555,6 +6555,11 @@ retries unchanged. The application owns decisions about safe replay.</p>
 
 
         <p>An executor address. Supply it each time you open or restore a conversation.</p>
+<p>Native commands and command hooks inherit core executor variables by default.
+With <code>inherit_env="all"</code>, they can read the executor's other variables,
+including tool credentials, except for reserved SDK and runtime variables.
+Use this only with an executor environment prepared for model-run commands.
+Stdio MCP servers have their own environment settings.</p>
 
 
 
