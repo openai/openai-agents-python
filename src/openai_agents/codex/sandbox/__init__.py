@@ -63,6 +63,12 @@ class Sandbox:
     including tool credentials, except for reserved SDK and runtime variables.
     Use this only with an executor environment prepared for model-run commands.
     Stdio MCP servers have their own environment settings.
+
+    Set `isolation="external"` only when the executor already restricts filesystem
+    and network access for every command. This delegates isolation to that executor
+    and can reduce approval prompts under `on-request`. Use `untrusted` for review
+    of untrusted commands. Managed restrictions still apply. Never select external
+    isolation for a development server running directly on your host.
     """
 
     id: str
@@ -70,6 +76,7 @@ class Sandbox:
     cwd: str | PathLike[str]
     token: str = field(repr=False)
     inherit_env: Literal["core", "all"] = "core"
+    isolation: Literal["workspace-write", "external"] = "workspace-write"
 
     def __post_init__(self) -> None:
         if not self.id.strip() or self.id == "local":
@@ -79,9 +86,11 @@ class Sandbox:
         _cwd_uri(self.cwd)
         if self.inherit_env not in ("core", "all"):
             raise ValueError("inherit_env must be 'core' or 'all'")
+        if self.isolation not in ("workspace-write", "external"):
+            raise ValueError("isolation must be 'workspace-write' or 'external'")
 
-    def _params(self) -> dict[str, str | tuple[str, ...]]:
-        params: dict[str, str | tuple[str, ...]] = {
+    def _params(self) -> dict[str, str | tuple[str, ...] | bool]:
+        params: dict[str, str | tuple[str, ...] | bool] = {
             "id": self.id,
             "url": self.url,
             "cwd": _cwd_uri(self.cwd),
@@ -89,6 +98,8 @@ class Sandbox:
         }
         if self.inherit_env == "all":
             params["inherit_env_except"] = PRIVATE_ENV
+        if self.isolation == "external":
+            params["external_sandbox"] = True
         return params
 
 

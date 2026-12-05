@@ -85,6 +85,8 @@ pub(crate) struct Sandbox {
     cwd: PathUri,
     token: String,
     inherit_env_except: Option<Vec<String>>,
+    #[serde(default)]
+    external_sandbox: bool,
 }
 
 #[derive(Debug)]
@@ -404,6 +406,26 @@ async fn open_inner(
         config.features.set_enabled(feature, false)?;
     }
 
+    let external_profile = if params.sandbox.as_ref().is_some_and(|s| s.external_sandbox) {
+        // Only the attached executor owns isolation. Check managed requirements
+        // before connecting and retain the controller's network policy.
+        let external = PermissionProfile::External {
+            network: config
+                .permissions
+                .permission_profile()
+                .network_sandbox_policy(),
+        };
+        if !config.is_permission_profile_allowed("external-sandbox", &external) {
+            return Err(RunFailure::new(
+                "sandbox_unavailable",
+                "external sandbox isolation is disallowed by managed requirements",
+            )
+            .into());
+        }
+        Some(external)
+    } else {
+        None
+    };
     let inherit_env_except = params
         .sandbox
         .as_ref()
@@ -446,18 +468,21 @@ async fn open_inner(
             )
         }
     };
-    if !params.hooks.is_empty() || inherit_env_except.is_some() {
+    if !params.hooks.is_empty() || inherit_env_except.is_some() || external_profile.is_some() {
         let selection = selection.as_mut().ok_or_else(|| {
             RunFailure::new("invalid_input", "command hooks require an environment")
         })?;
         let profile = config.permissions.permission_profile().clone();
-        let permission_profile = match config.permissions.active_permission_profile() {
-            Some(active) => PermissionProfileSnapshot::active_with_profile_workspace_roots(
+        let permission_profile = if let Some(external) = external_profile {
+            PermissionProfileSnapshot::legacy(external)
+        } else if let Some(active) = config.permissions.active_permission_profile() {
+            PermissionProfileSnapshot::active_with_profile_workspace_roots(
                 profile,
                 active,
                 config.permissions.profile_workspace_roots().to_vec(),
-            ),
-            None => PermissionProfileSnapshot::legacy(profile),
+            )
+        } else {
+            PermissionProfileSnapshot::legacy(profile)
         };
         let mut shell_environment_policy = config.permissions.shell_environment_policy.clone();
         if let Some(excluded) = inherit_env_except {
