@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 from typing import Any
 
 import httpx2
@@ -31,7 +30,9 @@ class Filename(BaseModel):
     @field_validator("text")
     @classmethod
     def resolve(cls, value: str) -> str:
-        return os.fsdecode(b"caf\xc3\xa9-\xff.txt") if value == "file" else value
+        return (
+            b"caf\xc3\xa9-\xff.txt".decode("utf-8", "surrogateescape") if value == "file" else value
+        )
 
 
 UNICODE_TEXT = 'Москва 東京 😀 {"city":"\\u6771"} \u2028\u2029'
@@ -101,7 +102,7 @@ async def test_agent_validator_input_remains_transportable(
     encoded = json.dumps(content, ensure_ascii=False).encode("utf-8")
     assert json.loads(encoded) == content
     data = content.split("```\n", 1)[1].split("\n```", 1)[0] if include_schema else content
-    expected = os.fsdecode(b"caf\xc3\xa9-\xff.txt") if value == "file" else value
+    expected = "café-\udcff.txt" if value == "file" else value
     assert json.loads(data) == {"text": expected}
     parent.assert_complete()
     child.assert_complete()
