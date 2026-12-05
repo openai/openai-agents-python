@@ -514,7 +514,9 @@ class SQLiteSession(SessionABC):
                     try:
                         item = json.loads(result[0])
                     except (json.JSONDecodeError, TypeError):
-                        # Drop corrupted JSON entries and keep looking for a valid item.
+                        item = None
+                    if item is None:
+                        # Drop corrupted JSON and JSON null entries and keep looking.
                         conn.commit()
                         continue
                     if validate is not None:

@@ -1848,6 +1848,53 @@ class TestOpenAIResponsesCompactionSession:
         assert failing_session.add_calls == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("null_tail", [False, True])
+    async def test_run_compaction_restores_sqlite_history_after_partial_clear(
+        self, tmp_path: Path, null_tail: bool
+    ) -> None:
+        # A deterministic partial-clear fault exercises rollback over real SQLite rows.
+        class PartiallyFailingClearSession(SQLiteSession):
+            async def clear_session(self) -> None:
+                with self._locked_connection() as conn:
+                    conn.execute(
+                        f"DELETE FROM {self.messages_table} WHERE id = "
+                        f"(SELECT MIN(id) FROM {self.messages_table} WHERE session_id = ?)",
+                        (self.session_id,),
+                    )
+                    conn.commit()
+                raise RuntimeError("simulated partial clear")
+
+        backend = PartiallyFailingClearSession("partial-clear", tmp_path / "history.db")
+        history: list[TResponseInputItem] = [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "second"},
+            {"role": "user", "content": "third"},
+        ]
+        client = MagicMock()
+        client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+        session = OpenAIResponsesCompactionSession(
+            "partial-clear", backend, client=client, compaction_mode="input"
+        )
+        try:
+            await backend.add_items(history)
+            if null_tail:
+                with backend._locked_connection() as conn:
+                    conn.execute(
+                        f"INSERT INTO {backend.messages_table} (session_id, message_data) "
+                        "VALUES (?, ?)",
+                        (backend.session_id, "null"),
+                    )
+                    conn.commit()
+
+            with pytest.raises(RuntimeError, match="simulated partial clear"):
+                await session.run_compaction({"force": True})
+
+            assert await backend.get_items() == history
+            client.responses.compact.assert_awaited_once()
+        finally:
+            backend.close()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("redacted", [True, False])
     async def test_run_compaction_reraises_replacement_error_when_restore_fails(
         self, monkeypatch, caplog: pytest.LogCaptureFixture, redacted: bool
