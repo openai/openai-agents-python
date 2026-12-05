@@ -23,6 +23,7 @@ class SessionSettings:
     sandbox_id: str | None
     workspace_directory: str | None
     tool_policies: dict[str, list[str]] = field(default_factory=dict)
+    provider_identity: str | None = None
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
@@ -32,6 +33,15 @@ class SessionSettings:
         }
         missing = sorted(required - bound)
         current = {tool.name: tool for tool in effective.tools if isinstance(tool, FunctionTool)}
+        if self.provider_identity is not None:
+            missing.extend(
+                f"{tool.name}.needs_approval"
+                for tool in self.agent.tools
+                if isinstance(tool, FunctionTool)
+                and tool.needs_approval
+                and tool.name in current
+                and not current[tool.name].needs_approval
+            )
         for name, policies in self.tool_policies.items():
             if name in current:
                 present = _policy_fields(current[name])
@@ -66,8 +76,16 @@ class SessionSettings:
             )
 
     @staticmethod
-    def read(value: Any) -> "SessionSettings":
-        settings = _settings.validate_python(value)
+    def read(value: Any, *, python: bool = False) -> "SessionSettings":
+        settings = None
+        try:
+            settings = _settings.validate_python(value)
+        except (TypeError, ValueError):
+            if not python:
+                raise
+        if settings is None:
+            # Raise outside the handler so persisted private values cannot survive in __context__.
+            raise RunError("Invalid Python session settings", code="invalid_state")
         agent = settings.agent
         if (
             agent.hooks
@@ -102,7 +120,11 @@ def _policy_fields(tool: FunctionTool) -> list[str]:
 
 
 def settings_for(
-    agent: Agent, environment: Environment, *, provider_required: bool = False
+    agent: Agent,
+    environment: Environment,
+    *,
+    provider_required: bool = False,
+    provider_identity: str | None = None,
 ) -> dict[str, Any]:
     policies = {
         tool.name: fields
@@ -125,13 +147,17 @@ def settings_for(
         # Earlier readers must reject snapshots that require newer live bindings.
         version=3 if provider_required else 2 if policies else 1,
         tool_policies=policies,
+        provider_identity=provider_identity,
         agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
         needs_approval_handler=agent.approval_handler is not None,
         needs_hooks=bool(agent.hooks),
         sandbox_id=sandbox_id,
         workspace_directory=directory,
     )
-    return cast(dict[str, Any], _settings.dump_python(settings, mode="json"))
+    value = cast(dict[str, Any], _settings.dump_python(settings, mode="json"))
+    if provider_identity is None:
+        value.pop("provider_identity", None)
+    return value
 
 
 _settings: TypeAdapter[SessionSettings] = TypeAdapter(SessionSettings)

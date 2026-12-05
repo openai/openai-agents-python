@@ -167,9 +167,6 @@ class LitellmModel(Model):
         self.api_key = api_key
         self.should_replay_reasoning_content = should_replay_reasoning_content
 
-    def _provider_adapter(self) -> tuple[Literal["chat_completions"], str]:
-        return "chat_completions", self.model
-
     def get_default_model_settings(self) -> ModelSettings:
         """Recognize OpenAI model IDs carried by the supported routing namespaces."""
         model_name = self.model.removeprefix("openai/").removeprefix("openrouter/openai/")
@@ -939,6 +936,9 @@ class LitellmModel(Model):
             log_model_action_debug(
                 logger, "Background stream cleanup failed after cancellation", exc
             )
+
+    def _provider_adapter(self) -> tuple[Literal["chat_completions"], str]:
+        return "chat_completions", self.model
 
 
 class LitellmConverter:

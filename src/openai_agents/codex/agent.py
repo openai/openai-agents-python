@@ -14,7 +14,7 @@ from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook
-from openai_agents.codex.provider import ModelProvider
+from openai_agents.codex.provider import Provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.session import Session
@@ -26,7 +26,7 @@ from openai_agents.codex.tool import FunctionTool, Tool, function_tool
 @dataclass(frozen=True)
 class _AgentToolHandler:
     default: Callable[[dict[str, Any]], str | Awaitable[str]]
-    bind: Callable[[ModelProvider], FunctionTool]
+    bind: Callable[[Provider], FunctionTool]
 
     def __call__(self, arguments: dict[str, Any]) -> str | Awaitable[str]:
         return self.default(arguments)
@@ -112,7 +112,7 @@ class Agent:
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
         """
 
-        def bind(provider: ModelProvider | None) -> FunctionTool:
+        def bind(provider: Provider | None) -> FunctionTool:
             @function_tool(
                 name_override=tool_name,
                 description_override=tool_description,
@@ -151,7 +151,7 @@ class Agent:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: Provider | None = None,
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
 
@@ -182,7 +182,7 @@ class Agent:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: Provider | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
@@ -244,7 +244,7 @@ class Agent:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: Provider | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
@@ -315,7 +315,7 @@ class Runner:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: Provider | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         if not isinstance(agent, Agent):

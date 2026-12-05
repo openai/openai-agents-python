@@ -56,10 +56,6 @@ class Model(abc.ABC):
         name = getattr(self, "model", None)
         return get_default_model_settings(name) if isinstance(name, str) else None
 
-    def _provider_adapter(self) -> tuple[Literal["chat_completions", "responses"], str] | None:
-        """Identify a delegated provider API and model without importing optional clients."""
-        return None
-
     def _get_request_settings(
         self,
         settings: ModelSettings,
@@ -160,6 +156,10 @@ class Model(abc.ABC):
             An iterator of response stream events, in OpenAI Responses format.
         """
         pass
+
+    def _provider_adapter(self) -> tuple[Literal["chat_completions", "responses"], str] | None:
+        """Identify a delegated provider API and model without importing optional clients."""
+        return None
 
 
 class ModelProvider(abc.ABC):

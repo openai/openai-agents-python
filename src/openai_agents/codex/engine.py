@@ -34,7 +34,7 @@ from openai_agents.codex.events import (
 )
 from openai_agents.codex.hooks import _hook_config
 from openai_agents.codex.items import RunItem
-from openai_agents.codex.provider import ModelProvider, _provider
+from openai_agents.codex.provider import Provider, PythonProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.store import ConversationStore, _lock_conversation
@@ -285,6 +285,7 @@ class Engine:
     """
 
     def __init__(self) -> None:
+        self._provider: Provider | None = None
         self.codex_version: str | None = None
         self._native: _NativeEngine | None = None
         self._request_id = 0
@@ -293,6 +294,11 @@ class Engine:
     async def __aenter__(self) -> Engine:
         if self._native is not None or self._busy:
             raise EngineError("Engine is already open")
+        if isinstance(self._provider, PythonProvider):
+            from ._python_engine import _PythonEngine
+
+            self._native = _PythonEngine(self._provider)
+            return self
         native = _native()
         try:
             executable = import_module("codex_cli_bin").bundled_codex_path()
@@ -325,7 +331,7 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: Provider | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         text = _turn_input(input, text)
@@ -356,7 +362,7 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: Provider | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Deprecated. Use `agent.stream(prompt)` and see `Agent.stream` for keyword migrations.
 
@@ -401,16 +407,42 @@ class Engine:
         state: ConversationState | None,
         *,
         save_settings: bool = False,
-        provider: ModelProvider | None = None,
+        provider: Provider | None = None,
     ) -> tuple[_Callbacks, ConversationState | None]:
         # Keep omission distinct from explicit None until resume checks have run.
         if environment is ...:
             environment = None
-        params, functions = _prepare_session(agent, environment, state)
+        python = isinstance(provider, PythonProvider)
+        if python != isinstance(self._provider, PythonProvider):
+            raise RunError(
+                "Open Python models through Agent.session/run/stream", code="unsupported_model"
+            )
+        if state is not None and ("python_model" in state) != python:
+            raise RunError(
+                "Resume requires the original model runtime", code="session_bindings_required"
+            )
+        params, functions = _prepare_session(agent, environment, state, python=python)
+        provider_identity = None
+        if isinstance(provider, PythonProvider):
+            from ._python_engine import _check_state
+
+            provider._select(agent.model)
+            provider_identity = provider._identity()
+            if state is not None:
+                try:
+                    _check_state(state)
+                except (RunError, TypeError, ValueError, KeyError, AttributeError):
+                    valid = False
+                else:
+                    valid = True
+                if not valid:
+                    # Do not retain private validation inputs through __context__.
+                    raise RunError("Invalid Python model history", code="invalid_state")
+        elif provider is not None:
+            params["provider"] = {"base_url": provider.base_url, "api_key": provider.api_key}
         if provider is not None:
             from openai_agents.codex.agent import _AgentToolHandler
 
-            params["provider"] = {"base_url": provider.base_url, "api_key": provider.api_key}
             for name, tool in functions.items():
                 if isinstance(tool.handler, _AgentToolHandler):
                     # Keep the reusable tool and its policies independent of any one session.
@@ -425,13 +457,20 @@ class Engine:
                 params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
+            if python and (type(saved_version) is not int or saved_version != 3):
+                raise RunError("Invalid Python session settings", code="invalid_state")
             protected = saved_version in (2, 3)
             if protected or state.get("version") in (2, 3):
                 from openai_agents.codex._settings import SessionSettings
 
-                if not protected or state.get("version") != saved_version:
+                if not protected or (not python and state.get("version") != saved_version):
                     raise RunError("Invalid policy snapshot", code="invalid_state")
-                settings = SessionSettings.read(saved)
+                settings = SessionSettings.read(saved, python=python)
+                if python and settings.provider_identity != provider_identity:
+                    raise RunError(
+                        "Resume requires the original provider route and capabilities",
+                        code="session_bindings_required",
+                    )
                 if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
                 if settings.version == 3 and provider is None:
@@ -441,7 +480,8 @@ class Engine:
                 settings.bind(agent)
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
-                params["state"] = {**state, "version": 1}
+                if not python:
+                    params["state"] = {**state, "version": 1}
         if (
             save_settings
             or provider is not None
@@ -456,7 +496,10 @@ class Engine:
             from openai_agents.codex._settings import settings_for
 
             self._settings = settings_for(
-                agent, environment, provider_required=provider is not None
+                agent,
+                environment,
+                provider_required=provider is not None,
+                provider_identity=provider_identity,
             )
         callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
@@ -467,10 +510,16 @@ class Engine:
     def _save_settings(self, state: dict[str, Any]) -> None:
         if self._settings is not None:
             state["sdk_settings"] = deepcopy(self._settings)
-            if self._settings["version"] in (2, 3):
+            if not state.get("python_model") and self._settings["version"] in (2, 3):
                 # Older explicit-state readers skip sdk_settings. Their native
                 # version gate must reject snapshots that require live bindings.
                 state["version"] = self._settings["version"]
+
+    def _turn_state(self, state: dict[str, Any]) -> ConversationState:
+        self._save_settings(state)
+        if self._session_id != state["thread_id"]:
+            state["session_id"] = self._session_id
+        return ConversationState(state)
 
     async def _request(self, method: str, params: dict[str, Any]) -> Any:
         try:
@@ -538,15 +587,13 @@ class Engine:
             if control.failure is not None:
                 raise control.failure
             data = self._result(reply)
-            self._save_settings(data["state"])
-            if self._session_id != data["state"]["thread_id"]:
-                data["state"]["session_id"] = self._session_id
+            state = self._turn_state(data["state"])
             if data.get("interrupted") and control.stopping:
                 # An immediate stop can precede the turn/started notification.
                 if turn_id is not None and turn_id != data["turn_id"]:
                     raise EngineError("Unexpected interrupted turn")
                 turn_id = data["turn_id"]
-                raise _Interrupted(ConversationState(data["state"]))
+                raise _Interrupted(state)
             if turn_id is None or data["turn_id"] != turn_id:
                 raise EngineError("Unexpected completed turn")
             counts = data["thread_usage"]
@@ -555,10 +602,20 @@ class Engine:
                 thread=TokenUsage(**counts) if counts is not None else None,
                 model_context_window=data["model_context_window"],
             )
-            result = _turn_result(data, items, usage, ConversationState(data["state"]))
+            result = _turn_result(data, items, usage, state)
             finished = True
         except RunError as failure:
             finished = control is None or control.failure is None
+            if isinstance(self._provider, PythonProvider) and not isinstance(failure, _Interrupted):
+                from ._python_engine import _PythonEngine
+
+                if isinstance(self._native, _PythonEngine):
+                    # A later failure must not make a started callback eligible for replay.
+                    checkpoint = self._native.checkpoint_after_call()
+                    if checkpoint is not None:
+                        failure.state = self._turn_state(checkpoint)
+                        failure._has_tool_checkpoint = True
+                        finished = True
             failure.turn_id = turn_id
             failure.new_items = items
             failure.usage = usage
@@ -613,7 +670,22 @@ def _prepare_session(
     agent: Agent,
     environment: Environment,
     state: ConversationState | None,
+    *,
+    python: bool = False,
 ) -> tuple[dict[str, Any], dict[str, FunctionTool]]:
+    if python and (
+        environment is not None
+        or agent.guardian
+        or agent.hooks
+        or agent.subagents
+        or agent.instructions_mode != "custom"
+        or agent.approval_policy == "untrusted"
+    ):
+        raise RunError(
+            "Python models cannot enforce executors, Guardian, hooks, native subagents, "
+            "Codex prompts or untrusted-action approval; use an authorized compatible route",
+            code="unsupported_model",
+        )
     functions: dict[str, FunctionTool] = {}
     web_search = False
     for tool in agent.tools:
@@ -628,6 +700,15 @@ def _prepare_session(
         else:
             raise TypeError(f"Unsupported tool: {type(tool).__name__}")
 
+    if python and (
+        web_search
+        or any(f.defer_loading or isinstance(f, _MCPResultTool) for f in functions.values())
+    ):
+        raise RunError(
+            "Python models require direct SDK function tools; hosted, MCP result "
+            "conversion and deferred tools are unavailable",
+            code="unsupported_model",
+        )
     policy = agent.approval_policy
     if policy is None:
         policy = "on-request" if agent.guardian or agent.approval_handler is not None else "never"
@@ -651,7 +732,7 @@ def _prepare_session(
                 "type": "function",
                 "name": f.name,
                 "description": f.description,
-                "inputSchema": _model_parameters(f),
+                "inputSchema": f.parameters if python else _model_parameters(f),
                 "deferLoading": f.defer_loading,
             }
             for f in functions.values()

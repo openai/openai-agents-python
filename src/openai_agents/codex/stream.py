@@ -4,7 +4,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from functools import wraps
 from typing import Any, ParamSpec
 
-from openai_agents.codex.errors import EngineError, RunError, _is_resumable_refusal
+from openai_agents.codex.errors import EngineError, RunError, _is_checkpointed_failure
 from openai_agents.codex.events import RunEvent
 from openai_agents.codex.result import RunResult
 
@@ -15,7 +15,7 @@ async def _next_turn_event(events: AsyncIterator[RunEvent]) -> RunEvent | RunErr
     try:
         return await anext(events)
     except RunError as error:
-        if not _is_resumable_refusal(error):
+        if not _is_checkpointed_failure(error):
             raise
         return error
     except StopAsyncIteration:

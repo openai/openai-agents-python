@@ -8,6 +8,20 @@ from ..exceptions import ModelBehaviorError, _mark_error_to_drain_stream_events
 from ..usage import _response_usage_to_usage
 
 
+class _IncompleteResponse(ModelBehaviorError):
+    """A terminal response cannot be accepted as a successful completion."""
+
+
+def require_completed_response(response: Response) -> None:
+    """Check the raw payload before adapters discard provider terminal fields."""
+    if (
+        getattr(response, "status", None) not in (None, "completed")
+        or getattr(response, "error", None) is not None
+        or getattr(response, "incomplete_details", None) is not None
+    ):
+        raise _IncompleteResponse("The provider did not return a complete response")
+
+
 def format_response_terminal_failure(
     event_type: str,
     response: Response | None,

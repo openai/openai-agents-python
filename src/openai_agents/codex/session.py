@@ -13,9 +13,9 @@ from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
 from openai_agents.codex.environment import Environment, _resolve_environment
-from openai_agents.codex.errors import EngineError, RunError, _is_resumable_refusal
+from openai_agents.codex.errors import EngineError, RunError, _is_checkpointed_failure
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
-from openai_agents.codex.provider import ModelProvider, _provider
+from openai_agents.codex.provider import Provider, PythonProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.store import (
@@ -73,7 +73,7 @@ class Session:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: Provider | None = None,
     ) -> None:
         self._agent = agent
         self._provider = _provider(provider)
@@ -89,6 +89,7 @@ class Session:
         self._environment = _resolve_environment(environment, workspace, sandbox)
         self._state = ConversationState(deepcopy(state)) if state is not None else None
         self._engine = Engine()
+        self._engine._provider = self._provider
         self._callbacks: _Callbacks | None = None
         self._lifecycle = asyncio.Lock()
         self._entered = False
@@ -102,7 +103,7 @@ class Session:
         *,
         storage: SessionStorage,
         environment: Environment | EllipsisType = ...,
-        provider: ModelProvider | None = None,
+        provider: Provider | None = None,
     ) -> Session:
         """Resume without an executor. Use agent.session() for current tools and permissions."""
         _validate_id(session_id)
@@ -114,7 +115,9 @@ class Session:
         if self._resuming and self._state is not None and "sdk_settings" in self._state:
             from openai_agents.codex._settings import SessionSettings
 
-            settings = SessionSettings.read(self._state["sdk_settings"])
+            settings = SessionSettings.read(
+                self._state["sdk_settings"], python="python_model" in self._state
+            )
             if self._environment is ...:
                 settings.require_no_executor()
                 self._environment = None
@@ -138,7 +141,6 @@ class Session:
             if self._entered or self._closing is not None:
                 raise EngineError("A session can only be opened once")
             self._entered = True
-            await self._engine.__aenter__()
             try:
                 async with self._lock() as record:
                     if self._resuming:
@@ -147,7 +149,17 @@ class Session:
                         self._state = record.state
                     elif self._storage is not None and record.state is not None:
                         raise EngineError(f"Session {self.id!r} already exists")
+                    if (
+                        self._state is not None
+                        and "python_model" in self._state
+                        and not isinstance(self._provider, PythonProvider)
+                    ):
+                        raise RunError(
+                            "Rebind the Python provider before restoring this session",
+                            code="session_bindings_required",
+                        )
                     agent = self._bind()
+                    await self._engine.__aenter__()
                     callbacks, self._state = await self._engine._open_session(
                         agent,
                         self._environment,
@@ -256,7 +268,9 @@ class Session:
                 try:
                     outcome = await self._forward(turn, text, callbacks)
                 except RunError as stopped:
-                    if not isinstance(stopped, _Interrupted) and not _is_resumable_refusal(stopped):
+                    if not isinstance(stopped, _Interrupted) and not _is_checkpointed_failure(
+                        stopped
+                    ):
                         raise
                     outcome = stopped
                 record.state = deepcopy(outcome.state)
@@ -266,7 +280,7 @@ class Session:
         except (Exception, asyncio.CancelledError) as failure:
             if (
                 isinstance(outcome, RunError)
-                and _is_resumable_refusal(outcome)
+                and _is_checkpointed_failure(outcome)
                 and isinstance(failure, Exception)
             ):
                 failure.__cause__ = outcome

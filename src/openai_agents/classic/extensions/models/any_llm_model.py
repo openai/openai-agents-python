@@ -32,6 +32,7 @@ from ...logger import log_model_action_debug, logger
 from ...model_settings import ModelSettings
 from ...models._openai_retry import get_openai_retry_advice
 from ...models._response_terminal import (
+    require_completed_response,
     response_error_event_failure_error,
     response_terminal_failure_error,
 )
@@ -272,9 +273,6 @@ class AnyLLMModel(Model):
         self._provider_name, self._provider_model = self._split_model_name(model)
         self._provider_cache: dict[bool, Any] = {}
 
-    def _provider_adapter(self) -> tuple[Literal["chat_completions", "responses"], str]:
-        return self._selected_api(), self.model
-
     def get_default_model_settings(self) -> ModelSettings:
         """Use the parsed provider model rather than the namespaced routing identifier."""
         if self._provider_name == "openai":
@@ -439,6 +437,7 @@ class AnyLLMModel(Model):
 
             if getattr(response, "status", None) in {"failed", "incomplete"}:
                 raise response_terminal_failure_error(f"response.{response.status}", response)
+            require_completed_response(response)
 
             if _debug.DONT_LOG_MODEL_DATA:
                 logger.debug("LLM responded")
@@ -1608,3 +1607,6 @@ class AnyLLMModel(Model):
                 used_indices.add(index)
 
         return fixed_messages
+
+    def _provider_adapter(self) -> tuple[Literal["chat_completions", "responses"], str]:
+        return self._selected_api(), self.model

@@ -19,12 +19,18 @@ class RunError(EngineError):
     ``usage.responses`` for the available counts. ``usage.thread`` includes earlier
     turns and must not be added to the current turn's counts. Usage from the failing
     response itself is unavailable.
+
+    For Python model turns that started a tool call, resume with the latest
+    checkpoint to avoid dispatching the same call ID again. A consumed ID does
+    not prove that an external write succeeded. Reconcile uncertain effects
+    with the tool's owner before requesting new work.
     """
 
     def __init__(self, message: str, *, code: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.details = details or {}
+        self._has_tool_checkpoint = False
         self.turn_id: str | None = None
         self.new_items: list[RunItem] = []
         self.usage = Usage(responses=[])
@@ -49,8 +55,8 @@ class RunError(EngineError):
         return _retryable(self.code, self.http_status_code)
 
 
-def _is_resumable_refusal(error: RunError) -> bool:
-    return error.code == "cyber_policy" and error.state is not None
+def _is_checkpointed_failure(error: RunError) -> bool:
+    return error.state is not None and (error.code == "cyber_policy" or error._has_tool_checkpoint)
 
 
 class ToolError(RunError):

@@ -97,7 +97,11 @@ from ._openai_websocket import (
     prepare_openai_client_websocket_base_url,
     refresh_openai_client_api_key_if_supported,
 )
-from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
+from ._response_terminal import (
+    require_completed_response,
+    response_error_event_failure_error,
+    response_terminal_failure_error,
+)
 from ._retry_runtime import (
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
@@ -640,6 +644,7 @@ class OpenAIResponsesModel(Model):
                     stream=False,
                     prompt=prompt,
                 )
+                require_completed_response(response)
 
                 if _debug.DONT_LOG_MODEL_DATA:
                     logger.debug("LLM responded")
