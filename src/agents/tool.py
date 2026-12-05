@@ -12,7 +12,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from types import FunctionType, UnionType
+from types import CoroutineType, FunctionType, MethodType, UnionType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -2470,6 +2470,24 @@ def _validate_function_tool_output(
     raise UserError(base_message)
 
 
+def _is_wrapped_coroutine(func: object, result: object) -> bool:
+    """Match a forwarded coroutine to the first async function in a sync decorator chain."""
+    if type(result) is not CoroutineType:
+        return False
+
+    seen: set[FunctionType] = set()
+    while True:
+        while type(func) is MethodType:
+            func = func.__func__
+        if type(func) is not FunctionType or func in seen:
+            return False
+        code = func.__code__
+        if code.co_flags & inspect.CO_COROUTINE:
+            return code is result.cr_code
+        seen.add(func)
+        func = getattr(func, "__wrapped__", None)
+
+
 def _validate_function_tool_callable_annotations(
     signature: inspect.Signature,
     type_hints: dict[str, Any],
@@ -2854,6 +2872,8 @@ def function_tool(
                     result = await asyncio.to_thread(the_func, ctx, *args, **kwargs_dict)
                 else:
                     result = await asyncio.to_thread(the_func, *args, **kwargs_dict)
+                if _is_wrapped_coroutine(the_func, result):
+                    result = await result
 
             try:
                 result = _validate_function_tool_output(

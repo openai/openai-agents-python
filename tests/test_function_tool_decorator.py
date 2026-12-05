@@ -8,6 +8,7 @@ import inspect
 import json
 import operator
 import sys
+import threading
 from collections.abc import Callable
 from types import ModuleType
 from typing import Annotated, Any, Generic, TypeVar, cast
@@ -17,9 +18,10 @@ from inline_snapshot import snapshot
 from pydantic import BaseModel
 from typing_extensions import Self
 
-from agents import Agent, FunctionTool, ImageGenerationTool, UserError, function_tool
+from agents import Agent, FunctionTool, ImageGenerationTool, Runner, UserError, function_tool
 from agents.decorators import tool
 from agents.run_context import RunContextWrapper
+from agents.testing import ScriptedModel, assistant_message, function_call
 from agents.tool_context import ToolContext
 
 
@@ -615,6 +617,78 @@ async def test_sync_callable_object_preserves_awaitable_result() -> None:
     assert inspect.isawaitable(returned)
     assert handler.calls == 1
     assert await returned == 12
+
+
+@pytest.mark.asyncio
+async def test_sync_wrapper_for_async_tool_returns_result_to_model() -> None:
+    loop_thread = threading.get_ident()
+    calls = []
+
+    async def lookup(ctx: ToolContext[str], key: str) -> str:
+        calls.append(("body", threading.get_ident() == loop_thread))
+        return f"{ctx.context}:{key}"
+
+    @functools.wraps(lookup)
+    def wrapper(ctx: ToolContext[str], key: str) -> Any:
+        calls.append(("wrapper", threading.get_ident() == loop_thread))
+        if key == "cached":
+            return "hit"
+        return lookup(ctx, key.upper())
+
+    model = ScriptedModel(
+        [
+            [function_call("lookup", {"key": "fresh"}, call_id="first")],
+            [function_call("lookup", {"key": "cached"}, call_id="second")],
+            [assistant_message("done")],
+        ]
+    )
+    agent = Agent(name="test", model=model, tools=[function_tool(wrapper)])
+    await Runner.run(agent, "look up both keys", context="value")
+
+    assert model.calls[1].input[-1]["output"] == "value:FRESH"
+    assert model.calls[2].input[-1]["output"] == "hit"
+    assert calls == [("wrapper", False), ("body", True), ("wrapper", False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="markcoroutinefunction requires Python 3.12")
+async def test_sync_wrapper_forwards_through_marked_sync_function() -> None:
+    async def lookup() -> str:
+        return "fresh"
+
+    @inspect.markcoroutinefunction
+    @functools.wraps(lookup)
+    def middle() -> Any:
+        return lookup()
+
+    # Keep the outer wrapper synchronous by not copying the marker from the middle wrapper.
+    @functools.wraps(middle, updated=())
+    def outer() -> Any:
+        return middle()
+
+    assert await function_tool(outer).on_invoke_tool(ctx_wrapper(), "{}") == "fresh"
+
+
+@pytest.mark.asyncio
+async def test_sync_wrapper_preserves_unrelated_coroutine_result() -> None:
+    async def lookup() -> str:
+        return "fresh"
+
+    async def other() -> str:
+        return "other"
+
+    pending = other()
+
+    @functools.wraps(lookup)
+    def wrapper() -> Any:
+        return pending
+
+    try:
+        returned = await function_tool(wrapper).on_invoke_tool(ctx_wrapper(), "{}")
+        assert returned is pending
+        assert await returned == "other"
+    finally:
+        pending.close()
 
 
 @pytest.mark.asyncio
