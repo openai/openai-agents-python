@@ -6564,6 +6564,11 @@ With <code>inherit_env="all"</code>, they can read the executor's other variable
 including tool credentials, except for reserved SDK and runtime variables.
 Use this only with an executor environment prepared for model-run commands.
 Stdio MCP servers have their own environment settings.</p>
+<p>Set <code>isolation="external"</code> only when the executor already restricts filesystem
+and network access for every command. This delegates isolation to that executor
+and can reduce approval prompts under <code>on-request</code>. Use <code>untrusted</code> for review
+of untrusted commands. Managed restrictions still apply. Never select external
+isolation for a development server running directly on your host.</p>
 
 
 

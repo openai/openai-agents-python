@@ -1454,6 +1454,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.sandbox.Sandbox.isolation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        isolation
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2040,6 +2051,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.sandbox.Sandbox.isolation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        isolation
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2351,6 +2373,11 @@ With <code>inherit_env="all"</code>, they can read the executor's other variable
 including tool credentials, except for reserved SDK and runtime variables.
 Use this only with an executor environment prepared for model-run commands.
 Stdio MCP servers have their own environment settings.</p>
+<p>Set <code>isolation="external"</code> only when the executor already restricts filesystem
+and network access for every command. This delegates isolation to that executor
+and can reduce approval prompts under <code>on-request</code>. Use <code>untrusted</code> for review
+of untrusted commands. Managed restrictions still apply. Never select external
+isolation for a development server running directly on your host.</p>
 
 
 
@@ -2494,6 +2521,36 @@ Stdio MCP servers have their own environment settings.</p>
 
 </h3>
 <div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">inherit_env</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">&#39;core&#39;</span><span class="p">,</span> <span class="s1">&#39;all&#39;</span><span class="p">]</span> <span class="o">=</span> <span class="s1">&#39;core&#39;</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.sandbox.Sandbox.isolation" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">isolation</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">isolation</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">&quot;workspace-write&quot;</span><span class="p">,</span> <span class="s2">&quot;external&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="s2">&quot;workspace-write&quot;</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
