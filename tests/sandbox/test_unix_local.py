@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import signal
+import sys
 import tarfile
 import threading
 import time
@@ -447,7 +448,19 @@ async def test_unix_local_exec_preserves_absolute_command_in_shell_source(
 
     assert result.exit_code == 0
     assert result.stdout == b"fixture:-P\n"
-    assert result.stderr == b""
+    # macOS confinement can block bash's login profile even when the command succeeds.
+    if (
+        sys.platform == "darwin"
+        and isinstance(shell, list)
+        and Path(shell[0]).name == "bash"
+        and shell[1] == "-lc"
+    ):
+        assert result.stderr in (
+            b"",
+            f"{shell[0]}: /etc/profile: Operation not permitted\n".encode(),
+        )
+    else:
+        assert result.stderr == b""
 
 
 @pytest.mark.asyncio
