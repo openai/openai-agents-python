@@ -15,6 +15,7 @@ from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnCo
 from openai_agents.codex.environment import Environment, _resolve_environment
 from openai_agents.codex.errors import EngineError, RunError, _is_resumable_refusal
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
+from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.store import (
@@ -72,8 +73,10 @@ class Session:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
+        provider: ModelProvider | None = None,
     ) -> None:
         self._agent = agent
+        self._provider = _provider(provider)
         if session_id is not None:
             _validate_id(session_id)
             if storage is None or state is not None:
@@ -99,10 +102,13 @@ class Session:
         *,
         storage: SessionStorage,
         environment: Environment | EllipsisType = ...,
+        provider: ModelProvider | None = None,
     ) -> Session:
         """Resume without an executor. Use agent.session() for current tools and permissions."""
         _validate_id(session_id)
-        return cls(None, storage=storage, session_id=session_id, environment=environment)
+        return cls(
+            None, storage=storage, session_id=session_id, environment=environment, provider=provider
+        )
 
     def _bind(self) -> Agent:
         if self._resuming and self._state is not None and "sdk_settings" in self._state:
@@ -147,6 +153,7 @@ class Session:
                         self._environment,
                         self._state,
                         save_settings=self._storage is not None,
+                        provider=self._provider,
                     )
                     if self._storage is not None:
                         if self._state is None:
@@ -160,7 +167,7 @@ class Session:
                     if self._state is not None:
                         new_record = self._storage is not None and not self._resuming
                         settings = self._engine._settings
-                        if new_record or (settings is not None and settings["version"] == 2):
+                        if new_record or (settings is not None and settings["version"] in (2, 3)):
                             self._engine._save_settings(self._state)
                         record.state = self._state
                 # A store may replace the checkpoint at commit, just as it can after a turn.

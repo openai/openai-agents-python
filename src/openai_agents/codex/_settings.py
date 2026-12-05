@@ -16,7 +16,7 @@ from openai_agents.codex.tool import FunctionTool
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2]
+    version: Literal[1, 2, 3]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
@@ -101,7 +101,9 @@ def _policy_fields(tool: FunctionTool) -> list[str]:
     return fields
 
 
-def settings_for(agent: Agent, environment: Environment) -> dict[str, Any]:
+def settings_for(
+    agent: Agent, environment: Environment, *, provider_required: bool = False
+) -> dict[str, Any]:
     policies = {
         tool.name: fields
         for tool in agent.tools
@@ -120,8 +122,8 @@ def settings_for(agent: Agent, environment: Environment) -> dict[str, Any]:
         sandbox_id = environment.id
         directory = fspath(environment.cwd)
     settings = SessionSettings(
-        # Earlier readers must reject snapshots that require policy callbacks.
-        version=2 if policies else 1,
+        # Earlier readers must reject snapshots that require newer live bindings.
+        version=3 if provider_required else 2 if policies else 1,
         tool_policies=policies,
         agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
         needs_approval_handler=agent.approval_handler is not None,

@@ -5,7 +5,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from os import PathLike
 from types import EllipsisType
-from typing import Literal
+from typing import Any, Literal
 
 from typing_extensions import deprecated as _deprecated
 
@@ -14,12 +14,22 @@ from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook
+from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.session import Session
 from openai_agents.codex.store import ConversationStore, SessionStorage, _lock_conversation
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import FunctionTool, Tool, function_tool
+
+
+@dataclass(frozen=True)
+class _AgentToolHandler:
+    default: Callable[[dict[str, Any]], str | Awaitable[str]]
+    bind: Callable[[ModelProvider], FunctionTool]
+
+    def __call__(self, arguments: dict[str, Any]) -> str | Awaitable[str]:
+        return self.default(arguments)
 
 
 @dataclass(kw_only=True)
@@ -85,7 +95,8 @@ class Agent:
 
         Each invocation uses a fresh conversation and closes its session before returning.
 
-        The child uses this agent's configuration and the environment supplied here.
+        The child uses the calling session's model provider, this agent's configuration,
+        and the environment supplied here.
 
         Manager history, executors, and approvals are not inherited or granted by model arguments.
 
@@ -101,27 +112,35 @@ class Agent:
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
         """
 
-        @function_tool(
-            name_override=tool_name,
-            description_override=tool_description,
-            needs_approval=needs_approval,
-        )
-        async def run_agent(input: str) -> str:
-            result = await Runner.run(
-                self, input, environment=environment, workspace=workspace, sandbox=sandbox
+        def bind(provider: ModelProvider | None) -> FunctionTool:
+            @function_tool(
+                name_override=tool_name,
+                description_override=tool_description,
+                needs_approval=needs_approval,
             )
-            if custom_output_extractor is not None:
-                output = custom_output_extractor(result)
-                if inspect.isawaitable(output):
-                    return await output
-                return output
-            if result.final_output is None:
-                raise EngineError("Agent tool completed without a final message")
-            return result.final_output
+            async def run_agent(input: str) -> str:
+                result = await Runner.run(
+                    self,
+                    input,
+                    environment=environment,
+                    workspace=workspace,
+                    sandbox=sandbox,
+                    provider=provider,
+                )
+                if custom_output_extractor is not None:
+                    output = custom_output_extractor(result)
+                    if inspect.isawaitable(output):
+                        return await output
+                    return output
+                if result.final_output is None:
+                    raise EngineError("Agent tool completed without a final message")
+                return result.final_output
 
-        # Bind the strict handler before returning this agent as a tool.
-        run_agent.handler = run_agent._handler_for_call(None)
-        return run_agent
+            return run_agent
+
+        tool = bind(None)
+        tool.handler = _AgentToolHandler(tool._handler_for_call(None), bind)
+        return tool
 
     def session(
         self,
@@ -132,6 +151,7 @@ class Agent:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
+        provider: ModelProvider | None = None,
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
 
@@ -146,6 +166,7 @@ class Agent:
             state=state,
             storage=storage,
             session_id=session_id,
+            provider=provider,
         )
 
     async def run(
@@ -161,6 +182,7 @@ class Agent:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
+        provider: ModelProvider | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
@@ -175,7 +197,16 @@ class Agent:
         text = _turn_input(input, text)
         run_steps = _model_steps.get()
         if run_steps is not None:
-            options = (workspace, sandbox, state, storage, session_id, store, conversation_id)
+            options = (
+                workspace,
+                sandbox,
+                state,
+                storage,
+                session_id,
+                store,
+                conversation_id,
+                provider,
+            )
             if (environment is not ... and environment is not None) or any(
                 value is not None for value in options
             ):
@@ -193,6 +224,7 @@ class Agent:
                 state=state,
                 storage=storage,
                 session_id=session_id,
+                provider=provider,
                 store=store,
                 conversation_id=conversation_id,
             )
@@ -212,6 +244,7 @@ class Agent:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
+        provider: ModelProvider | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
@@ -237,6 +270,7 @@ class Agent:
                     state=conversation.state,
                     storage=storage,
                     session_id=session_id,
+                    provider=provider,
                 ) as session,
                 aclosing(session.stream(text)) as events,
             ):
@@ -281,6 +315,7 @@ class Runner:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
+        provider: ModelProvider | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         if not isinstance(agent, Agent):
@@ -294,6 +329,7 @@ class Runner:
             state=state,
             storage=storage,
             session_id=session_id,
+            provider=provider,
             store=store,
             conversation_id=conversation_id,
         )
