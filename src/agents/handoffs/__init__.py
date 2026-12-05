@@ -173,10 +173,14 @@ class Handoff(Generic[TContext, TAgent]):
     Sanitize those three source fields before nesting, or sanitize the returned ``input_history``
     before returning the nested result. The latter approach keeps the original ``new_items``
     available for session history. Filtering only ``input_items`` does not sanitize nested history.
-    IMPORTANT: in streaming mode, we will not stream anything as a result of this function. The
-    items generated before will already have been streamed. Server-managed conversations
-    (`conversation_id`, `previous_response_id`, or `auto_previous_response_id`) do not support
-    handoff input filters.
+
+    In streamed runs, the filter cannot retract events the runner has already emitted, such as
+    ``tool_called`` and ``handoff_requested``. The runner uses the returned ``new_items`` for the
+    remaining run item events in that turn. Removing output items can suppress ``tool_output`` and
+    ``handoff_occured``. Use ``agent_updated_stream_event`` to track the active agent.
+
+    Server-managed conversations (`conversation_id`, `previous_response_id`, or
+    `auto_previous_response_id`) do not support handoff input filters.
     """
 
     nest_handoff_history: bool | None = None
