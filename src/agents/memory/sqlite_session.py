@@ -396,9 +396,19 @@ class SQLiteSession(SessionABC):
             items = [json.loads(data) for _, data in rows]
         except (json.JSONDecodeError, TypeError):
             return None
+        positions = [index for index, item in enumerate(items) if item is not None]
+        has_nulls = len(positions) != len(items)
+        if has_nulls:
+            items = [items[index] for index in positions]
 
         async def replace_suffix(start: int, output: list[TResponseInputItem]) -> bool:
-            expected = rows[start:]
+            selected_positions = positions[start:]
+            raw_start = start
+            if has_nulls:
+                if not selected_positions:
+                    return False
+                raw_start = 0 if start == 0 else selected_positions[0]
+            expected = rows[raw_start:]
             if not expected:
                 return False
 
@@ -438,10 +448,17 @@ class SQLiteSession(SessionABC):
                             )
                             if expired_end != prefix[-1][0] or len(prefix) < limit:
                                 break
-                    conn.execute(
-                        f"DELETE FROM {self.messages_table} WHERE session_id = ? AND id >= ?",
-                        (self.session_id, expected[0][0]),
-                    )
+                    if has_nulls:
+                        # Keep null rows while replacing only the mapped visible items.
+                        conn.executemany(
+                            f"DELETE FROM {self.messages_table} WHERE session_id = ? AND id = ?",
+                            ((self.session_id, rows[index][0]) for index in selected_positions),
+                        )
+                    else:
+                        conn.execute(
+                            f"DELETE FROM {self.messages_table} WHERE session_id = ? AND id >= ?",
+                            (self.session_id, expected[0][0]),
+                        )
                     self._insert_items(conn, output)
                     conn.commit()
                     return True
