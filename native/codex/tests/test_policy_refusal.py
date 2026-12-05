@@ -12,6 +12,7 @@ from openai_agents.codex import (
     RunError,
     Runner,
     RunResult,
+    TokenUsage,
     function_tool,
 )
 from openai_agents.codex.extensions.store_filter import FilteredConversationStore
@@ -105,6 +106,77 @@ def test_refusal_never_reuses_a_previous_response_id(mock_model: MockModel) -> N
                 assert error.usage.thread == first.usage.thread
                 assert session.snapshot() == error.state
             assert (await session.run("Continue")).final_output == "Continued"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_refusal_preserves_partial_usage_separately_from_prior_turns(
+    mock_model: MockModel, streaming: bool
+) -> None:
+    @function_tool
+    def record() -> str:
+        return "Recorded"
+
+    mock_model.reply("Earlier turn")
+    mock_model.call("record", {})
+    # Raw SSE preserves a gateway response that omits usage, unlike the default script.
+    response = {"id": "resp_without_usage"}
+    mock_model.events(
+        {"type": "response.created", "response": response},
+        {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "item_without_usage",
+                "type": "function_call",
+                "call_id": "call_without_usage",
+                "name": "record",
+                "arguments": "{}",
+            },
+        },
+        {"type": "response.completed", "response": response},
+    )
+    mock_model.events(
+        {"type": "response.created", "response": {"id": "resp_refused"}},
+        {
+            "type": "response.failed",
+            "response": {
+                "id": "resp_refused",
+                "error": {"code": "cyber_policy", "message": "Synthetic policy refusal"},
+                "usage": {"input_tokens": 7, "output_tokens": 4, "total_tokens": 11},
+            },
+        },
+    )
+
+    async def run() -> None:
+        async with Agent(model="offline-test", tools=[record]).session() as session:
+            first = await session.run("Start")
+            with pytest.raises(RunError) as raised:
+                if streaming:
+                    async for _ in session.stream("Record twice"):
+                        pass
+                else:
+                    await session.run("Record twice")
+            error = raised.value
+            assert error.code == "cyber_policy"
+            assert error.details["response_id"] == "resp_refused"
+            assert [r.response_id for r in error.usage.responses] == [
+                "resp_2",
+                "resp_without_usage",
+            ]
+            assert error.usage.responses[0].tokens == TokenUsage(
+                input_tokens=1,
+                cached_input_tokens=0,
+                cache_write_input_tokens=0,
+                output_tokens=1,
+                reasoning_output_tokens=0,
+                total_tokens=2,
+            )
+            assert error.usage.responses[1].tokens is None
+            assert error.usage.turn is None
+            assert first.usage.thread is not None and first.usage.thread.total_tokens == 2
+            assert error.usage.thread is not None and error.usage.thread.total_tokens == 4
 
     asyncio.run(run())
 

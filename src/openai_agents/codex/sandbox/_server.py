@@ -10,6 +10,14 @@ from pathlib import Path
 
 SANDBOX_TOKEN_SHA256 = "AGENTS_CODEX_SANDBOX_TOKEN_SHA256"
 GATEWAY_TOKEN = "AGENTS_CODEX_GATEWAY_TOKEN"
+PRIVATE_ENV = (
+    SANDBOX_TOKEN_SHA256,
+    "AGENTS_CODEX_SANDBOX_TOKEN",
+    GATEWAY_TOKEN,
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+)
 SHA256_HEX = re.compile("[a-f0-9]{64}")
 
 
@@ -54,14 +62,7 @@ def server_args(listen: str, token_digest: str) -> list[str]:
 
 def server_env() -> dict[str, str]:
     env = os.environ.copy()
-    for key in (
-        SANDBOX_TOKEN_SHA256,
-        "AGENTS_CODEX_SANDBOX_TOKEN",
-        GATEWAY_TOKEN,
-        "OPENAI_API_KEY",
-        "CODEX_API_KEY",
-        "CODEX_ACCESS_TOKEN",
-    ):
+    for key in PRIVATE_ENV:
         env.pop(key, None)
     return env
 

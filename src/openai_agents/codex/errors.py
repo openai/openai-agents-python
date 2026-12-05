@@ -15,6 +15,10 @@ class RunError(EngineError):
     For a settled ``cyber_policy`` failure, pass ``state`` to a new turn or continue
     the open session. Usage covers completed responses. The failing response ID
     is in ``details["response_id"]`` when available, otherwise it is ``None``.
+    ``usage.turn`` is unknown if any completed response omitted counts; inspect
+    ``usage.responses`` for the available counts. ``usage.thread`` includes earlier
+    turns and must not be added to the current turn's counts. Usage from the failing
+    response itself is unavailable.
     """
 
     def __init__(self, message: str, *, code: str, details: dict[str, Any] | None = None) -> None:

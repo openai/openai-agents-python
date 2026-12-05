@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 from urllib.parse import urlsplit
 
-from openai_agents.codex.sandbox._server import digest, loopback_server
+from openai_agents.codex.sandbox._server import PRIVATE_ENV, digest, loopback_server
 
 __all__ = ["Sandbox", "local_sandbox"]
 
@@ -58,6 +58,12 @@ def _cwd_uri(cwd: str | PathLike[str]) -> str:
 class Sandbox:
     """An executor address. Supply it each time you open or restore a conversation.
 
+    Native commands and command hooks inherit core executor variables by default.
+    With `inherit_env="all"`, they can read the executor's other variables,
+    including tool credentials, except for reserved SDK and runtime variables.
+    Use this only with an executor environment prepared for model-run commands.
+    Stdio MCP servers have their own environment settings.
+
     Set `isolation="external"` only when the executor already restricts filesystem
     and network access for every command. This delegates isolation to that executor
     and can reduce approval prompts under `on-request`. Use `untrusted` for review
@@ -69,6 +75,7 @@ class Sandbox:
     url: str
     cwd: str | PathLike[str]
     token: str = field(repr=False)
+    inherit_env: Literal["core", "all"] = "core"
     isolation: Literal["workspace-write", "external"] = "workspace-write"
 
     def __post_init__(self) -> None:
@@ -77,16 +84,20 @@ class Sandbox:
         validate_url(self.url)
         validate_token(self.token)
         _cwd_uri(self.cwd)
+        if self.inherit_env not in ("core", "all"):
+            raise ValueError("inherit_env must be 'core' or 'all'")
         if self.isolation not in ("workspace-write", "external"):
             raise ValueError("isolation must be 'workspace-write' or 'external'")
 
-    def _params(self) -> dict[str, str | bool]:
-        params: dict[str, str | bool] = {
+    def _params(self) -> dict[str, str | tuple[str, ...] | bool]:
+        params: dict[str, str | tuple[str, ...] | bool] = {
             "id": self.id,
             "url": self.url,
             "cwd": _cwd_uri(self.cwd),
             "token": self.token,
         }
+        if self.inherit_env == "all":
+            params["inherit_env_except"] = PRIVATE_ENV
         if self.isolation == "external":
             params["external_sandbox"] = True
         return params

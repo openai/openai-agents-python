@@ -1,7 +1,12 @@
 import asyncio
 import json
+import os
+import socket
+import subprocess
+import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from websockets.asyncio.client import connect
@@ -9,6 +14,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from openai_agents.codex import Agent, ConversationState, RunError, Sandbox, local_sandbox
+from openai_agents.codex.sandbox._tunnel import until_first
+from openai_agents.codex.testing import mock_responses
 
 
 def test_sandbox_rejects_unknown_isolation():
@@ -23,20 +30,27 @@ def test_sandbox_rejects_unknown_isolation():
 
 
 @asynccontextmanager
-async def record_launches(box):
-    """Observe native launch specifications without executing any requested process."""
+async def record_launches(box, *, started=None):
+    """Reject launches unless the isolated worker is collecting actual start replies."""
     launches = []
 
     async def relay(client):
         async with connect(
-            box.url, additional_headers={"Authorization": f"Bearer {box.token}"}, proxy=None
+            box.url,
+            additional_headers={"Authorization": client.request.headers["Authorization"]},
+            proxy=None,
         ) as executor:
+            starts = set()
 
             async def requests():
                 async for raw in client:
                     request = json.loads(raw)
                     if request.get("method") == "process/start":
                         launches.append(request["params"])
+                        if started is not None:
+                            starts.add(request["id"])
+                            await executor.send(raw)
+                            continue
                         await client.send(
                             json.dumps(
                                 {
@@ -50,19 +64,17 @@ async def record_launches(box):
 
             async def responses():
                 async for raw in executor:
+                    if started is not None:
+                        response = json.loads(raw)
+                        if response.get("id") in starts and "result" in response:
+                            starts.remove(response["id"])
+                            started.append(response["result"])
                     await client.send(raw)
 
-            tasks = [asyncio.create_task(requests()), asyncio.create_task(responses())]
             try:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    task.result()
+                await until_first(requests(), responses())
             except ConnectionClosed:
                 pass
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
 
     async with serve(relay, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
@@ -148,3 +160,43 @@ def test_external_isolation_keeps_untrusted_command_denial(mock_model, workspace
 
     asyncio.run(asyncio.wait_for(run(), timeout=30))
     assert approvals == [("command", "denied")]
+
+
+async def run_external_command(workspace, model):
+    started = []
+    model.call("exec_command", {"cmd": 'printf "worker-%s" "$SDK_WORKER_VALUE"'})
+    model.reply("Done.")
+    os.environ["SDK_WORKER_VALUE"] = "42"
+    async with local_sandbox(workspace) as executor:
+        del os.environ["SDK_WORKER_VALUE"]
+        async with record_launches(executor, started=started) as (box, launches):
+            worker = replace(box, isolation="external", inherit_env="all")
+            await Agent(model="offline-test").run("Run the command.", environment=worker)
+    assert len(launches) == len(started) == 1
+    assert started[0]["processId"] == launches[0]["processId"]
+    assert started[0]["sandboxType"] == "none"
+    output = str(model.requests[1]["input"])
+    assert "worker-42" in output
+    assert "Process exited with code 0" in output
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted",
+    reason="This test needs a disposable GitHub-hosted Linux worker.",
+)
+def test_external_command_runs_without_bubblewrap(workspace):
+    # The disposable VM supplies the filesystem boundary. Isolate its network as well.
+    subprocess.run(
+        ["unshare", "--map-root-user", "--net", sys.executable, "-I", __file__, str(workspace)],
+        check=True,
+        timeout=60,
+    )
+
+
+if __name__ == "__main__":
+    assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    assert {name for _, name in socket.if_nameindex()} == {"lo"}
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    directory = Path(sys.argv[1])
+    with mock_responses(directory.parent) as model:
+        asyncio.run(asyncio.wait_for(run_external_command(directory, model), timeout=30))

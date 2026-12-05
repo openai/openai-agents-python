@@ -154,6 +154,10 @@ def _with_numeric_tuple_items(schema: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
+class _MCPResultTool(FunctionTool):
+    """A live MCP binding whose JSON result is an object in Code Mode."""
+
+
 @dataclass(kw_only=True)
 class WebSearchTool:
     """Declaration of the built-in web search tool."""

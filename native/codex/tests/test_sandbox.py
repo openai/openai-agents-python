@@ -14,7 +14,15 @@ from websockets.asyncio.client import connect
 from websockets.asyncio.server import Server
 from websockets.exceptions import InvalidStatus
 
-from openai_agents.codex import Agent, ConversationState, Engine, RunError, Sandbox, local_sandbox
+from openai_agents.codex import (
+    Agent,
+    ConversationState,
+    Engine,
+    Hook,
+    RunError,
+    Sandbox,
+    local_sandbox,
+)
 from openai_agents.codex.sandbox.gateway import serve_gateway
 
 
@@ -117,6 +125,48 @@ def test_conversation_only_environment_can_call_python_tools(mock_model, entrypo
 def test_remote_sandbox_requires_tls():
     with pytest.raises(ValueError, match="wss://"):
         Sandbox(id="box", url="ws://executor.example.com", cwd="/repo", token="secret")
+
+
+def test_sandbox_rejects_unknown_inherit_env():
+    with pytest.raises(ValueError, match="inherit_env"):
+        Sandbox(
+            id="box", url="wss://executor.example.com", cwd="/repo", token="test", inherit_env="any"
+        )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses POSIX shell expansion.")
+def test_inherit_env_uses_only_the_live_executor(mock_model, workspace, monkeypatch):
+    monkeypatch.setenv("BUILD_CACHE", "executor-cache")
+    monkeypatch.setenv("BUILD_TOKEN", "dummy-tool-token")
+    # The launcher strips uppercase names. Exercise the policy on the executor too.
+    monkeypatch.setenv("openai_api_key", "dummy-model-key")
+    check = (
+        'test -z "$OPENAI_API_KEY$openai_api_key$HOST_ONLY" && '
+        'echo "${BUILD_CACHE:-unset}:${BUILD_TOKEN:+present}"'
+    )
+    shell(mock_model, check + " > opted_in")
+    shell(mock_model, check + " > resumed")
+    shell(mock_model, check + " > command")
+    agent = Agent(model="offline-test")
+
+    async def run():
+        async with local_sandbox(workspace) as box:
+            monkeypatch.setenv("BUILD_CACHE", "host-cache")
+            monkeypatch.setenv("HOST_ONLY", "host-marker")
+            enabled = replace(box, inherit_env="all")
+            result = await agent.run("Check the executor.", environment=enabled)
+            snapshot = result.state.to_json()
+            assert "dummy-tool-token" not in snapshot and "executor-cache" not in snapshot
+            await agent.run(
+                "Check again.", environment=box, state=ConversationState.from_json(snapshot)
+            )
+            hook = Hook(event="PreToolUse", matcher="Bash", command=check + " > hook")
+            await replace(agent, hooks=[hook]).run("Check with a hook.", environment=enabled)
+
+    asyncio.run(run())
+    for name in ("opted_in", "command", "hook"):
+        assert (workspace / name).read_text().strip() == "executor-cache:present"
+    assert (workspace / "resumed").read_text().strip() == "unset:"
 
 
 def test_snapshot_moves_to_fresh_sandbox(mock_model, workspace, tmp_path):

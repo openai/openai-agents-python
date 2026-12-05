@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from io import StringIO
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from mcp import Tool as MCPTool
@@ -25,7 +25,7 @@ from openai_agents.classic.mcp._compat import (
 from openai_agents.codex.extensions._mcp_stdio import sandbox_streams
 from openai_agents.codex.items import ToolCallOutputItem
 from openai_agents.codex.sandbox import Sandbox
-from openai_agents.codex.tool import FunctionTool
+from openai_agents.codex.tool import FunctionTool, _MCPResultTool
 
 _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
 _OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
@@ -67,7 +67,19 @@ def mcp_tool_outcome(item: ToolCallOutputItem) -> MCPToolOutcome:
             if (
                 isinstance(envelope, dict)
                 and type(envelope.get("isError")) is bool
-                and isinstance(envelope.get("output"), str)
+                and (
+                    isinstance(envelope.get("output"), str)
+                    or (
+                        isinstance(envelope.get("content"), list)
+                        and all(
+                            isinstance(block, dict)
+                            and block.get("type") == "text"
+                            and isinstance(block.get("text"), str)
+                            for block in envelope["content"]
+                        )
+                        and isinstance(envelope.get("structuredContent", {}), dict)
+                    )
+                )
             ):
                 is_error = envelope["isError"]
     return MCPToolOutcome(
@@ -283,6 +295,7 @@ async def mcp_tools(
     max_output_chars: int,
     output_transform: _OutputTransform | None = None,
     needs_approval: bool = False,
+    result_format: Literal["envelope", "mcp"] = "envelope",
 ) -> list[FunctionTool]:
     """Discover an explicit allowlist on an already connected MCP server.
 
@@ -306,8 +319,12 @@ async def mcp_tools(
         - Default JSON encoding allows up to 32 levels of nesting, including the payload.
         - The transform receives content strings and structuredContent, without MCP metadata.
         - A synchronous or asynchronous transform must return text; failures have no raw fallback.
-        - The JSON envelope preserves ``isError`` separately from transformed ``output``.
-        - The limit counts the entire envelope's characters; oversized output raises.
+        - The default JSON envelope separates ``isError`` from the text in ``output``.
+        - With ``result_format="mcp"``, Code Mode gets an object with ``content`` text
+          blocks, optional ``structuredContent`` and ``isError``. Direct calls and SDK
+          events carry its JSON text. A transform replaces all content with one
+          text block and removes the original structured content.
+        - The limit counts all characters in the encoded result. Oversized output raises.
         - Configure read limits on the transport. It decodes results before this adapter runs.
         - The application controls memory use in a custom transform.
         - Native failure status is unavailable through the stock text-only function callback.
@@ -322,6 +339,8 @@ async def mcp_tools(
     schema allows 24 levels and 512 entries (subschemas, enum values and required
     names). The entry count times the argument node count cannot exceed 32,768.
     """
+    if result_format not in ("envelope", "mcp"):
+        raise ValueError("result_format must be 'envelope' or 'mcp'")
     if not isinstance(server, (MCPServerStdio, MCPServerSse, MCPServerStreamableHttp)):
         raise TypeError("Use a session-backed MCP server with application-owned lifecycle")
     if "_dispatch_check" not in inspect.signature(server.call_tool).parameters:
@@ -415,26 +434,41 @@ async def mcp_tools(
                 raise ValueError("MCP result exceeds the limit of 2,048 content blocks")
             if any(block.type != "text" for block in result.content):
                 raise ValueError("Only MCP text content and structured content are supported")
-            payload = {
-                "content": [block.text for block in result.content if block.type == "text"],
-                "structuredContent": result_structured_content(result),
-            }
+            texts = [block.text for block in result.content if block.type == "text"]
+            structured = result_structured_content(result)
+            payload = {"content": texts, "structuredContent": structured}
+            transformed: str | None = None
+            if output_transform is not None:
+                filtered = output_transform(payload)
+                if inspect.isawaitable(filtered):
+                    filtered = await filtered
+                if not isinstance(filtered, str):
+                    raise TypeError("MCP output_transform must return text")
+                transformed = filtered
+                check_connection()
+            is_error = bool(result_is_error(result))
+            if result_format == "mcp":
+                if transformed is not None:
+                    texts, structured = [transformed], None
+                shaped: dict[str, Any] = {
+                    "content": [{"type": "text", "text": text} for text in texts],
+                    "isError": is_error,
+                }
+                if structured is not None:
+                    shaped["structuredContent"] = structured
+                return _encode_output(shaped, max_output_chars)
             output = (
-                _encode_output(payload, max_output_chars)
-                if output_transform is None
-                else output_transform(payload)
+                transformed
+                if transformed is not None
+                else _encode_output(payload, max_output_chars)
             )
-            if inspect.isawaitable(output):
-                output = await output
-            if not isinstance(output, str):
-                raise TypeError("MCP output_transform must return text")
-            check_connection()
             return _encode_output(
-                {"isError": bool(result_is_error(result)), "output": output},
+                {"isError": is_error, "output": output},
                 max_output_chars,
             )
 
-        return FunctionTool(
+        tool_type = _MCPResultTool if result_format == "mcp" else FunctionTool
+        return tool_type(
             name=qualified,
             description=tool.description or "",
             parameters=deepcopy(schema),

@@ -1,5 +1,7 @@
+mod mcp_results;
 pub(crate) mod step;
 
+use std::collections::HashSet;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -26,7 +28,10 @@ use codex_extension_api::{
 use codex_history::InitialHistory;
 use codex_login::AuthRuntimeConfig;
 use codex_protocol::ThreadId;
-use codex_protocol::config_types::{ApprovalsReviewer, ReasoningSummary, WindowsSandboxLevel};
+use codex_protocol::config_types::{
+    ApprovalsReviewer, EnvironmentVariablePattern, ReasoningSummary, ShellEnvironmentPolicyInherit,
+    WindowsSandboxLevel,
+};
 use codex_protocol::hooks::HookEventsToml;
 use codex_protocol::models::{
     BaseInstructionsProvenance, PermissionProfile, PermissionProfileSnapshot,
@@ -61,6 +66,8 @@ struct OpenParams {
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
     dynamic_tools: Vec<DynamicToolSpec>,
+    #[serde(default)]
+    mcp_result_tools: HashSet<String>,
     web_search: bool,
     hooks: HookEventsToml,
     approval_policy: AskForApproval,
@@ -77,6 +84,7 @@ pub(crate) struct Sandbox {
     url: String,
     cwd: PathUri,
     token: String,
+    inherit_env_except: Option<Vec<String>>,
     #[serde(default)]
     external_sandbox: bool,
 }
@@ -406,6 +414,10 @@ async fn open_inner(
     } else {
         None
     };
+    let inherit_env_except = params
+        .sandbox
+        .as_ref()
+        .and_then(|s| s.inherit_env_except.clone());
     let (environments, mut selection) = match params.sandbox {
         Some(sandbox) => {
             let environments =
@@ -444,7 +456,7 @@ async fn open_inner(
             )
         }
     };
-    if !params.hooks.is_empty() || external_profile.is_some() {
+    if !params.hooks.is_empty() || inherit_env_except.is_some() || external_profile.is_some() {
         let selection = selection.as_mut().ok_or_else(|| {
             RunFailure::new("invalid_input", "command hooks require an environment")
         })?;
@@ -460,12 +472,21 @@ async fn open_inner(
         } else {
             PermissionProfileSnapshot::legacy(profile)
         };
+        let mut shell_environment_policy = config.permissions.shell_environment_policy.clone();
+        if let Some(excluded) = inherit_env_except {
+            shell_environment_policy.inherit = ShellEnvironmentPolicyInherit::All;
+            shell_environment_policy.exclude.extend(
+                excluded
+                    .iter()
+                    .map(|name| EnvironmentVariablePattern::new_case_insensitive(name)),
+            );
+        }
         selection.config = EnvironmentConfigState::Ready(EnvironmentConfig {
             environment_hooks: params.hooks,
             allow_login_shell: config.permissions.allow_login_shell,
             workspace_roots: selection.workspace_roots.clone(),
             permission_profile,
-            shell_environment_policy: config.permissions.shell_environment_policy.clone(),
+            shell_environment_policy,
             windows_sandbox_level: WindowsSandboxLevel::from_config(&config),
             windows_sandbox_type: config.windows_sandbox_type_from_config(),
             use_legacy_landlock: config.features.enabled(Feature::UseLegacyLandlock),
@@ -487,6 +508,7 @@ async fn open_inner(
         graph.clone(),
         environments,
         refusals.clone(),
+        params.mcp_result_tools,
         step.as_ref(),
     )
     .await?;
@@ -633,6 +655,7 @@ async fn thread_manager(
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
     refusals: Arc<RefusalIds>,
+    mcp_result_tools: HashSet<String>,
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
     let key = std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?;
@@ -709,7 +732,7 @@ async fn thread_manager(
             None,
             None,
         )
-        .with_code_mode_session_provider(Arc::new(provider))
+        .with_code_mode_session_provider(mcp_results::provider(provider, mcp_result_tools))
     }))
 }
 
