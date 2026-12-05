@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+from asyncio import events
+from asyncio.tasks import wait as _default_wait
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar, cast, overload
 
@@ -21,6 +24,28 @@ def _consume_future_exception(future: asyncio.Future[Any]) -> None:
         future.exception()
     except asyncio.CancelledError:
         pass
+
+
+async def _wait_for_group(group: asyncio.Future[Any]) -> None:
+    """Wait for one group without forwarding parent cancellation to its children."""
+    if sys.version_info >= (3, 14) or asyncio.wait is not _default_wait:
+        # Preserve asyncio's call graph on 3.14+ and application wait instrumentation.
+        await asyncio.wait((group,))
+        return
+
+    # Use a done callback even for a finished group. Queued cancellations
+    # and updates must still get their turn before the caller resumes.
+    complete: asyncio.Future[None] = events.get_running_loop().create_future()
+
+    def signal_done(_: asyncio.Future[Any]) -> None:
+        if not complete.done():
+            complete.set_result(None)
+
+    group.add_done_callback(signal_done)
+    try:
+        await complete
+    finally:
+        group.remove_done_callback(signal_done)
 
 
 @overload
@@ -120,7 +145,7 @@ async def gather_with_cancel(
     gather_future.add_done_callback(_consume_future_exception)
     child_failed = False
     try:
-        await asyncio.wait((gather_future,))
+        await _wait_for_group(gather_future)
         try:
             return tuple(gather_future.result())
         except BaseException as error:

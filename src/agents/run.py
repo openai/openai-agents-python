@@ -169,7 +169,6 @@ from .run_internal.tool_use_tracker import (
     serialize_tool_use_tracker,
 )
 from .run_state import RunState
-from .sandbox.memory.rollouts import terminal_metadata_for_exception
 from .sandbox.runtime import SandboxRuntime
 from .tool import dispose_resolved_computers
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
@@ -2510,6 +2509,8 @@ class AgentRunner:
                                 input_override=memory_input,
                             )
                         elif run_exception is not None:
+                            from .sandbox.memory.rollouts import terminal_metadata_for_exception
+
                             current_step = getattr(run_state, "_current_step", None)
                             await sandbox_runtime.enqueue_memory_payload(
                                 input=memory_input,
