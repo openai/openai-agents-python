@@ -1,12 +1,89 @@
 """Exercise direct child ownership across subprocess acquisition, stdin and cleanup."""
 
 import asyncio
+import json
 import sys
 from typing import Any
 
 import pytest
 
-from openai_agents.classic.extensions.experimental.codex import Codex, TurnOptions, exec as cli
+from openai_agents.classic.exceptions import UserError
+from openai_agents.classic.extensions.experimental.codex import (
+    Codex,
+    CodexToolOptions,
+    TurnOptions,
+    codex_tool,
+    exec as cli,
+)
+from openai_agents.classic.tool_context import ToolContext
+
+
+@pytest.mark.parametrize("handled", [True, False])
+def test_tool_failure_waits_for_its_child(monkeypatch: pytest.MonkeyPatch, handled: bool) -> None:
+    async def exercise() -> None:
+        spawn = asyncio.create_subprocess_exec
+        reaped = asyncio.Event()
+        children: list[asyncio.subprocess.Process] = []
+
+        async def launch(*_args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+            # Keep the child alive after its failure event so EOF cannot clean it up for us.
+            failure = (
+                {"type": "turn.failed", "error": {"message": "failed"}}
+                if handled
+                else {"type": "error", "message": "broken"}
+            )
+            child = await spawn(
+                sys.executable,
+                "-c",
+                "import sys, threading\n"
+                "sys.stdin.read()\n"
+                """print('{"type":"thread.started","thread_id":"remember"}')\n"""
+                "print(sys.argv[1], flush=True)\n"
+                "threading.Event().wait()\n",
+                json.dumps(failure),
+                **kwargs,
+            )
+            children.append(child)
+            wait = child.wait
+
+            async def observe_wait() -> int:
+                status = await wait()
+                reaped.set()
+                return status
+
+            monkeypatch.setattr(child, "wait", observe_wait)
+            return child
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+        tool = codex_tool(
+            CodexToolOptions(
+                codex=Codex(codex_path_override="fixture", env={}),
+                failure_error_function=(lambda _ctx, _exc: "handled") if handled else None,
+                use_run_context_thread_id=True,
+                run_context_thread_id_key="saved",
+            )
+        )
+        payload = '{"inputs":[{"type":"text","text":"Continue","path":""}]}'
+        state: dict[str, str] = {}
+        context = ToolContext(
+            context=state, tool_name=tool.name, tool_call_id="call", tool_arguments=payload
+        )
+        try:
+            invocation = tool.on_invoke_tool(context, payload)
+            if handled:
+                assert await invocation == "handled"
+            else:
+                with pytest.raises(UserError, match="Codex stream error: broken"):
+                    await invocation
+            assert state["saved"] == "remember"
+            assert reaped.is_set()
+        finally:
+            for child in children:
+                if child.returncode is None:
+                    child.kill()
+                await child.wait()
+
+    asyncio.run(asyncio.wait_for(exercise(), 10))
 
 
 @pytest.mark.parametrize("phase", ["pipe", "launch", "drain", "signal"])

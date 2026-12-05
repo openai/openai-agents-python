@@ -1,4 +1,4 @@
-"""Check completion, cancellation and session lifetime at the CLI boundary."""
+"""Require a terminal event from the Classic CLI client."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from openai_agents.classic.extensions.experimental.codex import Codex, ThreadOptions
+from openai_agents.classic.extensions.experimental.codex import Codex
 from openai_agents.classic.extensions.experimental.codex.events import TurnCompletedEvent
 
 
@@ -143,11 +143,3 @@ def test_cli_cancellation_preserves_cancellation_and_closes_source(
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
-
-
-def test_classic_ephemeral_opt_in_never_resumes() -> None:
-    assert not ThreadOptions().ephemeral
-    cli = Codex(codex_path_override="must-not-run", env={})
-    thread = cli.resume_thread("existing", {"ephemeral": True})
-    with pytest.raises(ValueError, match="ephemeral"):
-        asyncio.run(thread.run("Private"))

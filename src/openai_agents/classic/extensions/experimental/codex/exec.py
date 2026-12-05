@@ -64,7 +64,6 @@ class CodexExecArgs:
     web_search_mode: WebSearchMode | None = None
     web_search_enabled: bool | None = None
     approval_policy: ApprovalMode | None = None
-    ephemeral: bool = False
 
 
 class CodexExec:
@@ -84,9 +83,6 @@ class CodexExec:
     async def run(self, args: CodexExecArgs) -> AsyncGenerator[str, None]:
         # Build the CLI args for `codex exec --experimental-json`.
         command_args: list[str] = ["exec", "--experimental-json"]
-
-        if args.ephemeral:
-            command_args.append("--ephemeral")
 
         if args.model:
             command_args.extend(["--model", args.model])

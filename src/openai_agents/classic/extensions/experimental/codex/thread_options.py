@@ -34,8 +34,6 @@ class ThreadOptions:
     approval_policy: ApprovalMode | None = None
     # Additional filesystem roots available to Codex.
     additional_directories: Sequence[str] | None = None
-    # Start a single turn without saving a CLI session for later resume.
-    ephemeral: bool = False
 
 
 def coerce_thread_options(

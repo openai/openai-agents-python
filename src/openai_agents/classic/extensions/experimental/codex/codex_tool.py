@@ -8,6 +8,7 @@ import json
 import os
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, MutableMapping
+from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeAlias, TypeGuard
@@ -409,15 +410,16 @@ def codex_tool(
             stream_result = await thread.run_streamed(codex_input, turn_options)
             resolved_thread_id_holder: dict[str, str | None] = {"thread_id": resolved_thread_id}
             try:
-                response, usage, resolved_thread_id = await _consume_events(
-                    stream_result.events,
-                    args,
-                    ctx,
-                    thread,
-                    resolved_options.on_stream,
-                    resolved_options.span_data_max_chars,
-                    resolved_thread_id_holder=resolved_thread_id_holder,
-                )
+                async with aclosing(stream_result.events) as events:
+                    response, usage, resolved_thread_id = await _consume_events(
+                        events,
+                        args,
+                        ctx,
+                        thread,
+                        resolved_options.on_stream,
+                        resolved_options.span_data_max_chars,
+                        resolved_thread_id_holder=resolved_thread_id_holder,
+                    )
             except BaseException:
                 resolved_thread_id = resolved_thread_id_holder["thread_id"]
                 raise
