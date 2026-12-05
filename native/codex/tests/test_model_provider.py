@@ -162,6 +162,35 @@ def test_provider_reaches_standard_one_turn_callers(mock_model, caller):
         assert not mock_model.requests
 
 
+def test_agent_tool_uses_its_calling_sessions_provider(mock_model):
+    child = Agent(model="offline-test")
+    tool = child.as_tool("specialist", "Ask a specialist.")
+    manager = Agent(model="offline-test", tools=[tool])
+    with (
+        provider_server("synthetic-left") as (left, first, left_headers),
+        provider_server("synthetic-right") as (right, second, right_headers),
+    ):
+        for model, tag in ((first, "left"), (second, "right")):
+            model.call("specialist", {"input": f"Question for {tag}."})
+            model.reply(f"Answer from {tag}.")
+            model.reply(f"Done with {tag}.")
+
+        async def run():
+            async with manager.session(provider=left) as a, manager.session(provider=right) as b:
+                results = await asyncio.gather(a.run("Delegate."), b.run("Delegate."))
+                assert [r.output_text for r in results] == ["Done with left.", "Done with right."]
+
+        asyncio.run(asyncio.wait_for(run(), timeout=30))
+        for model, headers, tag in (
+            (first, left_headers, "left"),
+            (second, right_headers, "right"),
+        ):
+            assert headers == [(f"Bearer synthetic-{tag}", None, None)] * 3
+            assert f"Question for {tag}." in str(model.requests[1]["input"])
+            assert f"Answer from {tag}." in str(model.requests[2]["input"])
+        assert not mock_model.requests
+
+
 def test_default_provider_keeps_environment_and_snapshot_behavior(mock_model, monkeypatch):
     async def chat():
         agent = Agent(model="offline-test")

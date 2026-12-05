@@ -7,7 +7,7 @@ import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
 from types import EllipsisType, ModuleType
@@ -407,7 +407,14 @@ class Engine:
             environment = None
         params, functions = _prepare_session(agent, environment, state)
         if provider is not None:
+            from openai_agents.codex.agent import _AgentToolHandler
+
             params["provider"] = {"base_url": provider.base_url, "api_key": provider.api_key}
+            for name, tool in functions.items():
+                if isinstance(tool.handler, _AgentToolHandler):
+                    # Keep the reusable tool and its policies independent of any one session.
+                    bound = tool.handler.bind(provider)
+                    functions[name] = replace(tool, handler=bound._handler_for_call(None))
         self._settings = None
         if state is not None:
             if "_step_context" in state:

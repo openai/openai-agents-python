@@ -5,7 +5,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from os import PathLike
 from types import EllipsisType
-from typing import Literal
+from typing import Any, Literal
 
 from typing_extensions import deprecated as _deprecated
 
@@ -21,6 +21,15 @@ from openai_agents.codex.session import Session
 from openai_agents.codex.store import ConversationStore, SessionStorage, _lock_conversation
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import FunctionTool, Tool, function_tool
+
+
+@dataclass(frozen=True)
+class _AgentToolHandler:
+    default: Callable[[dict[str, Any]], str | Awaitable[str]]
+    bind: Callable[[ModelProvider], FunctionTool]
+
+    def __call__(self, arguments: dict[str, Any]) -> str | Awaitable[str]:
+        return self.default(arguments)
 
 
 @dataclass(kw_only=True)
@@ -86,7 +95,8 @@ class Agent:
 
         Each invocation uses a fresh conversation and closes its session before returning.
 
-        The child uses this agent's configuration and the environment supplied here.
+        The child uses the calling session's model provider, this agent's configuration,
+        and the environment supplied here.
 
         Manager history, executors, and approvals are not inherited or granted by model arguments.
 
@@ -102,27 +112,35 @@ class Agent:
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
         """
 
-        @function_tool(
-            name_override=tool_name,
-            description_override=tool_description,
-            needs_approval=needs_approval,
-        )
-        async def run_agent(input: str) -> str:
-            result = await Runner.run(
-                self, input, environment=environment, workspace=workspace, sandbox=sandbox
+        def bind(provider: ModelProvider | None) -> FunctionTool:
+            @function_tool(
+                name_override=tool_name,
+                description_override=tool_description,
+                needs_approval=needs_approval,
             )
-            if custom_output_extractor is not None:
-                output = custom_output_extractor(result)
-                if inspect.isawaitable(output):
-                    return await output
-                return output
-            if result.final_output is None:
-                raise EngineError("Agent tool completed without a final message")
-            return result.final_output
+            async def run_agent(input: str) -> str:
+                result = await Runner.run(
+                    self,
+                    input,
+                    environment=environment,
+                    workspace=workspace,
+                    sandbox=sandbox,
+                    provider=provider,
+                )
+                if custom_output_extractor is not None:
+                    output = custom_output_extractor(result)
+                    if inspect.isawaitable(output):
+                        return await output
+                    return output
+                if result.final_output is None:
+                    raise EngineError("Agent tool completed without a final message")
+                return result.final_output
 
-        # Bind the strict handler before returning this agent as a tool.
-        run_agent.handler = run_agent._handler_for_call(None)
-        return run_agent
+            return run_agent
+
+        tool = bind(None)
+        tool.handler = _AgentToolHandler(tool._handler_for_call(None), bind)
+        return tool
 
     def session(
         self,
