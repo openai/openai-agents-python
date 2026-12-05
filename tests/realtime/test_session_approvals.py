@@ -274,6 +274,10 @@ class TestToolCallExecution:
         _sent_call, sent_output, start_response = mock_model.sent_tool_outputs[0]
         assert sent_output == "blocked before execution"
         assert start_response is True
+        end_event = await session._event_queue.get()
+        assert isinstance(end_event, RealtimeToolEnd)
+        assert end_event.call_id == "call_guardrail_reject"
+        assert session._event_queue.empty()
 
     @pytest.mark.asyncio
     async def test_realtime_pending_approval_skips_tool_input_guardrails_by_default(
