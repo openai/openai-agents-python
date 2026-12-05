@@ -1006,7 +1006,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         if len(command_parts) < 3 or command_parts[0] != "sh" or command_parts[1] != "-c":
             return cwd, command_parts
 
-        workspace_cd = f"cd {shlex.quote(str(workspace_root))} && {command_parts[2]}"
+        workspace_cd = f"cd {shlex.quote(str(workspace_root))} || exit; {command_parts[2]}"
         rewritten = [*command_parts]
         rewritten[2] = workspace_cd
         return "/", rewritten
