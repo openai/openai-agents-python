@@ -3,7 +3,7 @@ from __future__ import annotations
 import abc
 import enum
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 
@@ -55,6 +55,10 @@ class Model(abc.ABC):
 
         name = getattr(self, "model", None)
         return get_default_model_settings(name) if isinstance(name, str) else None
+
+    def _provider_adapter(self) -> tuple[Literal["chat_completions", "responses"], str] | None:
+        """Identify a delegated provider API and model without importing optional clients."""
+        return None
 
     def _get_request_settings(
         self,

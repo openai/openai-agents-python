@@ -272,6 +272,9 @@ class AnyLLMModel(Model):
         self._provider_name, self._provider_model = self._split_model_name(model)
         self._provider_cache: dict[bool, Any] = {}
 
+    def _provider_adapter(self) -> tuple[Literal["chat_completions", "responses"], str]:
+        return self._selected_api(), self.model
+
     def get_default_model_settings(self) -> ModelSettings:
         """Use the parsed provider model rather than the namespaced routing identifier."""
         if self._provider_name == "openai":

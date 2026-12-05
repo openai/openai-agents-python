@@ -152,6 +152,12 @@ class ToolOutputTrimmer:
         if boundary == 0:
             return model_data
 
+        return _ModelInputData(
+            input=self._trim_items(items, boundary), instructions=model_data.instructions
+        )
+
+    def _trim_items(self, items: list[Any], boundary: int) -> list[Any]:
+        """Apply the configured preview rules only before the caller's safe boundary."""
         call_id_to_names = self._build_call_id_to_names(items)
 
         trimmed_count = 0
@@ -199,7 +205,7 @@ class ToolOutputTrimmer:
                 chars_saved,
             )
 
-        return _ModelInputData(input=new_items, instructions=model_data.instructions)
+        return new_items
 
     def _find_recent_boundary(self, items: list[Any]) -> int:
         """Find the index separating 'old' items from 'recent' items.

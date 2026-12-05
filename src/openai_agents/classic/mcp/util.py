@@ -45,7 +45,7 @@ else:
     ToolOutput = Union[str, ToolOutputItem, list[ToolOutputItem]]  # noqa: UP007
 
 if TYPE_CHECKING:
-    from mcp.types import Tool as MCPTool
+    from mcp.types import CallToolResult, Tool as MCPTool
 
     from ..agent import AgentBase
     from .server import MCPServer
@@ -691,6 +691,44 @@ class MCPUtil:
             raise TypeError("MCP meta resolver must return a dict or None.")
         return result
 
+    @staticmethod
+    def _tool_output(server: MCPServer, result: CallToolResult) -> ToolOutput:
+        from ._compat import image_mime_type, result_is_error, result_structured_content
+
+        # If structured content is requested and available, use it exclusively. Results the
+        # server flagged as errors keep their content instead, because that is where the
+        # actionable failure text lives. MCP permits `structuredContent` alongside
+        # `isError`, so this is an error-content precedence policy in this SDK rather than
+        # the structured payload being invalid for a failed call.
+        tool_output: ToolOutput
+        structured_content = result_structured_content(result)
+        if server.use_structured_content and structured_content and not result_is_error(result):
+            tool_output = json.dumps(structured_content)
+        else:
+            tool_output_list: list[ToolOutputItem] = []
+            for item in result.content:
+                if item.type == "text":
+                    tool_output_list.append(ToolOutputTextDict(type="text", text=item.text))
+                elif item.type == "image":
+                    tool_output_list.append(
+                        ToolOutputImageDict(
+                            type="image",
+                            image_url=f"data:{image_mime_type(item)};base64,{item.data}",
+                        )
+                    )
+                else:
+                    # Fall back to text content holding the block serialized as JSON.
+                    # ``str()`` on the dump would produce a Python repr (single quotes,
+                    # ``None``/``True``), which the model cannot parse back as JSON.
+                    tool_output_list.append(
+                        ToolOutputTextDict(type="text", text=item.model_dump_json())
+                    )
+            if len(tool_output_list) == 1:
+                tool_output = tool_output_list[0]
+            else:
+                tool_output = tool_output_list
+        return tool_output
+
     @classmethod
     async def invoke_mcp_tool(
         cls,
@@ -703,13 +741,7 @@ class MCPUtil:
         tool_display_name: str | None = None,
     ) -> ToolOutput:
         """Invoke an MCP tool and return the result as ToolOutput."""
-        from ._compat import (
-            MCPError,
-            image_mime_type,
-            mcp_error_message,
-            result_is_error,
-            result_structured_content,
-        )
+        from ._compat import MCPError, mcp_error_message
 
         tool_name_for_display = tool_display_name or tool.name
         json_decode_error: Exception | None = None
@@ -804,38 +836,7 @@ class MCPUtil:
         else:
             logger.debug("MCP tool %s returned %s", tool_name_for_display, result)
 
-        # If structured content is requested and available, use it exclusively. Results the
-        # server flagged as errors keep their content instead, because that is where the
-        # actionable failure text lives. MCP permits `structuredContent` alongside
-        # `isError`, so this is an error-content precedence policy in this SDK rather than
-        # the structured payload being invalid for a failed call.
-        tool_output: ToolOutput
-        structured_content = result_structured_content(result)
-        if server.use_structured_content and structured_content and not result_is_error(result):
-            tool_output = json.dumps(structured_content)
-        else:
-            tool_output_list: list[ToolOutputItem] = []
-            for item in result.content:
-                if item.type == "text":
-                    tool_output_list.append(ToolOutputTextDict(type="text", text=item.text))
-                elif item.type == "image":
-                    tool_output_list.append(
-                        ToolOutputImageDict(
-                            type="image",
-                            image_url=f"data:{image_mime_type(item)};base64,{item.data}",
-                        )
-                    )
-                else:
-                    # Fall back to text content holding the block serialized as JSON.
-                    # ``str()`` on the dump would produce a Python repr (single quotes,
-                    # ``None``/``True``), which the model cannot parse back as JSON.
-                    tool_output_list.append(
-                        ToolOutputTextDict(type="text", text=item.model_dump_json())
-                    )
-            if len(tool_output_list) == 1:
-                tool_output = tool_output_list[0]
-            else:
-                tool_output = tool_output_list
+        tool_output = cls._tool_output(server, result)
 
         custom_data = await cls._extract_custom_data(
             server=server,
