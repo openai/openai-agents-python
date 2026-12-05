@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from typing import Any
 
 import pytest
@@ -81,7 +82,9 @@ async def test_function_span_cancellation(
             task.cancel("private-cancellation")
             with pytest.raises(asyncio.CancelledError) as caught:
                 await asyncio.wait_for(task, 2)
-            assert caught.value.args == ("private-cancellation",)
+            # Cancellation messages propagate to awaiters starting in Python 3.11.
+            if sys.version_info >= (3, 11):
+                assert caught.value.args == ("private-cancellation",)
         else:
             result.cancel(mode="immediate")
             await asyncio.wait_for(task, 2)
