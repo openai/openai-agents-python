@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
+from enum import Enum, EnumMeta
+from inspect import getattr_static
 from types import MethodType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -89,8 +91,9 @@ def prepare_strict_json_values(cls: type[BaseModel], arguments: Any) -> Any:
     """Decode strict wire values after plugin entry and before field validation."""
     schema = cls.__pydantic_core_schema__
     definitions = {item["ref"]: item for item in schema.get("definitions", ())}
+    enum_members: dict[int, dict[str, Any]] = {}
 
-    def prepare(node: Any, value: Any, strict: bool = False) -> Any:
+    def prepare(node: Any, value: Any, strict: bool = False, prepare_enums: bool = True) -> Any:
         config = {}
         # Schema wrappers can be several layers deep per recursive model.
         # Recurse only when descending into a JSON container.
@@ -110,25 +113,47 @@ def prepare_strict_json_values(cls: type[BaseModel], arguments: Any) -> Any:
             else:
                 break
         if kind == "model-fields" and isinstance(value, dict):
+            # Aliases can share inputs with other fields and their validators.
+            prepare_enums = prepare_enums and all(
+                field.get("validation_alias") is None for field in node["fields"].values()
+            )
             for name, field in node["fields"].items():
                 key = _direct_input_key(name, field.get("validation_alias"), config, value)
                 if key is not None and key in value:
-                    value[key] = prepare(field["schema"], value[key], strict)
+                    value[key] = prepare(field["schema"], value[key], strict, prepare_enums)
         elif kind == "list" and isinstance(value, list) and "items_schema" in node:
             for i, item in enumerate(value):
-                value[i] = prepare(node["items_schema"], item, strict)
+                value[i] = prepare(node["items_schema"], item, strict, prepare_enums)
         elif kind == "dict" and isinstance(value, dict) and "values_schema" in node:
             for key, item in value.items():
-                value[key] = prepare(node["values_schema"], item, strict)
+                value[key] = prepare(node["values_schema"], item, strict, prepare_enums)
         elif kind == "tuple" and isinstance(value, list):
             items = node["items_schema"]
             for i, item in enumerate(value):
                 if len(items) == 1 and node.get("variadic_item_index") == 0:
-                    value[i] = prepare(items[0], item, strict)
+                    value[i] = prepare(items[0], item, strict, prepare_enums)
                 elif "variadic_item_index" not in node and i < len(items):
-                    value[i] = prepare(items[i], item, strict)
+                    value[i] = prepare(items[i], item, strict, prepare_enums)
             if node.get("strict", strict):
                 return tuple(value)
+        elif kind == "enum" and prepare_enums and node.get("strict", strict) and type(value) is str:
+            schema_id = id(node)
+            if schema_id not in enum_members:
+                members = enum_members[schema_id] = {}
+                enum_cls = node["cls"]
+                if type(enum_cls) is EnumMeta and getattr_static(
+                    enum_cls, "value"
+                ) is getattr_static(Enum, "value"):
+                    getattribute = getattr_static(enum_cls, "__getattribute__")
+                    if getattribute is object.__getattribute__ or (
+                        issubclass(enum_cls, str) and getattribute is str.__getattribute__
+                    ):
+                        # Build once per reached schema, using only declared, stored strings.
+                        for member in node["members"]:
+                            wire_value = getattr_static(member, "_value_", None)
+                            if type(wire_value) is str:
+                                members[wire_value] = member
+            return enum_members[schema_id].get(value, value)
         elif kind in _STRICT_STRINGS and node.get("strict", strict) and isinstance(value, str):
             try:
                 return _STRICT_STRINGS[kind].validate_json(json.dumps(value))
@@ -137,7 +162,10 @@ def prepare_strict_json_values(cls: type[BaseModel], arguments: Any) -> Any:
         # Leave branch selection and raw input for before/wrap validators to Pydantic.
         return value
 
-    return prepare(schema, arguments)
+    # Plugins can share mutable inputs between otherwise independent fields.
+    return prepare(
+        schema, arguments, prepare_enums=type(cls.__pydantic_validator__) is SchemaValidator
+    )
 
 
 def can_prepare_without_user_code(model: type[BaseModel]) -> bool:
