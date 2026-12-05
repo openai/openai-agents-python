@@ -22,7 +22,7 @@ from openai_agents.classic.mcp._compat import (
     result_structured_content,
     tool_input_schema,
 )
-from openai_agents.codex.extensions._mcp_stdio import sandbox_streams
+from openai_agents.codex.extensions._mcp_stdio import _SandboxMCPServerStdio, sandbox_streams
 from openai_agents.codex.items import ToolCallOutputItem
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.tool import FunctionTool, _MCPResultTool
@@ -279,12 +279,15 @@ def sandbox_stdio_server(
         raise TypeError("Pass command arguments as a sequence of strings")
     argv = [command, *args]
     overrides = dict(env or {})
-    return MCPServerStdio(
+    server = _SandboxMCPServerStdio(
         params={"command": command, "args": argv[1:]},
         max_list_pages=max_list_pages,
         client_session_timeout_seconds=client_session_timeout_seconds,
-        streams_factory=lambda: sandbox_streams(sandbox, argv, overrides),
+        streams_factory=lambda: sandbox_streams(
+            sandbox, argv, overrides, startup_failure=server._startup_failed
+        ),
     )
+    return server
 
 
 async def mcp_tools(
