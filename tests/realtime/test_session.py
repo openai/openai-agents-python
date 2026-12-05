@@ -4,7 +4,7 @@ import asyncio
 import json
 import sys
 import traceback
-from dataclasses import asdict, astuple, dataclass
+from dataclasses import asdict, astuple, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -116,14 +116,25 @@ def test_tool_event_dataclass_compatibility():
         (RealtimeToolStart(*start_args, call_id="call_123"), RealtimeToolStart(*start_args)),
         (RealtimeToolEnd(*end_args, call_id="call_123"), RealtimeToolEnd(*end_args)),
     ):
+        assert event.__dataclass_params__.init is True
         assert event.call_id == "call_123"
         assert legacy.call_id is None
+        assert "call_id" not in vars(legacy)
         assert event == legacy
         assert repr(event) == repr(legacy)
-        assert asdict(event)["call_id"] == "call_123"
-        assert astuple(event)[-1] == "call_123"
+        assert list(asdict(event)) == list(event.__match_args__)
+        assert "call_id" not in asdict(event)
+        if isinstance(event, RealtimeToolStart):
+            _, _, arguments, _, event_type = astuple(event)
+        else:
+            _, _, arguments, output, _, event_type = astuple(event)
+            assert output == "result"
+        assert arguments == "{}"
+        assert event_type == legacy.type
         legacy_arguments = {name: getattr(event, name) for name in event.__match_args__}
         assert type(event)(**legacy_arguments).call_id is None
+        assert "call_id" not in vars(type(event)(**legacy_arguments, call_id=None))
+        assert type(event)(**legacy_arguments, call_id="").call_id == ""
 
 
 class _FailingConnectModel(_DummyModel):
@@ -1681,6 +1692,14 @@ class TestToolCallExecution:
         assert tool_end_event.agent == mock_agent
         assert tool_end_event.arguments == '{"param": "value"}'
         assert tool_end_event.call_id == "call_123"
+
+        for event in (tool_start_event, tool_end_event):
+            reconstructed = type(event)(**vars(event))
+            assert reconstructed == event
+            assert reconstructed.call_id == event.call_id
+            assert reconstructed.info is event.info
+            assert replace(event, call_id=event.call_id).call_id == event.call_id
+            assert replace(event).call_id is None
 
     @pytest.mark.asyncio
     async def test_concurrent_identical_tool_calls_preserve_distinct_call_ids(
