@@ -2174,6 +2174,10 @@
 
 
 
+
+
+
+
 <div class="doc doc-object doc-class">
 
 
@@ -2417,7 +2421,8 @@ messages close the transport. Discover tools again after reconnecting.</p>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">max_output_chars</span><span class="p">:</span> <span class="n"><span title="int">int</span></span><span class="p">,</span>
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">output_transform</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex.extensions.mcp._OutputTransform">_OutputTransform</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">needs_approval</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="list">list</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">result_format</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">&quot;envelope&quot;</span><span class="p">,</span> <span class="s2">&quot;mcp&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;envelope&quot;</span><span class="p">,</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="list">list</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
 
 
   
@@ -2455,8 +2460,12 @@ Use a distinct <code>server_name</code> for each server in an agent.</p>
 <li>Default JSON encoding allows up to 32 levels of nesting, including the payload.</li>
 <li>The transform receives content strings and structuredContent, without MCP metadata.</li>
 <li>A synchronous or asynchronous transform must return text; failures have no raw fallback.</li>
-<li>The JSON envelope preserves <code>isError</code> separately from transformed <code>output</code>.</li>
-<li>The limit counts the entire envelope's characters; oversized output raises.</li>
+<li>The default JSON envelope separates <code>isError</code> from the text in <code>output</code>.</li>
+<li>With <code>result_format="mcp"</code>, Code Mode gets an object with <code>content</code> text
+  blocks, optional <code>structuredContent</code> and <code>isError</code>. Direct calls and SDK
+  events carry its JSON text. A transform replaces all content with one
+  text block and removes the original structured content.</li>
+<li>The limit counts all characters in the encoded result. Oversized output raises.</li>
 <li>Configure read limits on the transport. It decodes results before this adapter runs.</li>
 <li>The application controls memory use in a custom transform.</li>
 <li>Native failure status is unavailable through the stock text-only function callback.</li>
