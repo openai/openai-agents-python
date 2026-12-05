@@ -9,6 +9,7 @@ import sys
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 from openai_agents.classic.exceptions import UserError
 
@@ -21,6 +22,26 @@ _DEFAULT_SUBPROCESS_STREAM_LIMIT_BYTES = 8 * 1024 * 1024
 _MIN_SUBPROCESS_STREAM_LIMIT_BYTES = 64 * 1024
 _MAX_SUBPROCESS_STREAM_LIMIT_BYTES = 64 * 1024 * 1024
 _TASKKILL_TIMEOUT_SECONDS = 5.0
+_TERMINATE_GRACE_SECONDS = 1.0
+
+
+_T = TypeVar("_T")
+
+
+async def _settle(task: asyncio.Task[_T]) -> tuple[_T, asyncio.CancelledError | None]:
+    """Wait for an owned task without abandoning it on repeated cancellation."""
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+    try:
+        return task.result(), cancelled
+    except Exception:
+        if cancelled is not None:
+            raise cancelled from None
+        raise
 
 
 @dataclass(frozen=True)
@@ -43,6 +64,7 @@ class CodexExecArgs:
     web_search_mode: WebSearchMode | None = None
     web_search_enabled: bool | None = None
     approval_policy: ApprovalMode | None = None
+    ephemeral: bool = False
 
 
 class CodexExec:
@@ -62,6 +84,9 @@ class CodexExec:
     async def run(self, args: CodexExecArgs) -> AsyncGenerator[str, None]:
         # Build the CLI args for `codex exec --experimental-json`.
         command_args: list[str] = ["exec", "--experimental-json"]
+
+        if args.ephemeral:
+            command_args.append("--ephemeral")
 
         if args.model:
             command_args.extend(["--model", args.model])
@@ -120,17 +145,26 @@ class CodexExec:
 
         env = self._build_env(args)
 
-        process = await asyncio.create_subprocess_exec(
-            self._executable_path,
-            *command_args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            # Codex emits one JSON event per line; large tool outputs can exceed asyncio's
-            # default 64 KiB readline limit.
-            limit=self._subprocess_stream_limit_bytes,
-            env=env,
+        windows_batch = sys.platform == "win32" and Path(self._executable_path).suffix.lower() in (
+            ".cmd",
+            ".bat",
         )
+        if args.signal is not None and args.signal.is_set():
+            raise asyncio.CancelledError
+        launch = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                self._executable_path,
+                *command_args,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                # Codex emits one JSON event per line; large tool outputs can exceed asyncio's
+                # default 64 KiB readline limit.
+                limit=self._subprocess_stream_limit_bytes,
+                env=env,
+            )
+        )
+        process, interrupted = await _settle(launch)
 
         stderr_chunks: list[bytes] = []
 
@@ -144,25 +178,8 @@ class CodexExec:
                     break
                 stderr_chunks.append(chunk)
 
-        stderr_task = asyncio.create_task(_drain_stderr())
-
-        if process.stdin is None:
-            process.kill()
-            raise RuntimeError("Codex subprocess has no stdin")
-
-        process.stdin.write(args.input.encode("utf-8"))
-        await process.stdin.drain()
-        process.stdin.close()
-
-        if process.stdout is None:
-            process.kill()
-            raise RuntimeError("Codex subprocess has no stdout")
-        stdout = process.stdout
-
-        windows_batch = sys.platform == "win32" and Path(self._executable_path).suffix.lower() in (
-            ".cmd",
-            ".bat",
-        )
+        stderr_task: asyncio.Task[None] | None = None
+        cancel_task: asyncio.Task[None] | None = None
         tree_stop: asyncio.Task[None] | None = None
 
         def _stop(*, kill: bool = False) -> None:
@@ -173,19 +190,19 @@ class CodexExec:
                 # Overlapping stops must not kill the launcher before taskkill walks its tree.
                 if tree_stop is None:
                     tree_stop = asyncio.create_task(_stop_windows_batch(process))
-            elif kill:
-                process.kill()
             else:
-                process.terminate()
+                with contextlib.suppress(ProcessLookupError):
+                    if kill:
+                        process.kill()
+                    else:
+                        process.terminate()
 
         async def _watch_signal(signal: asyncio.Event) -> None:
             await signal.wait()
             _stop()
-
-        cancel_task: asyncio.Task[None] | None = None
-        if args.signal is not None:
-            # Mirror AbortSignal semantics by terminating the subprocess.
-            cancel_task = asyncio.create_task(_watch_signal(args.signal))
+            if not windows_batch:
+                await asyncio.sleep(_TERMINATE_GRACE_SECONDS)
+                _stop(kill=True)
 
         async def _read_stdout_line() -> bytes:
             if args.idle_timeout_seconds is None:
@@ -212,7 +229,41 @@ class CodexExec:
                 with contextlib.suppress(asyncio.CancelledError):
                     await read_task
 
+        async def _finish() -> None:
+            try:
+                if process.stdin is not None:
+                    process.stdin.close()
+                if process.stdout is not None:
+                    while await process.stdout.read(1024):
+                        pass
+            finally:
+                try:
+                    if cancel_task is not None:
+                        await asyncio.gather(cancel_task, return_exceptions=True)
+                    if stderr_task is not None:
+                        await stderr_task
+                finally:
+                    await process.wait()
+                    if tree_stop is not None:
+                        await tree_stop
+
         try:
+            stderr_task = asyncio.create_task(_drain_stderr())
+            if interrupted is not None:
+                raise interrupted
+            if args.signal is not None and args.signal.is_set():
+                raise asyncio.CancelledError
+            if process.stdin is None:
+                raise RuntimeError("Codex subprocess has no stdin")
+            if process.stdout is None:
+                raise RuntimeError("Codex subprocess has no stdout")
+            stdout = process.stdout
+            if args.signal is not None:
+                cancel_task = asyncio.create_task(_watch_signal(args.signal))
+            process.stdin.write(args.input.encode("utf-8"))
+            await process.stdin.drain()
+            process.stdin.close()
+
             while True:
                 line = await _read_stdout_line()
                 if not line:
@@ -220,13 +271,8 @@ class CodexExec:
                 yield line.decode("utf-8").rstrip("\n")
 
             await process.wait()
-            if cancel_task is not None:
-                cancel_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await cancel_task
-
             if process.returncode not in (0, None):
-                await stderr_task
+                await asyncio.shield(stderr_task)
                 stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
                 raise RuntimeError(
                     f"Codex exec exited with code {process.returncode}: {stderr_text}"
@@ -235,16 +281,9 @@ class CodexExec:
             if cancel_task is not None and not cancel_task.done():
                 cancel_task.cancel()
             _stop(kill=True)
-            try:
-                while await stdout.read(1024):
-                    pass
-            finally:
-                try:
-                    await stderr_task
-                finally:
-                    await process.wait()
-                    if tree_stop is not None:
-                        await asyncio.shield(tree_stop)
+            _, interrupted = await _settle(asyncio.create_task(_finish()))
+            if interrupted is not None:
+                raise interrupted
 
     def _build_env(self, args: CodexExecArgs) -> dict[str, str]:
         # Respect env overrides when provided; otherwise copy from os.environ.

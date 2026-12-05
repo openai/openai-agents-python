@@ -96,9 +96,11 @@ class Thread:
     async def _run_streamed_internal(
         self, input: Input, turn_options: TurnOptions
     ) -> AsyncGenerator[ThreadEvent, None]:
+        options = self._thread_options
+        if options.ephemeral and self._id is not None:
+            raise ValueError("An ephemeral CLI thread cannot resume. Start a new thread.")
         # The Codex CLI expects an output schema file path for structured output.
         output_schema_file = create_output_schema_file(turn_options.output_schema)
-        options = self._thread_options
         prompt, images = _normalize_input(input)
         idle_timeout = turn_options.idle_timeout_seconds
         signal = turn_options.signal
@@ -126,9 +128,11 @@ class Thread:
                 additional_directories=list(options.additional_directories)
                 if options.additional_directories
                 else None,
+                ephemeral=options.ephemeral,
             )
         )
 
+        terminal_received = False
         try:
             async with _aclosing(generator) as stream:
                 while True:
@@ -155,7 +159,11 @@ class Thread:
                     if isinstance(parsed, ThreadStartedEvent):
                         # Capture the thread id so callers can resume later.
                         self._id = parsed.thread_id
+                    if isinstance(parsed, (TurnCompletedEvent, TurnFailedEvent, ThreadErrorEvent)):
+                        terminal_received = True
                     yield parsed
+            if not terminal_received:
+                raise RuntimeError("Codex stream ended before turn completion.")
         finally:
             output_schema_file.cleanup()
 

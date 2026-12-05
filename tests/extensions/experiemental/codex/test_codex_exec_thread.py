@@ -645,8 +645,11 @@ async def test_codex_thread_preserves_exit_error_with_non_utf8_stderr(
 
 
 @pytest.mark.asyncio
-async def test_codex_exec_run_raises_without_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
-    process = FakeProcess(stdout_lines=[], stdin_present=False)
+@pytest.mark.parametrize("returncode", [None, 0], ids=["running", "exited"])
+async def test_codex_exec_run_raises_without_stdin(
+    monkeypatch: pytest.MonkeyPatch, returncode: int | None
+) -> None:
+    process = FakeProcess(stdout_lines=[], stdin_present=False, returncode=returncode)
 
     async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> FakeProcess:
         return process
@@ -659,12 +662,16 @@ async def test_codex_exec_run_raises_without_stdin(monkeypatch: pytest.MonkeyPat
     with pytest.raises(RuntimeError, match="no stdin"):
         async for _ in exec_client.run(args):
             pass
-    assert process.killed is True
+    assert process.killed is (returncode is None)
+    assert process.returncode == 0
 
 
 @pytest.mark.asyncio
-async def test_codex_exec_run_raises_without_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
-    process = FakeProcess(stdout_lines=[], stdout_present=False)
+@pytest.mark.parametrize("returncode", [None, 0], ids=["running", "exited"])
+async def test_codex_exec_run_raises_without_stdout(
+    monkeypatch: pytest.MonkeyPatch, returncode: int | None
+) -> None:
+    process = FakeProcess(stdout_lines=[], stdout_present=False, returncode=returncode)
 
     async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> FakeProcess:
         return process
@@ -677,7 +684,8 @@ async def test_codex_exec_run_raises_without_stdout(monkeypatch: pytest.MonkeyPa
     with pytest.raises(RuntimeError, match="no stdout"):
         async for _ in exec_client.run(args):
             pass
-    assert process.killed is True
+    assert process.killed is (returncode is None)
+    assert process.returncode == 0
 
 
 @pytest.mark.asyncio
