@@ -8,9 +8,10 @@ import pytest
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field, field_validator
 
-from agents import Agent, Runner
+from agents import Agent, Runner, ToolGuardrailFunctionOutput, ToolOutputGuardrailData
 from agents.models.openai_responses import OpenAIResponsesModel
 from agents.testing import ScriptedModel, assistant_message, function_call
+from agents.tool_guardrails import tool_output_guardrail
 from tests.mcp.helpers import FakeMCPServer
 from tests.mcp.model_compat import CallToolResult, Tool
 from tests.model_test_helpers import get_response_obj
@@ -35,7 +36,7 @@ class Filename(BaseModel):
         )
 
 
-UNICODE_TEXT = 'Москва 東京 😀 {"city":"\\u6771"} \u2028\u2029'
+UNICODE_TEXT = 'Москва 東京 😀 {"city":"\\u6771"} \u2028\u2029 \x7f\u202e می\u200cروم 👩\u200d💻'
 
 
 @pytest.mark.asyncio
@@ -70,7 +71,9 @@ async def test_agent_tool_unicode_reaches_nested_model(
     )
     assert json.loads(data) == {"text": UNICODE_TEXT}
     assert "Москва 東京 😀" in data
-    assert "\u2028\u2029" in data
+    assert r"\u2028\u2029" in data
+    assert r"\u007f\u202e" in data
+    assert "می\u200cروم 👩\u200d💻" in data
     assert "\\\\u6771" in data
     if include_schema:
         assert '"description": "説明"' in rendered
@@ -124,10 +127,18 @@ class StructuredServer(FakeMCPServer):
 
 @pytest.mark.asyncio
 async def test_mcp_unicode_reaches_next_model_call() -> None:
+    @tool_output_guardrail
+    def check_output_format(data: ToolOutputGuardrailData) -> ToolGuardrailFunctionOutput:
+        if not isinstance(data.output, str) or r"\u202e" not in data.output:
+            return ToolGuardrailFunctionOutput.reject_content("Unexpected result format")
+        return ToolGuardrailFunctionOutput.allow()
+
+    server = StructuredServer()
+    server.tool_output_guardrails = [check_output_format]
     model = ScriptedModel(
         [[function_call("lookup", {}, call_id="c1")], [assistant_message("done")]]
     )
-    await Runner.run(Agent(name="parent", model=model, mcp_servers=[StructuredServer()]), "go")
+    await Runner.run(Agent(name="parent", model=model, mcp_servers=[server]), "go")
 
     assert model.last_call is not None
     assert isinstance(model.last_call.input, list)
@@ -139,14 +150,18 @@ async def test_mcp_unicode_reaches_next_model_call() -> None:
     assert isinstance(output, str)
     assert json.loads(output) == {"text": UNICODE_TEXT}
     assert "Москва 東京 😀" in output
-    assert "\u2028\u2029" in output
+    assert r"\u2028\u2029" in output
+    assert r"\u007f\u202e" in output
+    assert "می\u200cروم 👩\u200d💻" in output
     assert "\\\\u6771" in output
     model.assert_complete()
 
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("surrogate", ["\ud800", "\udc00"], ids=["high", "low"])
+@pytest.mark.parametrize(
+    "surrogate", ["\ud800", "\udc00", "\ud83d\ude00"], ids=["high", "low", "pair"]
+)
 async def test_in_process_mcp_surrogate_remains_transportable(surrogate: str) -> None:
     """Exercise provider UTF-8 encoding, which ScriptedModel does not perform."""
     text = "Москва " + surrogate + r" \u6771"
@@ -177,6 +192,6 @@ async def test_in_process_mcp_surrogate_remains_transportable(surrogate: str) ->
         for item in requests[-1]["input"]
         if item.get("type") == "function_call_output"
     )
-    assert json.loads(output) == {"text": text}
+    assert json.loads(output) == json.loads(json.dumps({"text": text}))
     assert surrogate not in output
     output.encode("utf-8")

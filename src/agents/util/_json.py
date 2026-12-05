@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
@@ -14,17 +15,17 @@ from ._error_tracing import attach_error_to_current_span
 
 T = TypeVar("T")
 
+_JSON_ESCAPE_CHARACTER = r"[\x7f-\x9f\u061c\u200e-\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]"
+# Keep a mandatory first character so searches can skip ordinary text efficiently.
+_JSON_ESCAPED_CHARACTERS = re.compile(_JSON_ESCAPE_CHARACTER + _JSON_ESCAPE_CHARACTER + "*")
+
 
 def json_dumps(value: Any, *, indent: int | None = None) -> str:
-    """Render readable JSON while keeping surrogate code units escaped for UTF-8 transport."""
+    """Render readable JSON while preserving selected character escapes."""
     rendered = json.dumps(value, ensure_ascii=False, indent=indent)
-    if rendered.isascii():
+    if rendered.isascii() and "\x7f" not in rendered:
         return rendered
-    try:
-        rendered.encode("utf-8")
-    except UnicodeEncodeError:
-        return rendered.encode("utf-8", "backslashreplace").decode("utf-8")
-    return rendered
+    return _JSON_ESCAPED_CHARACTERS.sub(lambda match: json.dumps(match.group())[1:-1], rendered)
 
 
 def validate_json(
