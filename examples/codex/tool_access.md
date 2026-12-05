@@ -123,11 +123,21 @@ Call `await lookup_in_sandbox(sandbox, model, entitled)`. The server starts in t
 
 ## Load explicit project guidance
 
-If the agent already uses a trusted workspace, put reviewed guidance in `AGENTS.md`. Codex reads the file when it opens the workspace. Passing the same text through `Agent.instructions` would duplicate it.
+Opening a workspace gives the agent access to built-in tools. It does not load personal or project guidance. To select guidance, first verify that your application trusts the directory and its files. Pass an absolute path as `project` and inspect the selected sources and text before you run the agent.
 
-If the agent only needs instructions, pass trusted text to `Agent(model=model, instructions=trusted_text)` and use `await agent.run(prompt, environment=None)`. Custom instructions replace the default Codex prompt. Add `instructions_mode="codex"` to append the text to that prompt. A workspace also grants access to built-in shell and file tools. Python tools can run in either setup.
+```python
+from openai_agents.codex import Agent
+from openai_agents.codex.extensions.project_instructions import review_project_instructions
 
-`load_project_instructions` is deprecated. If you read custom files, enforce your application's file permissions and size limits before passing the text to the agent.
+selection = review_project_instructions(trusted=True, root=project)
+for source in selection.sources:
+    print(source.path, source.sha256)
+print(selection.instructions)
+```
+
+After review, use `Agent(model=model, project_instructions=selection)`. The SDK checks the selection again when the session opens. It sends approved guidance as user instructions. Use `await agent.run(prompt, environment=None)` to keep shell and file tools disabled. Supply a current Agent when resuming a session with a saved selection.
+
+`Agent.instructions` controls the base prompt separately. It replaces the default Codex prompt unless you set `instructions_mode="codex"` to append your text. The older `load_project_instructions` helper is deprecated.
 
 ## Handle structured gateway status
 

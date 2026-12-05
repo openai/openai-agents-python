@@ -425,8 +425,8 @@ class Engine:
                 params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected = saved_version in (2, 3)
-            if protected or state.get("version") in (2, 3):
+            protected = saved_version in (2, 3, 4)
+            if protected or state.get("version") in (2, 3, 4):
                 from openai_agents.codex._settings import SessionSettings
 
                 if not protected or state.get("version") != saved_version:
@@ -434,7 +434,7 @@ class Engine:
                 settings = SessionSettings.read(saved)
                 if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
-                if settings.version == 3 and provider is None:
+                if (settings.version == 3 or settings.needs_provider) and provider is None:
                     raise RunError(
                         "Supply provider= to resume this session", code="session_bindings_required"
                     )
@@ -445,6 +445,7 @@ class Engine:
         if (
             save_settings
             or provider is not None
+            or agent.project_instructions is not None
             or (state is not None and "sdk_settings" in state)
             or any(
                 t.input_transform is not None
@@ -460,6 +461,9 @@ class Engine:
             )
         callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
+        if opened.get("project_instructions_controlled") is not True:
+            await self._close()
+            raise EngineError("The native binding cannot control project instruction discovery")
         snapshot: dict[str, Any] = state or {}
         self._session_id = snapshot.get("session_id", opened["thread_id"])
         return callbacks, state
@@ -467,10 +471,9 @@ class Engine:
     def _save_settings(self, state: dict[str, Any]) -> None:
         if self._settings is not None:
             state["sdk_settings"] = deepcopy(self._settings)
-            if self._settings["version"] in (2, 3):
-                # Older explicit-state readers skip sdk_settings. Their native
-                # version gate must reject snapshots that require live bindings.
-                state["version"] = self._settings["version"]
+            # Older readers check only the outer version. Keep it in sync even
+            # when a current Agent copies a checkpoint without its selection.
+            state["version"] = self._settings["version"]
 
     async def _request(self, method: str, params: dict[str, Any]) -> Any:
         try:
@@ -635,6 +638,12 @@ def _prepare_session(
         raise ValueError(f"Unknown approval policy {policy!r}")
     if agent.instructions_mode not in ("custom", "codex"):
         raise ValueError("instructions_mode must be 'custom' or 'codex'")
+    from openai_agents.codex.extensions.project_instructions import ProjectInstructions
+
+    guidance = agent.project_instructions
+    if guidance is not None and not isinstance(guidance, ProjectInstructions):
+        raise TypeError("project_instructions must be a reviewed ProjectInstructions or None")
+    selected_instructions = guidance.revalidate() if guidance is not None else ""
     append = agent.instructions_mode == "codex"
     params: dict[str, Any] = {
         "approval_policy": policy,
@@ -656,6 +665,7 @@ def _prepare_session(
             }
             for f in functions.values()
         ],
+        "project_instructions": selected_instructions,
         "web_search": web_search,
         "state": state,
     }

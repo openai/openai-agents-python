@@ -21,9 +21,10 @@ use codex_core_api::{
 };
 use codex_exec_server::RemoteEnvironmentOptions;
 use codex_extension_api::{
-    ExtensionFuture, ModelRequestContributor, ModelRequestInput, ModelRequestKind,
-    ModelResponseError, ModelResponseInterceptor, ModelResponseStream, ResponseEvent,
-    StepPreparationInput, ToolContributor,
+    ExtensionFuture, Instructions, LoadInstructionsFuture, LoadedUserInstructions,
+    ModelRequestContributor, ModelRequestInput, ModelRequestKind, ModelResponseError,
+    ModelResponseInterceptor, ModelResponseStream, ResponseEvent, StepPreparationInput,
+    ToolContributor, UserInstructionsProvider,
 };
 use codex_history::InitialHistory;
 use codex_login::AuthRuntimeConfig;
@@ -77,6 +78,22 @@ struct OpenParams {
     workspace: Option<PathBuf>,
     sandbox: Option<Sandbox>,
     state: Option<ConversationState>,
+    // Some, including empty text, selects SDK-owned guidance without discovery.
+    project_instructions: Option<String>,
+}
+
+struct SelectedInstructions(String);
+
+impl UserInstructionsProvider for SelectedInstructions {
+    fn load_user_instructions(&self) -> LoadInstructionsFuture<'_> {
+        Box::pin(std::future::ready(LoadedUserInstructions {
+            instructions: (!self.0.is_empty()).then(|| Instructions {
+                text: self.0.clone(),
+                source: None,
+            }),
+            warnings: Vec::new(),
+        }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -352,6 +369,10 @@ async fn open_inner(
         ("features.hooks".into(), (!params.hooks.is_empty()).into()),
         ("features.guardian_approval".into(), params.guardian.into()),
     ];
+    let selected_instructions = params.project_instructions.is_some();
+    if selected_instructions {
+        overrides.push(("project_doc_max_bytes".into(), 0.into()));
+    }
     if let Some(enabled) = params.subagents {
         overrides.push(("agents.enabled".into(), enabled.into()));
     }
@@ -381,6 +402,12 @@ async fn open_inner(
         })
         .build()
         .await?;
+    if selected_instructions {
+        ensure!(
+            config.project_doc_max_bytes == 0,
+            "managed configuration did not allow disabling project instruction discovery"
+        );
+    }
     if let Some(provider) = &params.provider {
         // A managed provider override must never receive a different endpoint's key.
         ensure!(
@@ -545,6 +572,7 @@ async fn open_inner(
         environments,
         refusals.clone(),
         params.mcp_result_tools,
+        params.project_instructions,
         step.as_ref(),
     )
     .await?;
@@ -693,6 +721,7 @@ async fn thread_manager(
     environments: EnvironmentManager,
     refusals: Arc<RefusalIds>,
     mcp_result_tools: HashSet<String>,
+    selected_instructions: Option<String>,
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
     let key = match provider {
@@ -762,9 +791,13 @@ async fn thread_manager(
             SessionSource::Exec,
             Arc::new(environments),
             Arc::new(extensions.build()),
-            Arc::new(CodexHomeUserInstructionsProvider::new(
-                config.codex_home.clone(),
-            )),
+            if let Some(text) = selected_instructions {
+                Arc::new(SelectedInstructions(text)) as Arc<dyn UserInstructionsProvider>
+            } else {
+                Arc::new(CodexHomeUserInstructionsProvider::new(
+                    config.codex_home.clone(),
+                ))
+            },
             None,
             passthrough_image_store(),
             store,

@@ -252,7 +252,7 @@ def test_direct_authenticates_on_open_and_uses_sandbox_cwd(mock_model, workspace
 
     asyncio.run(chat())
     assert (workspace / "where").read_text().strip() == str(workspace.resolve())
-    assert "The mascot is a guppy." in str(mock_model.requests[0])
+    assert "The mascot is a guppy." not in str(mock_model.requests[0])
 
 
 def test_gateway_supports_independent_live_sessions(mock_model, workspace):

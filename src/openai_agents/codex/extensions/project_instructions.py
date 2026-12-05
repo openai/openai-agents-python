@@ -1,16 +1,10 @@
-"""Explicit, host-authorized instruction snapshots for ``Agent.instructions``.
+"""Host-selected guidance, independent of workspace and tool access.
 
-Importing this module reads no files. Call ``load_project_instructions`` only after
-trusting the project guidance, then pass the returned ``instructions`` to an Agent.
-Use the snapshot with ``Agent.run(..., environment=None)``. Native workspace
-sessions independently discover project guidance and can duplicate these files;
-Python exposes no switch to disable that discovery. This utility cannot enforce
-its grants or byte budget on native discovery. Do not combine the snapshot with
-a native workspace when requiring bounded sources without duplication.
-
-This does not sandbox instructions or restrict tools: trusted text can influence
-model behavior. Never grant an untrusted project or a directory containing secrets.
-The loader neither reads user configuration nor changes a running session.
+Importing this module reads no files. Select trusted sources explicitly with
+``review_project_instructions`` and inspect the text and source receipts before
+passing the snapshot as ``Agent(project_instructions=...)``. Session setup
+rechecks the selection and disables the native discovery pass. Active sessions
+keep their reviewed text; closing a session does not erase model history.
 """
 
 import hashlib
@@ -22,7 +16,12 @@ from typing import Literal
 
 from typing_extensions import deprecated as _deprecated
 
-__all__ = ["InstructionSource", "ProjectInstructions", "load_project_instructions"]
+__all__ = [
+    "InstructionSource",
+    "ProjectInstructions",
+    "load_project_instructions",
+    "review_project_instructions",
+]
 
 
 def _open_flag(name: str) -> int:
@@ -39,15 +38,15 @@ class InstructionSource:
     path: Path
     sha256: str
     size_bytes: int
-    source: Literal["user", "project", "import"]
+    source: Literal["user", "project", "file", "import"]
     imported_from: Path | None = None
 
 
 @dataclass(frozen=True)
 class ProjectInstructions:
-    """Snapshot and loader settings, not an attestation of native runtime settings.
+    """Snapshot and explicit selection settings.
 
-    ``sha256`` hashes the exact UTF-8 string to pass to ``Agent.instructions``.
+    ``sha256`` hashes the exact selected UTF-8 text.
     Sources follow first-use order; each file contributes text only once.
     """
 
@@ -60,13 +59,81 @@ class ProjectInstructions:
     max_bytes: int
     allow_imports: bool
     import_files: tuple[Path, ...]
+    root_markers: tuple[str, ...] | None = None
+    files: tuple[Path, ...] = ()
+
+    def revalidate(self) -> str:
+        """Fail if selected files or discovery precedence changed since review."""
+        current = _load(
+            root=self.root,
+            cwd=self.cwd,
+            user_file=self.user_file,
+            filenames=self.filenames,
+            max_bytes=self.max_bytes,
+            allow_imports=self.allow_imports,
+            import_files=self.import_files,
+            root_markers=self.root_markers,
+            files=self.files,
+        )
+        if self != current:
+            raise ValueError("Review the changed project instructions before opening a session")
+        return self.instructions
 
     @property
     def sha256(self) -> str:
         return hashlib.sha256(self.instructions.encode("utf-8")).hexdigest()
 
 
-@_deprecated("Use workspace AGENTS.md or pass trusted text to Agent.instructions.", category=None)
+def review_project_instructions(
+    *,
+    trusted: bool = False,
+    user_file: Path | None = None,
+    files: tuple[Path, ...] = (),
+    root: Path | None = None,
+    cwd: Path | None = None,
+    root_markers: tuple[str, ...] = (".git",),
+    fallback_filenames: tuple[str, ...] = (),
+    import_files: tuple[Path, ...] = (),
+    max_bytes: int = 32_768,
+) -> ProjectInstructions:
+    """Read only host-selected, trusted guidance. Unknown trust denies all reads.
+
+    Personal guidance requires user_file; no home/config lookup occurs. Order is
+    personal file, explicit files, then ancestor-to-cwd project guidance. root is
+    a search ceiling. The nearest marker starts the chain; without one, only cwd
+    participates. Each directory contributes its first existing file in order:
+    AGENTS.override.md, AGENTS.md, then fallback_filenames. Empty files shadow
+    lower-priority names. With no root, only the explicit files are read.
+
+    Imports require individual import_files grants; traversal and symlinks fail.
+    max_bytes bounds raw bytes across unique sources, including import lines.
+    Review instructions and sources, then pass the object to
+    Agent(project_instructions=...). No executor or tool is granted by selection.
+    """
+    if trusted is not True:
+        raise PermissionError("Explicitly trust instruction sources before reading")
+    filenames: tuple[str, ...] = ()
+    if root is not None:
+        filenames = ("AGENTS.override.md", "AGENTS.md", *fallback_filenames)
+        cwd = root if cwd is None else cwd
+    else:
+        if cwd is not None or not (user_file or files):
+            raise ValueError("Select explicit files or provide a project root")
+        root = cwd = Path(user_file or files[0]).parent
+    return _load(
+        root=root,
+        cwd=cwd,
+        user_file=user_file,
+        filenames=filenames,
+        max_bytes=max_bytes,
+        allow_imports=bool(import_files),
+        import_files=import_files,
+        root_markers=root_markers,
+        files=files,
+    )
+
+
+@_deprecated("Use review_project_instructions and Agent.project_instructions.", category=None)
 def load_project_instructions(
     *,
     root: Path,
@@ -77,10 +144,10 @@ def load_project_instructions(
     allow_imports: bool = False,
     import_files: tuple[Path, ...] = (),
 ) -> ProjectInstructions:
-    """Deprecated. Let Codex discover `AGENTS.md` in an existing workspace.
+    """Deprecated. Prefer review_project_instructions for precedence and trust checks.
 
-    With `environment=None`, pass trusted text to `Agent(instructions=...)`.
-    Applications that load files must enforce their own source and size limits.
+    The legacy loader preserves its original all-filenames ordering. Pass the
+    snapshot as Agent.project_instructions to prevent native duplicate discovery.
 
     This loader reads trusted user guidance, then each root-to-cwd directory's named files.
 
@@ -105,6 +172,47 @@ def load_project_instructions(
     The host must prevent concurrent edits when requiring a coherent snapshot
     across multiple files; hashes describe the bytes actually read.
     """
+    return _load(
+        root=root,
+        cwd=cwd,
+        user_file=user_file,
+        filenames=filenames,
+        max_bytes=max_bytes,
+        allow_imports=allow_imports,
+        import_files=import_files,
+        root_markers=None,
+        files=(),
+    )
+
+
+def _has_marker(path: Path, names: tuple[str, ...]) -> bool:
+    descriptor = _directory(path)
+    try:
+        for name in names:
+            try:
+                info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                raise ValueError("Project root markers must be regular files or directories")
+            return True
+        return False
+    finally:
+        os.close(descriptor)
+
+
+def _load(
+    *,
+    root: Path,
+    cwd: Path,
+    user_file: Path | None,
+    filenames: tuple[str, ...],
+    max_bytes: int,
+    allow_imports: bool,
+    import_files: tuple[Path, ...],
+    root_markers: tuple[str, ...] | None,
+    files: tuple[Path, ...],
+) -> ProjectInstructions:
     if os.open not in os.supports_dir_fd:
         raise NotImplementedError("Safe instruction loading requires no-follow directory opens")
     root = _absolute(root)
@@ -114,34 +222,38 @@ def load_project_instructions(
     if max_bytes < 0:
         raise ValueError("max_bytes must be nonnegative")
     filenames = tuple(filenames)
-    for name in filenames:
+    for name in (*filenames, *(root_markers or ())):
         if not name or name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
             raise ValueError("Each instruction filename must be a basename")
     user_file = _absolute(user_file) if user_file is not None else None
+    files = tuple(_absolute(path) for path in files)
     import_files = tuple(_absolute(path) for path in import_files)
     grants = set(import_files)
     sources: list[InstructionSource] = []
-    loaded: set[Path] = set()
-    active: set[Path] = set()
+    present: set[Path] = set()
+    loaded: set[tuple[int, int]] = set()
+    active: set[tuple[int, int]] = set()
     remaining = max_bytes
 
     def load(
         path: Path,
-        source: Literal["user", "project", "import"],
+        source: Literal["user", "project", "file", "import"],
         *,
         parent: Path | None = None,
         optional: bool = False,
     ) -> str | None:
         nonlocal remaining
-        if path in active:
+        entry = _read(path, remaining, optional=optional, loaded=loaded)
+        if entry is None:
+            return None
+        present.add(path)
+        identity, data = entry
+        if identity in active:
             raise ValueError("Instruction import cycle")
-        if path in loaded:
+        if data is None:
             return None
         if len(active) >= 64:
             raise ValueError("Instruction import depth exceeds 64 files")
-        data = _read(path, remaining, optional=optional)
-        if data is None:
-            return None
         remaining -= len(data)
         text = data.decode("utf-8")
         sources.append(
@@ -153,10 +265,10 @@ def load_project_instructions(
                 imported_from=parent,
             )
         )
-        loaded.add(path)
+        loaded.add(identity)
         if not allow_imports:
             return text
-        active.add(path)
+        active.add(identity)
         try:
             lines: list[str] = []
             for line in text.splitlines(keepends=True):
@@ -183,7 +295,7 @@ def load_project_instructions(
                         lines.append("\n")
             return "".join(lines)
         finally:
-            active.remove(path)
+            active.remove(identity)
 
     # Validate the directory even when no guidance files have been configured.
     descriptor = _directory(cwd)
@@ -193,14 +305,26 @@ def load_project_instructions(
         text = load(user_file, "user")
         if text is not None:
             parts.append(text)
+    for path in files:
+        text = load(path, "file")
+        if text is not None:
+            parts.append(text)
     directories = [root]
     for component in cwd.relative_to(root).parts:
         directories.append(directories[-1] / component)
+    if root_markers is not None and filenames:
+        start = next(
+            (path for path in reversed(directories) if _has_marker(path, root_markers)), cwd
+        )
+        directories = directories[directories.index(start) :]
     for directory in directories:
         for name in filenames:
-            text = load(directory / name, "project", optional=True)
+            path = directory / name
+            text = load(path, "project", optional=True)
             if text is not None:
                 parts.append(text)
+            if root_markers is not None and path in present:
+                break
     return ProjectInstructions(
         instructions="\n\n".join(parts),
         sources=tuple(sources),
@@ -211,6 +335,8 @@ def load_project_instructions(
         max_bytes=max_bytes,
         allow_imports=allow_imports,
         import_files=import_files,
+        root_markers=root_markers,
+        files=files,
     )
 
 
@@ -235,7 +361,10 @@ def _directory(path: Path) -> int:
         raise
 
 
-def _read(path: Path, remaining: int, *, optional: bool) -> bytes | None:
+def _read(
+    path: Path, remaining: int, *, optional: bool, loaded: set[tuple[int, int]]
+) -> tuple[tuple[int, int], bytes | None] | None:
+    """Return no entry for a missing file and no new bytes for an alias."""
     directory = _directory(path.parent)
     try:
         try:
@@ -250,13 +379,19 @@ def _read(path: Path, remaining: int, *, optional: bool) -> bytes | None:
             raise
     finally:
         os.close(directory)
-    with os.fdopen(descriptor, "rb") as stream:
-        info = os.fstat(stream.fileno())
+    try:
+        info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("Instructions require regular, single-link files")
+        identity = (info.st_dev, info.st_ino)
+        if identity in loaded:
+            return identity, None
         if info.st_size > remaining:
             raise ValueError("Instruction byte budget exceeded")
-        data = stream.read(remaining + 1)
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            data = stream.read(remaining + 1)
         if len(data) > remaining:
             raise ValueError("Instruction byte budget exceeded")
-        return data
+        return identity, data
+    finally:
+        os.close(descriptor)

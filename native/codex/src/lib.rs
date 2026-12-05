@@ -170,7 +170,10 @@ async fn serve(
             let params = request.params.unwrap_or_default();
             let result = match (request.method.as_str(), session.as_ref()) {
                 ("open", None) => harness::open(params, &paths, &mut stopped).await.map(|opened| {
-                    let reply = json!({"thread_id": opened.thread_id});
+                    let reply = json!({
+                        "thread_id": opened.thread_id,
+                        "project_instructions_controlled": true,
+                    });
                     session = Some(opened);
                     reply
                 }),

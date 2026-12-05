@@ -13,6 +13,7 @@ from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
+from openai_agents.codex.extensions.project_instructions import ProjectInstructions
 from openai_agents.codex.hooks import Hook
 from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
@@ -78,6 +79,17 @@ class Agent:
     """Set `"codex"` to append `instructions` to the default prompt with its generic agent identity.
 
     Codex supplies separate permission and skill messages in either mode.
+    """
+
+    project_instructions: ProjectInstructions | None = None
+    """Use reviewed project guidance at its original user instruction level.
+
+    None disables unmanaged project and personal discovery. Use
+    ``review_project_instructions(trusted=True, ...)`` and review the selected text
+    and sources before opening. The SDK rechecks the files when the session opens
+    and holds the selection fixed for that session. This option preserves managed
+    restrictions and leaves tools, skills and hooks unchanged. Restoring a saved
+    selection requires a current Agent. Earlier text stays in conversation history.
     """
 
     def as_tool(
@@ -207,6 +219,11 @@ class Agent:
                 conversation_id,
                 provider,
             )
+            if self.project_instructions is not None:
+                raise RunError(
+                    "Model steps do not support reviewed project instruction selections",
+                    code="unsupported_step",
+                )
             if (environment is not ... and environment is not None) or any(
                 value is not None for value in options
             ):

@@ -16,13 +16,15 @@ from openai_agents.codex.tool import FunctionTool
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2, 3]
+    version: Literal[1, 2, 3, 4]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
     sandbox_id: str | None
     workspace_directory: str | None
     tool_policies: dict[str, list[str]] = field(default_factory=dict)
+    needs_provider: bool = False
+    needs_tool_policies: bool = False
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
@@ -36,6 +38,8 @@ class SessionSettings:
             if name in current:
                 present = _policy_fields(current[name])
                 missing.extend(f"{name}.{key}" for key in policies if key not in present)
+        if (self.version == 4 or self.agent.project_instructions is not None) and agent is None:
+            missing.append("project_instructions (reselect with a current Agent)")
         if self.needs_approval_handler and effective.approval_handler is None:
             missing.append("approval_handler")
         if self.needs_hooks and not effective.hooks:
@@ -68,6 +72,16 @@ class SessionSettings:
     @staticmethod
     def read(value: Any) -> "SessionSettings":
         settings = _settings.validate_python(value)
+        if settings.version == 4 and (
+            not isinstance(value, dict) or type(value.get("needs_provider")) is not bool
+        ):
+            raise RunError("Missing provider binding requirement", code="invalid_state")
+        if settings.version == 4 and (
+            "tool_policies" not in value
+            or value.get("needs_tool_policies") is not bool(settings.tool_policies)
+            or not all(settings.tool_policies.values())
+        ):
+            raise RunError("Missing tool policy requirements", code="invalid_state")
         agent = settings.agent
         if (
             agent.hooks
@@ -123,15 +137,31 @@ def settings_for(
         directory = fspath(environment.cwd)
     settings = SessionSettings(
         # Earlier readers must reject snapshots that require newer live bindings.
-        version=3 if provider_required else 2 if policies else 1,
+        version=4
+        if agent.project_instructions is not None
+        else 3
+        if provider_required
+        else 2
+        if policies
+        else 1,
+        needs_provider=provider_required,
+        needs_tool_policies=bool(policies),
         tool_policies=policies,
-        agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
+        # Save the binding requirement, never the selected host paths or their contents.
+        agent=replace(
+            agent, tools=tools, approval_handler=None, hooks=[], project_instructions=None
+        ),
         needs_approval_handler=agent.approval_handler is not None,
         needs_hooks=bool(agent.hooks),
         sandbox_id=sandbox_id,
         workspace_directory=directory,
     )
-    return cast(dict[str, Any], _settings.dump_python(settings, mode="json"))
+    # Earlier versions encode provider requirements in the version itself.
+    exclude: dict[str, Any] = {"agent": {"project_instructions": True}}
+    if settings.version != 4:
+        exclude["needs_provider"] = True
+        exclude["needs_tool_policies"] = True
+    return cast(dict[str, Any], _settings.dump_python(settings, mode="json", exclude=exclude))
 
 
 _settings: TypeAdapter[SessionSettings] = TypeAdapter(SessionSettings)
