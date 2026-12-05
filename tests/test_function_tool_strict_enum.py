@@ -52,8 +52,14 @@ async def test_string_enum_variants_validate_once(enum_type):
     save.__annotations__ = {
         "priority": Annotated[enum_type, Field(strict=True), AfterValidator(observe)]
     }
-    operation = tool(save, failure_error_function=None)
-    await run_agent(scripted_agent(operation, '{"priority":"high"}'), "go")
+    operation = tool(save, needs_approval=True, failure_error_function=None)
+    agent = scripted_agent(operation, '{"priority":"high"}')
+    result = await run_agent(agent, "go")
+    assert result.interruptions and events == []
+    state = result.to_state()
+    state.approve(state.get_interruptions()[0])
+    result = await run_agent(agent, state)
+    assert not result.interruptions and result.final_output == "done"
     assert events == ["python", "body"]
 
 
@@ -242,6 +248,32 @@ async def test_custom_enum_value_behavior_does_not_expand_accepted_inputs(behavi
     assert events == []
 
 
+async def test_custom_string_enum_accessor_is_not_called_for_wire_conversion():
+    events = []
+
+    class Setting(str, Enum):
+        ON = "on"
+
+        def __getattribute__(self, name):
+            events.append(("get", name))
+            if name == "value":
+                return "enabled"
+            return super().__getattribute__(name)
+
+    @tool(failure_error_function=None)
+    async def save(setting: Annotated[Setting, Field(strict=True)]) -> str:
+        events.append("body")
+        return "saved"
+
+    assert save.params_json_schema["$defs"]["Setting"]["enum"] == ["enabled"]
+    # Construction observes the custom accessor; validation must leave it alone.
+    assert events
+    events.clear()
+    with pytest.raises(ModelBehaviorError, match="Invalid JSON input"):
+        await run_agent(scripted_agent(save, '{"setting":"on"}'), "go")
+    assert events == []
+
+
 async def test_value_alias_added_after_tool_construction_is_not_a_declared_wire_value():
     seen = []
 
@@ -272,7 +304,7 @@ async def test_custom_enum_metaclass_is_not_called_for_wire_conversion():
     events = []
 
     class ObservedMeta(EnumMeta):
-        def __call__(cls, *args, **kwargs):
+        def __call__(self, *args, **kwargs):
             events.append("construct")
             return super().__call__(*args, **kwargs)
 

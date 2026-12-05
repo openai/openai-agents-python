@@ -140,16 +140,19 @@ def prepare_strict_json_values(cls: type[BaseModel], arguments: Any) -> Any:
             schema_id = id(node)
             if schema_id not in enum_members:
                 members = enum_members[schema_id] = {}
-                if (
-                    type(node["cls"]) is EnumMeta
-                    and getattr_static(node["cls"], "value") is getattr_static(Enum, "value")
-                    and getattr_static(node["cls"], "__getattribute__") is object.__getattribute__
-                ):
-                    # Build once per reached schema, using only declared, stored strings.
-                    for member in node["members"]:
-                        wire_value = getattr_static(member, "_value_", None)
-                        if type(wire_value) is str:
-                            members[wire_value] = member
+                enum_cls = node["cls"]
+                if type(enum_cls) is EnumMeta and getattr_static(
+                    enum_cls, "value"
+                ) is getattr_static(Enum, "value"):
+                    getattribute = getattr_static(enum_cls, "__getattribute__")
+                    if getattribute is object.__getattribute__ or (
+                        issubclass(enum_cls, str) and getattribute is str.__getattribute__
+                    ):
+                        # Build once per reached schema, using only declared, stored strings.
+                        for member in node["members"]:
+                            wire_value = getattr_static(member, "_value_", None)
+                            if type(wire_value) is str:
+                                members[wire_value] = member
             return enum_members[schema_id].get(value, value)
         elif kind in _STRICT_STRINGS and node.get("strict", strict) and isinstance(value, str):
             try:
