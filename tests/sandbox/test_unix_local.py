@@ -871,9 +871,6 @@ class TestUnixLocalPty:
 
             assert started.process_id is not None
             assert started.exit_code is None
-            started_text = started.output.decode("utf-8", errors="replace")
-            assert "stdout" in started_text
-            assert "stderr" in started_text
 
             with pytest.raises(RuntimeError, match="stdin is not available for this process"):
                 await session.pty_write_stdin(session_id=started.process_id, chars="hello")
@@ -883,10 +880,10 @@ class TestUnixLocalPty:
                 chars="",
                 yield_time_s=5.5,
             )
-            text = finished.output.decode("utf-8", errors="replace")
+            text = (started.output + finished.output).decode("utf-8", errors="replace")
             assert finished.process_id is None
             assert finished.exit_code == 0
-            assert text == ""
+            assert sorted(text.splitlines()) == ["stderr", "stdout"]
 
             with pytest.raises(PtySessionNotFoundError):
                 await session.pty_write_stdin(session_id=started.process_id, chars="")
@@ -897,24 +894,36 @@ class TestUnixLocalPty:
         client = UnixLocalSandboxClient()
         manifest = Manifest(root=str(tmp_path / "workspace"))
 
-        session = await client.create(manifest=manifest, snapshot=None, options=None)
-        await session.start()
-        started = await session.pty_exec_start(
-            "sh",
-            "-c",
-            "printf 'ready\\n'; sleep 30",
-            shell=False,
-            tty=True,
-            yield_time_s=0.25,
-        )
+        async with await client.create(manifest=manifest, snapshot=None, options=None) as session:
+            started = await session.pty_exec_start(
+                "sh",
+                "-c",
+                "printf 'ready\\n'; sleep 30",
+                shell=False,
+                tty=True,
+                yield_time_s=0.25,
+            )
 
-        assert started.process_id is not None
-        assert "ready" in started.output.decode("utf-8", errors="replace")
+            assert started.process_id is not None
+            assert started.exit_code is None
+            output = started.output
+            if b"ready" not in output:
+                polled = await session.pty_write_stdin(
+                    session_id=started.process_id, chars="", yield_time_s=0.25
+                )
+                assert polled.process_id == started.process_id
+                assert polled.exit_code is None
+                output += polled.output
+            assert "ready" in output.decode("utf-8", errors="replace")
 
-        await session.stop()
+            inner = cast(UnixLocalSandboxSession, session._inner)
+            process = inner._pty_processes[started.process_id].process
+            await session.stop()
+            await asyncio.wait_for(process.wait(), timeout=5)
+            assert process.returncode is not None
 
-        with pytest.raises(PtySessionNotFoundError):
-            await session.pty_write_stdin(session_id=started.process_id, chars="")
+            with pytest.raises(PtySessionNotFoundError):
+                await session.pty_write_stdin(session_id=started.process_id, chars="")
 
 
 class TestUnixLocalUserScopedFilesystem:
