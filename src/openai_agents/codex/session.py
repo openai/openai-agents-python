@@ -187,7 +187,20 @@ class Session:
         return self._storage.lock(self.id)
 
     async def __aexit__(self, *exc: object) -> None:
-        await self.close()
+        try:
+            await self.close()
+        except asyncio.CancelledError:
+            # close() shields shared shutdown. The context owner must also wait for it
+            # when a stream reader stops during normal session teardown.
+            closing = self._closing
+            if closing is not None:
+                while not closing.done():
+                    try:
+                        await asyncio.wait((closing,))
+                    except asyncio.CancelledError:
+                        continue
+                closing.result()
+            raise
 
     @property
     def id(self) -> str:
