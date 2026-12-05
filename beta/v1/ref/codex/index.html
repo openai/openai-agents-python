@@ -5308,7 +5308,11 @@ to check the embedded runtime version.</p>
         <p>A failed run with the items and usage observed before the failure.</p>
 <p>For a settled <code>cyber_policy</code> failure, pass <code>state</code> to a new turn or continue
 the open session. Usage covers completed responses. The failing response ID
-is in <code>details["response_id"]</code> when available, otherwise it is <code>None</code>.</p>
+is in <code>details["response_id"]</code> when available, otherwise it is <code>None</code>.
+<code>usage.turn</code> is unknown if any completed response omitted counts; inspect
+<code>usage.responses</code> for the available counts. <code>usage.thread</code> includes earlier
+turns and must not be added to the current turn's counts. Usage from the failing
+response itself is unavailable.</p>
 
 
 
