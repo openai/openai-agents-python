@@ -780,8 +780,17 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         workspace_root: Path,
     ) -> list[str]:
         command_parts = [str(part) for part in command]
+        has_shell_source = (
+            len(command_parts) >= 3
+            and Path(command_parts[0]).name in {"sh", "bash"}
+            and command_parts[1] in {"-c", "-lc"}
+        )
         rewritten = [command_parts[0]]
-        for part in command_parts[1:]:
+        for index, part in enumerate(command_parts[1:], start=1):
+            # Preserve the shell command-string operand as opaque source.
+            if has_shell_source and index == 2:
+                rewritten.append(part)
+                continue
             path_part = Path(part)
             if not path_part.is_absolute():
                 rewritten.append(part)
