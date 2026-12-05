@@ -2073,6 +2073,23 @@ class MCPServerStdio(_MCPServerWithClientSession):
 
         self._name = name or f"stdio: {self.params.command}"
 
+    async def _run_with_retries(self, func: Callable[[], Awaitable[T]]) -> T:
+        try:
+            return await super()._run_with_retries(func)
+        except (anyio.ClosedResourceError, anyio.BrokenResourceError) as error:
+            if sys.version_info >= (3, 11):
+                try:
+                    note = (
+                        "The connection to the MCP stdio server is closed or broken. "
+                        "The server process may have exited."
+                    )
+                    if note not in getattr(error, "__notes__", []):
+                        error.add_note(note)
+                except Exception:
+                    # Notes are best-effort diagnostics; preserve the original failure.
+                    pass
+            raise
+
     def create_streams(
         self,
     ) -> AbstractAsyncContextManager[MCPStreamTransport]:
