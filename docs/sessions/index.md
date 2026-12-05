@@ -8,30 +8,39 @@ Use sessions when you want the SDK to manage client-side memory for you. In the 
 
 ## Quick start
 
-```python
-from agents import Agent, Runner, SQLiteSession
+Pass the same session to each run. In this example, the agent uses the first answer to understand which city you mean in the second question.
 
-# Create agent
+```python
+from agents import (
+    Agent,
+    Runner,
+    SQLiteSession,
+)
+
 agent = Agent(
     name="Assistant",
     instructions="Reply very concisely.",
 )
+session_id = "conversation_123"
+session = SQLiteSession(session_id)
 
-# Create a session instance with a session ID
-session = SQLiteSession("conversation_123")
+city = Runner.run_sync(
+    agent,
+    "What city is the "
+    "Golden Gate Bridge in?",
+    session=session,
+)
+print(city.final_output)  # San Francisco
 
-# First turn
-result = await Runner.run(agent, "What city is the Golden Gate Bridge in?", session=session)
-print(result.final_output)  # "San Francisco"
-
-# Second turn - agent automatically remembers previous context
-result = await Runner.run(agent, "What state is it in?", session=session)
-print(result.final_output)  # "California"
-
-# Also works with synchronous runner
-result = Runner.run_sync(agent, "What's the population?", session=session)
-print(result.final_output)  # "Approximately 39 million"
+state = Runner.run_sync(
+    agent,
+    "What state is it in?",
+    session=session,
+)
+print(state.final_output)  # California
 ```
+
+In an async function, use `await Runner.run(...)` with the same arguments. See the [complete example](#complete-example).
 
 ## Resuming interrupted runs with the same session
 
