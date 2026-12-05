@@ -126,18 +126,15 @@ async with sandbox:
 
 Both runs pass the same SDK conversation session (`session=conversation_session`) and therefore share the same `session.session_id`. As a result, both runs append to one memory conversation file. This is different from the sandbox (`sandbox`), which identifies the live workspace and is not used as the memory conversation ID. Phase 1 sees the accumulated conversation when the sandbox session closes, so it can extract memory from the whole exchange instead of two isolated turns.
 
-If you want multiple `Runner.run(...)` calls to become one memory conversation, pass a stable identifier across those calls. When memory associates a run with a conversation, it resolves in this order:
+To group runs into one memory conversation, reuse the same ID across turns. The SDK checks the `conversation_id` you pass to `Runner.run(...)`, then `session.session_id`, then `RunConfig.group_id`. It trims surrounding whitespace and uses the first nonblank value as the rollout ID. If none is available, it generates a new ID for each run.
 
-1. `conversation_id`, when you pass one to `Runner.run(...)`
-2. `session.session_id`, when you pass an SDK `Session` such as `SQLiteSession`
-3. `RunConfig.group_id`, when neither of the above is present
-4. A generated per-run ID, when no stable identifier is present
+The SDK uses the rollout ID in the transcript filename, `<rollout-id>.jsonl`. The ID must be 1 to 128 ASCII characters, start with a letter or digit, and contain only letters, digits, `.`, `_`, and `-`. If the selected ID is invalid, the run can succeed, but the SDK logs a warning and skips saving the run for memory generation. For example, if you pass `SQLiteSession("team:42")` and `RunConfig(group_id="team-42")`, the SDK selects `team:42` and does not fall back to `team-42`.
+
+On case-insensitive storage, IDs such as `team-A` and `team-a` can mix transcripts in `sessions_dir` or overwrite extracted memories in `memories_dir`. For new sessions, you can assign each conversation a unique opaque ID, such as a lowercase UUID, and reuse it across turns. Changing an existing SQLite session ID selects a different history.
 
 ## Use different layouts to isolate memory for different agents
 
-Memory isolation is based on `MemoryLayoutConfig`, not on agent name. Agents with the same layout and the same memory conversation ID share one memory conversation and one consolidated memory. Agents with different layouts keep separate rollout files, raw memories, `MEMORY.md`, and `memory_summary.md`, even when they share the same sandbox workspace.
-
-Use separate layouts when multiple agents share one sandbox but should not share memory:
+Phase 2 combines lessons across conversations that share a layout, even when their transcripts are separate. To keep memory separate between groups of agents, use `MemoryLayoutConfig` to give each group its own physical directories for both `sessions_dir` and `memories_dir`. Set workspace permissions separately to control who can read or write those files.
 
 ```python
 from agents import SQLiteSession

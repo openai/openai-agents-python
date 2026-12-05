@@ -1114,6 +1114,38 @@ async def test_cloudflare_persist_and_hydrate_use_http_endpoints() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cloudflare_hydrate_resends_same_archive_after_transient_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The HTTP fake captures the bytes sent on each attempt while the SDK handles retries.
+    class _OnePassArchive(io.BytesIO):
+        def seekable(self) -> bool:
+            return False
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            raise io.UnsupportedOperation("one-pass archive")
+
+    archive = _valid_tar_bytes()
+    fake_http = _FakeHttp()
+    outcomes = [_FakeResponse(status=503), _FakeResponse(status=200)]
+
+    def post(url: str, **kwargs: Any) -> _FakeResponse:
+        fake_http._record("POST", url, **kwargs)
+        return outcomes.pop(0)
+
+    async def skip_retry_delay(delay: float) -> None:
+        pass
+
+    monkeypatch.setattr(fake_http, "post", post)
+    monkeypatch.setattr("agents.sandbox.util.retry.asyncio.sleep", skip_retry_delay)
+    with _OnePassArchive(archive) as source:
+        await _make_session(fake_http=fake_http).hydrate_workspace(source)
+        assert [call["data"] for call in fake_http.calls] == [archive, archive]
+        assert not source.closed
+        assert not fake_http.closed
+
+
+@pytest.mark.asyncio
 async def test_cloudflare_persist_retries_only_documented_503_status() -> None:
     fake_http = _FakeHttp(
         {

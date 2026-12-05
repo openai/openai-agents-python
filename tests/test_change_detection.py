@@ -315,11 +315,13 @@ def test_docs_workflow_requires_positive_detector_evidence(change_repo: tuple[Pa
         (ROOT / ".github/workflows/docs.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
     )
     assert workflow["on"] == {
+        "workflow_dispatch": "",
         "push": {
             "branches": ["main"],
             "paths": ["docs/**", "mkdocs.yml", "uv.lock", ".github/workflows/docs.yml"],
-        }
+        },
     }
+    assert workflow["jobs"]["build_docs"]["if"] == "github.ref == 'refs/heads/main'"
     steps = workflow["jobs"]["build_docs"]["steps"]
     detection = next(step for step in steps if step.get("id") == "docs-deploy")
     assert detection["env"] == {
@@ -337,15 +339,33 @@ def test_docs_workflow_requires_positive_detector_evidence(change_repo: tuple[Pa
     head = _commit(repo, "docs/index.md")
     bash_args = ["-euo", "pipefail", "-c", detection["run"]]
     assert _detect(
-        repo, "", "", "", extra_env={"BASE_SHA": base, "HEAD_SHA": head}, bash_args=bash_args
+        repo,
+        "",
+        "",
+        "",
+        extra_env={"GITHUB_EVENT_NAME": "push", "BASE_SHA": base, "HEAD_SHA": head},
+        bash_args=bash_args,
     )
     head = _commit(repo, "src/agents/run.py")
     assert not _detect(
-        repo, "", "", "", extra_env={"BASE_SHA": base, "HEAD_SHA": head}, bash_args=bash_args
+        repo,
+        "",
+        "",
+        "",
+        extra_env={"GITHUB_EVENT_NAME": "push", "BASE_SHA": base, "HEAD_SHA": head},
+        bash_args=bash_args,
     )
     head = _commit(repo, "uv.lock")
     assert _detect(
-        repo, "", "", "", extra_env={"BASE_SHA": base, "HEAD_SHA": head}, bash_args=bash_args
+        repo,
+        "",
+        "",
+        "",
+        extra_env={"GITHUB_EVENT_NAME": "push", "BASE_SHA": base, "HEAD_SHA": head},
+        bash_args=bash_args,
+    )
+    assert _detect(
+        repo, "", "", "", extra_env={"GITHUB_EVENT_NAME": "workflow_dispatch"}, bash_args=bash_args
     )
 
 
@@ -387,7 +407,10 @@ def test_docs_build_and_publish_have_separate_permissions() -> None:
     assert checkout["with"]["persist-credentials"] == "false"
     assert deploy["permissions"] == {"contents": "write"}
     assert deploy["needs"] == "build_docs"
-    assert deploy["if"] == "needs.build_docs.outputs.deploy == 'true'"
+    assert (
+        deploy["if"]
+        == "github.ref == 'refs/heads/main' && needs.build_docs.outputs.deploy == 'true'"
+    )
     assert build["outputs"]["deploy"] == "${{ steps.docs-deploy.outputs.run }}"
     upload = next(step for step in build["steps"] if step["name"] == "Upload site")
     download = next(step for step in deploy["steps"] if step["name"] == "Download site")
@@ -403,7 +426,8 @@ def test_docs_build_and_publish_have_separate_permissions() -> None:
 
 
 @pytest.mark.skipif(shutil.which("rsync") is None, reason="Publishing uses rsync on Ubuntu")
-def test_docs_publish_static_artifact_to_existing_branch(tmp_path: Path) -> None:
+@pytest.mark.parametrize("beta_path", ["beta", "beta/index.html"])
+def test_docs_publish_static_artifact_to_existing_branch(tmp_path: Path, beta_path: str) -> None:
     workflow = yaml.load(
         (ROOT / ".github/workflows/docs.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
     )
@@ -419,7 +443,7 @@ def test_docs_publish_static_artifact_to_existing_branch(tmp_path: Path) -> None
     _git(tmp_path, "clone", remote.as_posix(), published.as_posix())
     _git(published, "config", "user.name", "Docs test")
     _git(published, "config", "user.email", "docs@example.invalid")
-    initial = _commit(published, "old.html")
+    initial = _commit(published, "old.html", beta_path)
     _git(published, "push", "origin", "HEAD:gh-pages")
     site = tmp_path / "site"
     site.mkdir()
@@ -429,10 +453,21 @@ def test_docs_publish_static_artifact_to_existing_branch(tmp_path: Path) -> None
     # Build output is data and must never replace the publisher's Git configuration.
     (site / ".git").mkdir()
     (site / ".git" / "config").write_text("artifact metadata", encoding="utf-8")
+    # An incoming beta entry must not replace the existing file or directory.
+    if beta_path == "beta":
+        (site / "beta").mkdir()
+        (site / "beta" / "index.html").write_text("incoming beta", encoding="utf-8")
+    else:
+        (site / "beta").write_text("incoming beta", encoding="utf-8")
     config = (published / ".git" / "config").read_bytes()
     env = _environment()
     env["GITHUB_SHA"] = "2" * 40
-    for _ in range(2):
+    for attempt in range(2):
+        if attempt:
+            if (site / "beta").is_dir():
+                shutil.rmtree(site / "beta")
+            else:
+                (site / "beta").unlink()
         subprocess.run(
             ["bash", "-euo", "pipefail", "-c", publish["run"]],
             cwd=tmp_path,
@@ -445,13 +480,29 @@ def test_docs_publish_static_artifact_to_existing_branch(tmp_path: Path) -> None
     assert _git(remote, "rev-list", "--count", f"{initial}..gh-pages") == "1"
     assert _git(remote, "show", "gh-pages:index.html") == "<h1>Updated documentation</h1>"
     assert _git(remote, "show", "gh-pages:.well-known/example.txt") == "static metadata"
+    assert _git(remote, "show", f"gh-pages:{beta_path}") == "Changed content."
     assert (
-        _git(remote, "ls-tree", "--name-only", "gh-pages") == ".nojekyll\n.well-known\nindex.html"
+        _git(remote, "ls-tree", "--name-only", "gh-pages")
+        == ".nojekyll\n.well-known\nbeta\nindex.html"
     )
     # The publisher updates only its author fields; the remote remains the local fixture.
     assert b"artifact metadata" not in (published / ".git" / "config").read_bytes()
     assert remote.as_posix().encode() in config
     assert _git(published, "remote", "get-url", "origin") == remote.as_posix()
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="Checking the manual target requires make")
+def test_manual_docs_deploy_dispatches_main_workflow() -> None:
+    result = subprocess.run(
+        ["make", "--no-print-directory", "-n", "deploy-docs"],
+        cwd=ROOT,
+        env=_environment(),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.stdout.strip() == "gh workflow run docs.yml --ref main"
 
 
 def test_packaged_contract_jobs_skip_before_requesting_runners() -> None:

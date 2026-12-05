@@ -90,6 +90,15 @@ class StreamedAudioResult:
     def _set_task(self, task: asyncio.Task[Any]):
         self.text_generation_task = task
 
+        def release_reader(producer: asyncio.Task[Any]) -> None:
+            # Cancellation before the first step skips the producer's _cancel() call.
+            if producer.cancelled() and not self._terminal_event_enqueued:
+                self._completed_session = True
+                self._queue.put_nowait(VoiceStreamEventLifecycle(event="session_ended"))
+                self._terminal_event_enqueued = True
+
+        task.add_done_callback(release_reader)
+
     async def _add_error(self, error: Exception):
         await self._queue.put(VoiceStreamEventError(error))
 
@@ -271,6 +280,9 @@ class StreamedAudioResult:
         if self._dispatcher_task is None:
             self._dispatcher_task = asyncio.create_task(self._dispatch_audio())
         await asyncio.gather(*self._tasks)
+        # Release completed tasks and their captured contexts. Keep one so a later
+        # silent turn still awaits a nonempty gather (a cancellation point on Python 3.10/3.11).
+        del self._tasks[1:]
 
     def _finish_turn(self):
         if self._tracing_span is not None:

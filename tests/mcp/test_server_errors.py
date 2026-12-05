@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from anyio import BrokenResourceError, ClosedResourceError
 from mcp.types import Prompt
 
 from agents import Agent, _debug
@@ -15,13 +16,14 @@ from agents.exceptions import UserError
 from agents.mcp._compat import MCP_V2
 from agents.mcp.server import (
     MCPServerSse,
+    MCPServerStdio,
     MCPServerStreamableHttp,
     _client_session_read_timeout,
     _MCPServerWithClientSession,
 )
 from agents.run_context import RunContextWrapper
 
-from .model_compat import ListPromptsResult, ListToolsResult, Tool as MCPTool
+from .model_compat import ListPromptsResult, ListToolsResult, Tool as MCPTool, create_mcp_error
 
 # Handle Python version compatibility for ExceptionGroups
 if sys.version_info < (3, 11):
@@ -31,9 +33,9 @@ else:
 
 
 _CREDENTIALED_URL = (
-    "https://user:s3cr3t_pw@mcp.example.com/sse?api_key=SECRET_QS_KEY#SECRET_FRAGMENT"
+    "https://MCP_FAKE_USERNAME:s3cr3t_pw@mcp.example.com/sse?api_key=SECRET_QS_KEY#SECRET_FRAGMENT"
 )
-_URL_SECRETS = ("user", "s3cr3t_pw", "SECRET_QS_KEY", "SECRET_FRAGMENT")
+_URL_SECRETS = ("MCP_FAKE_USERNAME", "s3cr3t_pw", "SECRET_QS_KEY", "SECRET_FRAGMENT")
 _SAFE_URL = "https://mcp.example.com/sse"
 _PROMPT_RESOURCE_OPERATIONS = [
     ("list_prompts", (), "list prompts"),
@@ -1635,3 +1637,95 @@ async def test_cleanup_propagates_cancellation_and_clears_session_state():
 
     assert server.session is None
     assert server._get_session_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "error_type"),
+    [
+        ("list_tools", ClosedResourceError),
+        ("call_tool", BrokenResourceError),
+    ],
+)
+async def test_stdio_disconnect_note_preserves_exception_after_retries(
+    operation: str, error_type: type[Exception]
+) -> None:
+    server = MCPServerStdio(
+        params={"command": _CREDENTIALED_URL, "args": ["private-arg"]},
+        name="private-friendly-name",
+        max_retry_attempts=1,
+        retry_backoff_seconds_base=0,
+    )
+    error = error_type("original message")
+    cause = ValueError("original cause")
+    error.__cause__ = cause
+
+    if sys.version_info >= (3, 11):
+        error.add_note("Existing caller note.")
+
+    async def disconnect(*args, **kwargs):
+        assert getattr(error, "__notes__", []) == prior_notes
+        raise error
+
+    # An injected session makes exception identity and annotation timing observable across retries.
+    request = AsyncMock(side_effect=disconnect)
+    server.session = MagicMock(**{operation: request})
+    for _ in range(2):
+        prior_notes = list(getattr(error, "__notes__", []))
+        with pytest.raises(error_type) as caught:
+            if operation == "list_tools":
+                await server.list_tools()
+            else:
+                await server.call_tool("echo", {"private-input": 1}, {"private-meta": 1})
+        assert caught.value is error
+        if sys.version_info >= (3, 11):
+            expected_note = (
+                "The connection to the MCP stdio server is closed or broken. "
+                "The server process may have exited."
+            )
+            assert error.__notes__ == ["Existing caller note.", expected_note]
+            rendered = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+            assert rendered.count(expected_note) == 1
+            assert "private-friendly-name" not in rendered
+        else:
+            assert not getattr(error, "__notes__", [])
+    assert str(error) == "original message"
+    assert error.args == ("original message",)
+    assert error.__cause__ is cause
+    assert error.__context__ is None
+    assert request.await_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_notes", [False, True])
+async def test_stdio_disconnect_preserves_error_when_note_fails(invalid_notes: bool) -> None:
+    server = MCPServerStdio(params={"command": "unused"})
+    error = ClosedResourceError("original message")
+    if invalid_notes:
+        error.__notes__ = None
+    server.session = MagicMock(call_tool=AsyncMock(side_effect=error))
+    with patch.object(error, "add_note", side_effect=TypeError("cannot add a note"), create=True):
+        with pytest.raises(ClosedResourceError) as caught:
+            await server.call_tool("echo", {})
+    assert caught.value is error
+    assert str(error) == "original message"
+    assert error.args == ("original message",)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert not getattr(error, "__notes__", [])
+
+
+@pytest.mark.asyncio
+async def test_stdio_mcp_error_preserves_existing_behavior() -> None:
+    server = MCPServerStdio(
+        params={"command": "unused"}, max_retry_attempts=1, retry_backoff_seconds_base=0
+    )
+    error = create_mcp_error(-32000, "Connection closed")
+    request = AsyncMock(side_effect=error)
+    server.session = MagicMock(call_tool=request)
+    with pytest.raises(type(error)) as caught:
+        await server.call_tool("echo", {})
+    assert caught.value is error
+    assert "Connection closed" in str(error)
+    assert request.await_count == 2
+    assert not getattr(error, "__notes__", [])

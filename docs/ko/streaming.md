@@ -72,6 +72,36 @@ if result.interruptions:
 -   스트리밍 실행이 도구 승인을 위해 중지된 경우 이를 새 턴으로 취급하지 마세요. 스트림을 끝까지 소진하고 `result.interruptions`를 확인한 다음 `result.to_state()`에서 재개하세요.
 -   가져온 세션 기록과 새 사용자 입력이 다음 모델 호출 전에 병합되는 방식을 사용자 지정하려면 [`RunConfig.session_input_callback`][agents.run.RunConfig.session_input_callback]을 사용하세요. 여기에서 새 턴 항목을 다시 작성하면 다시 작성된 버전이 해당 턴에 영속화됩니다.
 
+### 이벤트 소비자가 일찍 종료될 때 실행 중지 {#stop-when-your-event-consumer-exits-early}
+
+백그라운드 실행과 이벤트 소비자의 수명 주기는 서로 다릅니다. 애플리케이션이 이벤트를 순회하는 `async for` 루프를 중간에 빠져나오거나, 이벤트 처리 중 예외가 발생하거나, 이벤트를 처리하는 중에 소비자가 취소되더라도 백그라운드 실행은 계속 모델과 도구를 호출할 수 있습니다. 이벤트 이터레이터에서 `aclose()`만 호출하면 실행이 끝날 때까지 기다리며, 취소를 요청하지는 않습니다. 반면 소비자가 다음 이벤트를 기다리는 도중에 취소되면 실행 취소도 요청됩니다. 원치 않는 작업을 중지할 때는 소비자가 어느 시점에 취소되는지에 의존하지 마세요.
+
+하나의 소비자가 실행을 전담한다면 중간에 종료할 때 명시적으로 실행을 취소하고 정리가 끝날 때까지 기다리세요. 다음 예제에서 `agent`는 사용 중인 에이전트이고 `forward(event)`는 애플리케이션의 비동기 이벤트 핸들러입니다.
+
+```python
+from agents import Runner
+
+result = Runner.run_streamed(agent, input="Please tell me 5 jokes.")
+events = result.stream_events()
+exhausted = False
+try:
+    async for event in events:
+        await forward(event)
+    else:
+        exhausted = True
+finally:
+    if not exhausted:
+        result.cancel()
+        await events.aclose()
+        # Use a fresh iterator in case cancellation already closed the original.
+        async for _event in result.stream_events():
+            pass
+```
+
+스트림을 정상적으로 끝까지 소비하면 결과는 그대로 유지됩니다. 도중에 `break`로 루프를 빠져나오거나, 핸들러에서 예외가 발생하거나, 소비자가 취소되면 정리 블록이 실행됩니다. `cancel()`은 취소를 요청하며, 정리용 스트림을 소비하면 SDK의 스트림 정리 코드가 실행됩니다. `result.is_complete` 값이나 정리용 스트림의 종료만으로는 도구 내부의 모든 비동기 정리 작업이 끝났다고 보장할 수 없습니다. 애플리케이션이 이러한 작업의 완료에 의존한다면 도구의 정리 작업을 별도로 추적하고 완료될 때까지 기다려야 합니다.
+
+이 예제는 소비자가 하나뿐이고 비동기 도구가 취소 요청에 협조하는 경우를 가정합니다. 정리 도중에 다시 취소되면 정리 블록이 중단될 수 있으며, 정리 중 발생한 오류가 원래 예외를 대체할 수 있습니다. 이런 경우까지 처리해야 하는 애플리케이션은 정리 태스크를 별도로 감독하고 명시적인 오류 처리 정책을 마련해야 합니다. 취소하더라도 도구가 이미 일으킨 효과를 되돌릴 수는 없습니다.
+
 ## 실행 항목 이벤트와 에이전트 이벤트 {#run-item-events-and-agent-events}
 
 [`RunItemStreamEvent`][agents.stream_events.RunItemStreamEvent]는 상위 수준 이벤트입니다. 항목이 완전히 생성되면 이를 알려줍니다. 따라서 각 토큰이 아니라 "메시지 생성됨", "도구 실행됨" 등의 수준에서 진행 상황 업데이트를 전달할 수 있습니다. 마찬가지로 [`AgentUpdatedStreamEvent`][agents.stream_events.AgentUpdatedStreamEvent]는 현재 에이전트가 변경될 때 업데이트를 제공합니다(예: 핸드오프의 결과로 변경되는 경우).

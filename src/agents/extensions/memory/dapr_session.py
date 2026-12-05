@@ -309,7 +309,10 @@ class DaprSession(SessionABC):
         Returns:
             List of input items representing the conversation history
         """
+        history_window = self._take_history_window()
         session_limit = resolve_session_limit(limit, self.session_settings)
+        if history_window is not None:
+            history_window.limit = session_limit
 
         async with self._lock:
             self._check_not_closed()
@@ -338,6 +341,8 @@ class DaprSession(SessionABC):
                             item = msg
                     except (json.JSONDecodeError, TypeError):
                         continue
+                    if item is None:
+                        continue
                     latest_first.append(item)
                     if len(latest_first) == session_limit:
                         break
@@ -350,10 +355,13 @@ class DaprSession(SessionABC):
                         item = await self._deserialize_item(msg)
                     else:
                         item = msg
-                    items.append(item)
+                    if item is not None:
+                        items.append(item)
                 except (json.JSONDecodeError, TypeError):
                     continue
             return items
+
+    _windowed_get_items = get_items
 
     async def add_items(self, items: list[TResponseInputItem]) -> None:
         """Add new items to the conversation history.

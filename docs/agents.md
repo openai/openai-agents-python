@@ -58,7 +58,7 @@ def get_weather(city: str) -> str:
 agent = Agent(
     name="Haiku agent",
     instructions="Always respond in haiku form",
-    model="gpt-5-nano",
+    model="gpt-6.2-sol",
     tools=[get_weather],
 )
 ```
@@ -316,7 +316,7 @@ By using the `clone()` method on an agent, you can duplicate an Agent, and optio
 pirate_agent = Agent(
     name="Pirate",
     instructions="Write like a pirate",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
 )
 
 robot_agent = pirate_agent.clone(

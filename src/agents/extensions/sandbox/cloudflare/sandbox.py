@@ -1485,11 +1485,6 @@ class CloudflareSandboxSession(BaseSandboxSession):
         except Exception as e:
             raise WorkspaceArchiveReadError(path=root, cause=e) from e
 
-    @retry_async(
-        retry_if=lambda exc, self, data: (
-            isinstance(exc, aiohttp.ClientError) or _is_transient_workspace_error(exc)
-        )
-    )
     async def _hydrate_workspace_via_http(self, data: io.IOBase) -> None:
         root = self._workspace_root_path()
         raw = data.read()
@@ -1498,9 +1493,10 @@ class CloudflareSandboxSession(BaseSandboxSession):
         if not isinstance(raw, bytes | bytearray):
             raise WorkspaceArchiveWriteError(path=root, context={"reason": "non_bytes_payload"})
 
+        payload = bytes(raw)
         try:
             validate_tar_bytes(
-                bytes(raw),
+                payload,
                 allow_external_symlink_targets=False,
             )
         except UnsafeTarMemberError as e:
@@ -1514,12 +1510,22 @@ class CloudflareSandboxSession(BaseSandboxSession):
                 cause=e,
             ) from e
 
+        # Each upload attempt sends the same validated bytes, even for one-pass input streams.
+        await self._post_workspace_archive(payload)
+
+    @retry_async(
+        retry_if=lambda exc, self, payload: (
+            isinstance(exc, aiohttp.ClientError) or _is_transient_workspace_error(exc)
+        )
+    )
+    async def _post_workspace_archive(self, payload: bytes) -> None:
+        root = self._workspace_root_path()
         http = self._session()
         url = self._url("hydrate")
         try:
             async with http.post(
                 url,
-                data=bytes(raw),
+                data=payload,
                 headers={"Content-Type": "application/octet-stream"},
                 timeout=self._request_timeout(),
             ) as resp:

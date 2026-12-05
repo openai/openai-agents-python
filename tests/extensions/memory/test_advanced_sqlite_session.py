@@ -282,6 +282,97 @@ async def test_advanced_session_basic_functionality(agent: Agent):
     session.close()
 
 
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+@pytest.mark.parametrize(
+    "layout", ["fresh", "analyzed-upgrade", "conflicting-index", "partial-statistics"]
+)
+async def test_single_append_does_not_scan_branch_history(tmp_path: Path, layout: str) -> None:
+    db_path = ":memory:" if layout == "fresh" else tmp_path / "analyzed.db"
+    message: TResponseInputItem = {"role": "user", "content": "hello"}
+    history_size = 4096
+    steps = 0
+
+    def count_step() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    class CountingSession(AdvancedSQLiteSession):
+        @staticmethod
+        def _configure_connection(conn: sqlite3.Connection) -> None:
+            # File sessions open the append connection in the worker thread.
+            AdvancedSQLiteSession._configure_connection(conn)
+            conn.set_progress_handler(count_step, 1)
+
+    session = CountingSession(session_id="long_branch", db_path=db_path, create_tables=True)
+    try:
+        await session.add_items([message] * history_size)
+        if layout != "fresh":
+            session.close()
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                if layout == "partial-statistics":
+                    conn.execute("ANALYZE idx_structure_branch_turn")
+                else:
+                    # Recreate the previous index layout with statistics from before the upgrade.
+                    conn.execute("DROP INDEX IF EXISTS idx_structure_branch_turn")
+                    conn.execute("ANALYZE")
+                if layout == "conflicting-index":
+                    conn.execute(
+                        "CREATE INDEX idx_structure_branch_turn "
+                        "ON message_structure(branch_id, user_turn_number)"
+                    )
+            session = CountingSession(session_id="long_branch", db_path=db_path, create_tables=True)
+            if layout == "conflicting-index":
+                session.close()
+                session = CountingSession(
+                    session_id="long_branch", db_path=db_path, create_tables=True
+                )
+                with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                    assert [
+                        row[2]
+                        for row in conn.execute("PRAGMA index_info(idx_structure_branch_turn)")
+                    ] == ["branch_id", "user_turn_number"]
+                    assert conn.execute(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
+                        "AND name GLOB 'idx_structure_branch_turn*'"
+                    ).fetchone() == (2,)
+
+        steps = 0
+        await session.add_items([{"role": "user", "content": "latest"}])
+        # A full branch scan must execute at least one VM instruction per existing row.
+        assert 0 < steps < history_size
+        assert await session.get_items(limit=1) == [{"role": "user", "content": "latest"}]
+        if layout == "analyzed-upgrade":
+            # The quick start records usage after every run, using a separate turn lookup.
+            result = create_mock_run_result(Usage(requests=1))
+            steps = 0
+            await session.store_run_usage(result)
+            assert 0 < steps < history_size
+            usage = await session.get_turn_usage(user_turn_number=history_size + 1)
+            assert isinstance(usage, dict) and usage["requests"] == 1
+    finally:
+        session.close()
+
+
+async def test_branch_turn_index_preserves_case_equivalent_custom_table(tmp_path: Path) -> None:
+    db_path = tmp_path / "custom.db"
+    history: list[TResponseInputItem] = []
+    for text in ("first", "second"):
+        session = AdvancedSQLiteSession(
+            session_id="custom",
+            db_path=db_path,
+            sessions_table="IDX_STRUCTURE_BRANCH_TURN",
+            create_tables=True,
+        )
+        try:
+            message: TResponseInputItem = {"role": "user", "content": text}
+            history.append(message)
+            await session.add_items([message])
+            assert await session.get_items() == history
+        finally:
+            session.close()
+
+
 @pytest.mark.parametrize("redacted", [True, False])
 async def test_create_branch_logging_respects_model_data_policy(monkeypatch, redacted: bool):
     monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", redacted)
@@ -1483,6 +1574,76 @@ async def test_branch_ids_remain_reserved_after_delete_and_clear():
         session.close()
 
 
+@pytest.mark.parametrize("turn", [1, 2])
+async def test_empty_branch_remains_available_until_deleted(tmp_path: Path, turn: int):
+    db = tmp_path / "branches.db"
+    session = AdvancedSQLiteSession(session_id="session", db_path=db, create_tables=True)
+    items = _branch_collision_items()
+    try:
+        await session.add_items(items)
+        branch = await session.create_branch_from_turn(turn, "alternative")
+        if turn == 2:
+            while await session.pop_item() is not None:
+                pass
+        branches = {row["branch_id"]: row for row in await session.list_branches()}
+        assert branches[branch]["is_current"]
+        assert branches[branch]["message_count"] == branches[branch]["user_turns"] == 0
+        assert branches[branch]["created_at"]
+        await session.switch_to_branch(branch)
+        assert await session.get_items() == []
+    finally:
+        session.close()
+
+    reopened = AdvancedSQLiteSession(session_id="session", db_path=db)
+    try:
+        await reopened.switch_to_branch(branch)
+        assert await reopened.get_items() == []
+        await reopened.delete_branch(branch, force=True)
+        assert await reopened.get_items() == items
+        assert [row["branch_id"] for row in await reopened.list_branches()] == ["main"]
+        with pytest.raises(ValueError, match="does not exist"):
+            await reopened.switch_to_branch(branch)
+        with pytest.raises(ValueError, match="already been used"):
+            await reopened.create_branch_from_turn(1, branch)
+    finally:
+        reopened.close()
+
+
+async def test_legacy_reservations_only_restore_branches_with_history(tmp_path: Path):
+    db = tmp_path / "legacy-branches.db"
+    session = AdvancedSQLiteSession(session_id="session", db_path=db, create_tables=True)
+    try:
+        await session.add_items(_branch_collision_items())
+        await session.create_branch_from_turn(2, "live")
+    finally:
+        session.close()
+    with sqlite3.connect(db) as conn:
+        conn.execute("DROP TABLE branch_reservations")
+        conn.execute(
+            "CREATE TABLE branch_reservations (session_id TEXT, branch_id TEXT, "
+            "PRIMARY KEY (session_id, branch_id))"
+        )
+        conn.executemany(
+            "INSERT INTO branch_reservations VALUES ('session', ?)",
+            [("main",), ("live",), ("deleted",)],
+        )
+
+    reopened = AdvancedSQLiteSession(session_id="session", db_path=db)
+    try:
+        await reopened.switch_to_branch("live")
+        while await reopened.pop_item() is not None:
+            pass
+        assert {row["branch_id"] for row in await reopened.list_branches()} == {"main", "live"}
+        await reopened.clear_session()
+        assert await reopened.list_branches() == []
+        await reopened.add_items(_branch_collision_items())
+        for used in ("live", "deleted"):
+            with pytest.raises(ValueError, match="already been used"):
+                await reopened.create_branch_from_turn(1, used)
+    finally:
+        reopened.close()
+
+
 async def test_branch_reservations_migrate_existing_populated_branches(tmp_path: Path):
     """Existing databases must backfill branch reservations before allocating IDs."""
     db_path = tmp_path / "branch_reservation_migration.db"
@@ -2153,6 +2314,67 @@ async def test_create_branch_from_content():
     session.close()
 
 
+@pytest.mark.parametrize("change", ["switch", "replace"])
+async def test_content_branch_cannot_copy_unmatched_history(monkeypatch, change):
+    session = AdvancedSQLiteSession(session_id="branch-switch", create_tables=True)
+    try:
+
+        async def add(*texts):
+            await session.add_items([{"role": "user", "content": text} for text in texts])
+
+        await add("main prefix", "unique main phrase")
+        await session.create_branch_from_turn(1, "other")
+        await add("other prefix", "unrelated turn")
+        await session.switch_to_branch("main")
+
+        ready, resume = asyncio.Event(), asyncio.Event()
+        copy_branch = session._copy_messages_to_new_branch
+
+        async def paused_copy(*args):
+            ready.set()
+            await resume.wait()
+            return await copy_branch(*args)
+
+        monkeypatch.setattr(session, "_copy_messages_to_new_branch", paused_copy)
+        task = asyncio.create_task(session.create_branch_from_content("unique main phrase", "copy"))
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=10)
+            if change == "switch":
+                await session.switch_to_branch("other")
+            else:
+                # A branch ID alone cannot detect history replaced at the same turn.
+                await session.pop_item()
+                await add("unrelated turn")
+            resume.set()
+            with pytest.raises(ValueError, match="No user turns found"):
+                await task
+        finally:
+            resume.set()
+            await asyncio.gather(task, return_exceptions=True)
+        assert "copy" not in {row["branch_id"] for row in await session.list_branches()}
+
+        # The failed attempt must leave the name available for a retry.
+        await session.switch_to_branch("main")
+        if change == "replace":
+            await session.pop_item()
+            await add("unique main phrase")
+        assert await session.create_branch_from_content("unique main phrase", "copy") == "copy"
+        assert await session.get_items() == [{"role": "user", "content": "main prefix"}]
+    finally:
+        session.close()
+
+
+async def test_invalid_content_does_not_reserve_branch():
+    session = AdvancedSQLiteSession(session_id="invalid-search", create_tables=True)
+    try:
+        await session.add_items([{"role": "user", "content": "first"}])
+        with pytest.raises(TypeError):
+            await session.create_branch_from_content(1, "copy")  # type: ignore[arg-type]
+        assert await session.create_branch_from_content("first", "copy") == "copy"
+    finally:
+        session.close()
+
+
 async def test_branch_specific_operations():
     """Test operations that work with specific branches."""
     session_id = "branch_specific_test"
@@ -2341,7 +2563,12 @@ async def test_failed_force_delete_keeps_current_branch():
         branch_id = await session.create_branch_from_turn(1, "alternative_path")
         assert session._current_branch_id == branch_id
 
-        with pytest.raises(ValueError, match="Branch 'alternative_path' does not exist"):
+        with (
+            patch.object(
+                session, "_cleanup_orphaned_messages_sync", side_effect=RuntimeError("failed")
+            ),
+            pytest.raises(RuntimeError, match="failed"),
+        ):
             await session.delete_branch(branch_id, force=True)
 
         assert session._current_branch_id == branch_id
@@ -3008,6 +3235,44 @@ async def test_session_settings_constructor(use_dictionary: bool):
     session.close()
 
 
+async def test_get_items_reads_only_the_requested_branch_tail(tmp_path: Path):
+    """Reading a short tail should not scan or sort the entire session history."""
+    steps = 0
+
+    def count_step() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    class CountingSession(AdvancedSQLiteSession):
+        @staticmethod
+        def _configure_connection(conn: sqlite3.Connection) -> None:
+            AdvancedSQLiteSession._configure_connection(conn)
+            # File sessions open the read connection in the worker thread.
+            conn.set_progress_handler(count_step, 1)
+
+    db_path = tmp_path / "branch_tail.db"
+    items: list[TResponseInputItem] = [{"role": "user", "content": str(i)} for i in range(1024)]
+    session = CountingSession(session_id="first", db_path=db_path, create_tables=True)
+    try:
+        await session.add_items(items)
+        await session.create_branch_from_turn(len(items), "copy")
+        tail: TResponseInputItem = {"role": "user", "content": "on copy"}
+        await session.add_items([tail])
+        with contextlib.closing(
+            AdvancedSQLiteSession(session_id="second", db_path=db_path, create_tables=True)
+        ) as other:
+            await other.add_items([{"role": "user", "content": "another session"}])
+
+        steps = 0
+        assert await session.get_items(limit=20) == items[-20:-1] + [tail]
+        # Visiting even one instruction per history row would exceed this bound.
+        assert 0 < steps < len(items)
+        assert await session.get_items(limit=20, branch_id="main") == items[-20:]
+    finally:
+        session.close()
+
+
 async def test_get_items_uses_session_settings_limit():
     """Test that get_items uses session_settings.limit as default."""
     from agents.memory import SessionSettings
@@ -3060,7 +3325,8 @@ async def test_get_items_explicit_limit_overrides_session_settings():
     session.close()
 
 
-async def test_get_items_limit_skips_corrupt_newest_rows():
+@pytest.mark.parametrize("message_data", ["not valid json {{{", "null"], ids=["malformed", "null"])
+async def test_get_items_limit_skips_corrupt_newest_rows(message_data):
     """limit counts valid items, expanding past corrupt newest rows."""
     session = AdvancedSQLiteSession(session_id="limit_corrupt_test", create_tables=True)
 
@@ -3076,7 +3342,7 @@ async def test_get_items_limit_skips_corrupt_newest_rows():
     conn = session._get_connection()
     cursor = conn.execute(
         f"INSERT INTO {session.messages_table} (session_id, message_data) VALUES (?, ?)",
-        (session.session_id, "not valid json {{{"),
+        (session.session_id, message_data),
     )
     next_sequence = conn.execute(
         "SELECT COALESCE(MAX(sequence_number), 0) + 1 FROM message_structure "
@@ -3092,13 +3358,17 @@ async def test_get_items_limit_skips_corrupt_newest_rows():
     conn.commit()
 
     limited = await session.get_items(limit=2)
-    assert [item.get("content") for item in limited] == ["valid 1", "valid 2"]
-
+    history = await session.get_items()
     # The explicit-branch call resolves to the same rows.
     limited_explicit = await session.get_items(limit=2, branch_id="main")
-    assert [item.get("content") for item in limited_explicit] == ["valid 1", "valid 2"]
-
     session.close()
+
+    assert limited == [
+        {"role": "assistant", "content": "valid 1"},
+        {"role": "user", "content": "valid 2"},
+    ]
+    assert history == [{"role": "user", "content": "valid 0"}, *limited]
+    assert limited_explicit == limited
 
 
 async def test_get_items_limit_returns_fewer_when_history_exhausted():
@@ -3475,6 +3745,123 @@ async def test_pop_item_deletes_shared_copied_message_only_when_unreferenced():
         assert leftover == 0
     finally:
         session.close()
+
+
+async def test_pop_item_cleans_up_only_the_claimed_message():
+    """Popping leaves unrelated legacy orphans for a full cleanup when a branch is deleted."""
+    session = AdvancedSQLiteSession(
+        session_id="pop_cleanup_scope", messages_table="custom_messages", create_tables=True
+    )
+    try:
+        first: TResponseInputItem = {"role": "user", "content": "first"}
+        last: TResponseInputItem = {"role": "user", "content": "last"}
+        orphan: TResponseInputItem = {"role": "user", "content": "unrelated"}
+        await session.add_items([first, last])
+        await session.create_branch_from_turn(2, "copy")
+        await session.switch_to_branch("main")
+
+        # Simulate a legacy message written without structure metadata.
+        with session._locked_connection() as conn:
+            session._insert_items(conn, [orphan])
+            conn.commit()
+
+        assert await session.pop_item() == last
+        with session._locked_connection() as conn:
+            rows = conn.execute("SELECT message_data FROM custom_messages ORDER BY id").fetchall()
+        assert [json.loads(row[0]) for row in rows] == [first, orphan]
+
+        await session.delete_branch("copy")
+        assert _count_rows(session, session.messages_table) == 1
+        assert await session.get_items() == [first]
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize(
+    ("sessions_table", "messages_table"),
+    [("IDX_STRUCTURE_MESSAGE", "messages"), ("sessions", "IDX_STRUCTURE_MESSAGE")],
+)
+async def test_pop_item_index_preserves_custom_table_names(
+    tmp_path: Path, sessions_table: str, messages_table: str
+):
+    """Installing the lookup index must leave an existing custom table usable on reopen."""
+    db_path = tmp_path / "custom.db"
+    item: TResponseInputItem = {"role": "user", "content": "retained"}
+    session = AdvancedSQLiteSession(
+        session_id="custom",
+        db_path=db_path,
+        create_tables=True,
+        sessions_table=sessions_table,
+        messages_table=messages_table,
+    )
+    try:
+        await session.add_items([item])
+    finally:
+        session.close()
+
+    reopened = AdvancedSQLiteSession(
+        session_id="custom",
+        db_path=db_path,
+        create_tables=True,
+        sessions_table=sessions_table,
+        messages_table=messages_table,
+    )
+    try:
+        assert await reopened.pop_item() == item
+        assert await reopened.get_items() == []
+    finally:
+        reopened.close()
+
+
+async def test_pop_item_on_legacy_schema_without_message_index(tmp_path: Path):
+    """Older databases support popping before and after opting into index creation."""
+    db_path = tmp_path / "legacy_schema.db"
+    first: TResponseInputItem = {"role": "user", "content": "first"}
+    last: TResponseInputItem = {"role": "assistant", "content": "last"}
+    setup = AdvancedSQLiteSession(session_id="legacy", db_path=db_path, create_tables=True)
+    try:
+        await setup.add_items([first, last])
+        with setup._locked_connection() as conn:
+            conn.execute("DROP INDEX IF EXISTS idx_structure_message")
+            conn.commit()
+    finally:
+        setup.close()
+
+    legacy = AdvancedSQLiteSession(session_id="legacy", db_path=db_path, create_tables=False)
+    try:
+        assert await legacy.pop_item() == last
+        assert await legacy.get_items() == [first]
+        # This existing index covers the explicit lookup but not the foreign-key check.
+        with legacy._locked_connection() as conn:
+            conn.execute(
+                "CREATE INDEX idx_structure_message ON message_structure(session_id, message_id)"
+            )
+            conn.commit()
+    finally:
+        legacy.close()
+
+    class ForeignKeySession(AdvancedSQLiteSession):
+        @staticmethod
+        def _configure_connection(conn: sqlite3.Connection) -> None:
+            AdvancedSQLiteSession._configure_connection(conn)
+            conn.execute("PRAGMA foreign_keys = ON")
+
+    for expected in (first, None):
+        upgraded = ForeignKeySession(session_id="legacy", db_path=db_path, create_tables=True)
+        try:
+            with upgraded._locked_connection() as conn:
+                indexes = conn.execute(
+                    """
+                    SELECT name FROM sqlite_master
+                    WHERE type = 'index' AND name GLOB 'idx_structure_message*'
+                    """
+                ).fetchall()
+                info = "SELECT name FROM pragma_index_info(?) ORDER BY seqno"
+                columns = [tuple(row[0] for row in conn.execute(info, index)) for index in indexes]
+            assert sorted(columns) == [("message_id", "session_id"), ("session_id", "message_id")]
+            assert await upgraded.pop_item() == expected
+        finally:
+            upgraded.close()
 
 
 @contextlib.contextmanager
@@ -5264,3 +5651,214 @@ async def test_concurrent_structure_table_claims_leave_one_coherent_owner(tmp_pa
             if process.is_alive():
                 process.terminate()
             process.join(timeout=5)
+
+
+def _released_writer_fill_branch(db: Path, session_id: str, branch_id: str) -> None:
+    """Replay the released writer's reservation and populated-prefix INSERT shapes."""
+    # A separate raw-release subprocess replay verifies these persisted writer shapes.
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO branch_reservations (session_id, branch_id) VALUES (?, ?)",
+            (session_id, branch_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO message_structure
+                (session_id, message_id, branch_id, message_type, sequence_number,
+                 user_turn_number, branch_turn_number, tool_name)
+            SELECT session_id, message_id, ?, message_type, sequence_number + 100,
+                   user_turn_number, branch_turn_number, tool_name
+            FROM message_structure
+            WHERE session_id = ? AND branch_id = 'main' AND branch_turn_number < 2
+            """,
+            (branch_id, session_id),
+        )
+        conn.commit()
+
+
+def _released_writer_delete_branch(db: Path, session_id: str, branch_id: str) -> None:
+    """Replay released deletion without knowledge of new internal branch metadata."""
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "DELETE FROM turn_usage WHERE session_id = ? AND branch_id = ?",
+            (session_id, branch_id),
+        )
+        conn.execute(
+            "DELETE FROM message_structure WHERE session_id = ? AND branch_id = ?",
+            (session_id, branch_id),
+        )
+        conn.commit()
+
+
+async def test_released_writer_populated_branch_after_upgrade_remains_visible(tmp_path: Path):
+    db = tmp_path / "legacy-populated.db"
+    session = AdvancedSQLiteSession(session_id="upgrade", db_path=db, create_tables=True)
+    items = _branch_collision_items()
+    try:
+        await session.add_items(items)
+        _released_writer_fill_branch(db, "upgrade", "legacy-created")
+        branches = {row["branch_id"]: row for row in await session.list_branches()}
+        assert branches["legacy-created"]["message_count"] == 2
+        await session.switch_to_branch("legacy-created")
+        assert await session.get_items() == items[:2]
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("initially_empty", [False, True], ids=["populated", "empty-then-filled"])
+async def test_released_writer_delete_does_not_revive_empty_identity(
+    tmp_path: Path, initially_empty: bool
+):
+    db = tmp_path / "legacy-delete.db"
+    session = AdvancedSQLiteSession(session_id="upgrade", db_path=db, create_tables=True)
+    stale = None
+    try:
+        await session.add_items(_branch_collision_items())
+        branch = await session.create_branch_from_turn(1 if initially_empty else 2, "retired")
+        stale = AdvancedSQLiteSession(session_id="upgrade", db_path=db)
+        await stale.switch_to_branch(branch)
+        if initially_empty:
+            # No new reader runs between the older writer's fill and delete.
+            _released_writer_fill_branch(db, "upgrade", branch)
+        _released_writer_delete_branch(db, "upgrade", branch)
+        assert {row["branch_id"] for row in await session.list_branches()} == {"main"}
+        with pytest.raises(ValueError, match="does not exist"):
+            await stale.add_items([{"role": "user", "content": "stale append"}])
+        await session.switch_to_branch("main")
+        with pytest.raises(ValueError, match="already been used"):
+            await session.create_branch_from_turn(1, branch)
+    finally:
+        if stale is not None:
+            stale.close()
+        session.close()
+
+
+async def test_released_writer_clear_retires_new_empty_markers(tmp_path: Path):
+    db = tmp_path / "legacy-clear.db"
+    session = AdvancedSQLiteSession(session_id="upgrade", db_path=db, create_tables=True)
+    try:
+        await session.add_items(_branch_collision_items())
+        branch = await session.create_branch_from_turn(1, "empty-before-clear")
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            for table in ["turn_usage", "message_structure", "agent_messages", "agent_sessions"]:
+                conn.execute(f"DELETE FROM {table} WHERE session_id = ?", ("upgrade",))
+            conn.execute(
+                "UPDATE session_clear_generations SET generation = generation + 1 "
+                "WHERE session_id = ?",
+                ("upgrade",),
+            )
+            conn.commit()
+        assert await session.list_branches() == []
+        await session.add_items([{"role": "user", "content": "new main history"}])
+        assert {row["branch_id"] for row in await session.list_branches()} == {"main"}
+        with pytest.raises(ValueError, match="already been used"):
+            await session.create_branch_from_turn(1, branch)
+    finally:
+        session.close()
+
+
+async def test_unrelated_released_fill_keeps_explicit_empty_branch(tmp_path: Path):
+    db = tmp_path / "unrelated-legacy-fill.db"
+    session = AdvancedSQLiteSession(session_id="upgrade", db_path=db, create_tables=True)
+    try:
+        await session.add_items(_branch_collision_items())
+        branch = await session.create_branch_from_turn(1, "untouched-empty")
+        _released_writer_fill_branch(db, "upgrade", "other-legacy-branch")
+        _released_writer_delete_branch(db, "upgrade", "other-legacy-branch")
+        branches = {row["branch_id"]: row for row in await session.list_branches()}
+        assert set(branches) == {"main", branch}
+        assert branches[branch]["message_count"] == 0
+        await session.switch_to_branch(branch)
+        assert await session.get_items() == []
+    finally:
+        session.close()
+
+
+async def test_branch_birth_time_survives_fill_until_clear_generation_changes(tmp_path: Path):
+    db = tmp_path / "branch-birth.db"
+    session = AdvancedSQLiteSession(session_id="upgrade", db_path=db, create_tables=True)
+    try:
+        await session.add_items(_branch_collision_items())
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            # A historical birth time makes preservation independent of clock resolution.
+            conn.execute(
+                "UPDATE branch_reservations SET active_since = '2000-01-01 00:00:00' "
+                "WHERE session_id = 'upgrade' AND branch_id = 'main'"
+            )
+            conn.commit()
+        await session.add_items([{"role": "user", "content": "same generation"}])
+        assert (await session.list_branches())[0]["created_at"] == "2000-01-01 00:00:00"
+        await session.clear_session()
+        await session.add_items([{"role": "user", "content": "new generation"}])
+        branches = await session.list_branches()
+        assert len(branches) == 1
+        assert branches[0]["created_at"] > "2000-01-01 00:00:00"
+    finally:
+        session.close()
+
+
+async def test_populated_legacy_birth_times_and_order_survive_upgrade(tmp_path: Path):
+    db = tmp_path / "legacy-birth.db"
+    session = AdvancedSQLiteSession(session_id="upgrade", db_path=db, create_tables=True)
+    try:
+        await session.add_items(_branch_collision_items())
+        await session.create_branch_from_turn(2, "legacy")
+    finally:
+        session.close()
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("DROP TABLE branch_reservations")
+        conn.execute(
+            "CREATE TABLE branch_reservations (session_id TEXT, branch_id TEXT, "
+            "PRIMARY KEY (session_id, branch_id))"
+        )
+        conn.execute(
+            "UPDATE message_structure SET created_at = CASE branch_id "
+            "WHEN 'main' THEN '2000-01-01 00:00:00' ELSE '2001-01-01 00:00:00' END"
+        )
+        conn.commit()
+    reopened = AdvancedSQLiteSession(session_id="upgrade", db_path=db)
+    try:
+        branches = await reopened.list_branches()
+        assert [(row["branch_id"], row["created_at"]) for row in branches] == [
+            ("main", "2000-01-01 00:00:00"),
+            ("legacy", "2001-01-01 00:00:00"),
+        ]
+        await reopened.switch_to_branch("legacy")
+        assert await reopened.get_items() == _branch_collision_items()[:2]
+    finally:
+        reopened.close()
+
+
+async def test_active_since_prototype_empty_branch_keeps_birth_on_upgrade(tmp_path: Path):
+    db = tmp_path / "prototype-empty.db"
+    session = AdvancedSQLiteSession(session_id="upgrade", db_path=db, create_tables=True)
+    try:
+        await session.add_items(_branch_collision_items())
+        branch = await session.create_branch_from_turn(1, "prototype-empty")
+        birth = next(
+            row["created_at"] for row in await session.list_branches() if row["branch_id"] == branch
+        )
+    finally:
+        session.close()
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        rows = conn.execute(
+            "SELECT session_id, branch_id, active_since FROM branch_reservations"
+        ).fetchall()
+        conn.execute("DROP TABLE branch_reservations")
+        conn.execute(
+            "CREATE TABLE branch_reservations (session_id TEXT, branch_id TEXT, "
+            "active_since TIMESTAMP, PRIMARY KEY (session_id, branch_id))"
+        )
+        conn.executemany("INSERT INTO branch_reservations VALUES (?, ?, ?)", rows)
+        conn.execute("INSERT INTO branch_reservations VALUES ('upgrade', 'retired', NULL)")
+        conn.commit()
+    reopened = AdvancedSQLiteSession(session_id="upgrade", db_path=db)
+    try:
+        branches = {row["branch_id"]: row for row in await reopened.list_branches()}
+        assert branches[branch]["created_at"] == birth
+        assert branches[branch]["message_count"] == 0
+        assert "retired" not in branches
+        await reopened.switch_to_branch(branch)
+        assert await reopened.get_items() == []
+    finally:
+        reopened.close()

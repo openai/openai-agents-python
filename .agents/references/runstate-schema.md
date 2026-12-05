@@ -6,7 +6,7 @@ Use this reference for changes involving `RunState` serialization, deserializati
 
 `RunState` is the durable SDK pause/resume boundary. Treat the serialized JSON shape as compatibility-sensitive once a schema version has shipped in a release.
 
-- `to_json()` always emits `CURRENT_SCHEMA_VERSION`.
+- `to_json()` writes `CURRENT_SCHEMA_VERSION` for every run, including nested runs and previously restored snapshots. Route saved runs to workers that can read their schema, including during rollbacks.
 - `from_json()` must continue reading every version in `SUPPORTED_SCHEMA_VERSIONS`.
 - Older SDKs intentionally reject newer or unsupported versions rather than attempting forward compatibility.
 - Unreleased schema versions may be renumbered or squashed before release when intermediate snapshots are intentionally unsupported.

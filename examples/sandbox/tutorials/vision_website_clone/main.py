@@ -43,7 +43,7 @@ REMOTE_REVIEW_ARTIFACTS = (
     Path("output") / "screenshots" / "draft-2.png",
     Path("output") / "visual-notes.md",
 )
-DEFAULT_MODEL = "gpt-5.4-mini"
+DEFAULT_MODEL = "gpt-6.2-sol"
 DEFAULT_QUESTION = (
     "Inspect the reference screenshot and build a static HTML/CSS reproduction of the "
     "screen. Write output/site/index.html and output/site/styles.css, then capture "

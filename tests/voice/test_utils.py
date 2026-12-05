@@ -69,3 +69,61 @@ def test_split_without_trailing_whitespace_is_unchanged() -> None:
         "This sentence is long enough to flush.",
         "He",
     )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "好的，这是计划。首先我们收拾行李，然后开车去机场。最后我们登机休息！你觉得怎么样？",
+        "はい、これが計画です。まず荷物をまとめて、次に車で空港へ行きます。最後に飛行機に乗ります。",
+    ],
+    ids=["chinese", "japanese"],
+)
+@pytest.mark.parametrize("chunk_size", [1, 3, 7])
+def test_cjk_text_is_spoken_sentence_by_sentence(text: str, chunk_size: int) -> None:
+    """Full-width sentence marks have no space after them, so they must split on their own.
+
+    Without that, a Chinese or Japanese reply was never split and text-to-speech only started
+    after the whole response had streamed in.
+    """
+    spoken = _stream(text, chunk_size, min_sentence_length=10)
+
+    assert len(spoken) > 1
+    assert "".join(spoken) == text
+
+
+def test_cjk_split_keeps_sentences_unspaced() -> None:
+    split = get_sentence_based_splitter(5)
+
+    assert split("这是第一句话。这是第二句话。还没") == (
+        "这是第一句话。这是第二句话。",
+        "还没",
+    )
+
+
+def test_cjk_split_waits_for_text_after_closing_punctuation() -> None:
+    split = get_sentence_based_splitter(2)
+    _, buffer = split("「好。")
+    assert buffer == "「好。"
+    assert split(buffer + "」 ") == ("", "「好。」 ")
+    assert split(buffer + "」下一句 ") == ("「好。」", "下一句 ")
+    assert split("真的吗！？下一句") == ("真的吗！？", "下一句")
+
+
+def test_split_normalizes_only_present_sentence_separators() -> None:
+    split = get_sentence_based_splitter(5)
+
+    assert split("  Hello.\n\t你好。明天！　 Next  ") == ("Hello. 你好。明天！", "Next  ")
+
+
+@pytest.mark.parametrize("quotes", ['""', "“”", "‘’", "''"])
+def test_quoted_sentence_is_emitted_before_next_sentence(quotes: str) -> None:
+    sentence = f"She said, {quotes[0]}This is a complete sentence.{quotes[1]}"
+    assert get_sentence_based_splitter()(sentence + " Next ") == (sentence, "Next ")
+
+
+def test_quoted_sentence_boundaries_can_span_streamed_deltas() -> None:
+    question = "She asked, “Is this a complete sentence?”"
+    answer = "He shouted, 'This is a complete sentence!'"
+
+    assert _stream(f"{question}\t{answer} Next", chunk_size=1) == [question, answer, "Next"]

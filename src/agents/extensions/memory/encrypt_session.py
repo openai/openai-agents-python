@@ -107,10 +107,18 @@ def _is_encrypted_envelope(item: object) -> TypeGuard[EncryptedEnvelope]:
     return (
         isinstance(item, dict)
         and item.get("__enc__") == 1
-        and "payload" in item
+        and isinstance(item.get("payload"), str)
         and "kid" in item
         and "v" in item
     )
+
+
+def _token_bytes(payload: str) -> bytes:
+    try:
+        return payload.encode("utf-8")
+    except UnicodeEncodeError:
+        pass
+    raise InvalidToken
 
 
 class EncryptedSession(SessionABC):
@@ -237,7 +245,8 @@ class EncryptedSession(SessionABC):
         cipher = self.cipher
 
         def is_expired(item: TResponseInputItem) -> bool:
-            if not _is_encrypted_envelope(item):
+            # Preserve the string timestamp check's ASCII-only pruning boundary.
+            if not _is_encrypted_envelope(item) or not item["payload"].isascii():
                 return False
             try:
                 return cipher.extract_timestamp(item["payload"]) < expired_before
@@ -327,10 +336,10 @@ class EncryptedSession(SessionABC):
             return None
 
         try:
-            token = item["payload"].encode("utf-8")
+            token = _token_bytes(item["payload"])
             plaintext = self.cipher.decrypt(token, ttl=self.ttl)
             return cast(TResponseInputItem, _from_json_bytes(plaintext))
-        except (InvalidToken, KeyError):
+        except (InvalidToken, KeyError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
     def _unwrap_valid_items(
@@ -349,6 +358,7 @@ class EncryptedSession(SessionABC):
         *,
         wrapper: RunContextWrapper[Any] | None = None,
     ) -> list[TResponseInputItem]:
+        history_window = self._take_history_window()
         self._compaction_read_overhead = 0
         wrapper = _get_session_wrapper(self.underlying_session, wrapper)
         effective_limit = resolve_session_limit(limit, self.session_settings)
@@ -357,6 +367,8 @@ class EncryptedSession(SessionABC):
             raise ValueError("limit must be non-negative when max_scan_items is set")
         positive_limit = effective_limit is not None and effective_limit > 0
         if positive_limit or (remaining is not None and effective_limit is None):
+            if history_window is not None:
+                history_window.limit = effective_limit
             window = effective_limit if positive_limit else remaining
             assert window is not None
             if remaining is not None:
@@ -392,10 +404,13 @@ class EncryptedSession(SessionABC):
                         )
                 window = next_window
 
+        reader = self.underlying_session.get_items
+        if history_window is not None:
+            history_window.reader = reader
         encrypted_items = cast(
             list[TResponseInputItem],
             await _call_session_method(
-                self.underlying_session.get_items,
+                reader,
                 limit,
                 wrapper=wrapper,
             ),
@@ -403,6 +418,8 @@ class EncryptedSession(SessionABC):
         valid_items = self._unwrap_valid_items(encrypted_items)
         self._compaction_read_overhead = len(encrypted_items) - len(valid_items)
         return valid_items
+
+    _windowed_get_items = get_items
 
     def _encrypt_items(self, items: list[TResponseInputItem]) -> list[TResponseInputItem]:
         return cast(list[TResponseInputItem], [self._wrap(item) for item in items])
@@ -442,7 +459,7 @@ class EncryptedSession(SessionABC):
         def authenticate(item: TResponseInputItem) -> None:
             if _is_encrypted_envelope(item):
                 # Verify without TTL so authenticated expired items still drain.
-                self.cipher.extract_timestamp(item["payload"].encode("utf-8"))
+                self.cipher.extract_timestamp(_token_bytes(item["payload"]))
 
         while True:
             if (

@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import io
 import shutil
+import struct
 import tarfile
 import tempfile
 import zipfile
+from bisect import bisect_left
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Literal, cast
+from typing import IO, Literal, cast
 
 from ...run_config import SandboxArchiveLimits
 from ..errors import ExecNonZeroError, WorkspaceArchiveWriteError
@@ -142,7 +144,7 @@ class WorkspaceArchiveExtractor:
         child_entry_cache: dict[Path, dict[str, EntryKind]] = {}
         try:
             with zipfile_compatible_stream(data) as zip_data:
-                with zipfile.ZipFile(zip_data) as archive:
+                with _open_zip_archive(zip_data, archive_limits=archive_limits) as archive:
                     validate_zipfile(archive, archive_limits=archive_limits)
                     for member in archive.infolist():
                         rel_path = safe_zip_member_rel_path(member)
@@ -313,6 +315,106 @@ def zipfile_compatible_stream(stream: io.IOBase) -> Iterator[io.IOBase]:
         yield _ZipFileStreamAdapter(cast(io.IOBase, spool))
     finally:
         spool.close()
+
+
+def _open_zip_archive(
+    data: io.IOBase, *, archive_limits: SandboxArchiveLimits | None
+) -> zipfile.ZipFile:
+    if archive_limits is None or archive_limits.max_members is None:
+        return zipfile.ZipFile(data)
+    return _MemberLimitedZipFile(data, max_members=archive_limits.max_members)
+
+
+class _MemberLimitedZipFile(zipfile.ZipFile):
+    def __init__(self, data: io.IOBase, *, max_members: int) -> None:
+        self._archive_limits = SandboxArchiveLimits(
+            max_input_bytes=None, max_extracted_bytes=None, max_members=max_members
+        )
+        super().__init__(data)
+
+    def _RealGetContents(self) -> None:
+        data = self.fp
+        assert data is not None
+        # Reuse the bounded stdlib footer reader for ZIP64, comments and prefixes.
+        endrec = zipfile._EndRecData(data)  # type: ignore[attr-defined]
+        if endrec is None:
+            raise zipfile.BadZipFile("File is not a zip file")
+        directory_end = int(endrec[9])
+        if endrec[0] == b"PK\x06\x06":
+            data.seek(directory_end)
+            if data.read(4) == b"PK\x05\x06":
+                # Older CPython versions report the ordinary ZIP64 footer location.
+                directory_end -= 56 + 20
+        self.start_dir = directory_end - int(endrec[5])
+        if self.start_dir < 0:
+            raise zipfile.BadZipFile("Bad offset for central directory")
+        prefix_size = self.start_dir - int(endrec[6])
+        self._comment = endrec[8]
+        retained_keys: list[tuple[int, int]] = []
+        data.seek(self.start_dir)
+        for record_number, member in enumerate(
+            _iter_zip_directory_members(data, directory_end=directory_end, prefix_size=prefix_size)
+        ):
+            if safe_zip_member_rel_path(member) is None:
+                continue
+            _check_archive_member_count(
+                count=len(self.filelist) + 1,
+                member=member.filename,
+                archive_limits=self._archive_limits,
+            )
+            self.filelist.append(member)
+            self.NameToInfo[member.filename] = member
+            retained_keys.append((member.header_offset, record_number))
+
+        # Match ZipFile's stable offset ordering, including skipped root records.
+        ordered = sorted(zip(retained_keys, self.filelist, strict=True), key=lambda item: item[0])
+        keys = [key for key, _ in ordered]
+        for _, member in ordered:
+            member._end_offset = self.start_dir  # type: ignore[attr-defined]
+        # The input is already seekable. Re-read bounded records instead of requiring
+        # writable temporary storage for archives that previously needed none.
+        data.seek(self.start_dir)
+        for record_number, boundary in enumerate(
+            _iter_zip_directory_members(data, directory_end=directory_end, prefix_size=prefix_size)
+        ):
+            offset = boundary.header_offset
+            index = bisect_left(keys, (offset, record_number)) - 1
+            if index >= 0:
+                member = ordered[index][1]
+                member._end_offset = min(member._end_offset, offset)  # type: ignore[attr-defined]
+
+
+def _iter_zip_directory_members(
+    data: IO[bytes], *, directory_end: int, prefix_size: int
+) -> Iterator[zipfile.ZipInfo]:
+    while data.tell() < directory_end:
+        header = data.read(46)
+        if len(header) != 46 or data.tell() > directory_end:
+            raise zipfile.BadZipFile("Truncated central directory")
+        if header[:4] != b"PK\x01\x02":
+            raise zipfile.BadZipFile("Bad magic number for central directory")
+        name_size, extra_size, comment_size = struct.unpack_from("<HHH", header, 28)
+        metadata_size = name_size + extra_size + comment_size
+        if data.tell() + metadata_size > directory_end:
+            raise zipfile.BadZipFile("Truncated central directory")
+        metadata = data.read(metadata_size)
+        if len(metadata) != metadata_size:
+            raise zipfile.BadZipFile("Truncated central directory")
+        member = _read_zip_directory_member(header + metadata)
+        member.header_offset += prefix_size
+        yield member
+
+
+def _read_zip_directory_member(record: bytes) -> zipfile.ZipInfo:
+    # Give the stdlib one bounded record, preserving its decoding and extra-field rules.
+    # A real ZIP64 footer prevents record comments from being mistaken for a locator.
+    size = len(record)
+    footer64 = struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, 1, 1, size, 0)
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, size, 1)
+    footer = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 1, 1, size, 0, 0)
+    with io.BytesIO(record + footer64 + locator + footer) as data:
+        with zipfile.ZipFile(data) as archive:
+            return archive.infolist()[0]
 
 
 def safe_zip_member_rel_path(member: zipfile.ZipInfo) -> Path | None:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 from pydantic import Field
 
@@ -9,6 +9,7 @@ from ..config import MemoryGenerateConfig, MemoryLayoutConfig, MemoryReadConfig
 from ..errors import WorkspaceReadNotFoundError
 from ..manifest import Manifest
 from ..memory.prompts import render_memory_read_prompt
+from ..memory.storage import decode_payload
 from ..util.token_truncation import TruncationPolicy, truncate_text
 from .capability import Capability
 
@@ -67,7 +68,7 @@ class Memory(Capability):
             handle.close()
 
         memory_summary = truncate_text(
-            cast(bytes, payload).decode("utf-8", errors="replace").strip(),
+            decode_payload(payload).strip(),
             TruncationPolicy.tokens(_MEMORY_SUMMARY_MAX_TOKENS),
         )
         if not memory_summary:

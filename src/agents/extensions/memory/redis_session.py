@@ -653,7 +653,10 @@ class RedisSession(SessionABC):
         Returns:
             List of input items representing the conversation history
         """
+        history_window = self._take_history_window()
         session_limit = resolve_session_limit(limit, self.session_settings)
+        if history_window is not None:
+            history_window.limit = session_limit
 
         async def _decode_messages(raw_messages: list[Any]) -> list[TResponseInputItem]:
             items: list[TResponseInputItem] = []
@@ -665,7 +668,8 @@ class RedisSession(SessionABC):
                     else:
                         msg_str = raw_msg  # Already a string
                     item = await self._deserialize_item(msg_str)
-                    items.append(item)
+                    if item is not None:
+                        items.append(item)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     # Skip corrupted messages
                     continue
@@ -694,6 +698,8 @@ class RedisSession(SessionABC):
                 if len(raw_messages) < window:
                     return items
                 window *= 2
+
+    _windowed_get_items = get_items
 
     async def add_items(self, items: list[TResponseInputItem]) -> None:
         """Add new items to the conversation history.

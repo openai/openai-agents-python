@@ -232,7 +232,6 @@ async def main() -> None:
             "timeout": 10,
         },
         cache_tools_list=True,
-        max_retry_attempts=3,
     ) as server:
         agent = Agent(
             name="Assistant",
@@ -252,7 +251,11 @@ The constructor accepts additional options:
 
 - `client_session_timeout_seconds` controls MCP ClientSession read timeouts and defaults to `5` seconds on `MCPServerStdio`, `MCPServerSse`, and `MCPServerStreamableHttp`. Positive finite values representable by `datetime.timedelta` and at least one microsecond set a finite timeout; `None` and `0` disable it. Other values are rejected when the server is constructed.
 - `use_structured_content` toggles whether `tool_result.structured_content` is preferred over textual output.
-- `max_retry_attempts` and `retry_backoff_seconds_base` add automatic retries for `list_tools()` and `call_tool()`.
+- `max_retry_attempts` limits how many times the SDK retries `list_tools()` and `call_tool()` on this server. The default (`0`) disables these retries. `-1` removes the limit.
+
+    If a tool issues a refund and the reply is lost, a retry can issue a second refund. Enable retries only when every tool you call on the server is safe to repeat. For example, a refund tool can reuse the same idempotency key on each attempt if the payment service issues only one refund per key. Otherwise, leave retries off. Before you try again, confirm that the service has finished processing the first request without applying the change.
+
+- `retry_backoff_seconds_base` sets the base delay in seconds for exponential backoff.
 - `retry_backoff_seconds_max` caps the delay between retries in seconds; `None` (the default) leaves exponential backoff uncapped.
 - `max_list_pages` limits successful pages per automatic `list_tools()` or `list_prompts()` call. `None` (the default) applies no page limit. With a positive integer limit, completion on the final permitted page succeeds; further continuation raises `UserError` without returning or caching a partial list.
 - `tool_filter` lets you expose only a subset of tools (see [Tool filtering](#tool-filtering)).
@@ -273,13 +276,18 @@ Supported forms:
 - A grouped object: `{"always": {"tool_names": [...]}, "never": {"tool_names": [...]}}`.
 - A synchronous or asynchronous callable with the signature `(run_context, agent, tool) -> bool | Awaitable[bool]`. Return `True` to require approval or `False` to allow the call without approval.
 
+Both the per-tool map and the grouped object match exact MCP tool names. Tools you leave out can run without approval, including tools the server adds later. `"*"` matches only a tool named `*`.
+
+Set `require_approval="always"` to require approval for all tools. To make exceptions, use a callable. This example requires approval for every tool except `list_files`.
+
 ```python
-async with MCPServerStreamableHttp(
+from agents.mcp import MCPServerStreamableHttp
+
+server = MCPServerStreamableHttp(
     name="Filesystem MCP",
     params={"url": "http://localhost:8000/mcp"},
-    require_approval={"always": {"tool_names": ["delete_file"]}},
-) as server:
-    ...
+    require_approval=lambda run_context, agent, tool: tool.name not in {"list_files"},
+)
 ```
 
 The callable receives the current `RunContextWrapper`, the agent, and the original MCP SDK `Tool`, including `tool.annotations`. The callable can use application context or tool metadata to decide whether approval is required. Server-provided annotations are advisory hints; use them to bypass approval only when your application trusts the server's classification.
@@ -314,6 +322,14 @@ server = MCPServerStreamableHttp(
 ```
 
 If your run context is a Pydantic model, dataclass, or custom class, read the tenant ID with attribute access instead.
+
+### Credentials across handoffs
+
+If two agents share an `MCPServerStreamableHttp` instance with a fixed `Authorization` header in `params["headers"]`, the MCP server receives the same credential before and after a handoff.
+
+If the server needs to tell the agents apart, create a separate `MCPServerStreamableHttp` instance for each agent. Both instances can use the same URL. Give each instance a credential that the server can verify as belonging to that agent. Pass each instance in its agent's `mcp_servers` list.
+
+For every tool call, the MCP server must validate the credential and check whether the caller can use the tool on the requested resource. The client can supply any agent name in `_meta` through `tool_meta_resolver`. Use that unsigned label for logging and never grant access based on it.
 
 ### MCP tool outputs: text, images, and other content
 

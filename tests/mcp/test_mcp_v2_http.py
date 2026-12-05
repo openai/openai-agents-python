@@ -12,6 +12,8 @@ import pytest
 import uvicorn
 from mcp.server import Server
 from mcp.types import ListToolsResult, TextContent
+from starlette.requests import Request
+from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from agents.exceptions import UserError
 from agents.mcp import MCPServerStreamableHttp
@@ -128,6 +130,28 @@ async def test_v2_response_hook_raises_5xx_for_a_request_that_is_not_a_transport
         )
 
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v2_response_hook_leaves_unread_stream_untouched():
+    consumed = False
+
+    async def body():
+        nonlocal consumed
+        consumed = True
+        yield b'{"jsonrpc":"2.0","id":1,"method":"tools/call"}'
+
+    # The server rejects the request before reading its streaming body.
+    async def app(scope, receive, send):
+        await Response(status_code=503)(scope, receive, send)
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as client:
+        _configure_v2_session_id_hook(client, on_session_id=None)
+        with pytest.raises(httpx2.HTTPStatusError) as exc:
+            await client.post("https://example.test/mcp", content=body())
+
+    assert exc.value.response.status_code == 503
+    assert not consumed
 
 
 def test_v2_rejects_initialized_notification_tolerance_before_connecting():
@@ -249,6 +273,69 @@ def _v2_response_for_request(
         headers={"content-type": "application/json"},
         request=request,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("redirect_status", "redirect_initialize"),
+    [(307, True), (308, False)],
+    ids=["307-initialize-and-tool", "308-tool-only"],
+)
+async def test_v2_streamable_http_redirects(redirect_status, redirect_initialize):
+    calls: list[str] = []
+
+    # ASGITransport passes the stream through without buffering the redirect request.
+    async def app(scope, receive, send):
+        request = Request(scope, receive)
+        if request.method != "POST":
+            await Response(status_code=405)(scope, receive, send)
+            return
+        body = await request.body()
+        payload = json.loads(body)
+        method = payload["method"]
+        if request.url.path == "/mcp" and (
+            method == "tools/call" or (redirect_initialize and method == "initialize")
+        ):
+            await RedirectResponse("/mcp/", status_code=redirect_status)(scope, receive, send)
+            return
+        if method == "tools/call":
+            assert request.headers["mcp-session-id"] == "redirect-session"
+            action = payload["params"]["arguments"]["action"]
+            calls.append(action)
+            if action == "fail":
+                await JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "error": {"code": -32042, "message": "Tool unavailable"},
+                    },
+                    status_code=503,
+                )(scope, receive, send)
+                return
+        reply = _v2_response_for_request(httpx2.Request("POST", str(request.url), content=body))
+        if method == "initialize":
+            reply.headers["mcp-session-id"] = "redirect-session"
+        await Response(reply.content, status_code=reply.status_code, headers=reply.headers)(
+            scope, receive, send
+        )
+
+    def factory(**kwargs):
+        return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), **kwargs)
+
+    async with MCPServerStreamableHttp(
+        params={"url": "https://example.test/mcp", "httpx_client_factory": factory}
+    ) as server:
+        assert server.session_id == "redirect-session"
+        result = await asyncio.wait_for(server.call_tool("test", {"action": "run"}), timeout=2)
+        assert isinstance(result.content[0], TextContent)
+        assert result.content[0].text == "ok"
+        with pytest.raises(MCPError) as exc:
+            await asyncio.wait_for(server.call_tool("test", {"action": "fail"}), timeout=2)
+        assert exc.value.error.code == -32042
+        tools = await asyncio.wait_for(server.list_tools(), timeout=2)
+        assert [tool.name for tool in tools] == ["test"]
+
+    assert calls == ["run", "fail"]
 
 
 @pytest.mark.asyncio

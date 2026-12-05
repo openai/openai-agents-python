@@ -29,6 +29,7 @@ from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseOutputMessage,
     ResponseOutputRefusal,
+    ToolChoiceFunction,
 )
 from openai.types.responses.response import IncompleteDetails
 from openai.types.responses.response_created_event import ResponseCreatedEvent
@@ -561,6 +562,50 @@ async def test_any_llm_chat_nests_extra_body_instead_of_flattening(
     assert "foo" not in call
     extra_body["foo"] = 999
     assert call["extra_body"]["foo"] == 123
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider_name", ["mistral", " Mistral "])
+async def test_any_llm_mistral_chat_uses_http_headers(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, provider_name: str
+) -> None:
+    # Capture the provider-specific request arguments at the any-llm boundary.
+    provider = FakeAnyLLMProvider(
+        supports_responses=False,
+        chat_response=_ClosableStream([_chat_chunk("Hello")])
+        if stream
+        else _chat_completion("Hello"),
+    )
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    native_headers = {"X-Native": "existing", "X-Caller": "native"}
+    agent = Agent(
+        name="test",
+        model=module.AnyLLMModel(
+            model=f"{provider_name}/mistral-small-latest", api="chat_completions"
+        ),
+        model_settings=ModelSettings(
+            extra_headers={"X-Caller": "caller"},
+            extra_args={"http_headers": native_headers},
+        ),
+    )
+
+    if stream:
+        streamed = Runner.run_streamed(agent, "hi")
+        async for _ in streamed.stream_events():
+            pass
+        assert streamed.final_output == "Hello"
+    else:
+        result = await Runner.run(agent, "hi")
+        assert result.final_output == "Hello"
+
+    (call,) = provider.chat_calls
+    assert "extra_headers" not in call
+    assert call["http_headers"]["User-Agent"] == f"Agents/Python {__version__}"
+    assert call["http_headers"]["X-Caller"] == "caller"
+    assert call["http_headers"]["X-Native"] == "existing"
+    assert native_headers == {"X-Native": "existing", "X-Caller": "native"}
 
 
 @pytest.mark.allow_call_model_methods
@@ -1949,6 +1994,35 @@ def _chat_chunk(text: str) -> ChatCompletionChunk:
         object="chat.completion.chunk",
         choices=[ChunkChoice(index=0, delta=ChoiceDelta(content=text))],
     )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_any_llm_chat_stream_preserves_named_function_choice(monkeypatch) -> None:
+    # Mock only the provider so real Chat Completions conversion and stream cleanup run.
+    stream = _ClosableStream([_chat_chunk("done")])
+    provider = FakeAnyLLMProvider(supports_responses=False, chat_response=stream)
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    agent = Agent(
+        name="test",
+        model=module.AnyLLMModel(model="openrouter/openai/gpt-5.4-mini", api="chat_completions"),
+        tools=[function_tool(lambda: "ok", name_override="mcp")],
+        model_settings=ModelSettings(tool_choice="mcp"),
+    )
+    result = Runner.run_streamed(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+    choices = [
+        event.data.response.tool_choice
+        async for event in result.stream_events()
+        if event.type == "raw_response_event" and event.data.type == "response.created"
+    ]
+
+    assert provider.chat_calls[0]["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "mcp"},
+    }
+    assert choices == [ToolChoiceFunction(type="function", name="mcp")]
+    assert result.final_output == "done"
+    assert stream.aclose_calls == 1
 
 
 def _completed_event() -> ResponseCompletedEvent:

@@ -78,7 +78,7 @@ async def main(*, model: str) -> None:
 
 # Demo setup. Applications can create task directories and inputs however they prefer.
 
-DEFAULT_MODEL = "gpt-5.6-sol"
+DEFAULT_MODEL = "gpt-6.2-sol"
 
 # The two task directories intentionally contain the same relative filenames.
 TASKS = {

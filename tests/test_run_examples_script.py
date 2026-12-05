@@ -9,6 +9,47 @@ import pytest
 import examples.run_examples as run_examples
 
 
+@pytest.mark.parametrize("checkout_name", ["sdk", "voice", "realtime", "server-sdk"])
+def test_discovery_tags_ignore_checkout_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, checkout_name: str
+) -> None:
+    root = tmp_path / checkout_name
+    expected_tags = {
+        "examples/basic.py": set(),
+        "examples/voice/main.py": {"audio"},
+        "examples/realtime/main.py": {"audio"},
+        "examples/server/main.py": {"server"},
+        "examples/from_source.py": {"interactive", "server", "audio", "external"},
+    }
+    for relpath in expected_tags:
+        path = root / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        source = 'if __name__ == "__main__":\n    pass\n'
+        if relpath == "examples/from_source.py":
+            source += '# input("Prompt"); uvicorn; sounddevice; redis\n'
+        path.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(run_examples, "ROOT_DIR", root)
+    monkeypatch.setattr(run_examples, "EXAMPLES_DIR", root / "examples")
+    monkeypatch.delenv("EXAMPLES_UV_EXTRAS", raising=False)
+
+    discovered = run_examples.discover_examples([])
+
+    assert [example.relpath for example in discovered] == sorted(expected_tags)
+    assert {example.relpath: example.tags for example in discovered} == expected_tags
+    for example in discovered:
+        assert example.path == root / example.relpath
+        module = ".".join(Path(example.relpath).with_suffix("").parts)
+        assert example.command == ["uv", "run", "python", "-u", "-m", module]
+        assert run_examples.should_skip(example.tags, set(), set(), example.relpath, False) == (
+            bool(expected_tags[example.relpath]),
+            expected_tags[example.relpath],
+        )
+    assert [example.relpath for example in run_examples.discover_examples(["BASIC"])] == [
+        "examples/basic.py"
+    ]
+    assert run_examples.discover_examples([checkout_name + "/examples"]) == []
+
+
 @pytest.mark.parametrize("auto_source", ["argument", "environment", "manual"])
 def test_local_temporal_runner_selection(
     monkeypatch: pytest.MonkeyPatch,

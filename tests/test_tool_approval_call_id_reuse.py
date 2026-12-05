@@ -76,7 +76,12 @@ from agents.tool_context import ToolContext
 from tests.model_test_helpers import get_exact_output_stream_step
 from tests.test_computer_tool_lifecycle import FakeComputer
 from tests.test_responses import get_function_tool_call, get_handoff_tool_call, get_text_message
-from tests.utils.hitl import make_apply_patch_dict, make_shell_call, make_state_with_interruptions
+from tests.utils.hitl import (
+    encode_legacy_approval_default,
+    make_apply_patch_dict,
+    make_shell_call,
+    make_state_with_interruptions,
+)
 
 
 class _ScriptedProvider(ModelProvider):
@@ -996,6 +1001,59 @@ async def test_nested_agent_tool_approval_allows_outer_call_id_collision(
     assert resumed.final_output == "outer done"
     assert resumed.interruptions == []
     assert executed == ["safe"]
+
+
+@pytest.mark.parametrize("mode", ["non_streamed", "streamed"])
+@pytest.mark.parametrize("round_trip", [False, True], ids=["live", "serialized"])
+async def test_resume_keeps_sibling_approvals_with_the_same_local_call_id(
+    mode: Literal["non_streamed", "streamed"], round_trip: bool
+) -> None:
+    executed: list[str] = []
+    owners = list("ABCDEFGH")
+
+    @tool(needs_approval=True)
+    async def confirm(owner: str) -> str:
+        executed.append(owner)
+        return owner
+
+    def child(owner: str):
+        model = ScriptedModel(
+            [
+                [get_function_tool_call("confirm", json.dumps({"owner": owner}), call_id="shared")],
+                [get_text_message(owner)],
+            ]
+        )
+        return Agent(name=owner, model=model, tools=[confirm]).as_tool(
+            tool_name=f"delegate_{owner}", tool_description="Run the child."
+        )
+
+    parent = Agent(
+        name="parent",
+        tools=[child(owner) for owner in owners],
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call(f"delegate_{key}", '{"input":"go"}', call_id=key)
+                    for key in owners
+                ],
+                [get_text_message("done")],
+            ]
+        ),
+    )
+    config = RunConfig(tracing_disabled=True)
+    result = await _run(parent, "go", run_config=config, mode=mode)
+    # Resume repeatedly without a decision, then release one child and finally the rest.
+    for approved_count in [0, 0, 0, 1, len(owners)]:
+        state = result.to_state()
+        if round_trip:
+            state = await RunState.from_string(parent, state.to_string())
+        for item in state.get_interruptions():
+            if item.agent.name in owners[:approved_count]:
+                state.approve(item)
+        result = await _run(parent, state, run_config=config, mode=mode)
+        assert sorted(i.agent.name for i in result.interruptions) == owners[approved_count:]
+        assert sorted(executed) == owners[:approved_count]
+        assert result.final_output == ("done" if approved_count == len(owners) else None)
 
 
 @pytest.mark.asyncio
@@ -2697,6 +2755,7 @@ async def test_legacy_schema_historical_sticky_call_id_is_not_reexecuted(
     )
     serialized = state.to_json()
     for entry in serialized["context"].pop("function_tool_approvals"):
+        encode_legacy_approval_default(entry["decision"])
         serialized["context"]["approvals"][entry["tool_key"]] = entry["decision"]
     serialized["$schemaVersion"] = schema_version
     serialized["context"].pop("tool_invocations", None)

@@ -12,7 +12,7 @@ Required environment variable:
 - `OPENAI_API_KEY`
 
 Optional environment variables:
-- `OPENAI_MODEL` (defaults to `gpt-5.6-sol`)
+- `OPENAI_MODEL` (defaults to `gpt-6.2-sol`)
 - `OPENAI_BASE_URL`
 - `OPENAI_WEBSOCKET_BASE_URL`
 - `EXAMPLES_INTERACTIVE_MODE=auto` (auto-approve HITL prompts for scripted runs)
@@ -160,7 +160,7 @@ async def run_streamed_turn(
 
 
 async def main() -> None:
-    model_name = os.getenv("OPENAI_MODEL", "gpt-5.6-sol")
+    model_name = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
     policy_agent = Agent(
         name="RefundPolicySpecialist",
         instructions=(
@@ -169,7 +169,7 @@ async def main() -> None:
             "are not. Return a short answer with eligibility and a one-line reason."
         ),
         model=model_name,
-        model_settings=ModelSettings(max_tokens=120),
+        model_settings=ModelSettings(max_tokens=1024),
     )
 
     support_agent = Agent(
@@ -191,7 +191,7 @@ async def main() -> None:
         ],
         model=model_name,
         model_settings=ModelSettings(
-            max_tokens=200,
+            max_tokens=2048,
             reasoning=Reasoning(effort="medium", summary="detailed"),
         ),
     )

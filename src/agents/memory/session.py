@@ -4,6 +4,7 @@ import asyncio
 import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard, TypeVar, runtime_checkable
 
@@ -123,6 +124,21 @@ class SessionABC(ABC):
     session_id: str
     session_settings: SessionSettings | None = None
 
+    # Only the matching get_items implementation can describe its default replay window.
+    _windowed_get_items: Callable[..., Awaitable[list[TResponseInputItem]]] | None = None
+
+    def _take_history_window(self) -> _HistoryWindow | None:
+        """Claim the Runner's window only for the exact built-in read it called."""
+        window = _current_history_window.get()
+        if (
+            window is not None
+            and inspect.ismethod(window.reader)
+            and window.reader == self._windowed_get_items
+        ):
+            window.reader = None
+            return window
+        return None
+
     @abstractmethod
     async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
         """Retrieve the conversation history for this session.
@@ -158,6 +174,19 @@ class SessionABC(ABC):
     async def clear_session(self) -> None:
         """Clear all items for this session."""
         ...
+
+
+@dataclass
+class _HistoryWindow:
+    """The limit applied by one default history read, across transparent wrappers."""
+
+    reader: Callable[..., Awaitable[list[TResponseInputItem]]] | None = None
+    limit: int | None = None
+
+
+_current_history_window: ContextVar[_HistoryWindow | None] = ContextVar(
+    "_current_history_window", default=None
+)
 
 
 class OpenAIResponsesCompactionArgs(TypedDict, total=False):

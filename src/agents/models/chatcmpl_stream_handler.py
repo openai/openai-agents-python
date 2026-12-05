@@ -57,6 +57,7 @@ from ..usage import (
     _extract_raw_usage_snapshot,
     _make_input_tokens_details,
     _mark_request_completed_without_usage,
+    _response_usage_to_usage,
 )
 from .chatcmpl_helpers import ChatCmplHelpers
 from .fake_id import FAKE_RESPONSES_ID
@@ -609,6 +610,7 @@ class ChatCmplStreamHandler:
         preserve_raw_usage: bool = False,
         raise_on_length_truncation: bool = False,
         require_finish_reason: bool = False,
+        recognize_extended_content_filter: bool = False,
     ) -> AsyncIterator[TResponseStreamEvent]:
         """
         Handle a streaming chat completion response and yield response events.
@@ -627,6 +629,7 @@ class ChatCmplStreamHandler:
                 behavior must remain unchanged.
             require_finish_reason: Whether choice zero must have a provider finish reason
                 before completion. Enabled for the official OpenAI endpoint only.
+            recognize_extended_content_filter: Also recognize colon-suffixed content-filter reasons.
         """
         usage: CompletionUsage | None = None
         raw_usage: dict[str, Any] | None = None
@@ -634,13 +637,13 @@ class ChatCmplStreamHandler:
         output_layout = _StreamOutputLayout()
         sequence_number = SequenceNumber()
         # Some providers (e.g. Anthropic on Amazon Bedrock via LiteLLM) signal a
-        # safety block only through finish_reason == "content_filter" with an
-        # empty delta and no refusal field. Track it so we can synthesize an
-        # explicit refusal after the stream if nothing else was emitted.
+        # safety block only through a content-filter finish_reason with an empty
+        # or missing delta and no refusal field. Track its refusal text so we can
+        # synthesize an explicit refusal after the stream if nothing else was emitted.
         # A completion truncated before any visible token (finish_reason ==
         # "length") has the same shape; track it too so we can surface a model
         # behavior error instead of collapsing into an empty turn.
-        saw_content_filter = False
+        content_filter_refusal: str | None = None
         saw_length = False
         saw_finish_reason = False
         async for chunk in stream:
@@ -687,10 +690,13 @@ class ChatCmplStreamHandler:
 
             if choice.finish_reason is not None:
                 saw_finish_reason = True
-            if choice.finish_reason == "content_filter":
-                saw_content_filter = True
-            elif choice.finish_reason == "length":
-                saw_length = True
+                if choice.finish_reason == "length":
+                    saw_length = True
+                elif refusal_text := ChatCmplHelpers.content_filter_refusal(
+                    choice.finish_reason,
+                    recognize_extended_content_filter=recognize_extended_content_filter,
+                ):
+                    content_filter_refusal = refusal_text
 
             if not choice.delta:
                 continue
@@ -1030,9 +1036,8 @@ class ChatCmplStreamHandler:
                     tc_function = tc_delta.function
 
                     # Accumulate arguments as they come in
-                    state.function_calls[tc_delta.index].arguments += (
-                        tc_function.arguments if tc_function else ""
-                    ) or ""
+                    argument_delta = tc_function.arguments if tc_function else None
+                    state.function_calls[tc_delta.index].arguments += argument_delta or ""
 
                     # Set function name directly (it's correct from the first function call chunk)
                     if tc_function and tc_function.name:
@@ -1101,6 +1106,11 @@ class ChatCmplStreamHandler:
                             state, tc_delta.index
                         )
 
+                        # Flush buffered arguments when the indexed call has both its ID and name.
+                        # Without an index, fragments can belong to different calls.
+                        if tc_delta.index is not None or (tc_delta.id and argument_delta):
+                            argument_delta = function_call.arguments
+
                         # Mark this function call as streaming.
                         state.function_call_streaming[tc_delta.index] = True
 
@@ -1117,16 +1127,12 @@ class ChatCmplStreamHandler:
                         )
 
                     # Stream arguments if we've started streaming this function call
-                    if (
-                        state.function_call_streaming.get(tc_delta.index, False)
-                        and tc_function
-                        and tc_function.arguments
-                    ):
+                    if state.function_call_streaming.get(tc_delta.index, False) and argument_delta:
                         output_index = output_layout.function_call_output_index(
                             state, tc_delta.index
                         )
                         yield ResponseFunctionCallArgumentsDeltaEvent(
-                            delta=tc_function.arguments,
+                            delta=argument_delta,
                             item_id=FAKE_RESPONSES_ID,
                             output_index=output_index,
                             type="response.function_call_arguments.delta",
@@ -1138,7 +1144,7 @@ class ChatCmplStreamHandler:
         # empty turn. Only when nothing else was produced (text / refusal / tool
         # calls) — a content_filter that still emitted content is left as-is.
         if (
-            saw_content_filter
+            content_filter_refusal is not None
             and state.text_content_index_and_output is None
             and state.refusal_content_index_and_output is None
             and not state.function_calls
@@ -1153,7 +1159,7 @@ class ChatCmplStreamHandler:
             # the sole content part, is at content_index 0 in both the stream and
             # response.completed regardless of any reasoning item.
             refusal_index = 0
-            refusal_message = "Response withheld by the provider's content filter."
+            refusal_message = content_filter_refusal
             state.refusal_content_index_and_output = (
                 refusal_index,
                 ResponseOutputRefusal(refusal=refusal_message, type="refusal"),
@@ -1224,10 +1230,13 @@ class ChatCmplStreamHandler:
                 _mark_request_completed_without_usage(response)
             if preserve_raw_usage and raw_usage is not None:
                 _attach_raw_usage_snapshot(response, raw_usage)
-            raise ModelBehaviorError(
+            error = ModelBehaviorError(
                 "Chat Completions stream terminated with finish_reason='length' "
                 "but produced no assistant text, tool call, or refusal."
             )
+            if response.usage is not None:
+                error._terminal_usage = _response_usage_to_usage(response.usage)
+            raise error
 
         cls._finalize_thinking_blocks(state)
         for event in cls._finish_reasoning_item(state, sequence_number):

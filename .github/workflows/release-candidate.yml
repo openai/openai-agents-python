@@ -46,7 +46,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python .github/scripts/release_automation.py discover
       - if: steps.candidate.outputs.candidate == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: candidate-input-${{ github.run_attempt }}
           path: candidate.json
@@ -64,7 +64,7 @@ jobs:
         with:
           ref: ${{ needs.discover.outputs.commit_sha }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           version: '0.11.14'
           python-version: '3.14'
@@ -78,7 +78,7 @@ jobs:
           make update-released-api-contract VERSION="$VERSION"
           make check-released-api-contract VERSION="$VERSION"
           make check-prospective-released-api-contract
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: generated-contract-${{ github.run_attempt }}
           path: tests/fixtures/released_api_contract.json
@@ -105,7 +105,7 @@ jobs:
         with:
           name: generated-contract-${{ github.run_attempt }}
           path: generated
-      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
         id: app
         with:
           app-id: ${{ vars.OPENAI_SDKS_APP_CLIENT_ID }}

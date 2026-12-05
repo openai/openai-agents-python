@@ -150,6 +150,7 @@ from .utils.factories import (
 )
 from .utils.hitl import (
     HITL_REJECTION_MSG,
+    encode_legacy_approval_default,
     make_function_tool_call,
     make_model_and_agent,
     make_shell_call,
@@ -400,6 +401,20 @@ class TestRunState:
         assert isinstance(str_data, str)
         assert json.loads(str_data) == json_data
 
+    async def test_user_context_does_not_select_the_checkpoint_schema(self):
+        payload = {
+            "$schemaVersion": "1.22",
+            "requires_handoff_input_guardrails": True,
+            "approvals": {"tool": {"default_decision": False}},
+        }
+        agent = Agent(name="Agent1")
+        state = make_state(agent, context=RunContextWrapper(context=payload))
+        saved = state.to_json()
+        assert saved["$schemaVersion"] == CURRENT_SCHEMA_VERSION
+        assert "requires_handoff_input_guardrails" not in saved
+        restored = await RunState.from_json(agent, saved)
+        assert restored.to_json()["$schemaVersion"] == CURRENT_SCHEMA_VERSION
+
     @pytest.mark.asyncio
     async def test_max_turns_none_round_trips(self):
         """RunState should preserve disabled max_turns across serialization."""
@@ -526,7 +541,7 @@ class TestRunState:
             match=(
                 "Run state schema version is not supported. "
                 f"Supported versions are: {supported_versions}. "
-                f"New snapshots are written as version {CURRENT_SCHEMA_VERSION}."
+                f"The latest supported version is {CURRENT_SCHEMA_VERSION}."
             ),
         ):
             await RunState.from_string(agent, json.dumps(json_data))
@@ -2854,7 +2869,9 @@ class TestRunState:
             state.approve(approval("exception"))
 
         serialized = state.to_json()
-        assert serialized["$schemaVersion"] == CURRENT_SCHEMA_VERSION
+        assert serialized["$schemaVersion"] == "1.26"
+        with pytest.raises(UserError, match="approval default requires schema 1.26 or later"):
+            await RunState.from_json(agent, {**serialized, "$schemaVersion": "1.25"})
 
         restored = await RunState.from_json(agent, serialized)
         assert restored._context is not None
@@ -2864,6 +2881,11 @@ class TestRunState:
         assert restored._context.get_rejection_message("tool1", "exception") == (
             "denied exactly" if sticky_approved else None
         )
+
+        decision = serialized["context"]["function_tool_approvals"][0]["decision"]
+        decision["default_decision"] = int(sticky_approved)
+        with pytest.raises(UserError, match="approval default must be a boolean"):
+            await RunState.from_json(agent, serialized)
 
     @pytest.mark.parametrize("sticky_approved", [True, False], ids=["approve", "reject"])
     async def test_schema_1_15_mixed_approval_record_keeps_exact_decision(
@@ -2896,10 +2918,12 @@ class TestRunState:
 
         serialized = state.to_json()
         for entry in serialized["context"].pop("function_tool_approvals"):
+            encode_legacy_approval_default(entry["decision"])
             serialized["context"]["approvals"][entry["tool_key"]] = entry["decision"]
         serialized["$schemaVersion"] = "1.15"
 
         restored = await RunState.from_json(agent, serialized)
+        assert restored.to_json()["$schemaVersion"] == "1.26"
         assert restored._context is not None
         expected_exact = not sticky_approved
         assert restored._context.is_tool_approved("tool1", "exception") is expected_exact
@@ -2967,6 +2991,7 @@ class TestRunState:
         state.approve(approval_item, always_approve=True)
         json_data = state.to_json()
         for entry in json_data["context"].pop("function_tool_approvals"):
+            encode_legacy_approval_default(entry["decision"])
             json_data["context"]["approvals"][entry["tool_key"]] = entry["decision"]
         json_data["$schemaVersion"] = schema_version
         json_data["context"].pop("tool_invocations", None)
@@ -3007,6 +3032,8 @@ class TestRunState:
         state = make_state_with_interruptions(agent, [approval_item])
         state.approve(approval_item, always_approve=True)
         json_data = state.to_json()
+        for entry in json_data["context"]["hosted_mcp_approvals"]:
+            encode_legacy_approval_default(entry["decision"])
         json_data["$schemaVersion"] = "1.14"
         json_data["context"].pop("tool_invocations", None)
 
@@ -4851,10 +4878,7 @@ class TestRunContextApprovals:
         """Test that approval takes precedence when both approved and rejected are True."""
         context: RunContextWrapper[dict[str, str]] = RunContextWrapper(context={})
 
-        # Manually set both approved and rejected to True (edge case)
-        context._approvals["test_tool"] = type(
-            "ApprovalEntry", (), {"approved": True, "rejected": True}
-        )()
+        context._rebuild_approvals({"test_tool": {"approved": True, "rejected": True}})
 
         # Should return True (approval takes precedence)
         result = context.is_tool_approved("test_tool", "call_id")
@@ -4865,9 +4889,9 @@ class TestRunContextApprovals:
         context: RunContextWrapper[dict[str, str]] = RunContextWrapper(context={})
 
         # Set both individual approval and rejection lists with same call_id
-        context._approvals["test_tool"] = type(
-            "ApprovalEntry", (), {"approved": ["call_123"], "rejected": ["call_123"]}
-        )()
+        context._rebuild_approvals(
+            {"test_tool": {"approved": ["call_123"], "rejected": ["call_123"]}}
+        )
 
         # Should return True (approval takes precedence)
         result = context.is_tool_approved("test_tool", "call_123")
@@ -4878,9 +4902,7 @@ class TestRunContextApprovals:
         context: RunContextWrapper[dict[str, str]] = RunContextWrapper(context={})
 
         # Tool exists but no approval/rejection
-        context._approvals["test_tool"] = type(
-            "ApprovalEntry", (), {"approved": [], "rejected": []}
-        )()
+        context._rebuild_approvals({"test_tool": {"approved": [], "rejected": []}})
 
         # Should return None (unknown status)
         result = context.is_tool_approved("test_tool", "call_456")
@@ -8506,7 +8528,9 @@ class TestRunStateSerializationEdgeCases:
             await RunState.from_json(agent, state_json)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("schema_version", [_NEXT_UNSUPPORTED_SCHEMA_VERSION, "2.0", "9.9"])
+    @pytest.mark.parametrize(
+        "schema_version", ["1.23", "1.24", _NEXT_UNSUPPORTED_SCHEMA_VERSION, "2.0", "9.9"]
+    )
     async def test_from_json_unsupported_schema_version(self, schema_version: str):
         """Test that from_json raises error when schema version is unsupported."""
         agent = Agent(name="TestAgent")
@@ -9053,6 +9077,8 @@ class TestRunStateSerializationEdgeCases:
                 "1.19",
                 "1.20",
                 "1.21",
+                "1.22",
+                "1.25",
                 CURRENT_SCHEMA_VERSION,
             }
         )
@@ -11773,6 +11799,7 @@ async def test_hosted_mcp_approval_round_trip_uses_typed_identity_records() -> N
 
     serialized = state.to_json()
 
+    assert serialized["$schemaVersion"] == "1.26"
     assert serialized["context"]["approvals"] == {}
     hosted_approvals = serialized["context"]["hosted_mcp_approvals"]
     assert [entry["identity"] for entry in hosted_approvals] == [
@@ -11788,7 +11815,8 @@ async def test_hosted_mcp_approval_round_trip_uses_typed_identity_records() -> N
         },
     ]
     server_decision = hosted_approvals[0]["decision"]
-    assert server_decision["approved"] is True
+    assert server_decision["default_decision"] is True
+    assert server_decision["approved"] == ["request-a"]
     assert server_decision["rejected"] == []
     assert isinstance(server_decision["sticky_scope"], str)
     server_binding = serialized["context"]["tool_invocations"]["request-a"]
@@ -11967,6 +11995,8 @@ async def test_schema_1_13_ignores_typed_hosted_mcp_approval_records() -> None:
     )
     state.approve(approval, always_approve=True)
     serialized = state.to_json()
+    for entry in serialized["context"]["hosted_mcp_approvals"]:
+        encode_legacy_approval_default(entry["decision"])
     serialized["$schemaVersion"] = "1.13"
 
     restored = await RunState.from_json(agent, serialized)
@@ -12179,3 +12209,115 @@ async def test_guardrail_state_keeps_fallback_when_model_serializer_raises() -> 
     assert restored._output_guardrail_results[0].agent_output == "reason='approved'"
     assert restored._tool_input_guardrail_results[0].output.output_info == "reason='approved'"
     assert restored._tool_output_guardrail_results[0].output.output_info == "reason='approved'"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("with_session", [False, True], ids=["guardrail", "session"])
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"conversation_id": "rejected-conversation"},
+        {"previous_response_id": "rejected-response"},
+        {"auto_previous_response_id": True},
+    ],
+    ids=["conversation", "previous-response", "auto-previous-response"],
+)
+async def test_rejected_resume_preserves_conversation_settings(
+    streamed: bool, with_session: bool, override: dict[str, Any]
+) -> None:
+    from agents import SQLiteSession
+
+    executions: list[str] = []
+
+    @function_tool(needs_approval=True)
+    async def action() -> str:
+        executions.append("executed")
+        return "approved"
+
+    def check_output(_context: Any, _agent: Agent[Any], _output: Any) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    model = ScriptedModel(
+        [
+            [get_function_tool_call("action", "{}")],
+            [get_text_message("done")],
+        ]
+    )
+    agent = Agent(
+        name="Resume retry",
+        model=model,
+        tools=[action],
+        output_guardrails=[] if with_session else [OutputGuardrail(check_output)],
+    )
+    session = SQLiteSession("resume-retry") if with_session else None
+
+    async def run(value: Any, **options: Any) -> Any:
+        kwargs = dict(session=session, run_config=RunConfig(tracing_disabled=True), **options)
+        if streamed:
+            result = Runner.run_streamed(agent, value, **kwargs)
+            async for _ in result.stream_events():
+                pass
+            return result
+        return await Runner.run(agent, value, **kwargs)
+
+    try:
+        paused = await run("approve action")
+        state = paused.to_state()
+        state.approve(paused.interruptions[0])
+        before = state.to_json()
+        with pytest.raises(
+            UserError, match="Session persistence" if with_session else "Output guardrails"
+        ):
+            await run(state, **override)
+        after = state.to_json()
+        for field in ("conversation_id", "previous_response_id", "auto_previous_response_id"):
+            assert after[field] == before[field]
+        assert executions == []
+        assert (await run(state)).final_output == "done"
+        assert executions == ["executed"]
+    finally:
+        if session is not None:
+            session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_resume_keeps_existing_conversation_after_rejected_override(streamed: bool) -> None:
+    model = ScriptedModel()
+    model.enqueue([get_text_message("first")])
+    agent = Agent(name="Existing conversation", model=model)
+    config = RunConfig(tracing_disabled=True)
+    first = await Runner.run(agent, "go", conversation_id="original", run_config=config)
+    state = first.to_state()
+
+    def check_output(_context: Any, _agent: Agent[Any], _output: Any) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    async def resume(**options: Any) -> Any:
+        if streamed:
+            result = Runner.run_streamed(agent, state, **options)
+            async for _ in result.stream_events():
+                pass
+            return result
+        return await Runner.run(agent, state, **options)
+
+    with pytest.raises(UserError, match="Output guardrails"):
+        await resume(
+            conversation_id="rejected",
+            run_config=RunConfig(
+                tracing_disabled=True, output_guardrails=[OutputGuardrail(check_output)]
+            ),
+        )
+    assert state.to_json()["conversation_id"] == "original"
+
+    model.enqueue([get_text_message("inherited")])
+    inherited = await resume(run_config=config)
+    assert inherited.final_output == "inherited"
+    assert inherited.to_state().to_json()["conversation_id"] == "original"
+
+    model.enqueue([get_text_message("overridden")])
+    overridden = await resume(conversation_id="accepted", run_config=config)
+    assert overridden.final_output == "overridden"
+    assert state.to_json()["conversation_id"] == "accepted"
+    assert overridden.to_state().to_json()["conversation_id"] == "accepted"

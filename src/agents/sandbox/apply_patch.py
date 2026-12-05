@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkabl
 from uuid import uuid4
 
 from ..apply_diff import ApplyDiffMode, apply_diff
-from ..editor import ApplyPatchOperation, ApplyPatchOperationType, ApplyPatchResult
+from ..editor import ApplyPatchOperation, ApplyPatchResult
 from .errors import (
     ApplyPatchDecodeError,
     ApplyPatchDiffError,
@@ -157,6 +157,7 @@ class WorkspaceEditor:
             diff=operation.diff,
             ctx_wrapper=operation.ctx_wrapper,
             move_to=normalized_move_to,
+            call_id=operation.call_id,
         )
 
     def _resolve_path(self, path: str | Path) -> tuple[Path, str]:
@@ -340,6 +341,7 @@ def _coerce_operation_mapping(operation: dict[str, object]) -> ApplyPatchOperati
     raw_diff = operation.get("diff")
     raw_ctx_wrapper = operation.get("ctx_wrapper")
     raw_move_to = operation.get("move_to")
+    raw_call_id = operation.get("call_id")
 
     if raw_type not in {"create_file", "update_file", "delete_file"}:
         raise ApplyPatchDiffError(
@@ -358,11 +360,12 @@ def _coerce_operation_mapping(operation: dict[str, object]) -> ApplyPatchOperati
             message=f"Invalid apply_patch move_to type: {type(raw_move_to).__name__}"
         )
     return ApplyPatchOperation(
-        type=cast(ApplyPatchOperationType, raw_type),
+        type=raw_type,
         path=raw_path,
         diff=raw_diff,
         ctx_wrapper=cast(Any, raw_ctx_wrapper),
         move_to=raw_move_to,
+        call_id=raw_call_id if isinstance(raw_call_id, str) else None,
     )
 
 

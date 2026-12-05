@@ -118,6 +118,28 @@ class AdvancedSQLiteSession(SQLiteSession):
         else:
             self._claim_structure_tables(conn)
             self._create_schema_for_connection(conn)
+        # A partial index cannot divert unrelated lookups when only older indexes have statistics.
+        # Preserve existing schema objects, including indexes with different definitions.
+        index_name = "idx_structure_branch_turn"
+        while True:
+            create_index = (
+                f"CREATE INDEX {index_name} "
+                "ON message_structure(session_id, branch_id, branch_turn_number) "
+                "WHERE branch_turn_number IS NOT NULL"
+            )
+            existing = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = ? COLLATE NOCASE AND type != 'trigger'",
+                (index_name,),
+            ).fetchone()
+            if existing is None:
+                if self._create_structure_tables_on_init:
+                    conn.execute(create_index)
+                break
+            if existing[0] == create_index:
+                break
+            index_name += "_"
+        self._branch_turn_index = (index_name, create_index)
+        self._init_branch_reservations(conn)
         conn.commit()
         self._refresh_branch_after_external_clear(conn, initialize=False)
 
@@ -333,7 +355,6 @@ class AdvancedSQLiteSession(SQLiteSession):
         # Validate the owner-bearing tables before any helper queries or indexes consume them.
         self._claim_structure_tables(conn)
 
-        self._ensure_branch_reservations_table(conn)
         self._ensure_session_clear_generations_table(conn)
 
         # Indexes
@@ -353,6 +374,21 @@ class AdvancedSQLiteSession(SQLiteSession):
             CREATE INDEX IF NOT EXISTS idx_structure_branch_seq
             ON message_structure(session_id, branch_id, sequence_number)
         """)
+        # Put message_id first so SQLite can also check the foreign key on delete.
+        # Preserve other schema objects, including indexes with a different column order.
+        index_name = "idx_structure_message"
+        while True:
+            create_index = f"CREATE INDEX {index_name} ON message_structure(message_id, session_id)"
+            existing = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = ? COLLATE NOCASE AND type != 'trigger'",
+                (index_name,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(create_index)
+                break
+            if existing[0] == create_index:
+                break
+            index_name += "_"
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_turn_usage_session_turn
             ON turn_usage(session_id, branch_id, user_turn_number)
@@ -408,6 +444,8 @@ class AdvancedSQLiteSession(SQLiteSession):
                 target_branch = (
                     self._current_branch_id if self._generation != generation else branch_id
                 )
+                if target_branch != "main":
+                    self._require_active_branch(conn, target_branch)
                 # Keep both writes in one transaction so metadata failures do not leave orphans.
                 self._insert_items(conn, items)
                 self._insert_structure_metadata(conn, items, target_branch)
@@ -433,14 +471,18 @@ class AdvancedSQLiteSession(SQLiteSession):
         Returns:
             List of conversation items from the specified branch.
         """
+        history_window = self._take_history_window()
         session_limit = resolve_session_limit(limit, self.session_settings)
+        if history_window is not None:
+            history_window.limit = session_limit
 
         def _decode_rows(rows: list[Any]) -> list[TResponseInputItem]:
             items: list[TResponseInputItem] = []
             for (message_data,) in rows:
                 try:
                     item = json.loads(message_data)
-                    items.append(item)
+                    if item is not None:
+                        items.append(item)
                 except json.JSONDecodeError:
                     continue
             return items
@@ -457,6 +499,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                             SELECT m.message_data
                             FROM {self.messages_table} m
                             JOIN message_structure s ON m.id = s.message_id
+                                AND m.session_id = s.session_id
                             WHERE m.session_id = ? AND s.branch_id = ?
                             ORDER BY s.sequence_number ASC
                         """,
@@ -475,6 +518,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                                 SELECT m.message_data
                                 FROM {self.messages_table} m
                                 JOIN message_structure s ON m.id = s.message_id
+                                    AND m.session_id = s.session_id
                                 WHERE m.session_id = ? AND s.branch_id = ?
                                 ORDER BY s.sequence_number DESC
                                 LIMIT ?
@@ -496,6 +540,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                         SELECT m.message_data
                         FROM {self.messages_table} m
                         JOIN message_structure s ON m.id = s.message_id
+                            AND m.session_id = s.session_id
                         WHERE m.session_id = ? AND s.branch_id = ?
                         ORDER BY s.sequence_number DESC
                         LIMIT ?
@@ -505,6 +550,8 @@ class AdvancedSQLiteSession(SQLiteSession):
                     return _decode_rows(list(reversed(cursor.fetchall())))
 
         return await asyncio.to_thread(_get_items_sync)
+
+    _windowed_get_items = get_items
 
     async def pop_item(self) -> TResponseInputItem | None:
         """Remove and return the most recent item from the current branch.
@@ -531,11 +578,6 @@ class AdvancedSQLiteSession(SQLiteSession):
                 )
                 while True:
                     with closing(conn.cursor()) as cursor:
-                        # Preserve every legacy branch ID before a pop can remove its
-                        # final message_structure row. This stays inside the existing
-                        # rollback boundary for the mutation.
-                        self._ensure_branch_reservations_table(conn)
-
                         # Atomically claim the newest structure row across processes.
                         cursor.execute(
                             """
@@ -563,7 +605,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                         message_row = cursor.fetchone()
 
                         # Drop the underlying message only if no other branch references it.
-                        self._cleanup_orphaned_messages_sync(conn)
+                        self._cleanup_orphaned_messages_sync(conn, message_id=message_id)
 
                         # If this was the last item of the turn on this
                         # branch, drop the now-stale turn_usage row for it.
@@ -586,6 +628,24 @@ class AdvancedSQLiteSession(SQLiteSession):
                                     (self.session_id, resolved_branch_id, user_turn_number),
                                 )
 
+                        # Only a successful pop supplies evidence for a newly empty branch.
+                        cursor.execute(
+                            """
+                            UPDATE branch_reservations SET is_empty = 1
+                            WHERE session_id = ? AND branch_id = ? AND clear_generation = ?
+                            AND NOT EXISTS (
+                                SELECT 1 FROM message_structure
+                                WHERE session_id = ? AND branch_id = ?
+                            )
+                            """,
+                            (
+                                self.session_id,
+                                resolved_branch_id,
+                                self._generation,
+                                self.session_id,
+                                resolved_branch_id,
+                            ),
+                        )
                         conn.commit()
 
                         if message_row is None:
@@ -615,9 +675,10 @@ class AdvancedSQLiteSession(SQLiteSession):
 
         def _clear_session_sync():
             with self._write_connection() as conn:
-                # Backfill legacy branch IDs before clearing their only durable
-                # identity evidence.
-                self._ensure_branch_reservations_table(conn)
+                conn.execute(
+                    "UPDATE branch_reservations SET is_empty = 0 WHERE session_id = ?",
+                    (self.session_id,),
+                )
                 self._ensure_session_clear_generations_table(conn)
                 conn.execute(
                     f"DELETE FROM {self.messages_table} WHERE session_id = ?",
@@ -871,29 +932,45 @@ class AdvancedSQLiteSession(SQLiteSession):
                 "Failed to resolve inserted message IDs while writing structure metadata"
             )
 
+        # Mixed planner statistics can make SQLite scan a different index for any of the maxima.
+        # Check the current schema inside the write transaction so older files need no migration.
+        usable_indexes = {
+            row[1] for row in conn.execute("PRAGMA index_list(message_structure)") if not row[4]
+        }
+        branch_index, branch_index_sql = self._branch_turn_index
+        if conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", (branch_index,)
+        ).fetchone() == (branch_index_sql,):
+            usable_indexes.add(branch_index)
+
+        def indexed_by(name: str) -> str:
+            return f"INDEXED BY {name}" if name in usable_indexes else ""
+
         # Get current max sequence number (global).
         with closing(conn.cursor()) as cursor:
             cursor.execute(
-                """
+                f"""
                 SELECT COALESCE(MAX(sequence_number), 0)
-                FROM message_structure
+                FROM message_structure {indexed_by("idx_structure_session_seq")}
                 WHERE session_id = ?
             """,
                 (self.session_id,),
             )
             seq_start = cursor.fetchone()[0]
 
-        # Get current turn numbers atomically with a single query.
+        # Separate the maxima so SQLite can seek to the end of each turn index.
         with closing(conn.cursor()) as cursor:
             cursor.execute(
-                """
+                f"""
                 SELECT
-                    COALESCE(MAX(user_turn_number), 0) as max_global_turn,
-                    COALESCE(MAX(branch_turn_number), 0) as max_branch_turn
-                FROM message_structure
-                WHERE session_id = ? AND branch_id = ?
+                    (SELECT COALESCE(MAX(user_turn_number), 0)
+                     FROM message_structure {indexed_by("idx_structure_turn")}
+                     WHERE session_id = ? AND branch_id = ?),
+                    (SELECT COALESCE(MAX(branch_turn_number), 0)
+                     FROM message_structure {indexed_by(branch_index)}
+                     WHERE session_id = ? AND branch_id = ? AND branch_turn_number IS NOT NULL)
             """,
-                (self.session_id, target_branch),
+                (self.session_id, target_branch, self.session_id, target_branch),
             )
             result = cursor.fetchone()
             current_turn = result[0] if result else 0
@@ -955,20 +1032,36 @@ class AdvancedSQLiteSession(SQLiteSession):
 
         return await _await_mutation(asyncio.to_thread(_cleanup_sync))
 
-    def _cleanup_orphaned_messages_sync(self, conn: sqlite3.Connection) -> int:
+    def _cleanup_orphaned_messages_sync(
+        self, conn: sqlite3.Connection, *, message_id: int | None = None
+    ) -> int:
         with closing(conn.cursor()) as cursor:
-            cursor.execute(
-                f"""
-                DELETE FROM {self.messages_table}
-                WHERE session_id = ?
-                AND id NOT IN (
-                    SELECT message_id
-                    FROM message_structure ms
-                    WHERE ms.session_id = ?
+            if message_id is not None:
+                cursor.execute(
+                    f"""
+                    DELETE FROM {self.messages_table}
+                    WHERE id = ? AND session_id = ?
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM message_structure
+                        WHERE session_id = ? AND message_id = ?
+                    )
+                    """,
+                    (message_id, self.session_id, self.session_id, message_id),
                 )
-                """,
-                (self.session_id, self.session_id),
-            )
+            else:
+                cursor.execute(
+                    f"""
+                    DELETE FROM {self.messages_table}
+                    WHERE session_id = ?
+                    AND id NOT IN (
+                        SELECT message_id
+                        FROM message_structure ms
+                        WHERE ms.session_id = ?
+                    )
+                    """,
+                    (self.session_id, self.session_id),
+                )
 
             deleted_count = cursor.rowcount
             if deleted_count:
@@ -1077,10 +1170,15 @@ class AdvancedSQLiteSession(SQLiteSession):
             ValueError: If turn doesn't exist, doesn't contain a user message, or
                 `branch_name` is blank or has already been used in this session.
         """
+        return await self._create_branch(lambda conn, branch_id: turn_number, branch_name)
+
+    async def _create_branch(
+        self, resolve_turn: Callable[[sqlite3.Connection, str], int], branch_name: str | None
+    ) -> str:
         if branch_name is not None and not branch_name.strip():
             raise ValueError("Branch name cannot be empty")
 
-        async def _create_and_switch() -> tuple[str, Any, str]:
+        async def _create_and_switch() -> tuple[str, Any, str, int]:
             # Copying the branch is the first durable side effect. Keep the
             # generation-guarded pointer update in the same completion-owned task.
             (
@@ -1088,15 +1186,16 @@ class AdvancedSQLiteSession(SQLiteSession):
                 turn_content,
                 source_branch_id,
                 generation,
-            ) = await self._copy_messages_to_new_branch(branch_name, turn_number)
+                turn_number,
+            ) = await self._copy_messages_to_new_branch(branch_name, resolve_turn)
             await asyncio.to_thread(
                 self._commit_branch_pointer,
                 resolved_name,
                 generation,
             )
-            return resolved_name, turn_content, source_branch_id
+            return resolved_name, turn_content, source_branch_id, turn_number
 
-        resolved_branch_name, turn_content, source_branch_id = await _await_mutation(
+        resolved_branch_name, turn_content, source_branch_id, turn_number = await _await_mutation(
             _create_and_switch()
         )
 
@@ -1134,13 +1233,14 @@ class AdvancedSQLiteSession(SQLiteSession):
             ValueError: If no matching turns are found or `branch_name` is blank or has
                 already been used in this session.
         """
-        matching_turns = await self.find_turns_by_content(search_term)
-        if not matching_turns:
-            raise ValueError(f"No user turns found containing '{search_term}'")
 
-        # Use the first (earliest) match
-        turn_number = matching_turns[0]["turn"]
-        return await self.create_branch_from_turn(turn_number, branch_name)
+        def _resolve_turn(conn: sqlite3.Connection, branch_id: str) -> int:
+            matches = self._find_turns_by_content(conn, branch_id, search_term, first_only=True)
+            if not matches:
+                raise ValueError(f"No user turns found containing '{search_term}'")
+            return cast(int, matches[0]["turn"])
+
+        return await self._create_branch(_resolve_turn, branch_name)
 
     async def switch_to_branch(self, branch_id: str) -> None:
         """Switch to a different branch.
@@ -1158,17 +1258,7 @@ class AdvancedSQLiteSession(SQLiteSession):
             with self._write_connection() as conn:
                 self._ensure_session_clear_generations_table(conn)
                 with closing(conn.cursor()) as cursor:
-                    cursor.execute(
-                        """
-                        SELECT COUNT(*) FROM message_structure
-                        WHERE session_id = ? AND branch_id = ?
-                    """,
-                        (self.session_id, branch_id),
-                    )
-
-                    count = cursor.fetchone()[0]
-                    if count == 0:
-                        raise ValueError(f"Branch '{branch_id}' does not exist")
+                    self._require_active_branch(conn, branch_id)
                     generation = cast(
                         int,
                         cursor.execute(
@@ -1212,41 +1302,23 @@ class AdvancedSQLiteSession(SQLiteSession):
         if branch_id == "main":
             raise ValueError("Cannot delete the 'main' branch")
 
-        # Check if trying to delete current branch
-        if branch_id == self._current_branch_id:
-            if not force:
-                raise ValueError(
-                    f"Cannot delete current branch '{branch_id}'. Use force=True or switch branches first"  # noqa: E501
-                )
-            else:
-                # Confirm the branch is known before switching away from it; the delete
-                # below raises for an unknown branch, which would otherwise leave the
-                # session pointing at 'main'.
-                if not any(
-                    branch["branch_id"] == branch_id for branch in await self.list_branches()
-                ):
-                    raise ValueError(f"Branch '{branch_id}' does not exist")
-                # Switch to main before deleting
-                await self.switch_to_branch("main")
-
         def _delete_sync():
             """Synchronous helper to delete branch and associated data."""
             with self._write_connection() as conn:
-                # Backfill legacy branch IDs before deleting their message structure.
-                self._ensure_branch_reservations_table(conn)
+                if branch_id == self._current_branch_id and not force:
+                    raise ValueError(
+                        f"Cannot delete current branch '{branch_id}'. "
+                        "Use force=True or switch branches first"
+                    )
                 with closing(conn.cursor()) as cursor:
-                    # First verify the branch exists
+                    self._require_active_branch(conn, branch_id)
                     cursor.execute(
                         """
-                        SELECT COUNT(*) FROM message_structure
+                        UPDATE branch_reservations SET is_empty = 0
                         WHERE session_id = ? AND branch_id = ?
-                    """,
+                        """,
                         (self.session_id, branch_id),
                     )
-
-                    count = cursor.fetchone()[0]
-                    if count == 0:
-                        raise ValueError(f"Branch '{branch_id}' does not exist")
 
                     # Delete from turn_usage first (foreign key constraint)
                     cursor.execute(
@@ -1273,6 +1345,8 @@ class AdvancedSQLiteSession(SQLiteSession):
                     orphaned_messages_deleted = self._cleanup_orphaned_messages_sync(conn)
 
                 conn.commit()
+                if branch_id == self._current_branch_id:
+                    self._branch_state = ("main", self._generation)
 
                 return usage_deleted, structure_deleted, orphaned_messages_deleted
 
@@ -1310,13 +1384,22 @@ class AdvancedSQLiteSession(SQLiteSession):
                     cursor.execute(
                         """
                         SELECT
-                            ms.branch_id,
-                            COUNT(*) as message_count,
+                            br.branch_id,
+                            COUNT(ms.id) as message_count,
                             COUNT(CASE WHEN ms.message_type = 'user' THEN 1 END) as user_turns,
-                            MIN(ms.created_at) as created_at
-                        FROM message_structure ms
-                        WHERE ms.session_id = ?
-                        GROUP BY ms.branch_id
+                            br.active_since as created_at
+                        FROM branch_reservations br
+                        LEFT JOIN message_structure ms
+                            ON ms.session_id = br.session_id AND ms.branch_id = br.branch_id
+                        WHERE br.session_id = ? AND (
+                            ms.id IS NOT NULL OR (
+                                br.is_empty = 1 AND br.clear_generation = COALESCE((
+                                    SELECT generation FROM session_clear_generations
+                                    WHERE session_id = br.session_id
+                                ), 0)
+                            )
+                        )
+                        GROUP BY br.branch_id
                         ORDER BY created_at
                     """,
                         (self.session_id,),
@@ -1339,8 +1422,39 @@ class AdvancedSQLiteSession(SQLiteSession):
 
         return await asyncio.to_thread(_list_branches_sync)
 
-    def _ensure_branch_reservations_table(self, conn: sqlite3.Connection) -> None:
-        """Create the reservation table and backfill populated branches for this session."""
+    def _require_active_branch(self, conn: sqlite3.Connection, branch_id: str) -> None:
+        row = conn.execute(
+            """
+            SELECT 1 FROM branch_reservations br
+            WHERE session_id = ? AND branch_id = ? AND (
+                EXISTS (
+                    SELECT 1 FROM message_structure ms
+                    WHERE ms.session_id = br.session_id AND ms.branch_id = br.branch_id
+                ) OR (
+                    is_empty = 1 AND clear_generation = COALESCE((
+                        SELECT generation FROM session_clear_generations
+                        WHERE session_id = br.session_id
+                    ), 0)
+                )
+            )
+            """,
+            (self.session_id, branch_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Branch '{branch_id}' does not exist")
+
+    def _init_branch_reservations(self, conn: sqlite3.Connection) -> None:
+        """Keep populated history authoritative and record explicit emptiness separately."""
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(branch_reservations)")}
+        if "is_empty" in columns:
+            return
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        # A concurrent opener may have finished initialization while this one waited.
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(branch_reservations)")}
+        if "is_empty" in columns:
+            return
+        self._ensure_session_clear_generations_table(conn)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS branch_reservations (
                 session_id TEXT NOT NULL,
@@ -1348,29 +1462,69 @@ class AdvancedSQLiteSession(SQLiteSession):
                 PRIMARY KEY (session_id, branch_id)
             )
         """)
-        missing_branch = conn.execute(
-            """
-            SELECT 1
-            FROM message_structure ms
-            WHERE ms.session_id = ?
-            AND NOT EXISTS (
-                SELECT 1 FROM branch_reservations br
-                WHERE br.session_id = ms.session_id AND br.branch_id = ms.branch_id
-            )
-            LIMIT 1
-            """,
-            (self.session_id,),
-        ).fetchone()
-        if missing_branch is not None:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO branch_reservations (session_id, branch_id)
-                SELECT DISTINCT session_id, branch_id
-                FROM message_structure
-                WHERE session_id = ?
-                """,
-                (self.session_id,),
-            )
+        had_active_since = "active_since" in columns
+        if not had_active_since:
+            conn.execute("ALTER TABLE branch_reservations ADD COLUMN active_since TIMESTAMP")
+        conn.execute(
+            "ALTER TABLE branch_reservations ADD COLUMN clear_generation INTEGER NOT NULL DEFAULT 0"
+        )
+        conn.execute(
+            "ALTER TABLE branch_reservations ADD COLUMN is_empty INTEGER NOT NULL DEFAULT 0"
+        )
+        conn.execute("""
+            INSERT OR IGNORE INTO branch_reservations (session_id, branch_id)
+            SELECT DISTINCT session_id, branch_id FROM message_structure
+        """)
+        # A non-null prototype timestamp records an explicitly active branch.
+        if had_active_since:
+            conn.execute("""
+                UPDATE branch_reservations SET is_empty = 1
+                WHERE active_since IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM message_structure ms
+                    WHERE ms.session_id = branch_reservations.session_id
+                    AND ms.branch_id = branch_reservations.branch_id
+                )
+            """)
+        # Preserve populated legacy birth times without reviving NULL-only reservations.
+        conn.execute("""
+            UPDATE branch_reservations SET
+                active_since = COALESCE(active_since, (
+                    SELECT MIN(created_at) FROM message_structure ms
+                    WHERE ms.session_id = branch_reservations.session_id
+                    AND ms.branch_id = branch_reservations.branch_id
+                )),
+                clear_generation = COALESCE((
+                    SELECT generation FROM session_clear_generations sg
+                    WHERE sg.session_id = branch_reservations.session_id
+                ), 0)
+        """)
+
+        # Older writers cannot retire our empty marker themselves. Retire it on their
+        # first actual insert, so a subsequent older delete cannot revive an empty branch.
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS branch_reservations_record_fill
+            AFTER INSERT ON message_structure
+            BEGIN
+                INSERT INTO branch_reservations
+                    (session_id, branch_id, active_since, clear_generation, is_empty)
+                VALUES (
+                    NEW.session_id, NEW.branch_id, NEW.created_at,
+                    COALESCE((SELECT generation FROM session_clear_generations
+                              WHERE session_id = NEW.session_id), 0),
+                    0
+                )
+                ON CONFLICT (session_id, branch_id) DO UPDATE SET
+                    active_since = CASE
+                        WHEN clear_generation = excluded.clear_generation
+                        THEN COALESCE(active_since, excluded.active_since)
+                        ELSE excluded.active_since
+                    END,
+                    clear_generation = excluded.clear_generation,
+                    is_empty = 0
+                WHERE is_empty = 1 OR active_since IS NULL
+                    OR clear_generation != excluded.clear_generation;
+            END
+        """)
 
     def _ensure_session_clear_generations_table(self, conn: sqlite3.Connection) -> None:
         """Create and initialize the durable clear generation for this session."""
@@ -1436,10 +1590,11 @@ class AdvancedSQLiteSession(SQLiteSession):
         if new_branch_id is not None:
             cursor.execute(
                 """
-                INSERT OR IGNORE INTO branch_reservations (session_id, branch_id)
-                VALUES (?, ?)
+                INSERT OR IGNORE INTO branch_reservations
+                    (session_id, branch_id, active_since, clear_generation, is_empty)
+                VALUES (?, ?, CURRENT_TIMESTAMP, ?, 1)
                 """,
-                (self.session_id, new_branch_id),
+                (self.session_id, new_branch_id, self._generation),
             )
             if cursor.rowcount == 0:
                 raise ValueError(
@@ -1453,10 +1608,11 @@ class AdvancedSQLiteSession(SQLiteSession):
         while True:
             cursor.execute(
                 """
-                INSERT OR IGNORE INTO branch_reservations (session_id, branch_id)
-                VALUES (?, ?)
+                INSERT OR IGNORE INTO branch_reservations
+                    (session_id, branch_id, active_since, clear_generation, is_empty)
+                VALUES (?, ?, CURRENT_TIMESTAMP, ?, 1)
                 """,
-                (self.session_id, branch_id),
+                (self.session_id, branch_id, self._generation),
             )
             if cursor.rowcount == 1:
                 return branch_id
@@ -1464,29 +1620,29 @@ class AdvancedSQLiteSession(SQLiteSession):
             branch_id = f"{base_branch_id}_{suffix}"
 
     async def _copy_messages_to_new_branch(
-        self, new_branch_id: str | None, from_turn_number: int
-    ) -> tuple[str, Any, str, int]:
+        self, new_branch_id: str | None, resolve_turn: Callable[[sqlite3.Connection, str], int]
+    ) -> tuple[str, Any, str, int, int]:
         """Copy messages before the branch point to the new branch.
 
         Args:
             new_branch_id: The ID of the new branch, or None to generate an unused ID.
-            from_turn_number: The turn number to copy messages up to (exclusive).
+            resolve_turn: Resolve the branch point in the same transaction as the copy.
         Returns:
-            The resolved branch ID, source preview, source branch, and clear generation.
+            The new branch ID, source preview, source branch, generation, and matched turn.
 
         Raises:
             ValueError: If `new_branch_id` has already been used in this session.
         """
 
-        def _copy_sync() -> tuple[str, Any, str, int]:
+        def _copy_sync() -> tuple[str, Any, str, int, int]:
             """Synchronous helper to copy messages to new branch."""
             with self._write_connection() as conn:
                 # Acquire SQLite's write reservation before checking the branch ID so
                 # sessions in other processes cannot pass the same check concurrently.
                 conn.execute("BEGIN IMMEDIATE")
-                self._ensure_branch_reservations_table(conn)
                 self._refresh_branch_after_external_clear(conn)
                 source_branch_id, generation = self._branch_state
+                from_turn_number = resolve_turn(conn, source_branch_id)
                 with closing(conn.cursor()) as cursor:
                     cursor.execute(
                         f"""
@@ -1580,7 +1736,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                         )
 
                 conn.commit()
-                return branch_id, turn_content, source_branch_id, generation
+                return branch_id, turn_content, source_branch_id, generation, from_turn_number
 
         return await asyncio.to_thread(_copy_sync)
 
@@ -1654,59 +1810,70 @@ class AdvancedSQLiteSession(SQLiteSession):
         """
 
         def _search_sync():
-            """Synchronous helper to search turns by content."""
-            encoded_term = json.dumps(search_term)[1:-1]
-            for char in ("\\", "%", "_"):
-                encoded_term = encoded_term.replace(char, "\\" + char)
-            # Preserve SQLite LIKE's ASCII-only case-insensitive matching.
-            search_pattern = re.compile(re.escape(search_term), re.IGNORECASE | re.ASCII)
             with self._locked_connection() as conn:
                 resolved_branch_id = self._resolve_read_branch(conn, branch_id)
-                with closing(conn.cursor()) as cursor:
-                    cursor.execute(
-                        f"""
-                        SELECT
-                            ms.branch_turn_number,
-                            am.message_data,
-                            ms.created_at
-                        FROM message_structure ms
-                        JOIN {self.messages_table} am ON ms.message_id = am.id
-                        WHERE ms.session_id = ? AND ms.branch_id = ?
-                        AND ms.message_type = 'user'
-                        AND am.message_data LIKE ? ESCAPE '\\'
-                        ORDER BY ms.branch_turn_number
-                    """,
-                        (self.session_id, resolved_branch_id, f"%{encoded_term}%"),
-                    )
-
-                    matches = []
-                    for row in cursor.fetchall():
-                        turn_num, message_data, created_at = row
-                        try:
-                            content = json.loads(message_data).get("content", "")
-                            # An encoded match can start inside a literal JSON escape.
-                            texts = (
-                                [content]
-                                if isinstance(content, str)
-                                else [part.get("text", "") for part in content]
-                            )
-                            if not any(search_pattern.search(text) for text in texts):
-                                continue
-                            matches.append(
-                                {
-                                    "turn": turn_num,
-                                    "content": _content_preview(content),
-                                    "full_content": content,
-                                    "timestamp": created_at,
-                                    "can_branch": True,
-                                }
-                            )
-                        except (json.JSONDecodeError, AttributeError):
-                            continue
-
-                    return matches
+                return self._find_turns_by_content(conn, resolved_branch_id, search_term)
 
         return await asyncio.to_thread(_search_sync)
+
+    def _find_turns_by_content(
+        self,
+        conn: sqlite3.Connection,
+        branch_id: str,
+        search_term: str,
+        *,
+        first_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        encoded_term = json.dumps(search_term)[1:-1]
+        for char in ("\\", "%", "_"):
+            encoded_term = encoded_term.replace(char, "\\" + char)
+        # Preserve SQLite LIKE's ASCII-only case-insensitive matching.
+        search_pattern = re.compile(re.escape(search_term), re.IGNORECASE | re.ASCII)
+        with closing(conn.cursor()) as cursor:
+            cursor.execute(
+                f"""
+                SELECT
+                    ms.branch_turn_number,
+                    am.message_data,
+                    ms.created_at
+                FROM message_structure ms
+                JOIN {self.messages_table} am ON ms.message_id = am.id
+                WHERE ms.session_id = ? AND ms.branch_id = ?
+                AND ms.message_type = 'user'
+                AND am.message_data LIKE ? ESCAPE '\\'
+                ORDER BY ms.branch_turn_number
+            """,
+                (self.session_id, branch_id, f"%{encoded_term}%"),
+            )
+
+            matches = []
+            for row in cursor:
+                turn_num, message_data, created_at = row
+                try:
+                    content = json.loads(message_data).get("content", "")
+                    # An encoded match can start inside a literal JSON escape.
+                    texts = (
+                        [content]
+                        if isinstance(content, str)
+                        else [part.get("text", "") for part in content]
+                    )
+                    if not any(search_pattern.search(text) for text in texts):
+                        continue
+                    matches.append(
+                        {
+                            "turn": turn_num,
+                            "content": _content_preview(content),
+                            "full_content": content,
+                            "timestamp": created_at,
+                            "can_branch": True,
+                        }
+                    )
+                    if first_only:
+                        break
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+
+            return matches
 
     async def get_conversation_by_turns(
         self, branch_id: str | None = None

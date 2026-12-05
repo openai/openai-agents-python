@@ -25,8 +25,10 @@ from openai.types.responses import (
     ResponseOutputText,
     ResponseReasoningItem,
     ResponseRefusalDeltaEvent,
+    ToolChoiceFunction,
 )
 
+from agents import Agent, RunConfig, Runner, function_tool
 from agents.extensions.models.litellm_model import LitellmModel
 from agents.extensions.models.litellm_provider import LitellmProvider
 from agents.items import TResponseStreamEvent
@@ -809,6 +811,37 @@ def _text_chunk(text: str) -> ChatCompletionChunk:
         object="chat.completion.chunk",
         choices=[Choice(index=0, delta=ChoiceDelta(content=text))],
     )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_litellm_stream_preserves_named_function_choice(monkeypatch) -> None:
+    # Mock only the provider so real Chat Completions conversion and stream cleanup run.
+    stream = _ClosableChatStream([_text_chunk("done")])
+    requests = []
+
+    async def acompletion(**kwargs: Any) -> _ClosableChatStream:
+        requests.append(kwargs)
+        return stream
+
+    monkeypatch.setattr("litellm.acompletion", acompletion)
+    agent = Agent(
+        name="test",
+        model=LitellmModel(model="gpt-4"),
+        tools=[function_tool(lambda: "ok", name_override="web_search")],
+        model_settings=ModelSettings(tool_choice="web_search"),
+    )
+    result = Runner.run_streamed(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+    choices = [
+        event.data.response.tool_choice
+        async for event in result.stream_events()
+        if event.type == "raw_response_event" and event.data.type == "response.created"
+    ]
+
+    assert requests[0]["tool_choice"] == {"type": "function", "function": {"name": "web_search"}}
+    assert choices == [ToolChoiceFunction(type="function", name="web_search")]
+    assert result.final_output == "done"
+    assert stream.aclose_calls == 1
 
 
 def _patch_fetch_response(monkeypatch, provider_stream: _ClosableChatStream) -> None:

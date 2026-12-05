@@ -233,7 +233,7 @@ serve-docs:
 
 .PHONY: deploy-docs
 deploy-docs:
-	uv run mkdocs gh-deploy --force --verbose
+	gh workflow run docs.yml --ref main
 
 .PHONY: check
 check: format-check lint typecheck tests

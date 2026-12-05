@@ -42,6 +42,7 @@ from agents.items import (
 )
 from agents.lifecycle import RunHooks
 from agents.memory import OpenAIResponsesCompactionSession, Session, SQLiteSession
+from agents.models.fake_id import FAKE_RESPONSES_ID
 from agents.result import RunResultStreaming, ToInputListMode
 from agents.run import RunConfig
 from agents.run_context import RunContextWrapper
@@ -2769,6 +2770,91 @@ async def test_fresh_streamed_handoff_failed_guardrail_state_cannot_resume(
             await _run_session_resume(triage, checkpoint, session, retry_streamed)
     assert len(model.calls) == 1
     assert _call_pair(await session.get_items(), "handoff-1") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_id", ["resp-handoff", None])
+async def test_resume_legacy_streamed_placeholder_uses_last_available_response_id(
+    previous_id: str | None,
+) -> None:
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        return "ok"
+
+    model = ScriptedModel()
+    delegate = Agent(name="delegate", model=model, tools=[confirm])
+    triage = Agent(name="triage", model=model, handoffs=[delegate])
+    if previous_id is not None:
+        model.enqueue(
+            {
+                "output": [get_function_tool_call("transfer_to_delegate", "{}", call_id="handoff")],
+                "response_id": previous_id,
+            }
+        )
+    model.enqueue(
+        {
+            "output": [get_function_tool_call("confirm", "{}", call_id="confirm")],
+            "response_id": FAKE_RESPONSES_ID,
+        }
+    )
+    model.enqueue([get_text_message("done")])
+    start = triage if previous_id is not None else delegate
+    result = Runner.run_streamed(start, "hello", previous_response_id="resp-seed")
+    async for _ in result.stream_events():
+        pass
+    payload = result.to_state().to_json()
+    # Older streaming runners saved the placeholder in both the turn and the chain.
+    payload["previous_response_id"] = FAKE_RESPONSES_ID
+    payload["model_responses"][-1]["response_id"] = FAKE_RESPONSES_ID
+    state = await RunState.from_json(start, payload)
+    state.approve(state.get_interruptions()[0])
+
+    resumed = await Runner.run(start, state)
+
+    assert resumed.final_output == "done"
+    assert resumed.raw_responses[-2].response_id is None
+    assert model.calls[-1].previous_response_id == previous_id
+
+
+@pytest.mark.asyncio
+async def test_resume_legacy_pending_write_skips_placeholder_compaction() -> None:
+    checked_ids: list[str | None] = []
+
+    def should_compact(context: dict[str, Any]) -> bool:
+        checked_ids.append(context["response_id"])
+        return False
+
+    backend = _FailSecondAddItemsSession()
+    session = OpenAIResponsesCompactionSession(
+        "legacy-write",
+        underlying_session=backend,
+        client=cast(Any, SimpleNamespace()),
+        should_trigger_compaction=should_compact,
+    )
+    model = ScriptedModel(
+        [
+            {
+                "output": [get_function_tool_call("transfer_to_delegate", "{}", call_id="handoff")],
+                "response_id": FAKE_RESPONSES_ID,
+            },
+            {"output": [get_text_message("done")], "response_id": "resp-delegate"},
+        ]
+    )
+    delegate = Agent(name="delegate", model=model)
+    triage = Agent(name="triage", model=model, handoffs=[delegate])
+    result = Runner.run_streamed(triage, "hello", session=session)
+    with pytest.raises(RuntimeError, match="session append failed"):
+        async for _ in result.stream_events():
+            pass
+    payload = result.to_state().to_json()
+    # The failed append kept a separate copy of the ID in the older checkpoint.
+    payload["pending_session_write"]["response_id"] = FAKE_RESPONSES_ID
+    state = await RunState.from_json(triage, payload)
+
+    resumed = await Runner.run(triage, state, session=session)
+
+    assert resumed.final_output == "done"
+    assert checked_ids == ["resp-delegate"]
 
 
 @pytest.mark.asyncio

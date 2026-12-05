@@ -932,6 +932,12 @@ class BaseSandboxSession(abc.ABC):
         :raises: FileNotFoundError: If the path does not exist.
         """
 
+    async def _read_for_availability(
+        self, path: Path, *, user: str | User | None = None
+    ) -> io.IOBase:
+        """Open the ordinary read route unless a backend supports a compatible prefix."""
+        return await self.read(path, user=user)
+
     async def read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         """Read a prefix of at most ``max_bytes`` bytes.
 

@@ -99,7 +99,7 @@ class InputGuardrail(Generic[TContext]):
 
     run_in_parallel: bool = True
     """Whether the guardrail runs concurrently with the agent (True, default) or before
-    the agent starts (False).
+    the agent starts (False). Handoff checks always block the destination model.
     """
 
     def get_name(self) -> str:
@@ -201,12 +201,18 @@ _InputGuardrailFuncAsync = Callable[
 @overload
 def input_guardrail(
     func: _InputGuardrailFuncSync[TContext_co],
+    *,
+    name: str | None = None,
+    run_in_parallel: bool = True,
 ) -> InputGuardrail[TContext_co]: ...
 
 
 @overload
 def input_guardrail(
     func: _InputGuardrailFuncAsync[TContext_co],
+    *,
+    name: str | None = None,
+    run_in_parallel: bool = True,
 ) -> InputGuardrail[TContext_co]: ...
 
 
@@ -249,7 +255,7 @@ def input_guardrail(
         func: The guardrail function to wrap.
         name: Optional name for the guardrail. If not provided, uses the function's name.
         run_in_parallel: Whether to run the guardrail concurrently with the agent (True, default)
-            or before the agent starts (False).
+            or before the agent starts (False). Handoff checks always block the destination model.
     """
 
     def decorator(
@@ -283,12 +289,16 @@ _OutputGuardrailFuncAsync = Callable[
 @overload
 def output_guardrail(
     func: _OutputGuardrailFuncSync[TContext_co],
+    *,
+    name: str | None = None,
 ) -> OutputGuardrail[TContext_co]: ...
 
 
 @overload
 def output_guardrail(
     func: _OutputGuardrailFuncAsync[TContext_co],
+    *,
+    name: str | None = None,
 ) -> OutputGuardrail[TContext_co]: ...
 
 

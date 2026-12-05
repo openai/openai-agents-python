@@ -122,19 +122,26 @@ SDK는 컨테이너를 생성할 때 이러한 키-값 쌍을 Docker에 전달�
 
 마운트는 임시 작업 공간 항목으로 취급됩니다. 스냅샷 및 영속성 처리 과정에서는 마운트된 원격 스토리지를 저장된 작업 공간에 복사하지 않고 마운트된 경로를 분리하거나 건너뜁니다.
 
-일반 로컬/컨테이너 전략은 다음과 같습니다.
-
 <div class="sandbox-nowrap-first-column-table" markdown="1">
 
 | 전략 또는 패턴 | 사용하는 경우 | 참고 |
 | --- | --- | --- |
-| `InContainerMountStrategy(pattern=RcloneMountPattern(...))` | 샌드박스 이미지에서 `rclone`을 실행할 수 있는 경우 | S3, GCS, R2, Azure Blob, Box를 지원합니다. `RcloneMountPattern`은 `fuse` 모드 또는 `nfs` 모드로 실행할 수 있습니다. |
-| `InContainerMountStrategy(pattern=MountpointMountPattern(...))` | 이미지에 `mount-s3`가 있고 Mountpoint 방식의 S3 또는 S3 호환 접근을 사용하려는 경우 | `S3Mount`과 `GCSMount`를 지원합니다. |
-| `InContainerMountStrategy(pattern=FuseMountPattern(...))` | 이미지에 `blobfuse2`과 FUSE 지원이 있는 경우 | `AzureBlobMount`을 지원합니다. |
-| `InContainerMountStrategy(pattern=S3FilesMountPattern(...))` | 이미지에 `mount.s3files`가 있고 기존 S3 Files 마운트 대상에 접근할 수 있는 경우 | `S3FilesMount`을 지원합니다. |
-| `DockerVolumeMountStrategy(driver=...)` | 컨테이너가 시작되기 전에 Docker에서 볼륨 드라이버 기반 마운트를 연결해야 하는 경우 | Docker 전용입니다. S3, GCS, R2, Azure Blob, Box는 `rclone`를 통해 마운트할 수 있고, S3와 GCS는 `mountpoint`을 통해서도 마운트할 수 있습니다. |
+| `InContainerMountStrategy(pattern=RcloneMountPattern(...))` | Docker 이외의 호환 샌드박스에서 `rclone`을 실행할 수 있는 경우 | S3, GCS, R2, Azure Blob, Box를 지원합니다. `RcloneMountPattern`은 `fuse` 모드 또는 `nfs` 모드로 실행할 수 있습니다. |
+| `InContainerMountStrategy(pattern=MountpointMountPattern(...))` | Docker 이외의 호환 샌드박스에 `mount-s3`가 있고 Mountpoint 방식으로 S3 또는 S3 호환 스토리지에 접근해야 하는 경우 | `S3Mount`와 `GCSMount`를 지원합니다. |
+| `InContainerMountStrategy(pattern=FuseMountPattern(...))` | Docker 이외의 호환 샌드박스에 `blobfuse2`가 있고 FUSE를 지원하는 경우 | `AzureBlobMount`를 지원합니다. |
+| `InContainerMountStrategy(pattern=S3FilesMountPattern(...))` | Docker 이외의 호환 샌드박스에 `mount.s3files`가 있고 기존 S3 Files 마운트 대상에 접근할 수 있는 경우 | `S3FilesMount`를 지원합니다. |
+| `DockerVolumeMountStrategy(driver=...)` | 컨테이너가 시작되기 전에 `DockerSandboxClient`가 볼륨 드라이버를 통해 스토리지를 마운트해야 하는 경우 | 기본 제공 샌드박스 백엔드 중 Docker만 이 전략을 지원합니다. `rclone` 드라이버는 `S3Mount`, `GCSMount`, `R2Mount`, `AzureBlobMount`, `BoxMount`를 지원합니다. `mountpoint` 드라이버는 `S3Mount`와 `GCSMount`를 지원합니다. |
 
 </div>
+
+### Docker 스토리지 마운트 업그레이드 {#upgrade-docker-storage-mounts}
+
+v0.25.0에서 Docker와 함께 `InContainerMountStrategy`를 사용했다면 다음 세션을 만들기 전에 애플리케이션의 마운트 구성을 업데이트하세요. `DockerSandboxClient`는 세션을 생성할 때도 재개할 때도 이 전략을 거부합니다. 읽기 전용 마운트도 마찬가지입니다. SDK는 세션을 재개할 때 저장된 샌드박스 상태의 마운트 항목을 사용합니다. 마운트 전략을 변경하려면 업데이트한 매니페스트로 새 세션을 만드세요.
+
+1. 애플리케이션이 관리하는 `SandboxRunConfig.manifest` 또는 `SandboxAgent.default_manifest`의 매니페스트를 업데이트하세요. Docker가 스토리지에 접근하는 방식에 맞춰 다음 중 하나를 선택하세요.
+    - **Docker 볼륨 드라이버.** 항목의 `mount_strategy`를 `DockerVolumeMountStrategy`로 바꾸고, Docker 데몬에서 호환되는 볼륨 드라이버를 사용해 스토리지에 접근할 수 있도록 구성하세요. 항목의 `mount_path`와 `read_only` 설정은 유지하세요. 기존 헬퍼 패턴의 스토리지 설정은 해당 마운트 항목의 필드나 `DockerVolumeMountStrategy.driver_options`로 옮기세요. 예를 들어 `MountpointMountPattern.options`에 버킷 접두사를 설정했다면 샌드박스에서 계속 버킷의 같은 부분을 볼 수 있도록 해당 접두사도 옮기세요.
+    - **호스트 마운트.** S3 Files나 애플리케이션에서 관리하는 다른 스토리지의 경우, 신뢰할 수 있는 구성을 통해 호스트 경로에 대한 권한을 부여하세요. 샌드박스를 시작하기 전에 애플리케이션이나 관리자가 Docker 데몬이 실행되는 머신에 스토리지를 마운트해야 합니다. 기존 마운트 항목을 제거하고 신뢰할 수 있는 애플리케이션 구성에서 `Manifest.extra_path_grants`에 `SandboxPathGrant`를 추가하세요. `host_path`에는 Docker 호스트에 있는 마운트의 절대 경로를 지정하세요. `path`에는 컨테이너 내부의 절대 POSIX 경로를 지정하세요. 대상은 작업 공간 루트 외부에 있어야 하며 루트의 상위 경로 중 어느 것과도 같아서는 안 됩니다. 예를 들어 작업 공간 루트가 `/workspace`라면 `/mnt/data`를 사용하세요. 샌드박스에 읽기 권한만 필요하면 `read_only=True`를 설정하세요. 이전 마운트 대상을 참조하는 에이전트 지침과 애플리케이션 경로도 업데이트하세요. 자세한 내용은 [매니페스트 경로 권한 부여](guide.md#manifest)를 참조하세요.
+2. 업데이트한 매니페스트로 새 세션을 만드세요. 클라이언트를 직접 사용하는 경우 `DockerSandboxClient.create()`에 매니페스트를 전달하세요. 러너를 사용하는 경우 Docker 클라이언트로 새 실행을 시작하세요. 이때 이전 `session`과 `session_state`, 이전 샌드박스 세션 상태가 포함된 `RunState`는 전달하지 마세요. 저장된 작업 공간 파일을 새 컨테이너에 복원하려면 [작업 공간 스냅샷](guide.md#start-from-a-snapshot)을 사용하세요. 새 세션의 마운트와 경로 권한은 업데이트한 매니페스트에서 가져옵니다.
 
 ## 지원되는 호스티드 플랫폼 {#supported-hosted-platforms}
 
@@ -150,10 +157,10 @@ SDK는 컨테이너를 생성할 때 이러한 키-값 쌍을 Docker에 전달�
 | --- | --- | --- |
 | `BlaxelSandboxClient` | `openai-agents[blaxel]` | [Blaxel 실행 예제](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/blaxel_runner.py) |
 | `CloudflareSandboxClient` | `openai-agents[cloudflare]` | [Cloudflare 실행 예제](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/cloudflare_runner.py) |
+| `DatabricksSandboxClient` | `databricks-openai[sandbox]` | [Databricks 실행 예제](https://github.com/databricks/databricks-ai-bridge/blob/main/integrations/openai/examples/sandbox_runner.py) |
 | `DaytonaSandboxClient` | `openai-agents[daytona]` | [Daytona 실행 예제](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/daytona/daytona_runner.py) |
 | `E2BSandboxClient` | `openai-agents[e2b]` | [E2B 실행 예제](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/e2b_runner.py) |
 | `ModalSandboxClient` | `openai-agents[modal]` | [Modal 실행 예제](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/modal_runner.py) |
-| `RunloopSandboxClient` | `openai-agents[runloop]` | [Runloop 실행 예제](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/runloop/runner.py) |
 | `VercelSandboxClient` | `openai-agents[vercel]` | [Vercel 실행 예제](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/extensions/vercel_runner.py) |
 
 </div>
@@ -180,20 +187,20 @@ options = ModalSandboxClientOptions(
 
 | 백엔드 | 마운트 참고 사항 |
 | --- | --- |
-| Docker | `InContainerMountStrategy`, `DockerVolumeMountStrategy` 같은 로컬 전략과 함께 `S3Mount`, `GCSMount`, `R2Mount`, `AzureBlobMount`, `BoxMount`, `S3FilesMount`을 지원합니다. |
+| Docker | 지원되는 스토리지 항목에는 `DockerVolumeMountStrategy`를 사용합니다. Docker 호스트에 마운트된 스토리지에는 [신뢰할 수 있는 구성으로 부여한 호스트 경로 권한](#upgrade-docker-storage-mounts)을 사용합니다. |
 | `ModalSandboxClient` | `S3Mount`, `R2Mount`, HMAC 인증을 사용하는 `GCSMount`과 함께 `ModalCloudBucketMountStrategy`를 사용하여 클라우드 버킷 마운트를 지원합니다. 인라인 자격 증명이나 이름이 지정된 Modal Secret을 사용할 수 있습니다. |
 | `CloudflareSandboxClient` | `S3Mount`, `R2Mount`, HMAC 인증을 사용하는 `GCSMount`과 함께 `CloudflareBucketMountStrategy`을 사용하여 버킷 마운트를 지원합니다. |
 | `BlaxelSandboxClient` | `BlaxelCloudBucketMountStrategy`를 `S3Mount`, `R2Mount` 또는 `GCSMount` 항목과 함께 사용하여 클라우드 버킷 마운트를 지원합니다. 또한 `agents.extensions.sandbox.blaxel`에서 모두 제공되는 `BlaxelDriveMount`와 `BlaxelDriveMountStrategy`을 사용하여 영구 Blaxel Drive를 지원합니다. |
 | `DaytonaSandboxClient` | `DaytonaCloudBucketMountStrategy`를 사용하여 `rclone`을 통한 클라우드 스토리지 마운트를 지원합니다. `S3Mount`, `GCSMount`, `R2Mount`, `AzureBlobMount`, `BoxMount`와 함께 사용합니다. |
 | `E2BSandboxClient` | `E2BCloudBucketMountStrategy`를 사용하여 `rclone`을 통한 클라우드 스토리지 마운트를 지원합니다. `S3Mount`, `GCSMount`, `R2Mount`, `AzureBlobMount`, `BoxMount`과 함께 사용합니다. |
-| `RunloopSandboxClient` | `RunloopCloudBucketMountStrategy`을 사용하여 `rclone`를 통한 클라우드 스토리지 마운트를 지원합니다. `S3Mount`, `GCSMount`, `R2Mount`, `AzureBlobMount`, `BoxMount`와 함께 사용합니다. |
 | `VercelSandboxClient` | `VercelCloudBucketMountStrategy`을 `S3Mount` 항목과 함께 사용하여 생성 시점에만 S3 및 S3 호환 버킷 마운트를 지원합니다. 마운트된 세션은 재개할 수 없으며 인라인 자격 증명에는 `allow_s3_credential_exposure=True`가 필요합니다. |
+| `DatabricksSandboxClient` | [AWS](https://docs.databricks.com/aws/en/connect/unity-catalog/cloud-storage/), [Azure](https://learn.microsoft.com/en-us/azure/databricks/connect/unity-catalog/cloud-storage/), [GCP](https://docs.databricks.com/gcp/en/connect/unity-catalog/cloud-storage/) 또는 [Cloudflare R2](https://docs.databricks.com/aws/en/connect/unity-catalog/cloud-storage/external-locations-r2)의 클라우드 스토리지를 Unity Catalog 볼륨을 통해 마운트할 수 있습니다. SDK 마운트 전략을 명시적으로 지정할 필요가 없습니다. |
 
 </div>
 
 마운트 표는 각 백엔드에서 실행할 수 있는 스토리지 유형을 설명합니다. 확인 표시는 모델이 제어하는 샌드박스 내부에서 실행되는 마운트 헬퍼의 자격 증명 경계를 우회하지 않으며, 모든 전략이 자격 증명 없이 작동할 수 있다는 의미도 아닙니다. Agents SDK는 선택한 헬퍼가 보호된 권한 없이 작동할 수 있는 경우에만 확인 절차 없이 컨테이너 내부 마운트를 허용합니다. 보호된 권한이 필요한 마운트의 경우, 신뢰할 수 있는 애플리케이션 코드가 정확한 마운트 경로에 대한 노출을 명시적으로 확인하지 않으면 샌드박스 또는 마운트 헬퍼를 시작하기 전에 거부합니다.
 
-자격 증명이 없는 `rclone` 마운트는 S3, GCS, R2, Azure Blob으로 제한됩니다. 컨테이너 내부 Box 마운트에는 비대화형 인증 소스와 해당 소스에 맞는 확인이 필요합니다. `FuseMountPattern`에는 인라인 자격 증명이 구성되지 않은 경우에도 `blobfuse2`가 환경의 Azure 권한을 탐색하므로 광범위한 확인이 필요합니다. 마찬가지로 `S3FilesMountPattern`에도 `mount.s3files`가 환경의 IAM 권한을 사용하므로 광범위한 확인이 필요합니다. 이러한 요구 사항은 Docker가 백엔드인 경우에도 적용됩니다. 아래의 확인 표시는 해당 권한 경계가 충족된 후 Docker가 마운트를 실행할 수 있음을 나타냅니다.
+컨테이너 내부 마운트를 지원하는 백엔드에서 자격 증명이 없는 `rclone` 마운트는 S3, GCS, R2, Azure Blob으로 제한됩니다. 컨테이너 내부 Box 마운트에는 비대화형 인증 소스와 해당 소스에 맞는 확인이 필요합니다. `FuseMountPattern`에는 인라인 자격 증명이 구성되지 않은 경우에도 `blobfuse2`가 환경의 Azure 권한을 탐색하므로 광범위한 확인이 필요합니다. 마찬가지로 `S3FilesMountPattern`에도 `mount.s3files`가 환경의 IAM 권한을 사용하므로 광범위한 확인이 필요합니다.
 
 이름이 `"data"`인 마운트 항목의 경우 구성된 권한과 일치하는 확인에서 반환된 `Manifest`의 복사본을 보관합니다.
 
@@ -215,15 +222,21 @@ manifest = manifest.with_in_container_mount_broad_credential_exposure_acknowledg
 
 | 백엔드 | AWS S3 | Cloudflare R2 | GCS | Azure Blob Storage | Box | S3 Files |
 | --- | --- | --- | --- | --- | --- | --- |
-| Docker | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Docker | ✓ | ✓ | ✓ | ✓ | ✓ | - |
 | `ModalSandboxClient` | ✓ | ✓ | ✓ | - | - | - |
 | `CloudflareSandboxClient` | ✓ | ✓ | ✓ | - | - | - |
 | `BlaxelSandboxClient` | ✓ | ✓ | ✓ | - | - | - |
 | `DaytonaSandboxClient` | ✓ | ✓ | ✓ | ✓ | ✓ | - |
 | `E2BSandboxClient` | ✓ | ✓ | ✓ | ✓ | ✓ | - |
-| `RunloopSandboxClient` | ✓ | ✓ | ✓ | ✓ | ✓ | - |
 | `VercelSandboxClient` | ✓ | - | - | - | - | - |
+| `DatabricksSandboxClient` | ✓ | ✓ | ✓ | - | - | - |
 
 </div>
 
+Databricks 샌드박스는 Unity Catalog를 통해 [ADLS Gen2](https://learn.microsoft.com/en-us/azure/databricks/connect/unity-catalog/cloud-storage/external-locations-adls)의 Azure 스토리지에 접근합니다.
+
 더 많은 실행 가능한 예제를 보려면 로컬, 코딩, 메모리, 핸드오프, 에이전트 구성 패턴은 [examples/sandbox/](https://github.com/openai/openai-agents-python/tree/main/examples/sandbox)를, 호스티드 샌드박스 클라이언트는 [examples/sandbox/extensions/](https://github.com/openai/openai-agents-python/tree/main/examples/sandbox/extensions)를 살펴보세요.
+
+## 외부 공급자 {#external-providers}
+
+애플리케이션은 `SandboxRunConfig(client=...)`를 통해 별도로 설치한 패키지의 샌드박스 클라이언트를 지정할 수 있습니다. 공급자를 구현할 때 지켜야 하는 규약과 실행 가능한 외부 패키지 예제는 [샌드박스 제공자 만들기](custom-providers.md)를 참조하세요.

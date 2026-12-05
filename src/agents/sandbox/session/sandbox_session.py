@@ -676,11 +676,13 @@ class SandboxSession(BaseSandboxSession):
         *,
         user: str | User | None = None,
         expected_span_errors: tuple[type[BaseException], ...] = (),
+        availability_only: bool = False,
     ) -> io.IOBase:
+        read = self._inner._read_for_availability if availability_only else self._inner.read
         return await self._annotate(
             op="read",
             start_data=_read_start_data(self, path, user=user),
-            run=lambda: self._inner.read(path, user=user),
+            run=lambda: read(path, user=user),
             expected_span_errors=expected_span_errors,
         )
 
@@ -770,11 +772,15 @@ async def _read_with_expected_span_errors(
     *,
     user: str | User | None = None,
     expected_span_errors: tuple[type[BaseException], ...],
+    availability_only: bool = False,
 ) -> io.IOBase:
     if isinstance(session, SandboxSession):
         return await session._read(
             path,
             user=user,
             expected_span_errors=expected_span_errors,
+            availability_only=availability_only,
         )
+    if availability_only:
+        return await session._read_for_availability(path, user=user)
     return await session.read(path, user=user)

@@ -8,6 +8,7 @@ import sys
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 import pytest
 from typing_extensions import Buffer
@@ -77,6 +78,22 @@ def _fifo(name: str) -> _Member:
 def _safe_extract(raw: bytes, root: Path) -> None:
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tar:
         safe_extract_tarfile(tar, root=root)
+
+
+@pytest.mark.parametrize("use_root_fd", [False, True])
+def test_safe_extract_tarfile_windows_platform_compatibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_root_fd: bool
+) -> None:
+    monkeypatch.setattr(tar_utils, "sys", SimpleNamespace(platform="win32"))
+    raw = _tar_bytes(_file("nested/data.txt", b"contents"))
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tar:
+        if use_root_fd:
+            with pytest.raises(NotImplementedError, match="not supported on Windows"):
+                safe_extract_tarfile(tar, root=tmp_path, root_fd=0)
+            assert list(tmp_path.iterdir()) == []
+        else:
+            safe_extract_tarfile(tar, root=tmp_path)
+            assert (tmp_path / "nested/data.txt").read_bytes() == b"contents"
 
 
 def test_safe_extract_tarfile_preserves_venv_style_symlinks(tmp_path: Path) -> None:

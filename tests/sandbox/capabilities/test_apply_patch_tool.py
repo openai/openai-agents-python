@@ -19,7 +19,7 @@ from agents.run_internal.run_steps import NextStepInterruption, ToolRunApplyPatc
 from agents.run_internal.tool_actions import ApplyPatchAction, CustomToolAction
 from agents.run_state import RunState
 from agents.sandbox import SandboxWorkspaceScope
-from agents.sandbox.capabilities.tools import SandboxApplyPatchTool
+from agents.sandbox.capabilities.tools import SandboxApplyPatchEditor, SandboxApplyPatchTool
 from agents.sandbox.errors import ApplyPatchDecodeError, ApplyPatchFileNotFoundError
 from agents.sandbox.types import User
 from agents.testing import scripted_sandbox_session
@@ -179,6 +179,47 @@ class TestSandboxApplyPatchTool:
 
         assert isinstance(result, ToolApprovalItem)
         assert checked_paths == [(expected_path, expected_move_to)]
+
+    @pytest.mark.asyncio
+    async def test_custom_patch_uses_enclosing_call_id_for_every_operation(self) -> None:
+        checked: list[tuple[str, str | None, str]] = []
+        executed: list[tuple[str, str | None]] = []
+
+        async def needs_approval(
+            _ctx: RunContextWrapper[Any], operation: ApplyPatchOperation, call_id: str
+        ) -> bool:
+            checked.append((operation.path, operation.call_id, call_id))
+            return False
+
+        class RecordingEditor(SandboxApplyPatchEditor):
+            async def create_file(self, operation: ApplyPatchOperation) -> ApplyPatchResult:
+                executed.append((operation.path, operation.call_id))
+                return await super().create_file(operation)
+
+        # Keep the files in memory so the test can verify both edits under the scoped cwd.
+        session = ApplyPatchSession()
+        scope = SandboxWorkspaceScope.from_cwd("tasks")
+        tool = SandboxApplyPatchTool(
+            session=session, workspace_scope=scope, needs_approval=needs_approval
+        )
+        tool.editor = RecordingEditor(session, workspace_scope=scope)
+
+        result = await _execute_custom_tool_call(
+            tool,
+            context_wrapper=make_context_wrapper(),
+            call_id="outer",
+            raw_input=json.dumps(
+                [
+                    {"type": "create_file", "path": "a", "diff": "+a\n", "call_id": "inner"},
+                    {"type": "create_file", "path": "b", "diff": "+b\n"},
+                ]
+            ),
+        )
+
+        assert checked == [("tasks/a", "outer", "outer"), ("tasks/b", "outer", "outer")]
+        assert executed == [("a", "outer"), ("b", "outer")]
+        assert result.output == "Created a\nCreated b"
+        assert session.files == {Path("/workspace/tasks/a"): b"a", Path("/workspace/tasks/b"): b"b"}
 
     @pytest.mark.parametrize("round_trip", [False, True], ids=["in-memory", "json"])
     @pytest.mark.parametrize("native_approved", [True, False])

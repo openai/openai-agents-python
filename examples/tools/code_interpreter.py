@@ -15,8 +15,7 @@ async def main():
     agent = Agent(
         name="Code interpreter",
         # Note: using gpt-5-class models with streaming for this tool may require org verification.
-        # Code interpreter does not support gpt-5 minimal reasoning effort; use default effort.
-        model="gpt-5.6-sol",
+        model="gpt-6.2-sol",
         instructions=(
             "Always use the code interpreter tool to solve numeric problems, and show the code "
             "you ran when possible."

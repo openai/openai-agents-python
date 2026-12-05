@@ -526,24 +526,32 @@ async def test_immediate_cancel_clears_queues():
 
 
 @pytest.mark.asyncio
-async def test_soft_cancel_does_not_clear_queues_immediately():
-    """Verify soft cancel does NOT clear queues immediately."""
-    model = ScriptedModel()
-    agent = Agent(name="Assistant", model=model)
+async def test_soft_cancel_preserves_buffered_agent_update():
+    model_started = asyncio.Event()
+    release_model = asyncio.Event()
 
+    async def respond(_):
+        model_started.set()
+        await release_model.wait()
+        return [get_text_message("Done")]
+
+    agent = Agent(name="Assistant", model=ScriptedModel([{"responder": respond}]))
     result = Runner.run_streamed(agent, input="Hello")
 
-    # Just call cancel, don't consume events yet
-    result.cancel(mode="after_turn")
+    async def collect_events() -> list[StreamEvent]:
+        return [event async for event in result.stream_events()]
 
-    # The cancel mode should be set
-    assert result._cancel_mode == "after_turn"
+    try:
+        # The runner emits the initial agent update before calling the model.
+        await asyncio.wait_for(model_started.wait(), timeout=2)
+        result.cancel(mode="after_turn")
+    finally:
+        release_model.set()
+        events = await asyncio.wait_for(collect_events(), timeout=2)
 
-    # Now consume events
-    events = [e async for e in result.stream_events()]
-
-    # Should have received events (queue was not cleared immediately)
-    assert len(events) >= 0  # Events may or may not be present depending on timing
+    assert any(
+        event.type == "agent_updated_stream_event" and event.new_agent is agent for event in events
+    )
 
 
 @pytest.mark.asyncio

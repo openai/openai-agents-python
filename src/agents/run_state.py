@@ -8,7 +8,7 @@ import dataclasses
 import json
 import math
 from collections import deque
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, cast, get_args
@@ -70,6 +70,7 @@ from .exceptions import (
     ModelBehaviorError,
     UserError,
     _detach_source_exception_traceback,
+    _HandoffGuardrailConfigError,
     _mark_error_data_redacted,
     _prepare_data_redacted_error,
     _raise_data_redacted_error,
@@ -111,6 +112,7 @@ from .logger import (
     log_model_and_tool_data_warning,
     logger,
 )
+from .models.fake_id import FAKE_RESPONSES_ID, normalize_response_id
 from .run_context import RunContextWrapper, _ApprovalRecord, _FunctionToolApprovalKey
 from .run_internal.items import (
     NestedHistoryOwnedItemRef,
@@ -246,7 +248,8 @@ def _default_run_state_validation_error(
 # 3. to_json() always emits CURRENT_SCHEMA_VERSION.
 # 4. Forward compatibility is intentionally fail-fast (older SDKs reject newer or unsupported
 #    versions).
-CURRENT_SCHEMA_VERSION = "1.22"
+# The released 1.0 alpha line already reads 1.23 and 1.24 with different meanings.
+CURRENT_SCHEMA_VERSION = "1.26"
 _PROGRAMMATIC_TOOL_CALLING_MIN_SCHEMA_VERSION = "1.13"
 _HOSTED_MCP_APPROVALS_MIN_SCHEMA_VERSION = "1.14"
 _CURRENT_RESPONSE_OWNERSHIP_MIN_SCHEMA_VERSION = "1.17"
@@ -306,6 +309,8 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     ),
     "1.21": "Makes duplicate-agent identity independent of mutable hook instance state.",
     "1.22": "Records current-response ownership for approvals propagated from nested agent tools.",
+    "1.25": "Requires the handoff input guardrail opt-in again when resuming a protected run.",
+    "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -853,6 +858,14 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
+    Every save uses schema 1.26, including nested runs and older runs saved again.
+    This SDK also reads schemas 1.0 through 1.22 and 1.25. It does not read the preview
+    schemas 1.23 and 1.24.
+
+    Older SDKs such as 0.26.1 cannot read 1.26. Before the first 1.26 save, drain workers
+    that cannot read it or route 1.26 snapshots to compatible workers. Keep compatible
+    workers available for pending snapshots, even during a rollback.
+
     A failed Session append after resumed tool work that continues to another model call remains
     pending across serialization.
     Resume with the original Session backend and session ID, with exclusive access to that history.
@@ -962,6 +975,12 @@ class RunState(Generic[TContext, TAgent]):
 
     _session_write_in_progress: bool = field(default=False, repr=False)
     """Live ownership guard; independent serialized copies require caller serialization."""
+
+    _requires_handoff_input_guardrails: bool = field(default=False, repr=False)
+    """The caller must supply the handoff guardrail opt-in again on resume."""
+
+    # A snapshot taken before the destination has passed its check cannot skip it on resume.
+    _handoff_guardrails_pending: bool = field(default=False, repr=False)
 
     _terminal_unrecoverable: bool = field(default=False, repr=False)
     """Set once a final output, its guardrails, and its terminal hooks have all completed.
@@ -1224,6 +1243,30 @@ class RunState(Generic[TContext, TAgent]):
             )
         return canonical_matches[0] if canonical_matches else None
 
+    def _validate_handoff_guardrails(self, enabled: bool) -> None:
+        if self._requires_handoff_input_guardrails and not enabled:
+            raise _HandoffGuardrailConfigError(
+                "This RunState requires RunConfig(run_handoff_input_guardrails=True). "
+                "Pass the original configuration and retry."
+            )
+
+    def _has_handoff_guardrail_requirement(self) -> bool:
+        """Include resumable children, even after their last approval has been consumed."""
+        from .agent_tool_state import get_agent_tool_resume_state, peek_agent_tool_run_result
+
+        if self._requires_handoff_input_guardrails:
+            return True
+        for call in getattr(self._last_processed_response, "functions", ()):
+            pending = peek_agent_tool_run_result(
+                call.tool_call, scope_id=self._agent_tool_state_scope_id
+            )
+            child = get_agent_tool_resume_state(pending)
+            if child is None and pending is not None and pending.interruptions:
+                child = pending.to_state()
+            if isinstance(child, RunState) and child._has_handoff_guardrail_requirement():
+                return True
+        return False
+
     def _find_nested_approval_state(
         self,
         approval_item: ToolApprovalItem,
@@ -1436,13 +1479,11 @@ class RunState(Generic[TContext, TAgent]):
     @staticmethod
     def _serialize_approval_record(record: _ApprovalRecord) -> dict[str, Any]:
         decision: dict[str, Any] = {
-            "approved": record.approved
-            if isinstance(record.approved, bool)
-            else list(record.approved),
-            "rejected": record.rejected
-            if isinstance(record.rejected, bool)
-            else list(record.rejected),
+            "approved": list(record.approved),
+            "rejected": list(record.rejected),
         }
+        if record.default_decision is not None:
+            decision["default_decision"] = record.default_decision
         if record.rejection_messages:
             decision["rejection_messages"] = dict(record.rejection_messages)
         if record.sticky_rejection_message is not None:
@@ -1933,8 +1974,7 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        This method is used to serialize the run state to a dictionary that can be used to
-        resume the run later.
+        Every saved run, including each nested run, uses ``CURRENT_SCHEMA_VERSION``.
 
         Args:
             context_serializer: Optional function to serialize non-mapping context values.
@@ -2073,7 +2113,9 @@ class RunState(Generic[TContext, TAgent]):
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
-        if self._terminal_unrecoverable:
+        if self._requires_handoff_input_guardrails:
+            result["requires_handoff_input_guardrails"] = True
+        if self._terminal_unrecoverable or self._handoff_guardrails_pending:
             result["terminal_unrecoverable"] = True
         result["trace"] = self._serialize_trace_data(
             include_tracing_api_key=include_tracing_api_key
@@ -2513,11 +2555,7 @@ class RunState(Generic[TContext, TAgent]):
 
             _validate_run_state_json_value(state_json)
 
-            _validate_run_state_schema_version(
-                state_json,
-                validation_error_factory=validation_error_factory,
-            )
-
+            _validate_saved_run_state_versions(state_json, validation_error_factory)
             from .sandbox._mount_security import sanitize_run_state_sandbox_mount_authority
 
             if "sandbox" in state_json:
@@ -2971,6 +3009,28 @@ def _serialize_tool_action_groups(
     return serialized
 
 
+def _validate_nested_checkpoint(functions: Sequence[ToolRunFunction], scope_id: str | None) -> None:
+    """Check live resumes before copying any sibling or assigning new checkpoint scopes."""
+    from .agent_tool_state import get_agent_tool_resume_state, peek_agent_tool_run_result
+
+    for call in functions:
+        pending = peek_agent_tool_run_result(call.tool_call, scope_id=scope_id)
+        live = get_agent_tool_resume_state(pending)
+        if not isinstance(live, RunState):
+            continue
+        # Only an in-flight resume can outlive its last approval. The original is still
+        # retryable, but a detached checkpoint cannot represent it without an interruption.
+        if not live.get_interruptions() and live._has_handoff_guardrail_requirement():
+            raise UserError(
+                "Cannot save an interrupted nested resume with handoff input guardrails. "
+                "Retry the original in-memory state with the required configuration."
+            )
+        if live._last_processed_response is not None:
+            _validate_nested_checkpoint(
+                live._last_processed_response.functions, live._agent_tool_state_scope_id
+            )
+
+
 def _serialize_pending_nested_agent_tool_runs(
     *,
     parent_state: RunState[Any, Any],
@@ -2987,6 +3047,7 @@ def _serialize_pending_nested_agent_tool_runs(
 
     from .agent_tool_state import peek_agent_tool_run_result
 
+    _validate_nested_checkpoint(function_runs, scope_id)
     for entry, function_run in zip(function_entries, function_runs, strict=False):
         tool_call = getattr(function_run, "tool_call", None)
         if not isinstance(tool_call, ResponseFunctionToolCall):
@@ -3028,7 +3089,7 @@ def _serialize_pending_nested_agent_tool_runs(
                 include_tracing_api_key=include_tracing_api_key,
             )
         except Exception:
-            if strict_context:
+            if strict_context or nested_state._has_handoff_guardrail_requirement():
                 raise
             logger.warning(
                 "Failed to serialize nested agent run state for tool call %s.",
@@ -3226,7 +3287,7 @@ async def _restore_pending_nested_agent_tool_runs(
                 validation_error_factory=validation_error_factory,
             )
         except Exception:
-            if strict_context:
+            if strict_context or any(_marked_handoff_states(nested_state_data)):
                 raise
             logger.warning(
                 "Failed to deserialize nested agent run state for tool call %s.",
@@ -3436,6 +3497,13 @@ async def _deserialize_processed_response(
                 tool_name = _resolve_function_tool_name(entry)
                 function_tool = tools_map.get(tool_name) if tool_name else None
                 if function_tool is None:
+                    if any(_marked_handoff_states(entry.get("agent_run_state"))):
+                        raise validation_error_factory(
+                            "Cannot restore a protected nested agent tool. Provide the matching "
+                            "tool on the parent when loading the state, or retry the original "
+                            "in-memory state.",
+                            UserError,
+                        )
                     continue
 
                 tool_call_data_raw = entry.get("tool_call", {})
@@ -3448,6 +3516,8 @@ async def _deserialize_processed_response(
                         tool_call_data, by_name=True
                     )
                 except Exception:
+                    if any(_marked_handoff_states(entry.get("agent_run_state"))):
+                        raise
                     continue
                 _ensure_restored_tool_call_allowed(
                     tool_call=tool_call,
@@ -4168,6 +4238,78 @@ def _deserialize_tool_output_guardrail_results(
     return deserialized
 
 
+def _marked_handoff_states(data: object) -> Iterator[Mapping[str, Any]]:
+    for saved in _saved_run_states(data):
+        if "requires_handoff_input_guardrails" in saved:
+            yield saved
+
+
+def _saved_run_states(data: object) -> Iterator[Mapping[str, Any]]:
+    if not isinstance(data, Mapping):
+        return
+    yield data
+    for child in _nested_run_states(data):
+        yield from _saved_run_states(child)
+
+
+def _nested_run_states(data: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    processed = data.get("last_processed_response")
+    if isinstance(processed, Mapping) and isinstance(processed.get("functions"), list):
+        for entry in processed["functions"]:
+            if isinstance(entry, Mapping):
+                child = entry.get("agent_run_state")
+                if isinstance(child, Mapping):
+                    yield child
+
+
+def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
+    context = data.get("context")
+    if not isinstance(context, Mapping):
+        return
+    approvals = context.get("approvals")
+    if isinstance(approvals, Mapping):
+        for record in approvals.values():
+            if isinstance(record, Mapping) and "default_decision" in record:
+                yield record["default_decision"]
+    for key in ("hosted_mcp_approvals", "function_tool_approvals"):
+        entries = context.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            decision = entry.get("decision") if isinstance(entry, Mapping) else None
+            if isinstance(decision, Mapping) and "default_decision" in decision:
+                yield decision["default_decision"]
+
+
+def _validate_saved_run_state_versions(
+    state_json: Mapping[str, Any], validation_error_factory: RunStateValidationErrorFactory
+) -> None:
+    # Check these fields before best-effort child restoration, outside the redacted error frame.
+    for saved in _saved_run_states(state_json):
+        has_guardrail_marker = "requires_handoff_input_guardrails" in saved
+        defaults = list(_approval_defaults(saved))
+        if saved is not state_json and not has_guardrail_marker and not defaults:
+            continue
+        version = _validate_run_state_schema_version(
+            saved, validation_error_factory=validation_error_factory
+        )
+        schema = tuple(int(part) for part in version.split("."))
+        if has_guardrail_marker and (
+            schema < (1, 25) or saved["requires_handoff_input_guardrails"] is not True
+        ):
+            raise validation_error_factory(
+                "Run state handoff input guardrail marker is invalid", UserError
+            )
+        if defaults and schema < (1, 26):
+            raise validation_error_factory(
+                "Run state approval default requires schema 1.26 or later.", UserError
+            )
+        if any(not isinstance(default, bool) for default in defaults):
+            raise validation_error_factory(
+                "Run state approval default must be a boolean.", UserError
+            )
+
+
 def _validate_run_state_schema_version(
     state_json: Mapping[str, Any],
     *,
@@ -4183,7 +4325,7 @@ def _validate_run_state_schema_version(
         raise validation_error_factory(
             "Run state schema version is not supported. "
             f"Supported versions are: {supported_versions}. "
-            f"New snapshots are written as version {CURRENT_SCHEMA_VERSION}.",
+            f"The latest supported version is {CURRENT_SCHEMA_VERSION}.",
             UserError,
         )
     return schema_version
@@ -4408,6 +4550,9 @@ async def _build_run_state_from_json(
     )
     state._starting_agent = initial_agent
     state._schema_version = schema_version
+    state._requires_handoff_input_guardrails = state_json.get(
+        "requires_handoff_input_guardrails", False
+    )
     from .agent_tool_state import set_agent_tool_state_scope
 
     state._agent_tool_state_scope_id = uuid4().hex
@@ -4422,6 +4567,12 @@ async def _build_run_state_from_json(
         [dict(item) if isinstance(item, Mapping) else item for item in pending_input_raw],
     )
     state._model_responses = _deserialize_model_responses(state_json.get("model_responses", []))
+    if state._previous_response_id == FAKE_RESPONSES_ID:
+        # Older streamed runs could overwrite the chain with the placeholder before saving.
+        state._previous_response_id = next(
+            (r.response_id for r in reversed(state._model_responses) if r.response_id is not None),
+            None,
+        )
     serialized_generated_items = state_json.get("generated_items", [])
     state._generated_items, generated_source_indexes = _deserialize_items_with_source_indexes(
         serialized_generated_items,
@@ -4802,6 +4953,8 @@ async def _build_run_state_from_json(
         ):
             raise validation_error_factory("Run state pending Session write is invalid", UserError)
         state._pending_session_write = copy.deepcopy(cast(_PendingSessionWrite, pending_write))
+        if state._pending_session_write.get("response_id") == FAKE_RESPONSES_ID:
+            state._pending_session_write["response_id"] = None
     terminal_unrecoverable = state_json.get("terminal_unrecoverable")
     if terminal_unrecoverable is not None:
         # An older label never wrote this marker, so honoring one would let a snapshot claim a
@@ -5149,7 +5302,7 @@ def _deserialize_model_responses(responses_data: list[dict[str, Any]]) -> list[M
             else:
                 output.append(item)
 
-        response_id = resp_data.get("response_id")
+        response_id = normalize_response_id(resp_data.get("response_id"))
         request_id = resp_data.get("request_id")
 
         if any(
@@ -5604,11 +5757,16 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
         "Run state JSON must be an object",
         "Run state is missing schema version",
+        "Run state handoff input guardrail marker is invalid",
+        "Run state approval default requires schema 1.26 or later.",
+        "Run state approval default must be a boolean.",
+        "Cannot restore a protected nested agent tool. Provide the matching "
+        "tool on the parent when loading the state, or retry the original in-memory state.",
         "Run state schema version has an invalid type",
         (
             "Run state schema version is not supported. "
             f"Supported versions are: {', '.join(sorted(SUPPORTED_SCHEMA_VERSIONS))}. "
-            f"New snapshots are written as version {CURRENT_SCHEMA_VERSION}."
+            f"The latest supported version is {CURRENT_SCHEMA_VERSION}."
         ),
         "Run state agent not found in agent map",
         (
