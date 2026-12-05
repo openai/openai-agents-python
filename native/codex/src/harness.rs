@@ -26,7 +26,10 @@ use codex_extension_api::{
 use codex_history::InitialHistory;
 use codex_login::AuthRuntimeConfig;
 use codex_protocol::ThreadId;
-use codex_protocol::config_types::{ApprovalsReviewer, ReasoningSummary, WindowsSandboxLevel};
+use codex_protocol::config_types::{
+    ApprovalsReviewer, EnvironmentVariablePattern, ReasoningSummary, ShellEnvironmentPolicyInherit,
+    WindowsSandboxLevel,
+};
 use codex_protocol::hooks::HookEventsToml;
 use codex_protocol::models::{
     BaseInstructionsProvenance, PermissionProfile, PermissionProfileSnapshot,
@@ -77,6 +80,7 @@ pub(crate) struct Sandbox {
     url: String,
     cwd: PathUri,
     token: String,
+    inherit_env_except: Option<Vec<String>>,
 }
 
 impl Sandbox {
@@ -384,6 +388,10 @@ async fn open_inner(
         config.features.set_enabled(feature, false)?;
     }
 
+    let inherit_env_except = params
+        .sandbox
+        .as_ref()
+        .and_then(|s| s.inherit_env_except.clone());
     let (environments, mut selection) = match params.sandbox {
         Some(sandbox) => {
             let environments =
@@ -422,7 +430,7 @@ async fn open_inner(
             )
         }
     };
-    if !params.hooks.is_empty() {
+    if !params.hooks.is_empty() || inherit_env_except.is_some() {
         let selection = selection.as_mut().ok_or_else(|| {
             RunFailure::new("invalid_input", "command hooks require an environment")
         })?;
@@ -435,12 +443,21 @@ async fn open_inner(
             ),
             None => PermissionProfileSnapshot::legacy(profile),
         };
+        let mut shell_environment_policy = config.permissions.shell_environment_policy.clone();
+        if let Some(excluded) = inherit_env_except {
+            shell_environment_policy.inherit = ShellEnvironmentPolicyInherit::All;
+            shell_environment_policy.exclude.extend(
+                excluded
+                    .iter()
+                    .map(|name| EnvironmentVariablePattern::new_case_insensitive(name)),
+            );
+        }
         selection.config = EnvironmentConfigState::Ready(EnvironmentConfig {
             environment_hooks: params.hooks,
             allow_login_shell: config.permissions.allow_login_shell,
             workspace_roots: selection.workspace_roots.clone(),
             permission_profile,
-            shell_environment_policy: config.permissions.shell_environment_policy.clone(),
+            shell_environment_policy,
             windows_sandbox_level: WindowsSandboxLevel::from_config(&config),
             windows_sandbox_type: config.windows_sandbox_type_from_config(),
             use_legacy_landlock: config.features.enabled(Feature::UseLegacyLandlock),
