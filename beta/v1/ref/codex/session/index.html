@@ -2224,6 +2224,10 @@
 
 
 
+
+
+
+
 <div class="doc doc-object doc-class">
 
 
@@ -2300,13 +2304,19 @@
   
       module-attribute
    (openai_agents.codex.model_input.ModelInputFilter)" href="../model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="UserInputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.input_guardrail.UserInputGuardrail)" href="../input_guardrail/#openai_agents.codex.input_guardrail.UserInputGuardrail">UserInputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
 
 
   
       module-attribute
    (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="../output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="#openai_agents.codex.session.Session">Session</a></span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="#openai_agents.codex.session.Session">Session</a></span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
@@ -2407,9 +2417,9 @@
         <p>Run one turn on this conversation.</p>
 <p>Use <code>asyncio.wait_for(session.run(...), timeout=...)</code> for a local deadline.
 Cancellation interrupts this turn and waits for callback and snapshot cleanup
-before propagating. With an output guardrail, reopen the saved session
-after an interruption. Otherwise a successful interruption leaves the
-session usable. Cleanup can exceed the deadline.
+before propagating. If the turn started and you use an output guardrail,
+reopen the saved session. Otherwise you can continue in the same session
+after a successful interruption. Cleanup can exceed the deadline.
 No successor turn is started automatically.</p>
 <p>The main agent has a fresh <code>max_turns</code> budget per call, as in <code>Agent.run</code>.
 <code>text=</code> is deprecated. Pass the prompt positionally or use <code>input=</code>.</p>

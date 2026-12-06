@@ -2660,6 +2660,8 @@
 
 
         <p>A failed run with the items and usage observed before the failure.</p>
+<p>For <code>input_rejected</code> or <code>input_guardrail_failed</code>, no turn started.
+The live session remains open. <code>state</code> holds its last snapshot, if any.</p>
 <p>For <code>output_rejected</code> or <code>output_guardrail_failed</code>, resume from <code>state</code>
 with a live output guardrail. The session closes after saving completed
 tool calls and results without the turn's assistant messages.</p>
@@ -2851,7 +2853,7 @@ response itself is unavailable.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Snapshot for a settled interruption or supported terminal refusal, when available.</p>
+        <p>Snapshot to resume from after a supported refusal or interruption, when available.</p>
 
     </div>
 
@@ -3132,7 +3134,7 @@ replaying the turn or tool call is safe, even when the value is True.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Snapshot for a settled interruption or supported terminal refusal, when available.</p>
+        <p>Snapshot to resume from after a supported refusal or interruption, when available.</p>
 
     </div>
 
@@ -3467,7 +3469,7 @@ replaying the turn or tool call is safe, even when the value is True.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Snapshot for a settled interruption or supported terminal refusal, when available.</p>
+        <p>Snapshot to resume from after a supported refusal or interruption, when available.</p>
 
     </div>
 
