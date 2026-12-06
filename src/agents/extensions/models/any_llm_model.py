@@ -198,6 +198,10 @@ def _flatten_any_llm_reasoning_value(value: Any) -> str:
         if flattened:
             return flattened
 
+    # Pydantic's default iterator would turn an empty field's name into reasoning text.
+    if isinstance(value, BaseModel) and type(value).__iter__ is BaseModel.__iter__:
+        return ""
+
     if isinstance(value, Iterable) and not isinstance(value, str | bytes):
         parts = [_flatten_any_llm_reasoning_value(item) for item in value]
         return "".join(part for part in parts if part)
