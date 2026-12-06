@@ -82,7 +82,7 @@ class _Interrupted(RunError):
 class _Callbacks:
     functions: dict[str, FunctionTool]
     approve: ApprovalHandler | None
-    authorize_skills: Callable[[], Awaitable[None]] | None = None
+    authorize_skills: Callable[[bool], Awaitable[None]] | None = None
 
 
 class _TurnControl:
@@ -135,7 +135,11 @@ class _TurnControl:
             return
         key = reply["id"]
         if reply["params"].get("kind") == "skill_authorization":
-            task = asyncio.create_task(self._authorize_skills(key, callbacks))
+            task = asyncio.create_task(
+                self._authorize_skills(
+                    key, callbacks, reply["params"].get("revalidateSources") is not False
+                )
+            )
             self._pending[key] = task
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
@@ -146,13 +150,15 @@ class _TurnControl:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _authorize_skills(self, key: str, callbacks: _Callbacks) -> None:
+    async def _authorize_skills(
+        self, key: str, callbacks: _Callbacks, revalidate_sources: bool
+    ) -> None:
         # Register before running, including under an eager task factory.
         await asyncio.sleep(0)
         allowed = False
         try:
             if key == f"{self._request_id}:skills" and callbacks.authorize_skills is not None:
-                await callbacks.authorize_skills()
+                await callbacks.authorize_skills(revalidate_sources)
                 allowed = not self.stopping
         except (Exception, asyncio.CancelledError):
             pass

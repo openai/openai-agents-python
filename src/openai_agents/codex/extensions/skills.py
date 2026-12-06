@@ -462,7 +462,9 @@ class SkillBundles:
 
         Validation uses the private source or SDK memory; no verification bytes are
         copied to the executor. A selected turn rechecks current application
-        authority before staging and before each file write. It verifies the
+        authority before staging and before each file write. Directory sources
+        receive full integrity checks before staging and inference; per-file
+        checks only renew the live grant for the reviewed snapshot. It verifies the
         temporary copy outside native discovery roots. Another admission check
         precedes inference. The SDK waits for cleanup before returning a result.
         Dependencies stay descriptive and no tools are granted.
@@ -559,7 +561,7 @@ class _SkillTurn:
 
     async def request(
         self, session: Session
-    ) -> tuple[list[dict[str, str]], Callable[[], Awaitable[None]]]:
+    ) -> tuple[list[dict[str, str]], Callable[[bool], Awaitable[None]]]:
         from openai_agents.codex._threads import run_sync
 
         result: list[dict[str, str]] = []
@@ -596,12 +598,13 @@ class _SkillTurn:
 
         directories = [b.bundle for _, b in bindings if b.bundle._directory is not None]
 
-        async def authorize() -> None:
-            if directories:
+        async def authorize(revalidate_sources: bool = True) -> None:
+            if directories and revalidate_sources:
                 check()
                 for bundle in directories:
                     await run_sync(bundle._load, preserve_cancellation=True)
-            # Inline grants need one check. Directory grants also need it after the reads.
+            # Every file release checks the live grant; full reads belong to admission.
+            # Source-validation checkpoints also check the grant after their reads.
             check()
 
         check()

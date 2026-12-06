@@ -327,10 +327,10 @@ class Session:
             if selected is not None:
                 parts, authorize = await selected.request(self)
 
-                async def authorize_skills() -> None:
+                async def authorize_skills(revalidate_sources: bool = True) -> None:
                     if turn.control.stopping:
                         raise asyncio.CancelledError
-                    await authorize()
+                    await authorize(revalidate_sources)
                     if turn.control.stopping:
                         raise asyncio.CancelledError
 

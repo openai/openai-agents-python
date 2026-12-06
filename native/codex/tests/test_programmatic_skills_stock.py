@@ -528,7 +528,7 @@ def test_final_denial_never_publishes_files(
     async def revoke_at_authorization(self, session):
         parts, authorize = await request(self, session)
 
-        async def revoke():
+        async def revoke(revalidate_sources=True):
             nonlocal principal, allowed
             # Only the app callback is controlled; executor operations remain real.
             observed.extend(created())
@@ -536,7 +536,7 @@ def test_final_denial_never_publishes_files(
                 principal = "other"
             else:
                 allowed = False
-            await authorize()
+            await authorize(revalidate_sources)
 
         return parts, revoke
 
@@ -613,5 +613,373 @@ def test_executor_process_can_retain_filesystem_authority_between_turns(
         finally:
             # Release the command even when an assertion fails before the next turn.
             release.touch()
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "exec-server"])
+@pytest.mark.parametrize("file_count", [3, 6])
+def test_directory_source_work_is_linear(mock_model, tmp_path, monkeypatch, remote, file_count):
+    from types import SimpleNamespace
+
+    from openai_agents.codex.extensions import skills as implementation
+
+    bundles = {}
+    sources = {}
+    for index in range(2):
+        root = tmp_path / f"private-{index}"
+        root.mkdir()
+        name = f"guide-{index}"
+        files = {
+            "SKILL.md": f"---\nname: {name}\ndescription: Reviewed guide.\n---\nGuide.\n".encode()
+        }
+        files.update({f"assets/{n}.bin": bytes([n]) * 64 for n in range(file_count - 1)})
+        for path, data in files.items():
+            target = root / path
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(data)
+        source = f"team/{name}"
+        sources[source] = files
+        bundles[source] = SkillBundle.directory(
+            root,
+            name=name,
+            description="Reviewed guide.",
+            reviewed={path: hashlib.sha256(data).hexdigest() for path, data in files.items()},
+        )
+    totals = {"read_calls": 0, "read_bytes": 0, "hash_calls": 0, "hash_bytes": 0}
+    read = implementation._read
+    digest = hashlib.sha256
+
+    def read_source(*args, **kwargs):
+        data = read(*args, **kwargs)
+        totals["read_calls"] += 1
+        totals["read_bytes"] += len(data)
+        return data
+
+    def hash_source(data):
+        totals["hash_calls"] += 1
+        totals["hash_bytes"] += len(data)
+        return digest(data)
+
+    monkeypatch.setattr(implementation, "_read", read_source)
+    monkeypatch.setattr(implementation, "hashlib", SimpleNamespace(sha256=hash_source))
+    registry = SkillBundles(bundles, policy=lambda _: "allow")
+    executor = tmp_path / "executor"
+    executor.mkdir()
+    observed = {}
+    receipts = {}
+
+    async def run():
+        @function_tool
+        async def observe_files() -> str:
+            for source, receipt in receipts.items():
+                root = executor / receipt.path
+                observed[source] = {
+                    path.relative_to(root).as_posix(): path.read_bytes()
+                    for path in root.rglob("*")
+                    if path.is_file()
+                }
+            return "Observed genuine files."
+
+        async with selected_session(executor, remote, tools=[observe_files]) as session:
+            for source in sources:
+                receipts[source] = await registry.materialize(
+                    source, session=session, owner=lambda: "tenant"
+                )
+            totals.update(dict.fromkeys(totals, 0))
+            mock_model.call("observe_files", {})
+            mock_model.reply("Selected guides.")
+            assert (
+                await session.run([registry.select(f"guide-{i}") for i in range(2)])
+            ).final_output == "Selected guides."
+            assert observed == sources
+            assert all(not (executor / receipt.path).exists() for receipt in receipts.values())
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+    source_bytes = sum(len(data) for files in sources.values() for data in files.values())
+    print({"files": 2 * file_count, "source_bytes": source_bytes, **totals})
+    # Full source validation belongs at fixed admission checkpoints, not each write.
+    assert totals["read_bytes"] <= 3 * source_bytes
+    assert totals["hash_bytes"] == totals["read_bytes"]
+    assert totals["hash_calls"] == totals["read_calls"] <= 3 * 2 * file_count
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "exec-server"])
+@pytest.mark.parametrize("checkpoint", ["initial", "release", "inference"])
+def test_directory_mutation_still_blocks_inference(
+    mock_model, tmp_path, monkeypatch, remote, checkpoint
+):
+    from openai_agents.codex.engine import _TurnControl
+
+    source = tmp_path / "private"
+    bundle, files = reviewed_bundle(source, marker="SOURCE_INTEGRITY", directory=True)
+    registry = SkillBundles({"team/guide": bundle}, policy=lambda _: "allow")
+    executor = tmp_path / "executor"
+    executor.mkdir()
+    target = None
+    full_checks = 0
+    changed = False
+    observed = {}
+    dispatch = _TurnControl.dispatch
+
+    def mutate(self, callbacks, reply):
+        nonlocal full_checks, changed
+        params = reply.get("params", {})
+        if params.get("kind") == "skill_authorization":
+            full = params.get("revalidateSources", True)
+            full_checks += int(full)
+            if target is not None:
+                observed.update(
+                    (p.relative_to(target).as_posix(), p.read_bytes())
+                    for p in target.rglob("*")
+                    if p.is_file()
+                )
+            at_checkpoint = (
+                (checkpoint == "initial" and full and full_checks == 1)
+                or (checkpoint == "release" and not full)
+                or (checkpoint == "inference" and full and full_checks == 2)
+            )
+            if at_checkpoint and not changed:
+                (source / "references/rule.txt").write_bytes(b"UNREVIEWED_REPLACEMENT")
+                changed = True
+        return dispatch(self, callbacks, reply)
+
+    monkeypatch.setattr(_TurnControl, "dispatch", mutate)
+
+    async def run():
+        nonlocal target
+        async with selected_session(executor, remote) as session:
+            receipt = await registry.materialize(
+                "team/guide", session=session, owner=lambda: "tenant"
+            )
+            target = executor / receipt.path
+            with pytest.raises(RunError) as denied:
+                await session.run(registry.select("guide"))
+            assert changed
+            assert denied.value.code == "skill_authorization_denied"
+            assert not mock_model.requests
+            assert observed == ({} if checkpoint == "initial" else files)
+            assert not target.exists()
+            mock_model.reply("Plain turn remains usable.")
+            assert (await session.run("Continue")).final_output == "Plain turn remains usable."
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "exec-server"])
+@pytest.mark.parametrize("authority", ["owner", "policy"])
+@pytest.mark.parametrize("released", [0, 1])
+def test_lightweight_file_grants_remain_live(
+    mock_model, tmp_path, monkeypatch, remote, authority, released
+):
+    from openai_agents.codex.engine import _TurnControl
+
+    bundle, _ = reviewed_bundle(tmp_path / "private", marker="LIVE_GRANT", directory=True)
+    executor = tmp_path / "executor"
+    executor.mkdir()
+    target = None
+    principal = "tenant"
+    allowed = True
+    grants = 0
+    observed = set()
+    dispatch = _TurnControl.dispatch
+    registry = SkillBundles({"team/guide": bundle}, policy=lambda _: "allow" if allowed else "deny")
+
+    def revoke(self, callbacks, reply):
+        nonlocal principal, allowed, grants
+        params = reply.get("params", {})
+        if params.get("kind") == "skill_authorization" and params.get("revalidateSources") is False:
+            grants += 1
+            if grants == released + 1:
+                observed.update(
+                    p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()
+                )
+                if authority == "owner":
+                    principal = "other"
+                else:
+                    allowed = False
+        return dispatch(self, callbacks, reply)
+
+    monkeypatch.setattr(_TurnControl, "dispatch", revoke)
+
+    async def run():
+        nonlocal target
+        async with selected_session(executor, remote) as session:
+            receipt = await registry.materialize(
+                "team/guide", session=session, owner=lambda: principal
+            )
+            target = executor / receipt.path
+            with pytest.raises(RunError) as denied:
+                if authority == "owner":
+                    async for _ in session.stream(registry.select("guide")):
+                        pass
+                else:
+                    await session.run(registry.select("guide"))
+            assert grants == released + 1
+            assert observed == (set() if released == 0 else {"SKILL.md"})
+            assert denied.value.code == "skill_authorization_denied"
+            assert not mock_model.requests
+            assert not target.exists()
+            mock_model.reply("Plain turn remains usable.")
+            assert (await session.run("Continue")).final_output == "Plain turn remains usable."
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+def python_skill(scripts, *, policy=lambda _: "allow"):
+    from openai_agents.classic.sandbox.entries import File
+
+    body = b"---\nname: guide\ndescription: Reviewed project guide.\n---\nRun the guide."
+    files = {"SKILL.md": body, **{f"scripts/{name}": data for name, data in scripts.items()}}
+    bundle = SkillBundle.inline(
+        Skill(
+            name="guide",
+            description="Reviewed project guide.",
+            content=body,
+            scripts={name: File(content=data) for name, data in scripts.items()},
+        ),
+        reviewed={path: hashlib.sha256(data).hexdigest() for path, data in files.items()},
+    )
+    return SkillBundles({"team/guide": bundle}, policy=policy), files
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "exec-server"])
+def test_python_helper_imports_clean_up_and_retry(mock_model, workspace, remote):
+    registry, files = python_skill(
+        {
+            "main.py": b"import helper\nprint(helper.message)\n",
+            "helper.py": b"from package.nested import message\n",
+            "package/__init__.py": b"",
+            "package/nested/__init__.py": b"message = 'imported'\n",
+            "data/note.txt": b"Read only.",
+        }
+    )
+    selected = registry.select("guide")
+    outputs = []
+
+    async def run():
+        @function_tool
+        async def run_example() -> str:
+            # Both test executors share this host. Ignore the test runner's bytecode
+            # settings so the interpreter attempts its ordinary import cache writes.
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-E",
+                "-S",
+                "main.py",
+                cwd=staged / "scripts",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await process.communicate()
+            outputs.append(
+                (
+                    process.returncode,
+                    stdout.strip(),
+                    stderr,
+                    (staged / "scripts/data/__pycache__").exists(),
+                )
+            )
+            return "Ran"
+
+        async with selected_session(workspace, remote, tools=[run_example]) as session:
+            receipt = await registry.materialize(
+                selected.path, session=session, owner=lambda: "owner"
+            )
+            assert set(receipt.files) == set(files)
+            staged = workspace / receipt.path
+            for attempt in range(2):
+                mock_model.call("run_example", {}, call_id=f"import-{attempt}")
+                mock_model.reply("Done")
+                assert (await session.run(selected)).final_output == "Done"
+                assert outputs == [(0, b"imported", b"", False)] * (attempt + 1)
+                assert not staged.exists()
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+@pytest.mark.parametrize("declared", ["__pycache__", "__pycache__/reviewed.txt"])
+def test_python_cache_path_in_the_reviewed_manifest_takes_precedence(
+    mock_model, workspace, declared
+):
+    registry, files = python_skill({"helper.py": b"pass\n", declared: b"Reviewed data"})
+    observed = {}
+    mock_model.call("inspect_declared_files", {})
+    mock_model.reply("Done")
+
+    async def run():
+        @function_tool
+        async def inspect_declared_files() -> str:
+            observed.update(
+                (path.relative_to(staged).as_posix(), path.read_bytes())
+                for path in staged.rglob("*")
+                if path.is_file()
+            )
+            return "Checked"
+
+        async with selected_session(workspace, False, tools=[inspect_declared_files]) as session:
+            receipt = await registry.materialize(
+                "team/guide", session=session, owner=lambda: "owner"
+            )
+            staged = workspace / receipt.path
+            assert (await session.run(registry.select("guide"))).final_output == "Done"
+            assert observed == files
+            assert not staged.exists()
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+def test_foreign_python_cache_contents_require_a_fresh_workspace(mock_model, workspace):
+    registry, _ = python_skill({"helper.py": b"pass\n"})
+    mock_model.call("replace_cache", {})
+    mock_model.reply("Done")
+
+    async def run():
+        @function_tool
+        async def replace_cache() -> str:
+            cache.unlink(missing_ok=True)
+            cache.mkdir()
+            (cache / "foreign.pyc").write_bytes(b"Application data")
+            return "Replaced"
+
+        async with selected_session(workspace, False, tools=[replace_cache]) as session:
+            receipt = await registry.materialize(
+                "team/guide", session=session, owner=lambda: "owner"
+            )
+            cache = workspace / receipt.path / "scripts/__pycache__"
+            with pytest.raises(RunError) as failure:
+                await session.run(registry.select("guide"))
+            assert failure.value.code == "skill_cleanup_failed"
+            assert (cache / "foreign.pyc").read_bytes() == b"Application data"
+            assert not (cache.parent / "helper.py").exists()
+            with pytest.raises(EngineError, match="closed"):
+                await session.run("Never reuse that workspace")
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+def test_python_cache_claimed_during_approval_is_not_overwritten(mock_model, workspace):
+    cache = None
+
+    def policy(_):
+        # App code can claim an undeclared path while the binding awaits approval.
+        if cache is not None and cache.parent.is_dir() and not cache.exists():
+            cache.write_bytes(b"Caller data")
+        return "allow"
+
+    registry, _ = python_skill({"helper.py": b"pass\n"}, policy=policy)
+
+    async def run():
+        nonlocal cache
+        async with selected_session(workspace, False) as session:
+            receipt = await registry.materialize(
+                "team/guide", session=session, owner=lambda: "owner"
+            )
+            cache = workspace / receipt.path / "scripts/__pycache__"
+            with pytest.raises(RunError) as failure:
+                await session.run(registry.select("guide"))
+            assert failure.value.code == "skill_cleanup_failed"
+            assert cache.read_bytes() == b"Caller data"
+            assert not mock_model.requests
 
     asyncio.run(asyncio.wait_for(run(), 30))

@@ -322,14 +322,38 @@ impl Session {
         let root = cwd.join(&bundle.directory)?;
         copies.mkdir(&fs, root.clone()).await?;
         let mut directories = BTreeSet::new();
+        let mut python_caches = BTreeSet::new();
         for path in bundle.files.keys() {
             let parts: Vec<_> = path.split('/').collect();
             for count in 1..parts.len() {
                 directories.insert(parts[..count].join("/"));
             }
+            if let Some((parent, name)) = path.rsplit_once('/')
+                && name.ends_with(".py")
+            {
+                python_caches.insert(format!("{parent}/__pycache__"));
+            }
         }
-        for path in directories {
-            copies.mkdir(&fs, root.join(&path)?).await?;
+        for path in &directories {
+            copies.mkdir(&fs, root.join(path)?).await?;
+        }
+        // CPython skips optional bytecode writes when the cache path is a file.
+        // Reserve it before releasing modules so it outlives them during cleanup.
+        // A declared file or subtree always wins. Never adopt generated files.
+        for cache in python_caches {
+            if directories
+                .iter()
+                .chain(bundle.files.keys())
+                .any(|path| path.eq_ignore_ascii_case(&cache))
+            {
+                continue;
+            }
+            // This empty reservation carries no reviewed bytes. Finish the app
+            // callback before checking the path so it cannot claim a checked leaf.
+            authorize_release(request_id, input, output, stopped, false).await?;
+            copies
+                .write(&fs, root.join(&cache)?, b"", async { Ok(()) })
+                .await?;
         }
         let mut verified = BTreeMap::new();
         for (path, expected) in &bundle.files {
@@ -338,7 +362,7 @@ impl Session {
                     &fs,
                     root.join(path)?,
                     expected,
-                    authorize_release(request_id, input, output, stopped),
+                    authorize_release(request_id, input, output, stopped, false),
                 )
                 .await?;
             verified.insert(path.clone(), actual);
@@ -883,7 +907,7 @@ impl Session {
         if !bundles.is_empty() {
             // Require approval before touching the executor and again at each file
             // release. No later check can recall bytes already dispatched to this principal.
-            authorize_release(request_id, input, output, stopped).await?;
+            authorize_release(request_id, input, output, stopped, true).await?;
             // Never abandon an offloaded write. Cleanup owns all copies until the
             // operation finishes, including cancellation after release approval.
             for bundle in bundles {
@@ -920,7 +944,7 @@ impl Session {
         } = prepared;
         if !packages.is_empty() {
             // Keep the exact verified snapshot local and unpublished across the app callback.
-            authorize_selected_turn(request_id, input, output).await?;
+            authorize_selected_turn(request_id, input, output, true).await?;
         }
         // No await or further executor read separates authorization from committing this snapshot.
         let mut active = self
@@ -1052,11 +1076,12 @@ async fn authorize_release(
     input: &mut Input,
     output: &Output,
     stopped: &mut tokio::sync::oneshot::Receiver<()>,
+    revalidate_sources: bool,
 ) -> Result<()> {
     tokio::select! {
         biased;
         _ = stopped => bail!("engine closed before skill publication"),
-        result = authorize_selected_turn(run, input, output) => result,
+        result = authorize_selected_turn(run, input, output, revalidate_sources) => result,
     }
 }
 
@@ -1064,13 +1089,14 @@ async fn authorize_selected_turn(
     run: &RequestId,
     input: &mut Input,
     output: &Output,
+    revalidate_sources: bool,
 ) -> Result<()> {
     let key = RequestId::String(format!("{run}:skills"));
     crate::send(
         output,
         json!({
             "method": "callback/request", "id": key,
-            "params": {"kind": "skill_authorization"},
+            "params": {"kind": "skill_authorization", "revalidateSources": revalidate_sources},
         }),
     )
     .await?;
@@ -1140,7 +1166,10 @@ mod admission_tests {
                 let request: Value = serde_json::from_str(&received.recv().await.unwrap()).unwrap();
                 assert_eq!(request["method"], "callback/request");
                 assert_eq!(request["id"], "7:skills");
-                assert_eq!(request["params"], json!({"kind": "skill_authorization"}));
+                assert_eq!(
+                    request["params"],
+                    json!({"kind": "skill_authorization", "revalidateSources": true})
+                );
                 sender
                     .send(json!({"id": "6:skills", "result": true}).to_string())
                     .unwrap();
@@ -1148,8 +1177,10 @@ mod admission_tests {
                     .send(json!({"id": "7:skills", "result": value}).to_string())
                     .unwrap();
             };
-            let (result, ()) =
-                tokio::join!(authorize_selected_turn(&run, &mut input, &output), app);
+            let (result, ()) = tokio::join!(
+                authorize_selected_turn(&run, &mut input, &output, true),
+                app
+            );
             assert_eq!(result.is_ok(), value == json!(true));
         }
     }
@@ -1170,7 +1201,7 @@ mod admission_tests {
             }
             drop(sender);
             assert!(
-                authorize_selected_turn(&run, &mut input, &output)
+                authorize_selected_turn(&run, &mut input, &output, true)
                     .await
                     .is_err()
             );
@@ -1191,7 +1222,10 @@ mod admission_tests {
                 .send(json!({"method": "interrupt", "params": {"request_id": 7}}).to_string())
                 .unwrap();
         };
-        let (result, ()) = tokio::join!(authorize_selected_turn(&run, &mut input, &output), app);
+        let (result, ()) = tokio::join!(
+            authorize_selected_turn(&run, &mut input, &output, true),
+            app
+        );
         assert!(result.is_err());
     }
 }
