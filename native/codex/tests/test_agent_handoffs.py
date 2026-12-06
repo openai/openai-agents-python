@@ -10,6 +10,7 @@ from openai_agents.codex import (
     InMemorySessionStorage,
     RunError,
     RunHooks,
+    RunResult,
     Session,
     TurnStarted,
     function_tool,
@@ -23,8 +24,8 @@ class Watch(RunHooks):
     async def on_handoff(self, context, from_agent, to_agent):
         context.append(("handoff", from_agent, to_agent))
 
-    async def on_agent_end(self, context, agent, output):
-        context.append(("end", agent, output))
+    async def on_final_output(self, context, agent, output):
+        context.append(("final", agent, output))
         return "Do not replace the answer."
 
 
@@ -33,7 +34,7 @@ def test_agent_activation_and_final_answer(mock_model):
     seen = ["application-only"]
     mock_model.reply("Answer")
     result = asyncio.run(agent.run("Question", hooks=Watch(), context=seen))
-    assert seen == ["application-only", ("start", agent), ("end", agent, "Answer")]
+    assert seen == ["application-only", ("start", agent), ("final", agent, "Answer")]
     assert result.final_output == "Answer"
     assert "application-only" not in str(mock_model.requests) + result.state.to_json()
 
@@ -64,6 +65,7 @@ def test_handoff_continues_the_same_turn_and_session(mock_model):
             events = [event async for event in session.stream("Do I need an umbrella?")]
             assert sum(isinstance(e, TurnStarted) for e in events) == 1
             result = events[-1]
+            assert isinstance(result, RunResult)
             last = await session.run("Tomorrow too?")
             assert first.state.thread_id == result.state.thread_id == last.state.thread_id
             return result
@@ -71,15 +73,16 @@ def test_handoff_continues_the_same_turn_and_session(mock_model):
     result = asyncio.run(asyncio.wait_for(run(), 20))
     assert seen == [
         ("start", sender),
-        ("end", sender, "I know your city."),
+        ("final", sender, "I know your city."),
         ("start", sender),
         ("handoff", sender, receiver),
         ("start", receiver),
-        ("end", receiver, "Bring an umbrella."),
+        ("final", receiver, "Bring an umbrella."),
         ("start", receiver),
-        ("end", receiver, "Yes."),
+        ("final", receiver, "Yes."),
     ]
     assert result.final_output == "Bring an umbrella."
+    assert result.usage.turn is not None and result.usage.thread is not None
     assert result.usage.turn.total_tokens == 6
     assert result.usage.thread.total_tokens == 8
     assert [r["model"] for r in mock_model.requests] == ["fixture"] * 2 + ["specialist"] * 3
@@ -146,7 +149,7 @@ def test_transfer_cannot_choose_a_target_via_arguments(mock_model):
     mock_model.reply("Staying here.")
     seen = []
     asyncio.run(sender.run("Ask", hooks=Watch(), context=seen))
-    assert seen == [("start", sender), ("end", sender, "Staying here.")]
+    assert seen == [("start", sender), ("final", sender, "Staying here.")]
     assert "no arguments" in str(mock_model.requests[-1]["input"])
 
 
@@ -171,7 +174,7 @@ def test_only_the_root_can_transfer(mock_model):
     parent = Agent(model="gpt-5.4", subagents=True, handoffs=[target])
     seen = []
     asyncio.run(parent.run("Ask", hooks=Watch(), context=seen))
-    assert seen == [("start", parent), ("end", parent, "Parent done.")]
+    assert seen == [("start", parent), ("final", parent, "Parent done.")]
     assert "Only the main agent" in str(child.requests[-1]["input"])
     parent_requests = [r for r in mock_model.requests if r not in child.requests]
     assert "Close native subagents" in str(parent_requests[-1]["input"])
