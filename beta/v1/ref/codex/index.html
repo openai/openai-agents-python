@@ -5849,7 +5849,13 @@ and the environment supplied here.</p>
   
       module-attribute
    (openai_agents.codex.model_input.ModelInputFilter)" href="model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="session/#openai_agents.codex.session.Session">Session</a></span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="session/#openai_agents.codex.session.Session">Session</a></span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
@@ -5859,6 +5865,10 @@ and the environment supplied here.</p>
 Supply them again when reopening the session.</p>
 <p><code>workspace=path</code> and <code>sandbox=box</code> are deprecated. Use
 <code>environment=LocalEnvironment(workspace_directory=path)</code> or <code>environment=box</code>.</p>
+<p>Pass <code>output_guardrail</code> to check the final answer before saving it.
+Return True to accept it. The check can be async. On rejection, the
+session closes and <code>RunError.state</code> keeps completed tool calls and results.
+Supply a check again on resume. See <code>openai_agents.codex.output_guardrail</code>.</p>
 <p>Use <code>model_input_filter</code> to replace the main agent's model input
 for each request. It receives and returns <code>ModelInput</code> and may
 be async. Its edits stay out of conversation history. Supply the
@@ -5930,7 +5940,13 @@ for an example and the loopback HTTP requirements.</p>
   
       module-attribute
    (openai_agents.codex.model_input.ModelInputFilter)" href="model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
+</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
 
 
   
@@ -5956,7 +5972,7 @@ own lifetimes. This cap does not bound their requests or undo tool effects.</p>
 <li><code>store=</code> and <code>conversation_id=</code> → start a session with <code>storage=</code>. To resume,
   pass <code>storage=</code>, the stored Codex <code>session_id=</code> and the current <code>environment=</code>.</li>
 </ul>
-<p>See <code>Agent.session</code> for <code>model_input_filter</code>.</p>
+<p>See <code>Agent.session</code> for <code>model_input_filter</code> and <code>output_guardrail</code>.</p>
 
 
     </div>
@@ -6022,7 +6038,13 @@ own lifetimes. This cap does not bound their requests or undo tool effects.</p>
   
       module-attribute
    (openai_agents.codex.model_input.ModelInputFilter)" href="model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
+</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
 
   
       module-attribute
@@ -6032,7 +6054,9 @@ own lifetimes. This cap does not bound their requests or undo tool effects.</p>
     <div class="doc doc-contents ">
 
         <p>Yield live events, then the result after shutdown and any store commit.</p>
-<p>The <code>max_turns</code>, <code>hooks</code> and <code>context</code> arguments work as in <code>run()</code>.</p>
+<p>With <code>output_guardrail</code>, read the accepted answer from the final result.
+The stream omits assistant message events and text deltas.
+The <code>max_turns</code>, <code>hooks</code> and <code>context</code> arguments work as in <code>run()</code>.</p>
 <p>The following arguments are deprecated.</p>
 <ul>
 <li><code>text=</code> → pass the prompt positionally or use <code>input=</code>.</li>
@@ -6041,7 +6065,7 @@ own lifetimes. This cap does not bound their requests or undo tool effects.</p>
 <li><code>store=</code> and <code>conversation_id=</code> → start a session with <code>storage=</code>. To resume,
   pass <code>storage=</code>, the stored Codex <code>session_id=</code> and the current <code>environment=</code>.</li>
 </ul>
-<p>See <code>Agent.session</code> for <code>model_input_filter</code>.</p>
+<p>See <code>Agent.session</code> for <code>model_input_filter</code> and <code>output_guardrail</code>.</p>
 
 
     </div>
@@ -6721,6 +6745,9 @@ replaying the turn or tool call is safe, even when the value is True.</p>
 
 
         <p>A failed run with the items and usage observed before the failure.</p>
+<p>For <code>output_rejected</code> or <code>output_guardrail_failed</code>, resume from <code>state</code>
+with a live output guardrail. The session closes after saving completed
+tool calls and results without the turn's assistant messages.</p>
 <p>For a settled <code>cyber_policy</code> failure, pass <code>state</code> to a new turn or continue
 the open session. Usage covers completed responses. The failing response ID
 is in <code>details["response_id"]</code> when available, otherwise it is <code>None</code>.
@@ -8455,7 +8482,13 @@ isolation for a development server running directly on your host.</p>
   
       module-attribute
    (openai_agents.codex.model_input.ModelInputFilter)" href="model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="session/#openai_agents.codex.session.Session">Session</a></span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="session/#openai_agents.codex.session.Session">Session</a></span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
@@ -8556,8 +8589,9 @@ isolation for a development server running directly on your host.</p>
         <p>Run one turn on this conversation.</p>
 <p>Use <code>asyncio.wait_for(session.run(...), timeout=...)</code> for a local deadline.
 Cancellation interrupts this turn and waits for callback and snapshot cleanup
-before propagating, leaving the session usable after a successful interruption.
-Cleanup can exceed the deadline; callbacks must cooperate with cancellation.
+before propagating. With an output guardrail, reopen the saved session
+after an interruption. Otherwise a successful interruption leaves the
+session usable. Cleanup can exceed the deadline.
 No successor turn is started automatically.</p>
 <p>The main agent has a fresh <code>max_turns</code> budget per call, as in <code>Agent.run</code>.
 <code>text=</code> is deprecated. Pass the prompt positionally or use <code>input=</code>.</p>
@@ -10351,6 +10385,10 @@ information about the checks it performed and granular results.</p>
     </div>
 
 </div>
+
+
+
+
 
 
 

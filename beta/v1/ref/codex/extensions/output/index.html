@@ -2282,7 +2282,8 @@
 <p>Exceptions and cancellation propagate. OutputRejected messages omit the candidate.</p>
 <p>Call once per source, with no other consumer. Publish the returned notification once.</p>
 <p>No retries, external publication, delivery deduplication, or incremental acceptance occur here.</p>
-<p>Rejection does not roll back native history or tool effects, or control native execution.</p>
+<p>To keep rejected answers out of saved history, pass <code>output_guardrail</code> to the
+agent instead. This display check runs after saving and cannot undo tool effects.</p>
 <p>The check receives candidate text and must keep it private until acceptance.</p>
 <p>Raw source events, results, and exceptions remain trusted application data, without redaction.</p>
 
