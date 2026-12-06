@@ -514,6 +514,8 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
         or agent.approval_policy not in (None, "never")
     ):
         raise ValueError("Unsupported agent policy, hook or subagent")
+    if agent.skills:
+        raise ValueError("Model steps cannot load skill files")
     invokers = {}
     tools = []
     for tool in agent.tools:
