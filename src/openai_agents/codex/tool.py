@@ -97,7 +97,12 @@ class FunctionTool:
     """Check completed output before forwarding. Rejection cannot undo the call."""
 
     guardrails_before_approval: bool = False
-    """Also run input checks before review, then always recheck at dispatch."""
+    """Also run input checks before review, then always recheck at dispatch.
+
+    Pre-approval checks and approval receive transformed wire arguments. For tools
+    requiring approval, decorated validation and defaults run only after approval,
+    before the dispatch check.
+    """
 
     def __post_init__(self) -> None:
         if self.policy_timeout is not None and (
@@ -272,7 +277,7 @@ def function_tool(
             arguments_prepared: bool = False,
         ) -> str:
             try:
-                # Guarded calls were validated before review; bind that same prepared value.
+                # Guarded calls reuse the one prepared invocation value.
                 validated = arguments if arguments_prepared else adapter.validate_python(arguments)
             except ValidationError:
                 if not recover_argument_errors:

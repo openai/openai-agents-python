@@ -243,21 +243,6 @@ class _TurnControl:
             # Neither a retained policy value nor approval-handler mutation may
             # change the arguments after their approval.
             arguments = deepcopy(arguments)
-        arguments_prepared = False
-        if guarded and (binding := tool._decorated_handler()) is not None:
-            # Resolve decorated defaults and coercion before checks and approval.
-            prepared = None
-            try:
-                prepared = binding.prepare(arguments)
-            except Exception:
-                pass
-            if prepared is None:
-                raise ToolError(
-                    "Invalid guarded tool arguments", tool_name=tool.name, call_id=request.call_id
-                )
-            arguments = deepcopy(prepared)
-            arguments_prepared = True
-
         reviewed_actions: dict[int, str | None] = {}
         check_deadline = deadline
         dispatch_identity = object()
@@ -396,6 +381,23 @@ class _TurnControl:
                 )
             if feedback is not None:
                 raise _GuardrailRejected(feedback)
+
+        check()
+        arguments_prepared = False
+        if guarded and (binding := tool._decorated_handler()) is not None:
+            # Pydantic can run application validators and default factories.
+            # Authorization and the live binding check must precede preparation.
+            prepared = None
+            try:
+                prepared = binding.prepare(arguments)
+            except Exception:
+                pass
+            if prepared is None:
+                raise ToolError(
+                    "Invalid guarded tool arguments", tool_name=tool.name, call_id=request.call_id
+                )
+            arguments = deepcopy(prepared)
+            arguments_prepared = True
 
         check()
         output = None

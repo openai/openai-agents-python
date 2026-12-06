@@ -83,24 +83,29 @@ def test_rejected_input_skips_the_write_and_returns_feedback(mock_model, tmp_pat
     assert outputs(result)[0].success is False
     check = result.guardrail_results[0]
     assert check.context.call_id == "save-one" and check.decision.action == "reject"
-    if kind != "plain":
-        assert check.context.arguments == {"text": "resolved default"}
+    assert check.context.arguments == {}
 
 
-def test_approval_sees_transformed_defaults_and_dispatch_rechecks_action(mock_model, tmp_path):
+def test_approval_sees_transformed_wire_arguments_and_dispatch_rechecks_action(
+    mock_model, tmp_path
+):
     effects = []
     stages = []
     action = {"target": "account-one:version-1"}
 
     async def check(context):
         stages.append(context.stage)
-        assert context.arguments == {"text": "rewritten", "target": "default-account"}
+        assert context.arguments == (
+            {"text": "rewritten"}
+            if context.stage == "before_approval"
+            else {"text": "rewritten", "target": "default-account"}
+        )
         # Mutating a callback's copy cannot rewrite approval or execution arguments.
         context.arguments["text"] = "not approved"
         return ToolGuardrailDecision.allow(action_id=action["target"])
 
     def approve(request):
-        assert request.details["arguments"] == {"text": "rewritten", "target": "default-account"}
+        assert request.details["arguments"] == {"text": "rewritten"}
         assert request.details["guardrail_actions"] == {0: "account-one:version-1"}
         request.details["arguments"]["text"] = "reviewer mutation"
         action["target"] = "account-two:version-2"
@@ -609,17 +614,16 @@ def test_one_validation_binds_review_dispatch_and_output(mock_model, case, kind,
     effects, validations, checks, reviews = [], [], [], []
     arguments = {"to" if case == "alias" else "value": [1]}
     prepared = {"value": [1] if case == "alias" else [1, 2]}
-    guarded = guards != "none"
 
     async def check(context):
         checks.append((context.stage, deepcopy(context.arguments)))
-        assert context.arguments == prepared
-        context.arguments["value"].append(99)
+        assert context.arguments == (arguments if context.stage == "before_approval" else prepared)
+        next(iter(context.arguments.values())).append(99)
         return ToolGuardrailDecision.allow(action_id="recipient/version/one-delivery")
 
     def approve(request):
         reviews.append(deepcopy(request.details["arguments"]))
-        assert request.details["arguments"] == (prepared if guarded else arguments)
+        assert request.details["arguments"] == arguments
         next(iter(request.details["arguments"].values())).append(100)
         return approved
 
@@ -640,9 +644,9 @@ def test_one_validation_binds_review_dispatch_and_output(mock_model, case, kind,
             "Send once", environment=None
         )
     )
-    assert reviews == [prepared if guarded else arguments]
+    assert reviews == [arguments]
     assert effects == ([prepared["value"]] if approved else [])
-    assert validations == ([[1]] if case == "validator" and (guarded or approved) else [])
+    assert validations == ([[1]] if case == "validator" and approved else [])
     stages = []
     if guards in ("input", "both"):
         stages.append("before_approval")
@@ -650,7 +654,9 @@ def test_one_validation_binds_review_dispatch_and_output(mock_model, case, kind,
             stages.append("dispatch")
     if approved and guards in ("output", "both"):
         stages.append("after_execution")
-    assert checks == [(stage, prepared) for stage in stages]
+    assert checks == [
+        (stage, arguments if stage == "before_approval" else prepared) for stage in stages
+    ]
     assert outputs(result)[0].success == approved
     if approved:
         assert outputs(result)[0].output == "sent"
@@ -659,7 +665,7 @@ def test_one_validation_binds_review_dispatch_and_output(mock_model, case, kind,
 
 @pytest.mark.parametrize("case", ["alias", "validator"])
 @pytest.mark.parametrize("kind", ["sync", "async"])
-def test_invalid_guarded_arguments_stop_before_review(mock_model, case, kind):
+def test_invalid_guarded_arguments_are_rejected_after_review(mock_model, case, kind):
     effects, validations, checks, reviews = [], [], [], []
 
     async def check(context):
@@ -676,16 +682,25 @@ def test_invalid_guarded_arguments_stop_before_review(mock_model, case, kind):
         output_guardrails=(check,),
         guardrails_before_approval=True,
     )
+
+    async def approve(request):
+        reviews.append(request)
+        return True
+
     mock_model.call("save", {"to" if case == "alias" else "value": "invalid"})
     with pytest.raises(ToolError, match="Invalid guarded tool arguments"):
         asyncio.run(
             Agent(
                 model="fixture",
                 tools=[save],
-                approval_handler=lambda request: reviews.append(request),
+                approval_handler=approve,
             ).run("Send", environment=None)
         )
-    assert effects == validations == checks == reviews == []
+    assert effects == validations == []
+    assert len(checks) == len(reviews) == 1
+    assert checks[0].stage == "before_approval"
+    assert checks[0].arguments == {"to" if case == "alias" else "value": "invalid"}
+    assert reviews[0].details["arguments"] == checks[0].arguments
     assert len(mock_model.requests) == 1
 
 
@@ -716,12 +731,12 @@ def test_direct_guarded_handlers_validate_once_without_borrowing_review(case, ki
 
 
 @pytest.mark.parametrize("approved", [True, False])
-def test_approval_covers_final_arguments_and_does_not_rerun_when_rejected(mock_model, approved):
+def test_approval_covers_wire_request_and_dispatch_checks_resolved_default(mock_model, approved):
     checks, reviews, effects = [], [], []
 
     async def check(context):
         checks.append(context.stage)
-        assert context.arguments == {"count": 3}
+        assert context.arguments == ({} if context.stage == "before_approval" else {"count": 3})
         return ToolGuardrailDecision.allow(action_id="account/tool-version/target/action-version")
 
     def approve(request):
@@ -743,7 +758,7 @@ def test_approval_covers_final_arguments_and_does_not_rerun_when_rejected(mock_m
             approval_handler=approve,
         ).run("Save", environment=None)
     )
-    assert reviews == [{"count": 3}]
+    assert reviews == [{}]
     assert effects == ([3] if approved else [])
     assert checks == (["before_approval", "dispatch"] if approved else ["before_approval"])
     assert outputs(result)[0].success == approved
