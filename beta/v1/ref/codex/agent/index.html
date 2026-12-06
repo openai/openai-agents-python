@@ -3788,8 +3788,9 @@ and the environment supplied here.</p>
     <div class="doc doc-contents ">
 
         <p>Open a conversation for multiple turns with <code>async with</code>.</p>
-<p>Pass <code>hooks=RunHooks()</code> and <code>context=</code> to observe each turn in Python.
-Supply them again when reopening the session.</p>
+<p>Pass a <code>RunHooks</code> subclass instance and optional <code>context</code> to observe
+each turn in Python. Its model hooks share the input filter's request
+limit and network requirements. Supply hooks again on resume.</p>
 <p><code>workspace=path</code> and <code>sandbox=box</code> are deprecated. Use
 <code>environment=LocalEnvironment(workspace_directory=path)</code> or <code>environment=box</code>.</p>
 <p>Pass <code>input_guardrail</code> to check the original prompt once per turn.
@@ -3895,7 +3896,8 @@ for an example and the loopback HTTP requirements.</p>
 
         <p>Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.</p>
 <p>Pass a <code>RunHooks</code> instance and optional <code>context</code> to observe agent
-activation, handoffs, local tool calls and the final answer. Set command hooks on the agent.</p>
+activation, handoffs, model requests and responses, local tool calls
+and the final answer. Set command hooks on the agent.</p>
 <p><code>max_turns</code> limits the main agent to 10 model calls by default, including
 handoffs. Each call counts once regardless of how many tools it requests.
 Set <code>None</code> to remove the cap. Exceeding it raises <code>MaxTurnsExceeded</code>
