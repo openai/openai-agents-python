@@ -34,6 +34,7 @@ _DEFAULT_MAX_BYTES = 8 * 1024 * 1024
 _DEFAULT_MAX_ITEMS = 2048
 _MAX_BYTES = 64 * 1024 * 1024
 _MAX_ITEMS = 100_000
+_STRING_END = re.compile(r'["\\]')
 _Turn = list[dict[str, Any]]
 _Approve = Callable[[_Turn], Awaitable[bool]]
 _UNSUPPORTED = (
@@ -161,6 +162,88 @@ def _json(text: str) -> Any:
     return json.loads(text, object_pairs_hook=_object, parse_constant=_constant)
 
 
+def _limits(max_bytes: int, max_items: int) -> None:
+    if type(max_bytes) is not int or not 0 < max_bytes <= _MAX_BYTES:
+        raise ValueError("max_bytes must be a positive integer no greater than 64 MiB")
+    if type(max_items) is not int or not 0 < max_items <= _MAX_ITEMS:
+        raise ValueError("max_items must be a positive integer no greater than 100000")
+
+
+def _export_preflight(data: str, max_bytes: int, max_items: int) -> None:
+    """Bound JSON acquisition; the existing decoder still owns JSON and object validation."""
+    if not isinstance(data, str):
+        raise ValueError
+    size = 0
+    if len(data) > max_bytes:
+        size = max_bytes + 1
+    else:
+        for offset in range(0, len(data), 8192):
+            size += len(data[offset : offset + 8192].encode("utf-8"))
+            if size > max_bytes:
+                break
+    if size > max_bytes:
+        raise RunError(
+            "SQLite export exceeds max_bytes or max_items", code="history_import_too_large"
+        )
+    stack: list[str] = []
+    keys: set[str] = set()
+    key = ""
+    previous = ""
+    turns_depth = 0
+    turns = items = 0
+    offset = 0
+    while offset < len(data):
+        char = data[offset]
+        if char in " \t\r\n":
+            offset += 1
+            continue
+        # Count every entry, including primitives, before decoding its value.
+        if turns_depth and previous in ("[", ",") and char not in "]}":
+            if len(stack) == turns_depth:
+                turns += 1
+            elif len(stack) == turns_depth + 1 and stack[-1] == "[":
+                items += 1
+            if turns > max_items or items > max_items:
+                raise RunError(
+                    "SQLite export exceeds max_bytes or max_items", code="history_import_too_large"
+                )
+        if char == '"':
+            end = offset + 1
+            while match := _STRING_END.search(data, end):
+                if match.group() == '"':
+                    end = match.end()
+                    break
+                end = match.end() + 1
+            else:
+                raise ValueError
+            if len(stack) == 1 and previous in ("{", ","):
+                # Only root member names need decoding; never decode message strings here.
+                if end - offset > 128:
+                    raise ValueError
+                key = json.loads(data[offset:end])
+                if key in keys or key not in ("version", "source_version", "session_id", "turns"):
+                    raise ValueError
+                keys.add(key)
+            offset = end
+        else:
+            if char in "[{":
+                if len(stack) == 1:
+                    if char != "[" or key != "turns":
+                        raise ValueError
+                    turns_depth = 2
+                stack.append(char)
+                # Normalized exports need at most six container levels.
+                if len(stack) > 16:
+                    raise ValueError
+            elif char in "]}":
+                if not stack or stack.pop() != ("[" if char == "]" else "{"):
+                    raise ValueError
+                if len(stack) < turns_depth:
+                    turns_depth = 0
+            offset += 1
+        previous = char
+
+
 def _turns(items: list[Any]) -> list[_Turn]:
     """Normalize completed SQLite exchanges without inferring approval state."""
     turns: list[_Turn] = []
@@ -196,11 +279,12 @@ def _turns(items: list[Any]) -> list[_Turn]:
                 content = [{"type": part_type, "text": content}]
             if not isinstance(content, list) or not content:
                 raise ValueError
+            # Classic also stores assistant input_text; normalize it to the native role's type.
             for part in content:
                 if (
                     not isinstance(part, dict)
                     or part.keys() - {"type", "text", "annotations", "logprobs"}
-                    or part.get("type") != part_type
+                    or part.get("type") not in ("input_text", part_type)
                     or not isinstance(part.get("text"), str)
                     or part.get("annotations", []) != []
                     or part.get("logprobs", []) != []
@@ -264,6 +348,8 @@ class SQLiteHistory:
         self._session_id = session_id
         self._source_version = source_version
         self._turns = deepcopy(turns)
+        self._max_bytes = _DEFAULT_MAX_BYTES
+        self._max_items = _DEFAULT_MAX_ITEMS
 
     @classmethod
     async def read(
@@ -291,10 +377,7 @@ class SQLiteHistory:
         Older SQLite without octet_length requires Python's SQLite setlimit API
         to bound internal values before byte-size checks; otherwise reading fails closed.
         """
-        if type(max_bytes) is not int or not 0 < max_bytes <= _MAX_BYTES:
-            raise ValueError("max_bytes must be a positive integer no greater than 64 MiB")
-        if type(max_items) is not int or not 0 < max_items <= _MAX_ITEMS:
-            raise ValueError("max_items must be a positive integer no greater than 100000")
+        _limits(max_bytes, max_items)
         _validate_id(session_id)
         if source_version not in _SOURCE_VERSIONS:
             raise RunError(
@@ -390,7 +473,11 @@ class SQLiteHistory:
         if turns is None:
             # Do not keep a parsing exception with source content as exception context.
             raise _unsupported()
-        return cls(session_id, turns, source_version=source_version)
+        history = cls(session_id, turns, source_version=source_version)
+        # File acquisition was already bounded; allow normalized export framing and escaping.
+        history._max_bytes = _MAX_BYTES
+        history._max_items = max_items
+        return history
 
     def export(self) -> str:
         """Return a private version-1 JSON export, without a source path or live authority."""
@@ -405,13 +492,28 @@ class SQLiteHistory:
         )
 
     @classmethod
-    def from_export(cls, data: str) -> SQLiteHistory:
+    def from_export(
+        cls,
+        data: str,
+        *,
+        max_bytes: int = _DEFAULT_MAX_BYTES,
+        max_items: int = _DEFAULT_MAX_ITEMS,
+    ) -> SQLiteHistory:
         """Read this class's version-1 export for a reviewed Agent.import_sqlite call.
 
         Exports carry history, not approval or executor authority. Importing them
         still requires current review, bindings and a separate empty destination.
+
+        UTF-8 serialized input defaults to 8 MiB and 2,048 messages, without
+        truncation. Trusted callers may raise these limits to 64 MiB and 100,000
+        messages, as with read(). Agent revalidation retains the message limit and
+        allows canonical spacing/escaping within the 64 MiB ceiling. These limits
+        are never trusted from stored JSON. Nesting beyond 16 levels is rejected.
         """
+        _limits(max_bytes, max_items)
+        too_large = False
         try:
+            _export_preflight(data, max_bytes, max_items)
             value = _json(data)
             if not isinstance(value, dict) or value.keys() != {
                 "version",
@@ -433,10 +535,22 @@ class SQLiteHistory:
             normalized = _turns([item for turn in turns for item in turn])
             if normalized != turns:
                 raise ValueError
-            return cls(value["session_id"], normalized, source_version=value["source_version"])
-        except (ValueError, TypeError, KeyError, RecursionError, OverflowError, RunError):
+            history = cls(value["session_id"], normalized, source_version=value["source_version"])
+            # Canonical export spacing and Unicode escaping can grow a valid input.
+            history._max_bytes = min(
+                _MAX_BYTES, max(max_bytes, len(history.export().encode("utf-8")))
+            )
+            history._max_items = max_items
+            return history
+        except RunError as error:
+            too_large = error.code == "history_import_too_large"
+        except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
             pass
         # The parser's exception can contain private source data.
+        if too_large:
+            raise RunError(
+                "SQLite export exceeds max_bytes or max_items", code="history_import_too_large"
+            )
         raise _unsupported()
 
 
@@ -460,7 +574,9 @@ async def _import_sqlite(
 
     source_path = None
     if isinstance(path, SQLiteHistory):
-        history = SQLiteHistory.from_export(path.export())
+        history = SQLiteHistory.from_export(
+            path.export(), max_bytes=path._max_bytes, max_items=path._max_items
+        )
         if source_version != history._source_version:
             raise RunError(
                 "SQLite export and source versions differ", code="unsupported_history_version"

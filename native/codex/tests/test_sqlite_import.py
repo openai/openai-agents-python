@@ -2169,3 +2169,161 @@ def test_advanced_public_writer_is_rejected_before_branch_contents(tmp_path):
         assert source.read_bytes() == original
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("preamble", [False, True])
+def test_classic_writer_assistant_input_text_imports_as_output_text(mock_model, tmp_path, preamble):
+    from openai_agents.classic import SQLiteSession
+    from openai_agents.classic.models.chatcmpl_converter import Converter
+
+    rows = [
+        {"role": "user", "content": "Which invoice was recorded?"},
+        {
+            "role": "assistant",
+            "content": [{"type": "input_text", "text": "Recorded invoice 35."}],
+        },
+    ]
+    if preamble:
+        rows[-1]["type"] = "message"
+        rows[1:1] = [
+            {
+                "role": "assistant",
+                "content": [{"type": "input_text", "text": "Checking invoice 35."}],
+            },
+            CLASSIC[1],
+            CLASSIC[2],
+        ]
+    # The retained Classic replay converter accepts this supported assistant input shape.
+    assert Converter.items_to_messages([rows[0], rows[-1]])[-1]["content"] == [
+        {"type": "text", "text": "Recorded invoice 35."}
+    ]
+
+    async def run():
+        source = tmp_path / "v0.sqlite"
+        writer = SQLiteSession("invoice", source)
+        try:
+            await writer.add_items(rows)
+            assert await writer.get_items() == rows
+        finally:
+            writer.close()
+        original = source.read_bytes()
+        history = await SQLiteHistory.read(source, session_id="invoice", source_version="0.26.2")
+        exported = history.export()
+        restored = SQLiteHistory.from_export(exported)
+        assert restored.export() == exported
+        (turn,) = json.loads(exported)["turns"]
+        assistant = [item for item in turn if item.get("role") == "assistant"]
+        expected_texts = (
+            ["Checking invoice 35.", "Recorded invoice 35."]
+            if preamble
+            else ["Recorded invoice 35."]
+        )
+        assert [item["content"] for item in assistant] == [
+            [{"type": "output_text", "text": text}] for text in expected_texts
+        ]
+        reviewed = []
+
+        async def review(current):
+            reviewed.append(current)
+            return True
+
+        destination = SQLiteSessionStorage(tmp_path / "alpha.sqlite")
+        agent = Agent(model="offline")
+        await agent.import_sqlite(
+            restored if preamble else source,
+            session_id="invoice",
+            source_version="0.26.2",
+            storage=destination,
+            approve=review,
+            environment=None,
+        )
+        assert reviewed == [turn] and not mock_model.requests
+        mock_model.reply("Invoice 35.")
+        result = await agent.run(
+            "Which invoice was it?", storage=destination, session_id="invoice", environment=None
+        )
+        assert result.final_output == "Invoice 35."
+        sent = [item for item in mock_model.requests[0]["input"] if item.get("role") == "assistant"]
+        assert [item["content"] for item in sent] == [
+            [{"type": "output_text", "text": text}] for text in expected_texts
+        ]
+        assert source.read_bytes() == original
+        assert not list(tmp_path.glob("v0.sqlite-*"))
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "bad_message",
+    [
+        {"role": "assistant", "content": [None]},
+        {"role": "assistant", "content": [{"type": "input_text"}]},
+        {"role": "assistant", "content": [{"type": "input_text", "text": 35}]},
+        {"role": "assistant", "content": [{"type": "input_image", "image_url": "private"}]},
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": "private"}]},
+        {
+            "role": "assistant",
+            "content": [{"type": "input_text", "text": "private", "approved": True}],
+        },
+        {
+            "role": "assistant",
+            "content": [{"type": "input_text", "text": "private", "annotations": [{}]}],
+        },
+        {
+            "role": "assistant",
+            "content": [{"type": "input_text", "text": "private", "logprobs": [{}]}],
+        },
+        {
+            "role": "assistant",
+            "content": [{"type": "input_text", "text": "private"}],
+            "approved": True,
+        },
+        {
+            "role": "assistant",
+            "content": [{"type": "input_text", "text": "private"}],
+            "status": "in_progress",
+        },
+        {"role": "user", "content": [{"type": "output_text", "text": "private"}]},
+        {"role": "developer", "content": [{"type": "input_text", "text": "private"}]},
+    ],
+)
+def test_classic_writer_assistant_text_keeps_rejections(tmp_path, bad_message):
+    from openai_agents.classic import SQLiteSession
+    from openai_agents.codex import engine
+
+    async def run():
+        source = tmp_path / "v0.sqlite"
+        writer = SQLiteSession("invoice", source)
+        try:
+            await writer.add_items(
+                [
+                    {"role": "user", "content": "Question"},
+                    bad_message,
+                    {"role": "assistant", "content": "Done."},
+                ]
+            )
+        finally:
+            writer.close()
+        original = source.read_bytes()
+        reviewed = []
+
+        async def review(turn):
+            reviewed.append(turn)
+            return True
+
+        with patch.object(engine, "Engine", side_effect=AssertionError("engine opened")):
+            with pytest.raises(RunError) as error:
+                await Agent(model="offline").import_sqlite(
+                    source,
+                    session_id="invoice",
+                    source_version="0.26.2",
+                    storage=SQLiteSessionStorage(tmp_path / "destination.sqlite"),
+                    approve=review,
+                    environment=None,
+                )
+        assert error.value.code == "unsupported_history" and error.value.__context__ is None
+        assert not reviewed
+        assert source.read_bytes() == original
+        assert sorted(path.name for path in tmp_path.iterdir()) == [source.name]
+
+    asyncio.run(run())
