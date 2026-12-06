@@ -1746,3 +1746,145 @@ def test_interrupt_preserves_native_receipt_when_completed_python_reply_is_pendi
                 await asyncio.gather(pending, return_exceptions=True)
 
     asyncio.run(asyncio.wait_for(run(), 20))
+
+
+@pytest.mark.parametrize("outcome", ["bridge-close", "cancel", "complete"])
+def test_turn_drains_callbacks_when_cleanup_interrupt_cannot_be_sent(
+    mock_model, monkeypatch, outcome
+):
+    import openai_agents.codex.engine as engine_module
+    from openai_agents.codex import Engine, EngineError
+
+    mock_model.respond(*[_call("held", {"index": index}, str(index)) for index in range(3)])
+    if outcome == "complete":
+        mock_model.reply("Complete.")
+
+    async def run():
+        started, cleaning, cleaned = [], [], []
+        active = set()
+        entered, cleanup_entered = asyncio.Event(), asyncio.Event()
+        release_body, release_cleanup = asyncio.Event(), asyncio.Event()
+        controls, bridges, receive_errors, interrupt_errors = [], [], [], []
+        interrupts = []
+        bind = engine_module._TurnControl.bind
+        receive = engine_module._receive
+        write = engine_module._write
+
+        def observe_bind(control, native, request_id):
+            controls.append(control)
+            bridges.append(native)
+            bind(control, native, request_id)
+
+        async def receive_with_closed_bridge(native):
+            # Keep receiving until both real callbacks enter. Request counts do not
+            # establish Python admission; waiting on them can block later delivery.
+            try:
+                return await receive(native)
+            except asyncio.CancelledError:
+                if outcome == "cancel":
+                    # Close before cleanup sends its interrupt, preserving cancellation
+                    # as the primary failure rather than racing a receive error.
+                    await native.close()
+                raise
+            except EngineError as error:
+                receive_errors.append(error)
+                raise
+
+        def observe_write(native, message):
+            interrupt = message.get("method") == "interrupt"
+            if interrupt:
+                interrupts.append(message)
+            try:
+                write(native, message)
+            except EngineError as error:
+                if interrupt:
+                    interrupt_errors.append(error)
+                raise
+
+        monkeypatch.setattr(engine_module._TurnControl, "bind", observe_bind)
+        monkeypatch.setattr(engine_module, "_receive", receive_with_closed_bridge)
+        monkeypatch.setattr(engine_module, "_write", observe_write)
+
+        @function_tool
+        async def held(index: int) -> str:
+            started.append(index)
+            active.add(index)
+            if len(started) == 2:
+                entered.set()
+            try:
+                await release_body.wait()
+                return f"kept-{index}"
+            finally:
+                cleaning.append(index)
+                if len(cleaning) == 2:
+                    cleanup_entered.set()
+                await release_cleanup.wait()
+                active.remove(index)
+                cleaned.append(index)
+
+        agent = Agent(
+            model="fixture",
+            tools=[held],
+            subagents=False,
+            concurrency=ToolConcurrency(max_parallel=2, tools=("held",)),
+        )
+        async with Engine() as engine:
+            pending = asyncio.create_task(engine.run(agent, "Perform the reads.", environment=None))
+            try:
+                await entered.wait()
+                if outcome == "complete":
+                    release_body.set()
+                elif outcome == "cancel":
+                    pending.cancel()
+                else:
+                    await bridges[0].close()
+                await cleanup_entered.wait()
+                assert active == {0, 1}
+                assert not pending.done(), "Turn finished before asynchronous callback cleanup"
+                release_cleanup.set()
+                if outcome == "bridge-close":
+                    with pytest.raises(EngineError, match="Cannot read from") as raised:
+                        await pending
+                    assert raised.value is receive_errors[0]
+                    assert isinstance(raised.value.__cause__, RuntimeError)
+                elif outcome == "cancel":
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                    assert pending.cancelled()
+                    assert receive_errors == []
+                else:
+                    result = await pending
+                    assert result.final_output == "Complete."
+                    outputs = [
+                        item for item in result.new_items if isinstance(item, ToolCallOutputItem)
+                    ]
+                    assert [(item.call_id, item.output) for item in outputs] == [
+                        (str(index), f"kept-{index}") for index in range(3)
+                    ]
+                assert not active
+                assert sorted(cleaned) == ([0, 1, 2] if outcome == "complete" else [0, 1])
+                control = controls[0]
+                assert not control._tasks and not control._pending
+                assert control._engine is None
+                assert control.slots._active == 0
+                assert not control.slots.controls
+                assert not engine._busy
+                if outcome == "complete":
+                    assert engine._native is not None
+                    assert interrupts == interrupt_errors == []
+                    assert len(mock_model.requests) == 2
+                else:
+                    assert engine._native is None
+                    assert len(interrupts) == len(interrupt_errors) == 1
+                    assert str(interrupt_errors[0]) == "Cannot send to the Codex engine"
+                    assert len(mock_model.requests) == 1
+            finally:
+                release_body.set()
+                release_cleanup.set()
+                if not pending.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+                for control in controls:
+                    await control.finish()
+
+    asyncio.run(asyncio.wait_for(run(), 15))

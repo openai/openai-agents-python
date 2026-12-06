@@ -729,7 +729,11 @@ class Engine:
         finally:
             if not finished and slots is not None:
                 slots.stop()
-                control._interrupt_local()
+                try:
+                    control._interrupt_local()
+                except Exception:
+                    # Preserve the active failure and drain callbacks even if the bridge closed.
+                    pass
             elif finished and control.owns_slots:
                 assert slots is not None
                 slots.stop(interrupt=True, completed=control)
