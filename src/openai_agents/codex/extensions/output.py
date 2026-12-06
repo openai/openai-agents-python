@@ -46,7 +46,8 @@ async def accept_output(
 
     No retries, external publication, delivery deduplication, or incremental acceptance occur here.
 
-    Rejection does not roll back native history or tool effects, or control native execution.
+    To keep rejected answers out of saved history, pass `output_guardrail` to the
+    agent instead. This display check runs after saving and cannot undo tool effects.
 
     The check receives candidate text and must keep it private until acceptance.
 

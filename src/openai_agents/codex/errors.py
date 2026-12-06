@@ -12,6 +12,10 @@ class EngineError(RuntimeError):
 class RunError(EngineError):
     """A failed run with the items and usage observed before the failure.
 
+    For ``output_rejected`` or ``output_guardrail_failed``, resume from ``state``
+    with a live output guardrail. The session closes after saving completed
+    tool calls and results without the turn's assistant messages.
+
     For a settled ``cyber_policy`` failure, pass ``state`` to a new turn or continue
     the open session. Usage covers completed responses. The failing response ID
     is in ``details["response_id"]`` when available, otherwise it is ``None``.
@@ -66,8 +70,13 @@ def _validate_max_turns(value: int | None) -> None:
         raise MaxTurnsExceeded()
 
 
+_OUTPUT_ERRORS = {"output_rejected", "output_guardrail_failed"}
+
+
 def _is_resumable_refusal(error: RunError) -> bool:
-    return error.code == "cyber_policy" and error.state is not None
+    return error.state is not None and (
+        error.code == "cyber_policy" or error.code in _OUTPUT_ERRORS
+    )
 
 
 class ToolError(RunError):
@@ -83,7 +92,12 @@ def _retryable(code: str, status: int | None) -> bool | None:
     code_advice = None
     if code in {"rate_limit_exceeded", "server_overloaded", "internal_server_error"}:
         code_advice = True
-    elif code in {"invalid_input", "invalid_prompt", "bad_request", "unauthorized"}:
+    elif code in _OUTPUT_ERRORS or code in {
+        "invalid_input",
+        "invalid_prompt",
+        "bad_request",
+        "unauthorized",
+    }:
         code_advice = False
 
     status_advice = None

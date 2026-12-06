@@ -28,6 +28,7 @@ from openai_agents.codex.errors import (
 )
 from openai_agents.codex.events import (
     ItemCompleted,
+    ItemStarted,
     ResponseCompleted,
     RunEvent,
     TurnStarted,
@@ -36,7 +37,7 @@ from openai_agents.codex.events import (
     _turn_input,
 )
 from openai_agents.codex.hooks import _hook_config
-from openai_agents.codex.items import RunItem
+from openai_agents.codex.items import MessageItem, RunItem
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -453,6 +454,7 @@ class Engine:
         state: ConversationState | None,
         *,
         save_settings: bool = False,
+        output_guarded: bool = False,
         provider: ModelProvider | None = None,
         handoff: bool = False,
     ) -> tuple[_Callbacks, ConversationState | None]:
@@ -482,13 +484,18 @@ class Engine:
                 params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected = saved_version in (2, 3, 4)
-            if protected or state.get("version") in (2, 3, 4):
+            protected = saved_version in (2, 3, 4, 5)
+            if protected or state.get("version") in (2, 3, 4, 5):
                 from openai_agents.codex._settings import SessionSettings
 
                 if not protected or state.get("version") != saved_version:
                     raise RunError("Invalid policy snapshot", code="invalid_state")
                 settings = SessionSettings.read(saved)
+                if settings.version == 5 and not output_guarded:
+                    raise RunError(
+                        "Supply output_guardrail= to resume this session",
+                        code="session_bindings_required",
+                    )
                 if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
                 if (settings.version == 3 or settings.needs_provider) and provider is None:
@@ -501,6 +508,7 @@ class Engine:
                 params["state"] = {**state, "version": 1}
         if (
             save_settings
+            or output_guarded
             or _has_skill_settings(agent)
             or provider is not None
             or (state is not None and "sdk_settings" in state)
@@ -509,7 +517,10 @@ class Engine:
             from openai_agents.codex._settings import settings_for
 
             self._settings = settings_for(
-                agent, environment, provider_required=provider is not None
+                agent,
+                environment,
+                provider_required=provider is not None,
+                output_guarded=output_guarded,
             )
         callbacks = _Callbacks(
             functions, agent.approval_handler, agent, targets, environment, provider
@@ -569,6 +580,7 @@ class Engine:
         *,
         max_turns: int | None,
         on_handoff: Callable[[_Callbacks], Awaitable[None]] | None = None,
+        check_output: Callable[[str], Awaitable[bool | None]] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         items: list[RunItem] = []
         responses: list[ResponseUsage] = []
@@ -576,7 +588,8 @@ class Engine:
         usage = Usage(responses=responses)
         finished = False
         try:
-            native = self._start_request("run", {"text": text, "max_turns": max_turns})
+            method = "run" if check_output is None else "run_guarded"
+            native = self._start_request(method, {"text": text, "max_turns": max_turns})
             if control is None:
                 control = _TurnControl()
             control.bind(native, self._request_id)
@@ -608,13 +621,14 @@ class Engine:
                         None,
                         handoff=True,
                         save_settings=self._settings is not None,
+                        output_guarded=check_output is not None,
                         provider=callbacks.provider,
                     )
                     if on_handoff is not None:
                         await on_handoff(callbacks)
                     if control.stopping:
                         raise _Interrupted(None)
-                    native = self._start_request("run", {})
+                    native = self._start_request(method, {})
                     control.bind(native, self._request_id)
                     continue
                 event = _parse_event(reply["method"], reply["params"])
@@ -624,8 +638,25 @@ class Engine:
                     items.append(event.item)
                 elif isinstance(event, ResponseCompleted):
                     responses.append(event.response)
+                if check_output is not None and (
+                    event.type in ("text_delta", "plan_delta")
+                    or isinstance(event, (ItemStarted, ItemCompleted))
+                    and _assistant_text(event.item)
+                ):
+                    del event
+                    continue
                 yield event
 
+            output_error = None
+            if check_output is not None:
+                await control.finish()
+                output_error = await _decide_output(data, items, control, check_output)
+                data.update(
+                    await self._request(
+                        "finish_guarded_turn",
+                        {"turn_id": data["turn_id"], "accepted": "final_output" in data},
+                    )
+                )
             self._save_settings(data["state"])
             if self._session_id != data["state"]["thread_id"]:
                 data["state"]["session_id"] = self._session_id
@@ -643,11 +674,17 @@ class Engine:
                 thread=TokenUsage(**counts) if counts is not None else None,
                 model_context_window=data["model_context_window"],
             )
-            result = _turn_result(data, items, usage, ConversationState(data["state"]))
+            state = ConversationState(data["state"])
+            if output_error is not None:
+                output_error.state = state
+                raise output_error
+            result = _turn_result(data, items, usage, state)
             finished = True
         except RunError as failure:
             finished = control is None or control.failure is None
             failure.turn_id = turn_id
+            if check_output is not None:
+                items[:] = [item for item in items if not _assistant_text(item)]
             failure.new_items = items
             failure.usage = usage
             raise
@@ -661,6 +698,36 @@ class Engine:
             if not finished:
                 await self._close()
         yield result
+
+
+def _assistant_text(item: RunItem) -> bool:
+    return item.type == "plan" or (isinstance(item, MessageItem) and item.role == "assistant")
+
+
+async def _decide_output(
+    data: dict[str, Any],
+    items: list[RunItem],
+    control: _TurnControl,
+    check: Callable[[str], Awaitable[bool | None]],
+) -> RunError | None:
+    if "final_output" not in data:
+        return None  # The native turn was interrupted or refused.
+    candidate = data.pop("final_output")
+    last = next((item for item in reversed(items) if _assistant_text(item)), None)
+    decision: bool | None = False
+    if isinstance(candidate, str) and not (
+        isinstance(last, MessageItem) and last.phase == "commentary"
+    ):
+        decision = await check(candidate)
+    if control.stopping:
+        data["interrupted"] = True
+    elif decision is True:
+        data["final_output"] = candidate
+    elif decision is False:
+        return RunError("Final output rejected", code="output_rejected")
+    else:
+        return RunError("Final output guardrail failed", code="output_guardrail_failed")
+    return None
 
 
 def _turn_result(
