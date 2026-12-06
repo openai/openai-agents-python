@@ -5,9 +5,9 @@ import inspect
 import json
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import aclosing
+from contextlib import AbstractAsyncContextManager, aclosing, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
 from types import EllipsisType, ModuleType
@@ -16,6 +16,14 @@ from typing import TYPE_CHECKING, Any, Protocol
 from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalRequest, _approve
+from openai_agents.codex.concurrency import (
+    ToolConcurrency,
+    _active_lease,
+    _active_slots,
+    _Lease,
+    _RunSlots,
+    _Waiting,
+)
 from openai_agents.codex.environment import Environment, LocalEnvironment, _resolve_environment
 from openai_agents.codex.errors import (
     EngineError,
@@ -33,7 +41,7 @@ from openai_agents.codex.events import (
     _turn_input,
 )
 from openai_agents.codex.hooks import _hook_config
-from openai_agents.codex.items import RunItem
+from openai_agents.codex.items import RunItem, ToolCallItem, ToolCallOutputItem
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -44,6 +52,7 @@ from openai_agents.codex.tool import (
     WebSearchTool,
     _InvalidToolArguments,
     _MCPResultTool,
+    _MCPTool,
     _with_numeric_tuple_items,
 )
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
@@ -82,6 +91,35 @@ class _Interrupted(RunError):
 class _Callbacks:
     functions: dict[str, FunctionTool]
     approve: ApprovalHandler | None
+    concurrency: ToolConcurrency = field(default_factory=ToolConcurrency)
+    configured: bool = False
+
+    def inherited_slots(self) -> _RunSlots | None:
+        slots = _active_slots.get()
+        if slots is not None:
+            if slots.stopped or _active_lease.get() is not None:
+                raise RunError(
+                    "Nested runs require an active Agent.as_tool delegation",
+                    code="unsupported_delegation",
+                )
+            if self.configured and self.concurrency.max_parallel != slots.limit:
+                raise RunError(
+                    "A child cannot change the outer Python execution cap",
+                    code="unsupported_concurrency",
+                )
+        return slots
+
+    def parallel(self, name: str) -> bool:
+        from openai_agents.codex.agent import _AgentToolHandler
+
+        tool = self.functions.get(name)
+        return (
+            tool is not None
+            and name in self.concurrency.tools
+            and not tool.needs_approval
+            and not isinstance(tool.handler, _AgentToolHandler)
+            and (not isinstance(tool, _MCPTool) or tool._read_only_check())
+        )
 
 
 class _TurnControl:
@@ -89,12 +127,16 @@ class _TurnControl:
 
     def __init__(self) -> None:
         self.stopping = False
+        self._settled = False
         self._engine: _NativeEngine | None = None
         self._request_id: int | None = None
         self.failure: BaseException | None = None
         self._pending: dict[str, asyncio.Task[None]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._reservations: dict[str, _Waiting] = {}
         self._tool_locks: dict[str, asyncio.Lock] = {}
+        self.slots: _RunSlots | None = None
+        self.owns_slots = False
 
     def bind(self, engine: _NativeEngine, request_id: int) -> None:
         self._engine = engine
@@ -103,6 +145,12 @@ class _TurnControl:
             self._send_interrupt()
 
     def interrupt(self) -> None:
+        if self.slots is not None:
+            self.slots.stop(interrupt=True)
+        else:
+            self._interrupt_local()
+
+    def _interrupt_local(self) -> None:
         if self.stopping:
             return
         self.stopping = True
@@ -112,11 +160,16 @@ class _TurnControl:
             self._send_interrupt()
 
     def _send_interrupt(self) -> None:
+        if self._settled:
+            return
         assert self._engine is not None
         # The run reply acknowledges the stop. There is no second reader.
         _write(self._engine, {"method": "interrupt", "params": {"request_id": self._request_id}})
 
     def cancel(self, key: str) -> None:
+        waiting = self._reservations.pop(key, None)
+        if waiting is not None and self.slots is not None:
+            self.slots.completed(waiting.identity)
         task = self._pending.pop(key, None)
         if task is not None:
             task.cancel()
@@ -128,37 +181,103 @@ class _TurnControl:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         # A failed turn can close the native session before Python finishes forwarding its error.
         self._engine = None
+        if self.slots is not None:
+            self.slots.controls.discard(self)
+
+    def observe(self, callbacks: _Callbacks, thread_id: str, turn_id: str, item: RunItem) -> None:
+        if self.slots is None:
+            return
+        if (
+            isinstance(item, ToolCallItem)
+            and item.name in callbacks.functions
+            and not item.namespace
+        ):
+            if item.call_id is not None:
+                name = item.name
+                self.slots.expect(
+                    (self, thread_id, turn_id, "function_tool", item.call_id),
+                    name,
+                    lambda: callbacks.parallel(name),
+                )
+        elif isinstance(item, ToolCallOutputItem) and item.call_id is not None:
+            self.slots.completed((self, thread_id, turn_id, "function_tool", item.call_id))
 
     def dispatch(self, callbacks: _Callbacks, reply: dict[str, Any]) -> None:
         if self.stopping:
             return
         key = reply["id"]
         request = ApprovalRequest(**reply["params"])
-        task = asyncio.create_task(self._respond(key, callbacks, request))
+        waiting = None
+        if self.slots is not None:
+            # Root calls reserve in model order; child callbacks reserve at arrival.
+            # Native review can repeat for one action; its RPC key identifies the decision.
+            call_key = request.call_id if request.kind == "function_tool" else key
+            identity = (self, request.thread_id, request.turn_id, request.kind, call_key)
+            name = request.details["tool"] if request.kind == "function_tool" else request.kind
+            waiting = self.slots.expect(
+                identity, name, lambda: request.kind == "function_tool" and callbacks.parallel(name)
+            )
+            if waiting.claimed:
+                raise EngineError("Duplicate function callback identity")
+            waiting.claimed = True
+            self._reservations[key] = waiting
+        task = asyncio.create_task(self._respond(key, callbacks, request, waiting))
         self._pending[key] = task
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _respond(self, key: str, callbacks: _Callbacks, request: ApprovalRequest) -> None:
+    async def _respond(
+        self, key: str, callbacks: _Callbacks, request: ApprovalRequest, waiting: _Waiting | None
+    ) -> None:
         # Even with an eager task factory, dispatch must register the task before it runs.
         await asyncio.sleep(0)
         assert self._engine is not None
-        output: bool | dict[str, Any]
+        admission: AbstractAsyncContextManager[_Lease | None]
+        if self.slots is not None:
+            assert waiting is not None
+            admission = self.slots.slot(waiting)
+        elif request.kind == "function_tool":
+            # Omitted concurrency retains alpha's per-thread invocation ordering.
+            admission = self._tool_locks.setdefault(request.thread_id, asyncio.Lock())
+        else:
+            admission = nullcontext()
+        admitted = False
         try:
-            if request.kind == "function_tool":
-                # Keep function invocations ordered within each Codex thread.
-                async with self._tool_locks.setdefault(request.thread_id, asyncio.Lock()):
-                    output = await self._invoke(key, callbacks, request)
-            else:
-                output = await _approve(callbacks.approve, request)
-            if key in self._pending:
-                _write(self._engine, {"id": key, "result": output})
+            async with admission as lease:
+                admitted = True
+                scope_token = _active_slots.set(self.slots)
+                lease_token = _active_lease.set(lease)
+                try:
+                    output: bool | dict[str, Any]
+                    if request.kind == "function_tool":
+                        output = await self._invoke(key, callbacks, request)
+                    else:
+                        output = await _approve(callbacks.approve, request)
+                    if key in self._pending:
+                        _write(self._engine, {"id": key, "result": output})
+                finally:
+                    _active_lease.reset(lease_token)
+                    _active_slots.reset(scope_token)
         except (Exception, asyncio.CancelledError) as error:
-            if self._pending.pop(key, None) is not None:
-                self.failure = error
-                self.interrupt()
+            pending = self._pending.pop(key, None)
+            if pending is not None or (
+                self.slots is not None and admitted and isinstance(error, asyncio.CancelledError)
+            ):
+                if self.slots is not None:
+                    self.slots.stop()
+                    if isinstance(error, asyncio.CancelledError) and not admitted:
+                        # Closed admission must not cancel a returning wrapper's error handoff.
+                        return
+                if self.slots is None or not isinstance(error, asyncio.CancelledError):
+                    self.failure = error
+                try:
+                    self._interrupt_local()
+                except Exception as stop_error:
+                    if self.failure is None:
+                        self.failure = stop_error
         finally:
             self._pending.pop(key, None)
+            self._reservations.pop(key, None)
 
     async def _invoke(
         self, key: str, callbacks: _Callbacks, request: ApprovalRequest
@@ -180,10 +299,18 @@ class _TurnControl:
                     "success": False,
                     "contentItems": [{"type": "inputText", "text": "Rejected by application"}],
                 }
+
+        def check() -> None:
+            if self.stopping or key not in self._pending:
+                raise asyncio.CancelledError
+
+        if self.slots is not None:
+            check()
         return await _call_function(
             tool,
             call["arguments"],
             request.call_id,
+            check=check if self.slots is not None else None,
             recover_argument_errors=not tool.needs_approval,
         )
 
@@ -407,6 +534,18 @@ class Engine:
         if environment is ...:
             environment = None
         params, functions = _prepare_session(agent, environment, state)
+        config = agent.concurrency
+        if isinstance(config, dict):
+            config = ToolConcurrency(**config)
+        if config is not None and not isinstance(config, ToolConcurrency):
+            raise TypeError("concurrency requires ToolConcurrency")
+        if config is not None and set(config.tools) - functions.keys():
+            raise RunError("Read-only grants require registered functions", code="invalid_input")
+        callbacks = _Callbacks(
+            functions, agent.approval_handler, config or ToolConcurrency(), config is not None
+        )
+        # Reject conflicting child policy before native session hooks can execute.
+        callbacks.inherited_slots()
         if provider is not None:
             from openai_agents.codex.agent import _AgentToolHandler
 
@@ -415,7 +554,10 @@ class Engine:
                 if isinstance(tool.handler, _AgentToolHandler):
                     # Keep the reusable tool and its policies independent of any one session.
                     bound = tool.handler.bind(provider)
-                    functions[name] = replace(tool, handler=bound._handler_for_call(None))
+                    functions[name] = replace(
+                        tool,
+                        handler=_AgentToolHandler(bound._handler_for_call(None), tool.handler.bind),
+                    )
         self._settings = None
         if state is not None:
             if "_step_context" in state:
@@ -458,8 +600,8 @@ class Engine:
             self._settings = settings_for(
                 agent, environment, provider_required=provider is not None
             )
-        callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
+        self._thread_id = opened["thread_id"]
         snapshot: dict[str, Any] = state or {}
         self._session_id = snapshot.get("session_id", opened["thread_id"])
         return callbacks, state
@@ -509,10 +651,18 @@ class Engine:
         turn_id = None
         usage = Usage(responses=responses)
         finished = False
+        run_error: RunError | None = None
+        slots = callbacks.inherited_slots()
+        if control is None:
+            control = _TurnControl()
+        control.owns_slots = slots is None and callbacks.configured
+        if control.owns_slots:
+            slots = _RunSlots(callbacks.concurrency)
+        control.slots = slots
+        if slots is not None:
+            slots.controls.add(control)
         try:
             native = self._start_request("run", {"text": text})
-            if control is None:
-                control = _TurnControl()
             control.bind(native, self._request_id)
             while True:
                 if self._native is not native:
@@ -530,6 +680,8 @@ class Engine:
                 if isinstance(event, TurnStarted):
                     turn_id = event.turn_id
                 elif isinstance(event, ItemCompleted):
+                    if turn_id is not None:
+                        control.observe(callbacks, self._thread_id, turn_id, event.item)
                     items.append(event.item)
                 elif isinstance(event, ResponseCompleted):
                     responses.append(event.response)
@@ -538,6 +690,7 @@ class Engine:
             if control.failure is not None:
                 raise control.failure
             data = self._result(reply)
+            control._settled = True
             self._save_settings(data["state"])
             if self._session_id != data["state"]["thread_id"]:
                 data["state"]["session_id"] = self._session_id
@@ -558,16 +711,37 @@ class Engine:
             result = _turn_result(data, items, usage, ConversationState(data["state"]))
             finished = True
         except RunError as failure:
-            finished = control is None or control.failure is None
-            failure.turn_id = turn_id
-            failure.new_items = items
-            failure.usage = usage
+            run_error = failure
+            # Determine settlement before stopping admission or interrupting other controls.
+            finished = control.failure is None
+            if slots is not None:
+                slots.stop()
             raise
         except (KeyError, TypeError, ValueError, OSError) as error:
-            raise EngineError(f"Engine exchange failed: {error}") from error
+            exchange_error = EngineError(f"Engine exchange failed: {error}")
+            if slots is not None:
+                slots.stop()
+            raise exchange_error from error
+        except BaseException:
+            if slots is not None:
+                slots.stop()
+            raise
         finally:
-            if control is not None:
-                await control.finish()
+            if not finished and slots is not None:
+                slots.stop()
+                control._interrupt_local()
+            elif finished and control.owns_slots:
+                assert slots is not None
+                slots.stop(interrupt=True, completed=control)
+            await control.finish()
+            if control.owns_slots:
+                assert slots is not None
+                await slots.drain()
+            if run_error is not None:
+                # Finalize only this control's error receipt after its callbacks drain.
+                run_error.turn_id = turn_id
+                run_error.new_items = items
+                run_error.usage = usage
             if not finished:
                 await self._close()
         yield result
@@ -615,6 +789,7 @@ def _prepare_session(
     state: ConversationState | None,
 ) -> tuple[dict[str, Any], dict[str, FunctionTool]]:
     functions: dict[str, FunctionTool] = {}
+    capture = agent.concurrency is not None or _active_slots.get() is not None
     web_search = False
     for tool in agent.tools:
         if isinstance(tool, WebSearchTool):
@@ -624,7 +799,9 @@ def _prepare_session(
                 raise ValueError(f"Duplicate function tool {tool.name!r}")
             if tool.handler is None:
                 raise ValueError(f"Function tool {tool.name!r} needs a handler")
-            functions[tool.name] = tool
+            functions[tool.name] = (
+                replace(tool, parameters=deepcopy(tool.parameters)) if capture else tool
+            )
         else:
             raise TypeError(f"Unsupported tool: {type(tool).__name__}")
 

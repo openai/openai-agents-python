@@ -10,6 +10,7 @@ from typing import Any, Literal
 from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
+from openai_agents.codex.concurrency import ToolConcurrency, _active_slots, _delegating
 from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
@@ -80,6 +81,9 @@ class Agent:
     Codex supplies separate permission and skill messages in either mode.
     """
 
+    concurrency: ToolConcurrency | dict[str, Any] | None = None
+    """Live read-only grants and the outer run's cap; None preserves alpha admission."""
+
     def as_tool(
         self,
         tool_name: str,
@@ -106,7 +110,9 @@ class Agent:
 
         Errors and cancellation follow the function-tool and agent run lifecycle.
 
-        The application owns durable nested resume, execution limits, and completion verification.
+        The application owns durable nested resume and completion verification.
+
+        With ToolConcurrency selected, Python tools in the child share the outer run's cap.
 
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
@@ -119,14 +125,15 @@ class Agent:
                 needs_approval=needs_approval,
             )
             async def run_agent(input: str) -> str:
-                result = await Runner.run(
-                    self,
-                    input,
-                    environment=environment,
-                    workspace=workspace,
-                    sandbox=sandbox,
-                    provider=provider,
-                )
+                async with _delegating():
+                    result = await Runner.run(
+                        self,
+                        input,
+                        environment=environment,
+                        workspace=workspace,
+                        sandbox=sandbox,
+                        provider=provider,
+                    )
                 if custom_output_extractor is not None:
                     output = custom_output_extractor(result)
                     if inspect.isawaitable(output):
@@ -197,6 +204,11 @@ class Agent:
         text = _turn_input(input, text)
         run_steps = _model_steps.get()
         if run_steps is not None:
+            if self.concurrency is not None or _active_slots.get() is not None:
+                raise RunError(
+                    "Model-step workflows cannot honor the shared Python execution cap",
+                    code="unsupported_concurrency",
+                )
             options = (
                 workspace,
                 sandbox,

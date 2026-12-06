@@ -71,6 +71,7 @@ class SessionSettings:
         agent = settings.agent
         if (
             agent.hooks
+            or agent.concurrency is not None
             or agent.approval_handler is not None
             or any(
                 isinstance(t, FunctionTool)
@@ -125,7 +126,7 @@ def settings_for(
         # Earlier readers must reject snapshots that require newer live bindings.
         version=3 if provider_required else 2 if policies else 1,
         tool_policies=policies,
-        agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
+        agent=replace(agent, tools=tools, approval_handler=None, hooks=[], concurrency=None),
         needs_approval_handler=agent.approval_handler is not None,
         needs_hooks=bool(agent.hooks),
         sandbox_id=sandbox_id,

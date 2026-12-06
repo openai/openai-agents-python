@@ -18,14 +18,16 @@ from referencing import Registry
 
 from openai_agents.classic.mcp import MCPServerSse, MCPServerStdio, MCPServerStreamableHttp
 from openai_agents.classic.mcp._compat import (
+    MCP_V2,
     result_is_error,
     result_structured_content,
     tool_input_schema,
 )
+from openai_agents.codex.concurrency import _has_shared_admission
 from openai_agents.codex.extensions._mcp_stdio import _SandboxMCPServerStdio, sandbox_streams
 from openai_agents.codex.items import ToolCallOutputItem
 from openai_agents.codex.sandbox import Sandbox
-from openai_agents.codex.tool import FunctionTool, _MCPResultTool
+from openai_agents.codex.tool import FunctionTool, _MCPResultTool, _MCPTool
 
 _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
 _OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
@@ -312,6 +314,8 @@ async def mcp_tools(
         - Discovery bypasses the tool cache and binds authorization to this session.
         - After a failed/cancelled call or reconnect, discard these tools and rediscover.
         - The agent must approve each call when the server or ``needs_approval`` requires it.
+        - Concurrent execution requires both a read-only discovery hint and an exact
+          qualified-name grant in Agent.concurrency.tools. Hints alone grant nothing.
         - Callable approval policies require approval on every call without a Classic context.
         - Classic guardrails, dynamic filters and other runner callbacks prevent discovery.
         - Custom ``list_tools`` and ``call_tool`` overrides must forward ``_page_check`` and
@@ -387,6 +391,17 @@ async def mcp_tools(
 
     def make_tool(tool: MCPTool) -> FunctionTool:
         name = tool.name
+        hint_name = "read_only_hint" if MCP_V2 else "readOnlyHint"
+        read_only = getattr(tool.annotations, hint_name, None) is True
+
+        def read_only_check() -> bool:
+            return (
+                read_only
+                and valid
+                and server.session is session
+                and getattr(tool.annotations, hint_name, None) is True
+            )
+
         # Resolve against the server's original name. Without a Classic agent
         # the existing resolver requires approval for every callable policy.
         approval = (
@@ -402,6 +417,11 @@ async def mcp_tools(
             _check_server_policy(server, tool)
             if not approval and server._get_needs_approval_for_tool(tool, agent=None) is not False:
                 raise ValueError("MCP approval policy changed; repeat discovery")
+
+        def check_dispatch() -> None:
+            check_connection()
+            if _has_shared_admission() and not read_only_check():
+                raise RuntimeError("MCP read-only eligibility changed; repeat discovery")
 
         qualified = f"mcp_{len(server_name)}_{server_name}_{name}"
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", qualified):
@@ -428,7 +448,7 @@ async def mcp_tools(
             if not validator.is_valid(arguments):
                 raise ValueError("Invalid MCP tool arguments")
             try:
-                result = await server.call_tool(name, arguments, _dispatch_check=check_connection)
+                result = await server.call_tool(name, arguments, _dispatch_check=check_dispatch)
             except BaseException:
                 valid = False
                 raise
@@ -470,7 +490,8 @@ async def mcp_tools(
                 max_output_chars,
             )
 
-        tool_type = _MCPResultTool if result_format == "mcp" else FunctionTool
+        handler.__dict__["_mcp_read_only"] = read_only_check
+        tool_type = _MCPResultTool if result_format == "mcp" else _MCPTool
         return tool_type(
             name=qualified,
             description=tool.description or "",

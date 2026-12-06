@@ -154,7 +154,15 @@ def _with_numeric_tuple_items(schema: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
-class _MCPResultTool(FunctionTool):
+class _MCPTool(FunctionTool):
+    """A live MCP binding; server hints constrain but never grant overlap."""
+
+    def _read_only_check(self) -> bool:
+        check = getattr(self.handler, "_mcp_read_only", None)
+        return bool(check is not None and check())
+
+
+class _MCPResultTool(_MCPTool):
     """A live MCP binding whose JSON result is an object in Code Mode."""
 
 
