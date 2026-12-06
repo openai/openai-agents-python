@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import AbstractAsyncContextManager, aclosing, nullcontext
 from copy import deepcopy
 from os import PathLike
@@ -12,9 +12,10 @@ from uuid import uuid4
 from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
-from openai_agents.codex.environment import Environment, _resolve_environment
+from openai_agents.codex.environment import Environment, LocalEnvironment, _resolve_environment
 from openai_agents.codex.errors import EngineError, RunError, _is_resumable_refusal
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
+from openai_agents.codex.extensions.skills import SkillInput, _SkillBinding, _SkillTurn
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -28,6 +29,14 @@ from openai_agents.codex.stream import _turn_stream
 
 if TYPE_CHECKING:
     from openai_agents.codex.agent import Agent
+
+
+class _TurnNotStarted(Exception):
+    """Carry an admission failure through storage rollback before publishing it."""
+
+    def __init__(self, failure: BaseException) -> None:
+        super().__init__(failure)
+        self.failure = failure
 
 
 class _Turn:
@@ -94,6 +103,7 @@ class Session:
         self._entered = False
         self._closing: asyncio.Task[None] | None = None
         self._turn: _Turn | None = None
+        self._skill_bindings: dict[tuple[object, str], _SkillBinding] = {}
 
     @classmethod
     def resume(
@@ -200,7 +210,12 @@ class Session:
         """Copy the latest committed snapshot, including a settled policy refusal."""
         return deepcopy(self._state)
 
-    async def run(self, input: str | None = None, *, text: str | None = None) -> RunResult:
+    async def run(
+        self,
+        input: str | SkillInput | Sequence[str | SkillInput] | None = None,
+        *,
+        text: str | None = None,
+    ) -> RunResult:
         """Run one turn on this conversation.
 
         Use ``asyncio.wait_for(session.run(...), timeout=...)`` for a local deadline.
@@ -211,26 +226,37 @@ class Session:
 
         `text=` is deprecated. Pass the prompt positionally or use `input=`.
         """
-        text = _turn_input(input, text)
-        return await _drain(self.stream(text))
+        value = _turn_input(input, text)
+        return await _drain(self.stream(value))
 
     @_turn_stream
     async def stream(
-        self, input: str | None = None, *, text: str | None = None
+        self,
+        input: str | SkillInput | Sequence[str | SkillInput] | None = None,
+        *,
+        text: str | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield one turn's events and final result. Closing the iterator stops that turn.
 
         `text=` is deprecated. Pass the prompt positionally or use `input=`.
         """
-        text = _turn_input(input, text)
+        value = _turn_input(input, text)
         if self._callbacks is None or self._closing is not None:
             raise EngineError("Session is closed. Open it with 'async with agent.session()'.")
         if self._turn is not None:
             raise EngineError("Session already has an active turn")
-        if not isinstance(text, str) or not text.strip():
+        selected = None if isinstance(value, str) else _SkillTurn.parse(value)
+        if isinstance(value, str) and not value.strip():
             raise RunError("Turn input is required", code="invalid_input")
+        if self._lifecycle.locked():
+            raise EngineError("Session lifecycle is busy")
+        # No await separates the idle check from registering this turn for interruption.
         turn = self._turn = _Turn()
-        turn.reader = asyncio.create_task(self._read_turn(turn, text, self._callbacks))
+        turn.reader = asyncio.create_task(
+            self._read_turn(
+                turn, value if isinstance(value, str) else "", self._callbacks, selected
+            )
+        )
         try:
             while True:
                 event = await turn.events.get()
@@ -244,7 +270,7 @@ class Session:
             await turn.stop()
 
     async def _read_turn(
-        self, turn: _Turn, text: str, callbacks: _Callbacks
+        self, turn: _Turn, text: str, callbacks: _Callbacks, selected: _SkillTurn | None = None
     ) -> BaseException | None:
         outcome: RunResult | RunError | None = None
         try:
@@ -254,7 +280,7 @@ class Session:
                         "Stored session changed. Reopen it by ID.", code="session_changed"
                     )
                 try:
-                    outcome = await self._forward(turn, text, callbacks)
+                    outcome = await self._forward(turn, text, callbacks, selected)
                 except RunError as stopped:
                     if not isinstance(stopped, _Interrupted) and not _is_resumable_refusal(stopped):
                         raise
@@ -263,7 +289,21 @@ class Session:
             self._state = record.state
             turn.events.put_nowait(outcome)
             return None
-        except (Exception, asyncio.CancelledError) as failure:
+        except (Exception, asyncio.CancelledError) as caught:
+            failure: BaseException = caught
+            if isinstance(failure, _TurnNotStarted):
+                if failure.__cause__ is failure.failure:
+                    turn.events.put_nowait(failure.failure)
+                    return None
+                # Restore our carrier before forwarding cleanup, whose context can point
+                # back to it. This removes the cycle without losing admission diagnostics
+                # or replacing the backend's own cause (for example a Redis WatchError).
+                cleanup = failure.__cause__
+                failure.__cause__ = failure.failure
+                failure.__context__ = None
+                if cleanup is not None:
+                    cleanup.__context__ = failure.failure
+                failure = cleanup or failure.failure
             if (
                 isinstance(outcome, RunError)
                 and _is_resumable_refusal(outcome)
@@ -278,17 +318,97 @@ class Session:
         finally:
             self._turn = None
 
-    async def _forward(self, turn: _Turn, text: str, callbacks: _Callbacks) -> RunResult:
-        async with aclosing(self._engine._stream_turn(text, callbacks, turn.control)) as events:
-            async for event in events:
-                if isinstance(event, RunResult):
-                    return event
-                turn.advance.clear()
-                turn.events.put_nowait(event)
-                # Follow the consumer's pace until stop takes over draining events.
-                if not turn.control.stopping:
-                    await turn.advance.wait()
+    async def _forward(
+        self, turn: _Turn, text: str, callbacks: _Callbacks, selected: _SkillTurn | None = None
+    ) -> RunResult:
+        # Resolve capabilities after the storage lock, immediately before dispatch.
+        parts = None
+        try:
+            if selected is not None:
+                parts, authorize = await selected.request(self)
+
+                async def authorize_skills() -> None:
+                    if turn.control.stopping:
+                        raise asyncio.CancelledError
+                    await authorize()
+                    if turn.control.stopping:
+                        raise asyncio.CancelledError
+
+                callbacks = _Callbacks(callbacks.functions, callbacks.approve, authorize_skills)
+            if turn.control.stopping:
+                raise asyncio.CancelledError
+        except (Exception, asyncio.CancelledError) as failure:
+            denied = (
+                RunError("Turn interrupted", code="turn_aborted")
+                if turn.control.stopping
+                else failure
+            )
+            raise _TurnNotStarted(denied) from denied
+        try:
+            async with aclosing(
+                self._engine._stream_turn(text, callbacks, turn.control, skill_input=parts)
+            ) as events:
+                async for event in events:
+                    if isinstance(event, RunResult):
+                        return event
+                    turn.advance.clear()
+                    turn.events.put_nowait(event)
+                    # Follow the consumer's pace until stop takes over draining events.
+                    if not turn.control.stopping:
+                        await turn.advance.wait()
+        except RunError as failure:
+            if (
+                parts is not None
+                and failure.turn_id is None
+                and failure.code in ("skill_authorization_denied", "skill_unavailable")
+            ):
+                raise _TurnNotStarted(failure) from failure
+            raise
         raise EngineError("Stream ended before the result")
+
+    def _check_skill_workspace(self) -> None:
+        if self._callbacks is None or self._closing is not None:
+            raise EngineError("Open a live session before materializing skills")
+        if self._turn is not None:
+            raise EngineError("Skill materialization requires an idle session")
+        if not isinstance(self._environment, (LocalEnvironment, Sandbox)):
+            raise EngineError("Skill materialization requires an explicitly selected executor")
+
+    async def _materialize_skill(
+        self, registry: object, binding: _SkillBinding, files: dict[str, bytes]
+    ) -> None:
+        # Serialize retirement and installation with provisioning and turn admission.
+        async with self._lifecycle:
+            self._check_skill_workspace()
+            binding.check()
+            key = (registry, binding.receipt.source)
+            previous = self._skill_bindings.get(key)
+            try:
+                await self._engine._request(
+                    "materialize_skill",
+                    {
+                        "directory": binding.receipt.path,
+                        "name": binding.name,
+                        "description": binding.bundle.description,
+                        "owner": binding.owner,
+                        "previous": (
+                            {"directory": previous.receipt.path, "owner": previous.owner}
+                            if previous is not None
+                            else None
+                        ),
+                        "files": {name: list(data) for name, data in files.items()},
+                    },
+                )
+                binding.check()
+                self._skill_bindings[key] = binding
+            except BaseException:
+                # Failed provisioning may leave unpublished workspace artifacts.
+                self._callbacks = None
+                try:
+                    await self._engine._close()
+                except BaseException:
+                    pass
+                raise
 
     async def interrupt(self) -> None:
         """Stop the active turn and wait until its snapshot is ready. Idle calls do nothing."""
@@ -314,4 +434,5 @@ class Session:
                     await self._engine._request("close", {})
             finally:
                 self._callbacks = None
+                self._skill_bindings.clear()
                 await self._engine._close()

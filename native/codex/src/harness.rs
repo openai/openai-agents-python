@@ -1,4 +1,5 @@
 mod mcp_results;
+mod skills;
 pub(crate) mod step;
 
 use std::collections::HashSet;
@@ -57,6 +58,17 @@ use crate::children::Children;
 use crate::events::{RunFailure, TurnEvents};
 use crate::graph::AgentGraph;
 use crate::{Input, Output, state::ConversationState};
+
+#[derive(Debug)]
+pub(crate) struct SkillAdmissionFailure;
+
+impl std::fmt::Display for SkillAdmissionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Skill admission failed before starting a turn")
+    }
+}
+
+impl std::error::Error for SkillAdmissionFailure {}
 
 #[derive(Deserialize)]
 struct OpenParams {
@@ -270,6 +282,9 @@ pub struct Session {
     graph: Arc<AgentGraph>,
     _scratch: tempfile::TempDir,
     restored_items: usize,
+    skill_environments: Arc<EnvironmentManager>,
+    skill_environment: Option<(String, PathUri)>,
+    programmatic_skills: Arc<skills::ProgrammaticSkills>,
 }
 
 impl Session {
@@ -537,14 +552,20 @@ async fn open_inner(
         config.features.set_enabled(Feature::ViewImage, false)?;
     }
     let refusals = Arc::new(RefusalIds::default());
+    let skill_environment = selection
+        .as_ref()
+        .map(|selected| (selected.environment_id.clone(), selected.cwd.clone()));
+    let environments = Arc::new(environments);
+    let programmatic_skills = Arc::new(skills::ProgrammaticSkills::default());
     let manager = thread_manager(
         &config,
         params.provider,
         store.clone(),
         graph.clone(),
-        environments,
+        environments.clone(),
         refusals.clone(),
         params.mcp_result_tools,
+        programmatic_skills.clone(),
         step.as_ref(),
     )
     .await?;
@@ -648,6 +669,9 @@ async fn open_inner(
         graph,
         _scratch: scratch,
         restored_items,
+        skill_environments: environments,
+        skill_environment,
+        programmatic_skills,
     })
 }
 
@@ -690,9 +714,10 @@ async fn thread_manager(
     provider: Option<ModelProvider>,
     store: Arc<InMemoryThreadStore>,
     graph: Arc<AgentGraph>,
-    environments: EnvironmentManager,
+    environments: Arc<EnvironmentManager>,
     refusals: Arc<RefusalIds>,
     mcp_result_tools: HashSet<String>,
+    programmatic_skills: Arc<skills::ProgrammaticSkills>,
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
     let key = match provider {
@@ -725,13 +750,16 @@ async fn thread_manager(
         // Scope the step snapshot before the skills extension builds its catalog.
         extensions.tool_contributor(Arc::new(RepositorySkillsOnly));
     }
+    // Authorize the actual selected root turn before stock skills select/read it.
+    extensions.turn_input_contributor(programmatic_skills.clone());
     let providers = SkillProviders::new()
         .with_executor_provider(Arc::new(
             ExecutorSkillProvider::new_with_restriction_product(
                 SessionSource::Exec.restriction_product(),
             ),
         ))
-        .with_host_provider(Arc::new(HostSkillProvider::new()));
+        .with_host_provider(Arc::new(HostSkillProvider::new()))
+        .with_provider(skills::provider_source(programmatic_skills));
     codex_skills_extension::install_with_providers(&mut extensions, providers, |config| {
         SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
@@ -760,7 +788,7 @@ async fn thread_manager(
             startup,
             CodexAppsToolsCache::default(),
             SessionSource::Exec,
-            Arc::new(environments),
+            environments,
             Arc::new(extensions.build()),
             Arc::new(CodexHomeUserInstructionsProvider::new(
                 config.codex_home.clone(),
@@ -786,20 +814,18 @@ pub async fn run_turn(
     let thread = &session.thread;
     let mut created = session.manager.subscribe_thread_created();
     let mut children = Children::new(&session.manager, session.thread_id).await?;
-    let text = params["text"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| RunFailure::new("invalid_input", "turn input is required"))?
-        .to_owned();
+    // The guard owns this turn's custom catalog and expires it on every exit,
+    // including cancellation while awaiting submission or consuming events.
+    let (user_input, _skill_grant) = session
+        .skill_input(params, request_id, input, output)
+        .await
+        .map_err(|error| error.context(SkillAdmissionFailure))?;
     // Clear before submission. A response can arrive before the submitter wakes up.
     if let Ok(mut failed) = session.refusals.failed.lock() {
         *failed = None;
     }
     let submission = thread
-        .start_turn_if_idle(TurnInputRequest::user_input(vec![UserInput::Text {
-            text,
-            text_elements: Vec::new(),
-        }]))
+        .start_turn_if_idle(TurnInputRequest::user_input(user_input))
         .await?;
     let turn_id = match submission {
         StartIfIdleSubmission::Started { turn_id, .. } => turn_id,

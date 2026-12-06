@@ -176,14 +176,23 @@ async fn serve(
                 }),
                 ("model_step", None) => harness::step::run(params, &paths, &mut stopped, &output).await,
                 ("prepare", Some(opened)) => opened.prepare().await,
+                ("materialize_skill", Some(opened)) => {
+                    tokio::select! {
+                        _ = &mut stopped => break,
+                        result = opened.materialize_skill(params) => result,
+                    }
+                },
                 ("run", Some(opened)) => {
                     // A full event queue must never prevent shutdown.
                     let result = tokio::select! {
                         _ = &mut stopped => break,
                         result = harness::run_turn(opened, &request.id, params, &mut input, &output) => result,
                     };
-                    if result.is_err() {
-                        session.take().unwrap().close().await?;
+                    if let Err(error) = &result {
+                        // The admission boundary owns the no-turn outcome, independent of code.
+                        if !error.is::<harness::SkillAdmissionFailure>() {
+                            session.take().unwrap().close().await?;
+                        }
                     }
                     result
                 }

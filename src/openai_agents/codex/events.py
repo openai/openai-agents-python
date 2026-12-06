@@ -1,7 +1,7 @@
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, TypeVar
 
 from typing_extensions import deprecated as _deprecated
 
@@ -9,6 +9,9 @@ from openai_agents.codex.errors import EngineError, _error_info, _retryable
 from openai_agents.codex.items import RunItem, _parse_item
 from openai_agents.codex.result import RunResult
 from openai_agents.codex.usage import ResponseUsage, TokenUsage
+
+if TYPE_CHECKING:
+    from openai_agents.codex.extensions.skills import SkillInput
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -201,7 +204,10 @@ def _parse_event(method: str, params: dict[str, Any]) -> RunEvent:
             raise EngineError(f"Unexpected engine event {method!r}")
 
 
-def _turn_input(input: str | None, text: str | None) -> str:
+_Input = TypeVar("_Input", bound="str | SkillInput | Sequence[str | SkillInput]")
+
+
+def _turn_input(input: _Input | None, text: str | None) -> _Input | str:
     if input is not None and text is not None:
         raise TypeError("Pass either input or text")
     if input is not None:

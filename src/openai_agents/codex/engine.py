@@ -82,6 +82,7 @@ class _Interrupted(RunError):
 class _Callbacks:
     functions: dict[str, FunctionTool]
     approve: ApprovalHandler | None
+    authorize_skills: Callable[[], Awaitable[None]] | None = None
 
 
 class _TurnControl:
@@ -133,11 +134,38 @@ class _TurnControl:
         if self.stopping:
             return
         key = reply["id"]
+        if reply["params"].get("kind") == "skill_authorization":
+            task = asyncio.create_task(self._authorize_skills(key, callbacks))
+            self._pending[key] = task
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            return
         request = ApprovalRequest(**reply["params"])
         task = asyncio.create_task(self._respond(key, callbacks, request))
         self._pending[key] = task
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def _authorize_skills(self, key: str, callbacks: _Callbacks) -> None:
+        # Register before running, including under an eager task factory.
+        await asyncio.sleep(0)
+        allowed = False
+        try:
+            if key == f"{self._request_id}:skills" and callbacks.authorize_skills is not None:
+                await callbacks.authorize_skills()
+                allowed = not self.stopping
+        except (Exception, asyncio.CancelledError):
+            pass
+        try:
+            if key in self._pending and not self.stopping:
+                assert self._engine is not None
+                _write(self._engine, {"id": key, "result": allowed})
+        except (Exception, asyncio.CancelledError) as error:
+            if self._pending.pop(key, None) is not None:
+                self.failure = error
+                self.interrupt()
+        finally:
+            self._pending.pop(key, None)
 
     async def _respond(self, key: str, callbacks: _Callbacks, request: ApprovalRequest) -> None:
         # Even with an eager task factory, dispatch must register the task before it runs.
@@ -502,7 +530,12 @@ class Engine:
         return reply["result"]
 
     async def _stream_turn(
-        self, text: str, callbacks: _Callbacks, control: _TurnControl | None = None
+        self,
+        text: str,
+        callbacks: _Callbacks,
+        control: _TurnControl | None = None,
+        *,
+        skill_input: list[dict[str, str]] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         items: list[RunItem] = []
         responses: list[ResponseUsage] = []
@@ -510,9 +543,11 @@ class Engine:
         usage = Usage(responses=responses)
         finished = False
         try:
-            native = self._start_request("run", {"text": text})
             if control is None:
                 control = _TurnControl()
+            native = self._start_request(
+                "run", {"text": text} if skill_input is None else {"input": skill_input}
+            )
             control.bind(native, self._request_id)
             while True:
                 if self._native is not native:
