@@ -447,9 +447,7 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
             not inspect.iscoroutinefunction(handler)
             or getattr(handler, "_invoke_with_check", None) is not None
             or tool.needs_approval
-            or tool.input_transform is not None
-            or tool.output_transform is not None
-            or tool.policy_timeout is not None
+            or tool._has_policy
         ):
             raise ValueError("Expected a manual async function tool without policies")
 

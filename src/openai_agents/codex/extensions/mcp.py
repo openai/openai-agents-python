@@ -25,7 +25,7 @@ from openai_agents.classic.mcp._compat import (
 from openai_agents.codex.extensions._mcp_stdio import _SandboxMCPServerStdio, sandbox_streams
 from openai_agents.codex.items import ToolCallOutputItem
 from openai_agents.codex.sandbox import Sandbox
-from openai_agents.codex.tool import FunctionTool, _MCPResultTool
+from openai_agents.codex.tool import FunctionTool, InputGuardrail, OutputGuardrail, _MCPResultTool
 
 _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
 _OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
@@ -297,6 +297,8 @@ async def mcp_tools(
     allowed_tools: Collection[str],
     max_output_chars: int,
     output_transform: _OutputTransform | None = None,
+    input_guardrail: InputGuardrail | None = None,
+    output_guardrail: OutputGuardrail | None = None,
     needs_approval: bool = False,
     result_format: Literal["envelope", "mcp"] = "envelope",
 ) -> list[FunctionTool]:
@@ -314,6 +316,10 @@ async def mcp_tools(
         - The agent must approve each call when the server or ``needs_approval`` requires it.
         - Callable approval policies require approval on every call without a Classic context.
         - Classic guardrails, dynamic filters and other runner callbacks prevent discovery.
+        - Supply ``input_guardrail`` and ``output_guardrail`` here to check each allowed
+          call. They take the same decisions as ``function_tool``. The output guardrail
+          checks encoded text after transformation, including any structured content.
+          A rejection returns feedback in place of the whole result.
         - Custom ``list_tools`` and ``call_tool`` overrides must forward ``_page_check`` and
           ``_dispatch_check``, respectively. Check each decoded page before retaining tools.
 
@@ -477,6 +483,8 @@ async def mcp_tools(
             parameters=deepcopy(schema),
             handler=handler,
             needs_approval=approval,
+            input_guardrail=input_guardrail,
+            output_guardrail=output_guardrail,
         )
 
     return [make_tool(tool) for tool in selected]

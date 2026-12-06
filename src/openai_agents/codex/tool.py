@@ -3,17 +3,25 @@ import math
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal, TypeAlias, cast, get_type_hints, overload
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast, get_type_hints, overload
 
 import docstring_parser
 from pydantic import Field, TypeAdapter, ValidationError
 from pydantic.fields import FieldInfo
-from typing_extensions import TypedDict
+from typing_extensions import TypeAliasType, TypedDict
 
 from openai_agents.codex._threads import run_sync
 
+if TYPE_CHECKING:
+    from openai_agents.classic.tool_guardrails import ToolGuardrailFunctionOutput
+
 InputTransform: TypeAlias = Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
 OutputTransform: TypeAlias = Callable[[str], str | Awaitable[str]]
+_GuardrailDecision = TypeAliasType(
+    "_GuardrailDecision", "ToolGuardrailFunctionOutput | Awaitable[ToolGuardrailFunctionOutput]"
+)
+InputGuardrail: TypeAlias = Callable[[dict[str, Any]], _GuardrailDecision]
+OutputGuardrail: TypeAlias = Callable[[str], _GuardrailDecision]
 
 
 class _InvalidToolArguments(Exception):
@@ -51,8 +59,7 @@ class FunctionTool:
     """Replace decoded arguments before approval and execution.
 
     Raising stops the turn with ToolError.
-    To reject one call and continue, set needs_approval=True and return False from
-    the agent's approval handler.
+    To skip one call with feedback, use an input_guardrail.
     """
 
     output_transform: OutputTransform | None = None
@@ -61,11 +68,17 @@ class FunctionTool:
     Raising stops the turn with ToolError. The handler has already run.
     """
 
-    policy_timeout: float | None = None
-    """Seconds for input transformation plus approval, and separately for output transformation.
+    input_guardrail: InputGuardrail | None = None
+    """Check a copy of the transformed arguments before approval and dispatch."""
 
-    Transformations default to 30 seconds. With no transformations, None preserves
-    existing behavior; a finite timeout also enables bounded approval alone.
+    output_guardrail: OutputGuardrail | None = None
+    """Check the transformed result before the engine sees it. Effects cannot be undone."""
+
+    policy_timeout: float | None = None
+    """Seconds for input checks and approval, and separately for output checks.
+
+    Transforms and guardrails default to 30 seconds. A finite timeout also bounds
+    approval when the tool has no other policies.
     Callbacks must not perform protected effects: timeouts discard late results
     but cannot stop synchronous threads or cancellation-resistant application code.
     Each process allows 32 concurrent evaluations and 32 synchronous workers.
@@ -87,6 +100,16 @@ class FunctionTool:
             not math.isfinite(self.policy_timeout) or self.policy_timeout <= 0
         ):
             raise ValueError("policy_timeout must be finite and greater than zero")
+
+    @property
+    def _has_policy(self) -> bool:
+        return (
+            self.input_transform is not None
+            or self.output_transform is not None
+            or self.input_guardrail is not None
+            or self.output_guardrail is not None
+            or self.policy_timeout is not None
+        )
 
     def _handler_for_call(
         self, check: Callable[[], None] | None, *, recover_argument_errors: bool = False
@@ -180,6 +203,8 @@ def function_tool(
     needs_approval: bool = False,
     input_transform: InputTransform | None = None,
     output_transform: OutputTransform | None = None,
+    input_guardrail: InputGuardrail | None = None,
+    output_guardrail: OutputGuardrail | None = None,
     policy_timeout: float | None = None,
     defer_loading: bool = False,
 ) -> FunctionTool: ...
@@ -193,6 +218,8 @@ def function_tool(
     needs_approval: bool = False,
     input_transform: InputTransform | None = None,
     output_transform: OutputTransform | None = None,
+    input_guardrail: InputGuardrail | None = None,
+    output_guardrail: OutputGuardrail | None = None,
     policy_timeout: float | None = None,
     defer_loading: bool = False,
 ) -> Callable[[_Function], FunctionTool]: ...
@@ -206,10 +233,32 @@ def function_tool(
     needs_approval: bool = False,
     input_transform: InputTransform | None = None,
     output_transform: OutputTransform | None = None,
+    input_guardrail: InputGuardrail | None = None,
+    output_guardrail: OutputGuardrail | None = None,
     policy_timeout: float | None = None,
     defer_loading: bool = False,
 ) -> FunctionTool | Callable[[_Function], FunctionTool]:
     """Turn a sync or async function into a tool using its signature and docstring.
+
+    Guardrails can be synchronous or asynchronous. Return ``allow()`` to proceed,
+    ``reject_content(message)`` to send feedback in place of the result, or
+    ``raise_exception()`` to stop the turn with ``ToolError``. An input rejection
+    skips approval and the call. An output rejection leaves the call's effects
+    intact. Guardrails run after their corresponding transforms. The SDK ignores
+    ``output_info``. Supply the guardrails again when resuming.
+
+    Example::
+
+        from openai_agents.codex import ToolGuardrailFunctionOutput as Decision, function_tool
+
+        def check_count(args):
+            if args["count"] > 10:
+                return Decision.reject_content("Request at most 10 items.")
+            return Decision.allow()
+
+        @function_tool(input_guardrail=check_count)
+        def reserve(count: int) -> str:
+            return f"Reserved {count} items."
 
     Set ``defer_loading=True`` to leave the definition out of the initial context.
     With Code Mode, the model can look it up in ``ALL_TOOLS``.
@@ -272,6 +321,8 @@ def function_tool(
             needs_approval=needs_approval,
             input_transform=input_transform,
             output_transform=output_transform,
+            input_guardrail=input_guardrail,
+            output_guardrail=output_guardrail,
             policy_timeout=policy_timeout,
             defer_loading=defer_loading,
         )

@@ -18,6 +18,39 @@ _evaluations = BoundedSemaphore(32)
 _sync_workers = BoundedSemaphore(32)
 
 
+async def _check_guardrail(
+    callback: Callable[[_T], object],
+    value: _T,
+    *,
+    phase: str,
+    deadline: float,
+    tool_name: str,
+    call_id: str,
+) -> str | None:
+    from openai_agents.classic.tool_guardrails import ToolGuardrailFunctionOutput
+
+    try:
+        decision = await _apply_policy(
+            callback, value, deadline=deadline, tool_name=tool_name, call_id=call_id
+        )
+    finally:
+        del value
+    behavior = decision.behavior if isinstance(decision, ToolGuardrailFunctionOutput) else None
+    if isinstance(behavior, dict):
+        if behavior.get("type") == "allow":
+            return None
+        if behavior.get("type") == "reject_content":
+            message = behavior.get("message")
+            if isinstance(message, str):
+                return message
+            del message
+    # Neither the decision nor its metadata should appear in an error's frame locals.
+    del decision, behavior
+    raise ToolError(
+        f"Tool {phase} guardrail stopped the turn", tool_name=tool_name, call_id=call_id
+    )
+
+
 def _finished(task: asyncio.Task[tuple[bool, Any]]) -> None:
     _policy_tasks.discard(task)
     _evaluations.release()

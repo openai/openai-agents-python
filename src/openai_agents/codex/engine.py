@@ -167,19 +167,12 @@ class _TurnControl:
         tool = callbacks.functions.get(call["tool"])
         if call.get("namespace") or tool is None or tool.handler is None:
             raise EngineError(f"Unknown function tool {call['tool']!r}")
-        if (
-            tool.input_transform is not None
-            or tool.output_transform is not None
-            or tool.policy_timeout is not None
-        ):
+        if tool._has_policy:
             return await self._invoke_with_policy(key, callbacks, request, tool)
         if tool.needs_approval:
             approved = await _approve(callbacks.approve, deepcopy(request))
             if not approved or key not in self._pending:
-                return {
-                    "success": False,
-                    "contentItems": [{"type": "inputText", "text": "Rejected by application"}],
-                }
+                return _rejected("Rejected by application")
         return await _call_function(
             tool,
             call["arguments"],
@@ -190,7 +183,7 @@ class _TurnControl:
     async def _invoke_with_policy(
         self, key: str, callbacks: _Callbacks, request: ApprovalRequest, tool: FunctionTool
     ) -> dict[str, Any]:
-        from openai_agents.codex._tool_policy import _apply_policy
+        from openai_agents.codex._tool_policy import _apply_policy, _check_guardrail
 
         timeout = tool.policy_timeout if tool.policy_timeout is not None else 30.0
         loop = asyncio.get_running_loop()
@@ -213,6 +206,17 @@ class _TurnControl:
             # Neither a retained policy value nor approval-handler mutation may
             # change the arguments after their approval.
             arguments = deepcopy(arguments)
+        if tool.input_guardrail is not None:
+            feedback = await _check_guardrail(
+                tool.input_guardrail,
+                deepcopy(arguments),
+                phase="input",
+                deadline=deadline,
+                tool_name=tool.name,
+                call_id=request.call_id,
+            )
+            if feedback is not None:
+                return _rejected(feedback)
         if tool.needs_approval:
             review = deepcopy(request)
             review.details["arguments"] = deepcopy(arguments)
@@ -232,10 +236,7 @@ class _TurnControl:
                         call_id=request.call_id,
                     )
             if not approved:
-                return {
-                    "success": False,
-                    "contentItems": [{"type": "inputText", "text": "Rejected by application"}],
-                }
+                return _rejected("Rejected by application")
 
         def check() -> None:
             if key not in self._pending or self.stopping or loop.time() >= deadline:
@@ -259,11 +260,12 @@ class _TurnControl:
             # Handler failures can include data that an output policy would have
             # removed. Raise outside the handler's exception context.
             raise ToolError("Function tool failed", tool_name=tool.name, call_id=request.call_id)
+        output_deadline = loop.time() + timeout
         if tool.output_transform is not None:
             text = await _apply_policy(
                 tool.output_transform,
                 output["contentItems"][0].pop("text"),
-                deadline=loop.time() + timeout,
+                deadline=output_deadline,
                 tool_name=tool.name,
                 call_id=request.call_id,
             )
@@ -273,7 +275,28 @@ class _TurnControl:
                     "Output policy must return text", tool_name=tool.name, call_id=request.call_id
                 )
             output["contentItems"][0]["text"] = text
+            del text
+        if tool.output_guardrail is not None:
+            text = output["contentItems"][0].pop("text")
+            try:
+                feedback = await _check_guardrail(
+                    tool.output_guardrail,
+                    text,
+                    phase="output",
+                    deadline=output_deadline,
+                    tool_name=tool.name,
+                    call_id=request.call_id,
+                )
+                if feedback is not None:
+                    return _rejected(feedback)
+                output["contentItems"][0]["text"] = text
+            finally:
+                del text
         return output
+
+
+def _rejected(message: str) -> dict[str, Any]:
+    return {"success": False, "contentItems": [{"type": "inputText", "text": message}]}
 
 
 @_deprecated("Use agent.run(), agent.stream(), or agent.session().", category=None)
@@ -446,12 +469,7 @@ class Engine:
             save_settings
             or provider is not None
             or (state is not None and "sdk_settings" in state)
-            or any(
-                t.input_transform is not None
-                or t.output_transform is not None
-                or t.policy_timeout is not None
-                for t in functions.values()
-            )
+            or any(t._has_policy for t in functions.values())
         ):
             from openai_agents.codex._settings import settings_for
 

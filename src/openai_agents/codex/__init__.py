@@ -1,5 +1,7 @@
 """Python Agents SDK backed by the embedded Codex engine."""
 
+from typing import TYPE_CHECKING, Any
+
 from openai_agents.codex.agent import Agent, Reasoning, Runner
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy, ApprovalRequest
 from openai_agents.codex.engine import Engine, codex_version
@@ -54,6 +56,20 @@ from openai_agents.codex.tool import FunctionTool, Tool, WebSearchTool, function
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
 
 from .version import __version__
+
+if TYPE_CHECKING:
+    from openai_agents.classic.tool_guardrails import ToolGuardrailFunctionOutput
+
+
+def __getattr__(name: str) -> Any:
+    # Keep the classic runner out of the import path for unguarded runs.
+    if name == "ToolGuardrailFunctionOutput":
+        from openai_agents.classic.tool_guardrails import ToolGuardrailFunctionOutput
+
+        globals()[name] = ToolGuardrailFunctionOutput
+        return ToolGuardrailFunctionOutput
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "__version__",
@@ -110,6 +126,7 @@ __all__ = [
     "ToolCallItem",
     "ToolCallOutputItem",
     "ToolError",
+    "ToolGuardrailFunctionOutput",
     "TurnResult",
     "TurnStream",
     "TurnStarted",
