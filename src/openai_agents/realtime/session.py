@@ -55,6 +55,7 @@ from ..classic.util._asyncio_tasks import gather_with_cancel
 from ._tool_filtering import filter_enabled_tools
 from ._tool_validation import validate_realtime_tool_names
 from .agent import RealtimeAgent
+from .checked_audio import CheckedAudioRejected
 from .config import RealtimeRunConfig, RealtimeSessionModelSettings, RealtimeUserInput
 from .events import (
     RealtimeAgentEndEvent,
@@ -102,6 +103,7 @@ from .model_inputs import (
     RealtimeModelSendToolOutput,
     RealtimeModelSendUserInput,
 )
+from .openai_realtime import _CHECKED_CLOSE_MODEL, OpenAIRealtimeWebSocketModel
 
 REJECTION_MESSAGE = DEFAULT_APPROVAL_REJECTION_MESSAGE
 
@@ -245,6 +247,8 @@ class RealtimeSession(RealtimeModelListener):
             asyncio.Queue()
         )
         self._event_iterator_waiters = 0
+        # Retractions outlive playback ownership and may precede queue consumption.
+        self._invalidated_checked_items: set[str] = set()
         self._closing = False
         self._closed = False
         self._model_stream_ended = False
@@ -393,24 +397,56 @@ class RealtimeSession(RealtimeModelListener):
     async def __aiter__(self) -> AsyncIterator[RealtimeSessionEvent]:
         """Iterate over events from the session."""
         while True:
+            # Checked close can still enqueue stops until cleanup finishes.
             if (
-                self._closing or self._closed or self._model_stream_ended
-            ) and self._event_queue.empty():
+                (
+                    self._closed
+                    or self._model_stream_ended
+                    or (
+                        self._closing
+                        and not (
+                            isinstance(self._model, OpenAIRealtimeWebSocketModel)
+                            and self._model._checked_audio is not None
+                        )
+                    )
+                )
+                and self._event_queue.empty()
+                and not isinstance(self._stored_exception, CheckedAudioRejected)
+            ):
                 return
 
             # Check if there's a stored exception to raise
             if self._stored_exception is not None:
+                if isinstance(self._stored_exception, CheckedAudioRejected):
+                    # Publish only current history and stops, never queued audio or
+                    # an obsolete completed transcript, before terminal rejection.
+                    # A cancelled consumer may have taken an earlier update out
+                    # of the queue. Every terminal iterator gets the safe snapshot.
+                    yield RealtimeHistoryUpdated(info=self._event_info, history=self._history)
+                    while not self._event_queue.empty():
+                        queued_event = self._event_queue.get_nowait()
+                        if isinstance(queued_event, RealtimeAudioInterrupted):
+                            yield queued_event
                 # Clean up resources before raising
                 await self.close()
                 stored_exception = self._stored_exception
-                if isinstance(stored_exception, Exception) and _is_error_data_redacted(
-                    stored_exception
+                if isinstance(stored_exception, CheckedAudioRejected) or (
+                    isinstance(stored_exception, Exception)
+                    and _is_error_data_redacted(stored_exception)
                 ):
-                    _detach_data_redacted_error_traceback(stored_exception)
-                    # Do not retain the session or the previously yielded raw event in the
-                    # traceback frame that exposes a redacted error to the caller.
+                    if isinstance(stored_exception, CheckedAudioRejected):
+                        stored_exception.__traceback__ = None
+                        stored_exception.__cause__ = None
+                        stored_exception.__context__ = None
+                    else:
+                        _detach_data_redacted_error_traceback(stored_exception)
+                    # Clear every delivery local, including a discarded queue tail,
+                    # before attaching this frame to a payload-free public error.
                     self = cast(Any, None)
                     event = cast(Any, None)
+                    queued_event = cast(Any, None)
+                    delivery = cast(Any, None)
+                    _raise_data_redacted_error(stored_exception)
                 raise stored_exception
 
             self._event_iterator_waiters += 1
@@ -423,7 +459,66 @@ class RealtimeSession(RealtimeModelListener):
                     # A resumed consumer may get here before an already-woken queue reader.
                     self._event_queue.put_nowait(event)
                 return
-            yield cast(RealtimeSessionEvent, event)
+            delivery = self._checked_delivery(cast(RealtimeSessionEvent, event))
+            if delivery is not None:
+                yield delivery
+                # The next iteration can raise a redacted error with this frame attached.
+                del delivery
+
+    def _checked_delivery(self, event: RealtimeSessionEvent) -> RealtimeSessionEvent | None:
+        """Recheck queued output after dequeue, without hiding stop notifications."""
+        invalidated = self._invalidated_checked_items
+        if not invalidated:
+            return event
+        if event.type == "audio" or event.type == "audio_end":
+            return None if event.item_id in invalidated else event
+        if event.type == "history_added":
+            return None if event.item.item_id in invalidated else event
+        if event.type == "history_updated":
+            # Even a snapshot from before the stopped item existed can erase
+            # confirmed context. Deliver current retained history instead.
+            return dataclasses.replace(
+                event,
+                history=[item for item in self._history if item.item_id not in invalidated],
+            )
+        if event.type != "raw_model_event":
+            return event
+        data = event.data
+        if (
+            data.type == "audio"
+            or data.type == "audio_done"
+            or data.type == "transcript_delta"
+            or data.type == "output_text_delta"
+        ):
+            return None if data.item_id in invalidated else event
+        if data.type == "item_updated":
+            return None if data.item.item_id in invalidated else event
+        if data.type != "raw_server_event" and data.type != "other":
+            return event
+        payload = data.data
+        if isinstance(payload, BaseModel):
+            payload = payload.model_dump()
+        if not isinstance(payload, dict):
+            return event
+        # Raw protocol deliveries can carry transcripts in both item events and
+        # response.done's output list. Match identities, never transcript text.
+        item_id = payload.get("item_id")
+        if isinstance(item_id, str) and item_id in invalidated:
+            return None
+        item = payload.get("item")
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] in invalidated:
+            return None
+        response = payload.get("response")
+        if isinstance(response, dict):
+            output = response.get("output")
+            if isinstance(output, list) and any(
+                isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and item["id"] in invalidated
+                for item in output
+            ):
+                return None
+        return event
 
     async def close(self) -> None:
         """Close the session."""
@@ -433,6 +528,8 @@ class RealtimeSession(RealtimeModelListener):
 
         cleanup_task = self._cleanup_task
         current_task = asyncio.current_task()
+        if cleanup_task is current_task:
+            return
         if cleanup_task is not None and (
             self._connect_scope in _CONNECT_SCOPES.get()
             or current_task in self._guardrail_tasks
@@ -443,8 +540,12 @@ class RealtimeSession(RealtimeModelListener):
 
         if cleanup_task is None:
             self._closing = True
-            # Event delivery has stopped, even if transport cleanup must later be retried.
-            self._wake_event_iterators()
+            if not (
+                isinstance(self._model, OpenAIRealtimeWebSocketModel)
+                and self._model._checked_audio is not None
+            ):
+                # Checked playback must deliver its cleanup before terminal wakeup.
+                self._wake_event_iterators()
             cleanup_task = asyncio.create_task(
                 self._cleanup(),
                 name="agents-realtime-session-cleanup",
@@ -452,6 +553,9 @@ class RealtimeSession(RealtimeModelListener):
             self._cleanup_task = cleanup_task
             cleanup_task.add_done_callback(self._on_cleanup_task_done)
 
+        if self._model is _CHECKED_CLOSE_MODEL.get():
+            # Model cleanup must finish notifying us before this task removes us.
+            return
         await asyncio.shield(cleanup_task)
 
     async def send_message(self, message: RealtimeUserInput) -> None:
@@ -491,7 +595,32 @@ class RealtimeSession(RealtimeModelListener):
             self._active_output_response_id = response_id
 
     async def on_event(self, event: RealtimeModelEvent) -> None:
-        if self._closing or self._closed:
+        if self._closed:
+            return
+        checked_playback = (
+            isinstance(self._model, OpenAIRealtimeWebSocketModel)
+            and self._model._checked_audio is not None
+        )
+        if checked_playback and (event.type == "item_deleted" or event.type == "audio_interrupted"):
+            # Invalidate before any wait, including when close is retracting queued output.
+            self._invalidated_checked_items.add(event.item_id)
+        if self._closing:
+            if checked_playback:
+                if event.type == "item_deleted":
+                    self._history = [
+                        item for item in self._history if item.item_id != event.item_id
+                    ]
+                    self._event_queue.put_nowait(
+                        RealtimeHistoryUpdated(info=self._event_info, history=self._history)
+                    )
+                elif event.type == "audio_interrupted":
+                    self._event_queue.put_nowait(
+                        RealtimeAudioInterrupted(
+                            info=self._event_info,
+                            item_id=event.item_id,
+                            content_index=event.content_index,
+                        )
+                    )
             return
 
         if not await self._put_event(RealtimeRawModelEvent(data=event, info=self._event_info)):
@@ -2148,8 +2277,13 @@ class RealtimeSession(RealtimeModelListener):
             self._wake_event_iterators()
             return
 
-        # Stop new model events before cleanup yields control.
-        self._model.remove_listener(self)
+        # Only checked playback needs final retraction and stop notifications.
+        checked_playback = (
+            isinstance(self._model, OpenAIRealtimeWebSocketModel)
+            and self._model._checked_audio is not None
+        )
+        if not checked_playback:
+            self._model.remove_listener(self)
 
         # A late connect must settle before model.close() can release its transport.
         connect_task = self._connect_task
@@ -2161,18 +2295,25 @@ class RealtimeSession(RealtimeModelListener):
         await self._cancel_background_tasks()
         self._clear_response_bookkeeping()
 
-        # Close the model connection
-        await self._model.close()
-
-        # Clear pending approval tracking
-        self._pending_tool_calls.clear()
-        self._tool_invocation_routes.clear()
-        self._pending_tool_outputs.clear()
-        self._active_tool_invocations.clear()
-
-        # Mark as closed
-        self._closed = True
-        self._wake_event_iterators()
+        # Retain cleanup notifications while ordinary model events are gated by _closing.
+        # A close requested inside a model observer must join that model's cleanup here.
+        token = _CHECKED_CLOSE_MODEL.set(None)
+        model_closed = False
+        try:
+            await self._model.close()
+            model_closed = True
+        finally:
+            _CHECKED_CLOSE_MODEL.reset(token)
+            if checked_playback:
+                self._model.remove_listener(self)
+            # Checked close finishes transport teardown before reporting observer errors.
+            if model_closed or checked_playback:
+                self._pending_tool_calls.clear()
+                self._tool_invocation_routes.clear()
+                self._pending_tool_outputs.clear()
+                self._active_tool_invocations.clear()
+                self._closed = True
+                self._wake_event_iterators()
 
     def _dispatch_snapshot_from_settings(
         self,
@@ -2221,11 +2362,24 @@ class RealtimeSession(RealtimeModelListener):
             handoffs=tuple(cast(list[Handoff[Any, RealtimeAgent[Any]]], handoffs)),
         )
 
+    def _validate_checked_audio_guardrails(self, agent: RealtimeAgent | None = None) -> None:
+        if agent is None:
+            agent = self._current_agent
+        if (
+            isinstance(self._model, OpenAIRealtimeWebSocketModel)
+            and self._model._checked_audio is not None
+            and (agent.output_guardrails or self._run_config.get("output_guardrails"))
+        ):
+            raise CheckedAudioRejected(
+                "Checked audio cannot use output guardrails. Use CheckedAudioPolicy.check instead."
+            )
+
     async def _get_updated_model_settings_from_agent(
         self,
         starting_settings: RealtimeSessionModelSettings | None,
         agent: RealtimeAgent,
     ) -> RealtimeSessionModelSettings:
+        self._validate_checked_audio_guardrails(agent)
         # Start with the merged base settings from run and model configuration.
         updated_settings = self._base_model_settings.copy()
 
@@ -2265,6 +2419,7 @@ class RealtimeSession(RealtimeModelListener):
         if disable_tracing:
             updated_settings["tracing"] = None
 
+        self._validate_checked_audio_guardrails(agent)
         return updated_settings
 
     @classmethod

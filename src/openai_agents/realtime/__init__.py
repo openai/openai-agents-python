@@ -1,4 +1,5 @@
 from .agent import RealtimeAgent, RealtimeAgentHooks, RealtimeRunHooks
+from .checked_audio import CheckedAudioPolicy, CheckedAudioRejected
 from .config import (
     RealtimeAudioFormat,
     RealtimeClientMessage,
@@ -102,6 +103,8 @@ from .runner import RealtimeRunner
 from .session import RealtimeSession
 
 __all__ = [
+    "CheckedAudioPolicy",
+    "CheckedAudioRejected",
     # Agent
     "RealtimeAgent",
     "RealtimeAgentHooks",

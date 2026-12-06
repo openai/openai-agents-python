@@ -7,7 +7,9 @@ import json
 import math
 import os
 import time
+import uuid
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar as _ContextVar
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
@@ -42,6 +44,7 @@ from openai.types.realtime.realtime_client_event import (
     RealtimeClientEvent as OpenAIRealtimeClientEvent,
 )
 from openai.types.realtime.realtime_conversation_item_assistant_message import (
+    Content as AssistantContent,
     RealtimeConversationItemAssistantMessage,
 )
 from openai.types.realtime.realtime_conversation_item_function_call_output import (
@@ -57,6 +60,7 @@ from openai.types.realtime.realtime_conversation_item_user_message import (
 from openai.types.realtime.realtime_function_tool import (
     RealtimeFunctionTool as OpenAISessionFunction,
 )
+from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 from openai.types.realtime.realtime_response_usage import RealtimeResponseUsage
 from openai.types.realtime.realtime_server_event import (
     RealtimeServerEvent as OpenAIRealtimeServerEvent,
@@ -97,6 +101,7 @@ from openai_agents.classic.util._asyncio_tasks import gather_with_cancel
 from openai_agents.classic.util._types import MaybeAwaitable
 
 from ..classic import _debug
+from ..classic._config_coercion import coerce_dataclass_config
 from ..classic.exceptions import UserError
 from ..classic.logger import logger
 from ..classic.run_context import RunContextWrapper, TContext
@@ -108,13 +113,14 @@ from ._tool_filtering import filter_enabled_tools, filter_statically_enabled_too
 from ._tool_validation import validate_realtime_tool_names
 from .agent import RealtimeAgent
 from .audio_formats import to_realtime_audio_format
+from .checked_audio import CheckedAudioPolicy, CheckedAudioRejected, _AudioResponse
 from .config import (
     RealtimeModelTracingConfig,
     RealtimeRunConfig,
     RealtimeSessionModelSettings,
 )
 from .handoffs import collect_enabled_handoffs, filter_enabled_handoffs
-from .items import RealtimeMessageItem, RealtimeToolCallItem
+from .items import AssistantAudio, AssistantMessageItem, RealtimeMessageItem, RealtimeToolCallItem
 from .model import (
     RealtimeModel,
     RealtimeModelConfig,
@@ -157,6 +163,11 @@ from .model_inputs import (
 )
 
 FormatInput: TypeAlias = str | AudioPCM | AudioPCMU | AudioPCMA | Mapping[str, Any] | None
+
+
+def _consume_checked_task(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 # Avoid direct imports of non-exported names by referencing via module
@@ -227,6 +238,11 @@ class _RealtimeInterruptError(RuntimeError):
         self.errors = tuple(errors)
         details = "; ".join(f"{operation}={error!r}" for operation, error in errors)
         super().__init__(f"Multiple Realtime interrupt operations failed: {details}")
+
+
+_CHECKED_CLOSE_MODEL: _ContextVar[object | None] = _ContextVar(
+    "realtime_checked_close_model", default=None
+)
 
 
 class _ResponseCreateSequencer:
@@ -554,9 +570,21 @@ class TransportConfig(TypedDict):
 
 
 class OpenAIRealtimeWebSocketModel(RealtimeModel):
-    """A model that uses OpenAI's WebSocket API."""
+    """A model that uses OpenAI's WebSocket API.
 
-    def __init__(self, *, transport_config: TransportConfig | None = None) -> None:
+    checked_audio optionally withholds complete audio responses for application acceptance.
+    Its session settings must include turn_detection=None, output_modalities=["audio"],
+    and tracing=None. Use send_audio() to supply audio and send an explicit raw response.create
+    through session.model.send_event(). Automatic send_message() and tool follow-ups are rejected.
+    See CheckedAudioPolicy for the supported formats and privacy boundaries.
+    """
+
+    def __init__(
+        self,
+        *,
+        transport_config: TransportConfig | None = None,
+        checked_audio: CheckedAudioPolicy | dict[str, Any] | None = None,
+    ) -> None:
         self.model = DEFAULT_REALTIME_MODEL
         self._websocket: ClientConnection | None = None
         self._websocket_task: asyncio.Task[None] | None = None
@@ -575,6 +603,25 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         self._server_event_type_adapter = get_server_event_type_adapter()
         self._call_id: str | None = None
         self._transport_config: TransportConfig | None = transport_config
+        self._checked_audio = (
+            coerce_dataclass_config(
+                checked_audio, CheckedAudioPolicy, parameter_name="checked_audio"
+            )
+            if checked_audio is not None
+            else None
+        )
+        self._checked_response: _AudioResponse | None = None
+        self._checked_requested: Literal["queued", "sent"] | None = None
+        self._checked_failed = False
+        self._checked_ready = asyncio.Event()
+        self._checked_task: asyncio.Task[None] | None = None
+        self._checked_close_task: asyncio.Task[None] | None = None
+        self._checked_stop_deliveries: set[asyncio.Future[None]] = set()
+        # Retain only the item and response IDs for audio that can still be queued.
+        self._checked_playback: dict[str, str] = {}
+        self._checked_context: tuple[str, str] | None = None
+        self._checked_commit: tuple[str, str] | None = None
+        self._checked_ack = asyncio.Event()
 
     @property
     def _ongoing_response(self) -> bool:
@@ -605,6 +652,12 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
         try:
             model_settings: RealtimeSessionModelSettings = options.get("initial_model_settings", {})
+            if self._checked_audio is not None:
+                if self._checked_failed or options.get("call_id") or options.get("url"):
+                    raise CheckedAudioRejected("Checked audio requires a fresh default WebSocket")
+                if model_settings.get("tracing", "auto") is not None:
+                    raise CheckedAudioRejected("Checked audio requires tracing=None")
+                self._validate_checked_session(self._get_session_config(model_settings))
 
             self._playback_tracker = options.get("playback_tracker", None)
 
@@ -653,6 +706,10 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             try:
                 self._websocket_task = asyncio.create_task(self._listen_for_messages())
                 await self._update_session_config(model_settings)
+                if self._checked_audio is not None:
+                    await self._checked_ready.wait()
+                    if self._checked_failed:
+                        raise CheckedAudioRejected("Checked audio setup failed")
             except BaseException:
                 try:
                     await self.close()
@@ -729,14 +786,62 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         if listener in self._listeners:
             self._listeners.remove(listener)
 
-    async def _emit_event(self, event: RealtimeModelEvent) -> None:
-        """Emit an event to the listeners."""
-        # Copy list to avoid modification during iteration
+    async def _emit_event(
+        self,
+        event: RealtimeModelEvent,
+        *,
+        playback: _AudioResponse | None = None,
+        cleanup_errors: list[tuple[str, Exception]] | None = None,
+    ) -> None:
+        """Emit an event, optionally collecting checked cleanup listener failures."""
+        if self._checked_audio is not None:
+            if isinstance(event, RealtimeModelRawServerEvent):
+                return
+            if isinstance(event, (RealtimeModelErrorEvent, RealtimeModelExceptionEvent)) and not (
+                isinstance(event, RealtimeModelExceptionEvent)
+                and isinstance(event.exception, CheckedAudioRejected)
+            ):
+                await self._fail_checked_audio()
+                return
+            if isinstance(event, RealtimeModelAudioEvent):
+                playback = self._checked_response
+        cancelled: asyncio.CancelledError | None = None
+        # Copy list to avoid modification during iteration.
         for listener in list(self._listeners):
-            await listener.on_event(event)
+            # A listener can close the socket or interrupt speech while other listeners
+            # are still waiting for the event. Keep stop notifications and rejection on failure.
+            if self._checked_failed and not isinstance(
+                event,
+                (
+                    RealtimeModelExceptionEvent,
+                    RealtimeModelAudioInterruptedEvent,
+                    RealtimeModelItemDeletedEvent,
+                ),
+            ):
+                return
+            if playback is not None:
+                if playback is not self._checked_response or playback.interrupted:
+                    return
+                # Listeners can change required checks while delivery is suspended.
+                self._check_audio_sessions()
+            try:
+                await listener.on_event(event)
+            except asyncio.CancelledError as exc:
+                if cleanup_errors is None:
+                    raise
+                if cancelled is None:
+                    cancelled = exc
+            except Exception as exc:
+                if cleanup_errors is None:
+                    raise
+                cleanup_errors.append((f"emit_{event.type}", exc))
+        if cancelled is not None:
+            raise cancelled
 
     async def _emit_normal_disconnect(self) -> None:
         logger.debug("WebSocket connection closed normally")
+        if self._checked_audio is not None and not self._close_requested:
+            await self._fail_checked_audio()
         if not self._close_requested:
             await self._emit_event(RealtimeModelConnectionStatusEvent(status="disconnected"))
             await self._emit_event(RealtimeModelEndOfStreamEvent())
@@ -785,10 +890,55 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def send_event(self, event: RealtimeModelSendEvent) -> None:
         """Send an event to the model."""
+        if self._checked_audio is not None:
+            if self._checked_failed:
+                if isinstance(event, RealtimeModelSendInterrupt):
+                    return
+                raise CheckedAudioRejected("Checked audio connection cannot continue")
+            if isinstance(
+                event,
+                (RealtimeModelSendRawMessage, RealtimeModelSendUserInput, RealtimeModelSendAudio),
+            ):
+                self._check_audio_sessions()
+            if isinstance(event, (RealtimeModelSendUserInput, RealtimeModelSendToolOutput)):
+                raise CheckedAudioRejected(
+                    "Checked audio requires raw manual input and response.create"
+                )
+            if (
+                isinstance(event, RealtimeModelSendInterrupt)
+                and event.response_id is None
+                and self._checked_requested
+            ):
+                await self._fail_checked_audio()
+                return
+            if (
+                isinstance(event, RealtimeModelSendInterrupt)
+                and self._checked_response is not None
+                and event.response_id in (None, self._checked_response.response_id)
+            ):
+                if not self._checked_response.releasing:
+                    await self._fail_checked_audio()
+                    return
+                if not event.cancel_response_only:
+                    self._checked_response.interrupted = True
         if isinstance(event, RealtimeModelSendRawMessage):
             converted = _ConversionHelper.try_convert_raw_message(event)
             if converted is not None:
                 if converted.type == "response.create":
+                    if self._checked_audio is not None:
+                        if (
+                            not self._checked_ready.is_set()
+                            or self._checked_requested
+                            or self._checked_response is not None
+                            or converted.response is not None
+                        ):
+                            raise CheckedAudioRejected("Checked audio requires one manual response")
+                        converted = OpenAIResponseCreateEvent(
+                            type="response.create",
+                            event_id=converted.event_id,
+                            response=RealtimeResponseCreateParams(conversation="none"),
+                        )
+                        self._checked_requested = "queued"
                     request_version = await self._reserve_response_create_request(manual=True)
                     self._start_response_create(
                         request_version,
@@ -818,12 +968,38 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
     async def send_event_if(
         self, event: RealtimeModelSendEvent, send_if: Callable[[], bool]
     ) -> bool:
+        if self._checked_audio is not None:
+            raise CheckedAudioRejected("Checked audio does not support automatic follow-up input")
         if isinstance(event, RealtimeModelSendUserInput):
             return await self._send_user_input(event, send_if=send_if)
         return await super().send_event_if(event, send_if)
 
     async def _send_raw_message(self, event: OpenAIRealtimeClientEvent) -> None:
         """Send a raw message to the model."""
+        if self._checked_audio is not None:
+            self._validate_checked_send(event)
+            if event.type == "conversation.item.truncate":
+                await self._discard_checked_item(event.item_id)
+                return
+            if event.type in {
+                "conversation.item.create",
+                "input_audio_buffer.commit",
+                "response.create",
+            }:
+                # The assistant transcript must precede the next user item on the wire.
+                async with self._user_input_lock:
+                    await self._send_checked_context()
+                    if event.type == "response.create" and self._checked_commit is not None:
+                        # Only the background response sender waits for an acknowledgement.
+                        # A listener can send user input while it owns the socket reader.
+                        await self._checked_ack.wait()
+                    if self._checked_failed or self._websocket is None:
+                        raise CheckedAudioRejected("Checked audio connection cannot continue")
+                    self._check_audio_sessions()
+                    if event.type == "response.create":
+                        self._checked_requested = "sent"
+                    await self._websocket.send(event.model_dump_json(exclude_unset=True))
+                return
         assert self._websocket is not None, "Not connected"
         payload = event.model_dump_json(exclude_unset=True)
         await self._websocket.send(payload)
@@ -832,6 +1008,8 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         self, event: OpenAIRealtimeClientEvent, send_if: Callable[[], bool]
     ) -> bool:
         """Recheck a precondition at the WebSocket send boundary."""
+        if self._checked_audio is not None:
+            self._validate_checked_send(event)
         assert self._websocket is not None, "Not connected"
         payload = event.model_dump_json(exclude_unset=True)
         if not send_if():
@@ -1185,7 +1363,10 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         if response_id is not None:
             self._interrupted_audio_response_ids.add(response_id)
 
-        errors = await self._interrupt_audio_playback(event)
+        if self._checked_audio is not None:
+            errors = await self._interrupt_checked_playback(event.response_id)
+        else:
+            errors = await self._interrupt_audio_playback(event)
 
         if not event.playback_only:
             session = self._created_session
@@ -1232,6 +1413,8 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             response_id=parsed.response_id,
         )
 
+        if self._checked_audio is not None:
+            self._checked_playback[parsed.item_id] = parsed.response_id
         await self._emit_event(
             RealtimeModelAudioEvent(
                 data=audio_bytes,
@@ -1291,6 +1474,62 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def close(self) -> None:
         """Close the session."""
+        if self._checked_audio is not None:
+            cleanup = self._checked_close_task
+            if cleanup is None:
+                self._checked_failed = True
+                self._checked_ack.set()
+                self._checked_ready.set()
+                task, self._checked_task = self._checked_task, None
+                if task is not None and task is not asyncio.current_task():
+                    task.cancel()
+                cleanup = asyncio.create_task(self._close_checked())
+                self._checked_close_task = cleanup
+                cleanup.add_done_callback(_consume_checked_task)
+            elif cleanup.done():
+                return
+            if self is _CHECKED_CLOSE_MODEL.get():
+                # Schedule explicit close, but never wait for our own stop callback.
+                return
+            await asyncio.shield(cleanup)
+            return
+        await self._close_connection()
+
+    async def _close_checked(self) -> None:
+        token = _CHECKED_CLOSE_MODEL.set(self)
+        cleanup_error: BaseException | None = None
+        try:
+            try:
+                if self._checked_stop_deliveries:
+                    await asyncio.gather(
+                        *(
+                            asyncio.shield(delivery)
+                            for delivery in tuple(self._checked_stop_deliveries)
+                        )
+                    )
+                errors = await self._interrupt_checked_playback(None)
+                if len(errors) == 1:
+                    raise errors[0][1]
+                if errors:
+                    raise _RealtimeInterruptError(errors)
+            except BaseException as exc:
+                cleanup_error = exc
+            finally:
+                self._checked_response = None
+                self._checked_playback.clear()
+                self._checked_context = None
+                self._checked_commit = None
+            try:
+                await self._close_connection()
+            except BaseException as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+            if cleanup_error is not None:
+                raise cleanup_error
+        finally:
+            _CHECKED_CLOSE_MODEL.reset(token)
+
+    async def _close_connection(self) -> None:
         transport_teardown_started = False
         try:
             await self._cancel_response_create_tasks()
@@ -1380,7 +1619,399 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         message = (getattr(error, "message", None) or "").lower()
         return code == "bad_response_create" or "response.create" in message
 
+    @staticmethod
+    def _validate_checked_session(session: Any) -> None:
+        audio_input = session.audio.input if session.audio is not None else None
+        audio_output = session.audio.output if session.audio is not None else None
+        if (
+            session.type != "realtime"
+            or session.output_modalities != ["audio"]
+            or session.tools
+            or session.prompt is not None
+            or session.tracing is not None
+            or audio_input is None
+            or audio_input.turn_detection is not None
+            or audio_output is None
+            or not isinstance(audio_output.format, AudioPCM)
+            or audio_output.format.rate != 24000
+        ):
+            raise CheckedAudioRejected(
+                "Checked audio requires audio-only manual mode without tools"
+            )
+
+    def _check_audio_sessions(self) -> None:
+        # An application can keep the model handle and send input directly.
+        from .session import RealtimeSession
+
+        for listener in self._listeners:
+            if isinstance(listener, RealtimeSession):
+                listener._validate_checked_audio_guardrails()
+
+    def _validate_checked_send(self, event: Any) -> None:
+        if self._checked_failed:
+            raise CheckedAudioRejected("Checked audio connection cannot continue")
+        kind = event.type
+        if kind == "session.update":
+            self._validate_checked_session(event.session)
+        elif kind == "response.create":
+            if (
+                self._checked_requested != "queued"
+                or event.response is None
+                or event.response.conversation != "none"
+            ):
+                raise CheckedAudioRejected("Checked audio requires an explicit manual response")
+        elif kind == "conversation.item.truncate":
+            if event.item_id not in self._checked_playback or event.content_index != 0:
+                raise CheckedAudioRejected("Only accepted audio can be truncated")
+        elif kind == "response.cancel":
+            return
+        elif kind in {
+            "input_audio_buffer.append",
+            "input_audio_buffer.commit",
+            "conversation.item.create",
+        }:
+            if (
+                not self._checked_ready.is_set()
+                or self._checked_requested
+                or self._checked_response
+            ):
+                raise CheckedAudioRejected(
+                    "Checked audio input requires an idle configured session"
+                )
+            if kind == "conversation.item.create" and (
+                event.item.type != "message" or getattr(event.item, "role", None) != "user"
+            ):
+                raise CheckedAudioRejected("Checked audio accepts user input only")
+        else:
+            raise CheckedAudioRejected("Unsupported checked audio operation")
+
+    async def _discard_checked_item(
+        self, item_id: str, *, cleanup_errors: list[tuple[str, Exception]] | None = None
+    ) -> None:
+        # Out-of-band audio cannot be truncated or retrieved on the provider. Without
+        # word timings, dropping the whole transcript is the only safe prefix.
+        self._checked_playback.pop(item_id, None)
+        pending = self._checked_response
+        if pending is not None and pending.item_id == item_id:
+            pending.interrupted = True
+        if self._checked_context is not None and self._checked_context[0] == item_id:
+            self._checked_context = None
+        await self._emit_event(
+            RealtimeModelItemDeletedEvent(item_id=item_id), cleanup_errors=cleanup_errors
+        )
+
+    def _checked_played_item(self) -> str | None:
+        if self._playback_tracker is None:
+            return None
+        state = self._playback_tracker.get_state()
+        item_id = state["current_item_id"]
+        elapsed = state["elapsed_ms"]
+        if item_id is None or state["current_item_content_index"] != 0 or elapsed is None:
+            return None
+        if self._checked_response is not None and self._checked_response.item_id == item_id:
+            # A callback may have played just the first chunk of a longer response.
+            return None
+        audio = self._audio_state_tracker.get_state(item_id, 0)
+        if audio is not None and elapsed >= audio.audio_length_ms:
+            self._checked_playback.pop(item_id, None)
+            return item_id
+        return None
+
+    async def _interrupt_checked_playback(
+        self, response_id: str | None
+    ) -> list[tuple[str, Exception]]:
+        # Turn completion retires the ordinary response index. The playback device
+        # can still have several checked clips queued before its first progress report.
+        self._checked_played_item()
+        stopping = [
+            item
+            for item, owner in self._checked_playback.items()
+            if response_id is None or response_id == owner
+        ]
+        if not stopping:
+            return []
+        # Retire the full selection before notifying listeners. A stop handler may
+        # interrupt again, send user input or begin playing a different response.
+        if self._checked_context is not None and self._checked_context[0] in stopping:
+            self._checked_context = None
+        pending = self._checked_response
+        if pending is not None and pending.item_id in stopping:
+            pending.interrupted = True
+        for item_id in stopping:
+            owner = self._checked_playback.pop(item_id)
+            self._audio_state_tracker.on_response_interrupted(owner)
+        if (
+            self._playback_tracker is not None
+            and self._playback_tracker.get_state()["current_item_id"] in stopping
+        ):
+            self._playback_tracker.on_interrupted()
+        # Retired playback identities still own notifications until every listener
+        # receives them. A reentrant close must join delivery, not just playback state.
+        delivery = asyncio.get_running_loop().create_future()
+        self._checked_stop_deliveries.add(delivery)
+        token = _CHECKED_CLOSE_MODEL.set(self)
+        try:
+            errors: list[tuple[str, Exception]] = []
+            cancelled: asyncio.CancelledError | None = None
+            for item_id in stopping:
+                # Retract local text before a stop callback can close the session or
+                # cancel its consumer. Cleanup delivery must reach every listener.
+                try:
+                    await self._discard_checked_item(item_id, cleanup_errors=errors)
+                except asyncio.CancelledError as exc:
+                    if cancelled is None:
+                        cancelled = exc
+                except Exception as exc:
+                    errors.append(("truncate_audio", exc))
+            for item_id in stopping:
+                try:
+                    await self._emit_event(
+                        RealtimeModelAudioInterruptedEvent(item_id=item_id, content_index=0),
+                        cleanup_errors=errors,
+                    )
+                except asyncio.CancelledError as exc:
+                    if cancelled is None:
+                        cancelled = exc
+                except Exception as exc:
+                    errors.append(("emit_audio_interrupted", exc))
+            if cancelled is not None:
+                raise cancelled
+            return errors
+        finally:
+            _CHECKED_CLOSE_MODEL.reset(token)
+            self._checked_stop_deliveries.remove(delivery)
+            delivery.set_result(None)
+
+    async def _send_checked_context(self) -> None:
+        context, self._checked_context = self._checked_context, None
+        played = self._checked_played_item()
+        if context is None or context[0] != played:
+            return
+        _, transcript = context
+        self._check_audio_sessions()
+        # Only the accepted, fully played transcript may enter the default conversation.
+        context_id = "ctx_" + uuid.uuid4().hex[:24]
+        event = OpenAIConversationItemCreateEvent(
+            type="conversation.item.create",
+            item=RealtimeConversationItemAssistantMessage(
+                id=context_id,
+                type="message",
+                role="assistant",
+                content=[AssistantContent(type="output_text", text=transcript)],
+            ),
+        )
+        self._checked_commit = (context_id, transcript)
+        self._checked_ack.clear()
+        assert self._websocket is not None, "Not connected"
+        try:
+            await self._websocket.send(event.model_dump_json(exclude_unset=True))
+            return
+        except asyncio.CancelledError:
+            await self._fail_checked_audio()
+            raise
+        except Exception:
+            pass
+        await self._fail_checked_audio()
+        raise CheckedAudioRejected("Checked audio context could not be saved")
+
+    def _acknowledge_checked_context(self, kind: str, item: Any) -> None:
+        content = item.content or []
+        if (
+            kind not in {"conversation.item.added", "conversation.item.done"}
+            or self._checked_commit is None
+            or len(content) != 1
+            or content[0].type != "output_text"
+            or content[0].audio is not None
+            or content[0].transcript is not None
+            or (item.id, content[0].text) != self._checked_commit
+        ):
+            raise CheckedAudioRejected("Unexpected assistant history in checked audio")
+        if kind == "conversation.item.done":
+            if item.status not in (None, "completed"):
+                raise CheckedAudioRejected("Incomplete checked audio context")
+            self._checked_commit = None
+            self._checked_ack.set()
+
+    async def _fail_checked_audio(self) -> None:
+        if self._checked_failed:
+            return
+        self._checked_failed = True
+        self._checked_ready.set()
+        try:
+            try:
+                # A later collection or policy failure also closes the connection.
+                # Stop earlier accepted clips before teardown retires their ownership.
+                await self._interrupt_checked_playback(None)
+            finally:
+                self._checked_response = None
+                await self._emit_event(
+                    RealtimeModelExceptionEvent(
+                        exception=CheckedAudioRejected("Checked audio was not accepted")
+                    ),
+                    cleanup_errors=[],
+                )
+        finally:
+            asyncio.create_task(self.close()).add_done_callback(_consume_checked_task)
+
+    @staticmethod
+    def _checked_audio_item(item_id: str, transcript: str) -> RealtimeModelItemUpdatedEvent:
+        return RealtimeModelItemUpdatedEvent(
+            item=AssistantMessageItem(
+                item_id=item_id, status="completed", content=[AssistantAudio(transcript=transcript)]
+            )
+        )
+
+    async def _approve_checked_audio(
+        self, pending: _AudioResponse, item: Any, transcript: str, done: dict[str, Any]
+    ) -> None:
+        assert self._checked_audio is not None
+        try:
+            accepted = await self._checked_audio.check(bytes(pending.data), transcript) is True
+            self._check_audio_sessions()
+        except (Exception, asyncio.CancelledError):
+            accepted = False
+        if self._checked_failed or self._checked_response is not pending:
+            return
+        if not accepted:
+            await self._fail_checked_audio()
+            return
+        pending.checking = False
+        pending.releasing = True
+        try:
+            await self._handle_ws_event_unchecked(pending.created)
+            if self._checked_response is not pending:
+                return
+            await self._mark_response_done(pending.response_id)
+            for event in pending.audio:
+                if self._checked_response is not pending or pending.interrupted:
+                    break
+                # Do not register queued playback for a chunk rejected at admission.
+                self._check_audio_sessions()
+                await self._handle_ws_event_unchecked(event)
+            await self._emit_event(
+                RealtimeModelTranscriptDeltaEvent(
+                    item_id=item.id, delta=transcript, response_id=pending.response_id
+                ),
+                playback=pending,
+            )
+            await self._emit_event(self._checked_audio_item(item.id, transcript), playback=pending)
+            await self._emit_event(
+                RealtimeModelAudioDoneEvent(item_id=item.id, content_index=0), playback=pending
+            )
+            if self._checked_response is pending:
+                if not pending.interrupted:
+                    self._checked_context = (item.id, transcript)
+                self._checked_response = None
+                await self._handle_ws_event_unchecked(done)
+        except (Exception, asyncio.CancelledError):
+            await self._fail_checked_audio()
+        finally:
+            if self._checked_response is pending:
+                self._checked_response = None
+
     async def _handle_ws_event(self, event: dict[str, Any]):
+        if self._checked_audio is None:
+            return await self._handle_ws_event_unchecked(event)
+        if self._checked_failed:
+            return
+        invalid = False
+        try:
+            validation_event = event
+            if (
+                event.get("type") in {"response.content_part.added", "response.content_part.done"}
+                and event["part"].get("type") == "output_audio"
+            ):
+                # The generated part-event schema uses "audio", while the GA item
+                # schema names the same kind "output_audio". Keep the raw byte count.
+                validation_event = {**event, "part": {**event["part"], "type": "audio"}}
+            parsed = self._server_event_type_adapter.validate_python(validation_event)
+            kind = parsed.type
+            if parsed.type == "response.created" or parsed.type == "response.done":
+                audio = parsed.response.audio
+                output = audio.output if audio is not None else None
+                fmt = output.format if output is not None else None
+                if fmt is not None and (
+                    not isinstance(fmt, AudioPCM) or fmt.rate not in (None, 24000)
+                ):
+                    raise CheckedAudioRejected("Checked audio requires PCM16 at 24 kHz")
+            if parsed.type == "response.created":
+                if (
+                    self._checked_requested != "sent"
+                    or self._checked_response is not None
+                    or parsed.response.conversation_id is not None
+                ):
+                    raise CheckedAudioRejected("Unexpected checked audio response")
+                self._checked_requested = None
+                response_id = parsed.response.id
+                if not response_id or response_id in self._checked_playback.values():
+                    raise CheckedAudioRejected("Checked audio requires response identity")
+                self._checked_response = _AudioResponse(response_id, event)
+                self._checked_response.size = len(json.dumps(event).encode())
+                if (
+                    not parsed.response.id
+                    or parsed.response.output
+                    or self._checked_response.size > self._checked_audio.max_buffer_bytes
+                ):
+                    raise CheckedAudioRejected("Unsupported checked audio response start")
+                return
+            pending = self._checked_response
+            if kind.startswith("response."):
+                if parsed.type == "response.output_audio.delta":
+                    approved = self._audio_state_tracker.get_state(parsed.item_id, 0)
+                    if approved is not None and approved.response_id == parsed.response_id:
+                        # The complete item was already checked. Never play stale bytes.
+                        return
+                if pending is None:
+                    raise CheckedAudioRejected("Unowned checked audio output")
+                pending.collect(event, self._checked_audio.max_buffer_bytes)
+                if parsed.type == "response.done":
+                    item, transcript = pending.complete(parsed.response)
+                    if self._audio_state_tracker.get_state(item.id, 0) is not None:
+                        raise CheckedAudioRejected("Checked audio item identity was reused")
+                    self._checked_task = asyncio.create_task(
+                        self._approve_checked_audio(pending, item, transcript, event)
+                    )
+                    self._checked_task.add_done_callback(_consume_checked_task)
+                return
+            if kind in {"session.created", "session.updated"}:
+                if parsed.type == "session.updated":
+                    self._validate_checked_session(parsed.session)
+                    self._checked_ready.set()
+            elif kind.startswith("conversation.item."):
+                if parsed.type == "conversation.item.input_audio_transcription.completed":
+                    # Input transcription does not require retrieving out-of-band output.
+                    await self._emit_event(
+                        RealtimeModelInputAudioTranscriptionCompletedEvent(
+                            item_id=parsed.item_id, transcript=parsed.transcript
+                        )
+                    )
+                    return
+                item = getattr(parsed, "item", None)
+                if item is not None and (
+                    item.type != "message"
+                    or getattr(item, "role", None) not in {"assistant", "user"}
+                ):
+                    raise CheckedAudioRejected("Unsupported checked audio history item")
+                if item is not None and getattr(item, "role", None) == "assistant":
+                    self._acknowledge_checked_context(kind, item)
+                    return
+                if parsed.type == "conversation.item.truncated":
+                    raise CheckedAudioRejected(
+                        "Out-of-band audio cannot be truncated by the server"
+                    )
+            elif kind not in {
+                "rate_limits.updated",
+                "input_audio_buffer.committed",
+                "input_audio_buffer.cleared",
+            }:
+                raise CheckedAudioRejected("Unsupported checked audio event")
+            await self._handle_ws_event_unchecked(event)
+        except Exception:
+            invalid = True
+        if invalid:
+            await self._fail_checked_audio()
+
+    async def _handle_ws_event_unchecked(self, event: dict[str, Any]):
         await self._emit_event(RealtimeModelRawServerEvent(data=event))
         # The public interface defined on this Agents SDK side (e.g., RealtimeMessageItem)
         # must be the same even after the GA migration, so this part does the conversion
