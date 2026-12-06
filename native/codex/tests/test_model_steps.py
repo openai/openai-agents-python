@@ -271,6 +271,219 @@ def _call(key, *, name="lookup", call_id=None):
     }
 
 
+@pytest.mark.parametrize("configuration", ["omitted", "finite", "default", "uncapped"])
+def test_completed_worker_checkpoint_keeps_its_limit_on_resume(
+    mock_model, monkeypatch, configuration
+):
+    from openai_agents.codex import Engine, InMemorySessionStorage, RunLimits, Session
+
+    maximum = {"omitted": 10, "finite": 1, "default": 10, "uncapped": None}[configuration]
+    agent = Agent(
+        model="test",
+        limits=None if configuration == "omitted" else RunLimits(max_steps=maximum),
+    )
+    replies = []
+    contexts = []
+    request = Engine._request
+
+    async def observe(self, method, params):
+        if method == "model_step" and params["input"]["kind"] == "context":
+            contexts.append(params)
+        return await request(self, method, params)
+
+    monkeypatch.setattr(Engine, "_request", observe)
+
+    async def dispatch(request):
+        assert "limits" not in request["settings"]
+        response = await run_model_step(request)
+        replies.append((deepcopy(request), deepcopy(response)))
+        return json.loads(json.dumps(response))
+
+    async def run():
+        with use_model_steps(dispatch):
+            result = await agent.run("Produce a checkpoint.")
+        saved = ConversationState.from_json(result.state.to_json())
+        original = saved.to_json()
+        assert "sdk_settings" not in replies[0][1]["state"]
+        assert saved["version"] == (0 if configuration == "omitted" else 4)
+        if configuration == "omitted":
+            assert "sdk_settings" not in saved
+        else:
+            assert saved["sdk_settings"]["version"] == 4
+            assert saved["sdk_settings"]["agent"]["limits"] == {"max_steps": maximum}
+            conflicts = [
+                RunLimits(max_steps=2),
+                RunLimits(max_steps=None) if maximum == 10 else None,
+            ]
+            for conflict in conflicts:
+                weak = replace(agent, limits=conflict)
+                with pytest.raises(RunError) as denied:
+                    async with weak.session(state=saved, environment=None):
+                        pytest.fail("The completed checkpoint must retain its configured limit")
+                assert denied.value.code == "session_bindings_required"
+                async with Engine() as engine:
+                    with pytest.raises(RunError) as direct:
+                        await engine.run(
+                            weak, "Rejected continuation.", state=saved, environment=None
+                        )
+                assert direct.value.code == "session_bindings_required"
+            assert not contexts
+
+        async def replay(request):
+            assert request == replies[0][0]
+            return json.loads(json.dumps(replies[0][1]))
+
+        with use_model_steps(replay):
+            replayed = await agent.run("Produce a checkpoint.")
+        assert replayed.state.to_json() == original
+
+        # An unconfigured legacy result may acquire its first binding on materialization.
+        bound_maximum = None if configuration == "omitted" else maximum
+        bound = replace(
+            agent,
+            limits=None if configuration == "default" else RunLimits(max_steps=bound_maximum),
+        )
+        storage = InMemorySessionStorage()
+        async with bound.session(state=saved, storage=storage, environment=None) as session:
+            session_id = session.id
+            materialized = ConversationState.from_json(session.snapshot().to_json())
+        assert len(contexts) == 1
+        assert saved.to_json() == original
+        assert materialized["version"] == 4 and "_step_context" not in materialized
+        assert materialized["sdk_settings"]["agent"]["limits"] == {"max_steps": bound_maximum}
+        assert len(mock_model.requests) == 1
+        with pytest.raises(RunError) as stored:
+            async with replace(bound, limits=RunLimits(max_steps=2)).session(
+                storage=storage, session_id=session_id, environment=None
+            ):
+                pytest.fail("Storage must retain the worker's binding")
+        assert stored.value.code == "session_bindings_required"
+        async with bound.session(state=materialized, environment=None) as reopened:
+            assert reopened.snapshot()["sdk_settings"] == materialized["sdk_settings"]
+        async with Session.resume(session_id, storage=storage) as resumed:
+            mock_model.reply("continued checkpoint")
+            continued = await resumed.run("Continue the saved conversation.")
+        assert continued.final_output == "continued checkpoint"
+        assert continued.usage.steps == (None if bound_maximum is None else 1)
+        assert continued.state["sdk_settings"]["agent"]["limits"] == {"max_steps": bound_maximum}
+        assert len(contexts) == 1 and len(mock_model.requests) == 2
+
+    mock_model.reply("completed checkpoint")
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("parent_limits", [None, 3, "uncapped"])
+def test_nested_completed_worker_checkpoint_keeps_inherited_limit(mock_model, parent_limits):
+    from openai_agents.codex import RunLimits
+
+    child = Agent(model="test")
+    children = []
+
+    async def consult(_arguments):
+        result = await child.run("Record the child's checkpoint.")
+        children.append(ConversationState.from_json(result.state.to_json()))
+        return result.final_output
+
+    parent = Agent(
+        model="test",
+        limits=None
+        if parent_limits is None
+        else RunLimits(max_steps=None if parent_limits == "uncapped" else parent_limits),
+        tools=[
+            FunctionTool(
+                name="consult",
+                description="Consult the child.",
+                handler=consult,
+                parameters={"type": "object", "properties": {}},
+            )
+        ],
+    )
+
+    async def run():
+        with use_model_steps(run_model_step):
+            result = await parent.run("Consult the child and finish.")
+        maximum = 10 if parent_limits is None else None if parent_limits == "uncapped" else 3
+        saved = children[0]
+        assert saved["version"] == 4
+        assert saved["sdk_settings"]["agent"]["limits"] == {"max_steps": maximum}
+        assert result.final_output == "parent checkpoint"
+        assert result.usage.steps == (None if maximum is None else 3)
+        with pytest.raises(RunError) as denied:
+            async with replace(child, limits=RunLimits(max_steps=2)).session(
+                state=saved, environment=None
+            ):
+                pytest.fail("A child checkpoint must keep the inherited configuration")
+        assert denied.value.code == "session_bindings_required"
+        async with replace(child, limits=RunLimits(max_steps=maximum)).session(
+            state=saved, environment=None
+        ) as reopened:
+            assert reopened.snapshot()["sdk_settings"]["agent"]["limits"] == {"max_steps": maximum}
+        assert child.limits is None and len(mock_model.requests) == 3
+
+    mock_model.call("consult", {}, call_id="consult_checkpoint")
+    mock_model.reply("child checkpoint")
+    mock_model.reply("parent checkpoint")
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("tool_kind", ["native", "classic"])
+def test_bounded_worker_checkpoint_rebinds_plain_function_tools(mock_model, tool_kind):
+    from openai_agents.classic import FunctionTool as ClassicTool
+    from openai_agents.codex import RunLimits
+
+    invoked = []
+
+    async def lookup(arguments):
+        invoked.append(arguments)
+        agent.limits = RunLimits(max_steps=None)
+        return "green"
+
+    native = _agent(lookup)
+    agent = replace(native, limits=RunLimits(max_steps=2))
+    if tool_kind == "classic":
+
+        async def classic(_context, arguments):
+            return await lookup(json.loads(arguments))
+
+        agent = replace(
+            agent,
+            tools=[
+                ClassicTool(
+                    name="lookup",
+                    description="Look up a key.",
+                    params_json_schema=native.tools[0].parameters,
+                    on_invoke_tool=classic,
+                )
+            ],
+        )
+        native = replace(
+            native, tools=[replace(native.tools[0], parameters=agent.tools[0].params_json_schema)]
+        )
+
+    async def run():
+        with use_model_steps(run_model_step):
+            result = await agent.run("Look up a key and save the checkpoint.")
+        saved = ConversationState.from_json(result.state.to_json())
+        assert saved["sdk_settings"]["agent"]["limits"] == {"max_steps": 2}
+        with pytest.raises(RunError) as missing:
+            async with replace(agent, limits=RunLimits(max_steps=2), tools=[]).session(
+                state=saved, environment=None
+            ):
+                pytest.fail("Restoring a worker must require its function handler")
+        assert missing.value.code == "session_bindings_required"
+        assert "lookup" in str(missing.value)
+        async with replace(native, limits=RunLimits(max_steps=2)).session(
+            state=saved, environment=None
+        ) as resumed:
+            assert resumed.snapshot()["sdk_settings"]["agent"]["limits"] == {"max_steps": 2}
+        assert agent.limits == RunLimits(max_steps=None)
+        assert invoked == [{"key": "kiwi"}] and len(mock_model.requests) == 2
+
+    mock_model.respond(_call("kiwi"))
+    mock_model.reply("function checkpoint")
+    asyncio.run(run())
+
+
 def _agent(handler):
     return Agent(
         model="test",

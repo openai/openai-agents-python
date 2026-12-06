@@ -353,7 +353,10 @@ fn resumable_turn(items: &[RolloutItem]) -> Option<&str> {
                 if event.error.as_ref().is_none_or(|err| {
                     matches!(
                         err.codex_error_info,
-                        Some(codex_protocol::protocol::CodexErrorInfo::CyberPolicy)
+                        Some(
+                            codex_protocol::protocol::CodexErrorInfo::CyberPolicy
+                                | codex_protocol::protocol::CodexErrorInfo::SessionBudgetExceeded
+                        )
                     )
                 }) =>
             {

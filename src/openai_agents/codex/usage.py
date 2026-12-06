@@ -22,12 +22,22 @@ class ResponseUsage:
 @dataclass(frozen=True, kw_only=True)
 class Usage:
     responses: list[ResponseUsage]
-    """One entry per completed model response in this turn, in arrival order."""
+    """Actor/child response receipts in arrival order; excludes private Guardian reviews."""
 
     thread: TokenUsage | None = None
     """All reported tokens in the conversation through the completed turn."""
 
     model_context_window: int | None = None
+
+    steps: int | None = None
+    """Admitted actor/child decision and compaction requests, or None when uncapped.
+
+    A child reports the cumulative count for the shared run. Its response
+    receipts cover only its own requests. A failed or cancelled request
+    can consume a step without producing a response receipt.
+
+    Private Guardian review requests are excluded.
+    """
 
     @property
     def turn(self) -> TokenUsage | None:

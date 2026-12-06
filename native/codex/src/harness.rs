@@ -1,3 +1,4 @@
+pub(crate) mod limits;
 mod mcp_results;
 pub(crate) mod step;
 
@@ -61,6 +62,7 @@ use crate::{Input, Output, state::ConversationState};
 #[derive(Deserialize)]
 struct OpenParams {
     model: String,
+    limits: Option<limits::Options>,
     provider: Option<ModelProvider>,
     base_instructions: Option<String>,
     instructions: Option<String>,
@@ -263,6 +265,7 @@ impl ModelResponseInterceptor for Attempt {
 }
 
 pub struct Session {
+    limits: Option<Arc<limits::Limits>>,
     refusals: Arc<RefusalIds>,
     thread: Arc<CodexThread>,
     pub thread_id: ThreadId,
@@ -307,6 +310,13 @@ async fn open_inner(
     stopped: &mut tokio::sync::oneshot::Receiver<()>,
     step: Option<step::Options<'_>>,
 ) -> Result<Session> {
+    let limited_transport = params.limits.is_some();
+    // Model-step workers hold a Python permit; only ordinary runs bind a native budget.
+    let limits = params
+        .limits
+        .as_ref()
+        .filter(|_| step.is_none())
+        .map(|options| Arc::new(limits::Limits::new(options)));
     if params.model.trim().is_empty() {
         return Err(RunFailure::new("invalid_input", "model is required").into());
     }
@@ -406,6 +416,23 @@ async fn open_inner(
         None => InitialHistory::New,
     };
 
+    if limited_transport {
+        // HTTP and WebSocket recovery below admission cannot reserve another
+        // step. Keep stock stream retries, which re-enter budget_exhausted.
+        config.model_provider.request_max_retries = Some(0);
+        config.model_provider.supports_websockets = false;
+        config
+            .features
+            .set_enabled(Feature::UnboundedConnectionRetries, false)?;
+        // Keep compaction inside its owning run; its requests share this budget.
+        config
+            .features
+            .set_enabled(Feature::AsyncCompaction, false)?;
+        config.model_providers.insert(
+            config.model_provider_id.clone(),
+            config.model_provider.clone(),
+        );
+    }
     config.model_reasoning_effort = params.reasoning_effort;
     config.model_reasoning_summary = params.reasoning_summary;
     config.experimental_request_user_input_enabled = false;
@@ -546,6 +573,7 @@ async fn open_inner(
         refusals.clone(),
         params.mcp_result_tools,
         step.as_ref(),
+        limits.clone(),
     )
     .await?;
     // Set the prompt on open so a resumed session gets this agent's instructions.
@@ -641,6 +669,7 @@ async fn open_inner(
         .context("start Codex thread")?;
     let _ = refusals.root.set(session.thread_id.to_string());
     Ok(Session {
+        limits,
         refusals,
         thread: session.thread,
         thread_id: session.thread_id,
@@ -694,6 +723,7 @@ async fn thread_manager(
     refusals: Arc<RefusalIds>,
     mcp_result_tools: HashSet<String>,
     step: Option<&step::Options<'_>>,
+    limits: Option<Arc<limits::Limits>>,
 ) -> Result<Arc<ThreadManager>> {
     let key = match provider {
         Some(provider) => provider.api_key,
@@ -716,6 +746,11 @@ async fn thread_manager(
 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     extensions.model_request_contributor(refusals);
+    if let Some(limits) = limits {
+        // Count actor/child decisions and their compaction. Stock Guardian uses
+        // isolated reviewer extensions; its control-plane requests are separate.
+        extensions.model_request_contributor(limits);
+    }
     extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
     if let Some(step) = step {
         extensions.model_request_contributor(Arc::new(step::OneGeneration::default()));
@@ -782,7 +817,11 @@ pub async fn run_turn(
     params: Value,
     input: &mut Input,
     output: &Output,
+    budget: Option<limits::Budget>,
 ) -> Result<Value> {
+    if let Some(limits) = &session.limits {
+        limits.bind(budget)?;
+    }
     let thread = &session.thread;
     let mut created = session.manager.subscribe_thread_created();
     let mut children = Children::new(&session.manager, session.thread_id).await?;
@@ -846,6 +885,19 @@ pub async fn run_turn(
             }
         };
         let root = id == session.thread_id;
+        if !root
+            && session.limits.is_some()
+            && let EventMsg::RawResponseCompleted(ref receipt) = msg
+        {
+            crate::send(
+                output,
+                json!({"method": "response/completed", "params": {
+                    "response_id": receipt.response_id, "token_usage": receipt.token_usage
+                }}),
+            )
+            .await?;
+            continue;
+        }
         if callbacks
             .handle(&msg, id, &source, root.then_some(&events), stopping)
             .await?
@@ -867,7 +919,16 @@ pub async fn run_turn(
                     "unexpected completed turn"
                 );
                 completed = Some(if let Some(error) = event.error {
-                    refusal(session, error)?
+                    if session.limits.as_ref().is_some_and(|limit| limit.denied())
+                        && matches!(
+                            error.codex_error_info,
+                            Some(CodexErrorInfo::SessionBudgetExceeded)
+                        )
+                    {
+                        json!({"failure": {"code": "step_limit_exceeded", "message": "Model step limit exceeded"}})
+                    } else {
+                        refusal(session, error)?
+                    }
                 } else if let Some(error) = policy_error.take() {
                     return Err(RunFailure::from(error).into());
                 } else {
@@ -876,6 +937,14 @@ pub async fn run_turn(
                 children.refresh(stopping).await?;
             }
             EventMsg::Error(error) if root => {
+                if session.limits.as_ref().is_some_and(|limit| limit.denied())
+                    && matches!(
+                        error.codex_error_info,
+                        Some(CodexErrorInfo::SessionBudgetExceeded)
+                    )
+                {
+                    continue;
+                }
                 if !matches!(error.codex_error_info, Some(CodexErrorInfo::CyberPolicy)) {
                     return Err(RunFailure::from(error).into());
                 }
@@ -901,12 +970,13 @@ pub async fn run_turn(
             msg => events.publish(msg, &id.to_string(), root).await?,
         }
     }
-    finish_turn(
-        session,
-        turn_id,
-        completed.context("missing terminal event")?,
-    )
-    .await
+    let mut outcome = completed.context("missing terminal event")?;
+    if session.limits.as_ref().is_some_and(|limit| limit.denied())
+        && outcome.get("final_output").is_some()
+    {
+        outcome = json!({"failure": {"code": "step_limit_exceeded", "message": "Model step limit exceeded"}});
+    }
+    finish_turn(session, turn_id, outcome).await
 }
 
 fn refusal(session: &Session, error: codex_protocol::protocol::ErrorEvent) -> Result<Value> {

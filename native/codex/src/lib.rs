@@ -45,6 +45,7 @@ fn check_runtime() -> PyResult<()> {
 
 #[pyclass(module = "openai_agents.codex._native")]
 struct Engine {
+    budget: Arc<std::sync::Mutex<Option<harness::limits::Budget>>>,
     input: mpsc::UnboundedSender<String>,
     output: Arc<Mutex<mpsc::Receiver<String>>>,
     stop: Option<oneshot::Sender<()>>,
@@ -64,13 +65,26 @@ impl Engine {
         let (input, requests) = mpsc::unbounded_channel();
         let (replies, output) = mpsc::channel(16);
         let (stop, stopped) = oneshot::channel();
-        let worker = py_async::get_runtime().spawn(serve(paths, requests, replies, stopped));
+        let budget = Arc::new(std::sync::Mutex::new(None));
+        let worker =
+            py_async::get_runtime().spawn(serve(paths, requests, replies, stopped, budget.clone()));
         Ok(Self {
+            budget,
             input,
             output: Arc::new(Mutex::new(output)),
             stop: Some(stop),
             worker: Some(worker),
         })
+    }
+
+    fn bind_budget(&self, budget: Bound<'_, PyAny>) -> PyResult<()> {
+        check_runtime()?;
+        *self
+            .budget
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("budget lock failed"))? =
+            Some(harness::limits::Budget::from_python(budget)?);
+        Ok(())
     }
 
     fn send(&self, message: String) -> PyResult<()> {
@@ -151,6 +165,7 @@ async fn serve(
     mut input: Input,
     output: Output,
     mut stopped: oneshot::Receiver<()>,
+    budget: Arc<std::sync::Mutex<Option<harness::limits::Budget>>>,
 ) -> Result<()> {
     let mut session = None;
     let result = async {
@@ -177,10 +192,11 @@ async fn serve(
                 ("model_step", None) => harness::step::run(params, &paths, &mut stopped, &output).await,
                 ("prepare", Some(opened)) => opened.prepare().await,
                 ("run", Some(opened)) => {
+                    let budget = budget.lock().map_err(|_| anyhow::anyhow!("budget lock failed"))?.take();
                     // A full event queue must never prevent shutdown.
                     let result = tokio::select! {
                         _ = &mut stopped => break,
-                        result = harness::run_turn(opened, &request.id, params, &mut input, &output) => result,
+                        result = harness::run_turn(opened, &request.id, params, &mut input, &output, budget) => result,
                     };
                     if result.is_err() {
                         session.take().unwrap().close().await?;

@@ -12,13 +12,27 @@ class EngineError(RuntimeError):
 class RunError(EngineError):
     """A failed run with the items and usage observed before the failure.
 
-    For a settled ``cyber_policy`` failure, pass ``state`` to a new turn or continue
-    the open session. Usage covers completed responses. The failing response ID
-    is in ``details["response_id"]`` when available, otherwise it is ``None``.
+    For a settled ``cyber_policy`` or ``step_limit_exceeded`` failure, pass ``state``
+    to a new user turn or continue the open session with new input. This starts a
+    new run with a fresh allowance. A step-limit error has code
+    ``step_limit_exceeded`` and ``retryable=False``. The application decides
+    whether to start another user turn. Usage covers completed responses.
+    ``details["response_id"]`` holds the failing response ID when available
+    and ``None`` otherwise.
     ``usage.turn`` is unknown if any completed response omitted counts; inspect
     ``usage.responses`` for the available counts. ``usage.thread`` includes earlier
     turns and must not be added to the current turn's counts. Usage from the failing
     response itself is unavailable.
+
+    At the experimental model-step worker boundary, a limit stop instead keeps
+    the next opaque worker request and completed tool outputs in
+    ``details["model_step"]``. The host can replay its recorded activities with
+    an explicitly raised or uncapped allowance; ``state`` is not a fabricated
+    completed native checkpoint.
+
+    If a nested worker stops, the parent keeps its completed outputs and turn ID.
+    The cause retains the child's pending request. A function tool with a policy
+    exposes only the stop status and omits the child's data and exception chain.
     """
 
     def __init__(self, message: str, *, code: str, details: dict[str, Any] | None = None) -> None:
@@ -29,7 +43,7 @@ class RunError(EngineError):
         self.new_items: list[RunItem] = []
         self.usage = Usage(responses=[])
         self.state: ConversationState | None = None
-        """Snapshot for a settled interruption or supported terminal refusal, when available."""
+        """Snapshot for a settled interruption, refusal, or step limit, when available."""
 
     @property
     def http_status_code(self) -> int | None:
@@ -50,7 +64,7 @@ class RunError(EngineError):
 
 
 def _is_resumable_refusal(error: RunError) -> bool:
-    return error.code == "cyber_policy" and error.state is not None
+    return error.code in {"cyber_policy", "step_limit_exceeded"} and error.state is not None
 
 
 class ToolError(RunError):
@@ -63,6 +77,8 @@ class ToolError(RunError):
 
 
 def _retryable(code: str, status: int | None) -> bool | None:
+    if code == "step_limit_exceeded":
+        return False
     code_advice = None
     if code in {"rate_limit_exceeded", "server_overloaded", "internal_server_error"}:
         code_advice = True

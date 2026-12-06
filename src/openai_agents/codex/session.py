@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, aclosing, nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from os import PathLike
 from types import EllipsisType
 from typing import TYPE_CHECKING
@@ -15,6 +16,7 @@ from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnCo
 from openai_agents.codex.environment import Environment, _resolve_environment
 from openai_agents.codex.errors import EngineError, RunError, _is_resumable_refusal
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
+from openai_agents.codex.limits import RunLimits, _active_budget
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -111,10 +113,12 @@ class Session:
         )
 
     def _bind(self) -> Agent:
-        if self._resuming and self._state is not None and "sdk_settings" in self._state:
+        settings = None
+        if self._state is not None and "sdk_settings" in self._state:
             from openai_agents.codex._settings import SessionSettings
 
             settings = SessionSettings.read(self._state["sdk_settings"])
+        if self._resuming and settings is not None:
             if self._environment is ...:
                 settings.require_no_executor()
                 self._environment = None
@@ -148,6 +152,9 @@ class Session:
                     elif self._storage is not None and record.state is not None:
                         raise EngineError(f"Session {self.id!r} already exists")
                     agent = self._bind()
+                    limits = RunLimits._resolve(agent.limits)
+                    if agent.limits is None and _active_budget.get() is not None:
+                        agent = replace(agent, limits=limits)
                     callbacks, self._state = await self._engine._open_session(
                         agent,
                         self._environment,
@@ -167,7 +174,11 @@ class Session:
                     if self._state is not None:
                         new_record = self._storage is not None and not self._resuming
                         settings = self._engine._settings
-                        if new_record or (settings is not None and settings["version"] in (2, 3)):
+                        if new_record or (
+                            settings is not None and settings["version"] in (2, 3, 4)
+                        ):
+                            # The engine's effective settings own all protected bindings,
+                            # including limits on a materialized worker checkpoint.
                             self._engine._save_settings(self._state)
                         record.state = self._state
                 # A store may replace the checkpoint at commit, just as it can after a turn.

@@ -14,6 +14,7 @@ from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook
+from openai_agents.codex.limits import RunLimits
 from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -80,6 +81,13 @@ class Agent:
     Codex supplies separate permission and skill messages in either mode.
     """
 
+    limits: RunLimits | None = None
+    """Default to ten model steps. Use RunLimits(max_steps=None) for an uncapped run."""
+
+    def __post_init__(self) -> None:
+        if self.limits is not None and not isinstance(self.limits, RunLimits):
+            raise TypeError("limits requires RunLimits")
+
     def as_tool(
         self,
         tool_name: str,
@@ -106,7 +114,8 @@ class Agent:
 
         Errors and cancellation follow the function-tool and agent run lifecycle.
 
-        The application owns durable nested resume, execution limits, and completion verification.
+        Run limits are inherited from the caller. The application owns durable nested resume
+        and completion verification.
 
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.

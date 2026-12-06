@@ -34,6 +34,7 @@ from openai_agents.codex.events import (
 )
 from openai_agents.codex.hooks import _hook_config
 from openai_agents.codex.items import RunItem
+from openai_agents.codex.limits import RunLimits, _active_budget, _Binding, _StepCounter
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
 
 
 class _NativeEngine(Protocol):
+    def bind_budget(self, budget: object) -> None: ...
     def send(self, message: str) -> None: ...
     def receive(self) -> Awaitable[str]: ...
     def close(self) -> Awaitable[None]: ...
@@ -88,6 +90,8 @@ class _TurnControl:
     """Dispatch callbacks while continuing to read requests and cancellations."""
 
     def __init__(self) -> None:
+        self.budget: _Binding | None = None
+        self.owns_budget = False
         self.stopping = False
         self._engine: _NativeEngine | None = None
         self._request_id: int | None = None
@@ -126,6 +130,8 @@ class _TurnControl:
             self.cancel(key)
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self.owns_budget and self.budget is not None:
+            await self.budget.finish()
         # A failed turn can close the native session before Python finishes forwarding its error.
         self._engine = None
 
@@ -142,11 +148,13 @@ class _TurnControl:
     async def _respond(self, key: str, callbacks: _Callbacks, request: ApprovalRequest) -> None:
         # Even with an eager task factory, dispatch must register the task before it runs.
         await asyncio.sleep(0)
+        if self.budget is not None:
+            _active_budget.set(self.budget)
         assert self._engine is not None
         output: bool | dict[str, Any]
         try:
             if request.kind == "function_tool":
-                # Keep function invocations ordered within each Codex thread.
+                # Serialize handlers per thread; callback arrival may differ from model order.
                 async with self._tool_locks.setdefault(request.thread_id, asyncio.Lock()):
                     output = await self._invoke(key, callbacks, request)
             else:
@@ -246,15 +254,21 @@ class _TurnControl:
         check()
         output = None
         cancelled = False
+        limited = False
         try:
             output = await _call_function(tool, arguments, request.call_id, check=check)
         except asyncio.CancelledError:
             cancelled = True
+        except RunError as error:
+            limited = error.code == "step_limit_exceeded"
         except Exception:
             pass
         if cancelled:
             # Preserve cancellation without leaking a handler's message or exception chain.
             raise asyncio.CancelledError
+        if limited:
+            # Preserve the run-level stop, but not a protected child's payload or chain.
+            raise RunError("Model step limit exceeded", code="step_limit_exceeded")
         if output is None:
             # Handler failures can include data that an output policy would have
             # removed. Raise outside the handler's exception context.
@@ -288,6 +302,7 @@ class Engine:
         self.codex_version: str | None = None
         self._native: _NativeEngine | None = None
         self._request_id = 0
+        self._limits: RunLimits | None = None
         self._busy = False
 
     async def __aenter__(self) -> Engine:
@@ -406,7 +421,16 @@ class Engine:
         # Keep omission distinct from explicit None until resume checks have run.
         if environment is ...:
             environment = None
+        parent = _active_budget.get()
+        limits = RunLimits._resolve(agent.limits)
+        # The default belongs to the running turn. Only a configured or inherited
+        # limit changes the saved session's binding requirements.
+        if parent is not None and agent.limits is None:
+            agent = replace(agent, limits=limits)
+        self._limits = limits
         params, functions = _prepare_session(agent, environment, state)
+        if limits.max_steps is not None:
+            params["limits"] = {"max_steps": limits.max_steps}
         if provider is not None:
             from openai_agents.codex.agent import _AgentToolHandler
 
@@ -418,32 +442,49 @@ class Engine:
                     functions[name] = replace(tool, handler=bound._handler_for_call(None))
         self._settings = None
         if state is not None:
-            if "_step_context" in state:
-                from openai_agents.experimental._step_context import expand_context
-
-                state = ConversationState(await expand_context(self, params))
-                params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected = saved_version in (2, 3)
-            if protected or state.get("version") in (2, 3):
+            settings = None
+            if "sdk_settings" in state:
                 from openai_agents.codex._settings import SessionSettings
 
-                if not protected or state.get("version") != saved_version:
-                    raise RunError("Invalid policy snapshot", code="invalid_state")
                 settings = SessionSettings.read(saved)
+            protected = saved_version in (2, 3, 4)
+            if protected or state.get("version") in (2, 3, 4):
+                if settings is None or not protected or state.get("version") != saved_version:
+                    raise RunError("Invalid policy snapshot", code="invalid_state")
                 if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
-                if settings.version == 3 and provider is None:
+                if (settings.version == 3 or settings.needs_provider) and provider is None:
                     raise RunError(
                         "Supply provider= to resume this session", code="session_bindings_required"
                     )
                 settings.bind(agent)
+                if settings.version == 4 and agent.limits is None:
+                    # A matching default must not erase a previously explicit ceiling.
+                    agent = replace(agent, limits=settings.agent.limits)
+            if "_step_context" in state:
+                from openai_agents.experimental._step_context import expand_context
+
+                if protected:
+                    if saved_version != 4:
+                        raise RunError("Invalid deferred policy snapshot", code="invalid_state")
+                    # Only validated bindings may unwrap the host's tagged worker checkpoint.
+                    params["state"] = {**state, "version": 0}
+                    del params["state"]["sdk_settings"]
+                state = ConversationState(await expand_context(self, params))
+                if protected:
+                    state["sdk_settings"] = saved
+                    state["version"] = saved_version
+            if protected:
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
                 params["state"] = {**state, "version": 1}
+            else:
+                params["state"] = state
         if (
-            save_settings
+            agent.limits is not None
+            or save_settings
             or provider is not None
             or (state is not None and "sdk_settings" in state)
             or any(
@@ -467,7 +508,7 @@ class Engine:
     def _save_settings(self, state: dict[str, Any]) -> None:
         if self._settings is not None:
             state["sdk_settings"] = deepcopy(self._settings)
-            if self._settings["version"] in (2, 3):
+            if self._settings["version"] in (2, 3, 4):
                 # Older explicit-state readers skip sdk_settings. Their native
                 # version gate must reject snapshots that require live bindings.
                 state["version"] = self._settings["version"]
@@ -509,10 +550,29 @@ class Engine:
         turn_id = None
         usage = Usage(responses=responses)
         finished = False
+        parent = _active_budget.get()
+        tracked_task = None
         try:
-            native = self._start_request("run", {"text": text})
             if control is None:
                 control = _TurnControl()
+            if parent is not None and parent.limits != self._limits:
+                raise RunError("Session cannot enforce the parent limits", code="invalid_input")
+            if self._limits is not None:
+                if self._native is None:
+                    raise EngineError("Engine is closed")
+                maximum = self._limits.max_steps
+                control.budget = parent or _Binding(
+                    self._limits, _StepCounter(maximum) if maximum is not None else None
+                )
+                control.owns_budget = parent is None
+                if control.budget.budget is not None:
+                    task = asyncio.current_task()
+                    assert task is not None
+                    if task not in control.budget.tasks:
+                        tracked_task = task
+                        control.budget.tasks.add(task)
+                    self._native.bind_budget(control.budget.budget)
+            native = self._start_request("run", {"text": text})
             control.bind(native, self._request_id)
             while True:
                 if self._native is not native:
@@ -533,10 +593,34 @@ class Engine:
                     items.append(event.item)
                 elif isinstance(event, ResponseCompleted):
                     responses.append(event.response)
+                    if control.budget is not None:
+                        control.budget.responses.append(event.response)
                 yield event
 
             if control.failure is not None:
-                raise control.failure
+                if (
+                    not isinstance(control.failure, RunError)
+                    or control.failure.code != "step_limit_exceeded"
+                ):
+                    raise control.failure
+                # The interrupted parent and the failed specialist each retain
+                # their own checkpoint. Preserve the child error as the cause.
+                data = self._result(reply)
+                state = ConversationState(data["state"])
+                self._save_settings(state)
+                if self._session_id != state.thread_id:
+                    state["session_id"] = self._session_id
+                if turn_id is None or data["turn_id"] != turn_id:
+                    raise EngineError("Unexpected interrupted parent turn")
+                counts = data["thread_usage"]
+                usage = Usage(
+                    responses=responses,
+                    thread=TokenUsage(**counts) if counts is not None else None,
+                    model_context_window=data["model_context_window"],
+                )
+                failure = RunError("Model step limit exceeded", code="step_limit_exceeded")
+                failure.state = state
+                raise failure from control.failure
             data = self._result(reply)
             self._save_settings(data["state"])
             if self._session_id != data["state"]["thread_id"]:
@@ -549,33 +633,65 @@ class Engine:
                 raise _Interrupted(ConversationState(data["state"]))
             if turn_id is None or data["turn_id"] != turn_id:
                 raise EngineError("Unexpected completed turn")
+            # Retire the root's allowance and settle children before taking usage.
+            await control.finish()
             counts = data["thread_usage"]
             usage = Usage(
-                responses=responses,
+                responses=control.budget.responses
+                if control.budget is not None and parent is None
+                else responses,
                 thread=TokenUsage(**counts) if counts is not None else None,
                 model_context_window=data["model_context_window"],
+                steps=control.budget.budget.steps
+                if control.budget is not None and control.budget.budget is not None
+                else None,
             )
             result = _turn_result(data, items, usage, ConversationState(data["state"]))
             finished = True
         except RunError as failure:
-            finished = control is None or control.failure is None
+            finished = (
+                control is None
+                or control.failure is None
+                or (failure.code == "step_limit_exceeded" and failure.state is not None)
+            )
+            if control is not None:
+                await control.finish()
             failure.turn_id = turn_id
             failure.new_items = items
+            if control is not None and control.budget is not None:
+                usage = replace(
+                    usage,
+                    responses=control.budget.responses if parent is None else responses,
+                    steps=control.budget.budget.steps
+                    if control.budget.budget is not None
+                    else None,
+                )
             failure.usage = usage
             raise
         except (KeyError, TypeError, ValueError, OSError) as error:
             raise EngineError(f"Engine exchange failed: {error}") from error
         finally:
-            if control is not None:
-                await control.finish()
-            if not finished:
-                await self._close()
+            try:
+                if control is not None:
+                    await control.finish()
+                if not finished:
+                    await self._close()
+            finally:
+                if tracked_task is not None and control is not None and control.budget is not None:
+                    control.budget.tasks.discard(tracked_task)
         yield result
 
 
 def _turn_result(
     data: dict[str, Any], items: list[RunItem], usage: Usage, state: ConversationState
 ) -> RunResult:
+    if "failure" in data:
+        failure = data["failure"]
+        if failure["code"] != "step_limit_exceeded":
+            raise EngineError("Unexpected settled failure")
+        error = RunError(failure["message"], code=failure["code"])
+        error.state = state
+        raise error
     if "refusal" in data:
         refusal = data["refusal"]
         if refusal["code"] != "cyber_policy":
@@ -719,6 +835,13 @@ async def _call_function(
             ],
         }
     except Exception as error:
+        if (
+            isinstance(error, RunError)
+            and error.code == "step_limit_exceeded"
+            and (error.state is not None or "model_step" in error.details)
+            and _active_budget.get() is not None
+        ):
+            raise
         raise ToolError(
             f"Function tool {tool.name!r} failed: {error}", tool_name=tool.name, call_id=call_id
         ) from error

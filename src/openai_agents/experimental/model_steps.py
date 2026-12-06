@@ -44,18 +44,22 @@ import asyncio
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
+from dataclasses import replace
 from functools import partial
+from threading import Lock
 from typing import Any
 
 from openai_agents.codex.agent import Agent, Reasoning, _model_steps
 from openai_agents.codex.engine import Engine, _prepare_session, _receive, _turn_result
 from openai_agents.codex.errors import RunError
 from openai_agents.codex.events import ItemCompleted, ResponseCompleted, _parse_event
+from openai_agents.codex.limits import RunLimits, _active_budget, _Binding, _StepCounter
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.tool import FunctionTool
-from openai_agents.codex.usage import TokenUsage, Usage
+from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
 
 from ._step_context import defer_context
 
@@ -63,6 +67,32 @@ __all__ = ["run_model_step", "use_model_steps"]
 
 _Payload = dict[str, Any]
 _Execute = Callable[[_Payload], Awaitable[_Payload]]
+
+
+class _WorkerPermit:
+    def __init__(self, request: _Payload) -> None:
+        self.request = json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        self._used = False
+        self._lock = Lock()
+
+    def close(self) -> None:
+        with self._lock:
+            self._used = True
+
+    def claim(self, request: _Payload) -> bool:
+        with self._lock:
+            if self._used:
+                return False
+            encoded = json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            if encoded != self.request:
+                raise RunError(
+                    "Model step inputs do not match the admitted request", code="unsupported_step"
+                )
+            self._used = True
+            return True
+
+
+_worker_permit: ContextVar[_WorkerPermit | None] = ContextVar("codex_worker_permit", default=None)
 
 
 @contextmanager
@@ -75,6 +105,15 @@ def use_model_steps(
     result unchanged. A result can refer to tool outputs in its request.
     The deprecated Codex Runner.run delegates to Agent.run. Streaming and session
     methods bypass this scope. Child tasks inherit it. Await them before exiting.
+
+    Agent runs default to ten admitted execute calls, including replayed calls.
+    RunLimits(max_steps=None) keeps older uncapped histories available without
+    changing request JSON, model/tool IDs, or activity order. Nested Agent loops
+    share the caller's allowance. On exhaustion, RunError.details["model_step"]
+    retains the next existing worker request and completed tool outputs. The host
+    can replay recorded activities with an explicitly raised/uncapped allowance;
+    no completed native ConversationState is fabricated at this worker boundary.
+    Host-managed activity retries remain outside the app-visible execute count.
 
     Use fresh text turns without an executor, policies or subagents. Calls in one model response
     run concurrently. Their results return in model order before the next step.
@@ -111,9 +150,23 @@ async def run_model_step(request: dict[str, Any]) -> dict[str, Any]:
     No tool callback executes in this operation. Retries may repeat inference.
     A RunError with code "unsupported_step" indicates an unsupported response.
     Do not retry that failure or a ValueError from an invalid request.
+    This worker API has no cumulative run budget. Within a bounded run it is
+    allowed once for the matching, admitted execute request (a JSON copy is OK).
+    Tool callbacks cannot use it to start or resume uncounted inference. Remote
+    workers and their retries remain the activity host's explicit boundary.
     """
+    binding = _active_budget.get()
+    bounded = binding is not None and binding.budget is not None
+    if bounded:
+        permit = _worker_permit.get()
+        if permit is None or not permit.claim(request):
+            raise RunError("Model step has no admitted execute call", code="unsupported_step")
     try:
         params = _params(request["settings"])
+        if bounded:
+            assert binding is not None
+            # The claimed permit owns admission; this private setting guards transport retries.
+            params["limits"] = {"max_steps": binding.limits.max_steps}
         step = request["input"]
         if step["kind"] not in ("start", "resume"):
             raise ValueError("Expected a model generation")
@@ -129,42 +182,43 @@ async def run_model_step(request: dict[str, Any]) -> dict[str, Any]:
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("Invalid model step request") from exc
     events: list[_Payload] = []
-    async with Engine() as engine:
-        native = engine._start_request("model_step", data)
-        while True:
-            reply = await _receive(native)
-            if "method" not in reply:
-                result: _Payload = engine._result(reply)
-                # Record this decision with the generation. Replaying older results
-                # must never skip a callback that scheduled a recorded activity.
-                if any(
-                    key not in call["arguments"]
-                    for call in result.get("calls", ())
-                    for key in required.get(call["name"], ())
-                ):
-                    result["missing_arguments"] = True
-                if history is not None and "state" in result:
-                    _split_state(result, history)
-                if "state" in result:
-                    try:
-                        if required:
-                            # Only the sampling worker uses extension tools. Restoring
-                            # this state uses the caller's regular Codex functions.
-                            result["state"]["items"][0]["payload"]["dynamic_tools"] = [
-                                {k: v for k, v in tool.items() if k != "strict"}
-                                for tool in params["dynamic_tools"]
-                            ]
-                        defer_context(result["state"])
-                    except (KeyError, TypeError, ValueError, IndexError) as exc:
-                        # Retrying a completed generation cannot fix the context format.
-                        raise RunError(
-                            "Unsupported native context", code="unsupported_step"
-                        ) from exc
-                _share_records(result, events)
-                result["events"] = events
-                _pack_records(result, step.get("outputs", []))
-                return result
-            events.append(reply)
+    with binding.track() if bounded and binding is not None else nullcontext():
+        async with Engine() as engine:
+            native = engine._start_request("model_step", data)
+            while True:
+                reply = await _receive(native)
+                if "method" not in reply:
+                    result: _Payload = engine._result(reply)
+                    # Record this decision with the generation. Replaying older results
+                    # must never skip a callback that scheduled a recorded activity.
+                    if any(
+                        key not in call["arguments"]
+                        for call in result.get("calls", ())
+                        for key in required.get(call["name"], ())
+                    ):
+                        result["missing_arguments"] = True
+                    if history is not None and "state" in result:
+                        _split_state(result, history)
+                    if "state" in result:
+                        try:
+                            if required:
+                                # Only the sampling worker uses extension tools. Restoring
+                                # this state uses the caller's regular Codex functions.
+                                result["state"]["items"][0]["payload"]["dynamic_tools"] = [
+                                    {k: v for k, v in tool.items() if k != "strict"}
+                                    for tool in params["dynamic_tools"]
+                                ]
+                            defer_context(result["state"])
+                        except (KeyError, TypeError, ValueError, IndexError) as exc:
+                            # Retrying a completed generation cannot fix the context format.
+                            raise RunError(
+                                "Unsupported native context", code="unsupported_step"
+                            ) from exc
+                    _share_records(result, events)
+                    result["events"] = events
+                    _pack_records(result, step.get("outputs", []))
+                    return result
+                events.append(reply)
 
 
 # Only response items, their ordering and the output limit affect the next
@@ -573,7 +627,12 @@ def _params(settings: _Payload) -> _Payload:
     return params
 
 
-async def _invoke_batch(calls: list[_Payload], invokers: dict[str, _Invoke]) -> list[_Payload]:
+async def _invoke_batch(
+    calls: list[_Payload],
+    invokers: dict[str, _Invoke],
+    outputs: list[_Payload],
+    stops: list[tuple[str, RunError]],
+) -> None:
     # Check the whole batch before starting any workflow callbacks.
     if not calls or any(call["name"] not in invokers for call in calls):
         raise RunError("Unexpected workflow tool", code="invalid_step")
@@ -588,19 +647,104 @@ async def _invoke_batch(calls: list[_Payload], invokers: dict[str, _Invoke]) -> 
         return {"call_id": call["call_id"], "output": output}
 
     if len(calls) == 1:
-        return [await invoke(calls[0])]
+        outputs.append(await invoke(calls[0]))
+        return
     tasks = [asyncio.create_task(invoke(call)) for call in calls]
     try:
         # gather preserves model order even when activities finish in reverse.
-        return list(await asyncio.gather(*tasks))
+        outputs.extend(await asyncio.gather(*tasks))
     except (Exception, asyncio.CancelledError):
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        settled = await asyncio.gather(*tasks, return_exceptions=True)
+        outputs.extend(result for result in settled if isinstance(result, dict))
+        stops.extend(
+            (call["call_id"], result)
+            for call, result in zip(calls, settled, strict=True)
+            if isinstance(result, RunError) and result.code == "step_limit_exceeded"
+        )
         raise
 
 
 async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
+    parent = _active_budget.get()
+    limits = RunLimits._resolve(agent.limits)
+    # Keep this run's resolved configuration independent of later Agent reconfiguration.
+    agent = replace(
+        agent, limits=limits if parent is not None or agent.limits is not None else None
+    )
+    maximum = limits.max_steps
+    binding = parent or _Binding(limits, _StepCounter(maximum) if maximum is not None else None)
+    token = _active_budget.set(binding)
+    with binding.track() if binding.budget is not None else nullcontext():
+        try:
+            try:
+                result = await _run_bound(execute, agent, prompt, binding, parent is None)
+            finally:
+                if parent is None and binding.budget is not None:
+                    await binding.finish()
+            result.usage = replace(
+                result.usage,
+                responses=list(binding.responses)
+                if parent is None
+                else list(result.usage.responses),
+                steps=binding.budget.steps if binding.budget is not None else None,
+            )
+            return result
+        except RunError as error:
+            error.usage = replace(
+                error.usage,
+                responses=list(binding.responses) if parent is None else error.usage.responses,
+                steps=binding.budget.steps if binding.budget is not None else None,
+            )
+            raise
+        finally:
+            _active_budget.reset(token)
+
+
+async def _run_bound(
+    execute: _Execute, agent: Agent, prompt: str, binding: _Binding, root: bool
+) -> RunResult:
+    events: list[_Payload] = []
+    local_responses: list[ResponseUsage] = []
+
+    def limit_error(request: _Payload) -> RunError:
+        error = RunError(
+            "Model step limit exceeded",
+            code="step_limit_exceeded",
+            details={"model_step": deepcopy(request)},
+        )
+        for raw in events:
+            event = _parse_event(raw["method"], raw["params"])
+            if isinstance(event, ItemCompleted):
+                error.new_items.append(event.item)
+        error.turn_id = request["input"].get("turn_id")
+        error.usage = Usage(
+            responses=list(binding.responses) if root else list(local_responses),
+            steps=binding.budget.steps if binding.budget is not None else None,
+        )
+        return error
+
+    async def dispatch(request: _Payload) -> _Payload:
+        if binding.budget is not None and not binding.budget.reserve():
+            raise limit_error(request)
+        authorization = _WorkerPermit(request)
+        permit = _worker_permit.set(authorization)
+        try:
+            return await execute(request)
+        finally:
+            authorization.close()
+            _worker_permit.reset(permit)
+
+    def observe(reply: _Payload) -> None:
+        for raw in _events(reply):
+            events.append(raw)
+            if raw["method"] == "response/completed":
+                event = _parse_event(raw["method"], raw["params"])
+                if isinstance(event, ResponseCompleted):
+                    binding.responses.append(event.response)
+                    local_responses.append(event.response)
+
     try:
         settings, invokers = _settings(agent)
         _params(settings)
@@ -608,15 +752,17 @@ async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
             raise ValueError("Expected a nonempty text prompt")
     except (ValueError, TypeError) as exc:
         raise RunError(str(exc), code="invalid_step") from exc
-    final = await execute({"settings": settings, "input": {"kind": "start", "text": prompt}})
+    final = await dispatch({"settings": settings, "input": {"kind": "start", "text": prompt}})
     final = _read_records(final, [])
     turn_id = final["turn_id"]
-    events = list(_events(final))
+    observe(final)
     records: list[_Payload] = []
     prompt_items: list[list[Any]] = []
     seen: set[str] = set()
     corrected = False
     while "state" not in final:
+        child_stop = None
+        child_stops: list[tuple[str, RunError]] = []
         calls = final["calls"]
         for call in calls:
             if call["call_id"] in seen:
@@ -637,7 +783,13 @@ async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
                 for call in calls
             ]
         else:
-            outputs = await _invoke_batch(calls, invokers)
+            outputs = []
+            try:
+                await _invoke_batch(calls, invokers, outputs, child_stops)
+            except RunError as error:
+                if error.code != "step_limit_exceeded":
+                    raise
+                child_stop = error
         history = final["history"]
         batch = history["items"]
         records.extend(batch)
@@ -646,17 +798,24 @@ async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
             for row in batch
             if row["type"] == "response_item"
         )
-        final = await execute(
-            {
-                "settings": settings,
-                "history": {**history, "items": list(prompt_items)},
-                "input": {"kind": "resume", "turn_id": turn_id, "outputs": outputs},
-            }
-        )
+        request = {
+            "settings": settings,
+            "history": {**history, "items": list(prompt_items)},
+            "input": {"kind": "resume", "turn_id": turn_id, "outputs": outputs},
+        }
+        if child_stop is not None:
+            # Parent receipts belong to this turn; the child keeps its pending request.
+            failure = limit_error(request)
+            if len(child_stops) > 1:
+                failure.details["model_step_stops"] = [
+                    {"call_id": call_id, "error": error} for call_id, error in child_stops
+                ]
+            raise failure from child_stop
+        final = await dispatch(request)
         if final["turn_id"] != turn_id:
             raise RunError("Model step changed the active turn", code="invalid_step")
         final = _read_records(final, outputs)
-        events.extend(_events(final))
+        observe(final)
     items = []
     responses = []
     for raw in events:
@@ -666,8 +825,28 @@ async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
         elif isinstance(event, ResponseCompleted):
             responses.append(event.response)
     state, counts = _assemble(final, records)
+    if agent.limits is not None:
+        from openai_agents.codex._settings import settings_for
+
+        # Persist the same declarations for native and Classic workflow tools.
+        state["sdk_settings"] = settings_for(
+            replace(
+                agent,
+                tools=[
+                    FunctionTool(
+                        name=tool["name"],
+                        description=tool["description"],
+                        parameters=tool["inputSchema"],
+                    )
+                    for tool in settings["tools"]
+                ],
+            ),
+            None,
+        )
+        state["version"] = 4
     usage = Usage(
-        responses=responses,
+        responses=list(binding.responses) if root else responses,
+        steps=binding.budget.steps if binding.budget is not None else None,
         thread=TokenUsage(**counts) if counts is not None else None,
         model_context_window=final["model_context_window"],
     )
