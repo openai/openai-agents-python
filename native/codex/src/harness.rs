@@ -816,7 +816,10 @@ pub async fn run_turn(
     // staging and cleanup even when shutdown races this request. Only the turn
     // itself can block on the event channel and must be interruptible on close.
     let mut copies = skills::SkillFiles::default();
-    let result = match session.prepare_skill_input(params, &mut copies).await {
+    let result = match session
+        .prepare_skill_input(params, &mut copies, request_id, input, output, stopped)
+        .await
+    {
         Ok(prepared) => tokio::select! {
             biased;
             _ = stopped => Err(anyhow::anyhow!("engine closed during turn")),

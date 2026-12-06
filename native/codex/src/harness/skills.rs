@@ -128,7 +128,8 @@ struct OwnedEntry {
 }
 
 enum Created {
-    Directory(i64),
+    // A successful mkdir precedes the first no-follow identity check.
+    Directory(Option<i64>),
     // A failing write can leave a prefix. Record the intent before issuing it.
     Writing(Vec<u8>),
     File(FileMetadata, Vec<u8>),
@@ -150,7 +151,7 @@ impl OwnedEntry {
         match kind {
             Created::Directory(birth) => {
                 ensure!(
-                    current.is_directory && current.created_at_ms == birth,
+                    current.is_directory && Some(current.created_at_ms) == birth,
                     "skill directory changed"
                 );
             }
@@ -196,16 +197,20 @@ impl SkillFiles {
         )
         .await
         .context("claim exclusive skill directory")?;
-        let metadata = fs.get_metadata(&path, NO_FOLLOW, None).await?;
+        // Record acquisition before the first fallible wait. A later stat could
+        // describe a replacement and cannot establish the original identity.
+        self.entries.push(OwnedEntry {
+            fs: fs.clone(),
+            path,
+            kind: Created::Directory(None),
+        });
+        let entry = self.entries.last_mut().expect("created skill directory");
+        let metadata = fs.get_metadata(&entry.path, NO_FOLLOW, None).await?;
         ensure!(
             metadata.is_directory && !metadata.is_symlink,
             "skill directory changed"
         );
-        self.entries.push(OwnedEntry {
-            fs: fs.clone(),
-            path,
-            kind: Created::Directory(metadata.created_at_ms),
-        });
+        entry.kind = Created::Directory(Some(metadata.created_at_ms));
         Ok(())
     }
 
@@ -214,6 +219,7 @@ impl SkillFiles {
         fs: &Arc<dyn ExecutorFileSystem>,
         path: PathUri,
         expected: &[u8],
+        authorize: impl Future<Output = Result<()>>,
     ) -> Result<Vec<u8>> {
         // The parent was created exclusively for this operation. Refuse any
         // unexpected leaf before writing, including a link or an existing file.
@@ -221,6 +227,9 @@ impl SkillFiles {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             _ => bail!("skill file destination is not empty"),
         }
+        // Directory creation, destination checks and earlier writes can all suspend.
+        // Confirm the live selection before claiming this leaf or sending its bytes.
+        authorize.await?;
         self.entries.push(OwnedEntry {
             fs: fs.clone(),
             path: path.clone(),
@@ -255,7 +264,8 @@ impl SkillFiles {
         // Continue after an error so a replaced entry cannot strand its siblings.
         let mut failed = false;
         for entry in self.entries.into_iter().rev() {
-            failed |= entry.remove().await.is_err();
+            failed |=
+                matches!(entry.kind, Created::Directory(None)) || entry.remove().await.is_err();
         }
         if failed {
             // A cleanup failure is fatal even when the operation would otherwise
@@ -276,10 +286,16 @@ impl Session {
     pub async fn materialize_skill(&self, params: Value) -> Result<Value> {
         let bundle: Bundle = serde_json::from_value(params).context("invalid skill request")?;
         bundle.validate()?;
-        let mut copies = SkillFiles::default();
-        let result = self.copy_skill(&bundle, &mut copies).await;
-        copies.finish(result).await?;
-        // Keep only the verified manifest in this session between invocations.
+        let (id, cwd) = self
+            .skill_environment
+            .as_ref()
+            .context("select an executor for skills")?;
+        checked_skill_path(cwd, &bundle.directory)?;
+        self.skill_environments
+            .get_environment(id)
+            .context("selected skill executor is unavailable")?;
+        // Validation belongs in private SDK memory. Even a temporary verification
+        // copy would publish an unselected source to processes in this executor.
         self.programmatic_skills.replace_staged(bundle)?;
         Ok(Value::Null)
     }
@@ -288,6 +304,10 @@ impl Session {
         &self,
         bundle: &Bundle,
         copies: &mut SkillFiles,
+        request_id: &RequestId,
+        input: &mut Input,
+        output: &Output,
+        stopped: &mut tokio::sync::oneshot::Receiver<()>,
     ) -> Result<BTreeMap<String, Vec<u8>>> {
         let (id, cwd) = self
             .skill_environment
@@ -313,7 +333,14 @@ impl Session {
         }
         let mut verified = BTreeMap::new();
         for (path, expected) in &bundle.files {
-            let actual = copies.write(&fs, root.join(path)?, expected).await?;
+            let actual = copies
+                .write(
+                    &fs,
+                    root.join(path)?,
+                    expected,
+                    authorize_release(request_id, input, output, stopped),
+                )
+                .await?;
             verified.insert(path.clone(), actual);
         }
         Ok(verified)
@@ -324,6 +351,101 @@ impl Session {
 mod tests {
     use super::*;
 
+    #[test]
+    fn failed_root_metadata_never_removes_a_replacement() -> Result<()> {
+        check_failed_directory_metadata(false)
+    }
+
+    #[test]
+    fn failed_nested_metadata_still_cleans_verified_siblings() -> Result<()> {
+        check_failed_directory_metadata(true)
+    }
+
+    fn check_failed_directory_metadata(nested: bool) -> Result<()> {
+        // Hold the local executor's single blocking queue until mkdir is pending.
+        // Move the created directory before polling mkdir again, so its very first
+        // metadata read deterministically fails. No sleeps or competing observer.
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(async {
+                let fs: Arc<dyn ExecutorFileSystem> =
+                    Arc::new(codex_exec_server::LocalFileSystem::unsandboxed());
+                let workspace = tempfile::tempdir()?;
+                let base = workspace.path().canonicalize()?;
+                let root = base.join("skill");
+                let mut copies = SkillFiles::default();
+                let target = if nested {
+                    copies
+                        .mkdir(&fs, PathUri::from_host_native_path(root.clone())?)
+                        .await?;
+                    copies
+                        .mkdir(&fs, PathUri::from_host_native_path(root.join("sibling"))?)
+                        .await?;
+                    root.join("references")
+                } else {
+                    root.clone()
+                };
+                let (release, hold) = tokio::sync::oneshot::channel();
+                let gate = tokio::task::spawn_blocking(move || hold.blocking_recv());
+                let path = PathUri::from_host_native_path(target.clone())?;
+                let mut acquiring = Box::pin(copies.mkdir(&fs, path));
+                assert!(futures::poll!(&mut acquiring).is_pending());
+                release.send(()).unwrap();
+                gate.await??;
+                let moved = base.join("moved");
+                tokio::task::spawn_blocking(move || std::fs::rename(target, moved)).await??;
+                let failure = acquiring.await.unwrap_err();
+                assert_eq!(
+                    failure.downcast_ref::<std::io::Error>().unwrap().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+                if !nested {
+                    // An empty replacement would be deletable if cleanup trusted a later stat.
+                    std::fs::create_dir(&root)?;
+                }
+                let diagnostic = failure.to_string();
+                let error = copies
+                    .finish::<()>(Err(failure.context(SkillAdmissionFailure)))
+                    .await
+                    .unwrap_err();
+                assert!(!error.is::<SkillAdmissionFailure>());
+                assert_eq!(
+                    error.downcast_ref::<RunFailure>().unwrap().info,
+                    json!("skill_cleanup_failed")
+                );
+                assert!(error.to_string().contains(&diagnostic));
+                assert!(error.to_string().contains("Discard"));
+                assert_eq!(root.exists(), !nested);
+                assert!(base.join("moved").is_dir());
+                Ok(())
+            })
+    }
+
+    #[tokio::test]
+    async fn failed_exclusive_creation_preserves_the_caller_and_allows_a_clean_retry() -> Result<()>
+    {
+        let workspace = tempfile::tempdir()?;
+        let path = workspace.path().canonicalize()?.join("skill");
+        let root = PathUri::from_host_native_path(path.clone())?;
+        let fs: Arc<dyn ExecutorFileSystem> =
+            Arc::new(codex_exec_server::LocalFileSystem::unsandboxed());
+        std::fs::create_dir(&path)?;
+        let mut copies = SkillFiles::default();
+        let collision = copies.mkdir(&fs, root.clone()).await.unwrap_err();
+        let error = copies
+            .finish::<()>(Err(collision.context(SkillAdmissionFailure)))
+            .await
+            .unwrap_err();
+        assert!(error.is::<SkillAdmissionFailure>());
+        std::fs::remove_dir(&path)?;
+        let mut retry = SkillFiles::default();
+        retry.mkdir(&fs, root).await?;
+        retry.finish(Ok(())).await?;
+        assert!(!path.exists());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_transfer_removes_an_owned_prefix_and_preserves_the_primary_error() -> Result<()>
     {
@@ -333,7 +455,9 @@ mod tests {
             Arc::new(codex_exec_server::LocalFileSystem::unsandboxed());
         let mut copies = SkillFiles::default();
         copies.mkdir(&fs, root.clone()).await?;
-        copies.write(&fs, root.join("SKILL.md")?, b"guide").await?;
+        copies
+            .write(&fs, root.join("SKILL.md")?, b"guide", async { Ok(()) })
+            .await?;
         // Simulate the executor returning an error after it wrote the first bytes.
         let target = root.join("reference.txt")?;
         copies.entries.push(OwnedEntry {
@@ -366,7 +490,9 @@ mod tests {
             Arc::new(codex_exec_server::LocalFileSystem::unsandboxed());
         let mut copies = SkillFiles::default();
         copies.mkdir(&fs, root.clone()).await?;
-        copies.write(&fs, root.join("SKILL.md")?, b"guide").await?;
+        copies
+            .write(&fs, root.join("SKILL.md")?, b"guide", async { Ok(()) })
+            .await?;
         let target = root.join("reference.txt")?;
         copies.entries.push(OwnedEntry {
             fs: fs.clone(),
@@ -669,9 +795,14 @@ impl Session {
         &self,
         params: Value,
         copies: &mut SkillFiles,
+        request_id: &RequestId,
+        input: &mut Input,
+        output: &Output,
+        stopped: &mut tokio::sync::oneshot::Receiver<()>,
     ) -> Result<PreparedInput> {
         let mut user_input = Vec::new();
         let mut packages = BTreeMap::new();
+        let mut bundles = Vec::new();
         if let Some(parts) = params.get("input") {
             let parts: Vec<SelectedInput> = serde_json::from_value(parts.clone())
                 .map_err(|_| RunFailure::new("invalid_input", "invalid typed skill input"))?;
@@ -714,23 +845,22 @@ impl Session {
                         // ids remain beneath that package, never ambient paths.
                         let id = format!("{owner}/{directory}");
                         if !packages.contains_key(&id) {
-                            let verified = self.copy_skill(&bundle, copies).await.map_err(|_| {
-                                RunFailure::new("skill_unavailable", "selected executor skill files could not be staged and verified")
-                            })?;
-                            let resources = verified
-                                .into_iter()
-                                .map(|(path, bytes)| (format!("{id}/{path}"), bytes))
+                            let resources = bundle
+                                .files
+                                .iter()
+                                .map(|(path, bytes)| (format!("{id}/{path}"), bytes.clone()))
                                 .collect();
                             packages.insert(
                                 id.clone(),
                                 ApprovedPackage {
                                     name: name.clone(),
-                                    description: bundle.description,
+                                    description: bundle.description.clone(),
                                     main: format!("{id}/SKILL.md"),
                                     display_path: main.clone(),
                                     resources,
                                 },
                             );
+                            bundles.push(bundle);
                         }
                         user_input.push(UserInput::Skill {
                             name,
@@ -749,6 +879,27 @@ impl Session {
                 text,
                 text_elements: Vec::new(),
             });
+        }
+        if !bundles.is_empty() {
+            // Require approval before touching the executor and again at each file
+            // release. No later check can recall bytes already dispatched to this principal.
+            authorize_release(request_id, input, output, stopped).await?;
+            // Never abandon an offloaded write. Cleanup owns all copies until the
+            // operation finishes, including cancellation after release approval.
+            for bundle in bundles {
+                self.copy_skill(&bundle, copies, request_id, input, output, stopped)
+                    .await
+                    .map_err(|error| {
+                        if error.is::<RunFailure>() {
+                            return error;
+                        }
+                        RunFailure::new(
+                            "skill_unavailable",
+                            "selected executor skill files could not be staged and verified",
+                        )
+                        .into()
+                    })?;
+            }
         }
         Ok(PreparedInput {
             user_input,
@@ -894,6 +1045,19 @@ fn admission_denied() -> anyhow::Error {
         "Skill admission was not authorized",
     )
     .into()
+}
+
+async fn authorize_release(
+    run: &RequestId,
+    input: &mut Input,
+    output: &Output,
+    stopped: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = stopped => bail!("engine closed before skill publication"),
+        result = authorize_selected_turn(run, input, output) => result,
+    }
 }
 
 async fn authorize_selected_turn(

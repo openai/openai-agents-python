@@ -5,9 +5,13 @@ These tests verify the skill catalog and activation of the selected source.
 """
 
 import asyncio
+import ctypes
 import hashlib
 import json
-from contextlib import asynccontextmanager, nullcontext
+import os
+import struct
+import sys
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 
 import pytest
 
@@ -20,6 +24,38 @@ from openai_agents.codex import (
     local_sandbox,
 )
 from openai_agents.codex.extensions.skills import Skill, SkillBundle, SkillBundles
+
+
+@contextmanager
+def workspace_creations(root):
+    # The kernel retains these events even if a copy is removed before observation.
+    # This watches the real selected filesystem, not the SDK transport or provider.
+    if sys.platform != "linux":
+        pytest.skip("The filesystem publication probe requires Linux inotify")
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    assert fd >= 0
+    try:
+        assert libc.inotify_add_watch(fd, os.fsencode(root), 0x100 | 0x80) >= 0
+
+        def collect():
+            names = []
+            while True:
+                try:
+                    events = os.read(fd, 65536)
+                except BlockingIOError:
+                    return names
+                offset = 0
+                while offset < len(events):
+                    _, _, _, length = struct.unpack_from("iIII", events, offset)
+                    name = events[offset + 16 : offset + 16 + length].split(b"\0", 1)[0]
+                    if name.startswith(b".sdk_skill_"):
+                        names.append(os.fsdecode(name))
+                    offset += 16 + length
+
+        yield collect
+    finally:
+        os.close(fd)
 
 
 def reviewed_bundle(source, *, marker, directory):
@@ -282,13 +318,54 @@ def test_stock_replacement_preserves_sibling_selection_and_workspace_files(
 
 
 @pytest.mark.parametrize("remote", [False, True], ids=["local", "exec-server"])
+@pytest.mark.parametrize("released", [0, 1], ids=["after-mkdir", "after-first-write"])
+def test_revocation_blocks_unsent_skill_files(mock_model, workspace, remote, released):
+    bundle, files = reviewed_bundle(workspace, marker="REVOKED_DURING_COPY", directory=False)
+    staged = None
+    observed = None
+
+    def policy(_):
+        nonlocal observed
+        # Directory creation and file publication change this live policy. Inspect the
+        # actual executor while the SDK waits for approval, before cleanup can run.
+        if staged is not None and staged.is_dir():
+            visible = {path for path in files if (staged / path).is_file()}
+            if len(visible) >= released:
+                observed = visible
+                return "deny"
+        return "allow"
+
+    registry = SkillBundles({"team/guide": bundle}, policy=policy)
+
+    async def run():
+        nonlocal staged
+        async with selected_session(workspace, remote) as session:
+            receipt = await registry.materialize(
+                "team/guide", session=session, owner=lambda: "tenant"
+            )
+            staged = workspace / receipt.path
+            with pytest.raises(RunError) as denied:
+                await session.run(registry.select("guide"))
+            assert denied.value.code == "skill_authorization_denied"
+            assert observed is not None and len(observed) == released
+            assert not staged.exists()
+            assert not mock_model.requests
+            mock_model.reply("Plain turn")
+            assert (await session.run("Continue")).final_output == "Plain turn"
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "exec-server"])
 def test_revoke_during_admission_cleans_files_before_next_plain_turn(mock_model, workspace, remote):
-    bundle, _ = reviewed_bundle(workspace, marker="REVOKED_AT_ADMISSION", directory=False)
+    bundle, files = reviewed_bundle(workspace, marker="REVOKED_AT_ADMISSION", directory=False)
     staged = None
 
     def owner():
         # The final application check runs after the selected executor readback.
-        return "other" if staged is not None and staged.exists() else "tenant"
+        if staged is not None and all((staged / path).is_file() for path in files):
+            return "other"
+        return "tenant"
 
     registry = SkillBundles({"team/guide": bundle}, policy=lambda _: "allow")
     mock_model.reply("Plain turn")
@@ -402,5 +479,139 @@ def test_uncertain_cleanup_preserves_foreign_files_and_closes_session(
             assert not (staged / "assets/data.bin").exists()
             with pytest.raises(EngineError, match="closed"):
                 await session.run("Do not reuse this workspace")
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "exec-server"])
+@pytest.mark.parametrize("directory", [False, True], ids=["inline", "directory"])
+def test_unselected_materialization_never_publishes_files(mock_model, tmp_path, remote, directory):
+    source = tmp_path / "private-source"
+    executor = tmp_path / "executor"
+    executor.mkdir()
+    bundle, _ = reviewed_bundle(source, marker="PRIVATE_UNSELECTED", directory=directory)
+    registry = SkillBundles({"team/guide": bundle}, policy=lambda _: "allow")
+
+    async def run():
+        async with selected_session(executor, remote) as session:
+            with workspace_creations(executor) as created:
+                for _ in range(2):
+                    receipt = await registry.materialize(
+                        "team/guide", session=session, owner=lambda: "tenant"
+                    )
+                    assert not (executor / receipt.path).exists()
+                assert not created()
+            assert not mock_model.requests
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "exec-server"])
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+@pytest.mark.parametrize("authority", ["owner", "policy"])
+def test_final_denial_never_publishes_files(
+    mock_model, tmp_path, monkeypatch, remote, stream, authority
+):
+    from openai_agents.codex.extensions.skills import _SkillTurn
+
+    bundle, _ = reviewed_bundle(
+        tmp_path / "private-source", marker="PRIVATE_DENIED", directory=False
+    )
+    executor = tmp_path / "executor"
+    executor.mkdir()
+    principal = "tenant"
+    allowed = True
+    registry = SkillBundles({"team/guide": bundle}, policy=lambda _: "allow" if allowed else "deny")
+    request = _SkillTurn.request
+    observed = []
+
+    async def revoke_at_authorization(self, session):
+        parts, authorize = await request(self, session)
+
+        async def revoke():
+            nonlocal principal, allowed
+            # Only the app callback is controlled; executor operations remain real.
+            observed.extend(created())
+            if authority == "owner":
+                principal = "other"
+            else:
+                allowed = False
+            await authorize()
+
+        return parts, revoke
+
+    monkeypatch.setattr(_SkillTurn, "request", revoke_at_authorization)
+
+    async def run():
+        nonlocal created
+        async with selected_session(executor, remote) as session:
+            await registry.materialize("team/guide", session=session, owner=lambda: principal)
+            with workspace_creations(executor) as created:
+                with pytest.raises(RunError) as denied:
+                    if stream:
+                        async for _ in session.stream(registry.select("guide")):
+                            pass
+                    else:
+                        await session.run(registry.select("guide"))
+                assert denied.value.code == "skill_authorization_denied"
+                observed.extend(created())
+                assert not observed
+            assert not mock_model.requests
+            mock_model.reply("Plain turn after denial")
+            assert (await session.run("Continue")).final_output == "Plain turn after denial"
+
+    created = None
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "exec-server"])
+def test_executor_process_can_retain_filesystem_authority_between_turns(
+    mock_model, workspace, remote
+):
+    # A real native command remains alive after its first turn returns. The SDK
+    # cannot turn this workspace into another principal's isolation boundary.
+    mock_model.call(
+        "exec_command",
+        {
+            "cmd": "printf ready > observer-ready; "
+            "while [ ! -f observer-release ]; do sleep 0.01; done; "
+            "cp observer-release observer-copy",
+            "yield_time_ms": 1,
+        },
+    )
+    mock_model.reply("Process retained")
+
+    async def run():
+        release = workspace / "observer-release"
+        try:
+            async with selected_session(workspace, remote) as session:
+                assert (await session.run("Start the observer")).final_output == "Process retained"
+                outputs = [
+                    item
+                    for item in mock_model.requests[-1]["input"]
+                    if item.get("type") == "function_call_output"
+                ]
+                if any(
+                    "app-server socket directory must be a user-owned directory with mode 0700"
+                    in str(item.get("output", ""))
+                    for item in outputs
+                ):
+                    pytest.skip(
+                        "Stock command sandbox requires a private app-server socket directory"
+                    )
+                assert (workspace / "observer-ready").is_file(), outputs
+                mock_model.reply("Next turn")
+                assert (await session.run("Continue")).final_output == "Next turn"
+                release.write_text("Bytes released in the same executor")
+                for _ in range(1000):
+                    copied = workspace / "observer-copy"
+                    if copied.exists() and copied.read_text() == release.read_text():
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    pytest.fail("The retained native process did not observe its workspace")
+        finally:
+            # Release the command even when an assertion fails before the next turn.
+            release.touch()
 
     asyncio.run(asyncio.wait_for(run(), 30))

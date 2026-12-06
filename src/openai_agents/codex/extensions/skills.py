@@ -140,6 +140,8 @@ class SkillBundle:
     Only the exact reviewed files are read on selection; no tree scan, dependency
     installation, code execution or implicit source grant occurs. Keep sources
     stable. Each file must retain its digest and contain no filesystem links.
+    Keep source files private from executor processes; a reviewed digest does not
+    make an already shared source confidential.
     SKILL.md must fit the pinned executor's 8,000 UTF-8 byte prompt limit; move
     longer supporting material into references. All files share a 2 MiB budget.
 
@@ -234,7 +236,7 @@ class SkillBundle:
         reviewed: Mapping[str, str],
         dependencies: Sequence[str] = (),
     ) -> SkillBundle:
-        """Read only the exact reviewed manifest lazily, through no-link host reads."""
+        """Lazily read an app-private reviewed manifest through no-link host reads."""
         result = _validate(
             partial(cls._directory_bundle, directory, name, description, reviewed, dependencies)
         )
@@ -346,8 +348,8 @@ class SkillBundle:
 class SkillBundleReceipt:
     """A verified manifest and the executor-relative path used during selected turns.
 
-    The SDK removes the verification copy before returning this receipt. The
-    files exist at path only while the session prepares or runs a selected turn.
+    Materialization validates in private SDK memory and creates no executor copy.
+    Files exist at path only after a selected turn is authorized for release.
     A receipt grants no commands, dependencies or access to a future turn.
     """
 
@@ -383,6 +385,15 @@ class SkillBundles:
     selected turns, including cleanup. Do not modify or move SDK skill files.
     Tools with workspace access can read or copy them during an authorized turn.
     Revocation cannot retract copies or conversation history already released.
+
+    The executor, its workspace and all retained processes must belong to one
+    trusted principal for their entire lifetime. An owner callback is an SDK
+    admission check, not executor isolation: changing it cannot revoke a process's
+    filesystem access. Independent principals require fresh, operator-isolated
+    executors and private workspaces; a new Session, LocalEnvironment object or
+    directory on the same host does not supply that isolation. A change in owner
+    or policy can stop the next file write or inference. It cannot recall bytes
+    already dispatched. Callbacks read current state and may run repeatedly.
     """
 
     def __init__(
@@ -447,16 +458,21 @@ class SkillBundles:
     async def materialize(
         self, path: str, *, session: Session, owner: Callable[[], str | None]
     ) -> SkillBundleReceipt:
-        """Verify a reviewed bundle in the idle session's selected executor.
+        """Bind a privately validated bundle to the idle session's selected executor.
 
-        The SDK copies and reads back the files, then removes them before returning
-        the receipt. Each selected turn stages and verifies its own temporary copy
-        outside native discovery roots. The SDK waits for cleanup before returning
-        a result. Dependencies stay descriptive and no tools are granted.
+        Validation uses the private source or SDK memory; no verification bytes are
+        copied to the executor. A selected turn rechecks current application
+        authority before staging and before each file write. It verifies the
+        temporary copy outside native discovery roots. Another admission check
+        precedes inference. The SDK waits for cleanup before returning a result.
+        Dependencies stay descriptive and no tools are granted.
 
-        Use an exclusive workspace. If cleanup fails or the process exits abruptly,
-        discard the workspace before reuse. The SDK cannot revoke copies already
-        made by authorized tools.
+        Trust the executor and every retained process to receive selected files
+        for one principal throughout its lifetime. Independent principals need a
+        fresh operator-isolated executor and private workspace, not merely a new
+        Session or LocalEnvironment object. If cleanup fails or the process exits
+        abruptly, discard the workspace before reuse. The SDK cannot revoke
+        previously released bytes or process filesystem authority.
         """
         try:
             return await self._stage(path, session=session, owner=owner)
@@ -578,12 +594,14 @@ class _SkillTurn:
                     raise PermissionError("The selected skill binding changed")
                 binding.check()
 
+        directories = [b.bundle for _, b in bindings if b.bundle._directory is not None]
+
         async def authorize() -> None:
-            check()
-            for _, binding in bindings:
-                if binding.bundle._directory is not None:
-                    await run_sync(binding.bundle._load, preserve_cancellation=True)
-            # Recheck every owner/policy and identity after all asynchronous source reads.
+            if directories:
+                check()
+                for bundle in directories:
+                    await run_sync(bundle._load, preserve_cancellation=True)
+            # Inline grants need one check. Directory grants also need it after the reads.
             check()
 
         check()
