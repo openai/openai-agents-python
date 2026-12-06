@@ -2537,6 +2537,10 @@
 
 
 
+
+
+
+
 <div class="doc doc-object doc-class">
 
 
@@ -3194,7 +3198,13 @@ and the environment supplied here.</p>
   
       dataclass
    (openai_agents.codex.provider.ModelProvider)" href="../provider/#openai_agents.codex.provider.ModelProvider">ModelProvider</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="../session/#openai_agents.codex.session.Session">Session</a></span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
+
+
+  
+      module-attribute
+   (openai_agents.codex.model_input.ModelInputFilter)" href="../model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="../session/#openai_agents.codex.session.Session">Session</a></span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
@@ -3204,6 +3214,12 @@ and the environment supplied here.</p>
 Supply them again when reopening the session.</p>
 <p><code>workspace=path</code> and <code>sandbox=box</code> are deprecated. Use
 <code>environment=LocalEnvironment(workspace_directory=path)</code> or <code>environment=box</code>.</p>
+<p>Use <code>model_input_filter</code> to replace the main agent's model input
+for each request. It receives and returns <code>ModelInput</code> and may
+be async. Its edits stay out of conversation history. Supply the
+filter again when reopening. Filtered requests have a 16 MiB limit,
+including history and images. See <code>openai_agents.codex.model_input</code>
+for an example and the loopback HTTP requirements.</p>
 
 
     </div>
@@ -3263,7 +3279,13 @@ Supply them again when reopening the session.</p>
   
       dataclass
    (openai_agents.codex.provider.ModelProvider)" href="../provider/#openai_agents.codex.provider.ModelProvider">ModelProvider</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
+</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
+
+
+  
+      module-attribute
+   (openai_agents.codex.model_input.ModelInputFilter)" href="../model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
 
 
   
@@ -3289,6 +3311,7 @@ own lifetimes. This cap does not bound their requests or undo tool effects.</p>
 <li><code>store=</code> and <code>conversation_id=</code> → start a session with <code>storage=</code>. To resume,
   pass <code>storage=</code>, the stored Codex <code>session_id=</code> and the current <code>environment=</code>.</li>
 </ul>
+<p>See <code>Agent.session</code> for <code>model_input_filter</code>.</p>
 
 
     </div>
@@ -3348,7 +3371,13 @@ own lifetimes. This cap does not bound their requests or undo tool effects.</p>
   
       dataclass
    (openai_agents.codex.provider.ModelProvider)" href="../provider/#openai_agents.codex.provider.ModelProvider">ModelProvider</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
+</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
+
+
+  
+      module-attribute
+   (openai_agents.codex.model_input.ModelInputFilter)" href="../model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
 
   
       module-attribute
@@ -3367,6 +3396,7 @@ own lifetimes. This cap does not bound their requests or undo tool effects.</p>
 <li><code>store=</code> and <code>conversation_id=</code> → start a session with <code>storage=</code>. To resume,
   pass <code>storage=</code>, the stored Codex <code>session_id=</code> and the current <code>environment=</code>.</li>
 </ul>
+<p>See <code>Agent.session</code> for <code>model_input_filter</code>.</p>
 
 
     </div>
