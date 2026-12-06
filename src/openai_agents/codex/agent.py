@@ -193,6 +193,11 @@ class Agent:
         It must retain the same session_id and verified source_version; current
         whole-turn review and live bindings are required again.
 
+        File reads reject sessions over 8 MiB of stored JSON or 2,048 messages
+        before parsing or review. For a larger complete session, use
+        SQLiteHistory.read(max_bytes=..., max_items=...) with explicit bounded
+        limits and pass that history as path. Import never truncates a session.
+
         Native SDK checkpoints use the existing state/storage APIs. Raw Codex
         rollout files are not SQLite sessions and cannot be imported here.
 

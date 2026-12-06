@@ -30,6 +30,10 @@ __all__ = ["SQLiteHistory"]
 
 _SQLiteSourceVersion = Literal["0.26.0", "0.26.1", "0.26.2"]
 _SOURCE_VERSIONS = get_args(_SQLiteSourceVersion)
+_DEFAULT_MAX_BYTES = 8 * 1024 * 1024
+_DEFAULT_MAX_ITEMS = 2048
+_MAX_BYTES = 64 * 1024 * 1024
+_MAX_ITEMS = 100_000
 _Turn = list[dict[str, Any]]
 _Approve = Callable[[_Turn], Awaitable[bool]]
 _UNSUPPORTED = (
@@ -73,13 +77,19 @@ def _schema_sql(sql: str) -> tuple[str, ...]:
     return tuple(tokens)
 
 
-def _check_source_schema(db: sqlite3.Connection) -> None:
+def _check_source_schema(db: sqlite3.Connection, byte_length: str) -> None:
     """Recognize the default writer's keys, types, collation and row ordering."""
+    selection = "FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 4"
+    sizes = list(
+        db.execute(f"SELECT {byte_length.format('name')}, {byte_length.format('sql')} {selection}")
+    )
+    if len(sizes) > len(_SOURCE_SCHEMA) or any(
+        type(name) is not int or type(sql) is not int or not 0 < name <= 128 or not 0 < sql <= 4096
+        for name, sql in sizes
+    ):
+        raise ValueError
     objects = {
-        (kind, name): sql
-        for kind, name, sql in db.execute(
-            "SELECT type, name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
-        )
+        (kind, name): sql for kind, name, sql in db.execute(f"SELECT type, name, sql {selection}")
     }
     if not {("table", "agent_sessions"), ("table", "agent_messages")} <= objects.keys():
         raise ValueError
@@ -257,14 +267,34 @@ class SQLiteHistory:
 
     @classmethod
     async def read(
-        cls, path: str | os.PathLike[str], *, session_id: str, source_version: str
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        session_id: str,
+        source_version: str,
+        max_bytes: int = _DEFAULT_MAX_BYTES,
+        max_items: int = _DEFAULT_MAX_ITEMS,
     ) -> SQLiteHistory:
         """Read the entire selected session in one read-only SQLite transaction.
 
         Unsupported versions and schemas fail without opening an Agent or writing
         source data. Checkpoint and close the original writer first. A remaining
         WAL or shared-memory sidecar is rejected; no uncheckpointed rows are omitted.
+
+        Before decoding or parsing any message, reject sessions exceeding 8 MiB
+        of stored message_data bytes or 2,048 rows by default. Bytes include all
+        JSON syntax and use the database's UTF-8/UTF-16 encoding, including NULs.
+        These are acquisition limits, never a history window: no rows are truncated.
+        Trusted callers may set positive integer max_bytes up to 64 MiB and
+        max_items up to 100,000, then pass this history to Agent.import_sqlite.
+        None, booleans, non-integers and out-of-range limits are rejected.
+        Older SQLite without octet_length requires Python's SQLite setlimit API
+        to bound internal values before byte-size checks; otherwise reading fails closed.
         """
+        if type(max_bytes) is not int or not 0 < max_bytes <= _MAX_BYTES:
+            raise ValueError("max_bytes must be a positive integer no greater than 64 MiB")
+        if type(max_items) is not int or not 0 < max_items <= _MAX_ITEMS:
+            raise ValueError("max_items must be a positive integer no greater than 100000")
         _validate_id(session_id)
         if source_version not in _SOURCE_VERSIONS:
             raise RunError(
@@ -285,9 +315,20 @@ class SQLiteHistory:
             # Immutable mode also prevents SQLite from creating source sidecars.
             # The caller must keep all source writers stopped for this operation.
             with closing(sqlite3.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                # Old SQLite must materialize a value to cast it to BLOB for length().
+                # Cap that allocation, including row overhead, independently of the import budget.
+                setlimit = getattr(db, "setlimit", None)
+                if setlimit is not None:
+                    setlimit(0, 2 * _MAX_BYTES)  # SQLITE_LIMIT_LENGTH is SQLite limit category 0.
+                if sqlite3.sqlite_version_info >= (3, 43, 0):
+                    byte_length = "octet_length({})"
+                elif setlimit is not None:
+                    byte_length = "length(CAST({} AS BLOB))"
+                else:
+                    raise _unsupported()
                 db.execute("PRAGMA query_only=ON")
                 db.execute("BEGIN")
-                _check_source_schema(db)
+                _check_source_schema(db, byte_length)
                 if (
                     db.execute(
                         "SELECT 1 FROM agent_sessions WHERE session_id=? COLLATE BINARY",
@@ -298,14 +339,41 @@ class SQLiteHistory:
                     from openai_agents.codex.store import SessionNotFound
 
                     raise SessionNotFound(session_id)
-                return [
-                    _json(row[0])
-                    for row in db.execute(
-                        "SELECT message_data FROM agent_messages "
-                        "WHERE session_id=? COLLATE BINARY ORDER BY id",
-                        (session_id,),
-                    )
-                ]
+                total = 0
+                for count, (kind, size) in enumerate(
+                    db.execute(
+                        f"SELECT typeof(message_data), {byte_length.format('message_data')} "
+                        "FROM agent_messages WHERE session_id=? COLLATE BINARY ORDER BY id LIMIT ?",
+                        (session_id, max_items + 1),
+                    ),
+                    1,
+                ):
+                    if kind != "text" or type(size) is not int or size < 0:
+                        raise ValueError
+                    if count > max_items or size > max_bytes - total:
+                        raise RunError(
+                            "SQLite session exceeds max_bytes or max_items; read the complete "
+                            "session with explicit bounded SQLiteHistory.read limits",
+                            code="history_import_too_large",
+                        )
+                    total += size
+                (encoding,) = db.execute("PRAGMA encoding").fetchone()
+                items: list[Any] = []
+                remaining = max_bytes
+                for (data,) in db.execute(
+                    "SELECT CAST(message_data AS BLOB) FROM agent_messages "
+                    "WHERE session_id=? COLLATE BINARY ORDER BY id LIMIT ?",
+                    (session_id, max_items + 1),
+                ):
+                    if (
+                        len(items) >= max_items
+                        or not isinstance(data, bytes)
+                        or len(data) > remaining
+                    ):
+                        raise ValueError
+                    remaining -= len(data)
+                    items.append(_json(data.decode(encoding)))
+                return items
 
         try:
             items = await run_sync(read)
