@@ -944,6 +944,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.max_function_tool_concurrency" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        max_function_tool_concurrency
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.agent.Agent.reasoning" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2234,6 +2245,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.max_function_tool_concurrency" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        max_function_tool_concurrency
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.agent.Agent.reasoning" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3063,6 +3085,45 @@ tools, approvals and provider in Python.</p>
     <div class="doc doc-contents ">
 
         <p>Tools to make available alongside the harness's default tools.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.agent.Agent.max_function_tool_concurrency" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">max_function_tool_concurrency</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">max_function_tool_concurrency</span><span class="p">:</span> <span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">&quot;auto&quot;</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">=</span> <span class="s2">&quot;auto&quot;</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Limit simultaneous Python tool calls in each agent thread.</p>
+<p>For example, <code>max_function_tool_concurrency=2</code> lets two of five lookups
+in a Code Mode script run at once. Set <code>1</code> to run one at a time or
+<code>None</code> to remove the SDK limit. The default keeps live threads serial
+and lets experimental model steps run a batch concurrently.</p>
+<p>A slot covers input checks, approval, execution and output checks.
+Each subagent has its own slots. This setting does not change how many
+tools the model can request.</p>
 
     </div>
 
