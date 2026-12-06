@@ -5,10 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from openai_agents.codex import Agent, LocalEnvironment, RunError
+from openai_agents.codex import Agent, LocalEnvironment, ProjectInstructions, RunError
 from openai_agents.codex.extensions.project_instructions import (
     load_project_instructions,
-    review_project_instructions,
 )
 
 
@@ -232,7 +231,7 @@ def test_first_writable_request_disables_guidance_then_loads_only_trusted_chain(
     personal = workspace.parent / "personal"
     personal.write_text("TRUSTED_PERSONAL")
     (workspace.parent / "AGENTS.md").write_text("OUTSIDE_PROJECT")
-    selected = review_project_instructions(
+    selected = ProjectInstructions.load(
         trusted=True,
         root=workspace,
         cwd=nested,
@@ -294,10 +293,28 @@ def test_first_writable_request_disables_guidance_then_loads_only_trusted_chain(
     assert str(first).count("APPLICATION_BASE") == str(second).count("APPLICATION_BASE") == 1
 
 
+def test_project_instructions_load_and_legacy_loader_keep_distinct_selection_rules(tmp_path):
+    from openai_agents.codex.extensions import project_instructions
+
+    assert ProjectInstructions is project_instructions.ProjectInstructions
+    (tmp_path / "AGENTS.override.md").write_text("override")
+    (tmp_path / "AGENTS.md").write_text("ordinary")
+    with pytest.raises(TypeError, match="trusted"):
+        ProjectInstructions.load(root=tmp_path)
+    guidance = ProjectInstructions.load(root=tmp_path, trusted=True)
+    assert guidance.instructions == "override"
+    assert [source.path for source in guidance.sources] == [tmp_path / "AGENTS.override.md"]
+    assert Agent(model="test-model", project_instructions=guidance).project_instructions is guidance
+    legacy = load_project_instructions(
+        root=tmp_path, cwd=tmp_path, filenames=("AGENTS.override.md", "AGENTS.md")
+    )
+    assert legacy.instructions == "override\n\nordinary"
+
+
 @pytest.mark.parametrize("trust", [None, False, 1])
 def test_unknown_or_explicitly_distrusted_sources_are_not_read(tmp_path, trust):
     with pytest.raises(PermissionError, match="trust"):
-        review_project_instructions(trusted=trust, root=tmp_path / "missing")
+        ProjectInstructions.load(trusted=trust, root=tmp_path / "missing")
 
 
 def test_explicit_selection_and_personal_guidance_have_no_discovery(tmp_path):
@@ -306,17 +323,15 @@ def test_explicit_selection_and_personal_guidance_have_no_discovery(tmp_path):
     personal.write_text("é")
     explicit.write_text("123")
     (tmp_path / "AGENTS.override.md").write_text("NOT_SELECTED")
-    selected = review_project_instructions(
+    selected = ProjectInstructions.load(
         trusted=True, user_file=personal, files=(explicit, explicit), max_bytes=5
     )
     assert selected.instructions == "é\n\n123"
     assert len(selected.sources) == 2
-    assert selected.revalidate() == selected.instructions
-    assert review_project_instructions(trusted=True, user_file=personal).instructions == "é"
+    assert isinstance(selected, ProjectInstructions)
+    assert ProjectInstructions.load(trusted=True, user_file=personal).instructions == "é"
     with pytest.raises(ValueError, match="byte budget"):
-        review_project_instructions(
-            trusted=True, user_file=personal, files=(explicit,), max_bytes=4
-        )
+        ProjectInstructions.load(trusted=True, user_file=personal, files=(explicit,), max_bytes=4)
 
 
 @pytest.mark.parametrize("explicit", [True, False])
@@ -326,22 +341,28 @@ def test_rejected_instruction_directory_leaves_no_open_file(tmp_path, explicit):
     options = {"files": (source,)} if explicit else {"root": tmp_path}
     for _ in range(3):
         with pytest.raises((ValueError, OSError)):
-            review_project_instructions(trusted=True, **options)
+            ProjectInstructions.load(trusted=True, **options)
     descriptors = Path("/proc/self/fd")
     if descriptors.exists():
         assert not any(fd.resolve() == source for fd in descriptors.iterdir())
 
 
-def test_aliased_file_counts_once_and_still_shadows_lower_priority_names(tmp_path):
+def test_aliased_file_counts_once_and_still_shadows_lower_priority_names(tmp_path, mock_model):
     source = tmp_path / "AGENTS.override.md"
     source.write_text("ONE")
     (tmp_path / "AGENTS.md").write_text("SHADOWED")
     alias = Path("/" + str(source))
     if alias == source or not alias.exists() or not alias.samefile(source):
         pytest.skip("Double-root alias is not supported by this filesystem")
-    selected = review_project_instructions(trusted=True, root=tmp_path, files=(alias,), max_bytes=3)
+    selected = ProjectInstructions.load(trusted=True, root=tmp_path, files=(alias,), max_bytes=3)
     assert [s.path for s in selected.sources] == [alias]
-    assert selected.revalidate() == "ONE"
+    assert selected.instructions == "ONE"
+    mock_model.reply("Done")
+    agent = Agent(model="test-model", project_instructions=selected)
+    asyncio.run(agent.run("Check", environment=None))
+    messages = [item for item in mock_model.requests[0]["input"] if item.get("role") == "user"]
+    assert str(messages).count("ONE") == 1
+    assert "SHADOWED" not in str(messages)
 
 
 def test_root_markers_bound_discovery_and_empty_override_wins(tmp_path):
@@ -353,22 +374,22 @@ def test_root_markers_bound_discovery_and_empty_override_wins(tmp_path):
     (project / "AGENTS.md").write_text("PARENT")
     (cwd / "AGENTS.md").write_text("CURRENT")
     for markers in ((), (".git",)):
-        selected = review_project_instructions(
+        selected = ProjectInstructions.load(
             trusted=True, root=project, cwd=cwd, root_markers=markers
         )
         assert selected.instructions == "CURRENT"
     (project / "marker").touch()
-    selected = review_project_instructions(
+    selected = ProjectInstructions.load(
         trusted=True, root=project, cwd=cwd, root_markers=("marker",)
     )
     assert selected.instructions == "PARENT\n\nCURRENT"
     (cwd / "AGENTS.override.md").write_text("")
-    selected = review_project_instructions(
+    selected = ProjectInstructions.load(
         trusted=True, root=project, cwd=cwd, root_markers=("marker",)
     )
     assert selected.instructions == "PARENT\n\n"
     (cwd / "marker").touch()
-    selected = review_project_instructions(
+    selected = ProjectInstructions.load(
         trusted=True, root=project, cwd=cwd, root_markers=("marker",)
     )
     assert selected.instructions == ""
@@ -380,7 +401,7 @@ def test_changed_sources_fail_before_a_model_request(mock_model, workspace, chan
     (workspace / "AGENTS.md").write_text("BEFORE")
     nested = workspace / "nested"
     nested.mkdir()
-    selected = review_project_instructions(trusted=True, root=workspace, cwd=nested)
+    selected = ProjectInstructions.load(trusted=True, root=workspace, cwd=nested)
     if change == "content":
         (workspace / "AGENTS.md").write_text("AFTER")
     elif change == "override":
@@ -403,7 +424,7 @@ def test_saved_guidance_cannot_authorize_reads_without_a_current_agent(tmp_path)
 
     selected_file = tmp_path / "chosen"
     selected_file.write_text("SELECTED")
-    selection = review_project_instructions(trusted=True, files=(selected_file,))
+    selection = ProjectInstructions.load(trusted=True, files=(selected_file,))
     saved = settings_for(Agent(model="test-model", project_instructions=selection), None)
     settings = SessionSettings.read(saved)
     with pytest.raises(RunError, match="project_instructions"):
@@ -421,16 +442,14 @@ def test_imports_need_grants_and_count_once_across_selected_sources(tmp_path):
     imported.write_text("ONLY_ONCE")
     other.write_text("UNUSED")
     with pytest.raises(ValueError, match="grant"):
-        review_project_instructions(trusted=True, root=tmp_path, import_files=(other,))
-    selection = review_project_instructions(
+        ProjectInstructions.load(trusted=True, root=tmp_path, import_files=(other,))
+    selection = ProjectInstructions.load(
         trusted=True, root=tmp_path, files=(imported,), import_files=(imported,)
     )
     assert selection.instructions.count("ONLY_ONCE") == 1
     assert [source.path for source in selection.sources] == [imported, root]
     with pytest.raises(ValueError, match="byte budget"):
-        review_project_instructions(
-            trusted=True, root=tmp_path, import_files=(imported,), max_bytes=2
-        )
+        ProjectInstructions.load(trusted=True, root=tmp_path, import_files=(imported,), max_bytes=2)
 
 
 def test_missing_binding_acknowledgement_fails_before_first_request(
@@ -463,7 +482,7 @@ def test_model_steps_reject_file_selection_instead_of_dropping_it(tmp_path):
 
     source = tmp_path / "selected"
     source.write_text("SELECTED")
-    selected = review_project_instructions(trusted=True, files=(source,))
+    selected = ProjectInstructions.load(trusted=True, files=(source,))
     calls = []
 
     async def execute(request):
@@ -482,7 +501,7 @@ def test_model_steps_reject_file_selection_instead_of_dropping_it(tmp_path):
 def test_selected_guidance_without_workspace_grants_no_executor(mock_model, tmp_path):
     source = tmp_path / "selected"
     source.write_text("ONLY_SELECTED")
-    selection = review_project_instructions(trusted=True, files=(source,))
+    selection = ProjectInstructions.load(trusted=True, files=(source,))
     mock_model.reply("Selected without an executor")
     asyncio.run(
         Agent(model="test-model", project_instructions=selection).run("Check", environment=None)
@@ -504,7 +523,7 @@ def test_prepared_selection_rejects_legacy_readers_and_rebinds_before_inference(
 
     source = tmp_path / "selected"
     source.write_text("PREPARED_SELECTION")
-    selected = review_project_instructions(trusted=True, files=(source,))
+    selected = ProjectInstructions.load(trusted=True, files=(source,))
     agent = Agent(model="test-model", project_instructions=selected)
     storage = InMemorySessionStorage()
     mock_model.reply("Selected")
@@ -540,7 +559,7 @@ def test_selection_keeps_required_tool_policies_on_resume(mock_model, tmp_path, 
 
     source = tmp_path / "selected"
     source.write_text("SELECTED")
-    selected = review_project_instructions(trusted=True, files=(source,))
+    selected = ProjectInstructions.load(trusted=True, files=(source,))
 
     def publish(text: str) -> str:
         pytest.fail(f"A broken checkpoint must not reach the handler with {text!r}")
@@ -581,7 +600,7 @@ def test_selection_preserves_provider_requirement_on_raw_and_stored_resume(mock_
 
     source = tmp_path / "reviewed"
     source.write_text("REVIEWED")
-    selected = review_project_instructions(trusted=True, files=(source,))
+    selected = ProjectInstructions.load(trusted=True, files=(source,))
     agent = Agent(model="test-model", project_instructions=selected)
     storage = InMemorySessionStorage()
     provider = ModelProvider(base_url="http://127.0.0.1:1/v1", api_key="synthetic")
@@ -612,7 +631,7 @@ def test_copy_without_selection_can_reopen_before_first_turn(mock_model, tmp_pat
 
     source = tmp_path / "selected"
     source.write_text("ORIGINAL_SELECTION")
-    selected = review_project_instructions(trusted=True, files=(source,))
+    selected = ProjectInstructions.load(trusted=True, files=(source,))
     original = Agent(model="test-model", project_instructions=selected)
     plain = Agent(model="test-model")
     storage = InMemorySessionStorage()
@@ -642,7 +661,7 @@ def test_stored_selection_requires_live_binding_and_rechecks_files(mock_model, t
 
     source = tmp_path / "selected"
     source.write_text("BEFORE")
-    selected = review_project_instructions(trusted=True, files=(source,))
+    selected = ProjectInstructions.load(trusted=True, files=(source,))
     agent = Agent(model="test-model", project_instructions=selected)
     storage = InMemorySessionStorage()
     mock_model.reply("Original")

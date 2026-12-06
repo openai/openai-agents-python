@@ -126,10 +126,9 @@ Call `await lookup_in_sandbox(sandbox, model, entitled)`. The server starts in t
 Opening a workspace gives the agent access to built-in tools. It does not load personal or project guidance. To select guidance, first verify that your application trusts the directory and its files. Pass an absolute path as `project` and inspect the selected sources and text before you run the agent.
 
 ```python
-from openai_agents.codex import Agent
-from openai_agents.codex.extensions.project_instructions import review_project_instructions
+from openai_agents.codex import Agent, ProjectInstructions
 
-selection = review_project_instructions(trusted=True, root=project)
+selection = ProjectInstructions.load(root=project, trusted=True)
 for source in selection.sources:
     print(source.path, source.sha256)
 print(selection.instructions)

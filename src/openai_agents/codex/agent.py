@@ -85,7 +85,7 @@ class Agent:
     """Use reviewed project guidance at its original user instruction level.
 
     None disables unmanaged project and personal discovery. Use
-    ``review_project_instructions(trusted=True, ...)`` and review the selected text
+    ``ProjectInstructions.load(root=project, trusted=True)`` and review the selected text
     and sources before opening. The SDK rechecks the files when the session opens
     and holds the selection fixed for that session. This option preserves managed
     restrictions and leaves tools, skills and hooks unchanged. Restoring a saved

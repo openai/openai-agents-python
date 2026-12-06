@@ -1,7 +1,7 @@
 """Host-selected guidance, independent of workspace and tool access.
 
 Importing this module reads no files. Select trusted sources explicitly with
-``review_project_instructions`` and inspect the text and source receipts before
+``ProjectInstructions.load`` and inspect the text and source receipts before
 passing the snapshot as ``Agent(project_instructions=...)``. Session setup
 rechecks the selection and disables the native discovery pass. Active sessions
 keep their reviewed text; closing a session does not erase model history.
@@ -20,7 +20,6 @@ __all__ = [
     "InstructionSource",
     "ProjectInstructions",
     "load_project_instructions",
-    "review_project_instructions",
 ]
 
 
@@ -44,7 +43,7 @@ class InstructionSource:
 
 @dataclass(frozen=True)
 class ProjectInstructions:
-    """Snapshot and explicit selection settings.
+    """Project guidance and the files it came from. Use ``ProjectInstructions.load`` to read it.
 
     ``sha256`` hashes the exact selected UTF-8 text.
     Sources follow first-use order; each file contributes text only once.
@@ -62,7 +61,59 @@ class ProjectInstructions:
     root_markers: tuple[str, ...] | None = None
     files: tuple[Path, ...] = ()
 
-    def revalidate(self) -> str:
+    @staticmethod
+    def load(
+        *,
+        trusted: bool,
+        user_file: Path | None = None,
+        files: tuple[Path, ...] = (),
+        root: Path | None = None,
+        cwd: Path | None = None,
+        root_markers: tuple[str, ...] = (".git",),
+        fallback_filenames: tuple[str, ...] = (),
+        import_files: tuple[Path, ...] = (),
+        max_bytes: int = 32_768,
+    ) -> "ProjectInstructions":
+        """Read guidance from files the application trusts.
+
+        Set trusted=True only after deciding the sources are safe to read.
+        Inspect the returned instructions and sources before passing the snapshot
+        to an Agent. The SDK checks the files again when the session opens.
+
+        Personal guidance requires user_file; no home/config lookup occurs. Order is
+        personal file, explicit files, then ancestor-to-cwd project guidance. root is
+        a search ceiling. The nearest marker starts the chain; without one, only cwd
+        participates. Each directory contributes its first existing file in order:
+        AGENTS.override.md, AGENTS.md, then fallback_filenames. Empty files shadow
+        lower-priority names. With no root, only the explicit files are read.
+
+        Imports require individual import_files grants; traversal and symlinks fail.
+        max_bytes bounds raw bytes across unique sources, including import lines.
+        Loading instructions grants no tools or workspace access.
+        """
+        if trusted is not True:
+            raise PermissionError("Explicitly trust instruction sources before reading")
+        filenames: tuple[str, ...] = ()
+        if root is not None:
+            filenames = ("AGENTS.override.md", "AGENTS.md", *fallback_filenames)
+            cwd = root if cwd is None else cwd
+        else:
+            if cwd is not None or not (user_file or files):
+                raise ValueError("Select explicit files or provide a project root")
+            root = cwd = Path(user_file or files[0]).parent
+        return _load(
+            root=root,
+            cwd=cwd,
+            user_file=user_file,
+            filenames=filenames,
+            max_bytes=max_bytes,
+            allow_imports=bool(import_files),
+            import_files=import_files,
+            root_markers=root_markers,
+            files=files,
+        )
+
+    def _revalidate(self) -> str:
         """Fail if selected files or discovery precedence changed since review."""
         current = _load(
             root=self.root,
@@ -84,56 +135,7 @@ class ProjectInstructions:
         return hashlib.sha256(self.instructions.encode("utf-8")).hexdigest()
 
 
-def review_project_instructions(
-    *,
-    trusted: bool = False,
-    user_file: Path | None = None,
-    files: tuple[Path, ...] = (),
-    root: Path | None = None,
-    cwd: Path | None = None,
-    root_markers: tuple[str, ...] = (".git",),
-    fallback_filenames: tuple[str, ...] = (),
-    import_files: tuple[Path, ...] = (),
-    max_bytes: int = 32_768,
-) -> ProjectInstructions:
-    """Read only host-selected, trusted guidance. Unknown trust denies all reads.
-
-    Personal guidance requires user_file; no home/config lookup occurs. Order is
-    personal file, explicit files, then ancestor-to-cwd project guidance. root is
-    a search ceiling. The nearest marker starts the chain; without one, only cwd
-    participates. Each directory contributes its first existing file in order:
-    AGENTS.override.md, AGENTS.md, then fallback_filenames. Empty files shadow
-    lower-priority names. With no root, only the explicit files are read.
-
-    Imports require individual import_files grants; traversal and symlinks fail.
-    max_bytes bounds raw bytes across unique sources, including import lines.
-    Review instructions and sources, then pass the object to
-    Agent(project_instructions=...). No executor or tool is granted by selection.
-    """
-    if trusted is not True:
-        raise PermissionError("Explicitly trust instruction sources before reading")
-    filenames: tuple[str, ...] = ()
-    if root is not None:
-        filenames = ("AGENTS.override.md", "AGENTS.md", *fallback_filenames)
-        cwd = root if cwd is None else cwd
-    else:
-        if cwd is not None or not (user_file or files):
-            raise ValueError("Select explicit files or provide a project root")
-        root = cwd = Path(user_file or files[0]).parent
-    return _load(
-        root=root,
-        cwd=cwd,
-        user_file=user_file,
-        filenames=filenames,
-        max_bytes=max_bytes,
-        allow_imports=bool(import_files),
-        import_files=import_files,
-        root_markers=root_markers,
-        files=files,
-    )
-
-
-@_deprecated("Use review_project_instructions and Agent.project_instructions.", category=None)
+@_deprecated("Use ProjectInstructions.load and Agent.project_instructions.", category=None)
 def load_project_instructions(
     *,
     root: Path,
@@ -144,7 +146,7 @@ def load_project_instructions(
     allow_imports: bool = False,
     import_files: tuple[Path, ...] = (),
 ) -> ProjectInstructions:
-    """Deprecated. Prefer review_project_instructions for precedence and trust checks.
+    """Deprecated. Prefer ProjectInstructions.load for precedence and trust checks.
 
     The legacy loader preserves its original all-filenames ordering. Pass the
     snapshot as Agent.project_instructions to prevent native duplicate discovery.

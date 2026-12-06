@@ -643,7 +643,7 @@ def _prepare_session(
     guidance = agent.project_instructions
     if guidance is not None and not isinstance(guidance, ProjectInstructions):
         raise TypeError("project_instructions must be a reviewed ProjectInstructions or None")
-    selected_instructions = guidance.revalidate() if guidance is not None else ""
+    selected_instructions = guidance._revalidate() if guidance is not None else ""
     append = agent.instructions_mode == "codex"
     params: dict[str, Any] = {
         "approval_policy": policy,
