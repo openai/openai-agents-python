@@ -104,7 +104,7 @@ from ..logger import log_tool_action_error, logger
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
-from ..run_state import RunState
+from ..run_state import RunState, _NestedApprovalOwner
 from ..tool import (
     ApplyPatchTool,
     CodeInterpreterTool,
@@ -1622,6 +1622,7 @@ async def resolve_interrupted_turn(
     rerun_function_call_ids: set[str] = set()
     pending_interruptions: list[ToolApprovalItem] = []
     pending_interruption_keys: set[str | int | ToolApprovalItem] = set()
+    carried_nested_interruptions: dict[ToolApprovalItem, _NestedApprovalOwner] = {}
     stable_function_approval_sources: dict[int, ToolApprovalItem] = {}
 
     def _has_output_item(call_id: str, expected_type: str) -> bool:
@@ -1847,7 +1848,7 @@ async def resolve_interrupted_turn(
         return False
 
     def _add_pending_interruption(
-        item: ToolApprovalItem | None, *, nested_item: ToolApprovalItem | None = None
+        item: ToolApprovalItem | None, *, nested_owner: _NestedApprovalOwner | None = None
     ) -> None:
         if item is None:
             return
@@ -1870,11 +1871,13 @@ async def resolve_interrupted_turn(
         if _approval_matches_agent(item):
             key = get_tool_approval_item_call_id(item) or id(item.raw_item)
         else:
-            key = nested_item if nested_item is not None else item
+            key = nested_owner.item if nested_owner is not None else item
         if key in pending_interruption_keys:
             return
         pending_interruption_keys.add(key)
         pending_interruptions.append(item)
+        if nested_owner is not None:
+            carried_nested_interruptions[item] = nested_owner
 
     def _approval_persisted_lookup_key(
         approval: ToolApprovalItem,
@@ -2641,7 +2644,7 @@ async def resolve_interrupted_turn(
     for original_approval in pending_approval_items:
         if not _approval_matches_agent(original_approval):
             nested_approval = (
-                run_state._find_nested_approval_state(original_approval)
+                run_state._find_nested_approval_owner(original_approval)
                 if run_state is not None
                 else None
             )
@@ -2656,8 +2659,8 @@ async def resolve_interrupted_turn(
                     continue
                 _add_pending_interruption(original_approval)
                 continue
-            nested_state, nested_item = nested_approval
-            nested_context = nested_state._context
+            nested_item = nested_approval.item
+            nested_context = nested_approval.state._context
             nested_call_id = get_tool_approval_item_call_id(nested_item)
             nested_status = (
                 nested_context.get_approval_status(
@@ -2670,7 +2673,7 @@ async def resolve_interrupted_turn(
                 else None
             )
             if nested_status is None:
-                _add_pending_interruption(original_approval, nested_item=nested_item)
+                _add_pending_interruption(original_approval, nested_owner=nested_approval)
             continue
         approval_snapshot = validated_function_approval_items.get(original_approval)
         if approval_snapshot is None:
@@ -2891,6 +2894,12 @@ async def resolve_interrupted_turn(
             )
         _register_tool_call_items(context_wrapper, [item])
 
+    prior_child_results = (
+        [_cached_nested_result(run) for run in function_tool_runs]
+        if carried_nested_interruptions
+        else []
+    )
+
     try:
         (
             function_results,
@@ -2924,6 +2933,29 @@ async def resolve_interrupted_turn(
                 ),
             ]
         raise
+
+    if carried_nested_interruptions:
+        # A resumed child publishes its current approvals. The parent's carried
+        # copies remain pending until it publishes a result. An in-flight checkpoint
+        # can also be returned after a child fails, so it is not a publication.
+        replaced_child_results = {
+            id(previous)
+            for previous, current in zip(prior_child_results, function_results, strict=True)
+            if previous is not None
+            and current.agent_run_result is not None
+            and current.agent_run_result is not previous
+            and get_agent_tool_resume_state(current.agent_run_result) is None
+        }
+        superseded_items = {
+            item: owner.item
+            for item, owner in carried_nested_interruptions.items()
+            if id(owner.child_result) in replaced_child_results
+        }
+        if superseded_items:
+            pending_interruptions[:] = [
+                item for item in pending_interruptions if item not in superseded_items
+            ]
+            pending_interruption_keys.difference_update(superseded_items.values())
 
     for interruption in _collect_tool_interruptions(
         function_results=function_results,
