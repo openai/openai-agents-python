@@ -5,10 +5,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from os import PathLike
 from types import EllipsisType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 from typing_extensions import deprecated as _deprecated
 
+from openai_agents.codex import model_input
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError, RunError
@@ -21,9 +22,6 @@ from openai_agents.codex.session import Session
 from openai_agents.codex.store import ConversationStore, SessionStorage, _lock_conversation
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import FunctionTool, Tool, function_tool
-
-if TYPE_CHECKING:
-    from openai_agents.codex.model_input import CallModelInputFilter
 
 
 @dataclass(frozen=True)
@@ -155,17 +153,18 @@ class Agent:
         storage: SessionStorage | None = None,
         session_id: str | None = None,
         provider: ModelProvider | None = None,
-        call_model_input_filter: "CallModelInputFilter | None" = None,
+        model_input_filter: model_input.ModelInputFilter | None = None,
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
 
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
 
-        Use `call_model_input_filter` to replace the main agent's model input
-        for each request. It receives and returns `ModelInputData` and may
+        Use `model_input_filter` to replace the main agent's model input
+        for each request. It receives and returns `ModelInput` and may
         be async. Its edits stay out of conversation history. Supply the
-        filter again when reopening. See `openai_agents.codex.model_input`
+        filter again when reopening. Filtered requests have a 16 MiB limit,
+        including history and images. See `openai_agents.codex.model_input`
         for an example and the loopback HTTP requirements.
         """
         return Session(
@@ -177,7 +176,7 @@ class Agent:
             storage=storage,
             session_id=session_id,
             provider=provider,
-            call_model_input_filter=call_model_input_filter,
+            model_input_filter=model_input_filter,
         )
 
     async def run(
@@ -194,7 +193,7 @@ class Agent:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
-        call_model_input_filter: "CallModelInputFilter | None" = None,
+        model_input_filter: model_input.ModelInputFilter | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
@@ -206,13 +205,13 @@ class Agent:
         - `store=` and `conversation_id=` → start a session with `storage=`. To resume,
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
 
-        See `Agent.session` for `call_model_input_filter`.
+        See `Agent.session` for `model_input_filter`.
         """
         text = _turn_input(input, text)
         run_steps = _model_steps.get()
         if run_steps is not None:
             options = (
-                call_model_input_filter,
+                model_input_filter,
                 workspace,
                 sandbox,
                 state,
@@ -240,7 +239,7 @@ class Agent:
                 storage=storage,
                 session_id=session_id,
                 provider=provider,
-                call_model_input_filter=call_model_input_filter,
+                model_input_filter=model_input_filter,
                 store=store,
                 conversation_id=conversation_id,
             )
@@ -261,7 +260,7 @@ class Agent:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
-        call_model_input_filter: "CallModelInputFilter | None" = None,
+        model_input_filter: model_input.ModelInputFilter | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
@@ -273,7 +272,7 @@ class Agent:
         - `store=` and `conversation_id=` → start a session with `storage=`. To resume,
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
 
-        See `Agent.session` for `call_model_input_filter`.
+        See `Agent.session` for `model_input_filter`.
         """
         text = _turn_input(input, text)
         if store is not None and storage is not None:
@@ -290,7 +289,7 @@ class Agent:
                     storage=storage,
                     session_id=session_id,
                     provider=provider,
-                    call_model_input_filter=call_model_input_filter,
+                    model_input_filter=model_input_filter,
                 ) as session,
                 aclosing(session.stream(text)) as events,
             ):

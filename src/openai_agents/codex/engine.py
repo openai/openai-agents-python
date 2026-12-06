@@ -49,8 +49,8 @@ from openai_agents.codex.tool import (
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
 
 if TYPE_CHECKING:
+    from openai_agents.codex._filtered_requests import _FilteredRequests
     from openai_agents.codex.agent import Agent
-    from openai_agents.codex.model_input import _FilteredRequests
 
 
 class _NativeEngine(Protocol):

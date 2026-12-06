@@ -15,6 +15,7 @@ from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnCo
 from openai_agents.codex.environment import Environment, _resolve_environment
 from openai_agents.codex.errors import EngineError, RunError, _is_resumable_refusal
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
+from openai_agents.codex.model_input import ModelInputFilter
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -27,7 +28,6 @@ from openai_agents.codex.store import (
 from openai_agents.codex.stream import _turn_stream
 
 if TYPE_CHECKING:
-    from openai_agents.codex import model_input
     from openai_agents.codex.agent import Agent
 
 
@@ -75,7 +75,7 @@ class Session:
         storage: SessionStorage | None = None,
         session_id: str | None = None,
         provider: ModelProvider | None = None,
-        call_model_input_filter: model_input.CallModelInputFilter | None = None,
+        model_input_filter: ModelInputFilter | None = None,
     ) -> None:
         self._agent = agent
         self._provider = _provider(provider)
@@ -91,7 +91,7 @@ class Session:
         self._environment = _resolve_environment(environment, workspace, sandbox)
         self._state = ConversationState(deepcopy(state)) if state is not None else None
         self._engine = Engine()
-        self._input_filter = call_model_input_filter
+        self._input_filter = model_input_filter
         self._callbacks: _Callbacks | None = None
         self._lifecycle = asyncio.Lock()
         self._entered = False
@@ -106,7 +106,7 @@ class Session:
         storage: SessionStorage,
         environment: Environment | EllipsisType = ...,
         provider: ModelProvider | None = None,
-        call_model_input_filter: model_input.CallModelInputFilter | None = None,
+        model_input_filter: ModelInputFilter | None = None,
     ) -> Session:
         """Resume without an executor. Use agent.session() for current tools and permissions."""
         _validate_id(session_id)
@@ -116,7 +116,7 @@ class Session:
             session_id=session_id,
             environment=environment,
             provider=provider,
-            call_model_input_filter=call_model_input_filter,
+            model_input_filter=model_input_filter,
         )
 
     def _bind(self) -> Agent:
@@ -158,7 +158,7 @@ class Session:
                         raise EngineError(f"Session {self.id!r} already exists")
                     agent = self._bind()
                     if self._input_filter is not None:
-                        from openai_agents.codex.model_input import _FilteredRequests
+                        from openai_agents.codex._filtered_requests import _FilteredRequests
 
                         self._engine._filter = await _FilteredRequests.open(
                             self._input_filter, self._provider
