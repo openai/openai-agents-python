@@ -66,6 +66,38 @@ class _CompactionSnapshot:
     complete: bool
     replace_suffix: Callable[[int, list[TResponseInputItem]], Awaitable[bool]]
 
+    @classmethod
+    def from_raw_items(
+        cls,
+        items: list[TResponseInputItem],
+        complete: bool,
+        replace: Callable[[int, list[TResponseInputItem], list[int] | None], Awaitable[bool]],
+    ) -> _CompactionSnapshot:
+        """Omit nulls from history while retaining their raw comparison positions.
+
+        The replacement receives a raw start index and selected raw item positions.
+        Positions are None for the unchanged all-visible path and otherwise nonempty.
+        The backend still owns comparison, deletion and the transaction.
+        """
+        positions = (
+            [index for index, item in enumerate(items) if item is not None]
+            if any(item is None for item in items)
+            else None
+        )
+
+        async def replace_suffix(start: int, output: list[TResponseInputItem]) -> bool:
+            if positions is None:
+                return await replace(start, output, None)
+            selected = positions[start:]
+            if not selected:
+                return False
+            # A full replacement must also compare leading null rows for concurrent edits.
+            raw_start = 0 if start == 0 else selected[0]
+            return await replace(raw_start, output, selected)
+
+        visible = items if positions is None else [items[index] for index in positions]
+        return cls(visible, complete, replace_suffix)
+
 
 @runtime_checkable
 class Session(Protocol):

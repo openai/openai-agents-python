@@ -479,7 +479,9 @@ class SQLAlchemySession(SessionABC):
         except (json.JSONDecodeError, TypeError):
             return None
 
-        async def replace_suffix(start: int, output: list[TResponseInputItem]) -> bool:
+        async def replace_suffix(
+            start: int, output: list[TResponseInputItem], selected: list[int] | None
+        ) -> bool:
             expected = rows[start:]
             if not expected:
                 return False
@@ -536,7 +538,11 @@ class SQLAlchemySession(SessionABC):
                         await sess.execute(
                             delete(messages).where(
                                 messages.c.session_id == self.session_id,
-                                messages.c.id.in_([row.id for row in expected]),
+                                messages.c.id.in_(
+                                    [row.id for row in expected]
+                                    if selected is None
+                                    else [rows[index].id for index in selected]
+                                ),
                             )
                         )
                         await sess.execute(
@@ -548,7 +554,7 @@ class SQLAlchemySession(SessionABC):
 
             return await _await_mutation(self._run_sqlite_write_with_retry(replace))
 
-        return _CompactionSnapshot(items, complete, replace_suffix)
+        return _CompactionSnapshot.from_raw_items(items, complete, replace_suffix)
 
     async def add_items(self, items: list[TResponseInputItem]) -> None:
         """Add new items to the conversation history.
