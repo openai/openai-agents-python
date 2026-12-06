@@ -3895,7 +3895,7 @@ for an example and the loopback HTTP requirements.</p>
 
         <p>Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.</p>
 <p>Pass a <code>RunHooks</code> instance and optional <code>context</code> to observe agent
-activation, handoffs and the final answer. Set command hooks on the agent.</p>
+activation, handoffs, local tool calls and the final answer. Set command hooks on the agent.</p>
 <p><code>max_turns</code> limits the main agent to 10 model calls by default, including
 handoffs. Each call counts once regardless of how many tools it requests.
 Set <code>None</code> to remove the cap. Exceeding it raises <code>MaxTurnsExceeded</code>
