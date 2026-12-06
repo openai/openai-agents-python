@@ -455,6 +455,35 @@ def test_omitted_resume_controls_retain_saved_compaction_policy(wires, route, po
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stored", [False, True])
+def test_resume_rejects_inherited_auto_compaction_with_a_decision_before_open(wires, stored):
+    class NamedAgent(Agent):
+        def __post_init__(self):
+            self.model = self.model.strip()
+
+    async def run():
+        store = InMemorySessionStorage()
+        original = Agent(model="fixture", limits=RunLimits(auto_compact=True))
+        async with original.session(storage=store) as session:
+            first = await session.run("Original")
+        assert first.state["version"] == 4
+        for agent_type in (Agent, NamedAgent):
+            app = agent_type(model="fixture", should_trigger_compaction=lambda _: False)
+            with pytest.raises((ValueError, RunError), match="Disable native auto_compact"):
+                if stored:
+                    await app.stream(
+                        "Continue", storage=store, session_id=session.id, environment=None
+                    ).get_final_result()
+                else:
+                    await app.run("Continue", state=first.state)
+            assert wires[-1].closed and not wires[-1].messages
+            assert app.limits is None
+        async with store.lock(session.id) as saved:
+            assert saved.state == first.state
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("route", ["raw", "stored"])
 def test_resume_can_explicitly_replace_compaction_policy(wires, route):
     async def run():
@@ -1003,6 +1032,32 @@ def test_after_turn_compaction_failure_preserves_completed_user_evidence(
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
+def test_callback_cannot_change_during_opening_checkpoint_commit(wires):
+    async def run():
+        decisions = []
+
+        def veto(_state):
+            decisions.append("veto")
+            return False
+
+        store = CommitGate()
+        store.armed = True
+        app = Agent(model="fixture", should_trigger_compaction=veto)
+        work = asyncio.create_task(app.run("Original", storage=store))
+        try:
+            await store.entered.wait()
+            app.should_trigger_compaction = lambda _: True
+        finally:
+            store.release.set()
+        result = await work
+        assert decisions == ["veto"]
+        assert wires[0].runs == [{"text": "Original"}]
+        assert result.state["sdk_settings"]["needs_compaction_decision"]
+        assert (await app.run("New session")).state["items"][0]["type"] == "compaction"
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
 def test_after_turn_callback_binding_is_fixed_for_the_open_session(wires):
     calls = []
 
@@ -1266,5 +1321,169 @@ def test_legacy_omitted_limits_resume_off_without_rewriting_settings(wires, rout
         assert result.state["sdk_settings"] == recorded == first.state["sdk_settings"]
         assert current.limits is None
         assert wires[1].runs == [{"text": "Continue"}]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("route", ["raw", "stored"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_provider",
+        "missing_decision",
+        "integer_provider",
+        "string_decision",
+        "null_provider",
+        "missing_limits",
+        "null_limits",
+        "missing_auto",
+        "missing_optional",
+        "foreign_budget",
+        "mixed_budget",
+        "string_auto",
+        "integer_auto",
+        "invalid_threshold",
+    ],
+)
+def test_incomplete_or_foreign_compaction_settings_reject_before_open(wires, route, fault):
+    async def run():
+        store = InMemorySessionStorage()
+        provider = ModelProvider(base_url="http://127.0.0.1:1/v1", api_key="synthetic-key")
+        app = Agent(model="fixture", limits=RunLimits(), should_trigger_compaction=lambda _: False)
+        async with app.session(storage=store, provider=provider, environment=None) as original:
+            first = await original.run("Original")
+        state = ConversationState.from_json(first.state.to_json())
+        saved = state["sdk_settings"]
+        assert saved["version"] == state["version"] == 4
+        if fault == "missing_provider":
+            del saved["needs_provider"]
+        elif fault == "missing_decision":
+            del saved["needs_compaction_decision"]
+        elif fault == "integer_provider":
+            saved["needs_provider"] = 1
+        elif fault == "string_decision":
+            saved["needs_compaction_decision"] = "false"
+        elif fault == "null_provider":
+            saved["needs_provider"] = None
+        elif fault == "missing_limits":
+            del saved["agent"]["limits"]
+        elif fault == "null_limits":
+            saved["agent"]["limits"] = None
+        elif fault == "missing_auto":
+            del saved["agent"]["limits"]["auto_compact"]
+        elif fault == "missing_optional":
+            del saved["agent"]["limits"]["compact_prompt"]
+        elif fault == "foreign_budget":
+            saved["agent"]["limits"] = {"max_steps": 3}
+        elif fault == "mixed_budget":
+            saved["agent"]["limits"]["max_steps"] = 3
+        elif fault == "string_auto":
+            saved["agent"]["limits"]["auto_compact"] = "false"
+        elif fault == "integer_auto":
+            saved["agent"]["limits"]["auto_compact"] = 0
+        else:
+            saved["agent"]["limits"]["auto_compact_token_limit"] = 100
+        before = deepcopy(state)
+        if route == "stored":
+            async with store.lock(original.id) as record:
+                record.state = state
+        # Live bindings cannot make an incomplete saved contract valid.
+        current = Agent(model="fixture", should_trigger_compaction=lambda _: False)
+        with pytest.raises(RunError) as error:
+            if route == "raw":
+                await current.run("Must not dispatch", state=state, provider=provider)
+            else:
+                await current.run(
+                    "Must not dispatch",
+                    storage=store,
+                    session_id=original.id,
+                    environment=None,
+                    provider=provider,
+                )
+        assert error.value.code == "invalid_state"
+        assert state == before
+        assert sum(len(wire.runs) for wire in wires) == 1
+        assert not any(
+            message["method"] == "open" for wire in wires[1:] for message in wire.messages
+        )
+        if route == "stored":
+            async with store.lock(original.id) as record:
+                assert record.state == before
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("route", ["raw", "stored"])
+def test_compaction_writer_roundtrip_retains_both_live_requirements(wires, route):
+    async def run():
+        store = InMemorySessionStorage()
+        provider = ModelProvider(base_url="http://127.0.0.1:1/v1", api_key="synthetic-key")
+        seen = []
+
+        def decide(state):
+            seen.append(state)
+            return False
+
+        app = Agent(model="fixture", limits=RunLimits(), should_trigger_compaction=decide)
+        async with app.session(storage=store, provider=provider, environment=None) as original:
+            first = await original.run("Original")
+        state = ConversationState.from_json(first.state.to_json())
+        assert state["sdk_settings"]["needs_provider"] is True
+        assert state["sdk_settings"]["needs_compaction_decision"] is True
+        current = Agent(model="fixture", should_trigger_compaction=decide)
+        if route == "raw":
+            result = await current.run("Continue", state=state, provider=provider)
+        else:
+            result = await current.run(
+                "Continue",
+                storage=store,
+                session_id=original.id,
+                environment=None,
+                provider=provider,
+            )
+        assert result.state["sdk_settings"] == state["sdk_settings"]
+        assert result.state["version"] == 4
+        assert len(seen) == 2
+        assert wires[1].messages[0]["params"]["state"]["version"] == 1
+        assert wires[1].messages[0]["params"]["limits"]["auto_compact"] is False
+        assert sum(len(wire.runs) for wire in wires) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("route", ["raw", "stored"])
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_older_settings_writer_roundtrips_remain_supported(wires, route, version):
+    async def run():
+        store = InMemorySessionStorage()
+        provider = (
+            ModelProvider(base_url="http://127.0.0.1:1/v1", api_key="synthetic-key")
+            if version == 3
+            else None
+        )
+
+        @function_tool(input_transform=lambda args: args)
+        def record(value: int) -> str:
+            return str(value)
+
+        app = Agent(model="fixture", tools=[record] if version == 2 else [])
+        async with app.session(storage=store, provider=provider, environment=None) as original:
+            first = await original.run("Original")
+        state = ConversationState.from_json(first.state.to_json())
+        assert state["sdk_settings"]["version"] == version
+        assert "needs_provider" not in state["sdk_settings"]
+        assert "needs_compaction_decision" not in state["sdk_settings"]
+        if route == "raw":
+            result = await app.run("Continue", state=state, provider=provider)
+        else:
+            result = await app.run(
+                "Continue",
+                storage=store,
+                session_id=original.id,
+                environment=None,
+                provider=provider,
+            )
+        assert result.state["sdk_settings"]["version"] == version
+        assert sum(len(wire.runs) for wire in wires) == 2
 
     asyncio.run(run())

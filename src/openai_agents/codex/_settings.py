@@ -1,15 +1,16 @@
 """Portable settings saved alongside the Codex thread history."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from os import fspath
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from openai_agents.codex.agent import Agent
 from openai_agents.codex.environment import Environment, LocalEnvironment
 from openai_agents.codex.errors import RunError
+from openai_agents.codex.limits import RunLimits
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.tool import FunctionTool
 
@@ -73,7 +74,28 @@ class SessionSettings:
 
     @staticmethod
     def read(value: Any) -> "SessionSettings":
-        settings = _settings.validate_python(value)
+        compaction = isinstance(value, dict) and value.get("version") == 4
+        if compaction:
+            agent = value.get("agent")
+            limits = agent.get("limits") if isinstance(agent, dict) else None
+            # Validate the writer's shape before defaults or extra-field filtering
+            # can erase a foreign policy or a required live binding.
+            if (
+                not isinstance(limits, dict)
+                or set(limits) != {item.name for item in fields(RunLimits)}
+                or type(limits.get("auto_compact")) is not bool
+                or any(
+                    type(value.get(key)) is not bool
+                    for key in ("needs_provider", "needs_compaction_decision")
+                )
+            ):
+                raise RunError("Invalid compaction settings", code="invalid_state")
+        try:
+            settings = _settings.validate_python(value)
+        except ValidationError as error:
+            if compaction:
+                raise RunError("Invalid compaction settings", code="invalid_state") from error
+            raise
         agent = settings.agent
         if (
             agent.hooks
@@ -129,8 +151,6 @@ def settings_for(
         sandbox_id = environment.id
         directory = fspath(environment.cwd)
     if agent.should_trigger_compaction is not None and agent.limits is None:
-        from openai_agents.codex.limits import RunLimits
-
         agent = replace(agent, limits=RunLimits())
     settings = SessionSettings(
         # Earlier readers must reject snapshots that require newer live bindings.

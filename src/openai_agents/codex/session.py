@@ -158,6 +158,8 @@ class Session:
                     elif self._storage is not None and record.state is not None:
                         raise EngineError(f"Session {self.id!r} already exists")
                     agent = self._bind()
+                    # Bind the decision with the settings before startup or storage can suspend.
+                    predicate = agent.should_trigger_compaction
                     callbacks, self._state = await self._engine._open_session(
                         agent,
                         self._environment,
@@ -186,7 +188,7 @@ class Session:
                 if record.state is not None:
                     self._state = record.state
                 self._callbacks = callbacks
-                self._compaction_predicate = agent.should_trigger_compaction
+                self._compaction_predicate = predicate
             except BaseException:
                 await self._engine._close()
                 raise

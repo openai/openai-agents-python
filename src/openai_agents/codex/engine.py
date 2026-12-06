@@ -449,11 +449,8 @@ class Engine:
                     )
                 bound_agent = settings.bind(agent)
                 if bound_agent is not agent:
-                    from openai_agents.codex.limits import RunLimits
-
-                    assert isinstance(bound_agent.limits, RunLimits)
                     agent = bound_agent
-                    params["limits"] = asdict(bound_agent.limits)
+                    params["limits"] = _compaction_parameters(agent)
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
                 params["state"] = {**state, "version": 1}
@@ -647,6 +644,20 @@ def _model_parameters(tool: FunctionTool) -> dict[str, Any]:
     return original
 
 
+def _compaction_parameters(agent: Agent) -> dict[str, Any]:
+    from openai_agents.codex.limits import RunLimits
+
+    limits = agent.limits
+    if limits is not None and not isinstance(limits, RunLimits):
+        raise TypeError("limits requires RunLimits")
+    if limits is not None and limits.auto_compact and agent.should_trigger_compaction is not None:
+        raise RunError(
+            "Disable native auto_compact when using should_trigger_compaction",
+            code="unsupported_compaction",
+        )
+    return asdict(limits or RunLimits())
+
+
 def _prepare_session(
     agent: Agent,
     environment: Environment,
@@ -674,12 +685,8 @@ def _prepare_session(
     if agent.instructions_mode not in ("custom", "codex"):
         raise ValueError("instructions_mode must be 'custom' or 'codex'")
     append = agent.instructions_mode == "codex"
-    from openai_agents.codex.limits import RunLimits
-
-    limits = agent.limits
-    if limits is not None and not isinstance(limits, RunLimits):
-        raise TypeError("limits requires RunLimits")
     params: dict[str, Any] = {
+        "limits": _compaction_parameters(agent),
         "approval_policy": policy,
         "hooks": _hook_config(agent.hooks),
         "guardian": agent.guardian,
@@ -702,13 +709,6 @@ def _prepare_session(
         "web_search": web_search,
         "state": state,
     }
-    params["limits"] = asdict(limits or RunLimits())
-    if agent.should_trigger_compaction is not None:
-        if limits is not None and limits.auto_compact:
-            raise RunError(
-                "Disable native auto_compact when using should_trigger_compaction",
-                code="unsupported_compaction",
-            )
     mcp_results = [f.name for f in functions.values() if isinstance(f, _MCPResultTool)]
     if mcp_results:
         params["mcp_result_tools"] = mcp_results
