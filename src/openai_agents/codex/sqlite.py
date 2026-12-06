@@ -1,5 +1,6 @@
 """File-backed storage for sessions shared by workers on one machine."""
 
+import asyncio
 import hashlib
 import os
 import sqlite3
@@ -18,13 +19,26 @@ _RETIRED = bytes(100)
 
 
 class SQLiteSessionStorage:
-    """Persist snapshots in a local database. Workers share the same file path."""
+    """Persist snapshots in a local database. Workers share the same file path.
 
-    def __init__(self, path: str | os.PathLike[str]) -> None:
+    With persist_progress=True, sessions also save accepted input and completed
+    SDK items before finishing a turn. After worker loss, Session.resume() exposes
+    this progress as an interrupted, read-only snapshot. It cannot be executed;
+    progress items are not a portable native history or permission to retry.
+    Progress uses an incompatible version-4 envelope with the original portable
+    snapshot in sdk_native_state. Older readers must not execute its predecessor.
+    Wrap this store in FilteredConversationStore to redact every checkpoint.
+    Use storage= or agent.session(storage=...); the deprecated store= path
+    rejects progress mode before opening a session.
+    The default retains final-turn commit and rollback behavior.
+    """
+
+    def __init__(self, path: str | os.PathLike[str], *, persist_progress: bool = False) -> None:
         if os.fspath(path) == ":memory:":
             raise ValueError("Use InMemorySessionStorage for sessions in memory")
         self._path = Path(path).resolve()
         self._locks = self._path.with_name(self._path.name + ".locks")
+        self._persist_progress = persist_progress
 
     @staticmethod
     def _release(gate: sqlite3.Connection, lock: sqlite3.Connection, path: Path) -> None:
@@ -108,11 +122,34 @@ class SQLiteSessionStorage:
     async def lock(self, conversation_id: str) -> AsyncIterator[StoredConversation]:
         _validate_id(conversation_id)
         stack = ExitStack()
+        owner = asyncio.current_task()
+        active = True
+        record = None
         try:
             record = await run_sync(lambda: self._load(stack, conversation_id))
+            if self._persist_progress:
+
+                async def checkpoint() -> None:
+                    if not active:
+                        raise RuntimeError("Conversation lease has ended")
+                    if asyncio.current_task() is not owner:
+                        raise RuntimeError(
+                            "Checkpoint requires the task owning the conversation lease"
+                        )
+                    state = record.state
+                    if state is not None:
+                        await run_sync(lambda: self._save(conversation_id, state))
+
+                record._checkpoint = checkpoint
             yield record
             state = record.state
             if state is not None:
-                await run_sync(lambda: self._save(conversation_id, state))
+                if self._persist_progress:
+                    await record.checkpoint()
+                else:
+                    await run_sync(lambda: self._save(conversation_id, state))
         finally:
+            active = False
+            if record is not None:
+                record._checkpoint = None
             await run_sync(stack.close)

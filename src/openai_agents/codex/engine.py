@@ -33,7 +33,7 @@ from openai_agents.codex.events import (
     _turn_input,
 )
 from openai_agents.codex.hooks import _hook_config
-from openai_agents.codex.items import RunItem
+from openai_agents.codex.items import RunItem, _parse_item
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -95,6 +95,9 @@ class _TurnControl:
         self._pending: dict[str, asyncio.Task[None]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._tool_locks: dict[str, asyncio.Lock] = {}
+        self._receipt_thread: str | None = None
+        self._receipts: asyncio.Queue[tuple[RunItem, asyncio.Future[None]]] = asyncio.Queue()
+        self._settlements: set[asyncio.Future[None]] = set()
 
     def bind(self, engine: _NativeEngine, request_id: int) -> None:
         self._engine = engine
@@ -124,6 +127,8 @@ class _TurnControl:
     async def finish(self) -> None:
         for key in list(self._pending):
             self.cancel(key)
+        for settled in list(self._settlements):
+            settled.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         # A failed turn can close the native session before Python finishes forwarding its error.
@@ -149,6 +154,34 @@ class _TurnControl:
                 # Keep function invocations ordered within each Codex thread.
                 async with self._tool_locks.setdefault(request.thread_id, asyncio.Lock()):
                     output = await self._invoke(key, callbacks, request)
+                    if request.thread_id == self._receipt_thread:
+                        if key not in self._pending or self.stopping:
+                            return
+                        # The owning reader commits before this lock or result can
+                        # authorize another invocation or native continuation.
+                        item = _parse_item(
+                            {
+                                "type": "function_call_output",
+                                "call_id": request.call_id,
+                                "output": output["contentItems"],
+                            },
+                            output["success"],
+                        )
+                        settled: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                        self._settlements.add(settled)
+                        settled.add_done_callback(self._settlements.discard)
+                        self._receipts.put_nowait((item, settled))
+                        cancelled = False
+                        while not settled.done():
+                            try:
+                                await asyncio.shield(settled)
+                            except asyncio.CancelledError:
+                                cancelled = True
+                        if cancelled or settled.cancelled():
+                            raise asyncio.CancelledError
+                        if key in self._pending:
+                            _write(self._engine, {"id": key, "result": output})
+                        return
             else:
                 output = await _approve(callbacks.approve, request)
             if key in self._pending:
@@ -159,6 +192,42 @@ class _TurnControl:
                 self.interrupt()
         finally:
             self._pending.pop(key, None)
+
+    async def receive(
+        self,
+        native: _NativeEngine,
+        checkpoint: Callable[[RunItem], Awaitable[None]] | None,
+    ) -> dict[str, Any]:
+        if checkpoint is None:
+            return await _receive(native)
+        incoming = asyncio.create_task(_receive(native))
+        receipt = None
+        try:
+            while True:
+                receipt = asyncio.create_task(self._receipts.get())
+                await asyncio.wait((incoming, receipt), return_when=asyncio.FIRST_COMPLETED)
+                # Prefer any already-consumed receipt, even if both became ready.
+                if receipt.done():
+                    item, settled = receipt.result()
+                    try:
+                        await checkpoint(item)
+                    except BaseException as error:
+                        settled.cancel()
+                        self.failure = error
+                        self.interrupt()
+                        raise
+                    if not settled.done():
+                        settled.set_result(None)
+                else:
+                    receipt.cancel()
+                    await asyncio.gather(receipt, return_exceptions=True)
+                    return incoming.result()
+        finally:
+            if receipt is not None:
+                receipt.cancel()
+                await asyncio.gather(receipt, return_exceptions=True)
+            incoming.cancel()
+            await asyncio.gather(incoming, return_exceptions=True)
 
     async def _invoke(
         self, key: str, callbacks: _Callbacks, request: ApprovalRequest
@@ -369,6 +438,11 @@ class Engine:
         result = None
         try:
             async with _lock_conversation(store, conversation_id, state) as conversation:
+                if conversation._checkpoint is not None:
+                    raise RunError(
+                        "Progress checkpoints require storage= or agent.session(storage=...)",
+                        code="unsupported_storage",
+                    )
                 target = _resolve_environment(environment, workspace, sandbox)
                 callbacks, _ = await self._open_session(
                     agent, target, conversation.state, provider=_provider(provider)
@@ -403,6 +477,11 @@ class Engine:
         save_settings: bool = False,
         provider: ModelProvider | None = None,
     ) -> tuple[_Callbacks, ConversationState | None]:
+        if state is not None and "sdk_progress" in state:
+            raise RunError(
+                "Interrupted progress is read-only; uncertain work requires explicit recovery",
+                code="turn_interrupted",
+            )
         # Keep omission distinct from explicit None until resume checks have run.
         if environment is ...:
             environment = None
@@ -502,7 +581,11 @@ class Engine:
         return reply["result"]
 
     async def _stream_turn(
-        self, text: str, callbacks: _Callbacks, control: _TurnControl | None = None
+        self,
+        text: str,
+        callbacks: _Callbacks,
+        control: _TurnControl | None = None,
+        checkpoint: Callable[[RunItem], Awaitable[None]] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         items: list[RunItem] = []
         responses: list[ResponseUsage] = []
@@ -517,7 +600,7 @@ class Engine:
             while True:
                 if self._native is not native:
                     raise EngineError("Engine closed during the turn")
-                reply = await _receive(native)
+                reply = await control.receive(native, checkpoint)
                 if reply.get("method") == "callback/request":
                     control.dispatch(callbacks, reply)
                     continue
@@ -564,6 +647,8 @@ class Engine:
             failure.usage = usage
             raise
         except (KeyError, TypeError, ValueError, OSError) as error:
+            if control is not None and control.failure is error:
+                raise
             raise EngineError(f"Engine exchange failed: {error}") from error
         finally:
             if control is not None:

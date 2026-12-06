@@ -261,28 +261,33 @@ class Agent:
             raise ValueError("Pass either store or storage")
         result = None
         try:
-            async with (
-                _lock_conversation(store, conversation_id, state) as conversation,
-                self.session(
-                    environment=environment,
-                    workspace=workspace,
-                    sandbox=sandbox,
-                    state=conversation.state,
-                    storage=storage,
-                    session_id=session_id,
-                    provider=provider,
-                ) as session,
-                aclosing(session.stream(text)) as events,
-            ):
-                while True:
-                    event = await _next_turn_event(events)
-                    if isinstance(event, (RunResult, RunError)):
-                        result = event
-                        break
-                    yield event
-                conversation.state = result.state
-                if conversation_id is not None and result.state is not None:
-                    result.state["session_id"] = conversation_id
+            async with _lock_conversation(store, conversation_id, state) as conversation:
+                if conversation._checkpoint is not None:
+                    raise RunError(
+                        "Progress checkpoints require storage= or agent.session(storage=...)",
+                        code="unsupported_storage",
+                    )
+                async with (
+                    self.session(
+                        environment=environment,
+                        workspace=workspace,
+                        sandbox=sandbox,
+                        state=conversation.state,
+                        storage=storage,
+                        session_id=session_id,
+                        provider=provider,
+                    ) as session,
+                    aclosing(session.stream(text)) as events,
+                ):
+                    while True:
+                        event = await _next_turn_event(events)
+                        if isinstance(event, (RunResult, RunError)):
+                            result = event
+                            break
+                        yield event
+                    conversation.state = result.state
+                    if conversation_id is not None and result.state is not None:
+                        result.state["session_id"] = conversation_id
         except Exception as error:
             if isinstance(result, RunError):
                 raise error from result

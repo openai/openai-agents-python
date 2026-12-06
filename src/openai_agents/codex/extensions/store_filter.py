@@ -11,12 +11,23 @@ __all__ = ["FilteredConversationStore"]
 
 
 def _identity(state: ConversationState) -> tuple[object, ...]:
+    progress = state.get("sdk_progress", {})
     return (
         state.thread_id,
         state.get("session_id"),
         state["version"],
         state.codex_revision,
         tuple(child["thread_id"] for child in state.get("children", [])),
+        "sdk_progress" in state,
+        progress.get("status"),
+        progress.get("turn_id"),
+        tuple(
+            (item.get("type"), item.get("id"), item.get("call_id"))
+            for item in progress.get("items", [])
+        ),
+        _identity(ConversationState(state["sdk_native_state"]))
+        if "sdk_native_state" in state
+        else None,
     )
 
 
@@ -35,6 +46,9 @@ class FilteredConversationStore:
     identities and does not interpret native records.
 
     Filtering covers writes through this wrapper, including the first snapshot.
+    Progress checkpoints use the same transform. Preserve their sdk_progress
+    marker, status, turn_id and item identities; redact their input, item contents
+    and responses as needed. A callback receipt cannot be removed by redaction.
     Existing database pages, backups, logs, exceptions, results, and live state
     remain outside that guarantee. A live session may retain original content.
     Its portable checkpoint reflects the committed snapshot.
@@ -64,11 +78,11 @@ class FilteredConversationStore:
         """
         async with self._store.lock(conversation_id) as stored:
             record = StoredConversation(deepcopy(stored.state))
-            yield record
-            state = record.state
-            if state is None or state == stored.state:
-                stored.state = None
-            else:
+
+            async def filter_state() -> bool:
+                state = record.state
+                if state is None or state == stored.state:
+                    return False
                 identity = _identity(state)
                 filtered = await self._transform(deepcopy(state))
                 if not isinstance(filtered, ConversationState):
@@ -76,5 +90,21 @@ class FilteredConversationStore:
                 if identity != _identity(filtered):
                     raise ValueError("Transform must preserve conversation identities")
                 stored.state = deepcopy(filtered)
+                return True
+
+            if stored._checkpoint is not None:
+
+                async def checkpoint() -> None:
+                    if await filter_state():
+                        await stored.checkpoint()
+                        record.state = deepcopy(stored.state)
+
+                record._checkpoint = checkpoint
+            try:
+                yield record
+                if not await filter_state():
+                    stored.state = None
+            finally:
+                record._checkpoint = None
         if stored.state is not None:
             record.state = deepcopy(stored.state)

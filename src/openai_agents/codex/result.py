@@ -7,7 +7,12 @@ from openai_agents.codex.usage import Usage
 
 
 class ConversationState(dict[str, Any]):
-    """Conversation history through a completed or interrupted turn, ready to resume."""
+    """Conversation history through a completed or interrupted turn.
+
+    A version-4 progress envelope holds read-only sdk_progress observations and
+    the original portable snapshot under sdk_native_state, including its version.
+    Inspect it with Session.resume(), without executing or retrying uncertain work.
+    """
 
     @property
     def thread_id(self) -> str:

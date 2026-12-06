@@ -1,9 +1,9 @@
 """Storage contract for a conversation shared by independent workers."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
 from typing import Protocol
 
@@ -16,6 +16,24 @@ class StoredConversation:
     """The snapshot held under a lock. A new conversation starts with state=None."""
 
     state: ConversationState | None
+    _checkpoint: Callable[[], Awaitable[None]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    async def checkpoint(self) -> None:
+        """Commit progress while retaining the exclusive conversation lease.
+
+        Only an explicitly enabled backend supplies this capability. A successful
+        checkpoint survives a later exceptional exit; subsequent unsaved changes
+        still roll back. The backend must finish the write before releasing its
+        lease, including during cancellation. Await checkpoints in the task that
+        owns the lease, before leaving its context.
+        """
+        if self._checkpoint is None:
+            raise RunError(
+                "Storage does not support progress checkpoints", code="unsupported_storage"
+            )
+        await self._checkpoint()
 
 
 class ConversationStore(Protocol):
@@ -30,7 +48,9 @@ class ConversationStore(Protocol):
         Acquire even for an ID that has no snapshot yet. Yield a private copy.
         On normal exit, commit the new state if set, then release the lock.
         On exceptional exit, discard changes and release the lock. A worker
-        that loses the lock must be unable to commit its snapshot.
+        that loses the lock must be unable to commit its snapshot. An explicitly
+        enabled StoredConversation.checkpoint() commits an intermediate state
+        without releasing the lock; those earlier commits survive an exception.
         """
         ...
 
