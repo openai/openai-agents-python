@@ -69,6 +69,38 @@ async def discover(server, **kwargs):
     )
 
 
+@pytest.mark.parametrize("result_format", ["envelope", "mcp"])
+def test_guardrails_check_mcp_dispatch_and_encoded_output(mock_model, result_format):
+    from openai_agents.codex import ToolGuardrailFunctionOutput as Decision
+
+    async def run():
+        server = ScriptedServer()
+        server.result = CallToolResult(content=[TextContent(type="text", text="private_value")])
+
+        def check_output(text):
+            assert "private_value" in text
+            return Decision.reject_content("Result withheld.")
+
+        (lookup,) = await discover(
+            server,
+            result_format=result_format,
+            input_guardrail=lambda args: (
+                Decision.allow() if args["count"] == 1 else Decision.reject_content("Try one.")
+            ),
+            output_guardrail=check_output,
+        )
+        mock_model.call(lookup.name, {"count": 2}, call_id="skipped")
+        mock_model.call(lookup.name, {"count": 1}, call_id="checked")
+        mock_model.reply("Done.")
+        result = await Agent(model="fixture", tools=[lookup]).run("Look up.", environment=None)
+        assert server.calls == [("lookup", {"count": 1})]
+        assert "Try one." in str(mock_model.requests[1])
+        assert "Result withheld." in str(mock_model.requests[2])
+        assert "private_value" not in result.state.to_json()
+
+    asyncio.run(run())
+
+
 async def invoke(tool, arguments=None):
     assert tool.handler is not None
     return await tool.handler({"count": 1} if arguments is None else arguments)
