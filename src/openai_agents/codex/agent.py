@@ -14,10 +14,11 @@ from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook
+from openai_agents.codex.messages import InputCheck
 from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
-from openai_agents.codex.session import Session
+from openai_agents.codex.session import Session, _approve_input, _require_input_checks
 from openai_agents.codex.store import ConversationStore, SessionStorage, _lock_conversation
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import FunctionTool, Tool, function_tool
@@ -78,6 +79,14 @@ class Agent:
     """Set `"codex"` to append `instructions` to the default prompt with its generic agent identity.
 
     Codex supplies separate permission and skill messages in either mode.
+    """
+
+    input_check: InputCheck | None = None
+    """Require True before submitting each new text input, including on resume.
+
+    Errors, invalid replies and a 30-second timeout reject input before submission or saving.
+
+    Rebind on resume. Native subagent collaboration does not use Python destination checks.
     """
 
     def as_tool(
@@ -152,8 +161,11 @@ class Agent:
         storage: SessionStorage | None = None,
         session_id: str | None = None,
         provider: ModelProvider | None = None,
+        input_check: InputCheck | None = None,
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
+
+        input_check adds a required check on every turn. Rebind it when reopening the session.
 
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
@@ -167,6 +179,7 @@ class Agent:
             storage=storage,
             session_id=session_id,
             provider=provider,
+            input_check=input_check,
         )
 
     async def run(
@@ -183,8 +196,13 @@ class Agent:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
+        input_check: InputCheck | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
+
+        input_check adds a required check to Agent.input_check for this run.
+
+        Both checks must return True before submission. Rebind the run check on resume.
 
         The following arguments are deprecated.
 
@@ -214,6 +232,8 @@ class Agent:
                     "Model steps require a fresh conversation without storage or an executor",
                     code="unsupported_step",
                 )
+            if self.input_check is not None or input_check is not None:
+                raise RunError("Model steps do not support input checks", code="unsupported_step")
             return await run_steps(self, text)
         return await _drain(
             self.stream(
@@ -225,6 +245,7 @@ class Agent:
                 storage=storage,
                 session_id=session_id,
                 provider=provider,
+                input_check=input_check,
                 store=store,
                 conversation_id=conversation_id,
             )
@@ -245,6 +266,7 @@ class Agent:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
+        input_check: InputCheck | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
@@ -259,11 +281,19 @@ class Agent:
         text = _turn_input(input, text)
         if store is not None and storage is not None:
             raise ValueError("Pass either store or storage")
+        if not isinstance(text, str) or not text.strip():
+            raise RunError("Turn input is required", code="invalid_input")
+        checks = tuple(check for check in (self.input_check, input_check) if check is not None)
+        if any(not callable(check) for check in checks):
+            raise TypeError("input_check requires a callable")
+        await _approve_input(text, checks)
+        _require_input_checks(
+            checks, tuple(check for check in (self.input_check, input_check) if check is not None)
+        )
         result = None
         try:
-            async with (
-                _lock_conversation(store, conversation_id, state) as conversation,
-                self.session(
+            async with _lock_conversation(store, conversation_id, state) as conversation:
+                session = self.session(
                     environment=environment,
                     workspace=workspace,
                     sandbox=sandbox,
@@ -271,24 +301,32 @@ class Agent:
                     storage=storage,
                     session_id=session_id,
                     provider=provider,
-                ) as session,
-                aclosing(session.stream(text)) as events,
-            ):
-                while True:
-                    event = await _next_turn_event(events)
-                    if isinstance(event, (RunResult, RunError)):
-                        result = event
-                        break
-                    yield event
-                conversation.state = result.state
-                if conversation_id is not None and result.state is not None:
-                    result.state["session_id"] = conversation_id
+                    input_check=input_check,
+                )
+                _require_input_checks(checks, session._input_checks())
+                # Reuse this invocation's approval; the session rechecks it before dispatch.
+                session._initial_check = (checks, text)
+                try:
+                    async with session, aclosing(session.stream(text)) as events:
+                        while True:
+                            event = await _next_turn_event(events)
+                            if isinstance(event, (RunResult, RunError)):
+                                result = event
+                                break
+                            yield event
+                        conversation.state = result.state
+                        if conversation_id is not None and result.state is not None:
+                            result.state["session_id"] = conversation_id
+                finally:
+                    session._initial_check = None
         except Exception as error:
             if isinstance(result, RunError):
                 raise error from result
             raise
         if isinstance(result, RunError):
             raise result
+        if result is None:
+            raise EngineError("Stream ended before the result")
         yield result
 
 
@@ -316,6 +354,7 @@ class Runner:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
+        input_check: InputCheck | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         if not isinstance(agent, Agent):
@@ -330,6 +369,7 @@ class Runner:
             storage=storage,
             session_id=session_id,
             provider=provider,
+            input_check=input_check,
             store=store,
             conversation_id=conversation_id,
         )

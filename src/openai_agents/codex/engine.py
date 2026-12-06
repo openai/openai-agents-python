@@ -32,8 +32,10 @@ from openai_agents.codex.events import (
     _parse_event,
     _turn_input,
 )
+from openai_agents.codex.extensions.controls import _is_required_input_check
 from openai_agents.codex.hooks import _hook_config
 from openai_agents.codex.items import RunItem
+from openai_agents.codex.messages import InputCheck
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -368,11 +370,37 @@ class Engine:
         self._busy = True
         result = None
         try:
+            from openai_agents.codex.session import _approve_input, _require_input_checks
+
+            if not isinstance(text, str) or not text.strip():
+                raise RunError("Turn input is required", code="invalid_input")
+            check = agent.input_check
+            checks = (check,) if check is not None else ()
+            await _approve_input(text, checks)
+            _require_input_checks(
+                checks, (agent.input_check,) if agent.input_check is not None else ()
+            )
             async with _lock_conversation(store, conversation_id, state) as conversation:
+                _require_input_checks(
+                    checks, (agent.input_check,) if agent.input_check is not None else ()
+                )
                 target = _resolve_environment(environment, workspace, sandbox)
                 callbacks, _ = await self._open_session(
                     agent, target, conversation.state, provider=_provider(provider)
                 )
+                try:
+                    _require_input_checks(
+                        checks, (agent.input_check,) if agent.input_check is not None else ()
+                    )
+                except RunError:
+                    try:
+                        await self._request("close", {})
+                    except BaseException:
+                        try:
+                            await self._close()
+                        except BaseException:
+                            pass
+                    raise
                 async with aclosing(self._stream_turn(text, callbacks)) as events:
                     while True:
                         event = await _next_turn_event(events)
@@ -402,11 +430,29 @@ class Engine:
         *,
         save_settings: bool = False,
         provider: ModelProvider | None = None,
+        input_check: InputCheck | None = None,
     ) -> tuple[_Callbacks, ConversationState | None]:
+        checked = agent.input_check is not None or input_check is not None
+        if checked:
+            if agent.subagents is True:
+                raise RunError(
+                    "Input checks do not support native subagents; use Agent.as_tool()",
+                    code="unsupported_subagents",
+                )
+            if state is not None and state.get("children"):
+                raise RunError(
+                    "Input checks require history without native subagents",
+                    code="unsupported_subagents",
+                )
+            if state is not None and "_step_context" in state:
+                raise RunError("Input checks require a settled checkpoint", code="unsupported_step")
         # Keep omission distinct from explicit None until resume checks have run.
         if environment is ...:
             environment = None
         params, functions = _prepare_session(agent, environment, state)
+        if checked:
+            # Model defaults must not enable children whose prompts cannot be checked.
+            params["subagents"] = False
         if provider is not None:
             from openai_agents.codex.agent import _AgentToolHandler
 
@@ -425,8 +471,8 @@ class Engine:
                 params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected = saved_version in (2, 3)
-            if protected or state.get("version") in (2, 3):
+            protected = saved_version in (2, 3, 4)
+            if protected or state.get("version") in (2, 3, 4):
                 from openai_agents.codex._settings import SessionSettings
 
                 if not protected or state.get("version") != saved_version:
@@ -434,16 +480,18 @@ class Engine:
                 settings = SessionSettings.read(saved)
                 if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
-                if settings.version == 3 and provider is None:
+                if (settings.version == 3 or settings.needs_provider) and provider is None:
                     raise RunError(
                         "Supply provider= to resume this session", code="session_bindings_required"
                     )
-                settings.bind(agent)
+                settings.bind(agent, input_check=input_check)
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
                 params["state"] = {**state, "version": 1}
         if (
             save_settings
+            or agent.input_check is not None
+            or input_check is not None
             or provider is not None
             or (state is not None and "sdk_settings" in state)
             or any(
@@ -456,7 +504,10 @@ class Engine:
             from openai_agents.codex._settings import settings_for
 
             self._settings = settings_for(
-                agent, environment, provider_required=provider is not None
+                agent,
+                environment,
+                provider_required=provider is not None,
+                input_check_required=_is_required_input_check(input_check),
             )
         callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
@@ -467,7 +518,7 @@ class Engine:
     def _save_settings(self, state: dict[str, Any]) -> None:
         if self._settings is not None:
             state["sdk_settings"] = deepcopy(self._settings)
-            if self._settings["version"] in (2, 3):
+            if self._settings["version"] in (2, 3, 4):
                 # Older explicit-state readers skip sdk_settings. Their native
                 # version gate must reject snapshots that require live bindings.
                 state["version"] = self._settings["version"]

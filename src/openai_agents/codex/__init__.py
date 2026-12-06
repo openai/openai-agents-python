@@ -37,6 +37,7 @@ from openai_agents.codex.items import (
     UnknownItem,
     WebSearchItem,
 )
+from openai_agents.codex.messages import InputCheck
 from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult, TurnResult
 from openai_agents.codex.sandbox import Sandbox, local_sandbox
@@ -58,6 +59,7 @@ from .version import __version__
 __all__ = [
     "__version__",
     "Agent",
+    "InputCheck",
     "ApprovalHandler",
     "ApprovalPolicy",
     "ApprovalRequest",
