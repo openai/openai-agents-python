@@ -12,6 +12,9 @@ class EngineError(RuntimeError):
 class RunError(EngineError):
     """A failed run with the items and usage observed before the failure.
 
+    For ``input_rejected`` or ``input_guardrail_failed``, no turn started.
+    The live session remains open. ``state`` holds its last snapshot, if any.
+
     For ``output_rejected`` or ``output_guardrail_failed``, resume from ``state``
     with a live output guardrail. The session closes after saving completed
     tool calls and results without the turn's assistant messages.
@@ -33,7 +36,7 @@ class RunError(EngineError):
         self.new_items: list[RunItem] = []
         self.usage = Usage(responses=[])
         self.state: ConversationState | None = None
-        """Snapshot for a settled interruption or supported terminal refusal, when available."""
+        """Snapshot to resume from after a supported refusal or interruption, when available."""
 
     @property
     def http_status_code(self) -> int | None:
@@ -93,6 +96,8 @@ def _retryable(code: str, status: int | None) -> bool | None:
     if code in {"rate_limit_exceeded", "server_overloaded", "internal_server_error"}:
         code_advice = True
     elif code in _OUTPUT_ERRORS or code in {
+        "input_rejected",
+        "input_guardrail_failed",
         "invalid_input",
         "invalid_prompt",
         "bad_request",

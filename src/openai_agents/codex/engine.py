@@ -37,6 +37,7 @@ from openai_agents.codex.events import (
     _turn_input,
 )
 from openai_agents.codex.hooks import _hook_config
+from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import MessageItem, RunItem
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
@@ -93,6 +94,7 @@ class _Callbacks:
     handoffs: dict[str, Agent]
     environment: Environment
     provider: ModelProvider | None
+    input_guardrail: UserInputGuardrail | None
 
 
 class _TurnControl:
@@ -454,6 +456,7 @@ class Engine:
         state: ConversationState | None,
         *,
         save_settings: bool = False,
+        input_guardrail: UserInputGuardrail | None = None,
         output_guarded: bool = False,
         provider: ModelProvider | None = None,
         handoff: bool = False,
@@ -484,14 +487,21 @@ class Engine:
                 params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected = saved_version in (2, 3, 4, 5)
-            if protected or state.get("version") in (2, 3, 4, 5):
+            protected = saved_version in (2, 3, 4, 5, 6)
+            if protected or state.get("version") in (2, 3, 4, 5, 6):
                 from openai_agents.codex._settings import SessionSettings
 
                 if not protected or state.get("version") != saved_version:
                     raise RunError("Invalid policy snapshot", code="invalid_state")
                 settings = SessionSettings.read(saved)
-                if settings.version == 5 and not output_guarded:
+                if settings.version == 6 and input_guardrail is None:
+                    raise RunError(
+                        "Supply input_guardrail= to resume this session",
+                        code="session_bindings_required",
+                    )
+                if (
+                    settings.version == 5 or settings.needs_output_guardrail
+                ) and not output_guarded:
                     raise RunError(
                         "Supply output_guardrail= to resume this session",
                         code="session_bindings_required",
@@ -508,6 +518,7 @@ class Engine:
                 params["state"] = {**state, "version": 1}
         if (
             save_settings
+            or input_guardrail is not None
             or output_guarded
             or _has_skill_settings(agent)
             or provider is not None
@@ -520,10 +531,17 @@ class Engine:
                 agent,
                 environment,
                 provider_required=provider is not None,
+                input_guarded=input_guardrail is not None,
                 output_guarded=output_guarded,
             )
         callbacks = _Callbacks(
-            functions, agent.approval_handler, agent, targets, environment, provider
+            functions,
+            agent.approval_handler,
+            agent,
+            targets,
+            environment,
+            provider,
+            input_guardrail,
         )
         opened = await self._request("handoff" if handoff else "open", params)
         if not handoff:
@@ -621,6 +639,7 @@ class Engine:
                         None,
                         handoff=True,
                         save_settings=self._settings is not None,
+                        input_guardrail=callbacks.input_guardrail,
                         output_guarded=check_output is not None,
                         provider=callbacks.provider,
                     )
