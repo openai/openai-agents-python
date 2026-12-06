@@ -47,6 +47,15 @@ def _invalid() -> RunError:
     return RunError("Invalid or ungranted model response", code="invalid_response")
 
 
+def _json_payload(value: Any) -> str:
+    try:
+        return json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        pass
+    # Serialization errors can include private provider values; keep them out of the reader.
+    raise _invalid()
+
+
 def _fields(item: object, *fields: str) -> None:
     if not isinstance(item, dict) or item.keys() - set(fields):
         raise _invalid()
@@ -94,6 +103,7 @@ def _model_item(raw: object) -> dict[str, Any]:
 
 def _check_model_item(item: dict[str, Any]) -> dict[str, Any] | None:
     """Check role and completion before a call, or before replaying assistant data."""
+    _json_payload(item)
     if item.get("status") not in (None, "completed"):
         raise _invalid()
     if "id" in item:

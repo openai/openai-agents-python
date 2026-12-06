@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
@@ -5,16 +6,18 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from os import PathLike
 from types import EllipsisType
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
+from pydantic import Field, GetPydanticSchema
+from pydantic_core import core_schema
 from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
-from openai_agents.codex.errors import EngineError, RunError
+from openai_agents.codex.errors import EngineError, RunError, _CallbackCancelled
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook
-from openai_agents.codex.provider import Provider
+from openai_agents.codex.provider import ClassicProvider, Provider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.session import Session
@@ -80,6 +83,24 @@ class Agent:
     Codex supplies separate permission and skill messages in either mode.
     """
 
+    provider: Annotated[
+        Provider | None,
+        GetPydanticSchema(
+            lambda _source, _handler: core_schema.no_info_plain_validator_function(
+                _provider, json_schema_input_schema=core_schema.none_schema()
+            )
+        ),
+        Field(exclude=True),
+    ] = field(default=None, repr=False)
+    """Caller-owned default model provider. A non-None per-call provider overrides it.
+
+    Omission or provider=None uses this default. Live providers are excluded from
+    saved settings and repr; rebind the matching provider when restoring state.
+    """
+
+    def __post_init__(self) -> None:
+        _provider(self.provider)
+
     def as_tool(
         self,
         tool_name: str,
@@ -95,8 +116,9 @@ class Agent:
 
         Each invocation uses a fresh conversation and closes its session before returning.
 
-        The child uses the calling session's model provider, this agent's configuration,
-        and the environment supplied here.
+        The child uses its configured provider, or inherits the calling session's
+        provider when unconfigured. It uses this agent's configuration and the
+        environment supplied here.
 
         Manager history, executors, and approvals are not inherited or granted by model arguments.
 
@@ -125,7 +147,7 @@ class Agent:
                     environment=environment,
                     workspace=workspace,
                     sandbox=sandbox,
-                    provider=provider,
+                    provider=self.provider if self.provider is not None else provider,
                 )
                 if custom_output_extractor is not None:
                     output = custom_output_extractor(result)
@@ -154,6 +176,8 @@ class Agent:
         provider: Provider | None = None,
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
+
+        A non-None provider overrides this Agent's default for this session.
 
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
@@ -186,6 +210,8 @@ class Agent:
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
+        A non-None provider overrides this Agent's default for this call.
+
         The following arguments are deprecated.
 
         - `text=` → pass the prompt positionally or use `input=`.
@@ -195,6 +221,7 @@ class Agent:
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
         """
         text = _turn_input(input, text)
+        provider = _provider(provider if provider is not None else self.provider)
         run_steps = _model_steps.get()
         if run_steps is not None:
             options = (
@@ -257,9 +284,31 @@ class Agent:
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
         """
         text = _turn_input(input, text)
+        provider = _provider(provider if provider is not None else self.provider)
         if store is not None and storage is not None:
             raise ValueError("Pass either store or storage")
+        if (
+            isinstance(provider, ClassicProvider)
+            and store is not None
+            and conversation_id is not None
+        ):
+            if state is not None:
+                raise ValueError("Pass either state or a stored conversation ID")
+            session = self.session(
+                environment=environment,
+                workspace=workspace,
+                sandbox=sandbox,
+                session_id=session_id,
+                provider=provider,
+            )
+            async with aclosing(
+                session._consume_turn(text, session._stored_turn(store, conversation_id))
+            ) as stored_events:
+                async for stored_event in stored_events:
+                    yield stored_event
+            return
         result = None
+        closing = False
         try:
             async with (
                 _lock_conversation(store, conversation_id, state) as conversation,
@@ -272,22 +321,35 @@ class Agent:
                     session_id=session_id,
                     provider=provider,
                 ) as session,
-                aclosing(session.stream(text)) as events,
             ):
-                while True:
-                    event = await _next_turn_event(events)
-                    if isinstance(event, (RunResult, RunError)):
-                        result = event
-                        break
-                    yield event
+                previous = session._retired_calls()
+                try:
+                    async with aclosing(session.stream(text)) as events:
+                        while True:
+                            event = await _next_turn_event(events)
+                            if isinstance(event, (RunResult, RunError, _CallbackCancelled)):
+                                result = event
+                                break
+                            yield event
+                except (asyncio.CancelledError, GeneratorExit) as stop:
+                    # Closing the inner stream waits for the reader's final checkpoint.
+                    # Commit any newly consumed call to the outer store before unwinding.
+                    if not session._retired_calls().difference(previous):
+                        raise
+                    checkpoint = session.snapshot()
+                    assert checkpoint is not None
+                    result = _CallbackCancelled(checkpoint)
+                    closing = isinstance(stop, GeneratorExit)
                 conversation.state = result.state
                 if conversation_id is not None and result.state is not None:
                     result.state["session_id"] = conversation_id
         except Exception as error:
-            if isinstance(result, RunError):
+            if isinstance(result, (RunError, _CallbackCancelled)):
                 raise error from result
             raise
-        if isinstance(result, RunError):
+        if closing:
+            return
+        if isinstance(result, (RunError, _CallbackCancelled)):
             raise result
         yield result
 

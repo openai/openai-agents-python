@@ -7,40 +7,55 @@ import hashlib
 import json
 from copy import deepcopy
 from dataclasses import asdict
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
+
+from openai.types.responses import ResponseInputItemParam
 
 from openai_agents.classic.exceptions import ModelBehaviorError, ModelTimeoutError
 from openai_agents.classic.items import ModelResponse
 from openai_agents.classic.models._response_terminal import _IncompleteResponse
 from openai_agents.classic.models._retry_runtime import get_status_code
 from openai_agents.classic.models.interface import Model
+from openai_agents.classic.run_internal.items import drop_orphan_function_calls
 from openai_agents.codex._python_history import (
     _check_history,
     _check_model_item,
     _fields,
     _id,
     _invalid,
+    _json_payload,
     _model_item,
 )
 from openai_agents.codex._python_model import _generate, _prepare, _tool_specs, _UnsupportedSettings
 from openai_agents.codex.errors import RunError
-from openai_agents.codex.provider import PythonProvider
+from openai_agents.codex.provider import ClassicProvider
 from openai_agents.codex.usage import TokenUsage
+
+
+def _validate_counts(tokens: TokenUsage) -> None:
+    if any(type(value) is not int or value < 0 for value in asdict(tokens).values()):
+        raise _invalid()
+
+
+def _detail(value: int | None) -> int:
+    return 0 if value is None else value
 
 
 def _counts(response: ModelResponse) -> TokenUsage | None:
     usage = response.usage
-    if not usage.total_tokens:
-        return None
-    return TokenUsage(
+    tokens = TokenUsage(
         input_tokens=usage.input_tokens,
-        cached_input_tokens=usage.input_tokens_details.cached_tokens or 0,
-        cache_write_input_tokens=getattr(usage.input_tokens_details, "cache_write_tokens", 0) or 0,
+        cached_input_tokens=_detail(usage.input_tokens_details.cached_tokens),
+        cache_write_input_tokens=_detail(
+            getattr(usage.input_tokens_details, "cache_write_tokens", None)
+        ),
         output_tokens=usage.output_tokens,
-        reasoning_output_tokens=usage.output_tokens_details.reasoning_tokens or 0,
+        reasoning_output_tokens=_detail(usage.output_tokens_details.reasoning_tokens),
         total_tokens=usage.total_tokens,
     )
+    _validate_counts(tokens)
+    return tokens if tokens.total_tokens else None
 
 
 def _consumed(call_id: str) -> str:
@@ -50,7 +65,7 @@ def _consumed(call_id: str) -> str:
 class _PythonEngine:
     """Keep provider calls separate from the SDK's existing tool authorization."""
 
-    def __init__(self, provider: PythonProvider) -> None:
+    def __init__(self, provider: ClassicProvider) -> None:
         self._provider = provider
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._waiting: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -63,7 +78,7 @@ class _PythonEngine:
         self._interrupted = False
 
     def _emit(self, data: dict[str, Any]) -> None:
-        self._queue.put_nowait(json.dumps(data, allow_nan=False))
+        self._queue.put_nowait(_json_payload(data))
 
     def _event(self, method: str, **params: Any) -> None:
         self._emit({"method": method, "params": params})
@@ -74,15 +89,27 @@ class _PythonEngine:
         details: dict[str, Any] = {"unsupported_settings": fields} if fields else {}
         if status is not None:
             details["http_status_code"] = status
-        self._emit(
-            {
-                "id": key,
-                "error": {
-                    "message": "Python model turn failed (" + code + ")",
-                    "data": {code: details},
-                },
-            }
-        )
+        try:
+            self._emit(
+                {
+                    "id": key,
+                    "error": {
+                        "message": "Python model turn failed (" + code + ")",
+                        "data": {code: details},
+                    },
+                }
+            )
+        except RunError:
+            # Even malformed provider error metadata must leave a terminal reply for the reader.
+            self._emit(
+                {
+                    "id": key,
+                    "error": {
+                        "message": "Python model turn failed (model_error)",
+                        "data": {"model_error": {}},
+                    },
+                }
+            )
 
     def send(self, message: str) -> None:
         data = json.loads(message)
@@ -163,6 +190,7 @@ class _PythonEngine:
                     or key in seen
                     or _consumed(key) in retired
                     or calls >= 128
+                    or choice == "none"
                     or choice not in (None, "auto", "required", name)
                     or (parallel is False and calls)
                 ):
@@ -198,6 +226,9 @@ class _PythonEngine:
 
     def _delta(self, item_id: str, delta: str) -> None:
         self._check_active()
+        _id(item_id)
+        if not isinstance(delta, str):
+            raise _invalid()
         self._event("item/agentMessage/delta", itemId=item_id, delta=delta)
 
     async def _run(self, key: int, params: dict[str, Any]) -> None:
@@ -256,16 +287,17 @@ class _PythonEngine:
             self._error(key, failure, fields, status)
         else:
             result["thread_usage"] = self._state.get("usage")
-            self._emit({"id": key, "result": result})
+            try:
+                self._emit({"id": key, "result": result})
+            except RunError:
+                self._error(key, "invalid_response")
 
     async def _steps(self, params: dict[str, Any], result: dict[str, Any]) -> None:
         grant = self._provider._select(self._params["model"])
-        source = self._provider.implementation
-        if grant.model not in self._models:
-            self._models[grant.model] = (
-                source if isinstance(source, Model) else source.get_model(grant.model)
-            )
-        model = self._models[grant.model]
+        source = self._provider.model_provider
+        if grant.name not in self._models:
+            self._models[grant.name] = source.get_model(grant.name)
+        model = self._models[grant.name]
         if not isinstance(model, Model):
             raise RunError("Resolver must return a Model", code="unsupported_model")
         history = self._state["items"]
@@ -281,8 +313,11 @@ class _PythonEngine:
             step += 1
             settings = _prepare(self._provider, model, grant, self._params, step)
             names = {spec["name"] for spec in specs}
-            if settings.tool_choice not in (None, "auto", "none", "required", *names) or (
-                settings.tool_choice == "required" and not names
+            # A provider may normalize its settings in place. Keep the caller's
+            # dispatch constraints across the model await.
+            choice, parallel = settings.tool_choice, settings.parallel_tool_calls
+            if choice not in (None, "auto", "none", "required", *names) or (
+                choice == "required" and not names
             ):
                 raise RunError("Tool choice requires a declared function", code="unsupported_model")
             response = await _generate(
@@ -296,17 +331,13 @@ class _PythonEngine:
             )
             # A provider can swallow cancellation and still return a tool call or answer.
             self._check_active()
-            items, answer = self._process(
-                response,
-                {spec["name"] for spec in specs},
-                seen,
-                settings.tool_choice,
-                settings.parallel_tool_calls,
-            )
+            items, answer = self._process(response, names, seen, choice, parallel)
             counts = _counts(response)
             self._event(
                 "response/completed",
-                response_id=response.response_id or uuid4().hex,
+                response_id=_id(response.response_id)
+                if response.response_id is not None
+                else uuid4().hex,
                 token_usage=asdict(counts) if counts else None,
             )
             if counts is not None:
@@ -359,14 +390,10 @@ class _PythonEngine:
                     outputs.append(output)
                     self._event("tool/item", item=output, success=reply["success"])
             finally:
-                # Keep settled pairs, withhold unanswered calls, and retain their consumed IDs.
-                settled = {item["call_id"] for item in outputs}
-                history.extend(
-                    item
-                    for item in items
-                    if item["type"] != "function_call" or item["call_id"] in settled
-                )
-                history.extend(outputs)
+                # Classic keeps settled pairs and drops the reasoning attached
+                # to each unanswered call. Its consumed ID stays retired.
+                batch = cast(list[ResponseInputItemParam], [*items, *outputs])
+                history.extend(drop_orphan_function_calls(batch))
             if not any(item["type"] == "function_call" for item in items):
                 result["final_output"] = answer
                 return
@@ -402,6 +429,4 @@ def _check_state(state: dict[str, Any]) -> None:
     ):
         raise _invalid()
     if "usage" in state:
-        tokens = TokenUsage(**state["usage"])
-        if any(type(value) is not int or value < 0 for value in asdict(tokens).values()):
-            raise _invalid()
+        _validate_counts(TokenUsage(**state["usage"]))

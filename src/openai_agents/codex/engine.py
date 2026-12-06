@@ -21,6 +21,7 @@ from openai_agents.codex.errors import (
     EngineError,
     RunError,
     ToolError,
+    _CallbackCancelled,
     _error_info,
 )
 from openai_agents.codex.events import (
@@ -34,7 +35,7 @@ from openai_agents.codex.events import (
 )
 from openai_agents.codex.hooks import _hook_config
 from openai_agents.codex.items import RunItem
-from openai_agents.codex.provider import Provider, PythonProvider, _provider
+from openai_agents.codex.provider import ClassicProvider, ModelProvider, Provider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.store import ConversationStore, _lock_conversation
@@ -294,7 +295,7 @@ class Engine:
     async def __aenter__(self) -> Engine:
         if self._native is not None or self._busy:
             raise EngineError("Engine is already open")
-        if isinstance(self._provider, PythonProvider):
+        if isinstance(self._provider, ClassicProvider):
             from ._python_engine import _PythonEngine
 
             self._native = _PythonEngine(self._provider)
@@ -331,9 +332,13 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: Provider | None = None,
+        provider: ModelProvider | None = None,
     ) -> RunResult:
-        """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
+        """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations.
+
+        provider accepts endpoint ModelProvider settings only. Classic Python models
+        use Agent.run, Agent.stream or Agent.session with ClassicProvider.
+        """
         text = _turn_input(input, text)
         return await _drain(
             self.stream(
@@ -362,10 +367,12 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: Provider | None = None,
+        provider: ModelProvider | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Deprecated. Use `agent.stream(prompt)` and see `Agent.stream` for keyword migrations.
 
+        provider accepts endpoint ModelProvider settings only. Classic Python models
+        use Agent.run, Agent.stream or Agent.session with ClassicProvider.
         Closing this stream early shuts down the engine.
         """
         text = _turn_input(input, text)
@@ -382,7 +389,7 @@ class Engine:
                 async with aclosing(self._stream_turn(text, callbacks)) as events:
                     while True:
                         event = await _next_turn_event(events)
-                        if isinstance(event, (RunResult, RunError)):
+                        if isinstance(event, (RunResult, RunError, _CallbackCancelled)):
                             result = event
                             break
                         yield event
@@ -391,12 +398,12 @@ class Engine:
                 if conversation_id is not None and result.state is not None:
                     result.state["session_id"] = conversation_id
         except Exception as error:
-            if isinstance(result, RunError):
+            if isinstance(result, (RunError, _CallbackCancelled)):
                 raise error from result
             raise
         finally:
             self._busy = False
-        if isinstance(result, RunError):
+        if isinstance(result, (RunError, _CallbackCancelled)):
             raise result
         yield result
 
@@ -412,8 +419,9 @@ class Engine:
         # Keep omission distinct from explicit None until resume checks have run.
         if environment is ...:
             environment = None
-        python = isinstance(provider, PythonProvider)
-        if python != isinstance(self._provider, PythonProvider):
+        provider = _provider(provider if provider is not None else agent.provider)
+        python = isinstance(provider, ClassicProvider)
+        if python != isinstance(self._provider, ClassicProvider):
             raise RunError(
                 "Open Python models through Agent.session/run/stream", code="unsupported_model"
             )
@@ -423,11 +431,10 @@ class Engine:
             )
         params, functions = _prepare_session(agent, environment, state, python=python)
         provider_identity = None
-        if isinstance(provider, PythonProvider):
+        if isinstance(provider, ClassicProvider):
             from ._python_engine import _check_state
 
-            provider._select(agent.model)
-            provider_identity = provider._identity()
+            provider_identity = provider._identity(agent.model)
             if state is not None:
                 try:
                     _check_state(state)
@@ -584,7 +591,10 @@ class Engine:
                     responses.append(event.response)
                 yield event
 
-            if control.failure is not None:
+            callback_cancelled = isinstance(self._provider, ClassicProvider) and isinstance(
+                control.failure, asyncio.CancelledError
+            )
+            if control.failure is not None and not callback_cancelled:
                 raise control.failure
             data = self._result(reply)
             state = self._turn_state(data["state"])
@@ -593,6 +603,11 @@ class Engine:
                 if turn_id is not None and turn_id != data["turn_id"]:
                     raise EngineError("Unexpected interrupted turn")
                 turn_id = data["turn_id"]
+                if callback_cancelled:
+                    # The reader must commit the consumed ID before propagating
+                    # cancellation. Do not surface the callback's private exception.
+                    finished = True
+                    raise _CallbackCancelled(state)
                 raise _Interrupted(state)
             if turn_id is None or data["turn_id"] != turn_id:
                 raise EngineError("Unexpected completed turn")
@@ -606,7 +621,9 @@ class Engine:
             finished = True
         except RunError as failure:
             finished = control is None or control.failure is None
-            if isinstance(self._provider, PythonProvider) and not isinstance(failure, _Interrupted):
+            if isinstance(self._provider, ClassicProvider) and not isinstance(
+                failure, _Interrupted
+            ):
                 from ._python_engine import _PythonEngine
 
                 if isinstance(self._native, _PythonEngine):

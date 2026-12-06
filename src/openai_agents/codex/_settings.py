@@ -88,7 +88,8 @@ class SessionSettings:
             raise RunError("Invalid Python session settings", code="invalid_state")
         agent = settings.agent
         if (
-            agent.hooks
+            agent.provider is not None
+            or agent.hooks
             or agent.approval_handler is not None
             or any(
                 isinstance(t, FunctionTool)
@@ -101,7 +102,7 @@ class SessionSettings:
             )
         ):
             raise RunError(
-                "Stored settings cannot include hooks or callbacks", code="invalid_state"
+                "Stored settings cannot include providers, hooks or callbacks", code="invalid_state"
             )
         return settings
 
@@ -148,7 +149,7 @@ def settings_for(
         version=3 if provider_required else 2 if policies else 1,
         tool_policies=policies,
         provider_identity=provider_identity,
-        agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
+        agent=replace(agent, tools=tools, approval_handler=None, hooks=[], provider=None),
         needs_approval_handler=agent.approval_handler is not None,
         needs_hooks=bool(agent.hooks),
         sandbox_id=sandbox_id,

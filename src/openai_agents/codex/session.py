@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import AbstractAsyncContextManager, aclosing, nullcontext
+from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager, nullcontext
 from copy import deepcopy
 from os import PathLike
 from types import EllipsisType
@@ -13,15 +13,22 @@ from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
 from openai_agents.codex.environment import Environment, _resolve_environment
-from openai_agents.codex.errors import EngineError, RunError, _is_checkpointed_failure
+from openai_agents.codex.errors import (
+    EngineError,
+    RunError,
+    _CallbackCancelled,
+    _is_checkpointed_failure,
+)
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
-from openai_agents.codex.provider import Provider, PythonProvider, _provider
+from openai_agents.codex.provider import ClassicProvider, Provider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.store import (
+    ConversationStore,
     SessionNotFound,
     SessionStorage,
     StoredConversation,
+    _lock_conversation,
     _validate_id,
 )
 from openai_agents.codex.stream import _turn_stream
@@ -76,6 +83,8 @@ class Session:
         provider: Provider | None = None,
     ) -> None:
         self._agent = agent
+        if provider is None and agent is not None:
+            provider = agent.provider
         self._provider = _provider(provider)
         if session_id is not None:
             _validate_id(session_id)
@@ -152,7 +161,7 @@ class Session:
                     if (
                         self._state is not None
                         and "python_model" in self._state
-                        and not isinstance(self._provider, PythonProvider)
+                        and not isinstance(self._provider, ClassicProvider)
                     ):
                         raise RunError(
                             "Rebind the Python provider before restoring this session",
@@ -212,6 +221,11 @@ class Session:
         """Copy the latest committed snapshot, including a settled policy refusal."""
         return deepcopy(self._state)
 
+    def _retired_calls(self) -> frozenset[str]:
+        if not isinstance(self._provider, ClassicProvider) or self._state is None:
+            return frozenset()
+        return frozenset(self._state.get("retired_calls", ()))
+
     async def run(self, input: str | None = None, *, text: str | None = None) -> RunResult:
         """Run one turn on this conversation.
 
@@ -239,10 +253,21 @@ class Session:
             raise EngineError("Session is closed. Open it with 'async with agent.session()'.")
         if self._turn is not None:
             raise EngineError("Session already has an active turn")
+        async with aclosing(self._consume_turn(text)) as events:
+            async for event in events:
+                yield event
+
+    async def _consume_turn(
+        self,
+        text: str,
+        record_context: AbstractAsyncContextManager[StoredConversation] | None = None,
+    ) -> AsyncGenerator[RunEvent, None]:
         if not isinstance(text, str) or not text.strip():
             raise RunError("Turn input is required", code="invalid_input")
         turn = self._turn = _Turn()
-        turn.reader = asyncio.create_task(self._read_turn(turn, text, self._callbacks))
+        turn.reader = asyncio.create_task(
+            self._read_turn(turn, text, self._callbacks, record_context)
+        )
         try:
             while True:
                 event = await turn.events.get()
@@ -253,33 +278,64 @@ class Session:
                     return
                 turn.advance.set()
         finally:
-            await turn.stop()
+            if record_context is not None and not self._entered:
+                # No session work needs settlement while the store is still acquiring its lock.
+                turn.reader.cancel()
+            try:
+                await turn.stop()
+            finally:
+                # Caller cancellation must not hide a storage failure after a normal stop.
+                if turn.reader.done() and (record_context is not None or self._storage is not None):
+                    failure = turn.reader.result()
+                    if failure is not None:
+                        raise failure
 
     async def _read_turn(
-        self, turn: _Turn, text: str, callbacks: _Callbacks
+        self,
+        turn: _Turn,
+        text: str,
+        callbacks: _Callbacks | None,
+        record_context: AbstractAsyncContextManager[StoredConversation] | None = None,
     ) -> BaseException | None:
-        outcome: RunResult | RunError | None = None
+        outcome: RunResult | RunError | _CallbackCancelled | None = None
         try:
-            async with self._lock() as record:
-                if record.state != self._state:
+            async with record_context if record_context is not None else self._lock() as record:
+                if record_context is None and record.state != self._state:
                     raise RunError(
                         "Stored session changed. Reopen it by ID.", code="session_changed"
                     )
+                if record_context is not None:
+                    # Deliver cancellation scheduled by the store before dispatching a turn.
+                    await asyncio.sleep(0)
+                    if turn.control.stopping:
+                        raise asyncio.CancelledError
                 try:
+                    if callbacks is None:
+                        callbacks = self._callbacks
+                        assert callbacks is not None
                     outcome = await self._forward(turn, text, callbacks)
-                except RunError as stopped:
+                except (RunError, _CallbackCancelled) as stopped:
                     if not isinstance(stopped, _Interrupted) and not _is_checkpointed_failure(
                         stopped
                     ):
                         raise
                     outcome = stopped
-                record.state = deepcopy(outcome.state)
+                    if record_context is not None and isinstance(stopped, _Interrupted):
+                        checkpoint = stopped.state
+                        assert checkpoint is not None
+                        if set(checkpoint.get("retired_calls", ())).difference(
+                            self._retired_calls()
+                        ):
+                            outcome = _CallbackCancelled(checkpoint)
+                # Preserve the outer record unless an interrupted turn consumed a new call.
+                if record_context is None or not isinstance(outcome, _Interrupted):
+                    record.state = deepcopy(outcome.state)
             self._state = record.state
             turn.events.put_nowait(outcome)
             return None
         except (Exception, asyncio.CancelledError) as failure:
             if (
-                isinstance(outcome, RunError)
+                isinstance(outcome, (RunError, _CallbackCancelled))
                 and _is_checkpointed_failure(outcome)
                 and isinstance(failure, Exception)
             ):
@@ -291,6 +347,21 @@ class Session:
             return failure
         finally:
             self._turn = None
+
+    @asynccontextmanager
+    async def _stored_turn(
+        self, store: ConversationStore, conversation_id: str
+    ) -> AsyncGenerator[StoredConversation, None]:
+        # The reader owns both store entry and commit, including session shutdown.
+        async with _lock_conversation(store, conversation_id, None) as record:
+            self._state = deepcopy(record.state)
+            async with self:
+                self._id = self._engine._session_id = conversation_id
+                try:
+                    yield record
+                finally:
+                    # Shutdown must not ask the reader to await its own turn.
+                    self._turn = None
 
     async def _forward(self, turn: _Turn, text: str, callbacks: _Callbacks) -> RunResult:
         async with aclosing(self._engine._stream_turn(text, callbacks, turn.control)) as events:

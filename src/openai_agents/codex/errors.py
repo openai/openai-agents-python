@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any
 
 from openai_agents.codex.items import RunItem
@@ -55,7 +56,17 @@ class RunError(EngineError):
         return _retryable(self.code, self.http_status_code)
 
 
-def _is_checkpointed_failure(error: RunError) -> bool:
+class _CallbackCancelled(asyncio.CancelledError):
+    """A cancelled Python turn with a settled checkpoint after a call ID was consumed."""
+
+    def __init__(self, state: ConversationState) -> None:
+        super().__init__()
+        self.state = state
+
+
+def _is_checkpointed_failure(error: RunError | _CallbackCancelled) -> bool:
+    if isinstance(error, _CallbackCancelled):
+        return True
     return error.state is not None and (error.code == "cyber_policy" or error._has_tool_checkpoint)
 
 

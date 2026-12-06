@@ -37,7 +37,7 @@ from openai_agents.codex.items import (
     UnknownItem,
     WebSearchItem,
 )
-from openai_agents.codex.provider import ModelProvider, ProviderModel, PythonProvider
+from openai_agents.codex.provider import ClassicProvider, ModelProvider, ModelRoute
 from openai_agents.codex.result import ConversationState, RunResult, TurnResult
 from openai_agents.codex.sandbox import Sandbox, local_sandbox
 from openai_agents.codex.session import Session
@@ -83,8 +83,8 @@ __all__ = [
     "ItemStarted",
     "MessageItem",
     "ModelProvider",
-    "ProviderModel",
-    "PythonProvider",
+    "ModelRoute",
+    "ClassicProvider",
     "PlanDelta",
     "PlanItem",
     "Reasoning",

@@ -73,37 +73,31 @@ Effort: TypeAlias = Literal[
 
 
 @dataclass(frozen=True)
-class ProviderModel:
-    """Capabilities the application verifies for one exact model at its endpoint.
+class ModelRoute:
+    """An allowed Agent model name and the capabilities verified by the application.
 
     A declaration never grants tools. Only the Agent's registered functions can run.
     Omit a capability to keep the adapter's default. An empty tuple explicitly
-    disallows that option. A Python resolver that strips a route prefix can
-    declare the exact outgoing model ID with request_model.
+    disallows that option. expected_adapter_model validates the model identifier
+    reported by the resolved adapter; it never selects or rewrites a wire model.
+    It defaults to name. A resolver may strip a route prefix before returning
+    an adapter, and an adapter may use a different deployment name on the wire.
 
     Python providers receive the literal reasoning levels they explicitly declare.
     """
 
-    model: str
-    inputs: tuple[Literal["text", "image", "audio", "file"], ...] = ("text",)
+    name: str
     context_window: int | None = None
     reasoning_efforts: tuple[Effort, ...] | None = None
     default_reasoning_effort: Effort | None = None
     service_tiers: tuple[str, ...] | None = None
     supports_reasoning_summary: bool | None = None
     supports_verbosity: bool | None = None
-    request_model: str | None = None
+    expected_adapter_model: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.model, str) or not self.model.strip():
-            raise ValueError("Supply the provider's exact model ID")
-        if (
-            not isinstance(self.inputs, tuple)
-            or "text" not in self.inputs
-            or any(part not in ("text", "image", "audio", "file") for part in self.inputs)
-            or len(set(self.inputs)) != len(self.inputs)
-        ):
-            raise ValueError("Supply unique input modalities including text")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("Supply the exact Agent model name")
         if self.context_window is not None and (
             type(self.context_window) is not int or not 1 <= self.context_window < 2**31
         ):
@@ -135,13 +129,20 @@ class ProviderModel:
         ):
             if capability is not None and type(capability) is not bool:
                 raise TypeError("Supply a bool for each model capability")
-        if self.request_model is not None and (
-            not isinstance(self.request_model, str) or not self.request_model.strip()
+        if self.expected_adapter_model is not None and (
+            not isinstance(self.expected_adapter_model, str)
+            or not self.expected_adapter_model.strip()
         ):
-            raise ValueError("Supply the exact outgoing model ID")
+            raise ValueError("Supply the exact adapter model identifier")
 
     def _params(self) -> dict[str, Any]:
-        return {k: v for k, v in asdict(self).items() if v is not None or k == "context_window"}
+        params = {k: v for k, v in asdict(self).items() if v is not None or k == "context_window"}
+        # Keep the checkpoint identity representation independent of public field names.
+        if "expected_adapter_model" in params:
+            params["request_model"] = params.pop("expected_adapter_model")
+        params["model"] = params.pop("name")
+        params["inputs"] = ("text",)
+        return params
 
     def _unsupported(
         self,
@@ -172,42 +173,56 @@ class ProviderModel:
 
 
 @dataclass(frozen=True, kw_only=True)
-class PythonProvider:
-    """Use a caller-owned Classic Model or ModelProvider for an alpha Agent.
+class ClassicProvider:
+    """Use a caller-owned Classic ModelProvider through Agent's provider option.
 
-    Give each endpoint, account and policy a verified identity, and grant each
-    model explicitly. Prefix resolvers may declare the outgoing request_model.
+    Give each endpoint, account and policy a verified resume_key, and grant each
+    model explicitly in routes. Agent(model=...) must match a route's name exactly.
+    Use expected_adapter_model to assert the resolved adapter identifier when it
+    differs from the Agent route. It does not rewrite the adapter's wire model.
+    model_settings accepts ModelSettings or an equivalent settings dictionary.
     The caller owns clients, credentials, transports and their lifetime.
     Only explicit SDK functions run; native tools and remote history are unavailable.
     Rebind this provider and the original tool policies to resume a snapshot.
     """
 
-    implementation: Model | ModelResolver = field(repr=False)
-    identity: str = field(repr=False)
-    models: tuple[ProviderModel, ...]
-    model_settings: ModelSettings | None = field(default=None, repr=False)
+    model_provider: ModelResolver = field(repr=False)
+    resume_key: str = field(repr=False)
+    routes: tuple[ModelRoute, ...]
+    model_settings: ModelSettings | dict[str, Any] | None = field(default=None, repr=False)
     stream: bool = False
     reset_tool_choice: bool = True
     allowed_extras: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        from openai_agents.classic.model_settings import ModelSettings
-        from openai_agents.classic.models.interface import Model, ModelProvider as Resolver
+        from openai_agents.classic.model_settings import _coerce_model_settings
+        from openai_agents.classic.models.interface import ModelProvider as Resolver
 
-        if not isinstance(self.implementation, (Model, Resolver)):
-            raise TypeError("Supply a trusted Model or ModelProvider")
-        if not isinstance(self.identity, str) or not self.identity.strip():
+        if not isinstance(self.model_provider, Resolver):
+            raise TypeError("Supply a Classic ModelProvider; use from_model for a prebuilt Model")
+        if not isinstance(self.resume_key, str) or not self.resume_key.strip():
             raise ValueError("Supply the verified provider and policy identity")
         if (
-            not isinstance(self.models, tuple)
-            or not self.models
-            or not all(isinstance(item, ProviderModel) for item in self.models)
-            or len({item.model for item in self.models}) != len(self.models)
-            or (isinstance(self.implementation, Model) and len(self.models) != 1)
+            not isinstance(self.routes, tuple)
+            or not self.routes
+            or not all(isinstance(item, ModelRoute) for item in self.routes)
+            or len({item.name for item in self.routes}) != len(self.routes)
         ):
-            raise ValueError("Supply unique model grants, one for a single Model")
-        if self.model_settings is not None and not isinstance(self.model_settings, ModelSettings):
-            raise TypeError("model_settings must be ModelSettings")
+            raise ValueError("Supply unique named model routes")
+        if self.model_settings is not None:
+            settings = None
+            try:
+                settings = _coerce_model_settings(
+                    self.model_settings, parameter_name="model_settings"
+                )
+            except (TypeError, ValueError):
+                pass
+            if settings is None:
+                # Raise outside the handler so private inputs cannot survive in exception context.
+                raise TypeError(
+                    "model_settings requires valid ModelSettings or a settings dictionary"
+                )
+            object.__setattr__(self, "model_settings", settings)
         if type(self.stream) is not bool or type(self.reset_tool_choice) is not bool:
             raise TypeError("stream and reset_tool_choice require bools")
         if not isinstance(self.allowed_extras, tuple) or not all(
@@ -215,31 +230,75 @@ class PythonProvider:
             for key in self.allowed_extras
         ):
             raise ValueError("Invalid request option name")
-        if any(model.inputs != ("text",) for model in self.models):
-            raise ValueError("This Python route accepts text inputs only")
 
-    def _identity(self) -> str:
+    @classmethod
+    def from_model(
+        cls,
+        model: Model,
+        *,
+        name: str,
+        resume_key: str,
+        expected_adapter_model: str | None = None,
+        model_settings: ModelSettings | dict[str, Any] | None = None,
+        stream: bool = False,
+        reset_tool_choice: bool = True,
+        allowed_extras: tuple[str, ...] = (),
+    ) -> ClassicProvider:
+        """Grant one named route to a prebuilt Model without a separate route list.
+
+        Use the same name in Agent(model=...). expected_adapter_model asserts the
+        resolved adapter identifier when it differs from name. It does not select
+        or rewrite the wire model, including adapter-specific deployment names.
+        model_settings accepts ModelSettings or an equivalent dictionary. The caller retains
+        ownership of the Model and its clients. Use a resolver and explicit
+        ModelRoute entries when declaring additional per-route capabilities.
+        """
+        from openai_agents.classic.models.interface import Model, ModelProvider as Resolver
+
+        if not isinstance(model, Model):
+            raise TypeError("Supply a Classic Model")
+
+        class SingleModelProvider(Resolver):
+            def get_model(self, model_name: str | None) -> Model:
+                if model_name != name:
+                    raise KeyError(model_name)
+                return model
+
+        return cls(
+            model_provider=SingleModelProvider(),
+            resume_key=resume_key,
+            routes=(ModelRoute(name=name, expected_adapter_model=expected_adapter_model),),
+            model_settings=model_settings,
+            stream=stream,
+            reset_tool_choice=reset_tool_choice,
+            allowed_extras=allowed_extras,
+        )
+
+    def _identity(self, selected: str) -> str:
+        # Child sessions bind their own selected route, not the parent's entire catalog.
+        declaration = self._select(selected)
         route = [
             "python-v1",
-            self.identity,
-            [m._params() for m in sorted(self.models, key=lambda m: m.model)],
+            self.resume_key,
+            declaration.name,
+            [declaration._params()],
             sorted(self.allowed_extras),
         ]
         return hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
 
-    def _select(self, model: str) -> ProviderModel:
+    def _select(self, model: str) -> ModelRoute:
         from openai_agents.codex.errors import RunError
 
-        for entry in self.models:
-            if entry.model == model:
+        for entry in self.routes:
+            if entry.name == model:
                 return entry
         raise RunError("Model is not in the provider's allowed list", code="unsupported_model")
 
 
-Provider: TypeAlias = ModelProvider | PythonProvider
+Provider: TypeAlias = ModelProvider | ClassicProvider
 
 
 def _provider(value: Provider | None) -> Provider | None:
-    if value is None or isinstance(value, (ModelProvider, PythonProvider)):
+    if value is None or isinstance(value, (ModelProvider, ClassicProvider)):
         return value
-    raise TypeError("provider requires ModelProvider or PythonProvider")
+    raise TypeError("provider requires ModelProvider or ClassicProvider")

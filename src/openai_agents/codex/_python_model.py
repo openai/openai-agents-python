@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
@@ -18,10 +19,14 @@ from openai_agents.classic.models._retry_runtime import (
     websocket_pre_event_retries_disabled,
 )
 from openai_agents.classic.models.interface import Model, ModelTracing
+from openai_agents.classic.run_internal.model_retry import (
+    _await_model_attempt,
+    _close_async_iterator_quietly,
+)
 from openai_agents.classic.tool import FunctionTool
 from openai_agents.classic.usage import Usage
 from openai_agents.codex.errors import RunError
-from openai_agents.codex.provider import ProviderModel, PythonProvider
+from openai_agents.codex.provider import ClassicProvider, ModelRoute
 
 
 async def _no_dispatch(*_args: object) -> None:
@@ -50,14 +55,27 @@ class _UnsupportedSettings(RunError):
 
 
 def _check_transport(
-    provider: PythonProvider, model: Model, grant: ProviderModel, settings: ModelSettings
+    provider: ClassicProvider,
+    model: Model,
+    grant: ModelRoute,
+    settings: ModelSettings,
+    *,
+    has_tools: bool,
 ) -> None:
     """Stop before a built-in adapter can quietly omit a requested setting."""
     from openai_agents.classic.models.openai_chatcompletions import OpenAIChatCompletionsModel
     from openai_agents.classic.models.openai_responses import OpenAIResponsesModel
 
+    effort = getattr(settings.reasoning, "effort", None)
+    if (
+        effort is None
+        and isinstance(model, OpenAIChatCompletionsModel)
+        and model._tools_require_non_reasoning_mode(has_tools)
+    ):
+        # The adapter adds this value to the outgoing request when tools are present.
+        effort = "none"
     unsupported = grant._unsupported(
-        effort=getattr(settings.reasoning, "effort", None),
+        effort=effort,
         summary=getattr(settings.reasoning, "summary", None),
         verbosity=settings.verbosity,
         tier=(settings.extra_args or {}).get("service_tier"),
@@ -68,11 +86,11 @@ def _check_transport(
     ):
         unsupported.append("reasoning.effort")
     if isinstance(model, (OpenAIChatCompletionsModel, OpenAIResponsesModel)):
-        if model.model != (grant.request_model or grant.model):
+        if model.model != (grant.expected_adapter_model or grant.name):
             unsupported.append("model")
     adapter = model._provider_adapter()
     if adapter is not None:
-        if adapter[1] != (grant.request_model or grant.model):
+        if adapter[1] != (grant.expected_adapter_model or grant.name):
             unsupported.append("model")
         if settings.prompt_cache_options is not None:
             unsupported.append("prompt_cache_options")
@@ -108,7 +126,7 @@ def _check_transport(
         raise _UnsupportedSettings(list(dict.fromkeys(unsupported)))
 
 
-def _check_settings(provider: PythonProvider, settings: ModelSettings) -> None:
+def _check_settings(provider: ClassicProvider, settings: ModelSettings) -> None:
     if settings.store or settings.context_management:
         raise RunError("Provider history requires a separate grant", code="unsupported_storage")
     if settings.retry is not None and settings.retry.max_retries:
@@ -176,20 +194,26 @@ def _check_settings(provider: PythonProvider, settings: ModelSettings) -> None:
         "functioncall",
         "modalities",
     }
-    for extras in (
-        settings.extra_args,
-        settings.extra_body,
-        settings.extra_query,
-        settings.extra_headers,
+    for name, extras in (
+        ("extra_args", settings.extra_args),
+        ("extra_body", settings.extra_body),
+        ("extra_query", settings.extra_query),
+        ("extra_headers", settings.extra_headers),
     ):
         if extras is None:
             continue
-        if not isinstance(extras, Mapping) or any(
-            key not in provider.allowed_extras
-            or key.lower().replace("_", "").replace("-", "") in reserved
-            for key in extras
-        ):
+        if not isinstance(extras, Mapping):
             raise RunError("Unapproved or conflicting provider option", code="invalid_input")
+        for key, value in extras.items():
+            if key not in provider.allowed_extras:
+                raise RunError("Unapproved or conflicting provider option", code="invalid_input")
+            # ModelSettings has no service-tier field. Only this spelling and
+            # channel reach the per-model capability check in _check_transport.
+            if name == "extra_args" and key == "service_tier":
+                if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", value):
+                    raise RunError("Invalid service tier", code="invalid_input")
+            elif key.lower().replace("_", "").replace("-", "") in reserved:
+                raise RunError("Unapproved or conflicting provider option", code="invalid_input")
 
 
 def _preference_layer(settings: ModelSettings, values: dict[str, Any]) -> ModelSettings:
@@ -211,7 +235,7 @@ def _preference_layer(settings: ModelSettings, values: dict[str, Any]) -> ModelS
 
 
 def _prepare(
-    provider: PythonProvider, model: Model, grant: ProviderModel, params: dict[str, Any], step: int
+    provider: ClassicProvider, model: Model, grant: ModelRoute, params: dict[str, Any], step: int
 ) -> ModelSettings:
     settings = deepcopy(model.get_default_model_settings() or ModelSettings())
     adapter = model._provider_adapter()
@@ -233,12 +257,12 @@ def _prepare(
         settings = replace(settings, tool_choice=None)
     _check_settings(provider, settings)
     # Check the fully resolved settings before any request or protected input leaves the SDK.
-    _check_transport(provider, model, grant, settings)
+    _check_transport(provider, model, grant, settings, has_tools=bool(params.get("dynamic_tools")))
     return replace(settings, store=False)
 
 
 async def _generate(
-    provider: PythonProvider,
+    provider: ClassicProvider,
     model: Model,
     settings: ModelSettings,
     instructions: str | None,
@@ -259,6 +283,13 @@ async def _generate(
         "prompt": None,
     }
 
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settings.timeout if settings.timeout is not None else None
+
+    def check_deadline() -> None:
+        if deadline is not None and loop.time() >= deadline:
+            raise asyncio.TimeoutError
+
     async def generate() -> ModelResponse:
         with provider_managed_retries_disabled(True), websocket_pre_event_retries_disabled(True):
             if not provider.stream:
@@ -267,6 +298,7 @@ async def _generate(
             events = model.stream_response(**args)
             try:
                 async for event in events:
+                    check_deadline()
                     if terminal is not None:
                         raise RunError(
                             "Events followed the final response", code="invalid_response"
@@ -278,9 +310,7 @@ async def _generate(
                     elif event.type in ("response.failed", "response.incomplete", "error"):
                         raise RunError("The model did not complete", code="incomplete_response")
             finally:
-                close = getattr(events, "aclose", None)
-                if close is not None:
-                    await close()
+                await _close_async_iterator_quietly(events)
             if terminal is None:
                 raise RunError("Missing complete model response", code="incomplete_response")
             require_completed_response(terminal)
@@ -300,8 +330,6 @@ async def _generate(
                 ),
             )
 
-    return (
-        await asyncio.wait_for(generate(), settings.timeout)
-        if settings.timeout
-        else await generate()
-    )
+    response = await _await_model_attempt(generate(), settings.timeout)
+    check_deadline()
+    return response
