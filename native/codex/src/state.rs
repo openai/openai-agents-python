@@ -35,7 +35,99 @@ pub struct ConversationState {
     history: StoredThreadHistory,
 }
 
+// The runtime needs current declarations, while checkpoints retain the original
+// discovery evidence. Keep the inverse of the restore projection on this session.
+#[derive(Default)]
+pub(crate) struct RestoredCatalogs {
+    declarations: Vec<(usize, Option<usize>, ResponseItemEnvelope)>,
+    comparisons: Vec<(usize, serde_json::Value)>,
+}
+
+impl RestoredCatalogs {
+    fn project(items: &mut [RolloutItem]) -> Self {
+        let mut saved = Self::default();
+        for (position, item) in items.iter_mut().enumerate() {
+            match item {
+                RolloutItem::ResponseItem(envelope) => {
+                    if let Some(original) = Self::clear(envelope) {
+                        saved.declarations.push((position, None, original));
+                    }
+                }
+                RolloutItem::Compacted(compacted) => {
+                    if let Some(history) = &mut compacted.replacement_history {
+                        for (index, envelope) in history.iter_mut().enumerate() {
+                            if let Some(original) = Self::clear(envelope) {
+                                saved.declarations.push((position, Some(index), original));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !saved.declarations.is_empty() {
+            for (position, item) in items.iter_mut().enumerate() {
+                if let RolloutItem::WorldState(snapshot) = item
+                    && let Some(original) = snapshot.state.remove("top_level_tools")
+                {
+                    saved.comparisons.push((position, original));
+                }
+            }
+        }
+        saved
+    }
+
+    fn clear(envelope: &mut ResponseItemEnvelope) -> Option<ResponseItemEnvelope> {
+        let original = match &envelope.item {
+            ResponseItem::AdditionalTools { tools, .. } if !tools.is_empty() => envelope.clone(),
+            ResponseItem::ToolSearchOutput { tools, .. } if !tools.is_empty() => envelope.clone(),
+            _ => return None,
+        };
+        match &mut envelope.item {
+            ResponseItem::AdditionalTools { tools, .. } => *tools = Arc::from([]),
+            ResponseItem::ToolSearchOutput { tools, .. } => tools.clear(),
+            _ => unreachable!(),
+        }
+        Some(original)
+    }
+
+    fn restore(&self, items: &mut [RolloutItem]) -> Result<()> {
+        for (position, replacement, original) in &self.declarations {
+            let current = match (items.get_mut(*position), replacement) {
+                (Some(RolloutItem::ResponseItem(envelope)), None) => Some(envelope),
+                (Some(RolloutItem::Compacted(compacted)), Some(index)) => compacted
+                    .replacement_history
+                    .as_mut()
+                    .and_then(|history| history.get_mut(*index)),
+                _ => None,
+            }
+            .context("restored catalog history is missing")?;
+            let mut projected = original.clone();
+            Self::clear(&mut projected);
+            ensure!(*current == projected, "restored catalog history changed");
+            *current = original.clone();
+        }
+        for (position, original) in &self.comparisons {
+            let Some(RolloutItem::WorldState(snapshot)) = items.get_mut(*position) else {
+                bail!("restored catalog comparison is missing");
+            };
+            ensure!(
+                !snapshot.state.contains_key("top_level_tools"),
+                "restored catalog comparison changed"
+            );
+            snapshot
+                .state
+                .insert("top_level_tools".to_owned(), original.clone());
+        }
+        Ok(())
+    }
+}
+
 impl ConversationState {
+    pub fn has_children(&self) -> bool {
+        !self.children.is_empty()
+    }
+
     pub fn thread_usage(&self) -> Option<&TokenUsage> {
         self.history.items.iter().rev().find_map(|item| match item {
             RolloutItem::TokenUsageRecord(record) => Some(&record.thread_token_usage),
@@ -48,15 +140,17 @@ impl ConversationState {
         turn_id: Option<&str>,
         manager: &ThreadManager,
         graph: &AgentGraph,
+        catalogs: &RestoredCatalogs,
     ) -> Result<Self> {
         thread
             .flush_rollout()
             .await
             .context("flush thread history")?;
-        let history = thread
+        let mut history = thread
             .load_history(false)
             .await
             .context("read thread history")?;
+        catalogs.restore(&mut history.items)?;
         match turn_id {
             Some(id) => ensure!(
                 resumable_turn(&history.items) == Some(id),
@@ -99,7 +193,7 @@ impl ConversationState {
         graph: &AgentGraph,
         config: &Config,
         tools: &[DynamicToolSpec],
-    ) -> Result<InitialHistory> {
+    ) -> Result<(InitialHistory, RestoredCatalogs)> {
         ensure!(
             self.version == STATE_VERSION,
             "unsupported state version {}",
@@ -109,12 +203,14 @@ impl ConversationState {
             prepared(&self.history.items) || resumable_turn(&self.history.items).is_some(),
             "state must end at a completed or interrupted turn"
         );
-        let (root, items) = bind_history(&mut self.history, config, tools)?;
+        let (root, _) = bind_history(&mut self.history, config, tools)?;
+        let root = root.clone();
+        let catalogs = RestoredCatalogs::project(&mut self.history.items);
         ensure!(
             self.children.is_empty() || root.multi_agent_version == Some(MultiAgentVersion::V2),
             "child histories require a V2 root"
         );
-        seed(store, root, items, config).await?;
+        seed(store, &root, &self.history.items[1..], config).await?;
         // The snapshot is in parent-before-child order. Check the identities
         // before Codex can reserve any names or open any of these threads.
         let mut paths = HashMap::from([(root.id, AgentPath::root())]);
@@ -160,12 +256,15 @@ impl ConversationState {
                 .upsert_thread_spawn_edge(parent, meta.id, ThreadSpawnEdgeStatus::Open)
                 .await?;
         }
-        Ok(InitialHistory::Resumed(ResumedHistory {
-            conversation_id: self.history.thread_id,
-            history: Arc::new(self.history.items),
-            history_revision: None,
-            rollout_path: None,
-        }))
+        Ok((
+            InitialHistory::Resumed(ResumedHistory {
+                conversation_id: self.history.thread_id,
+                history: Arc::new(self.history.items),
+                history_revision: None,
+                rollout_path: None,
+            }),
+            catalogs,
+        ))
     }
 }
 

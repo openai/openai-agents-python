@@ -6,6 +6,7 @@ import sys
 from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -43,20 +44,36 @@ def recording() -> Iterator[tuple[TracerProvider, InMemorySpanExporter]]:
         assert all(not span.is_recording() for span in starts.started)
 
 
+@pytest.mark.parametrize("tool_mode", ["direct", "codex"])
 def test_installed_stream_exports_parented_metadata_only(
     mock_model: MockModel,
     workspace: Path,
     recording: tuple[TracerProvider, InMemorySpanExporter],
+    tool_mode: Literal["direct", "codex"],
 ) -> None:
     provider, exporter = recording
     tracer = provider.get_tracer(__name__)
-    mock_model.call("exec_command", {"cmd": "printf private-command-output"})
+    if tool_mode == "codex":
+        mock_model.respond(
+            {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "script-command",
+                "input": 'text(await tools.exec_command({cmd: "printf private-command-output"}))',
+            }
+        )
+    else:
+        mock_model.call("exec_command", {"cmd": "printf private-command-output"})
     mock_model.reply("private-answer")
 
     async def run() -> list[RunEvent]:
         with tracer.start_as_current_span("business") as parent:
             async with trace_stream(
-                Agent(model="fixture").stream("private-prompt", workspace=workspace),
+                Agent(
+                    model="gpt-6-sol" if tool_mode == "codex" else "fixture",
+                    codex_tools=True,
+                    tool_mode=tool_mode,
+                ).stream("private-prompt", workspace=workspace),
                 tracer=tracer,
                 correlation_id="business-run",
             ) as events:

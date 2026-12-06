@@ -43,7 +43,9 @@ def test_native_tool_only_adds_numeric_tuple_items(mock_model):
 
 def _code_mode_catalog(mock_model, tool):
     mock_model.reply("Done.")
-    asyncio.run(Agent(model="gpt-6-sol", tools=[tool]).run("Choose.", environment=None))
+    asyncio.run(
+        Agent(model="gpt-6-sol", tools=[tool], tool_mode="codex").run("Choose.", environment=None)
+    )
     (request,) = mock_model.requests
     return next(
         tool["description"]

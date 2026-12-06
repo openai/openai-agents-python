@@ -514,6 +514,10 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
         or agent.approval_policy not in (None, "never")
     ):
         raise ValueError("Unsupported agent policy, hook or subagent")
+    if agent.tool_mode != "direct" or agent.codex_tools:
+        raise ValueError(
+            "Model steps require direct tool calls without tool_mode=codex or codex_tools"
+        )
     invokers = {}
     tools = []
     for tool in agent.tools:

@@ -54,7 +54,7 @@ class Agent:
     """Replace the model's Codex base prompt. Use `None` for the default or `""` to clear it."""
 
     tools: list[Tool] = field(default_factory=list)
-    """Tools to make available alongside the harness's default tools."""
+    """Application tools to make available. A model or workspace adds no implicit tools."""
 
     reasoning: Reasoning | None = None
     """Overrides for the model's reasoning settings."""
@@ -72,12 +72,36 @@ class Agent:
     """Decide application approval requests. Return True to approve, False to reject."""
 
     subagents: bool | None = None
-    """Set True to enable Codex collaboration, False to disable it, or use the model default."""
+    """Enable native collaboration with codex_tools=True and tool_mode="codex".
+
+    None and False disable collaboration. Children use the pinned native runtime's
+    complete tool profile and current executor, approval and provider bindings.
+    """
 
     instructions_mode: Literal["custom", "codex"] = "custom"
     """Set `"codex"` to append `instructions` to the default prompt with its generic agent identity.
 
     Codex supplies separate permission and skill messages in either mode.
+    """
+
+    tool_mode: Literal["direct", "codex"] = "direct"
+    """Use direct function calls, or opt into the Codex catalog's tool presentation.
+
+    "codex" permits local Code Mode over granted tools. It adds no native tools.
+    Direct mode overrides catalog Code Mode preferences, including CodeModeOnly.
+    Application functions named exec and wait remain ordinary direct functions.
+    Resume with an explicit agent to select the current mode and tool grants.
+    Experimental model steps support direct mode only.
+    """
+
+    codex_tools: bool = False
+    """Grant the complete native tool profile of the pinned Codex runtime.
+
+    This enables the SDK's existing shell, patch, image, planning and permissions
+    tools, subject to the current executor and approval policy. Web search still
+    requires WebSearchTool; collaboration also requires subagents=True and
+    tool_mode="codex". Neither a workspace nor approval configuration grants tools.
+    Resume requires a current explicit agent; saved settings cannot grant tools.
     """
 
     def as_tool(

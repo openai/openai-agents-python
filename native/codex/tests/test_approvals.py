@@ -42,7 +42,13 @@ def test_guardian_reviews_escalated_command(mock_model, workspace):
         raise AssertionError(request)
 
     async def run():
-        agent = Agent(model="gpt-5.4", guardian=True, approval_handler=unexpected)
+        agent = Agent(
+            model="gpt-5.4",
+            guardian=True,
+            approval_handler=unexpected,
+            codex_tools=True,
+            tool_mode="codex",
+        )
         return [e async for e in agent.stream("Create reviewed.", workspace=workspace)]
 
     events = asyncio.run(run())
@@ -69,7 +75,9 @@ def test_interrupt_approval_then_request_again(mock_model, workspace):
                     cancelled.set()
             return True
 
-        agent = Agent(model="gpt-5.4", approval_handler=approve)
+        agent = Agent(
+            model="gpt-5.4", approval_handler=approve, codex_tools=True, tool_mode="codex"
+        )
         async with agent.session(workspace=workspace) as session:
             task = asyncio.create_task(session.run("Create first."))
             await waiting.wait()
@@ -106,7 +114,13 @@ def test_engine_handles_permissions_and_patch_requests(mock_model, workspace):
         return request.kind == "permissions"
 
     async def run():
-        agent = Agent(model="gpt-5.4", approval_handler=approve, approval_policy="untrusted")
+        agent = Agent(
+            model="gpt-5.4",
+            approval_handler=approve,
+            approval_policy="untrusted",
+            codex_tools=True,
+            tool_mode="codex",
+        )
         async with Engine() as engine:
             await engine.run(agent, "Request access and edit notes.", workspace=workspace)
 

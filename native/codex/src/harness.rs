@@ -1,5 +1,6 @@
 mod mcp_results;
 pub(crate) mod step;
+mod tool_access;
 
 use std::collections::HashSet;
 use std::fs;
@@ -74,6 +75,10 @@ struct OpenParams {
     approval_policy: AskForApproval,
     guardian: bool,
     subagents: Option<bool>,
+    #[serde(default)]
+    local_scripts: bool,
+    #[serde(default)]
+    codex_tools: bool,
     workspace: Option<PathBuf>,
     sandbox: Option<Sandbox>,
     state: Option<ConversationState>,
@@ -270,13 +275,21 @@ pub struct Session {
     graph: Arc<AgentGraph>,
     _scratch: tempfile::TempDir,
     restored_items: usize,
+    restored_catalogs: crate::state::RestoredCatalogs,
 }
 
 impl Session {
     pub async fn prepare(&self) -> Result<Value> {
         self.thread.checkpoint_preparation().await?;
         Ok(json!(
-            ConversationState::capture(&self.thread, None, &self.manager, &self.graph).await?
+            ConversationState::capture(
+                &self.thread,
+                None,
+                &self.manager,
+                &self.graph,
+                &self.restored_catalogs
+            )
+            .await?
         ))
     }
 
@@ -310,6 +323,27 @@ async fn open_inner(
     if params.model.trim().is_empty() {
         return Err(RunFailure::new("invalid_input", "model is required").into());
     }
+    if (params.subagents == Some(true)
+        || params
+            .state
+            .as_ref()
+            .is_some_and(|state| state.has_children()))
+        && !(params.codex_tools && params.local_scripts && params.subagents == Some(true))
+    {
+        return Err(RunFailure::new(
+            "invalid_input",
+            "Native children require current codex_tools=True, tool_mode=codex and subagents=True; use Agent.as_tool for separately configured children",
+        )
+        .into());
+    }
+    // Reproducing an old step prefix never samples or executes a tool. Its
+    // historical catalog mode must remain unchanged for the saved digest.
+    let legacy_context = step.as_ref().is_some_and(|s| s.legacy_context);
+    let direct = !params.local_scripts && !legacy_context;
+    let tool_access = Arc::new(tool_access::ToolAccess::new(
+        &params,
+        step.as_ref().map(|s| s.tools),
+    ));
     // Codex needs host scratch space for runtime files, even with a remote executor.
     let scratch = tempfile::tempdir()?;
     let local_workspace = params.workspace.is_some();
@@ -331,7 +365,6 @@ async fn open_inner(
     };
     // The alpha.4 digest covers skills rendered under the temporary Codex home.
     // Use Core's original layout for that prefix, without linking the shared cache.
-    let legacy_context = step.as_ref().is_some_and(|s| s.legacy_context);
     let bundled_skills = legacy_context
         || (local_workspace
             && tokio::task::block_in_place(|| link_bundled_skills(scratch.path())).is_ok());
@@ -352,9 +385,10 @@ async fn open_inner(
         ("features.hooks".into(), (!params.hooks.is_empty()).into()),
         ("features.guardian_approval".into(), params.guardian.into()),
     ];
-    if let Some(enabled) = params.subagents {
-        overrides.push(("agents.enabled".into(), enabled.into()));
-    }
+    overrides.push((
+        "agents.enabled".into(),
+        params.subagents.unwrap_or(false).into(),
+    ));
     if let Some(provider) = &params.provider {
         overrides.push(("openai_base_url".into(), provider.base_url.clone().into()));
     } else if let Ok(base_url) = std::env::var("OPENAI_BASE_URL") {
@@ -381,6 +415,7 @@ async fn open_inner(
         })
         .build()
         .await?;
+    config.tool_registry.error_on_tool_collisions = true;
     if let Some(provider) = &params.provider {
         // A managed provider override must never receive a different endpoint's key.
         ensure!(
@@ -398,20 +433,21 @@ async fn open_inner(
     let store = Arc::new(InMemoryThreadStore::default());
     let graph = Arc::new(AgentGraph::default());
     let step_tools = step.as_ref().map(|s| s.tools);
-    let initial_history = match params.state {
+    let (initial_history, restored_catalogs) = match params.state {
         Some(state) => state
             .restore(&store, &graph, &config, &params.dynamic_tools)
             .await
             .map_err(|e| RunFailure::new("invalid_state", format!("{e:#}")))?,
-        None => InitialHistory::New,
+        None => (InitialHistory::New, Default::default()),
     };
 
     config.model_reasoning_effort = params.reasoning_effort;
     config.model_reasoning_summary = params.reasoning_summary;
     config.experimental_request_user_input_enabled = false;
+    // Only explicitly enabled native children inherit current application tools.
     config.features.set_enabled(
         Feature::MultiAgentV2DynamicTools,
-        params.subagents != Some(false) && !params.dynamic_tools.is_empty(),
+        params.subagents == Some(true) && !params.dynamic_tools.is_empty(),
     )?;
     config.features.set_enabled(
         Feature::RequestPermissionsTool,
@@ -531,10 +567,17 @@ async fn open_inner(
             selected_capability_roots: Vec::new(),
         });
     }
-    if selection.is_none() {
+    if selection.is_none() || !params.codex_tools {
         // Children inherit feature settings, but not the root thread's tool policy.
         config.features.set_enabled(Feature::ShellTool, false)?;
         config.features.set_enabled(Feature::ViewImage, false)?;
+    }
+    if direct {
+        config.features.set_enabled(Feature::CodeModeHost, false)?;
+        config.code_mode.disable_in_process_fallback = true;
+    }
+    if !params.codex_tools {
+        config.update_plan_enabled = false;
     }
     let refusals = Arc::new(RefusalIds::default());
     let manager = thread_manager(
@@ -545,6 +588,7 @@ async fn open_inner(
         environments,
         refusals.clone(),
         params.mcp_result_tools,
+        tool_access.clone(),
         step.as_ref(),
     )
     .await?;
@@ -553,6 +597,13 @@ async fn open_inner(
         .models_manager_for_config(&config)
         .get_model_info(&params.model, &config.to_models_manager_config())
         .await;
+    if !legacy_context && params.web_search && model_info.use_responses_lite {
+        return Err(RunFailure::new(
+            "invalid_input",
+            "hosted web_search is unsupported on Responses Lite; choose a model with hosted search support",
+        )
+        .into());
+    }
     let bundled = params.base_instructions.is_none()
         && config.base_instructions.is_none()
         && config.model_catalog.is_none()
@@ -582,12 +633,21 @@ async fn open_inner(
         }
     });
     config.base_instructions = Some(prompt);
-    if !legacy_context
-        && step_tools.is_some_and(|tools| !tools.is_empty())
-        && model_info.tool_mode == Some(ToolMode::CodeModeOnly)
+    if direct && tool_access.deferred && !model_info.model.supports_search_tool {
+        return Err(RunFailure::new(
+            "invalid_input",
+            "direct deferred functions require a model with tool search support; use defer_loading=False or a supported model",
+        )
+        .into());
+    }
+    if direct
+        || (!legacy_context
+            && step_tools.is_some_and(|tools| !tools.is_empty())
+            && model_info.tool_mode == Some(ToolMode::CodeModeOnly))
     {
-        // Steps replay direct calls. Send the fixed tool list with each request
-        // so incremental catalog updates stay out of the replay history.
+        // Direct calls use the complete current registry on every request rather
+        // than an incremental catalog inherited from an earlier presentation.
+        // Model steps also need this fixed tool list for deterministic replay.
         config
             .features
             .set_enabled(Feature::IncrementalTools, false)?;
@@ -597,18 +657,7 @@ async fn open_inner(
             models: vec![model],
         });
     }
-    let tool_policy = selection.is_none().then(|| match step_tools {
-        Some(names) => codex_extension_api::ToolPolicy {
-            allowed_tools: Some(
-                names
-                    .iter()
-                    .map(|name| codex_extension_api::ToolName::plain(name.as_str()))
-                    .collect(),
-            ),
-            ..Default::default()
-        },
-        None => conversation_tools(&config, &params.dynamic_tools),
-    });
+    let tool_policy = Some(tool_access.policy.clone());
     let mut options = StartThreadOptions::new(config);
     options.environments = Some(selection.into_iter().collect());
     options.thread_source = Some(ThreadSource::User);
@@ -648,41 +697,8 @@ async fn open_inner(
         graph,
         _scratch: scratch,
         restored_items,
+        restored_catalogs,
     })
-}
-
-// Codex advertises shell and file tools even with no executor selected.
-// Limit the registry to tools that can run in a conversation.
-fn conversation_tools(
-    config: &Config,
-    functions: &[DynamicToolSpec],
-) -> codex_extension_api::ToolPolicy {
-    use codex_extension_api::{ToolName, ToolPolicy};
-    let mut allowed = ["web_search", "update_plan", "exec", "wait"]
-        .map(ToolName::plain)
-        .to_vec();
-    for name in [
-        "spawn_agent",
-        "wait_agent",
-        "list_agents",
-        "send_message",
-        "followup_task",
-        "interrupt_agent",
-    ] {
-        allowed.push(ToolName::plain(name));
-        if let Some(namespace) = &config.multi_agent_v2.tool_namespace {
-            allowed.push(ToolName::namespaced(namespace, name));
-        }
-    }
-    for spec in functions {
-        if let DynamicToolSpec::Function(function) = spec {
-            allowed.push(ToolName::plain(&function.name));
-        }
-    }
-    ToolPolicy {
-        allowed_tools: Some(allowed),
-        ..Default::default()
-    }
 }
 
 async fn thread_manager(
@@ -693,6 +709,7 @@ async fn thread_manager(
     environments: EnvironmentManager,
     refusals: Arc<RefusalIds>,
     mcp_result_tools: HashSet<String>,
+    tool_access: Arc<tool_access::ToolAccess>,
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
     let key = match provider {
@@ -715,6 +732,7 @@ async fn thread_manager(
     );
 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.model_request_contributor(tool_access);
     extensions.model_request_contributor(refusals);
     extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
     if let Some(step) = step {
@@ -928,9 +946,14 @@ fn refusal(session: &Session, error: codex_protocol::protocol::ErrorEvent) -> Re
 
 async fn finish_turn(session: &Session, turn_id: String, mut result: Value) -> Result<Value> {
     let thread = &session.thread;
-    let state =
-        ConversationState::capture(thread, Some(&turn_id), &session.manager, &session.graph)
-            .await?;
+    let state = ConversationState::capture(
+        thread,
+        Some(&turn_id),
+        &session.manager,
+        &session.graph,
+        &session.restored_catalogs,
+    )
+    .await?;
     result["turn_id"] = json!(turn_id);
     result["thread_usage"] = json!(state.thread_usage());
     result["model_context_window"] = json!(

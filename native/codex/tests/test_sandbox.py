@@ -147,7 +147,7 @@ def test_inherit_env_uses_only_the_live_executor(mock_model, workspace, monkeypa
     shell(mock_model, check + " > opted_in")
     shell(mock_model, check + " > resumed")
     shell(mock_model, check + " > command")
-    agent = Agent(model="offline-test")
+    agent = Agent(model="offline-test", codex_tools=True, tool_mode="codex")
 
     async def run():
         async with local_sandbox(workspace) as box:
@@ -170,7 +170,7 @@ def test_inherit_env_uses_only_the_live_executor(mock_model, workspace, monkeypa
 
 
 def test_snapshot_moves_to_fresh_sandbox(mock_model, workspace, tmp_path):
-    agent = Agent(model="gpt-5.4")
+    agent = Agent(model="gpt-5.4", codex_tools=True, tool_mode="codex")
     other = tmp_path / "second sandbox"
     other.mkdir()
     shell(mock_model, "echo first > note")
@@ -225,7 +225,7 @@ def test_launcher_requires_digest_even_if_old_token_is_set(hashed):
 
 def test_direct_authenticates_on_open_and_uses_sandbox_cwd(mock_model, workspace):
     token = secrets.token_urlsafe(32)
-    agent = Agent(model="gpt-5.4")
+    agent = Agent(model="gpt-5.4", codex_tools=True, tool_mode="codex")
     shell(
         mock_model,
         'test -z "$AGENTS_CODEX_SANDBOX_TOKEN$AGENTS_CODEX_SANDBOX_TOKEN_SHA256" && pwd > where',
@@ -258,7 +258,7 @@ def test_direct_authenticates_on_open_and_uses_sandbox_cwd(mock_model, workspace
 def test_gateway_supports_independent_live_sessions(mock_model, workspace):
     token = secrets.token_urlsafe(32)
     registration = secrets.token_urlsafe(32)
-    agent = Agent(model="gpt-5.4")
+    agent = Agent(model="gpt-5.4", codex_tools=True, tool_mode="codex")
     other = workspace / "other"
     other.mkdir()
     shell(mock_model, "echo outer > note")

@@ -321,7 +321,9 @@ def test_resume_with_executor_requires_current_agent_after_forged_approval_setti
         reviews.append(request)
         return False
 
-    agent = Agent(model="gpt-5.4", approval_policy="untrusted", approval_handler=reject)
+    agent = Agent(
+        model="gpt-5.4", approval_policy="untrusted", approval_handler=reject, codex_tools=True
+    )
     storage = InMemorySessionStorage()
     local = LocalEnvironment(workspace_directory=workspace)
     mock_model.call(

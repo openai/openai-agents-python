@@ -26,7 +26,7 @@ class SessionSettings:
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
-        required = {t.name for t in self.agent.tools if isinstance(t, FunctionTool)}
+        required = {t.name for t in effective.tools if isinstance(t, FunctionTool)}
         bound = {
             t.name for t in effective.tools if isinstance(t, FunctionTool) and t.handler is not None
         }
@@ -42,6 +42,10 @@ class SessionSettings:
             missing.append("hooks")
         if self.agent.guardian and agent is None:
             missing.append("guardian")
+        if self.agent.tool_mode == "codex" and agent is None:
+            missing.append("tool_mode (supply an agent with explicit tool_mode=codex)")
+        if self.agent.codex_tools and agent is None:
+            missing.append("codex_tools (supply an agent with explicit codex_tools=True)")
         if missing:
             raise RunError(
                 f"Resume with agent.session() to supply {', '.join(missing)}",

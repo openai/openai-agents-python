@@ -296,7 +296,7 @@ def test_child_uses_explicit_workspace_and_its_own_native_approval(mock_model, t
     def unexpected_parent_review(request):
         raise AssertionError(request)
 
-    child = Agent(model="fixture", approval_handler=deny_child)
+    child = Agent(model="fixture", approval_handler=deny_child, codex_tools=True)
     manager = Agent(
         model="fixture",
         tools=[child.as_tool("specialist", "Request an operation.", workspace=child_workspace)],

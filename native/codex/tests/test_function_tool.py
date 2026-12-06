@@ -68,6 +68,7 @@ def greeting_agent():
 
 
 def test_code_mode_can_call_an_async_tool_by_its_public_name(mock_model, workspace, greeting_agent):
+    greeting_agent = replace(greeting_agent, tool_mode="codex")
     mock_model.respond(
         {
             "type": "custom_tool_call",
@@ -104,6 +105,7 @@ def test_code_mode_returns_objects_only_for_opted_in_mcp_tools(
             approvals = iter([False, True])
             agent = replace(
                 greeting_agent,
+                tool_mode="codex",
                 tools=[original, typed],
                 approval_handler=lambda _: next(approvals),
             )
@@ -288,6 +290,8 @@ def test_strict_activity_tools_keep_their_schema_and_reopen(mock_model, step_gre
 
 
 def test_code_mode_can_discover_and_call_a_deferred_function(mock_model, greeting_agent):
+    greeting_agent = replace(greeting_agent, tool_mode="codex")
+
     @function_tool(defer_loading=True)
     def translate_greeting(target_language: str) -> str:
         """Translate a greeting."""

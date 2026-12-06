@@ -36,9 +36,11 @@ def test_invalid_model_arguments_allow_correction_without_running_invalid_tool(
             mock_model.call("record", {"value": value})
     mock_model.reply("Done.")
     result = asyncio.run(
-        Agent(model="gpt-6-sol" if code_mode else "gpt-5.4", tools=[record]).run(
-            "Record a valid value.", workspace=workspace
-        )
+        Agent(
+            model="gpt-6-sol" if code_mode else "gpt-5.4",
+            tools=[record],
+            tool_mode="codex" if code_mode else "direct",
+        ).run("Record a valid value.", workspace=workspace)
     )
 
     assert result.final_output == "Done."
@@ -86,7 +88,9 @@ def test_nested_validation_reaches_first_request_after_compaction_once(mock_mode
     mock_model.reply("Again.")
 
     async def run():
-        async with Agent(model="gpt-6-sol", tools=[record]).session(environment=None) as session:
+        async with Agent(model="gpt-6-sol", tools=[record], tool_mode="codex").session(
+            environment=None
+        ) as session:
             assert (await session.run("Record.")).final_output == "Done."
             assert (await session.run("Next.")).final_output == "Again."
 

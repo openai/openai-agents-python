@@ -77,9 +77,11 @@ class FunctionTool:
     defer_loading: bool = False
     """Omit the function definition from the initial model context.
 
-    In Code Mode, the model can still find the function in ``ALL_TOOLS`` and call it.
-    Only defer a function if the model has a way to discover it. Codex does not
-    automatically show the definition when discovery is unavailable.
+    In Code Mode, the model can find the function in ``ALL_TOOLS`` and call it.
+    Direct mode enables tool search for registered deferred functions and rejects
+    models without search support before inference. Use defer_loading=False to
+    declare those functions eagerly without enabling scripts. With tool_mode="codex", only
+    defer a function if the catalog-selected mode can discover it.
     """
 
     def __post_init__(self) -> None:
@@ -212,7 +214,8 @@ def function_tool(
     """Turn a sync or async function into a tool using its signature and docstring.
 
     Set ``defer_loading=True`` to leave the definition out of the initial context.
-    With Code Mode, the model can look it up in ``ALL_TOOLS``.
+    Direct mode requires model support for tool search. With explicit local Code Mode,
+    the model can look it up in ``ALL_TOOLS``.
     """
 
     def decorate(fn: _Function) -> FunctionTool:

@@ -442,26 +442,19 @@ class Engine:
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
                 params["state"] = {**state, "version": 1}
-        if (
-            save_settings
-            or provider is not None
-            or (state is not None and "sdk_settings" in state)
-            or any(
-                t.input_transform is not None
-                or t.output_transform is not None
-                or t.policy_timeout is not None
-                for t in functions.values()
-            )
-        ):
-            from openai_agents.codex._settings import settings_for
+        from openai_agents.codex._settings import settings_for
 
-            self._settings = settings_for(
-                agent, environment, provider_required=provider is not None
-            )
+        # Raw checkpoints retain current preferences just like storage-backed checkpoints.
+        # Keep save_settings accepted for existing internal callers.
+        del save_settings
+        self._settings = settings_for(agent, environment, provider_required=provider is not None)
         callbacks = _Callbacks(functions, agent.approval_handler)
         opened = await self._request("open", params)
         snapshot: dict[str, Any] = state or {}
         self._session_id = snapshot.get("session_id", opened["thread_id"])
+        if state is not None:
+            state = ConversationState(deepcopy(params["state"]))
+            self._save_settings(state)
         return callbacks, state
 
     def _save_settings(self, state: dict[str, Any]) -> None:
@@ -635,12 +628,18 @@ def _prepare_session(
         raise ValueError(f"Unknown approval policy {policy!r}")
     if agent.instructions_mode not in ("custom", "codex"):
         raise ValueError("instructions_mode must be 'custom' or 'codex'")
+    if agent.tool_mode not in ("direct", "codex"):
+        raise ValueError("tool_mode must be direct or codex")
+    if not isinstance(agent.codex_tools, bool):
+        raise TypeError("codex_tools must be a bool")
     append = agent.instructions_mode == "codex"
     params: dict[str, Any] = {
         "approval_policy": policy,
         "hooks": _hook_config(agent.hooks),
         "guardian": agent.guardian,
         "subagents": agent.subagents,
+        "local_scripts": agent.tool_mode == "codex",
+        "codex_tools": agent.codex_tools,
         "model": agent.model,
         "base_instructions": None if append else agent.instructions,
         "instructions": (agent.instructions or None) if append else None,

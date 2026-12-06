@@ -84,6 +84,8 @@ def test_parent_and_child_get_their_own_decisions(mock_model, workspace):
             tools=[publish],
             approval_handler=approve,
             hooks=[Hook(event="SubagentStart", command="cat > child.json")],
+            codex_tools=True,
+            tool_mode="codex",
         )
         async with local_sandbox(workspace) as box:
             return [e async for e in agent.stream("Delegate the report.", sandbox=box)]
@@ -114,6 +116,58 @@ def collaborate(mock_model, name, arguments):
     )
 
 
+@pytest.mark.parametrize("allow_parent", [False, True])
+def test_native_child_and_parent_apply_function_approvals_independently(mock_model, allow_parent):
+    child = mock_model.subagent()
+    collaborate(
+        mock_model,
+        "spawn_agent",
+        {"message": "Publish the report.", "task_name": "report", "fork_turns": "none"},
+    )
+    # Matching call IDs must not share decisions across the two threads.
+    mock_model.call("publish", {"report": "parent"}, call_id="publish")
+    child.call("publish", {"report": "child"}, call_id="publish")
+    child.reply("Child finished.")
+    collaborate(mock_model, "wait_agent", {})
+    mock_model.reply("Parent finished.")
+    published: list[str] = []
+    decisions: dict[str, bool] = {}
+
+    @function_tool(needs_approval=True)
+    def publish(report: str) -> str:
+        published.append(report)
+        return "Published."
+
+    async def run():
+        def approve(request: ApprovalRequest) -> bool:
+            assert request.kind == "function_tool"
+            assert request.call_id == "publish"
+            decision = allow_parent if request.thread_id == session.id else not allow_parent
+            decisions[request.thread_id] = decision
+            return decision
+
+        agent = Agent(
+            model="gpt-5.4",
+            subagents=True,
+            tools=[publish],
+            approval_handler=approve,
+            codex_tools=True,
+            tool_mode="codex",
+        )
+        async with agent.session(environment=None) as session:
+            await session.run("Delegate and publish.")
+            return session.id
+
+    parent_id = asyncio.run(asyncio.wait_for(run(), timeout=30))
+    assert len(decisions) == 2
+    assert decisions[parent_id] is allow_parent
+    assert next(decision for thread, decision in decisions.items() if thread != parent_id) is (
+        not allow_parent
+    )
+    assert published == (["parent"] if allow_parent else ["child"])
+    assert "Child finished." in str(mock_model.requests[-1]["input"])
+
+
 def test_resumed_child_uses_current_tool_schema(mock_model):
     @function_tool
     def record(value: tuple[int, int]) -> str:
@@ -126,7 +180,9 @@ def test_resumed_child_uses_current_tool_schema(mock_model):
     child = mock_model.subagent()
 
     async def run():
-        agent = Agent(model="gpt-5.4", subagents=True, tools=[record])
+        agent = Agent(
+            model="gpt-5.4", subagents=True, tools=[record], codex_tools=True, tool_mode="codex"
+        )
         collaborate(
             mock_model,
             "spawn_agent",
@@ -139,7 +195,9 @@ def test_resumed_child_uses_current_tool_schema(mock_model):
             collaborate(mock_model, "followup_task", {"target": "guide", "message": "Again."})
             child.reply("Checked.")
             mock_model.reply("Done.")
-            agent = Agent(model="gpt-5.4", subagents=True, tools=tools)
+            agent = Agent(
+                model="gpt-5.4", subagents=True, tools=tools, codex_tools=True, tool_mode="codex"
+            )
             state = (await agent.run("Ask again.", state=state, environment=None)).state
 
     asyncio.run(asyncio.wait_for(run(), timeout=30))
@@ -159,7 +217,7 @@ def test_resume_child_by_name_with_its_history(mock_model, fork):
     child = mock_model.subagent()
 
     async def run():
-        agent = Agent(model="gpt-5.4", subagents=True)
+        agent = Agent(model="gpt-5.4", subagents=True, codex_tools=True, tool_mode="codex")
         collaborate(
             mock_model,
             "spawn_agent",
@@ -185,13 +243,66 @@ def test_resume_child_by_name_with_its_history(mock_model, fork):
         )
         child.reply("Alfama.")
         mock_model.reply("Asked the guide again.")
-        async with Session.resume(saved.session_id, storage=storage) as resumed:
+        with pytest.raises(RunError, match="tool_mode.*codex_tools") as error:
+            async with Session.resume(saved.session_id, storage=storage):
+                pytest.fail("Stored child history must not grant scripts or native tools")
+        assert error.value.code == "session_bindings_required"
+        async with agent.session(
+            session_id=saved.session_id, storage=storage, environment=None
+        ) as resumed:
             await resumed.run("Follow up.")
         assert len(child.requests) == 2
         assert "exec_command" not in str(child.requests[-1]["tools"])
         assert "Lisbon." in str(child.requests[-1]["input"])
 
     asyncio.run(asyncio.wait_for(run(), timeout=30))
+
+
+def test_resume_without_children_requires_explicit_native_grants(mock_model):
+    mock_model.reply("Ready.")
+
+    async def run():
+        storage = InMemorySessionStorage()
+        agent = Agent(model="gpt-5.4", subagents=True, codex_tools=True, tool_mode="codex")
+        first = await agent.run("Stand by.", storage=storage, environment=None)
+        assert not first.state.get("children")
+        with pytest.raises(RunError, match="tool_mode.*codex_tools") as error:
+            async with Session.resume(first.session_id, storage=storage):
+                pytest.fail("Native grants without a child graph need a current agent")
+        assert error.value.code == "session_bindings_required"
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
+    assert len(mock_model.requests) == 1
+
+
+def test_resume_children_still_requires_live_function_bindings(mock_model):
+    @function_tool
+    def record(value: str) -> str:
+        return value
+
+    child = mock_model.subagent()
+    collaborate(
+        mock_model,
+        "spawn_agent",
+        {"message": "Pick a city.", "task_name": "guide", "fork_turns": "none"},
+    )
+    child.reply("Lisbon.")
+    mock_model.reply("Delegated.")
+
+    async def run():
+        storage = InMemorySessionStorage()
+        agent = Agent(
+            model="gpt-5.4", subagents=True, codex_tools=True, tool_mode="codex", tools=[record]
+        )
+        first = await agent.run("Ask a guide.", storage=storage, environment=None)
+        assert first.state["children"]
+        with pytest.raises(RunError, match="record") as error:
+            async with Session.resume(first.session_id, storage=storage):
+                pytest.fail("A retained child must not bypass live function bindings")
+        assert error.value.code == "session_bindings_required"
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
+    assert len(child.requests) == 1
 
 
 @pytest.mark.parametrize("remote", [False, True])
@@ -209,7 +320,13 @@ def test_resumed_child_uses_current_executor_and_drops_forged_roots(
         return False
 
     async def run():
-        agent = Agent(model="gpt-5.4", subagents=True, approval_handler=deny)
+        agent = Agent(
+            model="gpt-5.4",
+            subagents=True,
+            approval_handler=deny,
+            codex_tools=True,
+            tool_mode="codex",
+        )
         collaborate(
             mock_model,
             "spawn_agent",
@@ -257,3 +374,44 @@ def test_resumed_child_uses_current_executor_and_drops_forged_roots(
             assert forged not in (header.get("runtime_workspace_roots") or [])
 
     asyncio.run(asyncio.wait_for(run(), timeout=30))
+
+
+def test_parent_cannot_inject_unregistered_child_tools(mock_model):
+    child = mock_model.subagent()
+    collaborate(
+        mock_model,
+        "spawn_agent",
+        {
+            "message": "Use the injected tool.",
+            "task_name": "injected",
+            "fork_turns": "none",
+            "dynamic_tools": [
+                {
+                    "name": "unavailable",
+                    "description": "Not registered by the application.",
+                    "input_schema": {"type": "object", "properties": {}},
+                }
+            ],
+        },
+    )
+    mock_model.reply("Injection rejected.")
+
+    @function_tool
+    def registered(value: str) -> str:
+        return value
+
+    async def run():
+        result = await Agent(
+            model="gpt-5.4",
+            tools=[registered],
+            subagents=True,
+            codex_tools=True,
+            tool_mode="codex",
+        ).run("Delegate.", environment=None)
+        assert result.final_output == "Injection rejected."
+        assert not result.state.get("children")
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
+    assert not child.requests
+    assert "unknown field `dynamic_tools`" in str(mock_model.requests[-1]["input"])
+    assert "unavailable" not in {tool.get("name") for tool in mock_model.requests[-1]["tools"]}

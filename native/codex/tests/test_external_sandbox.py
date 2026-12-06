@@ -100,10 +100,11 @@ async def external_session(agent, box, launches, model):
         yield session
 
 
-def test_external_isolation_comes_from_the_live_binding(mock_model, workspace):
+@pytest.mark.parametrize("tool_mode", ["direct", "codex"])
+def test_external_isolation_comes_from_the_live_binding(mock_model, workspace, tool_mode):
     # The relay preserves native policy decisions while rejecting every process launch.
     async def run():
-        agent = Agent(model="offline-test")
+        agent = Agent(model="offline-test", codex_tools=True, tool_mode=tool_mode)
         async with local_sandbox(workspace) as executor:
             async with record_launches(executor) as (box, launches):
                 mock_model.call("exec_command", {"cmd": "echo recorded"}, call_id="default")
@@ -149,7 +150,12 @@ def test_external_isolation_keeps_untrusted_command_denial(mock_model, workspace
         return False
 
     async def run():
-        agent = Agent(model="offline-test", approval_policy="untrusted", approval_handler=deny)
+        agent = Agent(
+            model="offline-test",
+            approval_policy="untrusted",
+            approval_handler=deny,
+            codex_tools=True,
+        )
         async with local_sandbox(workspace) as executor:
             async with record_launches(executor) as (box, launches):
                 async with external_session(agent, box, launches, mock_model) as session:
@@ -171,7 +177,9 @@ async def run_external_command(workspace, model):
         del os.environ["SDK_WORKER_VALUE"]
         async with record_launches(executor, started=started) as (box, launches):
             worker = replace(box, isolation="external", inherit_env="all")
-            await Agent(model="offline-test").run("Run the command.", environment=worker)
+            await Agent(model="offline-test", codex_tools=True).run(
+                "Run the command.", environment=worker
+            )
     assert len(launches) == len(started) == 1
     assert started[0]["processId"] == launches[0]["processId"]
     assert started[0]["sandboxType"] == "none"
