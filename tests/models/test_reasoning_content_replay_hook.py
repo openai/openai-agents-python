@@ -284,6 +284,11 @@ def test_converter_replays_reasoning_content_for_file_search_call_with_hook() ->
     assistant = _assistant_with_tool_calls(messages)
     assert assistant["reasoning_content"] == "I should search the knowledge base first."
     assert assistant["tool_calls"][0]["function"]["name"] == "file_search_call"
+    assert messages[-1] == {
+        "role": "tool",
+        "tool_call_id": "__fake_file_search_id__",
+        "content": "[tool output omitted]",
+    }
 
 
 def test_converter_replays_reasoning_content_with_thinking_blocks_and_hook() -> None:
