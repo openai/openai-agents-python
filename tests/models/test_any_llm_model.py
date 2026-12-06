@@ -1718,7 +1718,10 @@ def test_any_llm_provider_reads_default_model_at_call_time(monkeypatch: Any) -> 
     assert cast(Any, provider.get_model(None)).model == "openai/gpt-4.1"
 
 
-def test_any_llm_reasoning_objects_prefer_content_attributes_over_iterable_pairs() -> None:
+@pytest.mark.parametrize("content", ["用户", ""])
+def test_any_llm_reasoning_objects_prefer_content_attributes_over_iterable_pairs(
+    content: str,
+) -> None:
     pytest.importorskip(
         "any_llm",
         reason="`any-llm-sdk` is only available when the optional dependency is installed.",
@@ -1727,9 +1730,9 @@ def test_any_llm_reasoning_objects_prefer_content_attributes_over_iterable_pairs
 
     from agents.extensions.models.any_llm_model import _extract_any_llm_reasoning_text
 
-    delta = pytypes.SimpleNamespace(reasoning=Reasoning(content="用户"))
+    delta = pytypes.SimpleNamespace(reasoning=Reasoning(content=content))
 
-    assert _extract_any_llm_reasoning_text(delta) == "用户"
+    assert _extract_any_llm_reasoning_text(delta) == content
 
 
 def test_any_llm_stream_flattens_reasoning_object_when_reasoning_content_is_empty(
@@ -1994,6 +1997,39 @@ def _chat_chunk(text: str) -> ChatCompletionChunk:
         object="chat.completion.chunk",
         choices=[ChunkChoice(index=0, delta=ChoiceDelta(content=text))],
     )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_any_llm_stream_skips_empty_reasoning_blocks(monkeypatch) -> None:
+    # Model the typed deltas any-llm sends when a thinking block starts.
+    class ReasoningDelta(BaseModel):
+        content: str
+
+    chunks = []
+    for text in ("", "content", "", " matters"):
+        chunk = _chat_chunk("")
+        chunk.choices[0].delta = ChoiceDelta.model_construct(reasoning=ReasoningDelta(content=text))
+        chunks.append(chunk)
+    chunks.append(_chat_chunk("done"))
+    provider = FakeAnyLLMProvider(supports_responses=False, chat_response=_ClosableStream(chunks))
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    model = module.AnyLLMModel(model="anthropic/test-model", api="chat_completions")
+    result = Runner.run_streamed(
+        Agent(name="test", model=model), "hi", run_config=RunConfig(tracing_disabled=True)
+    )
+    deltas = [
+        event.data.delta
+        async for event in result.stream_events()
+        if event.type == "raw_response_event" and event.data.type == "response.reasoning_text.delta"
+    ]
+
+    assert deltas == ["content", " matters"]
+    reasons = [
+        item["content"] for item in result.to_input_list() if item.get("type") == "reasoning"
+    ]
+    assert reasons == [[{"type": "reasoning_text", "text": "content matters"}]]
+    assert result.final_output == "done"
 
 
 @pytest.mark.allow_call_model_methods
