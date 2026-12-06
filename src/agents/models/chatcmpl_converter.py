@@ -626,6 +626,7 @@ class Converter:
 
         result: list[ChatCompletionMessageParam] = []
         current_assistant_msg: ChatCompletionAssistantMessageParam | None = None
+        file_search_ids_by_message: dict[int, list[str]] = {}
         pending_thinking_blocks: list[dict[str, Any]] | None = None
         pending_thinking_blocks_are_native = False
         pending_reasoning_content: str | None = None  # For DeepSeek reasoning_content
@@ -864,6 +865,8 @@ class Converter:
                 )
                 tool_calls.append(new_tool_call)
                 asst["tool_calls"] = tool_calls
+                # The pending assistant message will be the next entry in result.
+                file_search_ids_by_message.setdefault(len(result), []).append(file_search["id"])
 
             elif func_call := cls.maybe_function_tool_call(item):
                 asst = ensure_assistant_message()
@@ -1052,7 +1055,25 @@ class Converter:
                 raise UserError(f"Unhandled item type or structure: {item}")
 
         flush_assistant_message()
-        return result
+        if not file_search_ids_by_message:
+            return result
+
+        # Hosted file searches have no separate output. Keep explicit replies and
+        # complete missing pairs without sending retrieved file contents to another model.
+        explicit_outputs = {msg["tool_call_id"] for msg in result if msg["role"] == "tool"}
+        messages: list[ChatCompletionMessageParam] = []
+        for index, converted_message in enumerate(result):
+            messages.append(converted_message)
+            for search_id in file_search_ids_by_message.get(index, ()):
+                if search_id not in explicit_outputs:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": search_id,
+                            "content": _OMITTED_TOOL_OUTPUT_PLACEHOLDER,
+                        }
+                    )
+        return messages
 
     @classmethod
     def tool_to_openai(cls, tool: Tool) -> ChatCompletionToolParam:

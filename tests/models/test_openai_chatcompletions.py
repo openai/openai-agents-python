@@ -85,6 +85,57 @@ def _minimal_chat_completion(content: str = "ok") -> ChatCompletion:
 
 
 @pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("explicit_output", [False, True])
+async def test_file_search_history_has_one_tool_reply(explicit_output: bool) -> None:
+    history: list[TResponseInputItem] = [
+        {"role": "user", "content": "What is the policy?"},
+        {
+            "type": "file_search_call",
+            "id": "fs_1",
+            "queries": ["policy"],
+            "status": "completed",
+            "results": [{"filename": "private.txt", "text": "private excerpt"}],
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "id": "msg_1",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "One week.", "annotations": []}],
+        },
+    ]
+    if explicit_output:
+        history.append({"type": "function_call_output", "call_id": "fs_1", "output": "Summary"})
+    history.append({"role": "user", "content": "Does it apply to everyone?"})
+
+    # Capture the serialized request to check what the receiving provider sees.
+    requests: list[bytes] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request.content)
+        return httpx2.Response(200, json=_minimal_chat_completion().model_dump())
+
+    async with AsyncOpenAI(
+        api_key="test-placeholder",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(name="assistant", model=OpenAIChatCompletionsModel("fake", client))
+        await Runner.run(agent, history)
+
+    (body,) = requests
+    messages = json.loads(body)["messages"]
+    assert [msg["role"] for msg in messages] == ["user", "assistant", "tool", "user"]
+    assert messages[1]["content"] == "One week."
+    assert messages[1]["tool_calls"][0]["id"] == "fs_1"
+    assert messages[2] == {
+        "role": "tool",
+        "tool_call_id": "fs_1",
+        "content": "Summary" if explicit_output else "[tool output omitted]",
+    }
+    assert b"private" not in body
+
+
+@pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 async def test_handoff_replays_redacted_reasoning_content() -> None:
     requests: list[dict[str, Any]] = []
