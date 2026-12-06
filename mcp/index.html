@@ -6153,6 +6153,7 @@ methods:</p>
 <p>Resources remain explicitly paginated. Pass the <code>nextCursor</code> from <code>list_resources()</code> or <code>list_resource_templates()</code> back as the <code>cursor</code> argument to retrieve the next page.</p>
 <h2 id="caching">Caching</h2>
 <p>Every agent run calls <code>list_tools()</code> on each MCP server. Remote servers can introduce noticeable latency, so all of the MCP server classes expose a <code>cache_tools_list</code> option. Set it to <code>True</code> only if you are confident that the tool definitions do not change frequently. To force a fresh list later, call <code>invalidate_tools_cache()</code> on the server instance.</p>
+<p>With <code>cache_tools_list=False</code>, <code>call_tool()</code> can still use the last tool list to check required arguments. If you reconnect the same server instance, run <code>await server.list_tools()</code> before calling <code>server.call_tool()</code> directly. If you use a dynamic tool filter, pass <code>run_context</code> and <code>agent</code> to <code>list_tools()</code>.</p>
 <p>When caching is enabled, each <code>list_tools()</code> result contains detached copies of the cached tool definitions, including nested input schemas. Dynamic tool-filter callbacks also inspect detached copies. Mutating a returned tool or a tool received by a filter therefore does not change the server's cached schema or later <code>list_tools()</code> results.</p>
 <h2 id="tracing">Tracing</h2>
 <p><a href="../tracing/">Tracing</a> automatically captures MCP activity, including:</p>
