@@ -850,6 +850,15 @@ def _copy_tool_approval_raw_item(raw_item: Any) -> Any:
     raise TypeError("Unsupported tool approval raw item")
 
 
+@dataclass(frozen=True)
+class _NestedApprovalOwner:
+    """Identify a leaf approval and its immediate child publisher."""
+
+    state: RunState[Any, Agent[Any]]
+    item: ToolApprovalItem
+    child_result: object
+
+
 @dataclass
 class RunState(Generic[TContext, TAgent]):
     """Serializable snapshot of an agent run, including context, usage, and interruptions.
@@ -1272,13 +1281,21 @@ class RunState(Generic[TContext, TAgent]):
         approval_item: ToolApprovalItem,
     ) -> tuple[RunState[Any, Agent[Any]], ToolApprovalItem] | None:
         """Find the nested agent-tool state that owns an approval interruption."""
+        owner = self._find_nested_approval_owner(approval_item)
+        return (owner.state, owner.item) if owner is not None else None
+
+    def _find_nested_approval_owner(
+        self,
+        approval_item: ToolApprovalItem,
+    ) -> _NestedApprovalOwner | None:
+        """Find the leaf approval and the immediate child result that published it."""
         if self._last_processed_response is None:
             return None
 
         from .agent_tool_state import peek_agent_tool_run_result
         from .run_internal.run_steps import NextStepInterruption
 
-        nested_candidates: list[tuple[RunState[Any, Agent[Any]], ToolApprovalItem]] = []
+        nested_candidates: list[_NestedApprovalOwner] = []
         for function_run in self._last_processed_response.functions:
             pending_result = peek_agent_tool_run_result(
                 function_run.tool_call,
@@ -1294,8 +1311,12 @@ class RunState(Generic[TContext, TAgent]):
             for candidate in interruptions:
                 if not isinstance(candidate, ToolApprovalItem):
                     continue
-                recursive_owner = nested_state._find_nested_approval_state(candidate)
-                nested_candidates.append(recursive_owner or (nested_state, candidate))
+                recursive_owner = nested_state._find_nested_approval_owner(candidate)
+                leaf_state = recursive_owner.state if recursive_owner is not None else nested_state
+                leaf_item = recursive_owner.item if recursive_owner is not None else candidate
+                nested_candidates.append(
+                    _NestedApprovalOwner(leaf_state, leaf_item, pending_result)
+                )
 
         current_candidates = (
             self._current_step.interruptions
@@ -1304,26 +1325,26 @@ class RunState(Generic[TContext, TAgent]):
         )
         approval_is_authoritative = any(
             candidate is approval_item for candidate in current_candidates
-        ) or any(candidate is approval_item for _, candidate in nested_candidates)
+        ) or any(owner.item is approval_item for owner in nested_candidates)
         current_approval_item = self._find_current_approval_item(
             approval_item,
             approval_is_authoritative=approval_is_authoritative,
         )
-        canonical_matches: list[tuple[RunState[Any, Agent[Any]], ToolApprovalItem]] = []
+        canonical_matches: list[_NestedApprovalOwner] = []
         has_indeterminate_candidate = False
-        for nested_state, candidate in nested_candidates:
-            if candidate is approval_item:
-                canonical_matches.append((nested_state, candidate))
+        for owner in nested_candidates:
+            if owner.item is approval_item:
+                canonical_matches.append(owner)
                 continue
             match = self._approval_items_match(
-                candidate,
+                owner.item,
                 approval_item,
                 approval_is_authoritative=approval_is_authoritative,
             )
             if match is None:
                 has_indeterminate_candidate = True
             elif match:
-                canonical_matches.append((nested_state, candidate))
+                canonical_matches.append(owner)
 
         if has_indeterminate_candidate:
             raise UserError(
