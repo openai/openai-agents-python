@@ -114,6 +114,10 @@ To resume by ID with a workspace or sandbox, use `agent.session(storage=..., ses
 
 To transfer state without a store, pass `result.state` to `agent.session(state=..., environment=...)`. Snapshots include the histories of open child agents. A fresh worker can address those children by name. Snapshots contain no workspace files.
 
+Snapshots with `sdk_settings`, including version 1, record required live bindings. Both raw-state and ID-based restore require a current handler for every saved function-tool name, an `approval_handler` when `needs_approval_handler` is true, and hooks when `needs_hooks` is true. The reviewer flag records presence, even if the original `approval_policy="never"` meant that reviewer was unused. Making a replacement tool's approval optional does not remove the saved binding requirement.
+
+Earlier raw-state readers skipped version-1 binding checks and could silently drop these callbacks; ID-based restore already rejected missing bindings. Raw-state restore now rejects the same omissions with `RunError(code="session_bindings_required")`. Rebind current behavior through `agent.session(state=..., environment=...)` or `agent.session(storage=..., session_id=..., environment=...)`. Current policy may differ from the saved policy, but supply the recorded live bindings; callbacks are not serialized and cannot be recovered from history.
+
 During a turn, `session.snapshot()` returns the previous checkpoint. Use `await session.interrupt()` to stop a turn and wait for its checkpoint. Interrupt and close wait for synchronous tools and approval handlers to return. Set timeouts inside blocking callbacks.
 
 Sessions share a Tokio runtime and keep separate histories and callbacks. A native crash can terminate the Python worker. Start workers before opening a session, or use the `spawn` multiprocessing context.

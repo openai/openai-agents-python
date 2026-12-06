@@ -427,10 +427,12 @@ class Engine:
             saved_version = saved.get("version") if isinstance(saved, dict) else None
             protected = saved_version in (2, 3)
             if protected or state.get("version") in (2, 3):
-                from openai_agents.codex._settings import SessionSettings
-
                 if not protected or state.get("version") != saved_version:
                     raise RunError("Invalid policy snapshot", code="invalid_state")
+            # Version-1 metadata also records required live bindings.
+            if "sdk_settings" in state:
+                from openai_agents.codex._settings import SessionSettings
+
                 settings = SessionSettings.read(saved)
                 if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
@@ -439,6 +441,7 @@ class Engine:
                         "Supply provider= to resume this session", code="session_bindings_required"
                     )
                 settings.bind(agent)
+            if protected:
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
                 params["state"] = {**state, "version": 1}
