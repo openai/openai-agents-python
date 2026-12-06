@@ -12,12 +12,16 @@ from openai_agents.codex import (
     HookCompleted,
     InMemorySessionStorage,
     LocalEnvironment,
+    ModelInput,
+    ResponseCompleted,
     RunError,
     RunResult,
     Session,
+    TokenUsage,
     function_tool,
     local_sandbox,
 )
+from openai_agents.codex.testing import MockModel
 
 
 def test_parent_and_child_get_their_own_decisions(mock_model, workspace):
@@ -102,16 +106,142 @@ def test_parent_and_child_get_their_own_decisions(mock_model, workspace):
     assert "Published the report." in str(mock_model.requests[-1]["input"])
 
 
-def collaborate(mock_model, name, arguments):
+def collaborate(mock_model, name, arguments, *, call_id=None):
     mock_model.respond(
         {
             "type": "function_call",
             "namespace": "collaboration",
             "name": name,
-            "call_id": name,
+            "call_id": call_id or name,
             "arguments": json.dumps(arguments),
         }
     )
+
+
+def reply_with_usage(model: MockModel, response_id: str, tokens: int | None) -> None:
+    # Script the provider counts so we can distinguish each child turn and omit usage.
+    usage = (
+        None
+        if tokens is None
+        else {
+            "input_tokens": 3,
+            "input_tokens_details": {"cached_tokens": 1, "cache_write_tokens": 1},
+            "output_tokens": tokens - 3,
+            "output_tokens_details": {"reasoning_tokens": 1},
+            "total_tokens": tokens,
+        }
+    )
+    model.events(
+        {"type": "response.created", "response": {"id": response_id}},
+        {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Lisbon."}],
+            },
+        },
+        {"type": "response.completed", "response": {"id": response_id, "usage": usage}},
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+def test_usage_includes_only_new_child_responses_after_resume(mock_model: MockModel, stream: bool):
+    child = mock_model.subagent()
+    agent = Agent(model="test", subagents=True)
+
+    async def turn(state: ConversationState | None = None) -> RunResult:
+        if not stream:
+            return await agent.run("Ask the guide.", state=state)
+        events = [event async for event in agent.stream("Ask the guide.", state=state)]
+        result = events[-1]
+        assert isinstance(result, RunResult)
+        assert [
+            e.response for e in events if isinstance(e, ResponseCompleted)
+        ] == result.usage.responses
+        return result
+
+    async def run() -> None:
+        collaborate(mock_model, "spawn_agent", {"task_name": "guide", "message": "Pick a city."})
+        reply_with_usage(child, "child-1", 7)
+        mock_model.reply("Delegated.")
+        first = await turn()
+        assert first.usage.turn_with_subagents == TokenUsage(
+            input_tokens=5,
+            cached_input_tokens=1,
+            cache_write_input_tokens=1,
+            output_tokens=6,
+            reasoning_output_tokens=1,
+            total_tokens=11,
+        )
+
+        collaborate(mock_model, "followup_task", {"target": "guide", "message": "Suggest a walk."})
+        reply_with_usage(child, "child-2", 5)
+        mock_model.reply("Asked again.")
+        second = await turn(ConversationState.from_json(first.state.to_json()))
+        assert second.state["children"][0]["thread_id"] == first.state["children"][0]["thread_id"]
+        total = second.usage.turn_with_subagents
+        assert total is not None and total.total_tokens == 9
+        assert second.usage.thread is not None and second.usage.thread.total_tokens == 8
+        for result in (first, second):
+            assert result.usage.turn is not None and result.usage.turn.total_tokens == 4
+            assert len(result.usage.responses) == 2
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
+
+
+def test_missing_child_usage_keeps_parent_count(mock_model: MockModel):
+    collaborate(mock_model, "spawn_agent", {"task_name": "guide", "message": "Pick a city."})
+    reply_with_usage(mock_model.subagent(), "child", None)
+    mock_model.reply("Done.")
+
+    async def run() -> None:
+        async with Agent(model="test", subagents=True).session() as session:
+            first = await session.run("Ask the guide.")
+            assert first.usage.turn is not None and first.usage.turn.total_tokens == 4
+            assert first.usage.turn_with_subagents is None
+
+            mock_model.reply("Ready.")
+            second = await session.run("Check in.")
+            assert second.usage.turn is not None and second.usage.turn.total_tokens == 2
+            assert second.usage.turn_with_subagents == second.usage.turn
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
+
+
+def test_usage_includes_children_that_unload_while_the_stream_is_paused(mock_model: MockModel):
+    child = mock_model.subagent()
+    count = 8
+    for i in range(count):
+        collaborate(
+            mock_model,
+            "spawn_agent",
+            {"task_name": f"guide{i}", "message": "Pick a city.", "fork_turns": "none"},
+            call_id=f"spawn_{i}",
+        )
+        child.reply("Lisbon.")
+    mock_model.reply("Done.")
+
+    async def run() -> None:
+        last_request = asyncio.Event()
+
+        async def watch(request: ModelInput) -> ModelInput:
+            if any(item.get("call_id") == f"spawn_{count - 1}" for item in request.input):
+                last_request.set()
+            return request
+
+        agent = Agent(model="test", subagents=True)
+        async with agent.stream("Ask the guides.", model_input_filter=watch) as stream:
+            await anext(stream)
+            # Let the parent spawn more children than Codex keeps loaded before reading again.
+            await last_request.wait()
+            result = await stream.get_final_result()
+        assert len(child.requests) == count
+        total = result.usage.turn_with_subagents
+        assert total is not None and total.total_tokens == 2 * len(mock_model.requests)
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
 
 
 def test_resumed_child_uses_current_tool_schema(mock_model):

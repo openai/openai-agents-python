@@ -8,6 +8,7 @@ from openai_agents.codex import (
     Engine,
     GuardianAssessment,
     RunError,
+    RunResult,
     function_tool,
 )
 
@@ -49,6 +50,10 @@ def test_guardian_reviews_escalated_command(mock_model, workspace):
     statuses = [e.assessment["status"] for e in events if isinstance(e, GuardianAssessment)]
     assert "approved" in statuses
     assert (workspace / "reviewed").is_file()
+    result = events[-1]
+    assert isinstance(result, RunResult)
+    assert result.usage.turn is not None and result.usage.turn.total_tokens == 4
+    assert result.usage.turn_with_subagents == result.usage.turn
 
 
 def test_interrupt_approval_then_request_again(mock_model, workspace):

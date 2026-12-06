@@ -3,7 +3,7 @@ mod mcp_results;
 mod skills;
 pub(crate) mod step;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
+use codex_agent_graph_store::AgentGraphStore;
 use codex_app_server_protocol::{JSONRPCMessage, RequestId};
 use codex_core::config::{
     ConfigBuilder, ConfigOverrides, LoaderOverrides, find_codex_home,
@@ -44,7 +45,7 @@ use codex_protocol::models::{
 use codex_protocol::openai_models::{ModelsResponse, ReasoningEffort, ToolMode};
 use codex_protocol::protocol::{
     CodexErrorInfo, EnvironmentConfig, EnvironmentConfigState, SkillScope, ThreadSource,
-    TurnAbortReason, TurnEnvironmentRequest,
+    TokenUsage, TurnAbortReason, TurnEnvironmentRequest,
 };
 use codex_skills::{install_system_skills, system_cache_root_dir};
 use codex_skills_extension::HostSkillsSnapshot;
@@ -249,9 +250,35 @@ struct RootRequests {
     failed: Arc<Mutex<Option<String>>>,
     remaining: Mutex<Option<u64>>,
     transfer: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    other_usage: ThreadUsage,
 }
 
 struct Attempt(Arc<Mutex<Option<String>>>);
+
+type ThreadUsage = Arc<Mutex<HashMap<String, Option<TokenUsage>>>>;
+
+struct ChildAttempt {
+    thread_id: String,
+    usage: ThreadUsage,
+}
+
+impl ModelResponseInterceptor for ChildAttempt {
+    fn intercept(self: Box<Self>, stream: ModelResponseStream) -> ModelResponseStream {
+        // A child can unload before the parent drains its events.
+        Box::pin(stream.inspect(move |event| {
+            if let Ok(ResponseEvent::Completed { token_usage, .. }) = event {
+                let mut usage = self.usage.lock().unwrap();
+                let total = usage
+                    .entry(self.thread_id.clone())
+                    .or_insert_with(|| Some(TokenUsage::default()));
+                match (total.as_mut(), token_usage) {
+                    (Some(sum), Some(counts)) => sum.add_assign(counts),
+                    _ => *total = None,
+                }
+            }
+        }))
+    }
+}
 
 impl ModelRequestContributor for RootRequests {
     fn budget_exhausted<'a>(&'a self, thread_id: &'a str) -> ExtensionFuture<'a, bool> {
@@ -274,10 +301,14 @@ impl ModelRequestContributor for RootRequests {
     }
 
     fn request(&self, input: ModelRequestInput<'_>) -> Option<Box<dyn ModelResponseInterceptor>> {
-        if input.kind != ModelRequestKind::Generation
-            || self.root.get()?.as_str() != input.thread_id
-        {
+        if input.kind != ModelRequestKind::Generation {
             return None;
+        }
+        if self.root.get()?.as_str() != input.thread_id {
+            return Some(Box::new(ChildAttempt {
+                thread_id: input.thread_id.to_owned(),
+                usage: self.other_usage.clone(),
+            }));
         }
         if let Some(left) = self.remaining.lock().unwrap().as_mut() {
             *left = left.saturating_sub(1);
@@ -315,6 +346,22 @@ pub struct Session {
 }
 
 impl Session {
+    pub async fn take_subagent_usage(&self) -> Result<Vec<Option<TokenUsage>>> {
+        let mut usage = std::mem::take(&mut *self.requests.other_usage.lock().unwrap());
+        if usage.is_empty() {
+            return Ok(vec![]);
+        }
+        // Spawn edges include unloaded descendants and exclude private reviewers.
+        let descendants = self
+            .graph
+            .list_thread_spawn_descendants(self.thread_id, None)
+            .await?;
+        Ok(descendants
+            .iter()
+            .filter_map(|id| usage.remove(&id.to_string()))
+            .collect())
+    }
+
     pub async fn prepare(&self) -> Result<Value> {
         self.thread.checkpoint_preparation().await?;
         Ok(json!(
