@@ -312,6 +312,49 @@ def test_unsafe_lazy_sources_fail_before_any_executor_write(tmp_path, fault):
     assert not any(r["method"] == "materialize_skill" for r in peer.requests)
 
 
+def test_repeated_staging_cancellation_waits_for_executor_cleanup(tmp_path):
+    # Native close joins the worker that owns in-flight writes and temporary files.
+    # The barrier lets a second cancellation race that join deterministically.
+    async def run():
+        closing = asyncio.Event()
+        release = asyncio.Event()
+
+        class DelayedClose(Peer):
+            async def close(self):
+                closing.set()
+                await release.wait()
+                await super().close()
+
+        peer = DelayedClose()
+        peer.release = asyncio.Event()
+        registry = SkillBundles({"team/guide": inline()}, policy=lambda _: "allow")
+        with transport(peer):
+            async with Agent(model="test").session(
+                environment=LocalEnvironment(workspace_directory=tmp_path)
+            ) as session:
+                pending = asyncio.create_task(
+                    registry.materialize("team/guide", session=session, owner=lambda: "tenant")
+                )
+                try:
+                    await peer.entered.wait()
+                    pending.cancel()
+                    await closing.wait()
+                    pending.cancel()
+                    reached = asyncio.Event()
+                    asyncio.get_running_loop().call_soon(reached.set)
+                    await reached.wait()
+                    assert not pending.done()
+                finally:
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                assert peer.closed
+                with pytest.raises(EngineError, match="closed"):
+                    await session.run("Do not reuse a cancelled session")
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
 @pytest.mark.parametrize("fault", ["revoked", "cancelled", "copy"])
 @pytest.mark.parametrize("directory", [False, True])
 def test_in_flight_failure_never_publishes_receipt_or_reuses_session(tmp_path, fault, directory):

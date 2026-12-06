@@ -1,7 +1,8 @@
 //! Application-selected staging and turn-scoped custom skill reads, never a host fallback.
 use super::*;
 use codex_exec_server::{
-    CreateDirectoryOptions, GetMetadataOptions, ReadFileOptions, WriteFileOptions,
+    CreateDirectoryOptions, ExecutorFileSystem, FileMetadata, GetMetadataOptions, ReadFileOptions,
+    RemoveOptions, WriteFileOptions,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -106,28 +107,87 @@ impl Bundle {
     }
 }
 
-impl Session {
-    pub async fn materialize_skill(&self, params: Value) -> Result<Value> {
-        let bundle: Bundle = serde_json::from_value(params).context("invalid skill request")?;
-        bundle.validate()?;
-        let (id, cwd) = self
-            .skill_environment
-            .as_ref()
-            .context("select an executor for skills")?;
-        checked_skill_path(cwd, &bundle.directory)?;
-        let environment = self
-            .skill_environments
-            .get_environment(id)
-            .context("selected skill executor is unavailable")?;
-        // Only the selected executor supplies filesystem operations. Never use std::fs here.
-        let fs = environment.get_filesystem();
-        ensure!(
-            fs.canonicalize(cwd, None).await? == *cwd,
-            "skill workspace was redirected"
-        );
-        let root = cwd.join(&bundle.directory)?;
+const NO_FOLLOW: GetMetadataOptions = GetMetadataOptions {
+    follow_symlinks: false,
+};
+const READ: ReadFileOptions = ReadFileOptions {
+    follow_symlinks: false,
+};
+
+/// One exclusive workspace operation. Only successful mkdirs and files written
+/// beneath them are eligible for removal. Never enumerate or recursively remove.
+#[derive(Default)]
+pub(super) struct SkillFiles {
+    entries: Vec<OwnedEntry>,
+}
+
+struct OwnedEntry {
+    fs: Arc<dyn ExecutorFileSystem>,
+    path: PathUri,
+    kind: Created,
+}
+
+enum Created {
+    Directory(i64),
+    // A failing write can leave a prefix. Record the intent before issuing it.
+    Writing(Vec<u8>),
+    File(FileMetadata, Vec<u8>),
+}
+
+impl OwnedEntry {
+    async fn remove(self) -> Result<()> {
+        let Self { fs, path, kind } = self;
+        let current = match fs.get_metadata(&path, NO_FOLLOW, None).await {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && matches!(kind, Created::Writing(_)) =>
+            {
+                return Ok(());
+            }
+            result => result?,
+        };
+        ensure!(!current.is_symlink, "redirected skill entry");
+        match kind {
+            Created::Directory(birth) => {
+                ensure!(
+                    current.is_directory && current.created_at_ms == birth,
+                    "skill directory changed"
+                );
+            }
+            Created::Writing(expected) => {
+                ensure!(
+                    current.is_file && current.size <= expected.len() as u64,
+                    "partial skill file changed"
+                );
+                let bytes = fs.read_file(&path, READ, None).await?;
+                ensure!(expected.starts_with(&bytes), "partial skill file changed");
+            }
+            Created::File(original, expected) => {
+                ensure!(current == original, "skill file replaced");
+                ensure!(
+                    fs.read_file(&path, READ, None).await? == expected,
+                    "skill file changed"
+                );
+            }
+        }
+        fs.remove(
+            &path,
+            RemoveOptions {
+                recursive: false,
+                force: false,
+                follow_symlinks: false,
+            },
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+impl SkillFiles {
+    async fn mkdir(&mut self, fs: &Arc<dyn ExecutorFileSystem>, path: PathUri) -> Result<()> {
         fs.create_directory(
-            &root,
+            &path,
             CreateDirectoryOptions {
                 recursive: false,
                 follow_symlinks: false,
@@ -136,45 +196,99 @@ impl Session {
         )
         .await
         .context("claim exclusive skill directory")?;
-        let mut directories = BTreeSet::new();
-        for path in bundle.files.keys() {
-            let mut parts: Vec<_> = path.split('/').collect();
-            parts.pop();
-            for count in 1..=parts.len() {
-                directories.insert(parts[..count].join("/"));
-            }
+        let metadata = fs.get_metadata(&path, NO_FOLLOW, None).await?;
+        ensure!(
+            metadata.is_directory && !metadata.is_symlink,
+            "skill directory changed"
+        );
+        self.entries.push(OwnedEntry {
+            fs: fs.clone(),
+            path,
+            kind: Created::Directory(metadata.created_at_ms),
+        });
+        Ok(())
+    }
+
+    async fn write(
+        &mut self,
+        fs: &Arc<dyn ExecutorFileSystem>,
+        path: PathUri,
+        expected: &[u8],
+    ) -> Result<Vec<u8>> {
+        // The parent was created exclusively for this operation. Refuse any
+        // unexpected leaf before writing, including a link or an existing file.
+        match fs.get_metadata(&path, NO_FOLLOW, None).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => bail!("skill file destination is not empty"),
         }
-        for path in directories {
-            let target = root.join(&path)?;
-            fs.create_directory(
-                &target,
-                CreateDirectoryOptions {
-                    recursive: false,
-                    follow_symlinks: false,
-                },
-                None,
-            )
-            .await?;
-        }
-        for (path, contents) in &bundle.files {
-            let target = root.join(path)?;
-            fs.write_file(
-                &target,
-                contents.clone(),
-                WriteFileOptions {
-                    follow_symlinks: false,
-                },
-                None,
-            )
+        self.entries.push(OwnedEntry {
+            fs: fs.clone(),
+            path: path.clone(),
+            kind: Created::Writing(expected.to_vec()),
+        });
+        fs.write_file(
+            &path,
+            expected.to_vec(),
+            WriteFileOptions {
+                follow_symlinks: false,
+            },
+            None,
+        )
+        .await
+        .context("write reviewed skill file")?;
+        let metadata = fs.get_metadata(&path, NO_FOLLOW, None).await?;
+        ensure!(
+            metadata.is_file && !metadata.is_symlink && metadata.size == expected.len() as u64,
+            "skill file metadata changed"
+        );
+        let actual = fs
+            .read_file(&path, READ, None)
             .await
-            .context("write reviewed skill file")?;
+            .context("read staged skill file")?;
+        ensure!(actual == expected, "staged skill bytes changed");
+        self.entries.last_mut().expect("owned write").kind =
+            Created::File(metadata, actual.clone());
+        Ok(actual)
+    }
+
+    pub(super) async fn finish<T>(self, result: Result<T>) -> Result<T> {
+        // Continue after an error so a replaced entry cannot strand its siblings.
+        let mut failed = false;
+        for entry in self.entries.into_iter().rev() {
+            failed |= entry.remove().await.is_err();
         }
-        self.verify_skill_files(&bundle).await?;
+        if failed {
+            // A cleanup failure is fatal even when the operation would otherwise
+            // be a recoverable pre-turn refusal. Preserve the original diagnostic.
+            let message =
+                "Could not verify skill cleanup. Discard the executor workspace before reuse.";
+            let message = match result {
+                Err(original) => format!("{original:#}. {message}"),
+                Ok(_) => message.to_owned(),
+            };
+            return Err(RunFailure::new("skill_cleanup_failed", message).into());
+        }
+        result
+    }
+}
+
+impl Session {
+    pub async fn materialize_skill(&self, params: Value) -> Result<Value> {
+        let bundle: Bundle = serde_json::from_value(params).context("invalid skill request")?;
+        bundle.validate()?;
+        let mut copies = SkillFiles::default();
+        let result = self.copy_skill(&bundle, &mut copies).await;
+        copies.finish(result).await?;
+        // Keep only the verified manifest in this session between invocations.
         self.programmatic_skills.replace_staged(bundle)?;
         Ok(Value::Null)
     }
 
-    async fn verify_skill_files(&self, bundle: &Bundle) -> Result<BTreeMap<String, Vec<u8>>> {
+    async fn copy_skill(
+        &self,
+        bundle: &Bundle,
+        copies: &mut SkillFiles,
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
         let (id, cwd) = self
             .skill_environment
             .as_ref()
@@ -185,42 +299,21 @@ impl Session {
             .get_environment(id)
             .context("selected skill executor is unavailable")?;
         let fs = environment.get_filesystem();
-        ensure!(
-            fs.canonicalize(cwd, None).await? == *cwd,
-            "skill workspace was redirected"
-        );
         let root = cwd.join(&bundle.directory)?;
+        copies.mkdir(&fs, root.clone()).await?;
+        let mut directories = BTreeSet::new();
+        for path in bundle.files.keys() {
+            let parts: Vec<_> = path.split('/').collect();
+            for count in 1..parts.len() {
+                directories.insert(parts[..count].join("/"));
+            }
+        }
+        for path in directories {
+            copies.mkdir(&fs, root.join(&path)?).await?;
+        }
         let mut verified = BTreeMap::new();
         for (path, expected) in &bundle.files {
-            let target = root.join(path)?;
-            ensure!(
-                fs.canonicalize(&target, None).await? == target,
-                "skill file was redirected"
-            );
-            let metadata = fs
-                .get_metadata(
-                    &target,
-                    GetMetadataOptions {
-                        follow_symlinks: false,
-                    },
-                    None,
-                )
-                .await?;
-            ensure!(
-                metadata.is_file && metadata.size == expected.len() as u64,
-                "skill file metadata changed"
-            );
-            let actual = fs
-                .read_file(
-                    &target,
-                    ReadFileOptions {
-                        follow_symlinks: false,
-                    },
-                    None,
-                )
-                .await
-                .context("read staged skill file")?;
-            ensure!(actual == *expected, "staged skill bytes changed");
+            let actual = copies.write(&fs, root.join(path)?, expected).await?;
             verified.insert(path.clone(), actual);
         }
         Ok(verified)
@@ -230,6 +323,78 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_transfer_removes_an_owned_prefix_and_preserves_the_primary_error() -> Result<()>
+    {
+        let workspace = tempfile::tempdir()?;
+        let root = PathUri::from_host_native_path(workspace.path().canonicalize()?.join("skill"))?;
+        let fs: Arc<dyn ExecutorFileSystem> =
+            Arc::new(codex_exec_server::LocalFileSystem::unsandboxed());
+        let mut copies = SkillFiles::default();
+        copies.mkdir(&fs, root.clone()).await?;
+        copies.write(&fs, root.join("SKILL.md")?, b"guide").await?;
+        // Simulate the executor returning an error after it wrote the first bytes.
+        let target = root.join("reference.txt")?;
+        copies.entries.push(OwnedEntry {
+            fs: fs.clone(),
+            path: target.clone(),
+            kind: Created::Writing(b"private reference".to_vec()),
+        });
+        fs.write_file(
+            &target,
+            b"private".to_vec(),
+            WriteFileOptions {
+                follow_symlinks: false,
+            },
+            None,
+        )
+        .await?;
+        let result = copies
+            .finish::<()>(Err(anyhow::anyhow!("copy failed")))
+            .await;
+        assert_eq!(result.unwrap_err().to_string(), "copy failed");
+        assert!(!workspace.path().join("skill").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_refuses_a_foreign_partial_file_and_still_removes_its_sibling() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = PathUri::from_host_native_path(workspace.path().canonicalize()?.join("skill"))?;
+        let fs: Arc<dyn ExecutorFileSystem> =
+            Arc::new(codex_exec_server::LocalFileSystem::unsandboxed());
+        let mut copies = SkillFiles::default();
+        copies.mkdir(&fs, root.clone()).await?;
+        copies.write(&fs, root.join("SKILL.md")?, b"guide").await?;
+        let target = root.join("reference.txt")?;
+        copies.entries.push(OwnedEntry {
+            fs: fs.clone(),
+            path: target.clone(),
+            kind: Created::Writing(b"private reference".to_vec()),
+        });
+        fs.write_file(
+            &target,
+            b"caller".to_vec(),
+            WriteFileOptions {
+                follow_symlinks: false,
+            },
+            None,
+        )
+        .await?;
+        let result = copies
+            .finish::<()>(Err(admission_denied().context(SkillAdmissionFailure)))
+            .await;
+        let error = result.unwrap_err();
+        assert!(!error.is::<SkillAdmissionFailure>());
+        assert_eq!(
+            error.downcast_ref::<RunFailure>().unwrap().info,
+            json!("skill_cleanup_failed")
+        );
+        assert_eq!(fs.read_file(&target, READ, None).await?, b"caller");
+        assert!(!workspace.path().join("skill/SKILL.md").exists());
+        Ok(())
+    }
 
     #[test]
     fn rejects_escaping_and_colliding_files_before_executor_access() {
@@ -494,14 +659,17 @@ enum SelectedInput {
     },
 }
 
+pub(super) struct PreparedInput {
+    user_input: Vec<UserInput>,
+    packages: BTreeMap<String, ApprovedPackage>,
+}
+
 impl Session {
-    pub(super) async fn skill_input(
+    pub(super) async fn prepare_skill_input(
         &self,
         params: Value,
-        request_id: &RequestId,
-        input: &mut Input,
-        output: &Output,
-    ) -> Result<(Vec<UserInput>, TurnGrant)> {
+        copies: &mut SkillFiles,
+    ) -> Result<PreparedInput> {
         let mut user_input = Vec::new();
         let mut packages = BTreeMap::new();
         if let Some(parts) = params.get("input") {
@@ -536,33 +704,6 @@ impl Session {
                                     "skill selection is outside this session's grant",
                                 )
                             })?;
-                        let verified = {
-                            let verification = self.verify_skill_files(&bundle);
-                            tokio::pin!(verification);
-                            loop {
-                                tokio::select! {
-                                    result = &mut verification => break result.map_err(|_| {
-                                        RunFailure::new(
-                                            "skill_unavailable",
-                                            "selected executor skill files changed or are unreadable",
-                                        )
-                                    })?,
-                                    line = input.recv() => {
-                                        let line = line.ok_or_else(admission_denied)?;
-                                        match serde_json::from_str::<JSONRPCMessage>(&line)
-                                            .map_err(|_| admission_denied())? {
-                                            JSONRPCMessage::Notification(n) if n.method == "interrupt" => {
-                                                if n.params.unwrap_or_default()["request_id"] == json!(request_id) {
-                                                    return Err(admission_denied());
-                                                }
-                                            }
-                                            JSONRPCMessage::Response(_) => {}
-                                            _ => return Err(admission_denied()),
-                                        }
-                                    }
-                                }
-                            }
-                        };
                         let (_, cwd) = self
                             .skill_environment
                             .as_ref()
@@ -572,20 +713,25 @@ impl Session {
                         // carries the opaque owner and manifest identity; resource
                         // ids remain beneath that package, never ambient paths.
                         let id = format!("{owner}/{directory}");
-                        let resources = verified
-                            .into_iter()
-                            .map(|(path, bytes)| (format!("{id}/{path}"), bytes))
-                            .collect();
-                        packages.insert(
-                            id.clone(),
-                            ApprovedPackage {
-                                name: name.clone(),
-                                description: bundle.description,
-                                main: format!("{id}/SKILL.md"),
-                                display_path: main.clone(),
-                                resources,
-                            },
-                        );
+                        if !packages.contains_key(&id) {
+                            let verified = self.copy_skill(&bundle, copies).await.map_err(|_| {
+                                RunFailure::new("skill_unavailable", "selected executor skill files could not be staged and verified")
+                            })?;
+                            let resources = verified
+                                .into_iter()
+                                .map(|(path, bytes)| (format!("{id}/{path}"), bytes))
+                                .collect();
+                            packages.insert(
+                                id.clone(),
+                                ApprovedPackage {
+                                    name: name.clone(),
+                                    description: bundle.description,
+                                    main: format!("{id}/SKILL.md"),
+                                    display_path: main.clone(),
+                                    resources,
+                                },
+                            );
+                        }
                         user_input.push(UserInput::Skill {
                             name,
                             path: PathBuf::from(main),
@@ -604,6 +750,23 @@ impl Session {
                 text_elements: Vec::new(),
             });
         }
+        Ok(PreparedInput {
+            user_input,
+            packages,
+        })
+    }
+
+    pub(super) async fn skill_input(
+        &self,
+        prepared: PreparedInput,
+        request_id: &RequestId,
+        input: &mut Input,
+        output: &Output,
+    ) -> Result<(Vec<UserInput>, TurnGrant)> {
+        let PreparedInput {
+            user_input,
+            packages,
+        } = prepared;
         if !packages.is_empty() {
             // Keep the exact verified snapshot local and unpublished across the app callback.
             authorize_selected_turn(request_id, input, output).await?;

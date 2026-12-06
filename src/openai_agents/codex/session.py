@@ -402,7 +402,7 @@ class Session:
                 binding.check()
                 self._skill_bindings[key] = binding
             except BaseException:
-                # Failed provisioning may leave unpublished workspace artifacts.
+                # Never reuse a session after an uncertain executor operation.
                 self._callbacks = None
                 try:
                     await self._engine._close()

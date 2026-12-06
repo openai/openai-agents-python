@@ -344,7 +344,12 @@ class SkillBundle:
 
 @dataclass(frozen=True)
 class SkillBundleReceipt:
-    """Verified executor-relative files, without an execution or dependency grant."""
+    """A verified manifest and the executor-relative path used during selected turns.
+
+    The SDK removes the verification copy before returning this receipt. The
+    files exist at path only while the session prepares or runs a selected turn.
+    A receipt grants no commands, dependencies or access to a future turn.
+    """
 
     source: str
     path: str
@@ -374,9 +379,10 @@ class SkillBundles:
     policy(path) checks current restrictions and entitlements. Only allow and
     explicitly selected hidden sources can materialize. describe exposes metadata
     only; deny exposes nothing. Metadata discovery never claims files are readable.
-    Keep source directories stable during review/materialization. Keep the selected
-    workspace quiet and exclusively owned until publication. Raw executor access
-    can read already staged files; revocation cannot erase previously released data.
+    Keep sources stable and the executor workspace exclusive during staging and
+    selected turns, including cleanup. Do not modify or move SDK skill files.
+    Tools with workspace access can read or copy them during an authorized turn.
+    Revocation cannot retract copies or conversation history already released.
     """
 
     def __init__(
@@ -441,15 +447,16 @@ class SkillBundles:
     async def materialize(
         self, path: str, *, session: Session, owner: Callable[[], str | None]
     ) -> SkillBundleReceipt:
-        """Lazily publish reviewed files in this live embedded Session's executor.
+        """Verify a reviewed bundle in the idle session's selected executor.
 
-        No workspace provider, profile client, shell command or host fallback is
-        constructed. The session must be idle. Files are staged outside native
-        discovery roots so copying cannot implicitly activate a skill. Dependency
-        strings remain descriptive. A subsequent typed invocation registers only
-        that turn's selected, revalidated manifests in the native custom catalog.
-        Cancellation or failed validation can leave unpublished files. Discard that
-        workspace before granting raw access after a failed copy.
+        The SDK copies and reads back the files, then removes them before returning
+        the receipt. Each selected turn stages and verifies its own temporary copy
+        outside native discovery roots. The SDK waits for cleanup before returning
+        a result. Dependencies stay descriptive and no tools are granted.
+
+        Use an exclusive workspace. If cleanup fails or the process exits abruptly,
+        discard the workspace before reuse. The SDK cannot revoke copies already
+        made by authorized tools.
         """
         try:
             return await self._stage(path, session=session, owner=owner)

@@ -810,6 +810,29 @@ pub async fn run_turn(
     params: Value,
     input: &mut Input,
     output: &Output,
+    stopped: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Result<Value> {
+    // Executor writes may keep running if their future is dropped. Wait for
+    // staging and cleanup even when shutdown races this request. Only the turn
+    // itself can block on the event channel and must be interruptible on close.
+    let mut copies = skills::SkillFiles::default();
+    let result = match session.prepare_skill_input(params, &mut copies).await {
+        Ok(prepared) => tokio::select! {
+            biased;
+            _ = stopped => Err(anyhow::anyhow!("engine closed during turn")),
+            result = run_prepared_turn(session, request_id, prepared, input, output) => result,
+        },
+        Err(error) => Err(error.context(SkillAdmissionFailure)),
+    };
+    copies.finish(result).await
+}
+
+async fn run_prepared_turn(
+    session: &Session,
+    request_id: &RequestId,
+    prepared: skills::PreparedInput,
+    input: &mut Input,
+    output: &Output,
 ) -> Result<Value> {
     let thread = &session.thread;
     let mut created = session.manager.subscribe_thread_created();
@@ -817,7 +840,7 @@ pub async fn run_turn(
     // The guard owns this turn's custom catalog and expires it on every exit,
     // including cancellation while awaiting submission or consuming events.
     let (user_input, _skill_grant) = session
-        .skill_input(params, request_id, input, output)
+        .skill_input(prepared, request_id, input, output)
         .await
         .map_err(|error| error.context(SkillAdmissionFailure))?;
     // Clear before submission. A response can arrive before the submitter wakes up.

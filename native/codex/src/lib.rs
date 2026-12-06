@@ -169,25 +169,29 @@ async fn serve(
             };
             let params = request.params.unwrap_or_default();
             let result = match (request.method.as_str(), session.as_ref()) {
-                ("open", None) => harness::open(params, &paths, &mut stopped).await.map(|opened| {
-                    let reply = json!({"thread_id": opened.thread_id});
-                    session = Some(opened);
-                    reply
-                }),
-                ("model_step", None) => harness::step::run(params, &paths, &mut stopped, &output).await,
+                ("open", None) => harness::open(params, &paths, &mut stopped)
+                    .await
+                    .map(|opened| {
+                        let reply = json!({"thread_id": opened.thread_id});
+                        session = Some(opened);
+                        reply
+                    }),
+                ("model_step", None) => {
+                    harness::step::run(params, &paths, &mut stopped, &output).await
+                }
                 ("prepare", Some(opened)) => opened.prepare().await,
-                ("materialize_skill", Some(opened)) => {
-                    tokio::select! {
-                        _ = &mut stopped => break,
-                        result = opened.materialize_skill(params) => result,
-                    }
-                },
+                // Never drop a staging or cleanup future with executor I/O in flight.
+                ("materialize_skill", Some(opened)) => opened.materialize_skill(params).await,
                 ("run", Some(opened)) => {
-                    // A full event queue must never prevent shutdown.
-                    let result = tokio::select! {
-                        _ = &mut stopped => break,
-                        result = harness::run_turn(opened, &request.id, params, &mut input, &output) => result,
-                    };
+                    let result = harness::run_turn(
+                        opened,
+                        &request.id,
+                        params,
+                        &mut input,
+                        &output,
+                        &mut stopped,
+                    )
+                    .await;
                     if let Err(error) = &result {
                         // The admission boundary owns the no-turn outcome, independent of code.
                         if !error.is::<harness::SkillAdmissionFailure>() {
@@ -220,7 +224,8 @@ async fn serve(
             }
         }
         Ok(())
-    }.await;
+    }
+    .await;
     if let Some(opened) = session {
         opened.close().await?;
     }

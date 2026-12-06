@@ -507,7 +507,18 @@ class Engine:
         except RunError:
             raise
         except BaseException:
-            await self._close()
+            if method == "materialize_skill":
+                # Native close joins the worker that cleans up executor files.
+                # Repeated cancellation cannot release the workspace early.
+                closing = asyncio.create_task(self._close())
+                while not closing.done():
+                    try:
+                        await asyncio.shield(closing)
+                    except asyncio.CancelledError:
+                        continue
+                closing.result()
+            else:
+                await self._close()
             raise
 
     def _start_request(self, method: str, params: dict[str, Any]) -> _NativeEngine:
