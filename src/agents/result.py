@@ -49,7 +49,7 @@ from .run_internal.run_steps import (
     ProcessedResponse,
     QueueCompleteSentinel,
 )
-from .run_state import RunState, _PendingSessionWrite
+from .run_state import RunState, _PendingSessionWrite, _validate_nested_checkpoint
 from .stream_events import StreamEvent
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import Trace
@@ -136,7 +136,7 @@ def _populate_state_from_result(
     )
     state._nested_history_owned_session_item_refs = live_refs
     state._model_responses = list(result.raw_responses)
-    state._input_guardrail_results = result.input_guardrail_results
+    state._input_guardrail_results = list(result.input_guardrail_results)
     state._output_guardrail_results = result.output_guardrail_results
     state._tool_input_guardrail_results = result.tool_input_guardrail_results
     state._tool_output_guardrail_results = result.tool_output_guardrail_results
@@ -149,6 +149,7 @@ def _populate_state_from_result(
     state._auto_previous_response_id = auto_previous_response_id
     source_state = getattr(result, "_state", None)
     if isinstance(source_state, RunState):
+        state._requires_handoff_input_guardrails = source_state._requires_handoff_input_guardrails
         state._generated_prompt_cache_key = source_state._generated_prompt_cache_key
         state._pending_input = copy.deepcopy(source_state._pending_input)
         state._pending_session_write = copy.deepcopy(source_state._pending_session_write)
@@ -160,7 +161,9 @@ def _populate_state_from_result(
             state._session_items = list(source_state._session_items)
         # A streamed result exists before its terminal append does, so a checkpoint taken from a
         # failed stream has to keep the fail-closed marker or it would look resumable.
-        state._terminal_unrecoverable = source_state._terminal_unrecoverable
+        state._terminal_unrecoverable = (
+            source_state._terminal_unrecoverable or source_state._handoff_guardrails_pending
+        )
     else:
         state._generated_prompt_cache_key = getattr(result, "_generated_prompt_cache_key", None)
         state._pending_input = copy.deepcopy(getattr(result, "_pending_input_for_state", []))
@@ -168,6 +171,8 @@ def _populate_state_from_result(
             getattr(result, "_pending_session_write", None)
         )
         state._current_step = getattr(result, "_current_step_for_state", None)
+        state._requires_handoff_input_guardrails = result._requires_handoff_input_guardrails
+        state._terminal_unrecoverable = result._handoff_guardrails_pending
     state._reasoning_item_id_policy = getattr(result, "_reasoning_item_id_policy", None)
 
     interruptions = list(getattr(result, "interruptions", []))
@@ -201,6 +206,7 @@ def _copy_pending_nested_agent_tool_states(state: RunState[Any], result: RunResu
     )
 
     source_scope = get_agent_tool_state_scope(result.context_wrapper)
+    _validate_nested_checkpoint(state._last_processed_response.functions, source_scope)
     templates = getattr(result, "_checkpoint_nested_state_templates", None)
     if not isinstance(templates, dict):
         templates = {}
@@ -428,6 +434,8 @@ class RunResultBase(abc.ABC):
         default=None, init=False, repr=False
     )
     """Held pending Session write preserved when a non-streaming result becomes a RunState."""
+    _requires_handoff_input_guardrails: bool = field(default=False, init=False, repr=False)
+    _handoff_guardrails_pending: bool = field(default=False, init=False, repr=False)
     _current_step_for_state: Any = field(default=None, init=False, repr=False)
     """Current step preserved when a non-streaming result is converted back to RunState."""
 

@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import httpx2
 import pytest
+from openai import omit
 from openai.types.chat.chat_completion import ChatCompletion, Choice as ChatCompletionChoice
 from openai.types.chat.chat_completion_chunk import (
     ChatCompletionChunk,
@@ -34,7 +35,7 @@ from openai.types.responses import (
     ResponseReasoningItem,
 )
 
-from agents import Agent, Runner, function_tool, trace
+from agents import Agent, ModelRetrySettings, Runner, function_tool, trace
 from agents.exceptions import AgentsException, ModelBehaviorError, UserError
 from agents.model_settings import ModelSettings
 from agents.models.chatcmpl_converter import Converter
@@ -237,7 +238,8 @@ async def test_stream_response_forwards_dictionary_agent_model_settings(
     assert completions.kwargs["top_p"] == 1.0
     assert completions.kwargs["frequency_penalty"] == 0.0
     assert completions.kwargs["presence_penalty"] == 0.0
-    assert completions.kwargs["max_tokens"] == 64
+    assert completions.kwargs["max_completion_tokens"] == 64
+    assert completions.kwargs["max_tokens"] is omit
     assert completions.kwargs["parallel_tool_calls"] is False
     assert completions.kwargs["stream"] is True
     assert completions.kwargs["stream_options"] == {"include_usage": False}
@@ -3074,6 +3076,54 @@ async def test_stream_response_yields_real_time_function_call_arguments(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prefix", "name_args"),
+    [('{"city":', '"NY'), ('{"city":"NY', "")],
+    ids=["late-name-with-arguments", "late-name-with-empty-arguments"],
+)
+async def test_stream_response_flushes_arguments_when_each_call_starts(
+    monkeypatch, prefix: str, name_args: str
+) -> None:
+    deltas = [
+        ChoiceDeltaToolCall(
+            index=0, id="weather", function=ChoiceDeltaToolCallFunction(arguments=prefix)
+        ),
+        ChoiceDeltaToolCall(
+            index=1, function=ChoiceDeltaToolCallFunction(name="count", arguments='{"n":1}')
+        ),
+        ChoiceDeltaToolCall(index=1, id="counter"),
+        ChoiceDeltaToolCall(
+            index=0, function=ChoiceDeltaToolCallFunction(name="get_weather", arguments=name_args)
+        ),
+        ChoiceDeltaToolCall(index=0, function=ChoiceDeltaToolCallFunction(arguments='C"}')),
+    ]
+    chunks = [_chunk_with([Choice(index=0, delta=ChoiceDelta(tool_calls=[d]))]) for d in deltas]
+    chunks.append(_chunk_with([Choice(index=0, delta=ChoiceDelta(), finish_reason="tool_calls")]))
+    events = await _model_stream_events(monkeypatch, chunks, buffer_streamed_tool_calls=False)
+
+    assert [(e.type, e.output_index) for e in events if hasattr(e, "output_index")] == [
+        ("response.output_item.added", 1),
+        ("response.function_call_arguments.delta", 1),
+        ("response.output_item.added", 0),
+        ("response.function_call_arguments.delta", 0),
+        ("response.function_call_arguments.delta", 0),
+        ("response.output_item.done", 0),
+        ("response.output_item.done", 1),
+    ]
+    assert [
+        (e.output_index, e.delta)
+        for e in events
+        if e.type == "response.function_call_arguments.delta"
+    ] == [(1, '{"n":1}'), (0, '{"city":"NY'), (0, 'C"}')]
+    assert [
+        (e.output_index, e.item.call_id, e.item.arguments)
+        for e in events
+        if e.type == "response.output_item.done"
+    ] == [(0, "weather", '{"city":"NYC"}'), (1, "counter", '{"n":1}')]
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 async def test_fallback_function_calls_have_unique_output_indexes(monkeypatch) -> None:
     tool_call_delta1 = ChoiceDeltaToolCall(
         index=0,
@@ -3587,9 +3637,10 @@ async def test_mixed_function_calls_before_text_keep_tracked_order(
     assert isinstance(completed_event.response.output[2], ResponseOutputMessage)
 
 
-async def _buffered_stream_events(monkeypatch, chunks: list[ChatCompletionChunk]) -> list[Any]:
-    """Run the given chunks through the Chat Completions model with tool-call
-    buffering enabled, returning the streamed events."""
+async def _model_stream_events(
+    monkeypatch, chunks: list[ChatCompletionChunk], *, buffer_streamed_tool_calls: bool = True
+) -> list[Any]:
+    """Run the given chunks through the Chat Completions model and collect its events."""
 
     async def fake_stream() -> AsyncIterator[ChatCompletionChunk]:
         for chunk in chunks:
@@ -3601,7 +3652,7 @@ async def _buffered_stream_events(monkeypatch, chunks: list[ChatCompletionChunk]
     monkeypatch.setattr(OpenAIChatCompletionsModel, "_fetch_response", patched_fetch_response)
     model = OpenAIProvider(
         use_responses=False,
-        buffer_streamed_tool_calls=True,
+        buffer_streamed_tool_calls=buffer_streamed_tool_calls,
     ).get_model("gpt-4")
 
     return [
@@ -3648,7 +3699,7 @@ async def test_buffered_stream_synthesizes_refusal_on_content_filter(monkeypatch
         usage=CompletionUsage(completion_tokens=0, prompt_tokens=7, total_tokens=7),
     )
 
-    output_events = await _buffered_stream_events(monkeypatch, [chunk1, chunk2])
+    output_events = await _model_stream_events(monkeypatch, [chunk1, chunk2])
 
     types = [e.type for e in output_events]
     assert "response.refusal.delta" in types
@@ -3702,7 +3753,7 @@ async def test_buffered_stream_content_filter_does_not_clobber_text(monkeypatch)
         usage=CompletionUsage(completion_tokens=1, prompt_tokens=7, total_tokens=8),
     )
 
-    output_events = await _buffered_stream_events(monkeypatch, [chunk1, chunk2])
+    output_events = await _model_stream_events(monkeypatch, [chunk1, chunk2])
 
     assert "response.refusal.delta" not in [e.type for e in output_events]
     completed_event = output_events[-1]
@@ -3746,7 +3797,7 @@ async def test_buffered_stream_content_filter_refusal_after_reasoning(monkeypatc
         usage=CompletionUsage(completion_tokens=0, prompt_tokens=7, total_tokens=7),
     )
 
-    output_events = await _buffered_stream_events(
+    output_events = await _model_stream_events(
         monkeypatch, [chunk_reasoning, chunk_empty, chunk_filter]
     )
 
@@ -3893,7 +3944,7 @@ async def test_buffered_stream_raises_on_length_truncation(monkeypatch) -> None:
     )
 
     with pytest.raises(ModelBehaviorError, match="finish_reason='length'"):
-        await _buffered_stream_events(monkeypatch, [chunk1, chunk2])
+        await _model_stream_events(monkeypatch, [chunk1, chunk2])
 
 
 @pytest.mark.allow_call_model_methods
@@ -3917,7 +3968,7 @@ async def test_buffered_stream_length_does_not_clobber_text(monkeypatch) -> None
         usage=CompletionUsage(completion_tokens=1, prompt_tokens=7, total_tokens=8),
     )
 
-    output_events = await _buffered_stream_events(monkeypatch, [chunk1, chunk2])
+    output_events = await _model_stream_events(monkeypatch, [chunk1, chunk2])
 
     assert "response.refusal.delta" not in [e.type for e in output_events]
     completed_event = output_events[-1]
@@ -4557,3 +4608,111 @@ async def test_streamed_span_counts_request_on_length_truncation_without_usage(
     assert generation.span_data.usage is not None
     assert generation.span_data.usage["requests"] == 1
     assert generation.span_data.usage["total_tokens"] == 0
+
+
+def _truncated_chat_stream(usage: CompletionUsage | None) -> AsyncIterator[ChatCompletionChunk]:
+    # Chat Completions reports usage in a separate chunk after the length finish reason.
+    chunks = [_chunk_with([Choice(index=0, delta=ChoiceDelta(), finish_reason="length")])]
+    if usage is not None:
+        chunks.append(_chunk_with([], usage))
+    return _completion_stream(*chunks)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_usage", [True, False], ids=["usage", "no-usage"])
+async def test_streamed_run_counts_usage_for_truncated_empty_turn(
+    monkeypatch, with_usage: bool
+) -> None:
+    reported = (
+        CompletionUsage(
+            prompt_tokens=100,
+            completion_tokens=50,
+            total_tokens=150,
+            completion_tokens_details=CompletionTokensDetails(reasoning_tokens=50),
+        )
+        if with_usage
+        else None
+    )
+
+    async def fetch_response(self, *args, **kwargs):
+        return _empty_response(), _truncated_chat_stream(reported)
+
+    monkeypatch.setattr(OpenAIChatCompletionsModel, "_fetch_response", fetch_response)
+    agent = Agent(name="test", model=OpenAIProvider(use_responses=False).get_model("gpt-4"))
+    result = Runner.run_streamed(agent, "hi")
+    with pytest.raises(ModelBehaviorError, match="finish_reason='length'") as exc:
+        async for _ in result.stream_events():
+            pass
+
+    usage = result.context_wrapper.usage
+    assert exc.value.run_data is not None
+    assert exc.value.run_data.context_wrapper.usage == usage
+    assert (
+        usage.requests,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+    ) == ((1, 100, 50, 150) if with_usage else (0, 0, 0, 0))
+    assert usage.output_tokens_details.reasoning_tokens == (50 if with_usage else 0)
+    assert [entry.total_tokens for entry in usage.request_usage_entries] == (
+        [150] if with_usage else []
+    )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("succeeds", [True, False], ids=["success", "truncated-again"])
+async def test_streamed_run_keeps_truncated_attempt_usage_on_retry(
+    monkeypatch, succeeds: bool
+) -> None:
+    first_usage = CompletionUsage(prompt_tokens=7, completion_tokens=4, total_tokens=11)
+    final_usage = CompletionUsage(prompt_tokens=7, completion_tokens=16, total_tokens=23)
+    final_stream = (
+        _completion_stream(
+            _chunk_with([Choice(index=0, delta=ChoiceDelta(content="done"), finish_reason="stop")]),
+            _chunk_with([], final_usage),
+        )
+        if succeeds
+        else _truncated_chat_stream(final_usage)
+    )
+    streams = iter(
+        [_truncated_chat_stream(first_usage), _truncated_chat_stream(None), final_stream]
+    )
+
+    async def fetch_response(self, *args, **kwargs):
+        return _empty_response(), next(streams)
+
+    monkeypatch.setattr(OpenAIChatCompletionsModel, "_fetch_response", fetch_response)
+    agent = Agent(
+        name="test",
+        model=OpenAIProvider(use_responses=False).get_model("gpt-4"),
+        model_settings=ModelSettings(
+            retry=ModelRetrySettings(
+                max_retries=2,
+                policy=lambda ctx: isinstance(ctx.error, ModelBehaviorError),
+                backoff={"initial_delay": 0},
+            )
+        ),
+    )
+    result = Runner.run_streamed(agent, "hi")
+    if succeeds:
+        async for _ in result.stream_events():
+            pass
+        assert result.final_output == "done"
+        assert result.raw_responses[-1].usage == result.context_wrapper.usage
+    else:
+        with pytest.raises(ModelBehaviorError, match="finish_reason='length'") as exc:
+            async for _ in result.stream_events():
+                pass
+        assert exc.value.run_data is not None
+        assert exc.value.run_data.context_wrapper.usage == result.context_wrapper.usage
+
+    usage = result.context_wrapper.usage
+    assert (usage.requests, usage.input_tokens, usage.output_tokens, usage.total_tokens) == (
+        3,
+        14,
+        20,
+        34,
+    )
+    assert [entry.total_tokens for entry in usage.request_usage_entries] == [11, 0, 23]

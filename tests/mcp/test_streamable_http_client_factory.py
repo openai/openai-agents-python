@@ -325,18 +325,45 @@ async def test_initialized_notification_transport_exception_returns_synthetic_su
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("redacted", [True, False])
+@pytest.mark.parametrize("plain_url", [True, False])
+@pytest.mark.parametrize("failure_kind", ["status", "connect", "timeout", "request"])
 async def test_initialized_notification_transport_exception_hides_url_credentials_in_log(
     monkeypatch,
     caplog,
     redacted: bool,
+    failure_kind: str,
+    plain_url: bool,
 ):
     url = (
         "https://MCP_FAKE_USERNAME:s3cr3t_pw@example.test/mcp?api_key=SECRET_QS_KEY#SECRET_FRAGMENT"
     )
-    secrets = ("MCP_FAKE_USERNAME", "s3cr3t_pw", "SECRET_QS_KEY", "SECRET_FRAGMENT")
+    if plain_url:
+        url = "https://example.test/mcp"
+    secrets = (
+        "MCP_FAKE_USERNAME",
+        "s3cr3t_pw",
+        "SECRET_QS_KEY",
+        "SECRET_FRAGMENT",
+        "SYNTHETIC_BODY",
+        "SYNTHETIC_COOKIE",
+        "SYNTHETIC_FAILURE",
+    )
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("boom", request=request)
+        if failure_kind == "status":
+            return httpx.Response(
+                401,
+                request=request,
+                content="SYNTHETIC_BODY",
+                headers={"set-cookie": "SYNTHETIC_COOKIE"},
+                extensions={"reason_phrase": b"SYNTHETIC_FAILURE"},
+            )
+        error_type = {
+            "connect": httpx.ConnectError,
+            "timeout": httpx.ReadTimeout,
+            "request": httpx.ReadError,
+        }[failure_kind]
+        raise error_type("SYNTHETIC_FAILURE", request=request)
 
     monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", redacted)
     transport = _InitializedNotificationTolerantStreamableHTTPTransport(url)
@@ -366,6 +393,13 @@ async def test_initialized_notification_transport_exception_hides_url_credential
     rendered = logging.Formatter("%(levelname)s %(message)s").format(record)
     attached_values = repr(record.__dict__)
     assert record.exc_info is None
+    expected = {
+        "status": "HTTP error 401",
+        "connect": "Connection lost",
+        "timeout": "Connection timeout",
+        "request": "Request failed",
+    }[failure_kind]
+    assert expected in rendered
     for secret in secrets:
         assert secret not in rendered
         assert secret not in attached_values

@@ -7,6 +7,7 @@ import json
 import os
 from dataclasses import fields
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -680,15 +681,130 @@ async def test_codex_exec_run_raises_without_stdout(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.asyncio
-async def test_watch_signal_terminates_process() -> None:
+@pytest.mark.parametrize(("platform", "path"), [("linux", "codex.cmd"), ("win32", "codex.exe")])
+async def test_codex_signal_terminates_direct_process(
+    monkeypatch: pytest.MonkeyPatch, platform: str, path: str
+) -> None:
     signal = asyncio.Event()
-    process = FakeProcess(stdout_lines=[], returncode=None)
+    terminated = asyncio.Event()
 
-    task = asyncio.create_task(exec_module._watch_signal(signal, process))
+    class DirectProcess(FakeProcess):
+        def terminate(self) -> None:
+            self.returncode = 1
+            terminated.set()
+
+    process = DirectProcess(
+        stdout_lines=['{"type":"thread.started","thread_id":"t"}'], returncode=None
+    )
+
+    async def launch(executable: str, *_args: Any, **_kwargs: Any) -> DirectProcess:
+        assert executable == path
+        return process
+
+    monkeypatch.setattr(exec_module, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(exec_module.asyncio, "create_subprocess_exec", launch)
+    turn = (
+        await Codex(codex_path_override=path)
+        .start_thread()
+        .run_streamed("hello", TurnOptions(signal=signal))
+    )
+    try:
+        await anext(turn.events)
+        signal.set()
+        await asyncio.wait_for(terminated.wait(), timeout=2)
+    finally:
+        await turn.events.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing", "nonzero", "timeout"])
+async def test_windows_batch_stop_falls_back_to_launcher(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    # Control the OS process boundary so taskkill failures cannot target a real PID.
+    stopped = asyncio.Event()
+    drained = asyncio.Event()
+    killer_started = asyncio.Event()
+    release_killer = asyncio.Event()
+    calls: list[tuple[str, ...]] = []
+
+    class Launcher(FakeProcess):
+        pid = 4242
+
+        def kill(self) -> None:
+            self.returncode = 1
+            stopped.set()
+
+        async def wait(self) -> None:
+            await stopped.wait()
+
+    class Killer:
+        returncode: int | None = None
+
+        async def wait(self) -> None:
+            await release_killer.wait()
+            if self.returncode is None:
+                self.returncode = 1
+
+        def kill(self) -> None:
+            self.returncode = -1
+            release_killer.set()
+
+    launcher = Launcher(stdout_lines=['{"type":"thread.started","thread_id":"t"}'], returncode=None)
+    assert launcher.stdout is not None
+
+    async def drain(_size: int) -> bytes:
+        drained.set()
+        await stopped.wait()
+        return b""
+
+    monkeypatch.setattr(launcher.stdout, "read", drain)
+    killer = Killer()
+
+    async def launch(*args: str, **_kwargs: Any) -> Launcher | Killer:
+        if args[0] == "codex.CMD":
+            return launcher
+        calls.append(args)
+        killer_started.set()
+        if failure == "missing":
+            raise FileNotFoundError
+        return killer
+
+    monkeypatch.setattr(exec_module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(exec_module.asyncio, "create_subprocess_exec", launch)
+    if failure == "timeout":
+        monkeypatch.setattr(exec_module, "_TASKKILL_TIMEOUT_SECONDS", 0.01)
+    signal = asyncio.Event()
+    turn = (
+        await Codex(codex_path_override="codex.CMD")
+        .start_thread()
+        .run_streamed("hello", TurnOptions(signal=signal))
+    )
+    await anext(turn.events)
     signal.set()
-    await task
-
-    assert process.terminated is True
+    close: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(killer_started.wait(), timeout=2)
+        close = asyncio.create_task(turn.events.aclose())
+        await asyncio.wait_for(drained.wait(), timeout=2)
+        if failure == "nonzero":
+            assert not stopped.is_set()
+            release_killer.set()
+        done, _ = await asyncio.wait({close}, timeout=2)
+        assert close in done, "Closing the stream did not finish after taskkill failed."
+        await close
+        assert stopped.is_set()
+        assert len(calls) == 1
+        assert calls[0][0].endswith(os.path.join("System32", "taskkill.exe"))
+        assert calls[0][1:] == ("/PID", "4242", "/T", "/F")
+        if failure == "timeout":
+            assert killer.returncode == -1
+    finally:
+        release_killer.set()
+        stopped.set()
+        if close is not None:
+            await asyncio.gather(close, return_exceptions=True)
+        await turn.events.aclose()
 
 
 @pytest.mark.parametrize(

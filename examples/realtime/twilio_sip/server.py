@@ -51,7 +51,7 @@ app = FastAPI()
 active_call_tasks: dict[str, asyncio.Task[None]] = {}
 
 
-async def accept_call(call_id: str) -> None:
+async def accept_call(call_id: str) -> bool:
     """Accept the incoming SIP call and configure the realtime session."""
 
     # The starting agent uses static instructions, so we can forward them directly to the accept
@@ -82,12 +82,12 @@ async def accept_call(call_id: str) -> None:
             logger.warning(
                 "Call %s no longer exists when attempting accept (404). Skipping.", call_id
             )
-            return
+            return False
 
         logger.error("Failed to accept call %s (HTTP %s)", call_id, exc.status_code)
     else:
         logger.info("Accepted call %s", call_id)
-        return
+        return True
 
     # Do not attach the provider response or exception chain to the HTTP error.
     raise HTTPException(status_code=500, detail="Failed to accept call")
@@ -195,8 +195,8 @@ async def openai_webhook(request: Request) -> Response:
 
     if event.type == "realtime.call.incoming":
         call_id = event.data.call_id
-        await accept_call(call_id)
-        _track_call_task(call_id)
+        if await accept_call(call_id):
+            _track_call_task(call_id)
         return Response(status_code=200)
 
     # Ignore other webhook event types for brevity.

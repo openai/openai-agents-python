@@ -3,8 +3,10 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import field
 from typing import Annotated, Any, cast
+from weakref import WeakValueDictionary
 
 from openai.types.completion_usage import CompletionTokensDetails, PromptTokensDetails
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
@@ -90,6 +92,11 @@ def _cached_tokens(details: Any | None) -> int:
 def _cache_write_tokens(details: Any | None) -> int:
     """Read cache-write tokens across OpenAI Python versions."""
     return getattr(details, "cache_write_tokens", 0) or 0
+
+
+def _reasoning_tokens(details: OutputTokensDetails | None) -> int:
+    """Read reasoning tokens, defaulting absent details and null counts to zero."""
+    return (details.reasoning_tokens or 0) if details else 0
 
 
 def _coerce_input_token_details(raw_value: Any) -> InputTokensDetails:
@@ -254,14 +261,7 @@ class Usage:
         if output_details_none or output_reasoning_none:
             self.output_tokens_details = OutputTokensDetails(reasoning_tokens=0)
 
-    def add(self, other: Usage) -> None:
-        """Add another Usage object to this one, aggregating all fields.
-
-        This method automatically preserves request_usage_entries.
-
-        Args:
-            other: The Usage object to add to this one.
-        """
+    def _add_totals(self, other: Usage) -> None:
         self.requests += other.requests if other.requests else 0
         self.input_tokens += other.input_tokens if other.input_tokens else 0
         self.output_tokens += other.output_tokens if other.output_tokens else 0
@@ -270,18 +270,10 @@ class Usage:
         # Null guards for nested token details (other may bypass validation via model_construct)
         other_cached = _cached_tokens(other.input_tokens_details)
         other_cache_write = _cache_write_tokens(other.input_tokens_details)
-        other_reasoning = (
-            other.output_tokens_details.reasoning_tokens
-            if other.output_tokens_details and other.output_tokens_details.reasoning_tokens
-            else 0
-        )
+        other_reasoning = _reasoning_tokens(other.output_tokens_details)
         self_cached = _cached_tokens(self.input_tokens_details)
         self_cache_write = _cache_write_tokens(self.input_tokens_details)
-        self_reasoning = (
-            self.output_tokens_details.reasoning_tokens
-            if self.output_tokens_details and self.output_tokens_details.reasoning_tokens
-            else 0
-        )
+        self_reasoning = _reasoning_tokens(self.output_tokens_details)
 
         self.input_tokens_details = _make_input_tokens_details(
             cached_tokens=self_cached + other_cached,
@@ -291,6 +283,32 @@ class Usage:
         self.output_tokens_details = OutputTokensDetails(
             reasoning_tokens=self_reasoning + other_reasoning
         )
+
+    def add(self, other: Usage) -> None:
+        """Add another Usage object to this one, aggregating all fields.
+
+        This method automatically preserves request_usage_entries.
+
+        Args:
+            other: The Usage object to add to this one.
+        """
+        tracked = [
+            total
+            for scope in _span_usage_scopes.get()
+            if (total := scope.get(id(self))) is not None
+        ]
+        if tracked:
+            # Adding replaces token detail objects. A shallow copy keeps the previous
+            # counters without copying request history, even if only some fields change.
+            before = copy.copy(self)
+            try:
+                self._add_totals(other)
+            finally:
+                added = _usage_delta(before, self)
+                for local in tracked:
+                    local._add_totals(added)
+        else:
+            self._add_totals(other)
 
         # Automatically preserve request_usage_entries.
         # If the other Usage already has individual request breakdowns, merge them
@@ -312,6 +330,38 @@ class Usage:
                 output_tokens_details=copy.deepcopy(output_details),
             )
             self.request_usage_entries.append(request_usage)
+
+
+# Child tasks inherit the active invocations, but never their siblings' scopes.
+_span_usage_scopes: ContextVar[tuple[WeakValueDictionary[int, Usage], ...]] = ContextVar(
+    "span_usage_scopes", default=()
+)
+
+
+def _usage_delta(start: Usage, end: Usage) -> Usage:
+    """Return the aggregate usage added between two snapshots."""
+    return Usage(
+        requests=end.requests - start.requests,
+        input_tokens=end.input_tokens - start.input_tokens,
+        output_tokens=end.output_tokens - start.output_tokens,
+        total_tokens=end.total_tokens - start.total_tokens,
+        input_tokens_details=_make_input_tokens_details(
+            cached_tokens=(
+                _cached_tokens(end.input_tokens_details)
+                - _cached_tokens(start.input_tokens_details)
+            ),
+            cache_write_tokens=(
+                _cache_write_tokens(end.input_tokens_details)
+                - _cache_write_tokens(start.input_tokens_details)
+            ),
+        ),
+        output_tokens_details=OutputTokensDetails(
+            reasoning_tokens=(
+                _reasoning_tokens(end.output_tokens_details)
+                - _reasoning_tokens(start.output_tokens_details)
+            )
+        ),
+    )
 
 
 _REQUEST_WITHOUT_USAGE_ATTR = "_agents_sdk_request_completed_without_usage"

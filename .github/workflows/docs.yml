@@ -1,6 +1,7 @@
 name: Deploy docs
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -19,6 +20,7 @@ concurrency:
 
 jobs:
   build_docs:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -34,10 +36,15 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.sha }}
-        run: ./.github/scripts/detect-changes.sh docs-deploy
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            ./.github/scripts/detect-changes.sh docs-deploy
+          fi
       - name: Setup uv
         if: steps.docs-deploy.outputs.run == 'true'
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # setup-uv v9.0.0; uv 0.11.14
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # setup-uv v9.0.0; uv 0.11.14
         with:
           version: "0.11.14"
           enable-cache: true
@@ -55,7 +62,7 @@ jobs:
         run: make build-docs
       - name: Upload site
         if: steps.docs-deploy.outputs.run == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: docs-site
           path: site/
@@ -65,7 +72,7 @@ jobs:
 
   deploy_docs:
     needs: build_docs
-    if: needs.build_docs.outputs.deploy == 'true'
+    if: github.ref == 'refs/heads/main' && needs.build_docs.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -84,7 +91,7 @@ jobs:
         shell: bash
         run: |
           # Copy only static files; keep checkout metadata outside the artifact.
-          rsync --recursive --delete --exclude=.git site/ published/
+          rsync --recursive --delete --exclude=.git --exclude=/beta site/ published/
           touch published/.nojekyll
           git -C published config user.name 'github-actions[bot]'
           git -C published config user.email '41898282+github-actions[bot]@users.noreply.github.com'

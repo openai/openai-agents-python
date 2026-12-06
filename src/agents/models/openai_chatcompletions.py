@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import sys
 import time
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
@@ -53,6 +54,19 @@ if TYPE_CHECKING:
 
 
 class OpenAIChatCompletionsModel(Model):
+    """Adapt the Chat Completions API for the Agents SDK.
+
+    Set ``recognize_extended_content_filter=True`` on this model to treat ``content_filter`` and
+    ``content_filter:<reason>`` as refusals when a provider returns no text, refusal, or tool
+    calls. This includes a missing message or delta and applies to non-streaming, streaming, and
+    buffered streaming. Known block codes such as ``OTHER`` appear in the refusal. Other suffixes
+    are omitted.
+
+    By default, the adapter only synthesizes a refusal for bare ``content_filter`` when the
+    message is present but empty or the stream produces no text, refusal, or tool calls. A missing
+    non-streaming message keeps its empty output.
+    """
+
     _OFFICIAL_OPENAI_SUPPORTED_INPUT_CONTENT_TYPES = frozenset(
         {"input_text", "input_image", "input_audio", "input_file"}
     )
@@ -64,12 +78,14 @@ class OpenAIChatCompletionsModel(Model):
         should_replay_reasoning_content: ShouldReplayReasoningContent | None = None,
         strict_feature_validation: bool = False,
         buffer_streamed_tool_calls: bool = False,
+        recognize_extended_content_filter: bool = False,
     ) -> None:
         self.model = model
         self._client = openai_client
         self.should_replay_reasoning_content = should_replay_reasoning_content
         self._strict_feature_validation = strict_feature_validation
         self._buffer_streamed_tool_calls = buffer_streamed_tool_calls
+        self._recognize_extended_content_filter = recognize_extended_content_filter
         self._has_warned_unsupported_prompt = False
         self._has_warned_unsupported_conversation_state = False
         self._has_warned_unsupported_reasoning_settings = False
@@ -180,6 +196,8 @@ class OpenAIChatCompletionsModel(Model):
             await asyncio.shield(close_task)
         except asyncio.CancelledError:
             self._detach_stream_close(close_task)
+            # The detached task owns the stream. Do not retain either in the cancellation traceback.
+            del iterator, close_task
             raise
 
     def _detach_stream_close(self, close_task: asyncio.Future[None]) -> None:
@@ -332,18 +350,25 @@ class OpenAIChatCompletionsModel(Model):
                 "output_tokens_details": usage.output_tokens_details.model_dump(),
             }
 
-            # Some providers signal a filtered non-streaming completion only through
-            # finish_reason="content_filter" and an otherwise empty message. Preserve
+            # Some providers signal a filtered non-streaming completion only through a
+            # content-filter finish_reason and an empty or missing message. Preserve
             # that terminal signal as a refusal instead of returning an empty output.
-            if (
-                message is not None
-                and first_choice is not None
-                and first_choice.finish_reason == "content_filter"
-                and not message.content
-                and not message.refusal
-                and not message.tool_calls
-            ):
-                message.refusal = "Response withheld by the provider's content filter."
+            content_filter_refusal = (
+                ChatCmplHelpers.content_filter_refusal(
+                    first_choice.finish_reason,
+                    recognize_extended_content_filter=self._recognize_extended_content_filter,
+                )
+                if first_choice is not None
+                and (message is not None or self._recognize_extended_content_filter)
+                else None
+            )
+            if content_filter_refusal is not None:
+                if message is None:
+                    message = ChatCompletionMessage(
+                        role="assistant", refusal=content_filter_refusal
+                    )
+                elif not message.content and not message.refusal and not message.tool_calls:
+                    message.refusal = content_filter_refusal
 
             # A completion truncated before any visible token (finish_reason="length")
             # is a token- or reasoning-budget exhaustion, not a policy refusal.
@@ -357,10 +382,13 @@ class OpenAIChatCompletionsModel(Model):
                 and not message.refusal
                 and not message.tool_calls
             ):
-                raise ModelBehaviorError(
+                error = ModelBehaviorError(
                     "Chat Completions response terminated with finish_reason='length' "
                     "but produced no assistant text, tool call, or refusal."
                 )
+                if response.usage is not None:
+                    error._terminal_usage = usage
+                raise error
 
             if tracing.include_data():
                 span_generation.span_data.output = (
@@ -514,6 +542,7 @@ class OpenAIChatCompletionsModel(Model):
                     model=self.model,
                     strict_feature_validation=self._strict_feature_validation,
                     raise_on_length_truncation=True,
+                    recognize_extended_content_filter=self._recognize_extended_content_filter,
                     require_finish_reason=ChatCmplHelpers.is_openai(self._client),
                     **raw_usage_options,
                 ):
@@ -766,12 +795,44 @@ class OpenAIChatCompletionsModel(Model):
             raise TypeError(
                 f"chat.completions.create() got multiple values for keyword arguments {keys}"
             )
+        # Preserve explicit token fields. Predicted outputs do not support max_completion_tokens.
+        if (
+            model_settings.max_tokens is not None
+            and ChatCmplHelpers.is_openai(self._get_client())
+            and model_settings.extra_body is None
+            and {"max_tokens", "max_completion_tokens", "prediction"}.isdisjoint(
+                model_settings.extra_args or {}
+            )
+        ):
+            create_kwargs["max_tokens"] = omit
+            create_kwargs["max_completion_tokens"] = model_settings.max_tokens
         create_kwargs.update(model_settings.extra_args or {})
 
         ret = await self._get_client().chat.completions.create(**create_kwargs)
 
         if isinstance(ret, ChatCompletion):
             return ret
+
+        if not stream:
+            try:
+                if callable(getattr(ret, "aclose", None)) or callable(getattr(ret, "close", None)):
+                    await self._close_stream_allowing_background_completion(ret)
+            except Exception:
+                # Keep the provider response error primary even if closing the stream fails.
+                pass
+            finally:
+                # Avoid retaining the rejected response in traceback locals, even on cancellation.
+                del ret
+            # Preserve the AttributeError callers handle without attaching the response as .obj.
+            error = AttributeError("'tuple' object has no attribute 'choices'", name="choices")
+            if sys.version_info >= (3, 11):
+                error.add_note(
+                    "Expected a ChatCompletion for a non-streaming Chat Completions request. "
+                    "Remove any 'stream' override from ModelSettings.extra_args. "
+                    "Configure the provider to return a non-streaming completion or use "
+                    "Runner.run_streamed()."
+                )
+            raise error
 
         response = Response(
             id=FAKE_RESPONSES_ID,

@@ -1,0 +1,627 @@
+{
+  "$schemaVersion": "1.22",
+  "auto_previous_response_id": false,
+  "context": {
+    "approvals": {},
+    "context": null,
+    "context_meta": {
+      "omitted": false,
+      "original_type": "none",
+      "requires_deserializer": false,
+      "serialized_via": "none"
+    },
+    "tool_invocations": {
+      "parent-call": {
+        "approval_scope": "3401e7a3e8cbebcb4d442b33d5a951d89bb2f888b64487c36d7ca5f438632cfd",
+        "completed": false,
+        "executed": true,
+        "fingerprint": "108609f1c13e2d5cad900ea8941aaf16e525e37f09b2c0fee3465f8cfc044a91",
+        "type": "function_call"
+      }
+    },
+    "usage": {
+      "input_tokens": 0,
+      "input_tokens_details": [
+        {
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
+          "cached_tokens": 0
+        }
+      ],
+      "output_tokens": 0,
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ],
+      "request_usage_entries": [],
+      "requests": 2,
+      "total_tokens": 0
+    }
+  },
+  "conversation_id": null,
+  "current_agent": {
+    "name": "nested-approval-parent"
+  },
+  "current_response_generated_item_ownership": {
+    "end": 1,
+    "interruptions": [
+      null
+    ],
+    "start": 0
+  },
+  "current_step": {
+    "data": {
+      "interruptions": [
+        {
+          "agent": {
+            "name": "child"
+          },
+          "raw_item": {
+            "arguments": "{}",
+            "call_id": "child-call",
+            "name": "check",
+            "type": "function_call"
+          },
+          "tool_lookup_key": {
+            "kind": "bare",
+            "name": "check"
+          },
+          "tool_name": "check",
+          "tool_origin": {
+            "type": "function"
+          },
+          "type": "tool_approval_item"
+        }
+      ],
+      "llm_end_hooks_started": true,
+      "response_accepted": false
+    },
+    "type": "next_step_interruption"
+  },
+  "current_turn": 1,
+  "current_turn_persisted_item_count": 0,
+  "generated_items": [
+    {
+      "agent": {
+        "name": "nested-approval-parent"
+      },
+      "description": "Check",
+      "raw_item": {
+        "arguments": "{\"input\":\"check\"}",
+        "call_id": "parent-call",
+        "name": "ask",
+        "type": "function_call"
+      },
+      "tool_name": "ask",
+      "tool_origin": {
+        "agent_name": "child",
+        "agent_tool_name": "ask",
+        "type": "agent_as_tool"
+      },
+      "type": "tool_call_item"
+    }
+  ],
+  "generated_prompt_cache_key": null,
+  "generated_session_item_indexes": [
+    0
+  ],
+  "input_guardrail_results": [],
+  "last_model_response": {
+    "output": [
+      {
+        "arguments": "{\"input\":\"check\"}",
+        "call_id": "parent-call",
+        "name": "ask",
+        "type": "function_call"
+      }
+    ],
+    "request_id": null,
+    "response_id": "resp-789",
+    "usage": {
+      "input_tokens": 0,
+      "input_tokens_details": [
+        {
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
+          "cached_tokens": 0
+        }
+      ],
+      "output_tokens": 0,
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ],
+      "request_usage_entries": [],
+      "requests": 1,
+      "total_tokens": 0
+    }
+  },
+  "last_processed_response": {
+    "apply_patch_actions": [],
+    "computer_actions": [],
+    "custom_tool_actions": [],
+    "functions": [
+      {
+        "agent_run_state": {
+          "$schemaVersion": "1.22",
+          "auto_previous_response_id": false,
+          "context": {
+            "approvals": {},
+            "context": null,
+            "context_meta": {
+              "omitted": false,
+              "original_type": "none",
+              "requires_deserializer": false,
+              "serialized_via": "none"
+            },
+            "tool_invocations": {
+              "child-call": {
+                "approval_scope": "411c41cc8748156bed906c7d5d2469fd613437760309aaf6bd8d8a68059e2be2",
+                "completed": false,
+                "executed": false,
+                "fingerprint": "d4ccf2fb8332c8c837160bf62c7aded4be94f1340c7aaf9555dd5abaf0dc2af5",
+                "type": "function_call"
+              }
+            },
+            "usage": {
+              "input_tokens": 0,
+              "input_tokens_details": [
+                {
+                  "cache_write_tokens": 0,
+                  "cache_write_tokens_details": null,
+                  "cached_tokens": 0
+                }
+              ],
+              "output_tokens": 0,
+              "output_tokens_details": [
+                {
+                  "reasoning_tokens": 0
+                }
+              ],
+              "request_usage_entries": [],
+              "requests": 2,
+              "total_tokens": 0
+            }
+          },
+          "conversation_id": null,
+          "current_agent": {
+            "name": "child"
+          },
+          "current_response_generated_item_ownership": {
+            "end": 2,
+            "interruptions": [
+              1
+            ],
+            "start": 0
+          },
+          "current_step": {
+            "data": {
+              "interruptions": [
+                {
+                  "agent": {
+                    "name": "child"
+                  },
+                  "raw_item": {
+                    "arguments": "{}",
+                    "call_id": "child-call",
+                    "name": "check",
+                    "type": "function_call"
+                  },
+                  "tool_lookup_key": {
+                    "kind": "bare",
+                    "name": "check"
+                  },
+                  "tool_name": "check",
+                  "tool_origin": {
+                    "type": "function"
+                  },
+                  "type": "tool_approval_item"
+                }
+              ],
+              "llm_end_hooks_started": true,
+              "response_accepted": false
+            },
+            "type": "next_step_interruption"
+          },
+          "current_turn": 1,
+          "current_turn_persisted_item_count": 0,
+          "generated_items": [
+            {
+              "agent": {
+                "name": "child"
+              },
+              "description": "",
+              "raw_item": {
+                "arguments": "{}",
+                "call_id": "child-call",
+                "name": "check",
+                "type": "function_call"
+              },
+              "tool_name": "check",
+              "tool_origin": {
+                "type": "function"
+              },
+              "type": "tool_call_item"
+            },
+            {
+              "agent": {
+                "name": "child"
+              },
+              "raw_item": {
+                "arguments": "{}",
+                "call_id": "child-call",
+                "name": "check",
+                "type": "function_call"
+              },
+              "tool_lookup_key": {
+                "kind": "bare",
+                "name": "check"
+              },
+              "tool_name": "check",
+              "tool_origin": {
+                "type": "function"
+              },
+              "type": "tool_approval_item"
+            }
+          ],
+          "generated_prompt_cache_key": null,
+          "generated_session_item_indexes": [
+            0,
+            1
+          ],
+          "input_guardrail_results": [],
+          "last_model_response": {
+            "output": [
+              {
+                "arguments": "{}",
+                "call_id": "child-call",
+                "name": "check",
+                "type": "function_call"
+              }
+            ],
+            "request_id": null,
+            "response_id": "resp-789",
+            "usage": {
+              "input_tokens": 0,
+              "input_tokens_details": [
+                {
+                  "cache_write_tokens": 0,
+                  "cache_write_tokens_details": null,
+                  "cached_tokens": 0
+                }
+              ],
+              "output_tokens": 0,
+              "output_tokens_details": [
+                {
+                  "reasoning_tokens": 0
+                }
+              ],
+              "request_usage_entries": [],
+              "requests": 1,
+              "total_tokens": 0
+            }
+          },
+          "last_processed_response": {
+            "apply_patch_actions": [],
+            "computer_actions": [],
+            "custom_tool_actions": [],
+            "functions": [
+              {
+                "tool": {
+                  "description": "",
+                  "lookupKey": {
+                    "kind": "bare",
+                    "name": "check"
+                  },
+                  "name": "check",
+                  "paramsJsonSchema": {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "title": "check_args",
+                    "type": "object"
+                  }
+                },
+                "tool_call": {
+                  "arguments": "{}",
+                  "call_id": "child-call",
+                  "name": "check",
+                  "type": "function_call"
+                }
+              }
+            ],
+            "handoffs": [],
+            "interruptions": [
+              {
+                "agent": {
+                  "name": "child"
+                },
+                "raw_item": {
+                  "arguments": "{}",
+                  "call_id": "child-call",
+                  "name": "check",
+                  "type": "function_call"
+                },
+                "tool_lookup_key": {
+                  "kind": "bare",
+                  "name": "check"
+                },
+                "tool_name": "check",
+                "tool_origin": {
+                  "type": "function"
+                },
+                "type": "tool_approval_item"
+              }
+            ],
+            "local_shell_actions": [],
+            "mcp_approval_requests": [],
+            "mcp_tool_bindings": {},
+            "new_items": [
+              {
+                "agent": {
+                  "name": "child"
+                },
+                "description": "",
+                "raw_item": {
+                  "arguments": "{}",
+                  "call_id": "child-call",
+                  "name": "check",
+                  "type": "function_call"
+                },
+                "tool_name": "check",
+                "tool_origin": {
+                  "type": "function"
+                },
+                "type": "tool_call_item"
+              }
+            ],
+            "shell_actions": [],
+            "tools_used": [
+              "check"
+            ]
+          },
+          "max_turns": 10,
+          "model_responses": [
+            {
+              "output": [
+                {
+                  "arguments": "{}",
+                  "call_id": "child-call",
+                  "name": "check",
+                  "type": "function_call"
+                }
+              ],
+              "request_id": null,
+              "response_id": "resp-789",
+              "usage": {
+                "input_tokens": 0,
+                "input_tokens_details": [
+                  {
+                    "cache_write_tokens": 0,
+                    "cache_write_tokens_details": null,
+                    "cached_tokens": 0
+                  }
+                ],
+                "output_tokens": 0,
+                "output_tokens_details": [
+                  {
+                    "reasoning_tokens": 0
+                  }
+                ],
+                "request_usage_entries": [],
+                "requests": 1,
+                "total_tokens": 0
+              }
+            }
+          ],
+          "nested_history_owned_session_item_refs": [],
+          "no_active_agent_run": true,
+          "original_input": "check",
+          "output_guardrail_results": [],
+          "pending_input": [],
+          "previous_response_id": null,
+          "reasoning_item_id_policy": null,
+          "session_items": [
+            {
+              "agent": {
+                "name": "child"
+              },
+              "description": "",
+              "raw_item": {
+                "arguments": "{}",
+                "call_id": "child-call",
+                "name": "check",
+                "type": "function_call"
+              },
+              "tool_name": "check",
+              "tool_origin": {
+                "type": "function"
+              },
+              "type": "tool_call_item"
+            },
+            {
+              "agent": {
+                "name": "child"
+              },
+              "raw_item": {
+                "arguments": "{}",
+                "call_id": "child-call",
+                "name": "check",
+                "type": "function_call"
+              },
+              "tool_lookup_key": {
+                "kind": "bare",
+                "name": "check"
+              },
+              "tool_name": "check",
+              "tool_origin": {
+                "type": "function"
+              },
+              "type": "tool_approval_item"
+            }
+          ],
+          "tool_input_guardrail_results": [],
+          "tool_output_guardrail_results": [],
+          "tool_use_tracker": {
+            "child": [
+              "check"
+            ]
+          },
+          "trace": null
+        },
+        "tool": {
+          "description": "Check",
+          "lookupKey": {
+            "kind": "bare",
+            "name": "ask"
+          },
+          "name": "ask",
+          "paramsJsonSchema": {
+            "additionalProperties": false,
+            "description": "Default input schema for agent-as-tool calls.",
+            "properties": {
+              "input": {
+                "title": "Input",
+                "type": "string"
+              }
+            },
+            "required": [
+              "input"
+            ],
+            "title": "AgentAsToolInput",
+            "type": "object"
+          }
+        },
+        "tool_call": {
+          "arguments": "{\"input\":\"check\"}",
+          "call_id": "parent-call",
+          "name": "ask",
+          "type": "function_call"
+        }
+      }
+    ],
+    "handoffs": [],
+    "interruptions": [
+      {
+        "agent": {
+          "name": "child"
+        },
+        "raw_item": {
+          "arguments": "{}",
+          "call_id": "child-call",
+          "name": "check",
+          "type": "function_call"
+        },
+        "tool_lookup_key": {
+          "kind": "bare",
+          "name": "check"
+        },
+        "tool_name": "check",
+        "tool_origin": {
+          "type": "function"
+        },
+        "type": "tool_approval_item"
+      }
+    ],
+    "local_shell_actions": [],
+    "mcp_approval_requests": [],
+    "mcp_tool_bindings": {},
+    "new_items": [
+      {
+        "agent": {
+          "name": "nested-approval-parent"
+        },
+        "description": "Check",
+        "raw_item": {
+          "arguments": "{\"input\":\"check\"}",
+          "call_id": "parent-call",
+          "name": "ask",
+          "type": "function_call"
+        },
+        "tool_name": "ask",
+        "tool_origin": {
+          "agent_name": "child",
+          "agent_tool_name": "ask",
+          "type": "agent_as_tool"
+        },
+        "type": "tool_call_item"
+      }
+    ],
+    "shell_actions": [],
+    "tools_used": [
+      "ask"
+    ]
+  },
+  "max_turns": 10,
+  "model_responses": [
+    {
+      "output": [
+        {
+          "arguments": "{\"input\":\"check\"}",
+          "call_id": "parent-call",
+          "name": "ask",
+          "type": "function_call"
+        }
+      ],
+      "request_id": null,
+      "response_id": "resp-789",
+      "usage": {
+        "input_tokens": 0,
+        "input_tokens_details": [
+          {
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
+            "cached_tokens": 0
+          }
+        ],
+        "output_tokens": 0,
+        "output_tokens_details": [
+          {
+            "reasoning_tokens": 0
+          }
+        ],
+        "request_usage_entries": [],
+        "requests": 1,
+        "total_tokens": 0
+      }
+    }
+  ],
+  "nested_history_owned_session_item_refs": [],
+  "no_active_agent_run": true,
+  "original_input": "historical input",
+  "output_guardrail_results": [],
+  "pending_input": [],
+  "previous_response_id": null,
+  "reasoning_item_id_policy": null,
+  "session_items": [
+    {
+      "agent": {
+        "name": "nested-approval-parent"
+      },
+      "description": "Check",
+      "raw_item": {
+        "arguments": "{\"input\":\"check\"}",
+        "call_id": "parent-call",
+        "name": "ask",
+        "type": "function_call"
+      },
+      "tool_name": "ask",
+      "tool_origin": {
+        "agent_name": "child",
+        "agent_tool_name": "ask",
+        "type": "agent_as_tool"
+      },
+      "type": "tool_call_item"
+    }
+  ],
+  "tool_input_guardrail_results": [],
+  "tool_output_guardrail_results": [],
+  "tool_use_tracker": {
+    "nested-approval-parent": [
+      "ask"
+    ]
+  },
+  "trace": null
+}

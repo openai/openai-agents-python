@@ -55,7 +55,7 @@ if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
-DEFAULT_MODEL = "gpt-5.5"
+DEFAULT_MODEL = "gpt-6.2-sol"
 COMPACTION_THRESHOLD = 1_000
 VERIFICATION_FILE = Path("verification/capabilities.txt")
 DELETE_FILE = Path("verification/delete-me.txt")

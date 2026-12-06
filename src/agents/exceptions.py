@@ -406,6 +406,10 @@ class UserError(AgentsException):
         super().__init__(message)
 
 
+class _HandoffGuardrailConfigError(UserError):
+    """The caller must correct the config before retrying the same checkpoint."""
+
+
 class MCPToolCancellationError(AgentsException):
     """Exception raised when an MCP tool call is internally cancelled."""
 

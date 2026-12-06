@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 import pytest
+from openai.types.responses import ResponseCustomToolCall
 
 from agents import (
     Agent,
@@ -12,13 +13,18 @@ from agents import (
     RunConfig,
     RunContextWrapper,
     RunHooks,
+    Runner,
+    RunState,
     set_tracing_disabled,
     trace,
 )
 from agents.editor import ApplyPatchOperation, ApplyPatchResult
+from agents.exceptions import ModelBehaviorError
 from agents.items import ToolApprovalItem, ToolCallOutputItem
 from agents.run_internal.run_loop import ApplyPatchAction, ToolRunApplyPatchCall
+from agents.testing import ScriptedModel
 
+from .test_responses import get_text_message
 from .testing_processor import SPAN_PROCESSOR_TESTING
 from .utils.hitl import (
     HITL_REJECTION_MSG,
@@ -112,6 +118,7 @@ async def test_apply_patch_tool_success() -> None:
     assert raw_item["type"] == "apply_patch_call_output"
     assert raw_item["status"] == "completed"
     assert raw_item["call_id"] == "call_apply"
+    assert editor.operations[0].call_id == "call_apply"
     assert editor.operations[0].type == "update_file"
     assert editor.operations[0].ctx_wrapper is context_wrapper
     assert isinstance(raw_item["output"], str)
@@ -121,6 +128,74 @@ async def test_apply_patch_tool_success() -> None:
     payload_dict = cast(dict[str, Any], input_payload)
     assert payload_dict["type"] == "apply_patch_call_output"
     assert payload_dict["status"] == "completed"
+
+
+def test_apply_patch_operation_preserves_positional_arguments() -> None:
+    ctx = make_context_wrapper()
+    operation = ApplyPatchOperation("update_file", "old.txt", "-old\n+new\n", ctx, "new.txt")
+
+    assert operation.ctx_wrapper is ctx
+    assert operation.move_to == "new.txt"
+    assert operation.call_id is None
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_call_id_survives_approval_resume() -> None:
+    approvals: list[tuple[str | None, str]] = []
+
+    def needs_approval(
+        ctx: RunContextWrapper[Any], operation: ApplyPatchOperation, call_id: str
+    ) -> bool:
+        approvals.append((operation.call_id, call_id))
+        return True
+
+    editor = RecordingEditor()
+    tool = ApplyPatchTool(editor=editor, needs_approval=needs_approval)
+    call = ResponseCustomToolCall(
+        type="custom_tool_call",
+        name="apply_patch",
+        call_id="outer",
+        input=json.dumps(
+            {
+                "call_id": "input",
+                "operations": [
+                    {"type": "create_file", "path": "a.txt", "diff": "+a\n", "call_id": "nested"},
+                    {"type": "delete_file", "path": "b.txt"},
+                ],
+            }
+        ),
+    )
+    model = ScriptedModel(steps=[[call], [get_text_message("done")]])
+    agent = Agent(name="patcher", model=model, tools=[tool])
+
+    result = await Runner.run(agent, "edit the files")
+    assert not editor.operations
+    state = await RunState.from_json(agent, result.to_state().to_json())
+    state.approve(state.get_interruptions()[0])
+    resumed = await Runner.run(agent, state)
+
+    assert resumed.final_output == "done"
+    assert approvals == [("outer", "outer")]
+    assert [(op.path, op.call_id) for op in editor.operations] == [
+        ("a.txt", "outer"),
+        ("b.txt", "outer"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_missing_call_id_does_not_reach_editor() -> None:
+    editor = RecordingEditor()
+    agent, ctx, call = build_apply_patch_call(
+        ApplyPatchTool(editor=editor),
+        "",
+        {"type": "delete_file", "path": "a.txt", "call_id": "nested"},
+    )
+
+    with pytest.raises(ModelBehaviorError, match="Apply patch call is missing call_id"):
+        await ApplyPatchAction.execute(
+            agent=agent, call=call, hooks=RunHooks[Any](), context_wrapper=ctx, config=RunConfig()
+        )
+    assert not editor.operations
 
 
 @pytest.mark.asyncio

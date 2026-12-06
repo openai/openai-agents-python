@@ -94,7 +94,7 @@ step. Do not call tools.
 
 benefits_agent = Agent[HealthcareSupportContext](
     name="HealthcareBenefitsAgent",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     instructions=BENEFITS_PROMPT,
     model_settings=ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low"),
     tools=[
@@ -113,7 +113,7 @@ def build_policy_sandbox_agent(
 ) -> SandboxAgent[HealthcareSupportContext]:
     return SandboxAgent[HealthcareSupportContext](
         name="HealthcarePolicySandboxAgent",
-        model="gpt-5.6-sol",
+        model="gpt-6.2-sol",
         instructions=(
             POLICY_SANDBOX_PROMPT + "\n\n"
             "First call `load_skill` for `prior-auth-packet-builder`, then read its `SKILL.md`. "
@@ -146,7 +146,7 @@ def build_policy_sandbox_agent(
 def build_orchestrator(*, sandbox_policy_tool: Tool) -> Agent[HealthcareSupportContext]:
     return Agent[HealthcareSupportContext](
         name="HealthcareSupportOrchestrator",
-        model="gpt-5.6-sol",
+        model="gpt-6.2-sol",
         instructions=ORCHESTRATOR_PROMPT,
         model_settings=ModelSettings(
             reasoning=Reasoning(effort="low"),
@@ -166,7 +166,7 @@ def build_orchestrator(*, sandbox_policy_tool: Tool) -> Agent[HealthcareSupportC
 
 memory_recap_agent = Agent[HealthcareSupportContext](
     name="HealthcareSupportMemoryAgent",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     instructions=MEMORY_PROMPT,
     model_settings=ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low"),
     output_type=AgentOutputSchema(MemoryRecap, strict_json_schema=False),

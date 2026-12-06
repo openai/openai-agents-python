@@ -31,7 +31,7 @@ from agents.decorators import tool
 from agents.extensions.memory.encrypt_session import EncryptedSession
 from agents.memory import OpenAIResponsesCompactionSession
 from agents.memory.openai_responses_compaction_session import OpenAIResponsesCompactionMode
-from agents.testing import ModelStep, ScriptedModel
+from agents.testing import ModelStep, ScriptedModel, assistant_message
 from tests.test_responses import get_function_tool_call, get_text_message
 
 # Mark all tests in this file as asyncio
@@ -106,6 +106,141 @@ async def test_encrypted_session_basic_functionality(
     assert encrypted_items[0].get("content") != "Hello"
 
     underlying_session.close()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [None, 42, [], {}, "non-ASCII \u00e9", "\ud800"],
+    ids=["null", "number", "list", "object", "non-ascii", "surrogate"],
+)
+async def test_encrypted_session_skips_malformed_envelope_payload(
+    payload: Any, encryption_key: str, tmp_path: Path
+) -> None:
+    backend = SQLiteSession("malformed", tmp_path / "history.db")
+    session = EncryptedSession(backend.session_id, backend, encryption_key)
+    saved: TResponseInputItem = {"role": "user", "content": "valid encrypted history"}
+    malformed = cast(
+        TResponseInputItem,
+        {"__enc__": 1, "v": 1, "kid": "hkdf-v1", "payload": payload},
+    )
+    try:
+        await session.add_items([saved])
+        await backend.add_items([malformed])
+        stored = await backend.get_items()
+
+        assert await session.get_items() == [saved]
+        assert await session.get_items(limit=1) == [saved]
+        assert await backend.get_items() == stored
+        if isinstance(payload, str):
+            with pytest.raises(InvalidToken):
+                await session.pop_item()
+            assert await backend.get_items() == stored
+        else:
+            assert await session.pop_item() == saved
+            assert await session.pop_item() is None
+    finally:
+        backend.close()
+
+
+async def _prefix_latest_token(backend: SQLiteSession) -> None:
+    # Simulate a stored token with a byte order mark without changing its signed contents.
+    envelope = cast(dict[str, Any], await backend.pop_item())
+    envelope["payload"] = "\ufeff" + envelope["payload"]
+    await backend.add_items([cast(TResponseInputItem, envelope)])
+
+
+async def test_encrypted_session_preserves_authenticatable_non_ascii_token(tmp_path: Path) -> None:
+    db = tmp_path / "history.db"
+    backend = SQLiteSession("prefixed", db)
+    correct = EncryptedSession(backend.session_id, backend, "correct")
+    wrong = EncryptedSession(backend.session_id, backend, "wrong")
+    first: TResponseInputItem = {"role": "user", "content": "first"}
+    second: TResponseInputItem = {"role": "assistant", "content": "second"}
+    try:
+        await correct.add_items([first, second])
+        await _prefix_latest_token(backend)
+        with closing(sqlite3.connect(db)) as observer:
+            select_rows = "SELECT * FROM agent_messages ORDER BY id"
+            rows = observer.execute(select_rows).fetchall()
+            assert await correct.get_items() == [first, second]
+            assert await correct.get_items(limit=1) == [second]
+            assert await wrong.get_items() == []
+            with pytest.raises(InvalidToken):
+                await wrong.pop_item()
+            assert observer.execute(select_rows).fetchall() == rows
+            assert await correct.pop_item() == second
+            assert await correct.get_items() == [first]
+            assert observer.execute(select_rows).fetchall() == rows[:1]
+    finally:
+        backend.close()
+
+
+async def test_encrypted_compaction_retains_expired_non_ascii_prefix(
+    tmp_path: Path, encryption_key: str, set_fernet_time: Any
+) -> None:
+    backend = SQLiteSession("prefixed", tmp_path / "history.db")
+    compacted = {"type": "compaction", "id": "cmp-1", "encrypted_content": "summary"}
+    client = MagicMock()
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[compacted]))
+    session = EncryptedSession(
+        backend.session_id,
+        OpenAIResponsesCompactionSession(
+            backend.session_id,
+            backend,
+            client=client,
+            compaction_mode="input",
+            should_trigger_compaction=lambda _: True,
+        ),
+        encryption_key,
+        ttl=10,
+    )
+    old: TResponseInputItem = {"role": "user", "content": "earlier history"}
+    try:
+        set_fernet_time(1_000)
+        await session.add_items([old])
+        await _prefix_latest_token(backend)
+        prefix = await backend.get_items()
+        set_fernet_time(1_020)
+        model = ScriptedModel([[get_text_message("answer")]])
+        await _run_encrypted_session(Agent(name="test", model=model), "next", session, False)
+
+        assert (await backend.get_items())[:-1] == prefix
+        assert await session.get_items() == [compacted]
+        recovery = EncryptedSession(backend.session_id, backend, encryption_key, ttl=60)
+        assert await recovery.get_items() == [old, compacted]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("plaintext", [b"not JSON", b"\xff"], ids=["json", "utf8"])
+async def test_encrypted_session_skips_undecodable_record(
+    plaintext: bytes, encryption_key: str, tmp_path: Path
+) -> None:
+    backend = SQLiteSession("undecodable", tmp_path / "history.db")
+    session = EncryptedSession(backend.session_id, backend, encryption_key)
+    saved: TResponseInputItem = {"role": "user", "content": "valid encrypted history"}
+    # Use the session cipher to construct synthetic damaged stored plaintext.
+    damaged = cast(
+        TResponseInputItem,
+        {
+            "__enc__": 1,
+            "v": 1,
+            "kid": "hkdf-v1",
+            "payload": session.cipher.encrypt(plaintext).decode("ascii"),
+        },
+    )
+    try:
+        await session.add_items([saved])
+        await backend.add_items([damaged])
+        stored = await backend.get_items()
+
+        assert await session.get_items() == [saved]
+        assert await session.get_items(limit=1) == [saved]
+        assert await backend.get_items() == stored
+        assert await session.pop_item() == saved
+        assert await session.pop_item() is None
+    finally:
+        backend.close()
 
 
 async def test_encrypted_session_with_runner(
@@ -243,6 +378,30 @@ def _decrypt_stored_items(
     assert all(set(item) == {"__enc__", "v", "kid", "payload"} for item in envelopes)
     assert all(item["__enc__"] == 1 for item in envelopes)
     return [json.loads(session.cipher.decrypt(item["payload"].encode())) for item in envelopes]
+
+
+@pytest.mark.parametrize("max_scan_items", [None, 8])
+async def test_runner_uses_encrypted_history_window(
+    max_scan_items: int | None, encryption_key: str
+) -> None:
+    with closing(SQLiteSession("window", session_settings=SessionSettings(limit=1))) as backend:
+        compact = OpenAIResponsesCompactionSession("window", backend, client=MagicMock())
+        encrypted = EncryptedSession(
+            "window", compact, encryption_key, max_scan_items=max_scan_items
+        )
+        session = OpenAIResponsesCompactionSession(
+            "window", encrypted, client=MagicMock(), should_trigger_compaction=lambda _: False
+        )
+        answer = assistant_message("answer", item_id="msg_boundary").model_dump(exclude_unset=True)
+        await session.add_items([cast(TResponseInputItem, answer)])
+        model = ScriptedModel([[get_text_message("ok")]])
+        await Runner.run(Agent(name="test", model=model), "next", session=session)
+
+        # A budgeted scan explicitly reads the full history here, bypassing the store default.
+        expected = dict(answer)
+        if max_scan_items is None:
+            del expected["id"]
+        assert model.calls[-1].input == [expected, {"role": "user", "content": "next"}]
 
 
 @pytest.mark.parametrize("streamed", [False, True])

@@ -2453,6 +2453,56 @@ async def test_runner_rebuilds_sandbox_resources_for_handoff_target_agent() -> N
 
 @pytest.mark.parametrize("streamed", [False, True], ids=["non_streamed", "streamed"])
 @pytest.mark.asyncio
+async def test_guarded_chain_refuses_rewritten_initial_context(streamed: bool) -> None:
+    checked: list[Any] = []
+
+    async def guard(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
+    ) -> GuardrailFunctionOutput:
+        checked.append(value)
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered="earlier" in str(value))
+
+    worker_model = ScriptedModel([[get_final_output_message("done")]])
+    worker = SandboxAgent(
+        name="worker",
+        model=worker_model,
+        default_manifest=Manifest(),
+        capabilities=[_DropContextTextCapability("earlier")],
+        input_guardrails=[InputGuardrail(guardrail_function=guard)],
+    )
+    source_model = ScriptedModel([[get_handoff_tool_call(worker)]])
+    triage = SandboxAgent(
+        name="triage",
+        model=source_model,
+        default_manifest=Manifest(),
+        capabilities=[],
+        handoffs=[worker],
+    )
+    config = RunConfig(
+        sandbox=SandboxRunConfig(client=_ManifestSessionClient()),
+        run_handoff_input_guardrails=True,
+        tracing_disabled=True,
+    )
+    items: list[TResponseInputItem] = [
+        {"role": "user", "content": "earlier"},
+        {"role": "user", "content": "route"},
+    ]
+    with pytest.raises(UserError, match="full input history"):
+        if streamed:
+            result = Runner.run_streamed(
+                triage, items, run_config=config, auto_previous_response_id=True
+            )
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(triage, items, run_config=config, auto_previous_response_id=True)
+    assert "earlier" in str(source_model.calls[0].input)
+    assert not checked
+    assert not worker_model.calls
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["non_streamed", "streamed"])
+@pytest.mark.asyncio
 async def test_context_rewrite_releases_removed_nested_history_ownership(streamed: bool) -> None:
     triage_model = ScriptedModel()
     worker_model = ScriptedModel(steps=[[get_final_output_message("done")]])
@@ -3226,6 +3276,116 @@ async def test_runner_rejects_unix_local_manifest_user_and_group_provisioning() 
             await session.start()
     finally:
         shutil.rmtree(workspace_root)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,protected",
+    [
+        pytest.param("capability", True, id="protected-capability"),
+        pytest.param("override", True, id="capability-overrides-static"),
+        pytest.param("capability", False, id="unprotected-capability"),
+        pytest.param("static", True, id="protected-static"),
+    ],
+)
+async def test_sandbox_nested_handoff_guardrail_resume(source: str, protected: bool) -> None:
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def read_ticket() -> str:
+        calls.append("read")
+        return "ticket"
+
+    @function_tool(needs_approval=True)
+    def log_request() -> str:
+        calls.append("log")
+        return "logged"
+
+    inner = Agent(
+        name="Inner",
+        tools=[read_ticket],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("read_ticket", "{}", call_id="read")],
+                [get_final_output_message("inner done")],
+            ]
+        ),
+    )
+    nested = inner.as_tool(
+        "delegate",
+        "Delegate a ticket.",
+        run_config=RunConfig(run_handoff_input_guardrails=protected, tracing_disabled=True),
+    )
+    outer = SandboxAgent(
+        name="Outer",
+        default_manifest=Manifest(),
+        tools=[log_request] if source == "capability" else [log_request, nested],
+        capabilities=[_RecordingCapability(provided_tools=[nested])]
+        if source == "capability"
+        else [],
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call("log_request", "{}", call_id="log"),
+                    get_function_tool_call("delegate", '{"input":"go"}', call_id="delegate"),
+                ],
+                [get_final_output_message("outer done")],
+            ]
+        ),
+    )
+    config = _sandbox_run_config(_FakeClient(_FakeSession(Manifest())))
+    paused = await Runner.run(outer, "go", run_config=config)
+    state = paused.to_state()
+    for approval in state.get_interruptions():
+        state.approve(approval)
+    if source == "override":
+
+        def build_input(_options: Any) -> str:
+            calls.append("build")
+            return "go"
+
+        weaker = inner.as_tool(
+            "delegate", "Delegate a ticket.", run_config=RunConfig(), input_builder=build_input
+        )
+        outer.capabilities = [_RecordingCapability(provided_tools=[weaker])]
+        with pytest.raises(UserError, match="run_handoff_input_guardrails"):
+            await Runner.run(outer, state, run_config=config)
+        assert calls == []
+        outer.capabilities = []
+
+    result = await Runner.run(outer, state, run_config=config)
+    assert result.final_output == "outer done"
+    assert sorted(calls) == ["log", "read"]
+
+
+@pytest.mark.asyncio
+async def test_sandbox_top_level_guarded_resume_allows_capability_tools() -> None:
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def read_ticket() -> str:
+        calls.append("read")
+        return "ticket"
+
+    agent = SandboxAgent(
+        name="Outer",
+        default_manifest=Manifest(),
+        capabilities=[_RecordingCapability(provided_tools=[read_ticket])],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("read_ticket", "{}", call_id="read")],
+                [get_final_output_message("done")],
+            ]
+        ),
+    )
+    config = _sandbox_run_config(_FakeClient(_FakeSession(Manifest())))
+    config.run_handoff_input_guardrails = True
+    paused = await Runner.run(agent, "go", run_config=config)
+    state = paused.to_state()
+    state.approve(state.get_interruptions()[0])
+    resumed = await Runner.run(agent, state, run_config=config)
+    assert resumed.final_output == "done"
+    assert calls == ["read"]
 
 
 @pytest.mark.asyncio

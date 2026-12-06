@@ -717,10 +717,10 @@ async def stream_response_with_retry(
     timeout: float | None = None,
     failed_retry_attempts_out: list[int] | None = None,
     replay_unsafe_request: bool = False,
+    reported_usage: dict[int, Usage] | None = None,
 ) -> AsyncGenerator[TResponseStreamEvent, None]:
     request_attempt = 1
     policy_attempt = 1
-    failed_policy_attempts = 0
     compatibility_retries_taken = 0
     disable_websocket_pre_event_retry = replay_unsafe_request or (
         _should_disable_websocket_pre_event_retry(retry_settings)
@@ -731,6 +731,9 @@ async def stream_response_with_retry(
     )
 
     while True:
+        # An attempt can raise before yielding its first event.
+        if failed_retry_attempts_out is not None:
+            failed_retry_attempts_out[:] = [request_attempt - 1]
         emitted_retry_unsafe_event = False
         event: TResponseStreamEvent | None = None
         stream: AsyncIterator[TResponseStreamEvent] | None = None
@@ -831,10 +834,6 @@ async def stream_response_with_retry(
                         return
                     if _stream_event_blocks_retry(event):
                         emitted_retry_unsafe_event = True
-                    if failed_retry_attempts_out is not None:
-                        failed_retry_attempts_out[:] = [
-                            failed_policy_attempts + compatibility_retries_taken
-                        ]
                     yield event
             finally:
                 if stream_owner is not None and not stream_owner.done():
@@ -843,6 +842,19 @@ async def stream_response_with_retry(
         except _StreamAttemptSkipped as skipped:
             raise skipped.reason from None
         except BaseException as error:
+            if (
+                reported_usage is not None
+                and isinstance(error, ModelBehaviorError)
+                and error._terminal_usage is not None
+            ):
+                # Keep a detached report only if it can be added without masking the error.
+                snapshot = Usage()
+                try:
+                    snapshot.add(error._terminal_usage)
+                except (AttributeError, TypeError, ValueError):
+                    pass
+                else:
+                    reported_usage[request_attempt] = snapshot
             if isinstance(error, ModelTimeoutError):
                 # The timed owner has already been cancelled and drained. Do not retain its
                 # task, result queues, or previous event in the public timeout traceback frame.
@@ -918,4 +930,3 @@ async def stream_response_with_retry(
             await _sleep_for_retry(decision.delay or 0.0)
             request_attempt += 1
             policy_attempt += 1
-            failed_policy_attempts += 1

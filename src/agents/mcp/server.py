@@ -39,7 +39,6 @@ from ..exceptions import UserError
 from ..logger import (
     log_tool_action_debug,
     log_tool_action_error,
-    log_tool_action_warning,
     logger,
 )
 from ..run_context import RunContextWrapper
@@ -274,17 +273,16 @@ def _credential_safe_exception_leaf(error: BaseException) -> BaseException:
 
 
 def _log_transport_warning(message: str, http_error: Exception) -> None:
-    """Log a transport failure without attaching credential-bearing request URLs."""
-    if _debug.DONT_LOG_TOOL_DATA:
-        log_tool_action_warning(logger, message, http_error)
-        return
-
-    safe_error = _safe_transport_cause(http_error)
-    if safe_error is None:
-        logger.warning("%s", message, stacklevel=3)
-        return
-
-    log_tool_action_warning(logger, message, safe_error)
+    """Transport warnings have been retaining only fixed failure diagnostics."""
+    if is_http_status_error(http_error):
+        diagnostic = f"HTTP error {http_status_code(http_error)}"
+    elif is_http_connect_error(http_error):
+        diagnostic = "Connection lost. The server may have disconnected."
+    elif is_http_timeout_error(http_error):
+        diagnostic = "Connection timeout."
+    else:
+        diagnostic = "Request failed."
+    logger.warning("%s: %s", message, diagnostic, stacklevel=3)
 
 
 def _get_cleanup_transport_error_message(http_error: Exception) -> str:
@@ -358,7 +356,14 @@ def _validated_v2_http_client_factory(factory: Callable[..., Any]) -> Callable[.
 def _jsonrpc_message_payload(request: Any) -> dict[str, Any] | None:
     """Return the JSON-RPC message this request carries, or `None` for any other request."""
     try:
-        payload = json.loads(request.content)
+        try:
+            content = request.content
+        except MCP_HTTPX.RequestNotRead:
+            # Redirects can reuse a buffered ByteStream. Subclasses may consume data on read.
+            if type(request.stream) is not MCP_HTTPX.ByteStream:
+                return None
+            content = request.read()
+        payload = json.loads(content)
     except (TypeError, ValueError, UnicodeDecodeError):
         return None
     if not isinstance(payload, dict) or "jsonrpc" not in payload:
@@ -2067,6 +2072,23 @@ class MCPServerStdio(_MCPServerWithClientSession):
         )
 
         self._name = name or f"stdio: {self.params.command}"
+
+    async def _run_with_retries(self, func: Callable[[], Awaitable[T]]) -> T:
+        try:
+            return await super()._run_with_retries(func)
+        except (anyio.ClosedResourceError, anyio.BrokenResourceError) as error:
+            if sys.version_info >= (3, 11):
+                try:
+                    note = (
+                        "The connection to the MCP stdio server is closed or broken. "
+                        "The server process may have exited."
+                    )
+                    if note not in getattr(error, "__notes__", []):
+                        error.add_note(note)
+                except Exception:
+                    # Notes are best-effort diagnostics; preserve the original failure.
+                    pass
+            raise
 
     def create_streams(
         self,

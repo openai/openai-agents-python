@@ -49,6 +49,7 @@ from agents import (
     OpenAIProvider,
     ReasoningItem,
     RunConfig,
+    RunErrorHandlerInput,
     Runner,
     RunState,
     TResponseInputItem,
@@ -59,7 +60,7 @@ from agents import (
     trace,
 )
 from agents.decorators import tool
-from agents.exceptions import ModelBehaviorError, UserError
+from agents.exceptions import ModelBehaviorError, ModelRefusalError, UserError
 from agents.models._retry_runtime import provider_managed_retries_disabled
 from agents.models.chatcmpl_helpers import HEADERS_OVERRIDE, ChatCmplHelpers
 from agents.models.fake_id import FAKE_RESPONSES_ID
@@ -656,6 +657,153 @@ async def test_get_response_surfaces_empty_content_filter_as_refusal(monkeypatch
     )
 
 
+def _return_refusal(data: RunErrorHandlerInput[Any]) -> str:
+    assert isinstance(data.error, ModelRefusalError)
+    return data.error.refusal
+
+
+def _filtered_completion_client(
+    finish_reason: str, output: dict[str, Any] | None = None
+) -> AsyncOpenAI:
+    # Use the wire format because validated choices require a message/delta and a standard reason.
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        usage = {"prompt_tokens": 14, "completion_tokens": 0, "total_tokens": 14}
+        choice: dict[str, Any] = {"index": 0, "finish_reason": finish_reason}
+        if not json.loads(request.content).get("stream"):
+            if output is not None:
+                choice["message"] = {"role": "assistant", **output}
+            return httpx2.Response(200, json={"choices": [choice], "usage": usage})
+
+        chunks: list[dict[str, Any]] = []
+        if output is not None:
+            chunks.append({"choices": [{"index": 0, "delta": output}]})
+        chunks.extend([{"choices": [choice]}, {"choices": [], "usage": usage}])
+        data = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=data + "data: [DONE]\n\n"
+        )
+
+    return AsyncOpenAI(
+        api_key="test-placeholder",
+        base_url="https://example.invalid/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["nonstream", "stream", "buffered"])
+@pytest.mark.parametrize(
+    ("enabled", "finish_reason", "expected"),
+    [
+        (False, "content_filter: OTHER", ""),
+        (True, "content_filter", "Response withheld by the provider's content filter."),
+        (
+            True,
+            "content_filter: OTHER",
+            "Response withheld by the provider's content filter (OTHER).",
+        ),
+        (
+            True,
+            "content_filter: private\ntext",
+            "Response withheld by the provider's content filter.",
+        ),
+        (True, "content_filtered", ""),
+    ],
+)
+async def test_content_filter_without_message_or_delta(
+    mode: str, enabled: bool, finish_reason: str, expected: str
+) -> None:
+    async with _filtered_completion_client(finish_reason) as client:
+        model = OpenAIChatCompletionsModel(
+            "fake",
+            client,
+            buffer_streamed_tool_calls=mode == "buffered",
+            **({"recognize_extended_content_filter": True} if enabled else {}),
+        )
+        agent = Agent(name="test", model=model)
+
+        if mode == "nonstream":
+            result = await Runner.run(
+                agent, "hi", error_handlers={"model_refusal": _return_refusal}
+            )
+        else:
+            result = Runner.run_streamed(
+                agent, "hi", error_handlers={"model_refusal": _return_refusal}
+            )
+            deltas = [
+                event.data.delta
+                async for event in result.stream_events()
+                if event.type == "raw_response_event"
+                and event.data.type == "response.refusal.delta"
+            ]
+            assert deltas == ([expected] if expected else [])
+
+        assert result.final_output == expected
+        assert result.context_wrapper.usage.requests == 1
+        assert result.context_wrapper.usage.input_tokens == 14
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_extended_content_filter_raises_for_empty_message() -> None:
+    async with _filtered_completion_client("content_filter:SAFETY", {"content": ""}) as client:
+        model = OpenAIChatCompletionsModel("fake", client, recognize_extended_content_filter=True)
+        with pytest.raises(ModelRefusalError) as exc:
+            await Runner.run(Agent(name="test", model=model), "hi")
+        assert exc.value.refusal == "Response withheld by the provider's content filter (SAFETY)."
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ({"content": "partial"}, "partial"),
+        ({"refusal": "original refusal"}, "original refusal"),
+        (
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "answer", "arguments": "{}"},
+                    }
+                ]
+            },
+            "tool output",
+        ),
+    ],
+)
+async def test_extended_content_filter_preserves_output(
+    stream: bool, output: dict[str, Any], expected: str
+) -> None:
+    @tool
+    def answer() -> str:
+        return "tool output"
+
+    async with _filtered_completion_client("content_filter: OTHER", output) as client:
+        model = OpenAIChatCompletionsModel(
+            "fake", client, recognize_extended_content_filter=True, buffer_streamed_tool_calls=True
+        )
+        agent = Agent(
+            name="test", model=model, tools=[answer], tool_use_behavior="stop_on_first_tool"
+        )
+        if stream:
+            result = Runner.run_streamed(
+                agent, "hi", error_handlers={"model_refusal": _return_refusal}
+            )
+            async for _ in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(
+                agent, "hi", error_handlers={"model_refusal": _return_refusal}
+            )
+        assert result.final_output == expected
+
+
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 async def test_get_response_traces_synthesized_content_filter_refusal(monkeypatch) -> None:
@@ -802,8 +950,7 @@ async def test_get_response_traces_error_on_truncated_empty_turn(monkeypatch) ->
     exported_span = generation.export()
     assert exported_span is not None
     assert exported_span["error"] is not None
-    # The request (and any reported tokens) must be preserved on the span even though
-    # the call raised, so the run's usage accounting does not lose the request.
+    # The request and any reported tokens must be preserved on the span even though the call raised.
     assert generation.span_data.usage is not None
     assert generation.span_data.usage["requests"] == 1
 
@@ -1652,6 +1799,149 @@ async def test_chat_completions_requests_normalize_dictionary_agent_settings(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "model", "settings", "expected_tokens"),
+    [
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256),
+            {"max_completion_tokens": 256},
+            id="official",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=0),
+            {"max_completion_tokens": 0},
+            id="zero-cap",
+        ),
+        pytest.param(
+            "https://provider.example/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256),
+            {"max_tokens": 256},
+            id="compatible-provider",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(extra_args={"max_tokens": 100}),
+            {"max_tokens": 100},
+            id="explicit-legacy-only",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256, extra_args={"max_completion_tokens": 512}),
+            {"max_tokens": 256, "max_completion_tokens": 512},
+            id="explicit-pair-keeps-both-values",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256, extra_args={"max_completion_tokens": omit}),
+            {"max_tokens": 256},
+            id="omitted-extra-keeps-cap",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256, extra_args={"max_completion_tokens": None}),
+            {"max_tokens": 256, "max_completion_tokens": None},
+            id="explicit-null-keeps-cap",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256, extra_body={"max_tokens": 100}),
+            {"max_tokens": 100},
+            id="raw-body-overrides-legacy-cap",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "o4-mini",
+            ModelSettings(max_tokens=256, extra_body={"max_completion_tokens": omit}),
+            {"max_tokens": 256},
+            id="raw-body-omission-keeps-cap",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "gpt-4o",
+            ModelSettings(
+                max_tokens=256, extra_args={"prediction": {"type": "content", "content": "ok"}}
+            ),
+            {"max_tokens": 256},
+            id="predicted-outputs",
+        ),
+        pytest.param(
+            "https://api.openai.com/v1",
+            "gpt-4o",
+            ModelSettings(max_tokens=256, extra_body={"prompt_cache_key": "key"}),
+            {"max_tokens": 256},
+            id="raw-body-pass-through",
+        ),
+    ],
+)
+async def test_chat_completions_max_tokens_request_parameter(
+    base_url: str, model: str, settings: ModelSettings, expected_tokens: dict[str, int | None]
+) -> None:
+    requests: list[dict[str, Any]] = []
+
+    # Inspect the final JSON after the OpenAI client merges extra_body and removes omitted keys.
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(200, json=_minimal_chat_completion().model_dump())
+
+    async with AsyncOpenAI(
+        api_key="test-placeholder",
+        base_url=base_url,
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(
+            name="test",
+            model=OpenAIChatCompletionsModel(model=model, openai_client=client),
+            model_settings=settings,
+        )
+        await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+
+    assert len(requests) == 1
+    assert {
+        key: requests[0][key]
+        for key in ("max_tokens", "max_completion_tokens")
+        if key in requests[0]
+    } == expected_tokens
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_official_duplicate_max_tokens_rejected_before_request() -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(200, json=_minimal_chat_completion().model_dump())
+
+    async with AsyncOpenAI(
+        api_key="test-placeholder",
+        base_url="https://api.openai.com/v1",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(
+            name="test",
+            model=OpenAIChatCompletionsModel(model="o4-mini", openai_client=client),
+            model_settings=ModelSettings(max_tokens=256, extra_args={"max_tokens": 128}),
+        )
+        with pytest.raises(TypeError, match="multiple values.*max_tokens"):
+            await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+
+    assert requests == []
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 async def test_custom_base_url_prompt_cache_key_uses_model_settings_only() -> None:
     default_kwargs = await _run_chat_completions_model_with_custom_base_url()
     explicit_kwargs = await _run_chat_completions_model_with_custom_base_url(
@@ -2132,3 +2422,44 @@ async def test_request_is_counted_when_provider_omits_usage(monkeypatch) -> None
     assert resp.usage.input_tokens == 0
     assert resp.usage.output_tokens == 0
     assert resp.usage.total_tokens == 0
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_usage", [True, False], ids=["usage", "no-usage"])
+async def test_runner_counts_usage_for_truncated_empty_turn(with_usage: bool) -> None:
+    """Exercise the Chat Completions wire response that carries usage on an empty turn."""
+    payload = _minimal_chat_completion().model_dump()
+    payload["choices"][0]["finish_reason"] = "length"
+    payload["choices"][0]["message"]["content"] = None
+    if with_usage:
+        payload["usage"] = {
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "total_tokens": 150,
+            "completion_tokens_details": {"reasoning_tokens": 50},
+        }
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(name="test", model=OpenAIChatCompletionsModel("gpt-x", client))
+        with pytest.raises(ModelBehaviorError, match="finish_reason='length'") as exc_info:
+            await Runner.run(agent, "hi")
+
+    assert exc_info.value.run_data is not None
+    usage = exc_info.value.run_data.context_wrapper.usage
+    assert (
+        usage.requests,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+    ) == ((1, 100, 50, 150) if with_usage else (0, 0, 0, 0))
+    assert usage.output_tokens_details.reasoning_tokens == (50 if with_usage else 0)
+    assert [entry.total_tokens for entry in usage.request_usage_entries] == (
+        [150] if with_usage else []
+    )

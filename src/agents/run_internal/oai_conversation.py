@@ -22,6 +22,7 @@ from ..logger import logger
 from ..models.fake_id import FAKE_RESPONSES_ID
 from .items import (
     ReasoningItemIdPolicy,
+    digest_input_item,
     drop_orphan_function_calls,
     fingerprint_input_item,
     normalize_input_items_for_api,
@@ -168,6 +169,9 @@ class OpenAIServerConversationTracker:
         default_factory=dict
     )
     delivered_item_sources: dict[int, _PreparedItemSource] = field(default_factory=dict)
+
+    # Only a fresh, unseeded chain can establish that its original input is still available.
+    handoff_input_digest: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         """Log initial tracker state to make conversation resume behavior debuggable."""
@@ -528,6 +532,8 @@ class OpenAIServerConversationTracker:
         self,
         original_input: str | list[TResponseInputItem],
         generated_items: list[RunItem],
+        *,
+        track_handoff_input: bool = False,
     ) -> list[TResponseInputItem]:
         """Assemble the next model input while skipping duplicates and approvals."""
         self.prepared_item_sources.clear()
@@ -538,8 +544,23 @@ class OpenAIServerConversationTracker:
         prepared_generated_items: list[TResponseInputItem] = []
         generated_item_sources: dict[int, _PreparedSourceIdentity] = {}
 
+        if self.handoff_input_digest is not None and self.handoff_input_digest != digest_input_item(
+            ItemHelpers.input_to_new_input_list(original_input)
+        ):
+            # A later context rewrite cannot remove the original input from the server chain.
+            self.handoff_input_digest = None
+
         if not self.sent_initial_input:
             initial_items = ItemHelpers.input_to_new_input_list(original_input)
+            # Hydrated trackers have already sent their initial input. A saved response ID
+            # alone cannot establish whether the first request inherited earlier history.
+            if (
+                track_handoff_input
+                and self.auto_previous_response_id
+                and self.conversation_id is None
+                and self.previous_response_id is None
+            ):
+                self.handoff_input_digest = digest_input_item(initial_items)
             prepared_initial_items = normalize_input_items_for_api(initial_items)
             for prepared_item, source_item in zip(
                 prepared_initial_items, initial_items, strict=False

@@ -9,8 +9,11 @@ from openai.types.responses.response_usage import InputTokensDetails
 
 from agents import Agent, RunConfig, Runner, RunState, custom_span, function_tool, trace
 from agents.exceptions import UserError
+from agents.lifecycle import AgentHooks
+from agents.result import RunResult, RunResultStreaming
+from agents.run_context import RunContextWrapper
 from agents.sandbox.runtime import SandboxRuntime
-from agents.testing import ScriptedModel
+from agents.testing import ModelCall, ModelStep, ScriptedModel
 from agents.tracing import get_current_span
 from agents.usage import Usage
 
@@ -253,6 +256,193 @@ async def test_task_and_turn_spans_export_aggregate_usage():
         turn_spans[0]["id"],
         turn_spans[1]["id"],
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run_streamed"])
+@pytest.mark.parametrize("nested_streamed", [False, True], ids=["nested_run", "nested_streamed"])
+@pytest.mark.parametrize("parallel", [False, True], ids=["sequential", "parallel"])
+async def test_agent_tool_task_and_turn_usage(
+    streamed: bool, nested_streamed: bool, parallel: bool
+) -> None:
+    first_started = asyncio.Event()
+    second_finished = asyncio.Event()
+
+    def usage(tokens: int) -> Usage:
+        return Usage(requests=1, input_tokens=tokens, output_tokens=1, total_tokens=tokens + 1)
+
+    async def first_response(_: ModelCall) -> ModelStep:
+        first_started.set()
+        if parallel:
+            # Keep the first turn open until the second nested run has finished.
+            await asyncio.wait_for(second_finished.wait(), timeout=5)
+        return ModelStep(output=[get_text_message("first")], usage=usage(10))
+
+    async def second_response(_: ModelCall) -> ModelStep:
+        await asyncio.wait_for(first_started.wait(), timeout=5)
+        return ModelStep(output=[get_text_message("second")], usage=usage(200))
+
+    async def second_output(result: RunResult | RunResultStreaming) -> str:
+        second_finished.set()
+        return str(result.final_output)
+
+    first = Agent(name="first", model=ScriptedModel([ModelStep.respond(first_response)]))
+    second = Agent(name="second", model=ScriptedModel([ModelStep.respond(second_response)]))
+    calls = [
+        get_function_tool_call(name, '{"input":"go"}', call_id=f"call-{name}")
+        for name in ("first", "second")
+    ]
+    tool_turns = [calls] if parallel else [[call] for call in calls]
+    on_stream = (lambda _: None) if nested_streamed else None
+    root = Agent(
+        name="root",
+        model=ScriptedModel([*tool_turns, [get_text_message("done")]], default_usage=usage(3)),
+        tools=[
+            first.as_tool("first", "first", on_stream=on_stream, failure_error_function=None),
+            second.as_tool(
+                "second",
+                "second",
+                on_stream=on_stream,
+                custom_output_extractor=second_output,
+                failure_error_function=None,
+            ),
+        ],
+    )
+
+    result = await _run_traced_agent(root, streamed)
+
+    assert result.final_output == "done"
+    total = result.context_wrapper.usage
+    assert (total.requests, total.input_tokens) == ((4, 216) if parallel else (5, 219))
+    assert [entry.input_tokens for entry in total.request_usage_entries] == (
+        [3, 200, 10, 3] if parallel else [3, 10, 3, 200, 3]
+    )
+
+    tasks, turns = _task_and_turn_usage()
+    assert tasks == {
+        "first": (1, 10),
+        "second": (1, 200),
+        "root": (total.requests, total.input_tokens),
+    }
+    root_turns = [213, 3] if parallel else [13, 203, 3]
+    assert turns == {
+        ("first", 1): 10,
+        ("second", 1): 200,
+        **{("root", i): tokens for i, tokens in enumerate(root_turns, start=1)},
+    }
+
+
+async def _run_traced_agent(agent: Agent[None], streamed: bool) -> RunResult | RunResultStreaming:
+    if not streamed:
+        return await Runner.run(agent, "go")
+    result = Runner.run_streamed(agent, "go")
+    async for _ in result.stream_events():
+        pass
+    return result
+
+
+def _task_and_turn_usage() -> tuple[dict[str, tuple[int, int]], dict[tuple[str, int], int]]:
+    spans = fetch_ordered_spans()
+    agents = {s.parent_id: s.span_data.name for s in spans if s.span_data.type == "agent"}
+    tasks = {}
+    turns = {}
+    for span in spans:
+        if span.span_data.type not in ("task", "turn"):
+            continue
+        exported = span.export()
+        assert exported
+        data = exported["span_data"]["data"]
+        tokens = data["usage"]["input_tokens"]
+        if span.span_data.type == "task":
+            tasks[agents[span.span_id]] = (data["usage"]["requests"], tokens)
+        else:
+            turns[data["agent_name"], data["turn"]] = tokens
+
+    return tasks, turns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run_streamed"])
+async def test_task_and_turn_usage_includes_hook_updates(streamed: bool) -> None:
+    class Hooks(AgentHooks[None]):
+        async def on_llm_start(
+            self, context: RunContextWrapper[None], agent: Agent[None], *args: object
+        ) -> None:
+            if agent.name == "root":
+                if context.usage.requests == 0:
+                    context.usage = Usage()
+                context.usage.requests += 1
+                context.usage.input_tokens += 5
+                context.usage.total_tokens += 5
+                # Providers and hooks can leave either detail object absent.
+                context.usage.input_tokens_details = None  # type: ignore[assignment]
+                context.usage.output_tokens_details = None  # type: ignore[assignment]
+            else:
+                # The executor adds usage outside the run's context before the child model runs.
+                await asyncio.get_running_loop().run_in_executor(
+                    None, context.usage.add, Usage(requests=1, input_tokens=23, total_tokens=23)
+                )
+
+    child = Agent(
+        name="child",
+        hooks=Hooks(),
+        model=ScriptedModel(
+            [[get_text_message("child")]],
+            default_usage=Usage(requests=1, input_tokens=11, total_tokens=11),
+        ),
+    )
+    root = Agent(
+        name="root",
+        hooks=Hooks(),
+        model=ScriptedModel(
+            [[get_function_tool_call("child", '{"input":"go"}')], [get_text_message("done")]],
+            default_usage=Usage(requests=1, input_tokens=3, total_tokens=3),
+        ),
+        tools=[child.as_tool("child", "child", failure_error_function=None)],
+    )
+    result = await _run_traced_agent(root, streamed)
+    total = result.context_wrapper.usage
+    assert (total.requests, total.input_tokens, total.total_tokens) == (6, 50, 50)
+    assert [entry.input_tokens for entry in total.request_usage_entries] == [3, 23, 11, 3]
+    tasks, turns = _task_and_turn_usage()
+    assert tasks == {"root": (6, 50), "child": (2, 34)}
+    assert turns == {("root", 1): 42, ("child", 1): 34, ("root", 2): 8}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run_streamed"])
+async def test_child_span_counts_temporary_usage_only_when_merged(streamed: bool) -> None:
+    class Meter(AgentHooks[None]):
+        async def on_llm_start(self, context: RunContextWrapper[None], *args: object) -> None:
+            self.shared = context.usage
+            context.usage = Usage()
+
+        async def on_llm_end(self, context: RunContextWrapper[None], *args: object) -> None:
+            measured = context.usage
+            context.usage = self.shared
+            context.usage.add(measured)
+
+    child = Agent(
+        name="child",
+        hooks=Meter(),
+        model=ScriptedModel(
+            [[get_text_message("child")]],
+            default_usage=Usage(requests=1, input_tokens=11, total_tokens=11),
+        ),
+    )
+    root = Agent(
+        name="root",
+        model=ScriptedModel(
+            [[get_function_tool_call("child", '{"input":"go"}')], [get_text_message("done")]],
+            default_usage=Usage(requests=1, input_tokens=2, total_tokens=2),
+        ),
+        tools=[child.as_tool("child", "child", on_stream=(lambda _: None) if streamed else None)],
+    )
+    result = await _run_traced_agent(root, streamed)
+    assert result.context_wrapper.usage.input_tokens == 15
+    tasks, turns = _task_and_turn_usage()
+    assert tasks == {"root": (3, 15), "child": (1, 11)}
+    assert turns == {("root", 1): 13, ("child", 1): 11, ("root", 2): 2}
 
 
 @pytest.mark.asyncio

@@ -521,6 +521,35 @@ class RunConfig:
     output and guardrail ``output_info`` are never passed to the formatter.
     """
 
+    run_handoff_input_guardrails: bool = False
+    """Run the destination agent's input guardrails before its first model call after each handoff.
+
+    These checks block even when a guardrail normally runs in parallel. With local history,
+    they see the destination's input after handoff and model input filters. With a fresh
+    ``auto_previous_response_id=True`` chain, they also see earlier items from this run,
+    including tool results already sent to the server. Run-level input guardrails do not
+    run again. Source tools, handoff callbacks, and destination setup may already have run.
+
+    A guarded handoff raises ``UserError`` before the destination's first model call if it
+    uses ``conversation_id``, starts with a ``previous_response_id``, or resumes server-managed
+    history. A checkpoint cannot establish where a response chain began. Use local history
+    for guarded handoffs across pauses. The runner also refuses server item references,
+    request overrides of history or input, and server chains where a context rewrite changed
+    the initial input or deduplication discarded a different version of an item.
+    It does not fetch server history. The check covers SDK
+    input items, not additional context a custom model may supply.
+
+    Pass the same configuration from the start and on every resume. RunState records only
+    that this option is required. If you resume without enabling it, the runner raises
+    ``UserError`` before continuing. Retry the same state with the option enabled.
+    For a nested agent tool, the parent may run setup to resolve the active tool before
+    checking its configuration and dispatching the approved batch.
+    Combining this option with server-managed history and ``call_model_input_filter``
+    raises ``UserError`` before execution. Treat lifecycle hooks as observers. A checkpoint
+    taken during a guarded transfer, before the first destination response succeeds, cannot
+    be resumed.
+    """
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -552,9 +581,12 @@ class RunConfig:
             output_guardrail_blocked_message: (
                 str | OutputGuardrailBlockedMessageFormatter | None
             ) = None,
+            run_handoff_input_guardrails: bool = False,
         ) -> None: ...
 
     def __post_init__(self) -> None:
+        if not isinstance(self.run_handoff_input_guardrails, bool):
+            raise ValueError("run_handoff_input_guardrails must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):
             raise ValueError("tool_name_collision_policy must be either 'warn' or 'error'")
         blocked_message = self.output_guardrail_blocked_message

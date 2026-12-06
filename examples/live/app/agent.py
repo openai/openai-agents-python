@@ -27,7 +27,7 @@ async def lookup_order(order_id: str) -> str:
     return json.dumps({"order_id": order_id, "status": orders.get(order_id, "Order not found.")})
 
 
-def create_order_agent(model: str = "gpt-5.6-luna") -> Agent:
+def create_order_agent(model: str = "gpt-6.2-sol") -> Agent:
     return Agent(
         name="Order specialist",
         model=model,

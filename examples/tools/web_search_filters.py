@@ -84,7 +84,7 @@ def _normalized_source_urls(urls: list[str]) -> list[str]:
 async def main():
     agent = Agent(
         name="WebOAI website searcher",
-        model="gpt-5.6",
+        model="gpt-6.2-sol",
         instructions=(
             "You are a helpful agent that searches OpenAI developer documentation. Answer only "
             "from the allowed official documentation sources and include inline citations. Cite "

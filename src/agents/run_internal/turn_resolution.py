@@ -558,6 +558,7 @@ async def execute_handoffs(
     tool_input_guardrail_results: list[ToolInputGuardrailResult] | None = None,
     tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None = None,
     handoff_output_committer: Callable[[HandoffOutputItem, Agent[Any]], None] | None = None,
+    run_state: RunState[Any] | None = None,
 ) -> SingleStepResult:
     """Execute a handoff and prepare the next turn for the new agent."""
 
@@ -654,6 +655,13 @@ async def execute_handoffs(
             target_agent=new_agent,
         )
         new_step_items.append(handoff_output)
+        if (
+            run_state is not None
+            and run_config.run_handoff_input_guardrails
+            and new_agent.input_guardrails
+        ):
+            # Resume can publish the destination before transfer hooks and filters finish.
+            run_state._handoff_guardrails_pending = True
         if handoff_output_committer is not None:
             _register_tool_call_items(context_wrapper, [handoff_output])
             handoff_output_committer(handoff_output, new_agent)
@@ -1178,6 +1186,7 @@ async def execute_tools_and_side_effects(
                 new_step_items=new_step_items,
                 new_response=new_response,
                 run_handoffs=run_handoffs,
+                run_state=run_state,
                 hooks=hooks,
                 context_wrapper=context_wrapper,
                 run_config=run_config,
@@ -2435,6 +2444,9 @@ async def resolve_interrupted_turn(
 
     def _pending_nested_result(run: ToolRunFunction) -> Any | None:
         result = _cached_nested_result(run)
+        live_state = get_agent_tool_resume_state(result)
+        if isinstance(live_state, RunState) and live_state._has_handoff_guardrail_requirement():
+            return result
         return result if result and getattr(result, "interruptions", None) else None
 
     def _reject_nested_replacement(run: ToolRunFunction) -> None:
@@ -2467,6 +2479,16 @@ async def resolve_interrupted_turn(
                 _reject_nested_replacement(stale_run)
             if cached_result is not None and pending_result is None:
                 pending_nested_drops.append(stale_run.tool_call)
+        if pending_result is not None:
+            # Use the actual enabled wrapper after discovery, before dispatching this batch.
+            # The parent may have needed to set up a sandbox to supply that wrapper.
+            child = pending_result.to_state()
+            if isinstance(child, RunState) and child._requires_handoff_input_guardrails:
+                resolve = current_run.function_tool._resolve_agent_tool_run_config
+                child_config = resolve(run_config) if resolve is not None else run_config
+                child._validate_handoff_guardrails(
+                    child_config is not None and child_config.run_handoff_input_guardrails
+                )
         if pending_result is not None and current_run.tool_call is not stale_run.tool_call:
             pending_nested_transfers.append((current_run.tool_call, pending_result))
             pending_nested_drops.append(stale_run.tool_call)
@@ -3103,6 +3125,7 @@ async def resolve_interrupted_turn(
                 tool_input_guardrail_results=tool_input_guardrail_results,
                 tool_output_guardrail_results=tool_output_guardrail_results,
                 handoff_output_committer=_commit_handoff_output,
+                run_state=run_state,
             )
         )
 

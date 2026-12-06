@@ -245,6 +245,7 @@ class SandboxApplyPatchTool(CustomTool):
         )
         assert scope_identity is not None
         for operation in operations:
+            operation.call_id = call_id
             needs_approval = await evaluate_needs_approval_setting(
                 self.needs_approval,
                 ctx_wrapper,
@@ -271,6 +272,7 @@ class SandboxApplyPatchTool(CustomTool):
         operation_outputs: list[str] = []
         for operation in operations:
             operation.ctx_wrapper = ctx
+            operation.call_id = ctx.tool_call_id
             if operation.type == "create_file":
                 result = await self.editor.create_file(operation)
             elif operation.type == "update_file":

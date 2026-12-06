@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import os
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from agents.sandbox.sandboxes.unix_local import (
     UnixLocalSandboxSessionState,
 )
 from agents.sandbox.session.archive_extraction import (
+    _open_zip_archive,
     validate_tar_archive_for_extraction,
     zipfile_compatible_stream,
 )
@@ -501,15 +503,26 @@ async def test_extract_tar_rejects_member_count_over_limit(
 
 @pytest.mark.asyncio
 async def test_extract_zip_rejects_member_count_over_limit(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    data = _zip_bytes(members={"one.txt": b"1", "two.txt": b"2"})
+
+    # Observe indexing with a tiny fixture instead of allocating a large directory.
+    original_index = zipfile.ZipFile._RealGetContents
+
+    def bounded_index(archive: zipfile.ZipFile) -> None:
+        original_index(archive)
+        assert len(archive.infolist()) <= 1, "ZIP indexing must use bounded directory records"
+
+    monkeypatch.setattr(zipfile.ZipFile, "_RealGetContents", bounded_index)
     session = _build_session(tmp_path)
     await session.start()
     try:
         with pytest.raises(WorkspaceArchiveWriteError) as exc_info:
             await session.extract(
                 "bundle.zip",
-                _zip_bytes(members={"one.txt": b"1", "two.txt": b"2"}),
+                data,
                 archive_limits=SandboxArchiveLimits(
                     max_input_bytes=None,
                     max_extracted_bytes=None,
@@ -527,6 +540,141 @@ async def test_extract_zip_rejects_member_count_over_limit(
     workspace = Path(session.state.manifest.root)
     assert not (workspace / "one.txt").exists()
     assert not (workspace / "two.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_extract_seekable_zip_with_member_limit_without_temporary_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The public seekable-stream contract does not require writable temporary storage.
+    def temporary_storage_unavailable(*args: object, **kwargs: object) -> None:
+        raise PermissionError("Temporary storage is unavailable")
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", temporary_storage_unavailable)
+    session = _CountingExtractSession(tmp_path / "workspace")
+    await session.extract(
+        "bundle.zip",
+        _zip_bytes(members={"docs/readme.txt": b"ordinary valid content"}),
+        archive_limits=SandboxArchiveLimits(max_members=2),
+    )
+    assert (tmp_path / "workspace/docs/readme.txt").read_bytes() == b"ordinary valid content"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "ordinary",
+        "comment",
+        "prefixed",
+        "zip64",
+        "prefixed_zip64",
+        "root",
+        "root_zip64",
+        "root_prefixed_zip64",
+    ],
+)
+async def test_extract_zip_member_limit_preserves_valid_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str
+) -> None:
+    data = io.BytesIO()
+    if "zip64" in variant:
+        # Emit real ZIP64 metadata with two small files instead of large fixtures.
+        monkeypatch.setattr(zipfile, "ZIP64_LIMIT", 0)
+    with zipfile.ZipFile(data, "w") as archive:
+        if "root" in variant:
+            archive.writestr("./", b"")
+        archive.writestr("one.txt", b"1")
+        archive.writestr("two.txt", b"2")
+        if variant == "comment":
+            archive.comment = b"ordinary archive comment"
+    payload = data.getvalue()
+    if "prefixed" in variant:
+        payload = b"fixture prefix" + payload
+
+    session = _CountingExtractSession(tmp_path / "workspace")
+    await session.extract(
+        "bundle.zip",
+        io.BytesIO(payload),
+        archive_limits=SandboxArchiveLimits(max_members=2),
+    )
+    workspace = Path(session.state.manifest.root)
+    assert (workspace / "one.txt").read_bytes() == b"1"
+    assert (workspace / "two.txt").read_bytes() == b"2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_extract_zip_limit_counts_only_extractable_members(
+    tmp_path: Path, streaming: bool
+) -> None:
+    payload = _zip_bytes(members={"./": b"", "one.txt": b"hello"}).getvalue()
+    data = _SeekableFalseZipStream(payload) if streaming else io.BytesIO(payload)
+    session = _build_session(tmp_path)
+    await session.start()
+    try:
+        await session.extract(
+            "bundle.zip",
+            data,
+            archive_limits=SandboxArchiveLimits(
+                max_input_bytes=len(payload), max_extracted_bytes=5, max_members=1
+            ),
+        )
+        assert (Path(session.state.manifest.root) / "one.txt").read_bytes() == b"hello"
+    finally:
+        await session.shutdown()
+
+
+@pytest.mark.parametrize("root_position", [0, 1, 2])
+def test_limited_zip_index_preserves_stdlib_successor_offsets(root_position: int) -> None:
+    entries = [("one.txt", b"hello"), ("two.txt", b"world")]
+    entries.insert(root_position, ("./", b""))
+    payload = _zip_bytes(members=dict(entries)).getvalue()
+    with zipfile.ZipFile(io.BytesIO(payload)) as original:
+        expected = {
+            member.filename: (member.header_offset, member._end_offset)
+            for member in original.infolist()
+            if member.filename != "./"
+        }
+    with _open_zip_archive(
+        io.BytesIO(payload), archive_limits=SandboxArchiveLimits(max_members=2)
+    ) as limited:
+        actual = {
+            member.filename: (member.header_offset, member._end_offset)
+            for member in limited.infolist()
+        }
+    assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_extract_zip_limit_accepts_only_skipped_roots(tmp_path: Path) -> None:
+    session = _CountingExtractSession(tmp_path / "workspace")
+    await session.extract(
+        "bundle.zip",
+        _zip_bytes(members={".": b"", "./": b""}),
+        archive_limits=SandboxArchiveLimits(max_members=1),
+    )
+    assert session.ls_calls == []
+
+
+@pytest.mark.asyncio
+async def test_extract_zip_member_limit_accepts_empty_archive(tmp_path: Path) -> None:
+    session = _CountingExtractSession(tmp_path / "workspace")
+    await session.extract(
+        "bundle.zip", _zip_bytes(members={}), archive_limits=SandboxArchiveLimits(max_members=1)
+    )
+    assert session.ls_calls == []
+
+
+@pytest.mark.asyncio
+async def test_extract_zip_member_limit_wraps_invalid_archive(tmp_path: Path) -> None:
+    session = _CountingExtractSession(tmp_path / "workspace")
+    with pytest.raises(WorkspaceArchiveWriteError) as exc_info:
+        await session.extract(
+            "bundle.zip", io.BytesIO(b"invalid archive"), archive_limits=SandboxArchiveLimits()
+        )
+    assert isinstance(exc_info.value.cause, zipfile.BadZipFile)
+    assert session.ls_calls == []
 
 
 @pytest.mark.asyncio

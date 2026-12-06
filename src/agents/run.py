@@ -78,9 +78,9 @@ from .run_internal.agent_runner_helpers import (
     save_final_turn_items_after_guardrails,
     save_turn_items_if_needed,
     should_cancel_parallel_model_task_on_input_guardrail_trip,
-    snapshot_usage,
+    start_span_usage,
+    track_span_usage,
     update_run_state_for_interruption,
-    usage_delta,
     validate_output_guardrails_with_server_managed_conversation,
     validate_session_conversation_settings,
 )
@@ -126,6 +126,7 @@ from .run_internal.run_loop import (
     cleanup_models_after_run,
     finalize_max_turns_handler_output,
     get_output_schema,
+    handoff_input_check,
     preserve_tool_task_cancellation,
     resolve_interrupted_turn,
     run_input_guardrails,
@@ -143,6 +144,7 @@ from .run_internal.run_steps import (
     SingleStepResult,
 )
 from .run_internal.session_persistence import (
+    _is_plain_function_batch,
     _session_get_items,
     admit_pending_input,
     commit_server_pending_input,
@@ -312,7 +314,8 @@ class Runner:
              e.g. InputGuardrailTripwireTriggered or OutputGuardrailTripwireTriggered.
 
         Note:
-            Only the first agent's input guardrails are run.
+            By default, handoffs skip the destination's input guardrails. Set
+            ``RunConfig.run_handoff_input_guardrails`` to run them before its first model call.
 
         Args:
             starting_agent: The starting agent to run.
@@ -422,7 +425,8 @@ class Runner:
              e.g. InputGuardrailTripwireTriggered or OutputGuardrailTripwireTriggered.
 
         Note:
-            Only the first agent's input guardrails are run.
+            By default, handoffs skip the destination's input guardrails. Set
+            ``RunConfig.run_handoff_input_guardrails`` to run them before its first model call.
 
         Args:
             starting_agent: The starting agent to run.
@@ -523,7 +527,8 @@ class Runner:
              e.g. InputGuardrailTripwireTriggered or OutputGuardrailTripwireTriggered.
 
         Note:
-            Only the first agent's input guardrails are run.
+            By default, handoffs skip the destination's input guardrails. Set
+            ``RunConfig.run_handoff_input_guardrails`` to run them before its first model call.
 
         Args:
             starting_agent: The starting agent to run.
@@ -585,6 +590,8 @@ class AgentRunner:
         with contextlib.ExitStack() as trace_stack:
             try:
                 try:
+                    if isinstance(input, RunState):
+                        input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
                     if run_config.tracing_disabled:
                         workflow_name, trace_id, group_id, metadata, tracing = (
                             resolve_trace_settings(
@@ -683,6 +690,7 @@ class AgentRunner:
             )
             validate_session_conversation_settings(
                 session,
+                run_config=run_config,
                 conversation_id=conversation_id,
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
@@ -707,6 +715,7 @@ class AgentRunner:
 
             validate_session_conversation_settings(
                 session,
+                run_config=run_config,
                 conversation_id=conversation_id,
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
@@ -814,7 +823,8 @@ class AgentRunner:
                 disabled=run_config.tracing_disabled,
                 trace_state=run_state._trace_state if run_state is not None else None,
                 reattach_resumed_trace=is_resumed_state,
-            )
+            ),
+            track_span_usage(),
         ):
             if is_resumed_state and run_state is not None:
                 run_state.set_trace(get_current_trace())
@@ -855,13 +865,14 @@ class AgentRunner:
                 run_state._reasoning_item_id_policy = resolved_reasoning_item_id_policy
                 run_state.set_trace(get_current_trace())
 
+            run_state._requires_handoff_input_guardrails = run_config.run_handoff_input_guardrails
             use_task_and_turn_spans = include_task_and_turn_spans(run_config.tracing)
             current_task_span: Span[TaskSpanData] | None = (
                 task_span(name=trace_workflow_name) if use_task_and_turn_spans else None
             )
             if current_task_span is not None:
                 current_task_span.start(mark_as_current=True)
-            task_usage_start = snapshot_usage(context_wrapper.usage)
+            task_usage_delta = start_span_usage(context_wrapper.usage)
 
             try:
                 sandbox_runtime = SandboxRuntime(
@@ -915,6 +926,12 @@ class AgentRunner:
                         )
                         finalized_result._pending_input_for_state = run_state.pending_input
                         finalized_result._current_step_for_state = run_state._current_step
+                        finalized_result._requires_handoff_input_guardrails = (
+                            run_state._requires_handoff_input_guardrails
+                        )
+                        finalized_result._handoff_guardrails_pending = (
+                            run_state._handoff_guardrails_pending
+                        )
                         finalized_result._nested_history_owned_session_item_refs = list(
                             run_state._nested_history_owned_session_item_refs
                         )
@@ -1029,7 +1046,7 @@ class AgentRunner:
                 if current_task_span is not None:
                     attach_usage_to_span(
                         current_task_span,
-                        usage_delta(task_usage_start, context_wrapper.usage),
+                        task_usage_delta(context_wrapper.usage),
                     )
                     current_task_span.finish(reset_current=True)
                 raise
@@ -1753,7 +1770,17 @@ class AgentRunner:
                         else generated_items
                     )
 
-                    turn_usage_start = snapshot_usage(context_wrapper.usage)
+                    check_input = handoff_input_check(
+                        run_state=run_state,
+                        agent=current_agent,
+                        context_wrapper=context_wrapper,
+                        results=input_guardrail_results,
+                        server_manages_conversation=server_conversation_tracker is not None,
+                        original_input=original_input,
+                        run_items=session_items,
+                        reasoning_item_id_policy=resolved_reasoning_item_id_policy,
+                    )
+                    turn_usage_delta = start_span_usage(context_wrapper.usage)
                     current_turn_span = (
                         turn_span(
                             turn=current_turn,
@@ -1806,6 +1833,7 @@ class AgentRunner:
                                         context_wrapper=context_wrapper,
                                         run_config=run_config,
                                         should_run_agent_start_hooks=should_run_agent_start_hooks,
+                                        check_input=check_input,
                                         tool_use_tracker=tool_use_tracker,
                                         server_conversation_tracker=server_conversation_tracker,
                                         session=session,
@@ -1924,6 +1952,7 @@ class AgentRunner:
                                 context_wrapper=context_wrapper,
                                 run_config=run_config,
                                 should_run_agent_start_hooks=should_run_agent_start_hooks,
+                                check_input=check_input,
                                 tool_use_tracker=tool_use_tracker,
                                 server_conversation_tracker=server_conversation_tracker,
                                 session=session,
@@ -1999,7 +2028,7 @@ class AgentRunner:
                         if current_turn_span is not None:
                             attach_usage_to_span(
                                 current_turn_span,
-                                usage_delta(turn_usage_start, context_wrapper.usage),
+                                turn_usage_delta(context_wrapper.usage),
                             )
                             current_turn_span.finish(reset_current=True)
 
@@ -2056,7 +2085,16 @@ class AgentRunner:
                                 )
                                 != "program_output"
                             }
-                            for item in generated_items:
+                            # With no earlier items, a shared view already contains every call.
+                            # Reading an earlier custom item can change the new batch.
+                            calls_to_check = generated_items
+                            if (
+                                not turn_result.pre_step_items
+                                and turn_result.session_step_items is None
+                                and _is_plain_function_batch(turn_session_items)
+                            ):
+                                calls_to_check = []
+                            for item in calls_to_check:
                                 if item.type != "tool_call_item":
                                     continue
                                 call_id = (
@@ -2514,7 +2552,7 @@ class AgentRunner:
                 if current_task_span is not None:
                     attach_usage_to_span(
                         current_task_span,
-                        usage_delta(task_usage_start, context_wrapper.usage),
+                        task_usage_delta(context_wrapper.usage),
                     )
                     current_task_span.finish(reset_current=True)
 
@@ -2586,18 +2624,19 @@ class AgentRunner:
                 "AgentRunner.run_sync() cannot be called when an event loop is already running."
             )
 
-        policy = asyncio.get_event_loop_policy()
         with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
+            # Older Python versions warn when looking up a loop from synchronous code.
+            warnings.filterwarnings(
+                "ignore", message="There is no current event loop$", category=DeprecationWarning
+            )
             try:
-                default_loop = policy.get_event_loop()
+                default_loop = asyncio.get_event_loop()
             except RuntimeError:
-                default_loop = policy.new_event_loop()
-                policy.set_event_loop(default_loop)
+                default_loop = None
 
-        if default_loop.is_closed():
-            default_loop = policy.new_event_loop()
-            policy.set_event_loop(default_loop)
+        if default_loop is None or default_loop.is_closed():
+            default_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(default_loop)
 
         # We intentionally leave the default loop open even if we had to create one above. Session
         # instances and other helpers stash loop-bound primitives between calls and expect to find
@@ -2657,6 +2696,9 @@ class AgentRunner:
 
         run_config, owns_model_provider = _normalize_run_config_for_runner(run_config)
 
+        if isinstance(input, RunState):
+            input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
+
         # Synchronous setup can invoke application providers before the task starts.
         # Restore caller context before creating the independently masked background task.
         with (
@@ -2691,6 +2733,7 @@ class AgentRunner:
                 )
                 validate_session_conversation_settings(
                     session,
+                    run_config=run_config,
                     conversation_id=conversation_id,
                     previous_response_id=previous_response_id,
                     auto_previous_response_id=auto_previous_response_id,
@@ -2735,6 +2778,7 @@ class AgentRunner:
                 input_for_result = cast(str | list[TResponseInputItem], input)
                 validate_session_conversation_settings(
                     session,
+                    run_config=run_config,
                     conversation_id=conversation_id,
                     previous_response_id=previous_response_id,
                     auto_previous_response_id=auto_previous_response_id,
@@ -2761,6 +2805,9 @@ class AgentRunner:
             )
             if run_state is not None:
                 run_state._reasoning_item_id_policy = resolved_reasoning_item_id_policy
+                run_state._requires_handoff_input_guardrails = (
+                    run_config.run_handoff_input_guardrails
+                )
 
             schema_agent = (
                 run_state._current_agent
@@ -2916,6 +2963,7 @@ class AgentRunner:
                 else contextlib.nullcontext(),
                 agent_tool_configuration_run(configuration_agent),
                 input_guardrail_tool_gate_scope(),
+                track_span_usage(),
             ):
                 await start_streaming(
                     starting_input=input_for_result,

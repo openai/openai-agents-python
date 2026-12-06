@@ -76,7 +76,12 @@ from agents.tool_context import ToolContext
 from tests.model_test_helpers import get_exact_output_stream_step
 from tests.test_computer_tool_lifecycle import FakeComputer
 from tests.test_responses import get_function_tool_call, get_handoff_tool_call, get_text_message
-from tests.utils.hitl import make_apply_patch_dict, make_shell_call, make_state_with_interruptions
+from tests.utils.hitl import (
+    encode_legacy_approval_default,
+    make_apply_patch_dict,
+    make_shell_call,
+    make_state_with_interruptions,
+)
 
 
 class _ScriptedProvider(ModelProvider):
@@ -2750,6 +2755,7 @@ async def test_legacy_schema_historical_sticky_call_id_is_not_reexecuted(
     )
     serialized = state.to_json()
     for entry in serialized["context"].pop("function_tool_approvals"):
+        encode_legacy_approval_default(entry["decision"])
         serialized["context"]["approvals"][entry["tool_key"]] = entry["decision"]
     serialized["$schemaVersion"] = schema_version
     serialized["context"].pop("tool_invocations", None)

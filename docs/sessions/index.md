@@ -54,10 +54,16 @@ if result.interruptions:
 When session memory is enabled:
 
 1. **Before each run**: The runner automatically retrieves the conversation history for the session and prepends it to the input items.
-2. **After each run**: All new items generated during the run (user input, assistant responses, tool calls, etc.) are automatically stored in the session.
-3. **Context preservation**: Each subsequent run with the same session includes the full conversation history, allowing the agent to maintain context.
+2. **Saving new items**: The runner automatically saves user input, assistant responses, tool calls, and tool outputs to the session.
+3. **Context preservation**: By default, the next run with the same session includes the saved history.
 
 This eliminates the need to manually call `.to_input_list()` and manage conversation state between runs.
+
+!!! warning "Missing tool results after cancellation"
+
+    If cancellation or a timeout stops a run while tools are executing, the next run with the same session may be missing a tool call and its output. This can happen even if the tool finished while another tool was still running.
+
+    For example, check the payment service before retrying a refund. If the service supports idempotency keys, reuse the original key for that refund. A new tool call ID does not identify the original refund. If the service cannot prevent duplicates and you cannot rule out a completed or pending refund, stop for [manual reconciliation](../human_in_the_loop.md#recovering-after-a-crash).
 
 ## Control how history and new input merge
 
@@ -73,7 +79,7 @@ Use [`RunConfig.session_input_callback`][agents.run.RunConfig.session_input_call
 
 Return the final list of input items that should be sent to the model.
 
-The callback receives copies of both lists, so you can safely mutate them. The returned list controls the model input for that turn, but the SDK still persists only items that belong to the new turn. Reordering or filtering old history therefore does not cause old session items to be saved again as fresh input.
+The callback receives copies of both lists, so you can safely mutate them. The SDK uses the returned list to prepare the model input and separately identifies which items to append to the session. Reordering or filtering history does not save old items again.
 
 ```python
 from agents import Agent, RunConfig, Runner, SQLiteSession
@@ -95,7 +101,19 @@ result = await Runner.run(
 )
 ```
 
-Use this when you need custom pruning, reordering, or selective inclusion of history without changing how the session stores items. If you need a later final pass immediately before the model call, use [`call_model_input_filter`][agents.run.RunConfig.call_model_input_filter] from the [running agents guide](../running_agents.md).
+To rewrite current-turn items, edit them in place or replace them with fresh objects in `new_input`, then return those same objects. You can build a new list, as `keep_recent_history` does above. If you return a copy without putting it in `new_input`, the SDK can match it to a history item with the same fields and values, even one you omitted from the returned list. In that case, the model sees the rewrite, but the SDK does not append it to the session.
+
+In a conversation with just one user message and one assistant reply per turn, the last two history items are the previous exchange. The following callback keeps that exchange in the model input and trims whitespace from the new messages. It expects each item in `new_input` to be a user message dictionary with string `content`.
+
+```python
+def trim_user_messages(history, new_input):
+    new_input[:] = [{**item, "content": item["content"].strip()} for item in new_input]
+    return history[-2:] + new_input
+```
+
+The SDK saves the trimmed message as part of the new turn even if it matches an earlier message.
+
+If you need a later final pass immediately before the model call, use [`call_model_input_filter`][agents.run.RunConfig.call_model_input_filter] from the [running agents guide](../running_agents.md).
 
 ## Limiting retrieved history
 

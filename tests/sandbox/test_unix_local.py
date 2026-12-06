@@ -4,8 +4,10 @@ import asyncio
 import contextlib
 import io
 import os
+import shlex
 import shutil
 import signal
+import sys
 import tarfile
 import threading
 import time
@@ -15,8 +17,15 @@ from typing import cast
 
 import pytest
 
+from agents import RunConfig, Runner
 from agents.editor import ApplyPatchOperation
-from agents.sandbox import LocalSnapshotSpec, SandboxPathGrant
+from agents.sandbox import (
+    LocalSnapshotSpec,
+    SandboxAgent,
+    SandboxPathGrant,
+    SandboxRunConfig,
+)
+from agents.sandbox.capabilities import Shell
 from agents.sandbox.errors import (
     ApplyPatchDiffError,
     PtySessionNotFoundError,
@@ -32,6 +41,7 @@ from agents.sandbox.sandboxes.unix_local import (
 )
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot
 from agents.sandbox.types import ExecResult, User
+from agents.testing import ScriptedModel, assistant_message, function_call
 from tests.sandbox._filesystem_test_session import FilesystemTestSandboxSession
 
 
@@ -403,6 +413,146 @@ async def test_unix_local_uses_custom_host_environment_allowlist(
         )
 
     assert resumed_result.stdout == b"allowed-value|unset"
+
+
+@pytest.mark.asyncio
+@pytest.mark.requires_native_macos_sandbox
+@pytest.mark.parametrize(
+    "shell",
+    [
+        pytest.param(True, id="default-shell"),
+        pytest.param(
+            ["bash", "-c"],
+            id="custom-bash",
+            marks=pytest.mark.skipif(shutil.which("bash") is None, reason="bash is unavailable"),
+        ),
+        pytest.param(
+            [shutil.which("bash") or "/bin/bash", "-lc"],
+            id="absolute-login-shell",
+            marks=pytest.mark.skipif(shutil.which("bash") is None, reason="bash is unavailable"),
+        ),
+    ],
+)
+async def test_unix_local_exec_preserves_absolute_command_in_shell_source(
+    tmp_path: Path,
+    shell: bool | list[str],
+) -> None:
+    workspace = tmp_path / "workspace"
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    async with await client.create(manifest=Manifest(root=str(workspace))) as session:
+        script = workspace / "pwd"
+        script.write_text('#!/bin/sh\nprintf "fixture:%s\\n" "$*"\n', encoding="utf-8")
+        script.chmod(0o755)
+
+        result = await session.exec(f"{shlex.quote(str(script))} -P", shell=shell, timeout=5)
+
+    assert result.exit_code == 0
+    assert result.stdout == b"fixture:-P\n"
+    # macOS confinement can block bash's login profile even when the command succeeds.
+    if (
+        sys.platform == "darwin"
+        and isinstance(shell, list)
+        and Path(shell[0]).name == "bash"
+        and shell[1] == "-lc"
+    ):
+        assert result.stderr in (
+            b"",
+            f"{shell[0]}: /etc/profile: Operation not permitted\n".encode(),
+        )
+    else:
+        assert result.stderr == b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.requires_native_macos_sandbox
+async def test_unix_local_exec_rebases_path_argument_after_non_shell_c(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    async with await client.create(manifest=Manifest(root=str(workspace))) as session:
+        note = workspace / "note.txt"
+        note.write_bytes(b"fixture-data\n")
+
+        result = await session.exec("wc", "-c", str(note), shell=False, timeout=5)
+
+    assert result.exit_code == 0
+    assert result.stdout.split() == [b"13", b"note.txt"]
+    assert result.stderr == b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.requires_native_macos_sandbox
+async def test_unix_local_exec_preserves_shell_positional_arguments_with_quoted_root(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace's files"
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    async with await client.create(manifest=Manifest(root=str(workspace))) as session:
+        script = workspace / "run.sh"
+        script.write_text(
+            '#!/bin/sh\nprintf "fixture:%s|%s|%s\\n" "$1" "$2" "$3"\ncat "$2"\n',
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        note = workspace / "note.txt"
+        note.write_text("fixture-data\n", encoding="utf-8")
+
+        result = await session.exec(
+            "sh",
+            "-c",
+            f'{shlex.quote(str(script))} "$0" "$1" "$2"',
+            "fixture-shell",
+            str(note),
+            "literal's value",
+            shell=False,
+            timeout=5,
+        )
+
+    assert result.exit_code == 0
+    assert result.stdout == b"fixture:fixture-shell|note.txt|literal's value\nfixture-data\n"
+    assert result.stderr == b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.requires_native_macos_sandbox
+async def test_unix_local_shell_tool_preserves_absolute_command_in_shell_source(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    async with await client.create(manifest=Manifest(root=str(workspace))) as session:
+        script = workspace / "pwd"
+        script.write_text('#!/bin/sh\nprintf "fixture:%s\\n" "$*"\n', encoding="utf-8")
+        script.chmod(0o755)
+        model = ScriptedModel(
+            [
+                [
+                    function_call(
+                        "exec_command",
+                        {"cmd": f"{shlex.quote(str(script))} -P"},
+                        call_id="call_1",
+                    )
+                ],
+                [assistant_message("done")],
+            ]
+        )
+        agent = SandboxAgent(name="worker", model=model, capabilities=[Shell()])
+
+        result = await Runner.run(
+            agent,
+            "run fixture",
+            run_config=RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(session=session)),
+        )
+
+    outputs = [
+        item["output"]
+        for item in result.to_input_list()
+        if isinstance(item, dict) and item.get("type") == "function_call_output"
+    ]
+    assert len(outputs) == 1
+    assert isinstance(outputs[0], str)
+    assert "Process exited with code 0\nOutput:\nfixture:-P\n" in outputs[0]
 
 
 def test_unix_local_rejects_invalid_host_environment_allowlist_configuration() -> None:
@@ -1029,6 +1179,118 @@ class TestUnixLocalPersistWorkspaceRestorable:
         assert os.readlink(restored_root / "abs_inside") == "a.txt"
         assert (restored_root / "abs_inside").read_text(encoding="utf-8") == "shared"
         assert (restored_root / "sub" / "abs_up").read_text(encoding="utf-8") == "shared"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_alias", [False, True])
+@pytest.mark.parametrize("directory_mode", [0o700, 0o300])
+async def test_hydrate_workspace_preserves_configured_root_alias(
+    tmp_path: Path, parent_alias: bool, directory_mode: int
+) -> None:
+    physical_parent = tmp_path / "physical"
+    physical_parent.mkdir()
+    workspace = physical_parent / "workspace"
+    workspace.mkdir()
+    logical_parent = physical_parent
+    if parent_alias:
+        logical_parent = tmp_path / "parent-alias"
+        logical_parent.symlink_to(physical_parent, target_is_directory=True)
+    configured_root = logical_parent / "root-alias"
+    configured_root.symlink_to("workspace", target_is_directory=True)
+    physical_parent.chmod(directory_mode)
+    workspace.chmod(directory_mode)
+    session = await UnixLocalSandboxClient(inherit_host_environment=False).create(
+        manifest=Manifest(root=str(configured_root))
+    )
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        member = tarfile.TarInfo("nested/data.txt")
+        member.size = len(b"contents")
+        tar.addfile(member, io.BytesIO(b"contents"))
+    buf.seek(0)
+    try:
+        await session.hydrate_workspace(buf)
+        assert (workspace / "nested/data.txt").read_bytes() == b"contents"
+        assert configured_root.is_symlink()
+        assert configured_root.resolve() == workspace
+    finally:
+        physical_parent.chmod(0o700)
+        workspace.chmod(0o700)
+        await session.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_alias", [False, True])
+async def test_hydrate_workspace_preserves_write_only_directory_access(
+    tmp_path: Path, parent_alias: bool
+) -> None:
+    host_parent = tmp_path / "host"
+    host_parent.mkdir()
+    if parent_alias:
+        alias = tmp_path / "alias"
+        alias.symlink_to(host_parent, target_is_directory=True)
+        host_parent = alias
+    workspace = host_parent / "workspace"
+    parent = workspace / "nested"
+    parent.mkdir(parents=True)
+    workspace.chmod(0o300)
+    parent.chmod(0o300)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        member = tarfile.TarInfo("nested/data.txt")
+        member.size = len(b"contents")
+        tar.addfile(member, io.BytesIO(b"contents"))
+    buf.seek(0)
+    try:
+        await _RecordingUnixLocalSession(workspace).hydrate_workspace(buf)
+    finally:
+        workspace.chmod(0o700)
+        parent.chmod(0o700)
+
+    assert (parent / "data.txt").read_bytes() == b"contents"
+
+
+@pytest.mark.asyncio
+async def test_hydrate_workspace_retains_opened_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A benign directory rename inside the workspace isolates parent identity from
+    # its pathname, without traversing a link or accessing anything outside the fixture.
+    workspace = tmp_path / "workspace"
+    parent = workspace / "nested"
+    parent.mkdir(parents=True)
+    retained = workspace / "retained"
+    original_open = os.open
+    renamed = False
+
+    def rename_before_leaf_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        nonlocal renamed
+        if os.fsdecode(path).endswith("data.txt") and flags & os.O_CREAT:
+            assert not renamed
+            parent.rename(retained)
+            parent.mkdir()
+            renamed = True
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        member = tarfile.TarInfo("nested/data.txt")
+        member.size = len(b"contents")
+        tar.addfile(member, io.BytesIO(b"contents"))
+    buf.seek(0)
+    monkeypatch.setattr(os, "open", rename_before_leaf_open)
+
+    await _RecordingUnixLocalSession(workspace).hydrate_workspace(buf)
+
+    assert renamed
+    assert (retained / "data.txt").read_bytes() == b"contents"
+    assert list(parent.iterdir()) == []
 
 
 @pytest.mark.asyncio

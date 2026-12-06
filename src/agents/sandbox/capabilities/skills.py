@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import io
+import logging
 import re
 import stat
 from collections.abc import Mapping, Sequence
@@ -25,6 +26,8 @@ from ..workspace_paths import (
     windows_absolute_path,
 )
 from .capability import Capability
+
+logger = logging.getLogger(__name__)
 
 _SKILLS_SECTION_INTRO = (
     "A skill is a set of local instructions to follow that is stored in a `SKILL.md` file. "
@@ -382,6 +385,8 @@ def _get_manifest_entry_by_path(manifest: Manifest, path: Path) -> BaseEntry | N
 
 
 _BLOCK_SCALAR_HEADER = re.compile(r"[>|](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?")
+# Exclude leading YAML indicators and mapping separators when looking for plain text.
+_NON_PLAIN_VALUE = re.compile(r"""[\[\]{},#&*!|>'"%@`]|[-?](?:[ \t]|$)|.*:(?:[ \t]|$)""")
 
 
 def _indent_of(line: str) -> int:
@@ -447,10 +452,11 @@ def _take_continuation_lines(
 def _parse_frontmatter(markdown: str) -> dict[str, str]:
     """Read the string metadata subset used by skill indexes, without a YAML dependency.
 
-    Supports single-line values, indented wrapped plain values, and folded/literal blocks
-    with optional indentation/chomping indicators and header comments. Block values have
-    outer whitespace removed for the index; chomping indicators are accepted but do not
-    change that normalization. Internal paragraph breaks and block indentation survive.
+    Supports single-line values, indented wrapped plain values that may start on the next
+    line, and folded/literal blocks with optional indentation/chomping indicators and
+    header comments. Block values have outer whitespace removed for the index. Chomping
+    indicators are accepted but do not change that normalization. Internal paragraph
+    breaks and block indentation survive.
 
     This is not a general YAML loader: tags, aliases, collections, multiline quoted values,
     and quoted escape decoding are not interpreted. Nested fields are consumed without
@@ -505,8 +511,15 @@ def _parse_frontmatter(markdown: str) -> dict[str, str]:
             and parsed_value[0] in {"'", '"'}
         ):
             parsed_value = parsed_value[1:-1]
-        elif parsed_value and continuation:
-            parsed_value = _fold_lines([parsed_value, *(item.strip() for item in continuation)])
+        elif continuation:
+            first_value = parsed_value or next(
+                item.strip() for item in continuation if item.strip()
+            )
+            # Ignore the comment when detecting mappings, but keep it in the indexed text.
+            if parsed_value or not _NON_PLAIN_VALUE.match(
+                re.split(r"[ \t]#", first_value, maxsplit=1)[0]
+            ):
+                parsed_value = _fold_lines([parsed_value, *(item.strip() for item in continuation)])
 
         metadata[key.strip()] = parsed_value
     return metadata
@@ -881,7 +894,13 @@ class Skills(Capability):
 
     async def _skill_metadata(self, manifest: Manifest) -> list[SkillMetadata]:
         cache_key = self._metadata_cache_key(manifest)
-        if self._skills_metadata is not None and self._skills_metadata_cache_key == cache_key:
+        # Unbound eager previews depend on which directory the supplied manifest owns.
+        unbound_dir = isinstance(self.from_, Dir) and self.session is None
+        if (
+            not unbound_dir
+            and self._skills_metadata is not None
+            and self._skills_metadata_cache_key == cache_key
+        ):
             return self._skills_metadata
 
         metadata: list[SkillMetadata] = []
@@ -906,15 +925,63 @@ class Skills(Capability):
             metadata.extend(await self._resolve_runtime_metadata(manifest))
 
         if isinstance(self.from_, Dir) and not metadata:
+            skills_root = posix_path_as_path(coerce_posix_path(self.skills_path))
+            check_manifest = (
+                self.session is None
+                and _get_manifest_entry_by_path(manifest, skills_root) is not None
+            )
+            declared_files = set()
+            opaque_dirs = set()
+            if check_manifest:
+                for path, artifact in manifest.iter_entries():
+                    if artifact.is_dir and not isinstance(artifact, Dir):
+                        # A LocalDir without a source only creates the directory.
+                        if not isinstance(artifact, LocalDir) or artifact.src is not None:
+                            opaque_dirs.add(coerce_posix_path(path))
+                    elif not artifact.is_dir and path.name == "SKILL.md":
+                        declared_files.add(coerce_posix_path(path))
             for key, entry in self.from_.children.items():
                 if not isinstance(entry, Dir):
                     continue
-                skill_name = coerce_posix_path(key).as_posix()
+                try:
+                    relative = _validate_relative_path(key, field_name="skill directory")
+                except SkillsConfigError:
+                    continue
+                skill_name = relative.as_posix()
+                skill_path = skills_root / relative
+                if self.session is not None:
+                    # A failed or shallow listing can still leave a known skill readable.
+                    try:
+                        skill_file = (
+                            posix_path_as_path(coerce_posix_path(manifest.root))
+                            / skill_path
+                            / "SKILL.md"
+                        )
+                        with await _read_with_expected_span_errors(
+                            self.session,
+                            skill_file,
+                            user=self.run_as,
+                            expected_span_errors=(WorkspaceReadNotFoundError, FileNotFoundError),
+                            availability_only=True,
+                        ) as handle:
+                            handle.read(1)
+                    except Exception:
+                        logger.warning(
+                            "Skipping declared skill %r because its SKILL.md could not be read.",
+                            skill_name,
+                        )
+                        continue
+                elif check_manifest:
+                    declared_file = coerce_posix_path(skill_path) / "SKILL.md"
+                    if declared_file not in declared_files and not any(
+                        parent in opaque_dirs for parent in declared_file.parents
+                    ):
+                        continue
                 metadata.append(
                     SkillMetadata(
                         name=skill_name,
                         description=entry.description or "No description provided.",
-                        path=posix_path_as_path(coerce_posix_path(self.skills_path) / skill_name),
+                        path=skill_path,
                     )
                 )
 

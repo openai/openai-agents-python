@@ -139,7 +139,7 @@ async def main(model: str, question: str) -> None:
         ),
         default_manifest=pricing_manifest,
         capabilities=[WorkspaceShellCapability()],
-        model_settings=ModelSettings(tool_choice="required", reasoning=Reasoning(effort="none")),
+        model_settings=ModelSettings(tool_choice="required", reasoning=Reasoning(effort="low")),
         output_type=PricingPacketReview,
     )
     rollout_agent = SandboxAgent(
@@ -155,7 +155,7 @@ async def main(model: str, question: str) -> None:
         ),
         default_manifest=rollout_manifest,
         capabilities=[WorkspaceShellCapability()],
-        model_settings=ModelSettings(tool_choice="required", reasoning=Reasoning(effort="none")),
+        model_settings=ModelSettings(tool_choice="required", reasoning=Reasoning(effort="low")),
         output_type=RolloutRiskReview,
     )
 
@@ -174,7 +174,7 @@ async def main(model: str, question: str) -> None:
             "recommendation, use only facts and numbers that appear in the tool outputs, and do "
             "not add any extra incidents, price points, or contract terms."
         ),
-        model_settings=ModelSettings(tool_choice="required", reasoning=Reasoning(effort="none")),
+        model_settings=ModelSettings(tool_choice="required", reasoning=Reasoning(effort="low")),
         tools=[
             pricing_agent.as_tool(
                 tool_name="review_pricing_packet",
@@ -207,7 +207,7 @@ async def main(model: str, question: str) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default="gpt-5.6-sol", help="Model name to use.")
+    parser.add_argument("--model", default="gpt-6.2-sol", help="Model name to use.")
     parser.add_argument("--question", default=DEFAULT_QUESTION, help="Prompt to send to the agent.")
     args = parser.parse_args()
 
