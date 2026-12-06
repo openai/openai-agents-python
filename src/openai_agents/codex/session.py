@@ -316,7 +316,7 @@ class Session:
             ):
                 assert self._callbacks is not None
                 await turn.observe(
-                    self._hooks.on_agent_end(
+                    self._hooks.on_final_output(
                         self._context, self._callbacks.agent, outcome.final_output
                     )
                 )

@@ -13,15 +13,16 @@ class RunHooks:
     Override the async methods you need. Each receives the object passed as
     `context`. It stays in the application. The SDK ignores callback return
     values. An exception stops the run, including any pending transfer.
-    The end hook runs after the session saves the answer. Interrupting a
-    transfer before the target starts closes the session and leaves the
-    last committed snapshot intact. Completed tool effects remain.
+    When one agent hands off to another, `on_agent_start` runs for both.
+    `on_final_output` runs only for the agent that answers.
+    Interrupting a transfer before the target starts closes the session
+    and leaves the last committed snapshot intact. Completed tool effects remain.
 
     ```python
     from openai_agents.codex import Agent, RunHooks
 
     class Watch(RunHooks):
-        async def on_agent_end(self, context, agent, output):
+        async def on_final_output(self, context, agent, output):
             context.append((agent, output))
 
     forecast = Agent(name="Forecast", model="gpt-6.2-sol")
@@ -37,8 +38,8 @@ class RunHooks:
     async def on_handoff(self, context: Any, from_agent: Agent, to_agent: Agent) -> None:
         """Called when control passes to another agent, before its start hook."""
 
-    async def on_agent_end(self, context: Any, agent: Agent, output: str) -> None:
-        """Called with the final answer. Intermediate messages do not trigger this hook."""
+    async def on_final_output(self, context: Any, agent: Agent, output: str) -> None:
+        """Observe the final answer after the session saves it. The SDK ignores the return value."""
 
 
 HookEvent: TypeAlias = Literal[
