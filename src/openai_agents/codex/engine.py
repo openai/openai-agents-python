@@ -36,7 +36,7 @@ from openai_agents.codex.events import (
     _parse_event,
     _turn_input,
 )
-from openai_agents.codex.hooks import _hook_config
+from openai_agents.codex.hooks import RunHooks, ToolInvocation, _hook_config
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import MessageItem, RunItem
 from openai_agents.codex.provider import ModelProvider, _provider
@@ -48,6 +48,7 @@ from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import (
     FunctionTool,
     WebSearchTool,
+    _BeforeCall,
     _InvalidToolArguments,
     _MCPResultTool,
     _with_numeric_tuple_items,
@@ -100,7 +101,9 @@ class _Callbacks:
 class _TurnControl:
     """Dispatch callbacks while continuing to read requests and cancellations."""
 
-    def __init__(self) -> None:
+    def __init__(self, hooks: RunHooks | None = None, context: Any = None) -> None:
+        self._hooks = hooks
+        self._context = context
         self.stopping = False
         self._engine: _NativeEngine | None = None
         self._request_id: int | None = None
@@ -133,6 +136,15 @@ class _TurnControl:
         task = self._pending.pop(key, None)
         if task is not None:
             task.cancel()
+
+    def in_callback(self) -> bool:
+        """A callback interrupting its own turn must not wait for itself."""
+        return asyncio.current_task() in self._tasks
+
+    def _fail(self, key: str, error: BaseException) -> None:
+        if self._pending.pop(key, None) is not None:
+            self.failure = error
+            self.interrupt()
 
     async def finish(self) -> None:
         for key in list(self._pending):
@@ -174,9 +186,7 @@ class _TurnControl:
             if key in self._pending:
                 _write(self._engine, {"id": key, "result": output})
         except (Exception, asyncio.CancelledError) as error:
-            if self._pending.pop(key, None) is not None:
-                self.failure = error
-                self.interrupt()
+            self._fail(key, error)
         finally:
             self._pending.pop(key, None)
 
@@ -187,21 +197,58 @@ class _TurnControl:
         tool = callbacks.functions.get(call["tool"])
         if call.get("namespace") or tool is None or tool.handler is None:
             raise EngineError(f"Unknown function tool {call['tool']!r}")
+
+        hooks = self._hooks
+        invocation: ToolInvocation | None = None
+
+        async def start(arguments: dict[str, Any]) -> None:
+            nonlocal invocation
+            assert hooks is not None
+            invocation = ToolInvocation(
+                name=call["tool"],
+                thread_id=request.thread_id,
+                turn_id=request.turn_id,
+                call_id=request.call_id,
+                arguments=deepcopy(arguments),
+            )
+            try:
+                await hooks.on_tool_start(self._context, callbacks.agent, deepcopy(invocation))
+            except Exception as error:
+                # Preserve the observer failure before tool policies redact handler errors.
+                self._fail(key, error)
+                raise
+            if key not in self._pending:
+                # The observer may have caught cancellation or interrupted its own turn.
+                raise asyncio.CancelledError
+
+        before_call = start if hooks is not None else None
         if tool._has_policy:
-            return await self._invoke_with_policy(key, callbacks, request, tool)
-        if tool.needs_approval:
-            approved = await _approve(callbacks.approve, deepcopy(request))
-            if not approved or key not in self._pending:
-                return _rejected("Rejected by application")
-        return await _call_function(
-            tool,
-            call["arguments"],
-            request.call_id,
-            recover_argument_errors=not tool.needs_approval,
-        )
+            output = await self._invoke_with_policy(key, callbacks, request, tool, before_call)
+        else:
+            if tool.needs_approval:
+                approved = await _approve(callbacks.approve, deepcopy(request))
+                if not approved or key not in self._pending:
+                    return _rejected("Rejected by application")
+            output = await _call_function(
+                tool,
+                call["arguments"],
+                request.call_id,
+                recover_argument_errors=not tool.needs_approval,
+                before_call=before_call,
+            )
+        if hooks is not None and invocation is not None and key in self._pending:
+            await hooks.on_tool_end(
+                self._context, callbacks.agent, invocation, output["contentItems"][0]["text"]
+            )
+        return output
 
     async def _invoke_with_policy(
-        self, key: str, callbacks: _Callbacks, request: ApprovalRequest, tool: FunctionTool
+        self,
+        key: str,
+        callbacks: _Callbacks,
+        request: ApprovalRequest,
+        tool: FunctionTool,
+        before_call: _BeforeCall | None,
     ) -> dict[str, Any]:
         from openai_agents.codex._tool_policy import _apply_policy, _check_guardrail
 
@@ -269,7 +316,9 @@ class _TurnControl:
         output = None
         cancelled = False
         try:
-            output = await _call_function(tool, arguments, request.call_id, check=check)
+            output = await _call_function(
+                tool, arguments, request.call_id, check=check, before_call=before_call
+            )
         except asyncio.CancelledError:
             cancelled = True
         except Exception:
@@ -917,8 +966,11 @@ async def _call_function(
     *,
     check: Callable[[], None] | None = None,
     recover_argument_errors: bool = False,
+    before_call: _BeforeCall | None = None,
 ) -> dict[str, Any]:
-    handler = tool._handler_for_call(check, recover_argument_errors=recover_argument_errors)
+    handler = tool._handler_for_call(
+        check, recover_argument_errors=recover_argument_errors, before_call=before_call
+    )
     try:
         output: str | Awaitable[str]
         output = handler(arguments)

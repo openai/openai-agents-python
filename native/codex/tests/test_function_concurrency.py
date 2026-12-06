@@ -6,7 +6,14 @@ from typing import Any
 
 import pytest
 
-from openai_agents.codex import Agent, ApprovalRequest, FunctionTool, RunError, function_tool
+from openai_agents.codex import (
+    Agent,
+    ApprovalRequest,
+    FunctionTool,
+    RunError,
+    RunHooks,
+    function_tool,
+)
 from openai_agents.codex.testing import MockModel
 from openai_agents.experimental.model_steps import run_model_step, use_model_steps
 
@@ -118,6 +125,17 @@ def test_parent_and_child_have_separate_tool_slots(mock_model: MockModel) -> Non
 
     together = asyncio.Event()
     active = peak = 0
+    started = set()
+    ended = set()
+
+    class Watch(RunHooks):
+        async def on_tool_start(self, _context, _agent, call):
+            assert call.name == "get_forecast"
+            started.add((call.thread_id, call.turn_id, call.call_id))
+
+        async def on_tool_end(self, _context, _agent, call, output):
+            assert output == call.arguments["city"]
+            ended.add((call.thread_id, call.turn_id, call.call_id))
 
     @function_tool
     async def get_forecast(city: str) -> str:
@@ -142,8 +160,13 @@ def test_parent_and_child_have_separate_tool_slots(mock_model: MockModel) -> Non
     agent = Agent(
         model="gpt-6.2-sol", tools=[get_forecast], subagents=True, max_function_tool_concurrency=2
     )
-    asyncio.run(asyncio.wait_for(agent.run("Find forecasts."), 30))
+    result = asyncio.run(asyncio.wait_for(agent.run("Find forecasts.", hooks=Watch()), 30))
     assert peak == 4 and active == 0
+    assert started == ended and len(ended) == 10
+    assert {thread for thread, _, _ in ended} == {
+        result.state.thread_id,
+        result.state["children"][0]["thread_id"],
+    }
 
 
 def request_batch(mock_model: MockModel) -> None:
