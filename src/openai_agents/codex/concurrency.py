@@ -74,6 +74,7 @@ class _Lease:
     def __init__(self, scope: _RunSlots, waiting: _Waiting) -> None:
         self.scope = scope
         self.waiting: _Waiting | None = waiting
+        self.admission_lost = False
 
     def release(self) -> None:
         if self.waiting is not None:
@@ -85,7 +86,12 @@ class _Lease:
         identity: _Identity = (self, "", "", "return", "return")
         waiting = self.scope.expect(identity, "return", lambda: False)
         self.waiting = waiting
-        await self.scope._acquire(waiting)
+        try:
+            await self.scope._acquire(waiting)
+        except asyncio.CancelledError:
+            # Record this before slot cleanup closes admission for real cancellation.
+            self.admission_lost = self.scope.stopped
+            raise
 
 
 class _RunSlots:

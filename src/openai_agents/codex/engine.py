@@ -242,6 +242,7 @@ class _TurnControl:
         else:
             admission = nullcontext()
         admitted = False
+        lease: _Lease | None = None
         try:
             async with admission as lease:
                 admitted = True
@@ -265,7 +266,9 @@ class _TurnControl:
             ):
                 if self.slots is not None:
                     self.slots.stop()
-                    if isinstance(error, asyncio.CancelledError) and not admitted:
+                    if isinstance(error, asyncio.CancelledError) and (
+                        not admitted or (lease is not None and lease.admission_lost)
+                    ):
                         # Closed admission must not cancel a returning wrapper's error handoff.
                         return
                 if self.slots is None or not isinstance(error, asyncio.CancelledError):

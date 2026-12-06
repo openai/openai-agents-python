@@ -1888,3 +1888,224 @@ def test_turn_drains_callbacks_when_cleanup_interrupt_cannot_be_sent(
                     await control.finish()
 
     asyncio.run(asyncio.wait_for(run(), 15))
+
+
+@pytest.mark.parametrize("protected", [False, True], ids=["plain", "protected"])
+@pytest.mark.parametrize("parent_stop", ["failure", "interrupt", "deadline"])
+def test_returning_child_lost_admission_preserves_primary_failure(
+    mock_model, monkeypatch, protected, parent_stop
+):
+    import openai_agents.codex.engine as engine_module
+    from openai_agents.codex import ToolError
+    from openai_agents.codex.concurrency import _Lease
+
+    mock_model.respond(
+        _script(
+            'const r = await Promise.all([tools.child({input:"left"}), '
+            'tools.child({input:"right"})]); text(JSON.stringify(r));'
+        )
+    )
+    mock_model.respond(_call("work", {"index": 0}, "same-local-id"))
+    mock_model.respond(_call("work", {"index": 1}, "same-local-id"))
+    mock_model.reply("Successful child complete.")
+
+    async def run():
+        entered, failed_reply, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        release_work, release_reply = asyncio.Event(), asyncio.Event()
+        parent_interrupted = asyncio.Event()
+        calls, completed, extracted = [], [], []
+        controls = {}
+        parent = None
+        original_failure = None
+        bind = engine_module._TurnControl.bind
+        receive = engine_module._receive
+        reacquire = _Lease.reacquire
+        interrupt = engine_module._TurnControl._interrupt_local
+
+        def observe_bind(control, native, request_id):
+            nonlocal parent
+            bind(control, native, request_id)
+            controls[id(native)] = control
+            if control.owns_slots:
+                parent = control
+
+        async def hold_failed_reply(native):
+            nonlocal original_failure
+            reply = await receive(native)
+            control = controls.get(id(native))
+            if (
+                control is not None
+                and control is not parent
+                and control.failure is not None
+                and "method" not in reply
+            ):
+                # Keep the owning failure between callback completion and native
+                # terminal delivery while another child returns through the SDK.
+                original_failure = control.failure
+                failed_reply.set()
+                await release_reply.wait()
+            return reply
+
+        async def observe_reacquire(lease):
+            try:
+                await reacquire(lease)
+            finally:
+                returned.set()
+
+        def observe_interrupt(control):
+            if control is parent:
+                parent_interrupted.set()
+            interrupt(control)
+
+        monkeypatch.setattr(engine_module._TurnControl, "bind", observe_bind)
+        monkeypatch.setattr(engine_module, "_receive", hold_failed_reply)
+        monkeypatch.setattr(_Lease, "reacquire", observe_reacquire)
+        monkeypatch.setattr(engine_module._TurnControl, "_interrupt_local", observe_interrupt)
+
+        @function_tool
+        async def work(index: int) -> str:
+            calls.append(index)
+            if len(calls) == 2:
+                entered.set()
+            await release_work.wait()
+            if index == 0:
+                raise ValueError("original child failure")
+            await failed_reply.wait()
+            completed.append(index)
+            return "kept"
+
+        def extract(result):
+            extracted.append(result)
+            return result.final_output
+
+        child = Agent(
+            model="fixture",
+            tools=[work],
+            subagents=False,
+            concurrency=ToolConcurrency(max_parallel=2, tools=("work",)),
+        )
+        wrapper = child.as_tool(
+            "child", "Run one child.", environment=None, custom_output_extractor=extract
+        )
+        if protected:
+            wrapper.output_transform = lambda text: text
+        agent = Agent(
+            model="gpt-6-sol",
+            tools=[wrapper],
+            subagents=False,
+            concurrency=ToolConcurrency(max_parallel=2),
+        )
+        async with agent.session(environment=None) as session:
+            pending = asyncio.create_task(session.run("Run both children."))
+            stop = None
+            try:
+                await entered.wait()
+                release_work.set()
+                await failed_reply.wait()
+                assert isinstance(original_failure, ToolError)
+                assert original_failure.tool_name == "work"
+                assert isinstance(original_failure.__cause__, ValueError)
+                await returned.wait()
+                # The successful child has lost admission while the failing
+                # child's native reply is still withheld. Neither may run again.
+                assert completed == [1]
+                assert extracted == []
+                if parent_stop == "interrupt":
+                    stop = asyncio.create_task(session.interrupt())
+                    await parent_interrupted.wait()
+                elif parent_stop == "deadline":
+                    stop = asyncio.create_task(asyncio.wait_for(pending, timeout=0))
+                    await parent_interrupted.wait()
+                release_reply.set()
+                if parent_stop == "failure":
+                    with pytest.raises(ToolError) as raised:
+                        await pending
+                    error = raised.value
+                    assert error.code == "tool_error" and error.tool_name == "child"
+                    if protected:
+                        assert str(error) == "Function tool failed"
+                        assert error.__cause__ is None and error.__context__ is None
+                    else:
+                        assert error.__cause__ is original_failure
+                elif parent_stop == "interrupt":
+                    await stop
+                    with pytest.raises(RunError) as raised:
+                        await pending
+                    assert raised.value.code == "turn_aborted"
+                else:
+                    with pytest.raises(asyncio.TimeoutError):
+                        await stop
+                    assert pending.cancelled()
+                assert sorted(calls) == [0, 1]
+                assert completed == [1] and extracted == []
+                assert len(mock_model.requests) == 4
+                for control in controls.values():
+                    assert not control._tasks and not control._pending
+                    assert control._engine is None
+                assert parent.slots._active == 0 and not parent.slots.controls
+            finally:
+                release_work.set()
+                release_reply.set()
+                if not pending.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+                if stop is not None:
+                    await asyncio.gather(stop, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(run(), 20))
+
+
+def test_execution_cancellation_still_interrupts_after_shared_admission_stops():
+    from openai_agents.codex import FunctionTool
+    from openai_agents.codex.concurrency import _RunSlots
+    from openai_agents.codex.engine import _Callbacks, _TurnControl
+
+    async def run():
+        entered = asyncio.Event()
+        replies = []
+
+        class Bridge:
+            def send(self, message):
+                replies.append(json.loads(message))
+
+        async def work(_arguments):
+            entered.set()
+            await asyncio.Event().wait()
+            return "unreachable"
+
+        config = ToolConcurrency(max_parallel=2, tools=("work",))
+        tool = FunctionTool(
+            name="work", description="Read.", parameters={"type": "object"}, handler=work
+        )
+        callbacks = _Callbacks({"work": tool}, None, config, True)
+        control = _TurnControl()
+        control.slots = _RunSlots(config)
+        control.slots.controls.add(control)
+        control.bind(Bridge(), 1)
+        try:
+            control.dispatch(
+                callbacks,
+                {
+                    "id": "rpc",
+                    "params": {
+                        "kind": "function_tool",
+                        "thread_id": "thread",
+                        "turn_id": "turn",
+                        "call_id": "call",
+                        "details": {"tool": "work", "arguments": {}},
+                    },
+                },
+            )
+            await entered.wait()
+            control.slots.stop()
+            control.cancel("rpc")
+            await control.finish()
+            assert control.stopping
+            assert replies == [{"method": "interrupt", "params": {"request_id": 1}}]
+            assert control.failure is None
+            assert not control._tasks and not control._pending
+            assert control.slots._active == 0
+        finally:
+            await control.finish()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
