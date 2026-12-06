@@ -199,7 +199,8 @@ class Session:
                         await asyncio.wait((closing,))
                     except asyncio.CancelledError:
                         continue
-                closing.result()
+                if not closing.cancelled():
+                    closing.exception()  # Observe shutdown failure; preserve caller cancellation.
             raise
 
     @property

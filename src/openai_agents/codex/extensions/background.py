@@ -6,9 +6,10 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from types import TracebackType
 
-from openai_agents.codex.errors import EngineError
+from openai_agents.codex.errors import EngineError, RunError, ToolError
 from openai_agents.codex.events import RunEvent, TurnStarted
 from openai_agents.codex.result import RunResult
+from openai_agents.codex.store import SessionNotFound
 from openai_agents.codex.stream import TurnStream
 
 
@@ -21,7 +22,7 @@ class IndexedEvent:
 
 
 class CursorExpired(RuntimeError):
-    """The bounded event buffer no longer contains the requested cursor."""
+    """The reader fell behind. To read what remains, use after=oldest_index - 1."""
 
     def __init__(self, oldest_index: int) -> None:
         super().__init__("Background turn cursor expired")
@@ -31,14 +32,24 @@ class CursorExpired(RuntimeError):
 class BackgroundTurn:
     """Keep one stream running while trusted application readers disconnect.
 
-    Enter this owner on the stream's event loop. Keep the Session open.
-    Call wait_started() for the turn ID. Join with events(turn_id=..., after=0)
-    or rejoin after the last index you read. Expired positions raise CursorExpired.
-    get_final_result(turn_id=...) works even after the events have expired.
+    Enter the owner on the stream's event loop and keep it open across reader
+    disconnects. The owner consumes the original stream. For Session.stream(),
+    keep the Session open too. Rejoining requires the same process and owner.
 
-    Cancelling a reader leaves the stream running. stop() cancels and drains
-    the stream. Leaving the context also discards its data. Rejoining works
-    only while the same owner remains open in this process.
+    Use wait_started() to get the turn ID. Read events(turn_id=..., after=0)
+    or resume after the last index you saw. A reader that falls behind gets
+    CursorExpired. Await get_final_result(turn_id=...) to observe the result
+    or failure even after earlier events expire.
+
+    Closing a reader leaves the turn running. Calling interrupt() cancels
+    active work and waits for cleanup. Reading an interrupted turn raises
+    asyncio.CancelledError. Leaving the owner context also discards its data.
+
+    Failures are replayed as fresh SDK errors or cancellation errors. Custom
+    RunError subclasses retain their SDK fields on a RunError or ToolError;
+    other application failures use EngineError. The unchanged original is the
+    cause when its exact type cannot be replayed. Treat shared failure data as
+    read-only too.
 
     Authenticate readers and treat shared events and results as read-only.
     They can include private content and provisional text. The buffer
@@ -59,6 +70,7 @@ class BackgroundTurn:
         self._stopping = False
         self._result: RunResult | None = None
         self._error: BaseException | None = None
+        self._error_traceback: TracebackType | None = None
 
     async def __aenter__(self) -> "BackgroundTurn":
         if self._task is not None or self._closed:
@@ -83,11 +95,52 @@ class BackgroundTurn:
         if self._turn_id is None or self._turn_id != turn_id:
             raise ValueError("Background turn ID does not match")
 
+    def _set_error(self, error: BaseException) -> None:
+        self._error = error
+        self._error_traceback = BaseException.__dict__["__traceback__"].__get__(error)
+
     def _raise_error(self) -> None:
-        if isinstance(self._error, asyncio.CancelledError):
-            raise asyncio.CancelledError
-        if self._error is not None:
-            raise self._error
+        error = self._error
+        if error is None:
+            return
+        fields = BaseException.__dict__
+        kind = type(error)
+        state = fields["__dict__"].__get__(error)
+        target: type[BaseException] | None = None
+        attributes: tuple[str, ...] = ()
+        if issubclass(kind, RunError):
+            target = ToolError if issubclass(kind, ToolError) else RunError
+            if kind is SessionNotFound:
+                target = SessionNotFound
+            attributes = ("code", "details", "turn_id", "new_items", "usage", "state")
+            if target is ToolError:
+                attributes += ("tool_name", "call_id")
+        elif issubclass(kind, asyncio.CancelledError):
+            target = asyncio.CancelledError
+        elif kind is EngineError:
+            target = EngineError
+        replay: BaseException
+        if target is not None and all(name in state for name in attributes):
+            # Allocate only SDK-owned types; never interpret application slots or hooks.
+            replay = BaseException.__new__(target, *fields["args"].__get__(error))
+            replay.__dict__.update((name, state[name]) for name in attributes)
+            notes = state.get("__notes__")
+            if isinstance(notes, list):
+                replay.__dict__["__notes__"] = list.copy(notes)
+            if target is kind:
+                replay.__cause__ = fields["__cause__"].__get__(error)
+                replay.__suppress_context__ = fields["__suppress_context__"].__get__(error)
+            else:
+                replay.__cause__ = error
+        else:
+            replay = EngineError("Background turn failed")
+            replay.__cause__ = error
+        source_context = fields["__context__"].__get__(error)
+        try:
+            raise BaseException.with_traceback(replay, self._error_traceback)
+        finally:
+            # An active reader exception must not become part of the source failure.
+            fields["__context__"].__set__(replay, source_context)
 
     def _append(self, event: RunEvent) -> None:
         self._index += 1
@@ -122,7 +175,7 @@ class BackgroundTurn:
                 self._result = result
                 self._append(result)
         except BaseException as error:
-            self._error = error
+            self._set_error(error)
         finally:
             async with self._condition:
                 self._done = True
@@ -177,7 +230,7 @@ class BackgroundTurn:
                 raise EngineError("Stream ended before the result")
             return self._result
 
-    async def stop(self) -> None:
+    async def interrupt(self) -> None:
         """Cancel once and drain cleanup, delaying caller cancellation until it settles."""
         self._require_open()
         task = self._task
@@ -190,15 +243,14 @@ class BackgroundTurn:
         interrupted = False
         while not task.done():
             try:
-                await asyncio.shield(task)
+                await asyncio.wait((task,))
             except asyncio.CancelledError:
-                if not task.cancelled():
-                    interrupted = True
+                interrupted = True
         if task.cancelled():
             # A task cancelled before its first step never enters the stream context.
             await stream.aclose()
             async with self._condition:
-                self._error = asyncio.CancelledError()
+                self._set_error(asyncio.CancelledError())
                 self._done = True
                 self._condition.notify_all()
         else:
@@ -216,7 +268,7 @@ class BackgroundTurn:
                 assert stream is not None
                 await stream.aclose()
             else:
-                await self.stop()
+                await self.interrupt()
         finally:
             async with self._condition:
                 self._closed = True
@@ -224,4 +276,5 @@ class BackgroundTurn:
                 self._events.clear()
                 self._result = None
                 self._error = None
+                self._error_traceback = None
                 self._condition.notify_all()
