@@ -78,6 +78,8 @@ class SessionSettings:
                     t.handler is not None
                     or t.input_transform is not None
                     or t.output_transform is not None
+                    or t.input_guardrails
+                    or t.output_guardrails
                 )
                 for t in agent.tools
             )
@@ -96,6 +98,12 @@ def _policy_fields(tool: FunctionTool) -> list[str]:
         fields.append("output_transform")
     if tool.policy_timeout is not None:
         fields.append("policy_timeout")
+    if tool.input_guardrails:
+        fields.append("input_guardrails")
+    if tool.output_guardrails:
+        fields.append("output_guardrails")
+    if tool.guardrails_before_approval and tool.input_guardrails:
+        fields.append("guardrails_before_approval")
     if fields and tool.needs_approval:
         fields.append("needs_approval")
     return fields
@@ -110,7 +118,15 @@ def settings_for(
         if isinstance(tool, FunctionTool) and (fields := _policy_fields(tool))
     }
     tools = [
-        replace(tool, handler=None, input_transform=None, output_transform=None)
+        replace(
+            tool,
+            handler=None,
+            input_transform=None,
+            output_transform=None,
+            input_guardrails=(),
+            output_guardrails=(),
+            guardrails_before_approval=False,
+        )
         if isinstance(tool, FunctionTool)
         else tool
         for tool in agent.tools

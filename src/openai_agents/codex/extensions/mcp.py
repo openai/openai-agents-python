@@ -22,10 +22,16 @@ from openai_agents.classic.mcp._compat import (
     result_structured_content,
     tool_input_schema,
 )
+from openai_agents.codex.errors import ToolGuardrailTripwire
 from openai_agents.codex.extensions._mcp_stdio import _SandboxMCPServerStdio, sandbox_streams
 from openai_agents.codex.items import ToolCallOutputItem
 from openai_agents.codex.sandbox import Sandbox
-from openai_agents.codex.tool import FunctionTool, _MCPResultTool
+from openai_agents.codex.tool import FunctionTool, _LocalMCPTool, _MCPResultTool
+from openai_agents.codex.tool_guardrails import (
+    ToolGuardrail,
+    _guardrail_dispatch,
+    _GuardrailRejected,
+)
 
 _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
 _OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
@@ -299,6 +305,9 @@ async def mcp_tools(
     output_transform: _OutputTransform | None = None,
     needs_approval: bool = False,
     result_format: Literal["envelope", "mcp"] = "envelope",
+    input_guardrails: tuple[ToolGuardrail, ...] = (),
+    output_guardrails: tuple[ToolGuardrail, ...] = (),
+    guardrails_before_approval: bool = False,
 ) -> list[FunctionTool]:
     """Discover an explicit allowlist on an already connected MCP server.
 
@@ -330,6 +339,10 @@ async def mcp_tools(
         - The limit counts all characters in the encoded result. Oversized output raises.
         - Configure read limits on the transport. It decodes results before this adapter runs.
         - The application controls memory use in a custom transform.
+        - Typed input and output guardrails use the same FunctionTool callback path.
+          Output checks see the encoded result, including its MCP error status.
+          Guarded calls require the SDK's call_tool implementation so the check
+          runs inside the request lock immediately before sending.
         - Native failure status is unavailable through the stock text-only function callback.
 
     Use a bounded subset of Draft 2020-12 with local, nonrecursive ``#/$defs/name``
@@ -427,8 +440,31 @@ async def mcp_tools(
                 raise ValueError("MCP arguments exceed the validation work limit")
             if not validator.is_valid(arguments):
                 raise ValueError("Invalid MCP tool arguments")
+            dispatch = _guardrail_dispatch.get()
+            # Keep this invocation's check local through the request lock and any output transform.
+            _guardrail_dispatch.set(None)
+            if dispatch is not None and type(server).call_tool not in (
+                MCPServerStdio.call_tool,
+                MCPServerSse.call_tool,
+                MCPServerStreamableHttp.call_tool,
+            ):
+                raise ValueError("Guarded MCP calls require the SDK call_tool dispatch boundary")
+
+            async def guarded_dispatch() -> None:
+                check_connection()
+                assert dispatch is not None
+                await dispatch.before(arguments)
+                check_connection()
+
             try:
-                result = await server.call_tool(name, arguments, _dispatch_check=check_connection)
+                result = await server.call_tool(
+                    name,
+                    arguments,
+                    _dispatch_check=guarded_dispatch if dispatch is not None else check_connection,
+                )
+            except (_GuardrailRejected, ToolGuardrailTripwire):
+                # No request was sent. A policy denial does not retire the connection.
+                raise
             except BaseException:
                 valid = False
                 raise
@@ -470,13 +506,18 @@ async def mcp_tools(
                 max_output_chars,
             )
 
-        tool_type = _MCPResultTool if result_format == "mcp" else FunctionTool
+        tool_type = _MCPResultTool if result_format == "mcp" else _LocalMCPTool
+        # Only this callable owns the transport's guarded dispatch boundary.
+        handler.__dict__["_mcp_dispatch_handler"] = handler
         return tool_type(
             name=qualified,
             description=tool.description or "",
             parameters=deepcopy(schema),
             handler=handler,
             needs_approval=approval,
+            input_guardrails=input_guardrails,
+            output_guardrails=output_guardrails,
+            guardrails_before_approval=guardrails_before_approval,
         )
 
     return [make_tool(tool) for tool in selected]

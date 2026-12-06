@@ -1622,7 +1622,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         arguments: dict[str, Any] | None,
         meta: dict[str, Any] | None = None,
         *,
-        _dispatch_check: Callable[[], None] | None = None,
+        _dispatch_check: Callable[[], None | Awaitable[None]] | None = None,
     ) -> CallToolResult:
         """Invoke a tool on the server."""
         if not self.session:
@@ -1637,7 +1637,13 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
 
             async def send() -> CallToolResult:
                 if _dispatch_check is not None:
-                    _dispatch_check()
+                    if self.session is not session:
+                        raise UserError("MCP session changed before tool dispatch")
+                    checked = _dispatch_check()
+                    if inspect.isawaitable(checked):
+                        await checked
+                    if self.session is not session:
+                        raise UserError("MCP session changed before tool dispatch")
                 if meta is None:
                     return await session.call_tool(tool_name, arguments)
                 return cast(
@@ -2540,13 +2546,17 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         meta: dict[str, Any] | None = None,
         *,
         allow_isolated_retry: bool,
-        dispatch_check: Callable[[], None] | None = None,
+        dispatch_check: Callable[[], None | Awaitable[None]] | None = None,
     ) -> CallToolResult:
         async def send() -> CallToolResult:
             if self.session is not session:
                 raise UserError("MCP session changed before tool dispatch")
             if dispatch_check is not None:
-                dispatch_check()
+                checked = dispatch_check()
+                if inspect.isawaitable(checked):
+                    await checked
+                if self.session is not session:
+                    raise UserError("MCP session changed before tool dispatch")
             return await self._call_tool_with_session(session, tool_name, arguments, meta)
 
         try:
@@ -2563,7 +2573,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         meta: dict[str, Any] | None = None,
         *,
         allow_isolated_retry: bool,
-        dispatch_check: Callable[[], None] | None = None,
+        dispatch_check: Callable[[], None | Awaitable[None]] | None = None,
     ) -> tuple[CallToolResult, bool]:
         # Capture the session before yielding to the request task. A reconnect
         # cannot authorize a pending call against the replacement connection.
@@ -2617,7 +2627,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         arguments: dict[str, Any] | None,
         meta: dict[str, Any] | None = None,
         *,
-        _dispatch_check: Callable[[], None] | None = None,
+        _dispatch_check: Callable[[], None | Awaitable[None]] | None = None,
     ) -> CallToolResult:
         if not self.session:
             raise UserError("Server not initialized. Make sure you call `connect()` first.")

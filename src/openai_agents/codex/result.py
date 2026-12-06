@@ -1,8 +1,11 @@
+from __future__ import annotations
+
 import json
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, cast
 
 from openai_agents.codex.items import RunItem
+from openai_agents.codex.tool_guardrails import ToolGuardrailResult
 from openai_agents.codex.usage import Usage
 
 
@@ -27,7 +30,7 @@ class ConversationState(dict[str, Any]):
         return json.dumps(self, allow_nan=False)
 
     @classmethod
-    def from_json(cls, data: str | bytes) -> "ConversationState":
+    def from_json(cls, data: str | bytes) -> ConversationState:
         """Load a snapshot. The engine validates the history when resuming."""
         state = json.loads(data)
         if (
@@ -61,6 +64,13 @@ class RunResult:
     """Snapshot through the end of this turn, ready to pass to another run."""
 
     type: Literal["result"] = field(default="result", init=False)
+
+    guardrail_results: tuple[ToolGuardrailResult, ...] = field(default=(), repr=False)
+    """Trusted live check evidence, excluded from portable state and model history.
+
+    Rejected raw output may be present here. Do not send it to the model or
+    untrusted storage. Output rejection does not reverse an executed effect.
+    """
 
     @property
     def session_id(self) -> str:

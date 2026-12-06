@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
 from types import EllipsisType, ModuleType
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from typing_extensions import deprecated as _deprecated
 
@@ -21,7 +21,9 @@ from openai_agents.codex.errors import (
     EngineError,
     RunError,
     ToolError,
+    ToolGuardrailTripwire,
     _error_info,
+    _GuardrailToolError,
 )
 from openai_agents.codex.events import (
     ItemCompleted,
@@ -43,8 +45,17 @@ from openai_agents.codex.tool import (
     FunctionTool,
     WebSearchTool,
     _InvalidToolArguments,
+    _LocalMCPTool,
     _MCPResultTool,
     _with_numeric_tuple_items,
+)
+from openai_agents.codex.tool_guardrails import (
+    ToolGuardrailContext,
+    ToolGuardrailDecision,
+    ToolGuardrailResult,
+    _guardrail_dispatch,
+    _GuardrailDispatch,
+    _GuardrailRejected,
 )
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
 
@@ -92,7 +103,9 @@ class _TurnControl:
         self._engine: _NativeEngine | None = None
         self._request_id: int | None = None
         self.failure: BaseException | None = None
+        self.guardrail_results: list[ToolGuardrailResult] = []
         self._pending: dict[str, asyncio.Task[None]] = {}
+        self._guardrail_dispatches: dict[str, _GuardrailDispatch] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._tool_locks: dict[str, asyncio.Lock] = {}
 
@@ -118,6 +131,9 @@ class _TurnControl:
 
     def cancel(self, key: str) -> None:
         task = self._pending.pop(key, None)
+        dispatch = self._guardrail_dispatches.get(key)
+        if dispatch is not None:
+            dispatch.cancel_sync_check()
         if task is not None:
             task.cancel()
 
@@ -144,6 +160,7 @@ class _TurnControl:
         await asyncio.sleep(0)
         assert self._engine is not None
         output: bool | dict[str, Any]
+        dispatch_token = _guardrail_dispatch.set(None)
         try:
             if request.kind == "function_tool":
                 # Keep function invocations ordered within each Codex thread.
@@ -158,6 +175,7 @@ class _TurnControl:
                 self.failure = error
                 self.interrupt()
         finally:
+            _guardrail_dispatch.reset(dispatch_token)
             self._pending.pop(key, None)
 
     async def _invoke(
@@ -171,6 +189,8 @@ class _TurnControl:
             tool.input_transform is not None
             or tool.output_transform is not None
             or tool.policy_timeout is not None
+            or tool.input_guardrails
+            or tool.output_guardrails
         ):
             return await self._invoke_with_policy(key, callbacks, request, tool)
         if tool.needs_approval:
@@ -195,6 +215,16 @@ class _TurnControl:
         timeout = tool.policy_timeout if tool.policy_timeout is not None else 30.0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
+        original = tool
+        guarded = bool(tool.input_guardrails or tool.output_guardrails)
+        if guarded:
+            # Bind approval and dispatch to one live tool and policy definition.
+            tool = replace(
+                tool,
+                parameters=deepcopy(tool.parameters),
+                input_guardrails=tuple(tool.input_guardrails),
+                output_guardrails=tuple(tool.output_guardrails),
+            )
         arguments = deepcopy(request.details["arguments"])
         if tool.input_transform is not None:
             arguments = await _apply_policy(
@@ -213,9 +243,96 @@ class _TurnControl:
             # Neither a retained policy value nor approval-handler mutation may
             # change the arguments after their approval.
             arguments = deepcopy(arguments)
+        arguments_prepared = False
+        if guarded and (binding := tool._decorated_handler()) is not None:
+            # Resolve decorated defaults and coercion before checks and approval.
+            prepared = None
+            try:
+                prepared = binding.prepare(arguments)
+            except Exception:
+                pass
+            if prepared is None:
+                raise ToolError(
+                    "Invalid guarded tool arguments", tool_name=tool.name, call_id=request.call_id
+                )
+            arguments = deepcopy(prepared)
+            arguments_prepared = True
+
+        reviewed_actions: dict[int, str | None] = {}
+        check_deadline = deadline
+        dispatch_identity = object()
+
+        async def guard(
+            stage: Literal["before_approval", "dispatch", "after_execution"],
+            output: ToolGuardrailContext | None = None,
+        ) -> str | None:
+            checks = tool.output_guardrails if output is not None else tool.input_guardrails
+            for index, callback in enumerate(checks):
+                context = (
+                    replace(output, arguments=deepcopy(arguments))
+                    if output is not None
+                    else ToolGuardrailContext(
+                        tool_name=tool.name,
+                        call_id=request.call_id,
+                        stage=stage,
+                        arguments=deepcopy(arguments),
+                    )
+                )
+                decision = None
+                try:
+                    decision = await _apply_policy(
+                        callback,
+                        deepcopy(context),
+                        deadline=check_deadline,
+                        tool_name=tool.name,
+                        call_id=request.call_id,
+                    )
+                except ToolError:
+                    # Evaluation failure is a closed verdict, never raw fallback.
+                    pass
+                if not isinstance(decision, ToolGuardrailDecision):
+                    decision = ToolGuardrailDecision.tripwire("Tool guardrail check failed.")
+                if stage == "before_approval" and decision.action == "allow":
+                    reviewed_actions[index] = decision.action_id
+                if (
+                    stage == "dispatch"
+                    and index in reviewed_actions
+                    and (
+                        decision.action == "allow" and decision.action_id != reviewed_actions[index]
+                    )
+                ):
+                    decision = ToolGuardrailDecision.tripwire("Tool action changed after approval.")
+                self.guardrail_results.append(
+                    ToolGuardrailResult(
+                        context=context,
+                        decision=decision,
+                        check_index=index,
+                    )
+                )
+                if decision.action == "tripwire":
+                    failure = ToolGuardrailTripwire(
+                        decision.feedback or "Tool guardrail tripwire",
+                        tool_name=tool.name,
+                        call_id=request.call_id,
+                    )
+                    failure._dispatch_identity = dispatch_identity
+                    raise failure
+                if decision.action == "reject":
+                    return decision.feedback
+            return None
+
+        def rejected(feedback: str) -> dict[str, Any]:
+            return {"success": False, "contentItems": [{"type": "inputText", "text": feedback}]}
+
+        if guarded and tool.needs_approval and tool.guardrails_before_approval:
+            feedback = await guard("before_approval")
+            if feedback is not None:
+                return rejected(feedback)
         if tool.needs_approval:
             review = deepcopy(request)
             review.details["arguments"] = deepcopy(arguments)
+            if reviewed_actions:
+                review.details["guardrail_actions"] = dict(reviewed_actions)
             approved = False
             if callbacks.approve is not None:
                 approved = await _apply_policy(
@@ -238,20 +355,78 @@ class _TurnControl:
                 }
 
         def check() -> None:
+            if guarded and (
+                callbacks.functions.get(tool.name) is not original
+                or original.name != tool.name
+                or original.handler is not tool.handler
+                or original.parameters != tool.parameters
+                or original.needs_approval != tool.needs_approval
+                or original.input_transform is not tool.input_transform
+                or original.output_transform is not tool.output_transform
+                or original.policy_timeout != tool.policy_timeout
+                or original.guardrails_before_approval != tool.guardrails_before_approval
+                or tuple(original.input_guardrails) != tool.input_guardrails
+                or tuple(original.output_guardrails) != tool.output_guardrails
+            ):
+                raise ToolError(
+                    "Tool binding changed after review",
+                    tool_name=tool.name,
+                    call_id=request.call_id,
+                )
             if key not in self._pending or self.stopping or loop.time() >= deadline:
                 raise ToolError(
                     "Function tool policy expired", tool_name=tool.name, call_id=request.call_id
                 )
 
+        async def before(final_arguments: dict[str, Any]) -> None:
+            check()
+            if final_arguments != arguments:
+                raise ToolError(
+                    "Tool arguments changed after review",
+                    tool_name=tool.name,
+                    call_id=request.call_id,
+                )
+            feedback = await guard("dispatch")
+            check()
+            if final_arguments != arguments:
+                raise ToolError(
+                    "Tool arguments changed during check",
+                    tool_name=tool.name,
+                    call_id=request.call_id,
+                )
+            if feedback is not None:
+                raise _GuardrailRejected(feedback)
+
         check()
         output = None
         cancelled = False
+        dispatch = (
+            _GuardrailDispatch(before, loop, deadline, identity=dispatch_identity)
+            if guarded
+            else None
+        )
+        if dispatch is not None:
+            self._guardrail_dispatches[key] = dispatch
+        token = _guardrail_dispatch.set(dispatch)
         try:
-            output = await _call_function(tool, arguments, request.call_id, check=check)
+            output = await _call_function(
+                tool,
+                deepcopy(arguments) if guarded else arguments,
+                request.call_id,
+                check=check,
+                arguments_prepared=arguments_prepared,
+            )
+        except _GuardrailRejected as rejection:
+            return rejected(rejection.feedback)
+        except (ToolGuardrailTripwire, _GuardrailToolError):
+            raise
         except asyncio.CancelledError:
             cancelled = True
         except Exception:
             pass
+        finally:
+            _guardrail_dispatch.reset(token)
+            self._guardrail_dispatches.pop(key, None)
         if cancelled:
             # Preserve cancellation without leaking a handler's message or exception chain.
             raise asyncio.CancelledError
@@ -259,11 +434,34 @@ class _TurnControl:
             # Handler failures can include data that an output policy would have
             # removed. Raise outside the handler's exception context.
             raise ToolError("Function tool failed", tool_name=tool.name, call_id=request.call_id)
+        if guarded:
+            check_deadline = loop.time() + timeout
+            context = ToolGuardrailContext(
+                tool_name=tool.name,
+                call_id=request.call_id,
+                stage="after_execution",
+                arguments=deepcopy(arguments),
+                output=output["contentItems"][0]["text"],
+                executed=not output.get("invalidArguments", False),
+                success=output["success"],
+            )
+            # Withheld output must not remain in traceback locals as a raw dictionary.
+            invalid_arguments = output.get("invalidArguments", False)
+            del output
+            feedback = await guard("after_execution", context)
+            if feedback is not None:
+                return rejected(feedback)
+            output = {
+                "success": context.success,
+                "contentItems": [{"type": "inputText", "text": context.output}],
+            }
+            if invalid_arguments:
+                output["invalidArguments"] = True
         if tool.output_transform is not None:
             text = await _apply_policy(
                 tool.output_transform,
                 output["contentItems"][0].pop("text"),
-                deadline=loop.time() + timeout,
+                deadline=check_deadline if guarded else loop.time() + timeout,
                 tool_name=tool.name,
                 call_id=request.call_id,
             )
@@ -450,6 +648,8 @@ class Engine:
                 t.input_transform is not None
                 or t.output_transform is not None
                 or t.policy_timeout is not None
+                or t.input_guardrails
+                or t.output_guardrails
                 for t in functions.values()
             )
         ):
@@ -556,8 +756,11 @@ class Engine:
                 model_context_window=data["model_context_window"],
             )
             result = _turn_result(data, items, usage, ConversationState(data["state"]))
+            result.guardrail_results = tuple(control.guardrail_results)
             finished = True
         except RunError as failure:
+            if control is not None:
+                failure.guardrail_results = tuple(control.guardrail_results)
             finished = control is None or control.failure is None
             failure.turn_id = turn_id
             failure.new_items = items
@@ -695,15 +898,34 @@ async def _call_function(
     *,
     check: Callable[[], None] | None = None,
     recover_argument_errors: bool = False,
+    arguments_prepared: bool = False,
 ) -> dict[str, Any]:
-    handler = tool._handler_for_call(check, recover_argument_errors=recover_argument_errors)
+    handler = tool._handler_for_call(
+        check,
+        recover_argument_errors=recover_argument_errors,
+        arguments_prepared=arguments_prepared,
+    )
     try:
         output: str | Awaitable[str]
+        dispatch = _guardrail_dispatch.get()
+        if (
+            dispatch is not None
+            and tool._decorated_handler() is None
+            and not (
+                isinstance(tool, _LocalMCPTool)
+                and getattr(handler, "_mcp_dispatch_handler", None) is handler
+            )
+        ):
+            # Nested calls cannot use this handler's guardrail dispatch.
+            _guardrail_dispatch.set(None)
+            await dispatch.before(arguments)
         output = handler(arguments)
         if inspect.isawaitable(output):
             output = await output
         if not isinstance(output, str):
             raise TypeError("Handler must return text")
+    except _GuardrailRejected:
+        raise
     except _InvalidToolArguments:
         return {
             "success": False,
@@ -719,6 +941,22 @@ async def _call_function(
             ],
         }
     except Exception as error:
+        if (
+            isinstance(error, ToolGuardrailTripwire)
+            and dispatch is not None
+            and error._dispatch_identity is dispatch.identity
+        ):
+            # Only this invocation's dispatch can stop it without a handler-error wrapper.
+            raise
+        if isinstance(error, _GuardrailToolError) or (
+            isinstance(error, ToolGuardrailTripwire)
+            and error._dispatch_identity is not None
+            and error.guardrail_results
+        ):
+            # Preserve child evidence without promoting its tripwire to this call.
+            raise _GuardrailToolError(
+                "Function tool failed", tool_name=tool.name, call_id=call_id
+            ) from error
         raise ToolError(
             f"Function tool {tool.name!r} failed: {error}", tool_name=tool.name, call_id=call_id
         ) from error

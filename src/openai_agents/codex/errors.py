@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 from typing import Any
 
 from openai_agents.codex.items import RunItem
 from openai_agents.codex.result import ConversationState
+from openai_agents.codex.tool_guardrails import ToolGuardrailResult
 from openai_agents.codex.usage import Usage
 
 
@@ -28,6 +31,7 @@ class RunError(EngineError):
         self.turn_id: str | None = None
         self.new_items: list[RunItem] = []
         self.usage = Usage(responses=[])
+        self.guardrail_results: tuple[ToolGuardrailResult, ...] = ()
         self.state: ConversationState | None = None
         """Snapshot for a settled interruption or supported terminal refusal, when available."""
 
@@ -60,6 +64,20 @@ class ToolError(RunError):
         super().__init__(message, code="tool_error")
         self.tool_name = tool_name
         self.call_id = call_id
+
+
+class ToolGuardrailTripwire(ToolError):
+    """The turn stopped at a tool check. Inspect guardrail_results for evidence.
+
+    An output tripwire follows execution; inspect the triggering context before
+    deciding whether any retry is safe. The SDK never automatically retries it.
+    """
+
+    _dispatch_identity: object | None = None
+
+
+class _GuardrailToolError(ToolError):
+    """A sanitized parent failure retaining an SDK-owned nested guardrail failure."""
 
 
 def _retryable(code: str, status: int | None) -> bool | None:

@@ -450,6 +450,8 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
             or tool.input_transform is not None
             or tool.output_transform is not None
             or tool.policy_timeout is not None
+            or tool.input_guardrails
+            or tool.output_guardrails
         ):
             raise ValueError("Expected a manual async function tool without policies")
 

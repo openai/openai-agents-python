@@ -4,7 +4,7 @@ from openai_agents.codex.agent import Agent, Reasoning, Runner
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy, ApprovalRequest
 from openai_agents.codex.engine import Engine, codex_version
 from openai_agents.codex.environment import Environment, LocalEnvironment
-from openai_agents.codex.errors import EngineError, RunError, ToolError
+from openai_agents.codex.errors import EngineError, RunError, ToolError, ToolGuardrailTripwire
 from openai_agents.codex.events import (
     CommandOutputDelta,
     GuardianAssessment,
@@ -51,6 +51,12 @@ from openai_agents.codex.store import (
 )
 from openai_agents.codex.stream import TurnStream
 from openai_agents.codex.tool import FunctionTool, Tool, WebSearchTool, function_tool
+from openai_agents.codex.tool_guardrails import (
+    ToolGuardrail,
+    ToolGuardrailContext,
+    ToolGuardrailDecision,
+    ToolGuardrailResult,
+)
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
 
 from .version import __version__
@@ -110,6 +116,11 @@ __all__ = [
     "ToolCallItem",
     "ToolCallOutputItem",
     "ToolError",
+    "ToolGuardrail",
+    "ToolGuardrailContext",
+    "ToolGuardrailDecision",
+    "ToolGuardrailResult",
+    "ToolGuardrailTripwire",
     "TurnResult",
     "TurnStream",
     "TurnStarted",

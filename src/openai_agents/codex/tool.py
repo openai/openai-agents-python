@@ -11,6 +11,7 @@ from pydantic.fields import FieldInfo
 from typing_extensions import TypedDict
 
 from openai_agents.codex._threads import run_sync
+from openai_agents.codex.tool_guardrails import ToolGuardrail, _guardrail_dispatch
 
 InputTransform: TypeAlias = Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
 OutputTransform: TypeAlias = Callable[[str], str | Awaitable[str]]
@@ -23,7 +24,8 @@ class _InvalidToolArguments(Exception):
 @dataclass(frozen=True)
 class _FunctionHandler:
     handler: Callable[[dict[str, Any]], Awaitable[str]]
-    invoke: Callable[[dict[str, Any], Callable[[], None] | None, bool], Awaitable[str]]
+    invoke: Callable[[dict[str, Any], Callable[[], None] | None, bool, bool], Awaitable[str]]
+    prepare: Callable[[dict[str, Any]], dict[str, Any]]
 
 
 @dataclass(kw_only=True)
@@ -66,6 +68,8 @@ class FunctionTool:
 
     Transformations default to 30 seconds. With no transformations, None preserves
     existing behavior; a finite timeout also enables bounded approval alone.
+    Typed guardrails use the same default bound. Input checks share the approval
+    deadline; output checks and output transformation share a separate deadline.
     Callbacks must not perform protected effects: timeouts discard late results
     but cannot stop synchronous threads or cancellation-resistant application code.
     Each process allows 32 concurrent evaluations and 32 synchronous workers.
@@ -82,6 +86,19 @@ class FunctionTool:
     automatically show the definition when discovery is unavailable.
     """
 
+    input_guardrails: tuple[ToolGuardrail, ...] = ()
+    """Check final arguments at Agent/Session dispatch.
+
+    Return allow, reject with feedback, or tripwire. Calling handler directly is
+    trusted application code and bypasses the Agent/Session policy pipeline.
+    """
+
+    output_guardrails: tuple[ToolGuardrail, ...] = ()
+    """Check completed output before forwarding. Rejection cannot undo the call."""
+
+    guardrails_before_approval: bool = False
+    """Also run input checks before review, then always recheck at dispatch."""
+
     def __post_init__(self) -> None:
         if self.policy_timeout is not None and (
             not math.isfinite(self.policy_timeout) or self.policy_timeout <= 0
@@ -89,7 +106,11 @@ class FunctionTool:
             raise ValueError("policy_timeout must be finite and greater than zero")
 
     def _handler_for_call(
-        self, check: Callable[[], None] | None, *, recover_argument_errors: bool = False
+        self,
+        check: Callable[[], None] | None,
+        *,
+        recover_argument_errors: bool = False,
+        arguments_prepared: bool = False,
     ) -> Callable[[dict[str, Any]], str | Awaitable[str]]:
         """Bind this call's check without deciding where to schedule the handler."""
         handler = self.handler
@@ -98,7 +119,9 @@ class FunctionTool:
         if binding is not None:
 
             async def decorated(arguments: dict[str, Any]) -> str:
-                return await binding.invoke(arguments, check, recover_argument_errors)
+                return await binding.invoke(
+                    arguments, check, recover_argument_errors, arguments_prepared
+                )
 
             return decorated
         if check is None or inspect.iscoroutinefunction(handler):
@@ -154,7 +177,11 @@ def _with_numeric_tuple_items(schema: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
-class _MCPResultTool(FunctionTool):
+class _LocalMCPTool(FunctionTool):
+    """An application-owned MCP call with an internal dispatch boundary."""
+
+
+class _MCPResultTool(_LocalMCPTool):
     """A live MCP binding whose JSON result is an object in Code Mode."""
 
 
@@ -182,6 +209,9 @@ def function_tool(
     output_transform: OutputTransform | None = None,
     policy_timeout: float | None = None,
     defer_loading: bool = False,
+    input_guardrails: tuple[ToolGuardrail, ...] = (),
+    output_guardrails: tuple[ToolGuardrail, ...] = (),
+    guardrails_before_approval: bool = False,
 ) -> FunctionTool: ...
 
 
@@ -195,6 +225,9 @@ def function_tool(
     output_transform: OutputTransform | None = None,
     policy_timeout: float | None = None,
     defer_loading: bool = False,
+    input_guardrails: tuple[ToolGuardrail, ...] = (),
+    output_guardrails: tuple[ToolGuardrail, ...] = (),
+    guardrails_before_approval: bool = False,
 ) -> Callable[[_Function], FunctionTool]: ...
 
 
@@ -208,6 +241,9 @@ def function_tool(
     output_transform: OutputTransform | None = None,
     policy_timeout: float | None = None,
     defer_loading: bool = False,
+    input_guardrails: tuple[ToolGuardrail, ...] = (),
+    output_guardrails: tuple[ToolGuardrail, ...] = (),
+    guardrails_before_approval: bool = False,
 ) -> FunctionTool | Callable[[_Function], FunctionTool]:
     """Turn a sync or async function into a tool using its signature and docstring.
 
@@ -233,9 +269,11 @@ def function_tool(
             arguments: dict[str, Any],
             check: Callable[[], None] | None,
             recover_argument_errors: bool,
+            arguments_prepared: bool = False,
         ) -> str:
             try:
-                validated = adapter.validate_python(arguments)
+                # Guarded calls were validated before review; bind that same prepared value.
+                validated = arguments if arguments_prepared else adapter.validate_python(arguments)
             except ValidationError:
                 if not recover_argument_errors:
                     raise
@@ -244,7 +282,16 @@ def function_tool(
             # Expand **kwargs separately so Python catches duplicate keywords.
             extra = bound.arguments.pop(kwargs_name) if kwargs_name else {}
 
+            dispatch = _guardrail_dispatch.get()
+            # Only this invocation may use the captured dispatch, including across worker waits.
+            _guardrail_dispatch.set(None)
+            asynchronous = inspect.iscoroutinefunction(fn)
+            if dispatch is not None and asynchronous:
+                await dispatch.before(validated)
+
             def invoke() -> Any:
+                if dispatch is not None and not asynchronous:
+                    dispatch.before_sync(validated)
                 if check is not None:
                     check()
                 return fn(*bound.args, **bound.kwargs, **extra)
@@ -260,9 +307,16 @@ def function_tool(
             return _result_adapter.dump_json(result).decode()
 
         async def handler(arguments: dict[str, Any]) -> str:
-            return await invoke_with_check(arguments, None, False)
+            # Direct application calls do not inherit a surrounding SDK dispatch.
+            token = _guardrail_dispatch.set(None)
+            try:
+                return await invoke_with_check(arguments, None, False)
+            finally:
+                _guardrail_dispatch.reset(token)
 
-        handler.__dict__["_invoke_with_check"] = _FunctionHandler(handler, invoke_with_check)
+        handler.__dict__["_invoke_with_check"] = _FunctionHandler(
+            handler, invoke_with_check, adapter.validate_python
+        )
 
         return FunctionTool(
             name=name,
@@ -274,6 +328,9 @@ def function_tool(
             output_transform=output_transform,
             policy_timeout=policy_timeout,
             defer_loading=defer_loading,
+            input_guardrails=input_guardrails,
+            output_guardrails=output_guardrails,
+            guardrails_before_approval=guardrails_before_approval,
         )
 
     return decorate if func is None else decorate(func)
