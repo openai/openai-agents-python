@@ -562,6 +562,8 @@ Resources remain explicitly paginated. Pass the `nextCursor` from `list_resource
 
 Every agent run calls `list_tools()` on each MCP server. Remote servers can introduce noticeable latency, so all of the MCP server classes expose a `cache_tools_list` option. Set it to `True` only if you are confident that the tool definitions do not change frequently. To force a fresh list later, call `invalidate_tools_cache()` on the server instance.
 
+With `cache_tools_list=False`, `call_tool()` can still use the last tool list to check required arguments. If you reconnect the same server instance, run `await server.list_tools()` before calling `server.call_tool()` directly. If you use a dynamic tool filter, pass `run_context` and `agent` to `list_tools()`.
+
 When caching is enabled, each `list_tools()` result contains detached copies of the cached tool definitions, including nested input schemas. Dynamic tool-filter callbacks also inspect detached copies. Mutating a returned tool or a tool received by a filter therefore does not change the server's cached schema or later `list_tools()` results.
 
 ## Tracing
