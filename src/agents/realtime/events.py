@@ -59,8 +59,17 @@ class RealtimeHandoffEvent:
     type: Literal["handoff"] = "handoff"
 
 
+class _RealtimeToolCallEvent:
+    call_id: str | None = None
+    """The ID of the tool call, if available.
+
+    The ID is stored outside the dataclass fields. asdict and astuple omit it.
+    Use copy.copy to keep it when copying an event.
+    """
+
+
 @dataclass
-class RealtimeToolStart:
+class RealtimeToolStart(_RealtimeToolCallEvent):
     """An agent is starting a tool call."""
 
     agent: RealtimeAgent
@@ -77,9 +86,27 @@ class RealtimeToolStart:
 
     type: Literal["tool_start"] = "tool_start"
 
+    def __init__(
+        self,
+        agent: RealtimeAgent,
+        tool: Tool,
+        arguments: str,
+        info: RealtimeEventInfo,
+        type: Literal["tool_start"] = "tool_start",
+        *,
+        call_id: str | None = None,
+    ) -> None:
+        self.agent = agent
+        self.tool = tool
+        self.arguments = arguments
+        self.info = info
+        self.type = type
+        if call_id is not None:
+            self.call_id = call_id
+
 
 @dataclass
-class RealtimeToolEnd:
+class RealtimeToolEnd(_RealtimeToolCallEvent):
     """An agent has ended a tool call."""
 
     agent: RealtimeAgent
@@ -98,6 +125,26 @@ class RealtimeToolEnd:
     """Common info for all events, such as the context."""
 
     type: Literal["tool_end"] = "tool_end"
+
+    def __init__(
+        self,
+        agent: RealtimeAgent,
+        tool: Tool,
+        arguments: str,
+        output: Any,
+        info: RealtimeEventInfo,
+        type: Literal["tool_end"] = "tool_end",
+        *,
+        call_id: str | None = None,
+    ) -> None:
+        self.agent = agent
+        self.tool = tool
+        self.arguments = arguments
+        self.output = output
+        self.info = info
+        self.type = type
+        if call_id is not None:
+            self.call_id = call_id
 
 
 @dataclass

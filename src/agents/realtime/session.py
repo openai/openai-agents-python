@@ -960,6 +960,7 @@ class RealtimeSession(RealtimeModelListener):
                 output=output,
                 agent=agent,
                 arguments=tool_call.arguments,
+                call_id=tool_call.call_id,
             ),
         )
 
@@ -989,6 +990,7 @@ class RealtimeSession(RealtimeModelListener):
                     output=rejection_message,
                     agent=agent,
                     arguments=event.arguments,
+                    call_id=event.call_id,
                 ),
             )
         )
@@ -1359,6 +1361,7 @@ class RealtimeSession(RealtimeModelListener):
                         tool=func_tool,
                         agent=agent,
                         arguments=event.arguments,
+                        call_id=event.call_id,
                     )
                 )
                 if self._closing or self._closed:
@@ -1392,6 +1395,7 @@ class RealtimeSession(RealtimeModelListener):
                             output=result,
                             agent=agent,
                             arguments=event.arguments,
+                            call_id=event.call_id,
                         ),
                     )
                 )
