@@ -152,7 +152,7 @@ async fn serve(
     output: Output,
     mut stopped: oneshot::Receiver<()>,
 ) -> Result<()> {
-    let mut session = None;
+    let mut session: Option<harness::Session> = None;
     let result = async {
         loop {
             let message = tokio::select! {
@@ -168,12 +168,19 @@ async fn serve(
                 _ => bail!("expected a request"),
             };
             let params = request.params.unwrap_or_default();
-            let result = match (request.method.as_str(), session.as_ref()) {
-                ("open", None) => harness::open(params, &paths, &mut stopped).await.map(|opened| {
-                    let reply = json!({"thread_id": opened.thread_id});
-                    session = Some(opened);
-                    reply
-                }),
+            let result = match (request.method.as_str(), session.as_mut()) {
+                ("open", None) | ("handoff", Some(_)) => {
+                    let resume = if let Some(mut previous) = session.take() {
+                        let resume = previous.suspended.take();
+                        previous.close().await?;
+                        Some(resume.context("no pending handoff")?)
+                    } else { None };
+                    harness::open(params, &paths, &mut stopped, resume).await.map(|opened| {
+                        let reply = json!({"thread_id": opened.thread_id});
+                        session = Some(opened);
+                        reply
+                    })
+                }
                 ("model_step", None) => harness::step::run(params, &paths, &mut stopped, &output).await,
                 ("prepare", Some(opened)) => opened.prepare().await,
                 ("run", Some(opened)) => {

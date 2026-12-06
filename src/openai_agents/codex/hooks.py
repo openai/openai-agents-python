@@ -1,5 +1,45 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import Any, Literal, TypeAlias, get_args
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, get_args
+
+if TYPE_CHECKING:
+    from openai_agents.codex.agent import Agent
+
+
+class RunHooks:
+    """Observe the active Python agent in a run or session.
+
+    Override the async methods you need. Each receives the object passed as
+    `context`. It stays in the application. The SDK ignores callback return
+    values. An exception stops the run, including any pending transfer.
+    The end hook runs after the session saves the answer. Interrupting a
+    transfer before the target starts closes the session and leaves the
+    last committed snapshot intact. Completed tool effects remain.
+
+    ```python
+    from openai_agents.codex import Agent, RunHooks
+
+    class Watch(RunHooks):
+        async def on_agent_end(self, context, agent, output):
+            context.append((agent, output))
+
+    forecast = Agent(name="Forecast", model="gpt-6.2-sol")
+    triage = Agent(model="gpt-6.2-sol", handoffs=[forecast])
+    answers = []
+    result = await triage.run("Will it rain?", hooks=Watch(), context=answers)
+    ```
+    """
+
+    async def on_agent_start(self, context: Any, agent: Agent) -> None:
+        """Called before the agent's first request in a turn or after a transfer."""
+
+    async def on_handoff(self, context: Any, from_agent: Agent, to_agent: Agent) -> None:
+        """Called when control passes to another agent, before its start hook."""
+
+    async def on_agent_end(self, context: Any, agent: Agent, output: str) -> None:
+        """Called with the final answer. Intermediate messages do not trigger this hook."""
+
 
 HookEvent: TypeAlias = Literal[
     "SessionStart",

@@ -169,7 +169,7 @@ impl ConversationState {
     }
 }
 
-// A private, single-root checkpoint for the step experiment only.
+// A private single-root checkpoint from a model step or a live handoff.
 pub(crate) async fn restore_step(
     mut history: StoredThreadHistory,
     store: &InMemoryThreadStore,

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Coroutine
 from contextlib import AbstractAsyncContextManager, aclosing, nullcontext
 from copy import deepcopy
 from os import PathLike
 from types import EllipsisType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from typing_extensions import deprecated as _deprecated
@@ -28,6 +28,7 @@ from openai_agents.codex.stream import _turn_stream
 
 if TYPE_CHECKING:
     from openai_agents.codex.agent import Agent
+    from openai_agents.codex.hooks import RunHooks
 
 
 class _Turn:
@@ -36,12 +37,30 @@ class _Turn:
         self.events: asyncio.Queue[RunEvent | BaseException] = asyncio.Queue()
         self.advance = asyncio.Event()
         self.reader: asyncio.Task[BaseException | None]
+        self.observer: asyncio.Task[None] | None = None
+
+    async def observe(self, callback: Coroutine[Any, Any, None]) -> None:
+        if self.control.stopping:
+            callback.close()
+            return
+        self.observer = asyncio.create_task(callback)
+        try:
+            await self.observer
+        except asyncio.CancelledError:
+            if not self.control.stopping:
+                raise
+        finally:
+            self.observer = None
 
     async def stop(self) -> None:
         if self.reader.done():
             return
         self.advance.set()
         self.control.interrupt()
+        if self.observer is asyncio.current_task():
+            return
+        if self.observer is not None:
+            self.observer.cancel()
         cancelled = False
         while not self.reader.done():
             try:
@@ -73,9 +92,13 @@ class Session:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
+        hooks: RunHooks | None = None,
+        context: Any = None,
         provider: ModelProvider | None = None,
     ) -> None:
         self._agent = agent
+        self._hooks = hooks
+        self._context = context
         self._provider = _provider(provider)
         if session_id is not None:
             _validate_id(session_id)
@@ -259,8 +282,25 @@ class Session:
                     if not isinstance(stopped, _Interrupted) and not _is_resumable_refusal(stopped):
                         raise
                     outcome = stopped
-                record.state = deepcopy(outcome.state)
+                if isinstance(outcome, _Interrupted) and outcome.state is None:
+                    # A suspended transfer has no portable checkpoint. Keep the last
+                    # committed state and close without submitting a target request.
+                    self._callbacks = None
+                    await self._engine._close()
+                else:
+                    record.state = deepcopy(outcome.state)
             self._state = record.state
+            if (
+                self._hooks is not None
+                and isinstance(outcome, RunResult)
+                and outcome.final_output is not None
+            ):
+                assert self._callbacks is not None
+                await turn.observe(
+                    self._hooks.on_agent_end(
+                        self._context, self._callbacks.agent, outcome.final_output
+                    )
+                )
             turn.events.put_nowait(outcome)
             return None
         except (Exception, asyncio.CancelledError) as failure:
@@ -279,7 +319,26 @@ class Session:
             self._turn = None
 
     async def _forward(self, turn: _Turn, text: str, callbacks: _Callbacks) -> RunResult:
-        async with aclosing(self._engine._stream_turn(text, callbacks, turn.control)) as events:
+        async def activate(next_callbacks: _Callbacks) -> None:
+            previous = self._callbacks
+            self._callbacks = next_callbacks
+            if self._hooks is not None:
+                if previous is not None and previous is not next_callbacks:
+                    await turn.observe(
+                        self._hooks.on_handoff(self._context, previous.agent, next_callbacks.agent)
+                    )
+                await turn.observe(self._hooks.on_agent_start(self._context, next_callbacks.agent))
+
+        await activate(callbacks)
+        if self._hooks is not None and turn.control.stopping:
+            state = self.snapshot()
+            if state is None:
+                state = ConversationState(await self._engine._request("prepare", {}))
+                self._engine._save_settings(state)
+            raise _Interrupted(state)
+        async with aclosing(
+            self._engine._stream_turn(text, callbacks, turn.control, on_handoff=activate)
+        ) as events:
             async for event in events:
                 if isinstance(event, RunResult):
                     return event

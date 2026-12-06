@@ -13,7 +13,7 @@ from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
-from openai_agents.codex.hooks import Hook
+from openai_agents.codex.hooks import Hook, RunHooks
 from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -48,7 +48,19 @@ class Agent:
     """The model ID to use for inference."""
 
     name: str | None = None
-    """Deprecated. Omit `name` and keep any display label in your application."""
+    """A handoff target needs a name. Other agents can omit it."""
+
+    handoffs: list["Agent"] = field(default_factory=list)
+    """Agents the model can transfer this conversation to.
+
+    Each named target adds a `transfer_to_<name>` tool. The target gets the
+    history, uses its own model, instructions and tools, and stays active in
+    the live session. It shares the session's provider and environment. Supply
+    the active agent again to restore its tools or handoffs from storage.
+    The first valid handoff in a batch takes effect after the batch finishes.
+    Only the main agent can transfer. Close native subagents first.
+    Use `as_tool()` when a specialist should return control to the caller.
+    """
 
     instructions: str | None = None
     """Replace the model's Codex base prompt. Use `None` for the default or `""` to clear it."""
@@ -151,9 +163,14 @@ class Agent:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
+        hooks: RunHooks | None = None,
+        context: Any = None,
         provider: ModelProvider | None = None,
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
+
+        Pass `hooks=RunHooks()` and `context=` to observe each turn in Python.
+        Supply them again when reopening the session.
 
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
@@ -166,6 +183,8 @@ class Agent:
             state=state,
             storage=storage,
             session_id=session_id,
+            hooks=hooks,
+            context=context,
             provider=provider,
         )
 
@@ -180,11 +199,16 @@ class Agent:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
+        hooks: RunHooks | None = None,
+        context: Any = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
+
+        Pass a `RunHooks` instance and optional `context` to observe agent
+        activation, handoffs and the final answer. Set command hooks on the agent.
 
         The following arguments are deprecated.
 
@@ -197,6 +221,11 @@ class Agent:
         text = _turn_input(input, text)
         run_steps = _model_steps.get()
         if run_steps is not None:
+            if self.handoffs or hooks is not None or context is not None:
+                raise RunError(
+                    "Model steps cannot run Python lifecycle hooks or handoffs",
+                    code="unsupported_step",
+                )
             options = (
                 workspace,
                 sandbox,
@@ -224,6 +253,8 @@ class Agent:
                 state=state,
                 storage=storage,
                 session_id=session_id,
+                hooks=hooks,
+                context=context,
                 provider=provider,
                 store=store,
                 conversation_id=conversation_id,
@@ -242,11 +273,15 @@ class Agent:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
+        hooks: RunHooks | None = None,
+        context: Any = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
+
+        The `hooks` and `context` arguments work as in `run()`.
 
         The following arguments are deprecated.
 
@@ -270,6 +305,8 @@ class Agent:
                     state=conversation.state,
                     storage=storage,
                     session_id=session_id,
+                    hooks=hooks,
+                    context=context,
                     provider=provider,
                 ) as session,
                 aclosing(session.stream(text)) as events,

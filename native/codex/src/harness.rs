@@ -1,3 +1,4 @@
+mod handoff;
 mod mcp_results;
 pub(crate) mod step;
 
@@ -67,6 +68,8 @@ struct OpenParams {
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
     dynamic_tools: Vec<DynamicToolSpec>,
+    #[serde(default)]
+    handoff_tools: HashSet<String>,
     #[serde(default)]
     mcp_result_tools: HashSet<String>,
     web_search: bool,
@@ -264,6 +267,9 @@ impl ModelResponseInterceptor for Attempt {
 
 pub struct Session {
     refusals: Arc<RefusalIds>,
+    handoffs: Arc<handoff::Handoffs>,
+    pub suspended: Option<handoff::Resume>,
+    resume_turn: Option<String>,
     thread: Arc<CodexThread>,
     pub thread_id: ThreadId,
     manager: Arc<ThreadManager>,
@@ -294,11 +300,12 @@ pub async fn open(
     params: Value,
     paths: &Arg0DispatchPaths,
     stopped: &mut tokio::sync::oneshot::Receiver<()>,
+    resume: Option<handoff::Resume>,
 ) -> Result<Session> {
     let params: OpenParams = serde_json::from_value(params).map_err(|e| {
         RunFailure::new("invalid_input", format!("invalid session parameters: {e}"))
     })?;
-    open_inner(params, paths, stopped, None).await
+    open_inner(params, paths, stopped, None, resume).await
 }
 
 async fn open_inner(
@@ -306,6 +313,7 @@ async fn open_inner(
     paths: &Arg0DispatchPaths,
     stopped: &mut tokio::sync::oneshot::Receiver<()>,
     step: Option<step::Options<'_>>,
+    resume: Option<handoff::Resume>,
 ) -> Result<Session> {
     if params.model.trim().is_empty() {
         return Err(RunFailure::new("invalid_input", "model is required").into());
@@ -398,12 +406,18 @@ async fn open_inner(
     let store = Arc::new(InMemoryThreadStore::default());
     let graph = Arc::new(AgentGraph::default());
     let step_tools = step.as_ref().map(|s| s.tools);
-    let initial_history = match params.state {
-        Some(state) => state
-            .restore(&store, &graph, &config, &params.dynamic_tools)
-            .await
-            .map_err(|e| RunFailure::new("invalid_state", format!("{e:#}")))?,
-        None => InitialHistory::New,
+    let resume_turn = resume.as_ref().map(|r| r.turn_id.clone());
+    let initial_history = if let Some(resume) = resume {
+        ensure!(params.state.is_none(), "Handoffs use only the live history");
+        crate::state::restore_step(resume.history, &store, &config, &params.dynamic_tools).await?
+    } else {
+        match params.state {
+            Some(state) => state
+                .restore(&store, &graph, &config, &params.dynamic_tools)
+                .await
+                .map_err(|e| RunFailure::new("invalid_state", format!("{e:#}")))?,
+            None => InitialHistory::New,
+        }
     };
 
     config.model_reasoning_effort = params.reasoning_effort;
@@ -537,6 +551,7 @@ async fn open_inner(
         config.features.set_enabled(Feature::ViewImage, false)?;
     }
     let refusals = Arc::new(RefusalIds::default());
+    let handoffs = Arc::new(handoff::Handoffs::new(params.handoff_tools));
     let manager = thread_manager(
         &config,
         params.provider,
@@ -544,6 +559,7 @@ async fn open_inner(
         graph.clone(),
         environments,
         refusals.clone(),
+        handoffs.clone(),
         params.mcp_result_tools,
         step.as_ref(),
     )
@@ -642,6 +658,9 @@ async fn open_inner(
     let _ = refusals.root.set(session.thread_id.to_string());
     Ok(Session {
         refusals,
+        handoffs,
+        suspended: None,
+        resume_turn,
         thread: session.thread,
         thread_id: session.thread_id,
         manager,
@@ -692,6 +711,7 @@ async fn thread_manager(
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
     refusals: Arc<RefusalIds>,
+    handoffs: Arc<handoff::Handoffs>,
     mcp_result_tools: HashSet<String>,
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
@@ -716,6 +736,9 @@ async fn thread_manager(
 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     extensions.model_request_contributor(refusals);
+    if !handoffs.names.is_empty() {
+        extensions.model_request_contributor(handoffs);
+    }
     extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
     if let Some(step) = step {
         extensions.model_request_contributor(Arc::new(step::OneGeneration::default()));
@@ -777,7 +800,7 @@ async fn thread_manager(
 }
 
 pub async fn run_turn(
-    session: &Session,
+    session: &mut Session,
     request_id: &RequestId,
     params: Value,
     input: &mut Input,
@@ -786,27 +809,44 @@ pub async fn run_turn(
     let thread = &session.thread;
     let mut created = session.manager.subscribe_thread_created();
     let mut children = Children::new(&session.manager, session.thread_id).await?;
-    let text = params["text"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| RunFailure::new("invalid_input", "turn input is required"))?
-        .to_owned();
     // Clear before submission. A response can arrive before the submitter wakes up.
     if let Ok(mut failed) = session.refusals.failed.lock() {
         *failed = None;
     }
-    let submission = thread
-        .start_turn_if_idle(TurnInputRequest::user_input(vec![UserInput::Text {
-            text,
-            text_elements: Vec::new(),
-        }]))
-        .await?;
+    let continuing = session.resume_turn.is_some();
+    let submission = if let Some(turn_id) = session.resume_turn.take() {
+        thread
+            .recover_turn_if_idle(codex_core_api::RecoverTurnRequest {
+                turn_id,
+                thread_settings: Default::default(),
+                trace: None,
+                prompt_cache_ttl: None,
+                cyber_access_program: None,
+            })
+            .await?
+    } else {
+        let text = params["text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| RunFailure::new("invalid_input", "turn input is required"))?
+            .to_owned();
+        thread
+            .start_turn_if_idle(TurnInputRequest::user_input(vec![UserInput::Text {
+                text,
+                text_elements: Vec::new(),
+            }]))
+            .await?
+    };
     let turn_id = match submission {
         StartIfIdleSubmission::Started { turn_id, .. } => turn_id,
         StartIfIdleSubmission::NotSubmitted { reason } => bail!("turn rejected: {reason:?}"),
     };
 
     let mut events = TurnEvents::new(output.clone());
+    if continuing {
+        events.turn_id = Some(turn_id.clone());
+    }
+    let mut transfer: Option<handoff::Transfer> = None;
     let mut callbacks = Callbacks::new(request_id, output);
     let mut completed = None;
     let mut policy_error = None;
@@ -817,7 +857,21 @@ pub async fn run_turn(
                 children.refresh(stopping).await?;
                 continue;
             }
-            event = thread.next_event(), if completed.is_none() => (session.thread_id, thread.clone(), event?.msg),
+            event = async {
+                // Drain the first agent's queued results and usage before switching.
+                tokio::select! {
+                    biased;
+                    event = thread.next_event() => Some(event),
+                    Ok(()) = async { (&mut transfer.as_mut().unwrap().ready).await },
+                        if transfer.is_some() && !stopping => None,
+                }
+            }, if completed.is_none() => {
+                let Some(event) = event else {
+                    session.suspended = Some(session.suspend_handoff(turn_id.clone()).await?);
+                    return Ok(json!({"handoff": transfer.unwrap().name, "turn_id": turn_id}));
+                };
+                (session.thread_id, thread.clone(), event?.msg)
+            }
             child = children.next(completed.is_some()) => {
                 match child {
                     Some(event) => event,
@@ -846,6 +900,13 @@ pub async fn run_turn(
             }
         };
         let root = id == session.thread_id;
+        if !stopping
+            && session
+                .select_handoff(&msg, &source, root.then_some(&events), &mut transfer)
+                .await?
+        {
+            continue;
+        }
         if callbacks
             .handle(&msg, id, &source, root.then_some(&events), stopping)
             .await?
@@ -853,6 +914,9 @@ pub async fn run_turn(
             continue;
         }
         match msg {
+            EventMsg::TurnStarted(event) if root && continuing => {
+                ensure!(event.turn_id == turn_id, "unexpected handoff turn");
+            }
             EventMsg::RequestUserInput(_) | EventMsg::ElicitationRequest(_) => {
                 return Err(
                     RunFailure::new("input_required", "turn requires interactive input").into(),

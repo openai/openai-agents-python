@@ -21,7 +21,7 @@ from openai_agents.codex.events import (
     TextDelta,
     TurnStarted,
 )
-from openai_agents.codex.hooks import Hook, HookEvent
+from openai_agents.codex.hooks import Hook, HookEvent, RunHooks
 from openai_agents.codex.items import (
     CommandExecutionItem,
     ContextCompactionItem,
@@ -92,6 +92,7 @@ __all__ = [
     "ResponseUsage",
     "RunError",
     "RunEvent",
+    "RunHooks",
     "RunItem",
     "RunResult",
     "RunRetrying",
