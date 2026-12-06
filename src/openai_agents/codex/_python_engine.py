@@ -17,6 +17,7 @@ from openai_agents.classic.items import ModelResponse
 from openai_agents.classic.models._response_terminal import _IncompleteResponse
 from openai_agents.classic.models._retry_runtime import get_status_code
 from openai_agents.classic.models.interface import Model
+from openai_agents.classic.run_config import DEFAULT_MAX_TURNS
 from openai_agents.classic.run_internal.items import drop_orphan_function_calls
 from openai_agents.codex._python_history import (
     _check_history,
@@ -263,6 +264,7 @@ class _PythonEngine:
                 "invalid_response",
                 "incomplete_response",
                 "model_refused",
+                "turn_aborted",
             }
             status = get_status_code(error)
             if isinstance(error, (TimeoutError, asyncio.TimeoutError, ModelTimeoutError)):
@@ -310,6 +312,9 @@ class _PythonEngine:
         result["model_context_window"] = grant.context_window
         step = 0
         while True:
+            self._check_active()
+            if step >= DEFAULT_MAX_TURNS:
+                raise RunError("Classic model turn exceeded its step limit", code="turn_aborted")
             step += 1
             settings = _prepare(self._provider, model, grant, self._params, step)
             names = {spec["name"] for spec in specs}

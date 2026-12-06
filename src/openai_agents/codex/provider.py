@@ -184,6 +184,13 @@ class ClassicProvider:
     The caller owns clients, credentials, transports and their lifetime.
     Only explicit SDK functions run; native tools and remote history are unavailable.
     Rebind this provider and the original tool policies to resume a snapshot.
+
+    Each agent turn allows at most ten requests to its model, matching Classic's default.
+    A response containing multiple tool calls counts as one request. Completion
+    on request ten succeeds; another request is stopped with turn_aborted.
+    The error retains completed response usage and consumed tool receipts in its
+    checkpoint. A new user turn starts a fresh request budget; child agents have
+    their own turns and budgets.
     """
 
     model_provider: ModelResolver = field(repr=False)

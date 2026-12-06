@@ -2064,3 +2064,160 @@ def test_outer_store_cancellation_before_a_response_does_not_save_the_prompt(
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("entry", ["run", "stream", "session_run", "session_stream"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("complete", [False, True])
+def test_classic_turn_stops_before_eleventh_request_and_preserves_receipts(
+    entry, stream, batch, complete
+):
+    from openai_agents.classic.usage import Usage as ModelUsage
+
+    async def run():
+        effects = []
+
+        @function_tool
+        def write(value: int):
+            effects.append(value)
+            return f"recorded {value}"
+
+        def calls(step):
+            return [
+                function_call(
+                    "write", {"value": step * batch + item}, call_id=f"call_{step}_{item}"
+                )
+                for item in range(batch)
+            ]
+
+        steps = [calls(step) for step in range(9 if complete else 11)]
+        steps.append([assistant_message("finished")])
+        model = ScriptedModel(
+            steps,
+            default_usage=ModelUsage(requests=1, input_tokens=2, output_tokens=1, total_tokens=3),
+        )
+        provider = route(model, stream=stream)
+        app = Agent(model="fixture", tools=[write])
+        storage = InMemorySessionStorage()
+
+        async def invoke():
+            if entry.startswith("session"):
+                async with app.session(provider=provider, storage=storage) as session:
+                    if entry == "session_stream":
+                        return await session.stream("write").get_final_result()
+                    return await session.run("write")
+            if entry == "stream":
+                return await app.stream(
+                    "write", provider=provider, storage=storage
+                ).get_final_result()
+            return await app.run("write", provider=provider, storage=storage)
+
+        if complete:
+            result = await asyncio.wait_for(invoke(), 3)
+            assert result.final_output == "finished"
+        else:
+            with pytest.raises(RunError) as exhausted:
+                await asyncio.wait_for(invoke(), 3)
+            result = exhausted.value
+            assert result.code == "turn_aborted"
+            assert result.__context__ is None and result.__cause__ is None
+        assert len(model.calls) == 10, "A turn must not make an eleventh billable request"
+        assert len(effects) == (9 if complete else 10) * batch
+        assert all(call.streamed is stream for call in model.calls)
+        assert len(result.usage.responses) == 10
+        assert result.usage.turn.total_tokens == 30
+        state = ConversationState.from_json(result.state.to_json())
+        assert state["usage"]["total_tokens"] == 30
+        receipts = [item for item in state["items"] if item.get("type") == "function_call_output"]
+        assert len(receipts) == len(effects)
+        assert len(state["retired_calls"]) == len(effects)
+        observed = result.items if complete else result.new_items
+        assert sum(item.type == "tool_call_output" for item in observed) == len(effects)
+        if not complete:
+            async with app.session(
+                provider=provider,
+                storage=storage,
+                session_id=state.get("session_id", state["thread_id"]),
+            ) as saved:
+                assert saved.snapshot() == state
+            replay = ScriptedModel([calls(0)])
+            with pytest.raises(RunError) as rejected:
+                await app.run(
+                    "retry consumed ID", state=state, provider=route(replay, stream=stream)
+                )
+            assert rejected.value.code == "invalid_response"
+            assert len(effects) == 10 * batch and len(replay.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_classic_session_request_budget_resets_for_each_user_turn():
+    async def run():
+        @function_tool
+        def lookup():
+            return "found"
+
+        steps = []
+        for turn in range(2):
+            steps.extend(
+                [[function_call("lookup", {}, call_id=f"{turn}_{step}")] for step in range(9)]
+            )
+            steps.append([assistant_message("finished")])
+        model = ScriptedModel(steps)
+        async with Agent(model="fixture", tools=[lookup]).session(provider=route(model)) as session:
+            assert (await session.run("first")).final_output == "finished"
+            assert (await session.stream("second").get_final_result()).final_output == "finished"
+        assert len(model.calls) == 20
+        model.assert_complete()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("consumer", ["run", "stream"])
+def test_classic_caller_cancellation_at_tenth_tool_keeps_cancellation_and_checkpoint(
+    stream, consumer
+):
+    async def run():
+        entered = asyncio.Event()
+        effects = []
+
+        @function_tool
+        async def write(value: int):
+            effects.append(value)
+            if value == 9:
+                entered.set()
+                await asyncio.Event().wait()
+            return "recorded"
+
+        steps = [
+            [function_call("write", {"value": step}, call_id=f"once_{step}")] for step in range(10)
+        ]
+        steps.append([assistant_message("must not dispatch")])
+        model = ScriptedModel(steps)
+        async with Agent(model="fixture", tools=[write]).session(
+            provider=route(model, stream=stream)
+        ) as session:
+            operation = (
+                session.run("write")
+                if consumer == "run"
+                else session.stream("write").get_final_result()
+            )
+            task = asyncio.create_task(operation)
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 3)
+                assert len(model.calls) == 10 and effects == list(range(10))
+                state = ConversationState.from_json(session.snapshot().to_json())
+                assert len(state["retired_calls"]) == 10
+                assert (
+                    sum(item.get("type") == "function_call_output" for item in state["items"]) == 9
+                )
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
