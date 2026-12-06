@@ -2,14 +2,12 @@
 
 Importing this module reads no files. Call ``load_project_instructions`` only after
 trusting the project guidance, then pass the returned ``instructions`` to an Agent.
-Use the snapshot with ``Agent.run(..., environment=None)``. Native workspace
-sessions independently discover project guidance and can duplicate these files;
-Python exposes no switch to disable that discovery. This utility cannot enforce
-its grants or byte budget on native discovery. Do not combine the snapshot with
-a native workspace when requiring bounded sources without duplication.
+Use ``Agent(load_project_instructions=False, ...)`` with a workspace to avoid
+reading the project files twice. Leave ``load_user_instructions`` off if the
+snapshot also includes personal guidance.
 
-This does not sandbox instructions or restrict tools: trusted text can influence
-model behavior. Never grant an untrusted project or a directory containing secrets.
+Trusted text can influence model behavior. This loader does not restrict tool
+access. Never grant an untrusted project or a directory containing secrets.
 The loader neither reads user configuration nor changes a running session.
 """
 

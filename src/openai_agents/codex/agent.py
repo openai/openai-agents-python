@@ -48,10 +48,30 @@ class Reasoning:
 
 @dataclass(kw_only=True)
 class Agent:
-    """Reusable configuration for an agent across turns and sessions."""
+    """Reusable configuration for an agent across turns and sessions.
 
-    model: str
-    """The model ID to use for inference."""
+    Workspace guidance is on by default. To keep the workspace and read only
+    personal guidance, choose the sources when you create the agent.
+
+    ```python
+    import os
+    from openai_agents.codex import Agent, LocalEnvironment
+
+    agent = Agent(
+        model=os.environ["OPENAI_MODEL"],
+        load_user_instructions=True,
+        load_project_instructions=False,
+    )
+    result = await agent.run("Describe this project.", environment=LocalEnvironment())
+    ```
+
+    File guidance is user context. `instructions` still controls the model's
+    base prompt. File text can appear in the model request and saved history.
+    Turning off a source stops new reads and leaves earlier history intact.
+    """
+
+    model: str | None = None
+    """The model ID. Omit it only when `load_config=True` and a file supplies the model."""
 
     name: str | None = None
     """A handoff target needs a name. Other agents can omit it."""
@@ -70,6 +90,37 @@ class Agent:
 
     instructions: str | None = None
     """Replace the model's Codex base prompt. Use `None` for the default or `""` to clear it."""
+
+    load_user_instructions: bool = False
+    """Read personal guidance when opening a session, even without a workspace.
+
+    Codex uses the first nonempty `AGENTS.override.md` or `AGENTS.md` in
+    `CODEX_HOME` (default `~/.codex`). It puts this before workspace guidance.
+    """
+
+    load_project_instructions: bool = True
+    """Read workspace AGENTS.md files from the repository root to the working directory."""
+
+    load_config: bool = False
+    """Read optional `config.toml` defaults when opening a session.
+
+    Codex reads the personal file under `CODEX_HOME` (default `~/.codex`).
+    For a local workspace, it reads project `.codex/config.toml` only if
+    the project is trusted. For example, the personal file can contain
+    `[projects."/work/app"]` followed by `trust_level = "trusted"`.
+    Without a trust entry, project guidance still loads. An explicit
+    `"untrusted"` entry skips both project guidance and project settings.
+
+    Python options override the file's model, reasoning effort and summary,
+    and `agents.enabled`. The SDK also uses `project_doc_max_bytes`,
+    `skills.include_instructions`, `skills.bundled.enabled` and personal
+    `skills.config` rules. Other file settings cannot grant permissions,
+    launch MCP servers or change the model endpoint. Choose the executor,
+    tools, approvals and provider in Python.
+
+    The SDK keeps a private runtime directory. Reopen stored sessions with
+    `agent.session(...)` to authorize reading personal files again.
+    """
 
     tools: list[Tool] = field(default_factory=list)
     """Tools to make available alongside the harness's default tools."""
@@ -97,6 +148,10 @@ class Agent:
 
     Codex supplies separate permission and skill messages in either mode.
     """
+
+    def __post_init__(self) -> None:
+        if self.model is None and not self.load_config:
+            raise TypeError("Agent requires model= unless load_config=True")
 
     def as_tool(
         self,

@@ -503,6 +503,8 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
 
 
 def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
+    if agent.load_user_instructions or agent.load_config:
+        raise ValueError("Model steps cannot load personal files")
     if (
         type(agent) is not Agent
         or agent.subagents not in (False, None)
