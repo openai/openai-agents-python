@@ -11,7 +11,12 @@ from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
-from openai_agents.codex.errors import EngineError, RunError
+from openai_agents.codex.errors import (
+    _DEFAULT_MAX_TURNS,
+    EngineError,
+    RunError,
+    _validate_max_turns,
+)
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook, RunHooks
 from openai_agents.codex.provider import ModelProvider
@@ -192,6 +197,7 @@ class Agent:
         self,
         input: str | None = None,
         *,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
         environment: Environment | EllipsisType = ...,
         workspace: str | PathLike[str] | None = None,
@@ -209,6 +215,12 @@ class Agent:
 
         Pass a `RunHooks` instance and optional `context` to observe agent
         activation, handoffs and the final answer. Set command hooks on the agent.
+
+        `max_turns` limits the main agent to 10 model calls by default, including
+        handoffs. Each call counts once regardless of how many tools it requests.
+        Set `None` to remove the cap. Exceeding it raises `MaxTurnsExceeded`
+        before the next request. Separate runs and native children have their
+        own lifetimes. This cap does not bound their requests or undo tool effects.
 
         The following arguments are deprecated.
 
@@ -243,10 +255,12 @@ class Agent:
                     "Model steps require a fresh conversation without storage or an executor",
                     code="unsupported_step",
                 )
-            return await run_steps(self, text)
+            _validate_max_turns(max_turns)
+            return await run_steps(self, text, max_turns)
         return await _drain(
             self.stream(
                 text,
+                max_turns=max_turns,
                 environment=environment,
                 workspace=workspace,
                 sandbox=sandbox,
@@ -266,6 +280,7 @@ class Agent:
         self,
         input: str | None = None,
         *,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
         environment: Environment | EllipsisType = ...,
         workspace: str | PathLike[str] | None = None,
@@ -281,7 +296,7 @@ class Agent:
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
-        The `hooks` and `context` arguments work as in `run()`.
+        The `max_turns`, `hooks` and `context` arguments work as in `run()`.
 
         The following arguments are deprecated.
 
@@ -292,6 +307,7 @@ class Agent:
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
         """
         text = _turn_input(input, text)
+        _validate_max_turns(max_turns)
         if store is not None and storage is not None:
             raise ValueError("Pass either store or storage")
         result = None
@@ -309,7 +325,7 @@ class Agent:
                     context=context,
                     provider=provider,
                 ) as session,
-                aclosing(session.stream(text)) as events,
+                aclosing(session.stream(text, max_turns=max_turns)) as events,
             ):
                 while True:
                     event = await _next_turn_event(events)
@@ -329,8 +345,8 @@ class Agent:
         yield result
 
 
-_model_steps: ContextVar[Callable[[Agent, str], Awaitable[RunResult]] | None] = ContextVar(
-    "codex_model_steps", default=None
+_model_steps: ContextVar[Callable[[Agent, str, int | None], Awaitable[RunResult]] | None] = (
+    ContextVar("codex_model_steps", default=None)
 )
 
 
@@ -343,6 +359,7 @@ class Runner:
         agent: Agent,
         input: str | None = None,
         *,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
         environment: Environment | EllipsisType = ...,
         workspace: str | PathLike[str] | None = None,
@@ -359,6 +376,7 @@ class Runner:
             raise TypeError("Use openai_agents.classic.Runner for Classic agents")
         return await agent.run(
             input,
+            max_turns=max_turns,
             text=text,
             environment=environment,
             workspace=workspace,

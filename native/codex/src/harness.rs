@@ -229,22 +229,46 @@ impl ToolContributor for RepositorySkillsOnly {
     }
 }
 
-// Each session has one root and at most one active root turn. Keep only the
-// ID observed on the same generation stream as the terminal policy error.
+// Core serializes root generations. Warmup can check the budget zero times
+// and WebSockets can check it twice. Count only when transport is ready.
 #[derive(Debug, Default)]
-struct RefusalIds {
+struct RootRequests {
     root: OnceLock<String>,
     failed: Arc<Mutex<Option<String>>>,
+    remaining: Mutex<Option<u64>>,
+    transfer: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 struct Attempt(Arc<Mutex<Option<String>>>);
 
-impl ModelRequestContributor for RefusalIds {
+impl ModelRequestContributor for RootRequests {
+    fn budget_exhausted<'a>(&'a self, thread_id: &'a str) -> ExtensionFuture<'a, bool> {
+        Box::pin(async move {
+            if self.root.get().map(String::as_str) != Some(thread_id) {
+                return false;
+            }
+            if *self.remaining.lock().unwrap() == Some(0) {
+                return true;
+            }
+            let transfer = self.transfer.lock().unwrap().take();
+            if let Some(ready) = transfer
+                && ready.send(()).is_ok()
+            {
+                // Suspending this turn cancels the sender's pending generation.
+                std::future::pending::<()>().await;
+            }
+            false
+        })
+    }
+
     fn request(&self, input: ModelRequestInput<'_>) -> Option<Box<dyn ModelResponseInterceptor>> {
         if input.kind != ModelRequestKind::Generation
             || self.root.get()?.as_str() != input.thread_id
         {
             return None;
+        }
+        if let Some(left) = self.remaining.lock().unwrap().as_mut() {
+            *left = left.saturating_sub(1);
         }
         Some(Box::new(Attempt(self.failed.clone())))
     }
@@ -266,8 +290,8 @@ impl ModelResponseInterceptor for Attempt {
 }
 
 pub struct Session {
-    refusals: Arc<RefusalIds>,
-    handoffs: Arc<handoff::Handoffs>,
+    requests: Arc<RootRequests>,
+    handoff_tools: HashSet<String>,
     pub suspended: Option<handoff::Resume>,
     resume_turn: Option<String>,
     thread: Arc<CodexThread>,
@@ -407,6 +431,7 @@ async fn open_inner(
     let graph = Arc::new(AgentGraph::default());
     let step_tools = step.as_ref().map(|s| s.tools);
     let resume_turn = resume.as_ref().map(|r| r.turn_id.clone());
+    let remaining = resume.as_ref().and_then(|r| r.remaining);
     let initial_history = if let Some(resume) = resume {
         ensure!(params.state.is_none(), "Handoffs use only the live history");
         crate::state::restore_step(resume.history, &store, &config, &params.dynamic_tools).await?
@@ -550,16 +575,17 @@ async fn open_inner(
         config.features.set_enabled(Feature::ShellTool, false)?;
         config.features.set_enabled(Feature::ViewImage, false)?;
     }
-    let refusals = Arc::new(RefusalIds::default());
-    let handoffs = Arc::new(handoff::Handoffs::new(params.handoff_tools));
+    let requests = Arc::new(RootRequests {
+        remaining: Mutex::new(remaining),
+        ..Default::default()
+    });
     let manager = thread_manager(
         &config,
         params.provider,
         store.clone(),
         graph.clone(),
         environments,
-        refusals.clone(),
-        handoffs.clone(),
+        requests.clone(),
         params.mcp_result_tools,
         step.as_ref(),
     )
@@ -655,10 +681,10 @@ async fn open_inner(
         .start_thread(options)
         .await
         .context("start Codex thread")?;
-    let _ = refusals.root.set(session.thread_id.to_string());
+    let _ = requests.root.set(session.thread_id.to_string());
     Ok(Session {
-        refusals,
-        handoffs,
+        requests,
+        handoff_tools: params.handoff_tools,
         suspended: None,
         resume_turn,
         thread: session.thread,
@@ -710,8 +736,7 @@ async fn thread_manager(
     store: Arc<InMemoryThreadStore>,
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
-    refusals: Arc<RefusalIds>,
-    handoffs: Arc<handoff::Handoffs>,
+    requests: Arc<RootRequests>,
     mcp_result_tools: HashSet<String>,
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
@@ -735,10 +760,7 @@ async fn thread_manager(
     );
 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
-    extensions.model_request_contributor(refusals);
-    if !handoffs.names.is_empty() {
-        extensions.model_request_contributor(handoffs);
-    }
+    extensions.model_request_contributor(requests);
     extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
     if let Some(step) = step {
         extensions.model_request_contributor(Arc::new(step::OneGeneration::default()));
@@ -810,7 +832,7 @@ pub async fn run_turn(
     let mut created = session.manager.subscribe_thread_created();
     let mut children = Children::new(&session.manager, session.thread_id).await?;
     // Clear before submission. A response can arrive before the submitter wakes up.
-    if let Ok(mut failed) = session.refusals.failed.lock() {
+    if let Ok(mut failed) = session.requests.failed.lock() {
         *failed = None;
     }
     let continuing = session.resume_turn.is_some();
@@ -825,6 +847,8 @@ pub async fn run_turn(
             })
             .await?
     } else {
+        *session.requests.remaining.lock().unwrap() =
+            serde_json::from_value(params["max_turns"].clone())?;
         let text = params["text"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
@@ -940,6 +964,15 @@ pub async fn run_turn(
                 children.refresh(stopping).await?;
             }
             EventMsg::Error(error) if root => {
+                if matches!(
+                    error.codex_error_info,
+                    Some(CodexErrorInfo::SessionBudgetExceeded)
+                ) && *session.requests.remaining.lock().unwrap() == Some(0)
+                {
+                    return Err(
+                        RunFailure::new("max_turns_exceeded", "Model call limit reached").into(),
+                    );
+                }
                 if !matches!(error.codex_error_info, Some(CodexErrorInfo::CyberPolicy)) {
                     return Err(RunFailure::from(error).into());
                 }
@@ -978,7 +1011,7 @@ fn refusal(session: &Session, error: codex_protocol::protocol::ErrorEvent) -> Re
         return Err(RunFailure::from(error).into());
     }
     let response_id = session
-        .refusals
+        .requests
         .failed
         .lock()
         .ok()

@@ -8,44 +8,6 @@ use codex_protocol::turn_input::SuspendTurnOutcome;
 use codex_thread_store::StoredThreadHistory;
 use tokio::sync::oneshot;
 
-#[derive(Debug, Default)]
-pub(super) struct Handoffs {
-    pub names: HashSet<String>,
-    pending: Mutex<Option<(String, oneshot::Sender<()>)>>,
-}
-
-impl Handoffs {
-    pub fn new(names: HashSet<String>) -> Self {
-        Self {
-            names,
-            ..Self::default()
-        }
-    }
-}
-
-impl ModelRequestContributor for Handoffs {
-    fn budget_exhausted<'a>(&'a self, thread_id: &'a str) -> ExtensionFuture<'a, bool> {
-        Box::pin(async move {
-            let pending = self
-                .pending
-                .lock()
-                .unwrap()
-                .take_if(|(root, _)| root == thread_id);
-            if let Some((_, ready)) = pending
-                && ready.send(()).is_ok()
-            {
-                // Suspending the old turn cancels this request before transport.
-                std::future::pending::<()>().await;
-            }
-            false
-        })
-    }
-
-    fn request(&self, _: ModelRequestInput<'_>) -> Option<Box<dyn ModelResponseInterceptor>> {
-        None
-    }
-}
-
 pub(super) struct Transfer {
     pub name: String,
     pub ready: oneshot::Receiver<()>,
@@ -54,6 +16,7 @@ pub(super) struct Transfer {
 pub struct Resume {
     pub turn_id: String,
     pub history: StoredThreadHistory,
+    pub remaining: Option<u64>,
 }
 
 impl Session {
@@ -75,7 +38,7 @@ impl Session {
         let EventMsg::DynamicToolCallRequest(call) = msg else {
             return Ok(false);
         };
-        if !self.handoffs.names.contains(&call.tool) {
+        if !self.handoff_tools.contains(&call.tool) {
             return Ok(false);
         }
         if source.current_turn_id().await.as_ref() != Some(&call.turn_id) {
@@ -91,7 +54,7 @@ impl Session {
             Some("Close native subagents before handing off.")
         } else {
             let (send, ready) = oneshot::channel();
-            *self.handoffs.pending.lock().unwrap() = Some((self.thread_id.to_string(), send));
+            *self.requests.transfer.lock().unwrap() = Some(send);
             *transfer = Some(Transfer {
                 name: call.tool.clone(),
                 ready,
@@ -146,7 +109,11 @@ impl Session {
             }
             true
         });
-        Ok(Resume { turn_id, history })
+        Ok(Resume {
+            turn_id,
+            history,
+            remaining: *self.requests.remaining.lock().unwrap(),
+        })
     }
 }
 

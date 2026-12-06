@@ -51,7 +51,7 @@ from typing import Any
 
 from openai_agents.codex.agent import Agent, Reasoning, _model_steps
 from openai_agents.codex.engine import Engine, _prepare_session, _receive, _turn_result
-from openai_agents.codex.errors import RunError
+from openai_agents.codex.errors import MaxTurnsExceeded, RunError
 from openai_agents.codex.events import ItemCompleted, ResponseCompleted, _parse_event
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.tool import FunctionTool
@@ -600,7 +600,7 @@ async def _invoke_batch(calls: list[_Payload], invokers: dict[str, _Invoke]) -> 
         raise
 
 
-async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
+async def _run(execute: _Execute, agent: Agent, prompt: str, max_turns: int | None) -> RunResult:
     try:
         settings, invokers = _settings(agent)
         _params(settings)
@@ -616,6 +616,7 @@ async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
     prompt_items: list[list[Any]] = []
     seen: set[str] = set()
     corrected = False
+    turns = 1
     while "state" not in final:
         calls = final["calls"]
         for call in calls:
@@ -638,6 +639,9 @@ async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
             ]
         else:
             outputs = await _invoke_batch(calls, invokers)
+        if max_turns is not None and turns >= max_turns:
+            break
+        turns += 1
         history = final["history"]
         batch = history["items"]
         records.extend(batch)
@@ -665,6 +669,12 @@ async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
             items.append(event.item)
         elif isinstance(event, ResponseCompleted):
             responses.append(event.response)
+    if "state" not in final:
+        error = MaxTurnsExceeded()
+        error.turn_id = turn_id
+        error.new_items = items
+        error.usage = Usage(responses=responses)
+        raise error
     state, counts = _assemble(final, records)
     usage = Usage(
         responses=responses,

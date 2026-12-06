@@ -18,10 +18,13 @@ from typing_extensions import deprecated as _deprecated
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalRequest, _approve
 from openai_agents.codex.environment import Environment, LocalEnvironment, _resolve_environment
 from openai_agents.codex.errors import (
+    _DEFAULT_MAX_TURNS,
     EngineError,
+    MaxTurnsExceeded,
     RunError,
     ToolError,
     _error_info,
+    _validate_max_turns,
 )
 from openai_agents.codex.events import (
     ItemCompleted,
@@ -323,6 +326,7 @@ class Engine:
         agent: Agent,
         input: str | None = None,
         *,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
         environment: Environment | EllipsisType = ...,
         workspace: str | os.PathLike[str] | None = None,
@@ -338,6 +342,7 @@ class Engine:
             self.stream(
                 agent,
                 text,
+                max_turns=max_turns,
                 environment=environment,
                 workspace=workspace,
                 sandbox=sandbox,
@@ -354,6 +359,7 @@ class Engine:
         agent: Agent,
         input: str | None = None,
         *,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
         environment: Environment | EllipsisType = ...,
         workspace: str | os.PathLike[str] | None = None,
@@ -370,6 +376,7 @@ class Engine:
         text = _turn_input(input, text)
         if self._busy:
             raise EngineError("Engine is already busy")
+        _validate_max_turns(max_turns)
         self._busy = True
         result = None
         try:
@@ -378,7 +385,9 @@ class Engine:
                 callbacks, _ = await self._open_session(
                     agent, target, conversation.state, provider=_provider(provider)
                 )
-                async with aclosing(self._stream_turn(text, callbacks)) as events:
+                async with aclosing(
+                    self._stream_turn(text, callbacks, max_turns=max_turns)
+                ) as events:
                     while True:
                         event = await _next_turn_event(events)
                         if isinstance(event, (RunResult, RunError)):
@@ -506,6 +515,8 @@ class Engine:
         if "error" in reply:
             failure = reply["error"]
             code, details = _error_info(failure.get("data"))
+            if code == "max_turns_exceeded":
+                raise MaxTurnsExceeded()
             raise RunError(failure["message"], code=code, details=details)
         if "result" not in reply:
             raise EngineError("Missing engine result")
@@ -517,6 +528,7 @@ class Engine:
         callbacks: _Callbacks,
         control: _TurnControl | None = None,
         *,
+        max_turns: int | None,
         on_handoff: Callable[[_Callbacks], Awaitable[None]] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         items: list[RunItem] = []
@@ -525,7 +537,7 @@ class Engine:
         usage = Usage(responses=responses)
         finished = False
         try:
-            native = self._start_request("run", {"text": text})
+            native = self._start_request("run", {"text": text, "max_turns": max_turns})
             if control is None:
                 control = _TurnControl()
             control.bind(native, self._request_id)

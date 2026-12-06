@@ -13,7 +13,13 @@ from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
 from openai_agents.codex.environment import Environment, _resolve_environment
-from openai_agents.codex.errors import EngineError, RunError, _is_resumable_refusal
+from openai_agents.codex.errors import (
+    _DEFAULT_MAX_TURNS,
+    EngineError,
+    RunError,
+    _is_resumable_refusal,
+    _validate_max_turns,
+)
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
@@ -32,7 +38,8 @@ if TYPE_CHECKING:
 
 
 class _Turn:
-    def __init__(self) -> None:
+    def __init__(self, max_turns: int | None) -> None:
+        self.max_turns = max_turns
         self.control = _TurnControl()
         self.events: asyncio.Queue[RunEvent | BaseException] = asyncio.Queue()
         self.advance = asyncio.Event()
@@ -223,7 +230,13 @@ class Session:
         """Copy the latest committed snapshot, including a settled policy refusal."""
         return deepcopy(self._state)
 
-    async def run(self, input: str | None = None, *, text: str | None = None) -> RunResult:
+    async def run(
+        self,
+        input: str | None = None,
+        *,
+        text: str | None = None,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
+    ) -> RunResult:
         """Run one turn on this conversation.
 
         Use ``asyncio.wait_for(session.run(...), timeout=...)`` for a local deadline.
@@ -232,14 +245,19 @@ class Session:
         Cleanup can exceed the deadline; callbacks must cooperate with cancellation.
         No successor turn is started automatically.
 
+        The main agent has a fresh `max_turns` budget per call, as in `Agent.run`.
         `text=` is deprecated. Pass the prompt positionally or use `input=`.
         """
         text = _turn_input(input, text)
-        return await _drain(self.stream(text))
+        return await _drain(self.stream(text, max_turns=max_turns))
 
     @_turn_stream
     async def stream(
-        self, input: str | None = None, *, text: str | None = None
+        self,
+        input: str | None = None,
+        *,
+        text: str | None = None,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield one turn's events and final result. Closing the iterator stops that turn.
 
@@ -252,7 +270,8 @@ class Session:
             raise EngineError("Session already has an active turn")
         if not isinstance(text, str) or not text.strip():
             raise RunError("Turn input is required", code="invalid_input")
-        turn = self._turn = _Turn()
+        _validate_max_turns(max_turns)
+        turn = self._turn = _Turn(max_turns)
         turn.reader = asyncio.create_task(self._read_turn(turn, text, self._callbacks))
         try:
             while True:
@@ -337,7 +356,9 @@ class Session:
                 self._engine._save_settings(state)
             raise _Interrupted(state)
         async with aclosing(
-            self._engine._stream_turn(text, callbacks, turn.control, on_handoff=activate)
+            self._engine._stream_turn(
+                text, callbacks, turn.control, on_handoff=activate, max_turns=turn.max_turns
+            )
         ) as events:
             async for event in events:
                 if isinstance(event, RunResult):
