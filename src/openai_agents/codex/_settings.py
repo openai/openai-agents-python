@@ -17,7 +17,7 @@ from openai_agents.codex.tool import FunctionTool
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2, 3, 4]
+    version: Literal[1, 2, 3, 4, 5]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
@@ -82,10 +82,13 @@ class SessionSettings:
         agent = settings.agent
         if agent.skills:
             raise RunError("Stored settings cannot grant skill access", code="invalid_state")
-        if settings.version == 4 and (
-            not {"needs_provider", "needs_skills", "tool_policies"}.issubset(value)
-            or not _has_skill_settings(agent)
-        ):
+        if settings.version >= 4 and not {
+            "needs_provider",
+            "needs_skills",
+            "tool_policies",
+        }.issubset(value):
+            raise RunError("Incomplete session snapshot", code="invalid_state")
+        if settings.version == 4 and not _has_skill_settings(agent):
             raise RunError("Incomplete skill snapshot", code="invalid_state")
         if (
             agent.hooks
@@ -127,7 +130,11 @@ def _policy_fields(tool: FunctionTool) -> list[str]:
 
 
 def settings_for(
-    agent: Agent, environment: Environment, *, provider_required: bool = False
+    agent: Agent,
+    environment: Environment,
+    *,
+    provider_required: bool = False,
+    output_guarded: bool = False,
 ) -> dict[str, Any]:
     policies = {
         tool.name: fields
@@ -162,9 +169,12 @@ def settings_for(
         )
     # Earlier readers must reject snapshots that need newer bindings. Version
     # 4 carries the provider requirement separately so both policies survive.
-    version: Literal[1, 2, 3, 4] = 3 if provider_required else 2 if policies else 1
+    version: Literal[1, 2, 3, 4, 5] = 3 if provider_required else 2 if policies else 1
     if _has_skill_settings(agent):
         version = 4
+    if output_guarded:
+        # Version 5 also requires a live final-output guardrail.
+        version = 5
     settings = SessionSettings(
         version=version,
         tool_policies=policies,

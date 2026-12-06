@@ -928,6 +928,7 @@ pub async fn run_turn(
     session: &mut Session,
     request_id: &RequestId,
     params: Value,
+    guarded: bool,
     input: &mut Input,
     output: &Output,
 ) -> Result<Value> {
@@ -1101,12 +1102,13 @@ pub async fn run_turn(
             msg => events.publish(msg, &id.to_string(), root).await?,
         }
     }
-    finish_turn(
-        session,
-        turn_id,
-        completed.context("missing terminal event")?,
-    )
-    .await
+    let mut result = completed.context("missing terminal event")?;
+    if guarded {
+        // Python decides whether to include the answer before we export any history.
+        result["turn_id"] = json!(turn_id);
+        return Ok(result);
+    }
+    finish_turn(session, turn_id, result).await
 }
 
 fn refusal(session: &Session, error: codex_protocol::protocol::ErrorEvent) -> Result<Value> {
@@ -1126,11 +1128,22 @@ fn refusal(session: &Session, error: codex_protocol::protocol::ErrorEvent) -> Re
     }}))
 }
 
-async fn finish_turn(session: &Session, turn_id: String, mut result: Value) -> Result<Value> {
+async fn finish_turn(session: &Session, turn_id: String, result: Value) -> Result<Value> {
+    capture_turn(session, &turn_id, result, true).await
+}
+
+pub async fn capture_turn(
+    session: &Session,
+    turn_id: &str,
+    mut result: Value,
+    include_output: bool,
+) -> Result<Value> {
     let thread = &session.thread;
-    let state =
-        ConversationState::capture(thread, Some(&turn_id), &session.manager, &session.graph)
-            .await?;
+    let mut state =
+        ConversationState::capture(thread, Some(turn_id), &session.manager, &session.graph).await?;
+    if !include_output {
+        state.discard_output(turn_id)?;
+    }
     result["turn_id"] = json!(turn_id);
     result["thread_usage"] = json!(state.thread_usage());
     result["model_context_window"] = json!(

@@ -111,23 +111,11 @@ async def _evaluate(callback: Callable[[_T], _R | Awaitable[_R]], value: _T) -> 
         return False, None
 
 
-async def _apply_policy(
-    callback: Callable[[_T], _R | Awaitable[_R]],
-    value: _T,
-    *,
-    deadline: float,
-    tool_name: str,
-    call_id: str,
-) -> _R:
-    loop = asyncio.get_running_loop()
-    if loop.time() >= deadline:
-        del value
-        raise ToolError("Function tool policy expired", tool_name=tool_name, call_id=call_id)
+def _start_policy(
+    callback: Callable[[_T], object], value: _T
+) -> asyncio.Task[tuple[bool, Any]] | None:
     if not _evaluations.acquire(blocking=False):
-        del value
-        raise ToolError(
-            "Function tool policy capacity exhausted", tool_name=tool_name, call_id=call_id
-        )
+        return None
     evaluation = _evaluate(callback, value)
     # Exception monitors can capture frame locals, including completed task results.
     del value
@@ -141,6 +129,27 @@ async def _apply_policy(
         del evaluation
     _policy_tasks.add(task)
     task.add_done_callback(_finished)
+    return task
+
+
+async def _apply_policy(
+    callback: Callable[[_T], _R | Awaitable[_R]],
+    value: _T,
+    *,
+    deadline: float,
+    tool_name: str,
+    call_id: str,
+) -> _R:
+    loop = asyncio.get_running_loop()
+    if loop.time() >= deadline:
+        del value
+        raise ToolError("Function tool policy expired", tool_name=tool_name, call_id=call_id)
+    task = _start_policy(callback, value)
+    del value
+    if task is None:
+        raise ToolError(
+            "Function tool policy capacity exhausted", tool_name=tool_name, call_id=call_id
+        )
     try:
         await asyncio.wait({task}, timeout=max(0, deadline - loop.time()))
         if task.done() and loop.time() < deadline:

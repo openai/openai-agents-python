@@ -7,6 +7,7 @@ use codex_core::config::Config;
 use codex_core_api::{AbsolutePathBuf, CodexThread, DynamicToolSpec, EventMsg, ThreadManager};
 use codex_history::{InitialHistory, ResponseItemEnvelope, ResumedHistory, RolloutItem};
 use codex_protocol::AgentPath;
+use codex_protocol::items::TurnItem;
 use codex_protocol::models::{ContentItem, ContentItemMetadata, ResponseItem};
 use codex_protocol::protocol::{
     MultiAgentVersion, SKILLS_INSTRUCTIONS_CLOSE_TAG, SKILLS_INSTRUCTIONS_OPEN_TAG, SessionMeta,
@@ -92,6 +93,45 @@ impl ConversationState {
             codex_revision: env!("CODEX_REVISION").to_owned(),
             history,
         })
+    }
+
+    /// Exclude the root turn's assistant messages from both model replay and event history.
+    /// Keep the terminal record so completed tool calls and outputs resume as settled work.
+    pub fn discard_output(&mut self, turn_id: &str) -> Result<()> {
+        let mut in_turn = false;
+        self.history.items.retain_mut(|item| {
+            if let RolloutItem::EventMsg(EventMsg::TurnStarted(event)) = item {
+                in_turn = event.turn_id == turn_id;
+            }
+            if !in_turn {
+                return true;
+            }
+            match item {
+                RolloutItem::ResponseItem(row) => {
+                    !matches!(&row.item, ResponseItem::Message { role, .. } if role == "assistant")
+                }
+                RolloutItem::EventMsg(EventMsg::AgentMessage(_)) => false,
+                RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => {
+                    !matches!(event.item, TurnItem::AgentMessage(_) | TurnItem::Plan(_))
+                }
+                RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => {
+                    event.last_agent_message = None;
+                    true
+                }
+                RolloutItem::Compacted(c) => {
+                    if let Some(history) = &mut c.replacement_history {
+                        history.retain(|row| {
+                            row.item.turn_id() != Some(turn_id)
+                                || !matches!(&row.item, ResponseItem::Message { role, .. } if role == "assistant")
+                        });
+                    }
+                    true
+                }
+                _ => true,
+            }
+        });
+        ensure!(in_turn, "missing start of guarded turn");
+        Ok(())
     }
 
     pub async fn restore(

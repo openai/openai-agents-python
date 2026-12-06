@@ -183,11 +183,16 @@ async fn serve(
                 }
                 ("model_step", None) => harness::step::run(params, &paths, &mut stopped, &output).await,
                 ("prepare", Some(opened)) => opened.prepare().await,
-                ("run", Some(opened)) => {
+                ("finish_guarded_turn", Some(opened)) => {
+                    let id = params["turn_id"].as_str().context("missing guarded turn ID")?;
+                    harness::capture_turn(opened, id, json!({}), params["accepted"] == true).await
+                }
+                ("run" | "run_guarded", Some(opened)) => {
+                    let guarded = request.method == "run_guarded";
                     // A full event queue must never prevent shutdown.
                     let result = tokio::select! {
                         _ = &mut stopped => break,
-                        result = harness::run_turn(opened, &request.id, params, &mut input, &output) => result,
+                        result = harness::run_turn(opened, &request.id, params, guarded, &mut input, &output) => result,
                     };
                     if result.is_err() {
                         session.take().unwrap().close().await?;

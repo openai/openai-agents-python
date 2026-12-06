@@ -6,7 +6,7 @@ from contextlib import AbstractAsyncContextManager, aclosing, nullcontext
 from copy import deepcopy
 from os import PathLike
 from types import EllipsisType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
 from typing_extensions import deprecated as _deprecated
@@ -22,6 +22,7 @@ from openai_agents.codex.errors import (
 )
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.model_input import ModelInputFilter
+from openai_agents.codex.output_guardrail import FinalOutputGuardrail, _check_final_output
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -38,6 +39,9 @@ if TYPE_CHECKING:
     from openai_agents.codex.hooks import RunHooks
 
 
+_T = TypeVar("_T")
+
+
 class _Turn:
     def __init__(self, max_turns: int | None) -> None:
         self.max_turns = max_turns
@@ -45,18 +49,20 @@ class _Turn:
         self.events: asyncio.Queue[RunEvent | BaseException] = asyncio.Queue()
         self.advance = asyncio.Event()
         self.reader: asyncio.Task[BaseException | None]
-        self.observer: asyncio.Task[None] | None = None
+        self.observer: asyncio.Task[Any] | None = None
 
-    async def observe(self, callback: Coroutine[Any, Any, None]) -> None:
+    async def observe(self, callback: Coroutine[Any, Any, _T]) -> _T | None:
         if self.control.stopping:
             callback.close()
-            return
-        self.observer = asyncio.create_task(callback)
+            return None
+        task = asyncio.create_task(callback)
+        self.observer = task
         try:
-            await self.observer
+            return await task
         except asyncio.CancelledError:
             if not self.control.stopping:
                 raise
+            return None
         finally:
             self.observer = None
 
@@ -104,7 +110,11 @@ class Session:
         context: Any = None,
         provider: ModelProvider | None = None,
         model_input_filter: ModelInputFilter | None = None,
+        output_guardrail: FinalOutputGuardrail | None = None,
     ) -> None:
+        if output_guardrail is not None and not callable(output_guardrail):
+            raise TypeError("output_guardrail must be callable")
+        self._output_guardrail = output_guardrail
         self._agent = agent
         self._hooks = hooks
         self._context = context
@@ -137,6 +147,7 @@ class Session:
         environment: Environment | EllipsisType = ...,
         provider: ModelProvider | None = None,
         model_input_filter: ModelInputFilter | None = None,
+        output_guardrail: FinalOutputGuardrail | None = None,
     ) -> Session:
         """Resume without an executor. Use agent.session() for current tools and permissions."""
         _validate_id(session_id)
@@ -147,6 +158,7 @@ class Session:
             environment=environment,
             provider=provider,
             model_input_filter=model_input_filter,
+            output_guardrail=output_guardrail,
         )
 
     def _bind(self) -> Agent:
@@ -199,6 +211,7 @@ class Session:
                         self._state,
                         save_settings=self._storage is not None,
                         provider=self._provider,
+                        output_guarded=self._output_guardrail is not None,
                     )
                     if self._storage is not None:
                         if self._state is None:
@@ -256,8 +269,9 @@ class Session:
 
         Use ``asyncio.wait_for(session.run(...), timeout=...)`` for a local deadline.
         Cancellation interrupts this turn and waits for callback and snapshot cleanup
-        before propagating, leaving the session usable after a successful interruption.
-        Cleanup can exceed the deadline; callbacks must cooperate with cancellation.
+        before propagating. With an output guardrail, reopen the saved session
+        after an interruption. Otherwise a successful interruption leaves the
+        session usable. Cleanup can exceed the deadline.
         No successor turn is started automatically.
 
         The main agent has a fresh `max_turns` budget per call, as in `Agent.run`.
@@ -324,6 +338,10 @@ class Session:
                 else:
                     record.state = deepcopy(outcome.state)
             self._state = record.state
+            if self._output_guardrail is not None and isinstance(outcome, RunError):
+                # The native thread can still contain messages omitted from the snapshot.
+                self._callbacks = None
+                await self._engine._close()
             if (
                 self._hooks is not None
                 and isinstance(outcome, RunResult)
@@ -363,6 +381,10 @@ class Session:
                     )
                 await turn.observe(self._hooks.on_agent_start(self._context, next_callbacks.agent))
 
+        async def check_output(candidate: str) -> bool | None:
+            assert self._output_guardrail is not None
+            return await turn.observe(_check_final_output(self._output_guardrail, candidate))
+
         await activate(callbacks)
         if self._hooks is not None and turn.control.stopping:
             state = self.snapshot()
@@ -372,7 +394,12 @@ class Session:
             raise _Interrupted(state)
         async with aclosing(
             self._engine._stream_turn(
-                text, callbacks, turn.control, on_handoff=activate, max_turns=turn.max_turns
+                text,
+                callbacks,
+                turn.control,
+                on_handoff=activate,
+                max_turns=turn.max_turns,
+                check_output=check_output if self._output_guardrail is not None else None,
             )
         ) as events:
             async for event in events:
