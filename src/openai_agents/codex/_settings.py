@@ -31,6 +31,8 @@ class SessionSettings:
             t.name for t in effective.tools if isinstance(t, FunctionTool) and t.handler is not None
         }
         missing = sorted(required - bound)
+        if agent is None and (effective.load_user_instructions or effective.load_config):
+            missing.append("current permission to read personal files")
         current = {tool.name: tool for tool in effective.tools if isinstance(tool, FunctionTool)}
         for name, policies in self.tool_policies.items():
             if name in current:

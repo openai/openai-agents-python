@@ -644,6 +644,9 @@ def _prepare_session(
         "model": agent.model,
         "base_instructions": None if append else agent.instructions,
         "instructions": (agent.instructions or None) if append else None,
+        "load_config": agent.load_config,
+        "load_user_instructions": agent.load_user_instructions,
+        "skip_project_instructions": not agent.load_project_instructions,
         "reasoning_effort": agent.reasoning.effort if agent.reasoning else None,
         "reasoning_summary": agent.reasoning.summary if agent.reasoning else None,
         "dynamic_tools": [

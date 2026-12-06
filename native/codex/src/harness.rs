@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
 use codex_app_server_protocol::{JSONRPCMessage, RequestId};
-use codex_core::config::{ConfigBuilder, ConfigOverrides};
+use codex_core::config::{
+    ConfigBuilder, ConfigOverrides, LoaderOverrides, find_codex_home,
+    load_config_toml_with_layer_stack,
+};
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
 use codex_core_api::{
     AbsolutePathBuf, Arg0DispatchPaths, AskForApproval, AuthManager, CodexAppsToolsCache,
@@ -60,7 +63,7 @@ use crate::{Input, Output, state::ConversationState};
 
 #[derive(Deserialize)]
 struct OpenParams {
-    model: String,
+    model: Option<String>,
     provider: Option<ModelProvider>,
     base_instructions: Option<String>,
     instructions: Option<String>,
@@ -74,6 +77,12 @@ struct OpenParams {
     approval_policy: AskForApproval,
     guardian: bool,
     subagents: Option<bool>,
+    #[serde(default)]
+    load_config: bool,
+    #[serde(default)]
+    load_user_instructions: bool,
+    #[serde(default)]
+    skip_project_instructions: bool,
     workspace: Option<PathBuf>,
     sandbox: Option<Sandbox>,
     state: Option<ConversationState>,
@@ -302,14 +311,11 @@ pub async fn open(
 }
 
 async fn open_inner(
-    params: OpenParams,
+    mut params: OpenParams,
     paths: &Arg0DispatchPaths,
     stopped: &mut tokio::sync::oneshot::Receiver<()>,
     step: Option<step::Options<'_>>,
 ) -> Result<Session> {
-    if params.model.trim().is_empty() {
-        return Err(RunFailure::new("invalid_input", "model is required").into());
-    }
     // Codex needs host scratch space for runtime files, even with a remote executor.
     let scratch = tempfile::tempdir()?;
     let local_workspace = params.workspace.is_some();
@@ -329,6 +335,66 @@ async fn open_inner(
             );
         }
     };
+    // Let Core resolve project trust and file precedence. Copy only defaults
+    // that do not grant an executor, run commands, or route credentials.
+    let mut defaults = Vec::new();
+    if params.load_config {
+        let cwd = AbsolutePathBuf::from_absolute_path(&workspace)?;
+        let file = load_config_toml_with_layer_stack(
+            scratch.path(),
+            local_workspace.then_some(&cwd),
+            Vec::new(),
+            LoaderOverrides {
+                user_config_path: Some(find_codex_home()?.join("config.toml")),
+                ignore_user_and_project_exec_policy_rules: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|_| RunFailure::new("invalid_input", "could not load config.toml"))?;
+        if file
+            .config_layer_stack
+            .project_trust
+            .as_ref()
+            .is_some_and(|p| {
+                p.trust_level == Some(codex_protocol::config_types::TrustLevel::Untrusted)
+            })
+        {
+            params.skip_project_instructions = true;
+        }
+        let settings = file.config_toml;
+        params.model = params.model.or(settings.model);
+        params.reasoning_effort = params.reasoning_effort.or(settings.model_reasoning_effort);
+        params.reasoning_summary = params
+            .reasoning_summary
+            .or(settings.model_reasoning_summary);
+        params.subagents = params.subagents.or(settings.agents.and_then(|a| a.enabled));
+        // Core accepts individual skill rules only from user and session layers.
+        // A trusted project must not be able to revive a user-disabled skill.
+        if let Some(rules) = file
+            .config_layer_stack
+            .get_active_user_layer()
+            .and_then(|layer| layer.config.get("skills"))
+            .and_then(|skills| skills.get("config"))
+        {
+            defaults.push(("skills.config".into(), rules.clone()));
+        }
+        if let Some(size) = settings.project_doc_max_bytes {
+            defaults.push(("project_doc_max_bytes".into(), i64::try_from(size)?.into()));
+        }
+        if let Some(skills) = settings.skills {
+            if let Some(include) = skills.include_instructions {
+                defaults.push(("skills.include_instructions".into(), include.into()));
+            }
+            if skills.bundled.is_some_and(|s| !s.enabled) {
+                defaults.push(("skills.bundled.enabled".into(), false.into()));
+            }
+        }
+    }
+    let model = params
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .ok_or_else(|| RunFailure::new("invalid_input", "model is required"))?;
     // The alpha.4 digest covers skills rendered under the temporary Codex home.
     // Use Core's original layout for that prefix, without linking the shared cache.
     let legacy_context = step.as_ref().is_some_and(|s| s.legacy_context);
@@ -352,6 +418,10 @@ async fn open_inner(
         ("features.hooks".into(), (!params.hooks.is_empty()).into()),
         ("features.guardian_approval".into(), params.guardian.into()),
     ];
+    overrides.extend(defaults);
+    if params.skip_project_instructions {
+        overrides.push(("project_doc_max_bytes".into(), 0.into()));
+    }
     if let Some(enabled) = params.subagents {
         overrides.push(("agents.enabled".into(), enabled.into()));
     }
@@ -365,7 +435,7 @@ async fn open_inner(
         .without_project_context()
         .cli_overrides(overrides)
         .harness_overrides(ConfigOverrides {
-            model: Some(params.model.clone()),
+            model: Some(model.clone()),
             workspace_roots: Some(vec![AbsolutePathBuf::from_absolute_path(&workspace)?]),
             cwd: Some(workspace),
             approval_policy: Some(params.approval_policy),
@@ -551,7 +621,7 @@ async fn open_inner(
     // Set the prompt on open so a resumed session gets this agent's instructions.
     let model_info = manager
         .models_manager_for_config(&config)
-        .get_model_info(&params.model, &config.to_models_manager_config())
+        .get_model_info(&model, &config.to_models_manager_config())
         .await;
     let bundled = params.base_instructions.is_none()
         && config.base_instructions.is_none()
@@ -610,6 +680,11 @@ async fn open_inner(
         None => conversation_tools(&config, &params.dynamic_tools),
     });
     let mut options = StartThreadOptions::new(config);
+    if params.load_user_instructions {
+        use codex_extension_api::UserInstructionsProvider;
+        let source = CodexHomeUserInstructionsProvider::new(find_codex_home()?);
+        options.user_instructions = Some(source.load_user_instructions().await);
+    }
     options.environments = Some(selection.into_iter().collect());
     options.thread_source = Some(ThreadSource::User);
     options.dynamic_tools = params.dynamic_tools;
