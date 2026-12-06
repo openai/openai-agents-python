@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::graph::AgentGraph;
 
 const STATE_VERSION: u32 = 1;
+pub(crate) const EXPLICIT_SKILLS: &str = "agents_explicit_skills";
 
 #[derive(Serialize, Deserialize)]
 pub struct ConversationState {
@@ -191,6 +192,9 @@ fn bind_history<'a>(
     config: &Config,
     tools: &[DynamicToolSpec],
 ) -> Result<(&'a SessionMeta, &'a [RolloutItem])> {
+    if needs_fresh_catalog(config, &history.items) {
+        refresh_skill_catalog(&mut history.items);
+    }
     // A suspended child reopens from its saved catalog. Use the current
     // declarations so its constraints match the handlers bound on resume.
     if codex_history::latest_dynamic_tools(&history.items).unwrap_or_default() != tools {
@@ -225,6 +229,83 @@ fn bind_history<'a>(
         rebind_bundled_skills(items, config);
     }
     Ok((&header.meta, items))
+}
+
+fn needs_fresh_catalog(config: &Config, items: &[RolloutItem]) -> bool {
+    config
+        .features
+        .enabled(codex_core_api::Feature::SkipHostSkillDiscovery)
+        || !config.include_skill_instructions
+        || (config.cwd != config.codex_home && !config.bundled_skills_enabled())
+        || config.config_layer_stack.layers_low_to_high().any(|layer| {
+            layer
+                .config
+                .get("skills")
+                .and_then(|s| s.get("config"))
+                .is_some()
+        })
+        || items.iter().rev().any(|item| {
+            matches!(
+                item,
+                RolloutItem::WorldState(snapshot) if snapshot.state.contains_key(EXPLICIT_SKILLS)
+            )
+        })
+}
+
+// Explicit skill files and virtual package IDs belong to one session. Remove
+// stale catalog entries so Core renders the new selection, keeping prior user
+// requests, expanded skill text and unrelated developer instructions intact.
+fn refresh_skill_catalog(items: &mut Vec<RolloutItem>) {
+    fn keep(message: &mut ResponseItemEnvelope) -> bool {
+        let ResponseItem::Message {
+            role,
+            content,
+            internal_chat_message_metadata_passthrough: Some(meta),
+            ..
+        } = &mut message.item
+        else {
+            return true;
+        };
+        let Some(kinds) = &mut meta.content_item_kinds else {
+            return true;
+        };
+        if role != "developer" || kinds.len() != content.len() {
+            return true;
+        }
+        for i in (0..content.len()).rev() {
+            if matches!(
+                kinds[i].as_str(),
+                "host_skills.instructions" | "cloud_skills.instructions" | "skills.instructions"
+            ) {
+                content.remove(i);
+                kinds.remove(i);
+                if let Some(sources) = &mut meta.content_item_metadata
+                    && i < sources.len()
+                {
+                    sources.remove(i);
+                }
+            }
+        }
+        !content.is_empty()
+    }
+    items.retain_mut(|item| {
+        match item {
+            RolloutItem::ResponseItem(message) => return keep(message),
+            RolloutItem::Compacted(c) => {
+                if let Some(history) = &mut c.replacement_history {
+                    history.retain_mut(keep);
+                }
+            }
+            RolloutItem::WorldState(snapshot) => {
+                snapshot.state.remove(EXPLICIT_SKILLS);
+                snapshot.state.remove("skills");
+                snapshot.state.remove("host_skills");
+                snapshot.state.remove("cloud_skills");
+            }
+            _ => {}
+        }
+        true
+    });
 }
 
 // alpha.4 rendered the temporary Codex home in the host skill roots table.

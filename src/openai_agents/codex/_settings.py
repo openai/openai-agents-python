@@ -11,6 +11,7 @@ from openai_agents.codex.agent import Agent
 from openai_agents.codex.environment import Environment, LocalEnvironment
 from openai_agents.codex.errors import RunError
 from openai_agents.codex.sandbox import Sandbox
+from openai_agents.codex.skills import _selector
 from openai_agents.codex.tool import FunctionTool
 
 
@@ -22,6 +23,7 @@ class SessionSettings:
     needs_hooks: bool
     sandbox_id: str | None
     workspace_directory: str | None
+    needs_skills: bool = False
     tool_policies: dict[str, list[str]] = field(default_factory=dict)
 
     def bind(self, agent: Agent | None) -> Agent:
@@ -38,6 +40,8 @@ class SessionSettings:
                 missing.extend(f"{name}.{key}" for key in policies if key not in present)
         if self.needs_approval_handler and effective.approval_handler is None:
             missing.append("approval_handler")
+        if self.needs_skills and (agent is None or agent.skills is None):
+            missing.append("skills")
         if self.needs_hooks and not effective.hooks:
             missing.append("hooks")
         if self.agent.guardian and agent is None:
@@ -69,6 +73,8 @@ class SessionSettings:
     def read(value: Any) -> "SessionSettings":
         settings = _settings.validate_python(value)
         agent = settings.agent
+        if agent.skills:
+            raise RunError("Stored settings cannot grant skill access", code="invalid_state")
         if (
             agent.hooks
             or agent.approval_handler is not None
@@ -121,6 +127,13 @@ def settings_for(
     elif isinstance(environment, Sandbox):
         sandbox_id = environment.id
         directory = fspath(environment.cwd)
+    needs_skills = bool(agent.skills)
+    if needs_skills or agent.disabled_skills:
+        agent = replace(
+            agent,
+            skills=[] if needs_skills else agent.skills,
+            disabled_skills=[_selector(s) for s in agent.disabled_skills],
+        )
     settings = SessionSettings(
         # Earlier readers must reject snapshots that require newer live bindings.
         version=3 if provider_required else 2 if policies else 1,
@@ -130,6 +143,7 @@ def settings_for(
         needs_hooks=bool(agent.hooks),
         sandbox_id=sandbox_id,
         workspace_directory=directory,
+        needs_skills=needs_skills,
     )
     return cast(dict[str, Any], _settings.dump_python(settings, mode="json"))
 

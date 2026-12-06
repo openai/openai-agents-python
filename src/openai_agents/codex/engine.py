@@ -37,6 +37,7 @@ from openai_agents.codex.items import RunItem
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
+from openai_agents.codex.skills import _skill_options
 from openai_agents.codex.store import ConversationStore, _lock_conversation
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import (
@@ -657,6 +658,7 @@ def _prepare_session(
             for f in functions.values()
         ],
         "web_search": web_search,
+        "skill_options": _skill_options(agent),
         "state": state,
     }
     mcp_results = [f.name for f in functions.values() if isinstance(f, _MCPResultTool)]
