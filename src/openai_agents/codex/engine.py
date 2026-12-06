@@ -633,11 +633,11 @@ class Engine:
                 raise _Interrupted(ConversationState(data["state"]))
             if turn_id is None or data["turn_id"] != turn_id:
                 raise EngineError("Unexpected completed turn")
-            # Retire the root's allowance and settle children before taking usage.
+            # Settle owned work, then snapshot receipts before delivering usage.
             await control.finish()
             counts = data["thread_usage"]
             usage = Usage(
-                responses=control.budget.responses
+                responses=list(control.budget.responses)
                 if control.budget is not None and parent is None
                 else responses,
                 thread=TokenUsage(**counts) if counts is not None else None,
@@ -661,7 +661,7 @@ class Engine:
             if control is not None and control.budget is not None:
                 usage = replace(
                     usage,
-                    responses=control.budget.responses if parent is None else responses,
+                    responses=list(control.budget.responses) if parent is None else responses,
                     steps=control.budget.budget.steps
                     if control.budget.budget is not None
                     else None,

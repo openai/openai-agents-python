@@ -885,19 +885,6 @@ pub async fn run_turn(
             }
         };
         let root = id == session.thread_id;
-        if !root
-            && session.limits.is_some()
-            && let EventMsg::RawResponseCompleted(ref receipt) = msg
-        {
-            crate::send(
-                output,
-                json!({"method": "response/completed", "params": {
-                    "response_id": receipt.response_id, "token_usage": receipt.token_usage
-                }}),
-            )
-            .await?;
-            continue;
-        }
         if callbacks
             .handle(&msg, id, &source, root.then_some(&events), stopping)
             .await?

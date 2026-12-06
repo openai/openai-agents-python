@@ -87,6 +87,182 @@ def test_agent_tool_spends_the_parent_budget(mock_model: MockModel) -> None:
     assert len(mock_model.requests) == 2
 
 
+def _receipt_reply(model, response_id, items, input_tokens, output_tokens, cached=0, reasoning=0):
+    # Script distinct provider receipts through the existing loopback SSE harness.
+    model.events(
+        {"type": "response.created", "response": {"id": response_id}},
+        *[
+            {
+                "type": "response.output_item.done",
+                "output_index": index,
+                "item": {"id": f"{response_id}-item-{index}", **item},
+            }
+            for index, item in enumerate(items)
+        ],
+        {
+            "type": "response.completed",
+            "response": {
+                "id": response_id,
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": input_tokens + output_tokens,
+                    "input_tokens_details": {"cached_tokens": cached},
+                    "output_tokens_details": {"reasoning_tokens": reasoning},
+                },
+            },
+        },
+    )
+
+
+def _receipt_message(text):
+    return {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }
+
+
+@pytest.mark.parametrize("mode", ["uncapped", "finite", "default"])
+def test_native_child_receipts_are_accounted_exactly_once(mock_model, mode):
+    from openai_agents.codex import ResponseCompleted, TokenUsage
+
+    child = mock_model.subagent()
+    _receipt_reply(
+        mock_model,
+        "parent-spawn",
+        [
+            {
+                "type": "function_call",
+                "namespace": "collaboration",
+                "name": "spawn_agent",
+                "call_id": "spawn_receipt_child",
+                "arguments": json.dumps(
+                    {
+                        "message": "Return the child receipt.",
+                        "task_name": "receipt_child",
+                        "fork_turns": "none",
+                    }
+                ),
+            }
+        ],
+        11,
+        3,
+        2,
+        1,
+    )
+    _receipt_reply(
+        mock_model,
+        "parent-wait",
+        [
+            {
+                "type": "function_call",
+                "namespace": "collaboration",
+                "name": "wait_agent",
+                "call_id": "wait_receipt_child",
+                "arguments": "{}",
+            }
+        ],
+        17,
+        5,
+        3,
+        2,
+    )
+    _receipt_reply(mock_model, "parent-final", [_receipt_message("Parent complete.")], 23, 7, 4, 3)
+    _receipt_reply(
+        child, "child-final", [_receipt_message("Distinct child receipt.")], 41, 13, 7, 5
+    )
+    limits = None if mode == "default" else RunLimits(max_steps=None if mode == "uncapped" else 4)
+
+    async def run():
+        events = [
+            event
+            async for event in Agent(
+                model="fixture",
+                subagents=True,
+                limits=limits,
+            ).stream("Delegate and wait for the receipt.", environment=None)
+        ]
+        result = events[-1]
+        assert isinstance(result, RunResult) and result.final_output == "Parent complete."
+        receipts = [event.response for event in events if isinstance(event, ResponseCompleted)]
+        assert result.usage.responses == receipts
+        assert len(receipts) == 4
+        by_id = {receipt.response_id: receipt.tokens for receipt in receipts}
+        assert len(by_id) == 4
+        for response_id, counts in {
+            "parent-spawn": (11, 3, 2, 1),
+            "parent-wait": (17, 5, 3, 2),
+            "parent-final": (23, 7, 4, 3),
+            "child-final": (41, 13, 7, 5),
+        }.items():
+            inputs, outputs, cached, reasoning = counts
+            assert by_id[response_id] == TokenUsage(
+                input_tokens=inputs,
+                cached_input_tokens=cached,
+                cache_write_input_tokens=0,
+                output_tokens=outputs,
+                reasoning_output_tokens=reasoning,
+                total_tokens=inputs + outputs,
+            )
+        assert result.usage.turn == TokenUsage(
+            input_tokens=92,
+            cached_input_tokens=16,
+            cache_write_input_tokens=0,
+            output_tokens=28,
+            reasoning_output_tokens=11,
+            total_tokens=120,
+        )
+        assert result.usage.thread.total_tokens == 66
+        assert result.usage.steps == (None if mode == "uncapped" else 4)
+        assert len(result.state["children"]) == 1
+        assert result.state["children"][0]["thread_id"] != result.state.thread_id
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+    assert len(mock_model.requests) == 4 and len(child.requests) == 1
+    assert child.requests[0]["client_metadata"]["x-openai-subagent"]
+    assert not mock_model.requests[0].get("client_metadata", {}).get("x-openai-subagent")
+
+
+@pytest.mark.parametrize("maximum", [None, 1, 2], ids=["uncapped", "one-step", "two-steps"])
+def test_pre_turn_compaction_keeps_its_receipt_and_admission(mock_model, maximum):
+    _receipt_reply(mock_model, "previous-turn", [_receipt_message("Large history.")], 1_000_000, 1)
+    _receipt_reply(
+        mock_model,
+        "pre-turn-compaction",
+        [{"type": "compaction", "encrypted_content": "synthetic-receipt-summary"}],
+        7,
+        3,
+    )
+    if maximum != 1:
+        _receipt_reply(mock_model, "next-turn", [_receipt_message("Continued.")], 11, 5)
+
+    async def run():
+        async with Agent(model="fixture", limits=RunLimits(max_steps=maximum)).session(
+            environment=None
+        ) as session:
+            first = await session.run("Create a large history.")
+            assert [r.response_id for r in first.usage.responses] == ["previous-turn"]
+            if maximum == 1:
+                with pytest.raises(RunError) as stopped:
+                    await session.run("Compact before the next turn.")
+                assert stopped.value.code == "step_limit_exceeded"
+                usage = stopped.value.usage
+                expected = ["pre-turn-compaction"]
+            else:
+                result = await session.run("Compact before the next turn.")
+                assert result.final_output == "Continued."
+                usage = result.usage
+                expected = ["pre-turn-compaction", "next-turn"]
+            assert [receipt.response_id for receipt in usage.responses] == expected
+            assert usage.turn.total_tokens == (10 if maximum == 1 else 26)
+            assert usage.steps == (None if maximum is None else maximum)
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+    assert len(mock_model.requests) == (2 if maximum == 1 else 3)
+    assert any(item["type"] == "compaction_trigger" for item in mock_model.requests[1]["input"])
+
+
 def test_native_child_cannot_exceed_the_parent_budget(mock_model: MockModel) -> None:
     child = mock_model.subagent()
     mock_model.respond(
@@ -1365,6 +1541,152 @@ def test_model_step_nested_limit_retains_completed_sibling_receipts():
         assert _active_budget.get() is None
 
     asyncio.run(asyncio.wait_for(run(), 5))
+
+
+@pytest.mark.parametrize("outcome", ["success", "refusal"])
+@pytest.mark.parametrize("completion", ["after-parent", "during-callback"])
+def test_uncapped_terminal_usage_isolated_from_nested_child(mock_model, outcome, completion):
+    from openai_agents.codex import ResponseCompleted
+
+    async def run():
+        release = asyncio.Event()
+        paused = asyncio.Event()
+        receipt_seen = asyncio.Event()
+        children = []
+
+        @function_tool
+        async def pause_child() -> str:
+            paused.set()
+            await release.wait()
+            return "Child released"
+
+        async def child():
+            async with Agent(model="fixture-child", tools=[pause_child]).stream(
+                "Pause, then complete the child.", environment=None
+            ) as events:
+                async for event in events:
+                    if (
+                        isinstance(event, ResponseCompleted)
+                        and event.response.response_id == "child-gate"
+                    ):
+                        receipt_seen.set()
+                    if isinstance(event, RunResult):
+                        return event
+            raise AssertionError("The child must deliver a result")
+
+        @function_tool
+        async def launch() -> str:
+            children.append(asyncio.create_task(child()))
+            await paused.wait()
+            await receipt_seen.wait()
+            if completion == "during-callback":
+                release.set()
+                await children[0]
+            return "Child launched"
+
+        _receipt_reply(
+            mock_model,
+            "parent-launch",
+            [
+                {
+                    "type": "function_call",
+                    "name": "launch",
+                    "call_id": "launch_child",
+                    "arguments": "{}",
+                }
+            ],
+            11,
+            3,
+        )
+        _receipt_reply(
+            mock_model,
+            "child-gate",
+            [
+                {
+                    "type": "function_call",
+                    "name": "pause_child",
+                    "call_id": "pause_child",
+                    "arguments": "{}",
+                }
+            ],
+            7,
+            3,
+        )
+
+        def child_reply():
+            _receipt_reply(mock_model, "child-final", [_receipt_message("Child complete.")], 41, 13)
+
+        if completion == "during-callback":
+            child_reply()
+        if outcome == "success":
+            _receipt_reply(
+                mock_model, "parent-final", [_receipt_message("Parent complete.")], 17, 5
+            )
+        else:
+            mock_model.events(
+                {"type": "response.created", "response": {"id": "parent-refusal"}},
+                {
+                    "type": "response.failed",
+                    "response": {
+                        "id": "parent-refusal",
+                        "error": {
+                            "code": "cyber_policy",
+                            "message": "Synthetic parent refusal",
+                        },
+                    },
+                },
+            )
+        if completion == "after-parent":
+            child_reply()
+
+        try:
+            parent = Agent(model="fixture", tools=[launch], limits=RunLimits(max_steps=None))
+            if outcome == "success":
+                delivered = await parent.run("Launch the child.", environment=None)
+                assert delivered.final_output == "Parent complete."
+            else:
+                with pytest.raises(RunError) as failed:
+                    await parent.run("Launch the child.", environment=None)
+                delivered = failed.value
+                assert delivered.code == "cyber_policy"
+            usage = delivered.usage
+            saved_receipts = list(usage.responses)
+            saved_totals = usage.turn
+            expected = {"parent-launch", "child-gate"}
+            expected_total = 24
+            if outcome == "success":
+                expected.add("parent-final")
+                expected_total += 22
+            if completion == "during-callback":
+                expected.add("child-final")
+                expected_total += 54
+            assert len(saved_receipts) == len(expected)
+            assert {receipt.response_id for receipt in saved_receipts} == expected
+            assert saved_totals.total_tokens == expected_total
+            assert usage.steps is None
+            assert len(mock_model.requests) == (3 if completion == "after-parent" else 4)
+            if completion == "after-parent":
+                assert not children[0].done()
+                release.set()
+            completed = await children[0]
+            assert completed.final_output == "Child complete."
+            assert completed.usage.steps is None
+            assert [receipt.response_id for receipt in completed.usage.responses] == [
+                "child-gate",
+                "child-final",
+            ]
+            assert completed.usage.turn.total_tokens == 64
+            assert len(mock_model.requests) == 4
+            assert usage.responses == saved_receipts
+            assert usage.turn == saved_totals
+        finally:
+            release.set()
+            for task in children:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*children, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(run(), 20))
 
 
 @pytest.mark.parametrize("child_route", ["embedded", "model-steps"])

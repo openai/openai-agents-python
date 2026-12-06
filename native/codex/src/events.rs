@@ -36,6 +36,14 @@ impl TurnEvents {
 
     pub async fn publish(&mut self, msg: EventMsg, thread_id: &str, root: bool) -> Result<()> {
         match msg {
+            // Public actor receipts include children and pre-turn compaction.
+            EventMsg::RawResponseCompleted(event) => {
+                self.notify(
+                    "response/completed",
+                    json!({"response_id": event.response_id, "token_usage": event.token_usage}),
+                )
+                .await
+            }
             EventMsg::HookStarted(e) if !e.run.builtin => {
                 self.notify(
                     "hook/started",
@@ -68,13 +76,6 @@ impl TurnEvents {
             }
             EventMsg::StreamError(event) => self.notify("turn/retrying", json!(event)).await,
             _ if self.turn_id.is_none() => Ok(()),
-            EventMsg::RawResponseCompleted(event) => {
-                self.notify(
-                    "response/completed",
-                    json!({"response_id": event.response_id, "token_usage": event.token_usage}),
-                )
-                .await
-            }
             EventMsg::RawResponseItem(event) => self.publish_tool_item(event.item).await,
             // Application calls are surfaced at the model or callback boundary.
             EventMsg::ItemStarted(ref e) if is_tool_record(&e.item) => Ok(()),
