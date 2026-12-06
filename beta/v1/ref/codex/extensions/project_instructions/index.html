@@ -2300,13 +2300,11 @@
         <p>Explicit, host-authorized instruction snapshots for <code>Agent.instructions</code>.</p>
 <p>Importing this module reads no files. Call <code>load_project_instructions</code> only after
 trusting the project guidance, then pass the returned <code>instructions</code> to an Agent.
-Use the snapshot with <code>Agent.run(..., environment=None)</code>. Native workspace
-sessions independently discover project guidance and can duplicate these files;
-Python exposes no switch to disable that discovery. This utility cannot enforce
-its grants or byte budget on native discovery. Do not combine the snapshot with
-a native workspace when requiring bounded sources without duplication.</p>
-<p>This does not sandbox instructions or restrict tools: trusted text can influence
-model behavior. Never grant an untrusted project or a directory containing secrets.
+Use <code>Agent(load_project_instructions=False, ...)</code> with a workspace to avoid
+reading the project files twice. Leave <code>load_user_instructions</code> off if the
+snapshot also includes personal guidance.</p>
+<p>Trusted text can influence model behavior. This loader does not restrict tool
+access. Never grant an untrusted project or a directory containing secrets.
 The loader neither reads user configuration nor changes a running session.</p>
 
 

@@ -900,6 +900,39 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.load_user_instructions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        load_user_instructions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.load_project_instructions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        load_project_instructions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.load_config" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        load_config
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.agent.Agent.tools" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2146,6 +2179,39 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.load_user_instructions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        load_user_instructions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.load_project_instructions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        load_project_instructions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.load_config" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        load_config
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.agent.Agent.tools" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2678,6 +2744,21 @@
 
 
         <p>Reusable configuration for an agent across turns and sessions.</p>
+<p>Workspace guidance is on by default. To keep the workspace and read only
+personal guidance, choose the sources when you create the agent.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents.codex</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">LocalEnvironment</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">model</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">[</span><span class="s2">&quot;OPENAI_MODEL&quot;</span><span class="p">],</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">load_user_instructions</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">load_project_instructions</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">agent</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="s2">&quot;Describe this project.&quot;</span><span class="p">,</span> <span class="n">environment</span><span class="o">=</span><span class="n">LocalEnvironment</span><span class="p">())</span>
+</span></code></pre></div>
+<p>File guidance is user context. <code>instructions</code> still controls the model's
+base prompt. File text can appear in the model request and saved history.
+Turning off a source stops new reads and leaves earlier history intact.</p>
 
 
 
@@ -2706,16 +2787,17 @@
 
 
   <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
       <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
   </span>
 
 </h3>
-<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">model</span><span class="p">:</span> <span class="n"><span title="str">str</span></span>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">model</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
 
-        <p>The model ID to use for inference.</p>
+        <p>The model ID. Omit it only when <code>load_config=True</code> and a file supplies the model.</p>
 
     </div>
 
@@ -2818,6 +2900,112 @@ Use <code>as_tool()</code> when a specialist should return control to the caller
     <div class="doc doc-contents ">
 
         <p>Replace the model's Codex base prompt. Use <code>None</code> for the default or <code>""</code> to clear it.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.agent.Agent.load_user_instructions" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">load_user_instructions</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">load_user_instructions</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Read personal guidance when opening a session, even without a workspace.</p>
+<p>Codex uses the first nonempty <code>AGENTS.override.md</code> or <code>AGENTS.md</code> in
+<code>CODEX_HOME</code> (default <code>~/.codex</code>). It puts this before workspace guidance.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.agent.Agent.load_project_instructions" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">load_project_instructions</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">load_project_instructions</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">True</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Read workspace AGENTS.md files from the repository root to the working directory.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.agent.Agent.load_config" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">load_config</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">load_config</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Read optional <code>config.toml</code> defaults when opening a session.</p>
+<p>Codex reads the personal file under <code>CODEX_HOME</code> (default <code>~/.codex</code>).
+For a local workspace, it reads project <code>.codex/config.toml</code> only if
+the project is trusted. For example, the personal file can contain
+<code>[projects."/work/app"]</code> followed by <code>trust_level = "trusted"</code>.
+Without a trust entry, project guidance still loads. An explicit
+<code>"untrusted"</code> entry skips both project guidance and project settings.</p>
+<p>Python options override the file's model, reasoning effort and summary,
+and <code>agents.enabled</code>. The SDK also uses <code>project_doc_max_bytes</code>,
+<code>skills.include_instructions</code>, <code>skills.bundled.enabled</code> and personal
+<code>skills.config</code> rules. Other file settings cannot grant permissions,
+launch MCP servers or change the model endpoint. Choose the executor,
+tools, approvals and provider in Python.</p>
+<p>The SDK keeps a private runtime directory. Reopen stored sessions with
+<code>agent.session(...)</code> to authorize reading personal files again.</p>
 
     </div>
 
