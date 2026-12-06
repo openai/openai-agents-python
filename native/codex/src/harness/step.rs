@@ -237,7 +237,7 @@ pub(crate) async fn run(
         ),
         history,
     };
-    let session = open_inner(agent, paths, stopped, Some(options)).await?;
+    let session = open_inner(agent, paths, stopped, Some(options), None).await?;
     let result = tokio::select! {
         _ = stopped => Err(anyhow::anyhow!("step cancelled")),
         result = sample(&session, input, &names, &parked, output) => result,

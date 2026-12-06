@@ -49,6 +49,23 @@ class RunError(EngineError):
         return _retryable(self.code, self.http_status_code)
 
 
+class MaxTurnsExceeded(RunError):
+    """The main agent exhausted its model call limit. Completed tool effects remain."""
+
+    def __init__(self) -> None:
+        super().__init__("Model call limit reached (max_turns)", code="max_turns_exceeded")
+
+
+_DEFAULT_MAX_TURNS = 10
+
+
+def _validate_max_turns(value: int | None) -> None:
+    if value is not None and (type(value) is not int or not 0 <= value < 2**64):
+        raise ValueError("max_turns must be a nonnegative 64-bit integer or None")
+    if value == 0:
+        raise MaxTurnsExceeded()
+
+
 def _is_resumable_refusal(error: RunError) -> bool:
     return error.code == "cyber_policy" and error.state is not None
 

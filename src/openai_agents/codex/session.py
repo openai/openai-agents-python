@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Coroutine
 from contextlib import AbstractAsyncContextManager, aclosing, nullcontext
 from copy import deepcopy
 from os import PathLike
 from types import EllipsisType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
 from openai_agents.codex.environment import Environment, _resolve_environment
-from openai_agents.codex.errors import EngineError, RunError, _is_resumable_refusal
+from openai_agents.codex.errors import (
+    _DEFAULT_MAX_TURNS,
+    EngineError,
+    RunError,
+    _is_resumable_refusal,
+    _validate_max_turns,
+)
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
@@ -28,20 +34,40 @@ from openai_agents.codex.stream import _turn_stream
 
 if TYPE_CHECKING:
     from openai_agents.codex.agent import Agent
+    from openai_agents.codex.hooks import RunHooks
 
 
 class _Turn:
-    def __init__(self) -> None:
+    def __init__(self, max_turns: int | None) -> None:
+        self.max_turns = max_turns
         self.control = _TurnControl()
         self.events: asyncio.Queue[RunEvent | BaseException] = asyncio.Queue()
         self.advance = asyncio.Event()
         self.reader: asyncio.Task[BaseException | None]
+        self.observer: asyncio.Task[None] | None = None
+
+    async def observe(self, callback: Coroutine[Any, Any, None]) -> None:
+        if self.control.stopping:
+            callback.close()
+            return
+        self.observer = asyncio.create_task(callback)
+        try:
+            await self.observer
+        except asyncio.CancelledError:
+            if not self.control.stopping:
+                raise
+        finally:
+            self.observer = None
 
     async def stop(self) -> None:
         if self.reader.done():
             return
         self.advance.set()
         self.control.interrupt()
+        if self.observer is asyncio.current_task():
+            return
+        if self.observer is not None:
+            self.observer.cancel()
         cancelled = False
         while not self.reader.done():
             try:
@@ -73,9 +99,13 @@ class Session:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
+        hooks: RunHooks | None = None,
+        context: Any = None,
         provider: ModelProvider | None = None,
     ) -> None:
         self._agent = agent
+        self._hooks = hooks
+        self._context = context
         self._provider = _provider(provider)
         if session_id is not None:
             _validate_id(session_id)
@@ -200,7 +230,13 @@ class Session:
         """Copy the latest committed snapshot, including a settled policy refusal."""
         return deepcopy(self._state)
 
-    async def run(self, input: str | None = None, *, text: str | None = None) -> RunResult:
+    async def run(
+        self,
+        input: str | None = None,
+        *,
+        text: str | None = None,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
+    ) -> RunResult:
         """Run one turn on this conversation.
 
         Use ``asyncio.wait_for(session.run(...), timeout=...)`` for a local deadline.
@@ -209,14 +245,19 @@ class Session:
         Cleanup can exceed the deadline; callbacks must cooperate with cancellation.
         No successor turn is started automatically.
 
+        The main agent has a fresh `max_turns` budget per call, as in `Agent.run`.
         `text=` is deprecated. Pass the prompt positionally or use `input=`.
         """
         text = _turn_input(input, text)
-        return await _drain(self.stream(text))
+        return await _drain(self.stream(text, max_turns=max_turns))
 
     @_turn_stream
     async def stream(
-        self, input: str | None = None, *, text: str | None = None
+        self,
+        input: str | None = None,
+        *,
+        text: str | None = None,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield one turn's events and final result. Closing the iterator stops that turn.
 
@@ -229,7 +270,8 @@ class Session:
             raise EngineError("Session already has an active turn")
         if not isinstance(text, str) or not text.strip():
             raise RunError("Turn input is required", code="invalid_input")
-        turn = self._turn = _Turn()
+        _validate_max_turns(max_turns)
+        turn = self._turn = _Turn(max_turns)
         turn.reader = asyncio.create_task(self._read_turn(turn, text, self._callbacks))
         try:
             while True:
@@ -259,8 +301,25 @@ class Session:
                     if not isinstance(stopped, _Interrupted) and not _is_resumable_refusal(stopped):
                         raise
                     outcome = stopped
-                record.state = deepcopy(outcome.state)
+                if isinstance(outcome, _Interrupted) and outcome.state is None:
+                    # A suspended transfer has no portable checkpoint. Keep the last
+                    # committed state and close without submitting a target request.
+                    self._callbacks = None
+                    await self._engine._close()
+                else:
+                    record.state = deepcopy(outcome.state)
             self._state = record.state
+            if (
+                self._hooks is not None
+                and isinstance(outcome, RunResult)
+                and outcome.final_output is not None
+            ):
+                assert self._callbacks is not None
+                await turn.observe(
+                    self._hooks.on_agent_end(
+                        self._context, self._callbacks.agent, outcome.final_output
+                    )
+                )
             turn.events.put_nowait(outcome)
             return None
         except (Exception, asyncio.CancelledError) as failure:
@@ -279,7 +338,28 @@ class Session:
             self._turn = None
 
     async def _forward(self, turn: _Turn, text: str, callbacks: _Callbacks) -> RunResult:
-        async with aclosing(self._engine._stream_turn(text, callbacks, turn.control)) as events:
+        async def activate(next_callbacks: _Callbacks) -> None:
+            previous = self._callbacks
+            self._callbacks = next_callbacks
+            if self._hooks is not None:
+                if previous is not None and previous is not next_callbacks:
+                    await turn.observe(
+                        self._hooks.on_handoff(self._context, previous.agent, next_callbacks.agent)
+                    )
+                await turn.observe(self._hooks.on_agent_start(self._context, next_callbacks.agent))
+
+        await activate(callbacks)
+        if self._hooks is not None and turn.control.stopping:
+            state = self.snapshot()
+            if state is None:
+                state = ConversationState(await self._engine._request("prepare", {}))
+                self._engine._save_settings(state)
+            raise _Interrupted(state)
+        async with aclosing(
+            self._engine._stream_turn(
+                text, callbacks, turn.control, on_handoff=activate, max_turns=turn.max_turns
+            )
+        ) as events:
             async for event in events:
                 if isinstance(event, RunResult):
                     return event

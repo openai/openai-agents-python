@@ -18,10 +18,13 @@ from typing_extensions import deprecated as _deprecated
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalRequest, _approve
 from openai_agents.codex.environment import Environment, LocalEnvironment, _resolve_environment
 from openai_agents.codex.errors import (
+    _DEFAULT_MAX_TURNS,
     EngineError,
+    MaxTurnsExceeded,
     RunError,
     ToolError,
     _error_info,
+    _validate_max_turns,
 )
 from openai_agents.codex.events import (
     ItemCompleted,
@@ -73,8 +76,9 @@ def codex_version() -> str:
 
 
 class _Interrupted(RunError):
-    def __init__(self, state: ConversationState) -> None:
-        super().__init__("Turn interrupted", code="turn_aborted")
+    def __init__(self, state: ConversationState | None) -> None:
+        message = "Turn interrupted" if state is not None else "Handoff interrupted"
+        super().__init__(message, code="turn_aborted")
         self.state = state
 
 
@@ -82,6 +86,10 @@ class _Interrupted(RunError):
 class _Callbacks:
     functions: dict[str, FunctionTool]
     approve: ApprovalHandler | None
+    agent: Agent
+    handoffs: dict[str, Agent]
+    environment: Environment
+    provider: ModelProvider | None
 
 
 class _TurnControl:
@@ -342,6 +350,7 @@ class Engine:
         agent: Agent,
         input: str | None = None,
         *,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
         environment: Environment | EllipsisType = ...,
         workspace: str | os.PathLike[str] | None = None,
@@ -357,6 +366,7 @@ class Engine:
             self.stream(
                 agent,
                 text,
+                max_turns=max_turns,
                 environment=environment,
                 workspace=workspace,
                 sandbox=sandbox,
@@ -373,6 +383,7 @@ class Engine:
         agent: Agent,
         input: str | None = None,
         *,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
         environment: Environment | EllipsisType = ...,
         workspace: str | os.PathLike[str] | None = None,
@@ -389,6 +400,7 @@ class Engine:
         text = _turn_input(input, text)
         if self._busy:
             raise EngineError("Engine is already busy")
+        _validate_max_turns(max_turns)
         self._busy = True
         result = None
         try:
@@ -397,7 +409,9 @@ class Engine:
                 callbacks, _ = await self._open_session(
                     agent, target, conversation.state, provider=_provider(provider)
                 )
-                async with aclosing(self._stream_turn(text, callbacks)) as events:
+                async with aclosing(
+                    self._stream_turn(text, callbacks, max_turns=max_turns)
+                ) as events:
                     while True:
                         event = await _next_turn_event(events)
                         if isinstance(event, (RunResult, RunError)):
@@ -426,11 +440,13 @@ class Engine:
         *,
         save_settings: bool = False,
         provider: ModelProvider | None = None,
+        handoff: bool = False,
     ) -> tuple[_Callbacks, ConversationState | None]:
         # Keep omission distinct from explicit None until resume checks have run.
         if environment is ...:
             environment = None
         params, functions = _prepare_session(agent, environment, state)
+        targets = _add_handoffs(agent, params)
         if provider is not None:
             from openai_agents.codex.agent import _AgentToolHandler
 
@@ -477,10 +493,13 @@ class Engine:
             self._settings = settings_for(
                 agent, environment, provider_required=provider is not None
             )
-        callbacks = _Callbacks(functions, agent.approval_handler)
-        opened = await self._request("open", params)
-        snapshot: dict[str, Any] = state or {}
-        self._session_id = snapshot.get("session_id", opened["thread_id"])
+        callbacks = _Callbacks(
+            functions, agent.approval_handler, agent, targets, environment, provider
+        )
+        opened = await self._request("handoff" if handoff else "open", params)
+        if not handoff:
+            snapshot: dict[str, Any] = state or {}
+            self._session_id = snapshot.get("session_id", opened["thread_id"])
         return callbacks, state
 
     def _save_settings(self, state: dict[str, Any]) -> None:
@@ -515,13 +534,21 @@ class Engine:
         if "error" in reply:
             failure = reply["error"]
             code, details = _error_info(failure.get("data"))
+            if code == "max_turns_exceeded":
+                raise MaxTurnsExceeded()
             raise RunError(failure["message"], code=code, details=details)
         if "result" not in reply:
             raise EngineError("Missing engine result")
         return reply["result"]
 
     async def _stream_turn(
-        self, text: str, callbacks: _Callbacks, control: _TurnControl | None = None
+        self,
+        text: str,
+        callbacks: _Callbacks,
+        control: _TurnControl | None = None,
+        *,
+        max_turns: int | None,
+        on_handoff: Callable[[_Callbacks], Awaitable[None]] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         items: list[RunItem] = []
         responses: list[ResponseUsage] = []
@@ -529,7 +556,7 @@ class Engine:
         usage = Usage(responses=responses)
         finished = False
         try:
-            native = self._start_request("run", {"text": text})
+            native = self._start_request("run", {"text": text, "max_turns": max_turns})
             if control is None:
                 control = _TurnControl()
             control.bind(native, self._request_id)
@@ -544,7 +571,32 @@ class Engine:
                     control.cancel(reply["params"]["id"])
                     continue
                 if "method" not in reply:
-                    break
+                    if control.failure is not None:
+                        raise control.failure
+                    data = self._result(reply)
+                    if "handoff" not in data:
+                        break
+                    target = callbacks.handoffs.get(data["handoff"])
+                    if target is None or turn_id is None or data["turn_id"] != turn_id:
+                        raise EngineError("Unexpected handoff")
+                    await control.finish()
+                    if control.stopping:
+                        raise _Interrupted(None)
+                    callbacks, _ = await self._open_session(
+                        target,
+                        callbacks.environment,
+                        None,
+                        handoff=True,
+                        save_settings=self._settings is not None,
+                        provider=callbacks.provider,
+                    )
+                    if on_handoff is not None:
+                        await on_handoff(callbacks)
+                    if control.stopping:
+                        raise _Interrupted(None)
+                    native = self._start_request("run", {})
+                    control.bind(native, self._request_id)
+                    continue
                 event = _parse_event(reply["method"], reply["params"])
                 if isinstance(event, TurnStarted):
                     turn_id = event.turn_id
@@ -554,9 +606,6 @@ class Engine:
                     responses.append(event.response)
                 yield event
 
-            if control.failure is not None:
-                raise control.failure
-            data = self._result(reply)
             self._save_settings(data["state"])
             if self._session_id != data["state"]["thread_id"]:
                 data["state"]["session_id"] = self._session_id
@@ -626,6 +675,42 @@ def _model_parameters(tool: FunctionTool) -> dict[str, Any]:
     if candidate != original and _native().tool_schema_survives_compaction(json.dumps(candidate)):
         return candidate
     return original
+
+
+def _add_handoffs(agent: Agent, params: dict[str, Any]) -> dict[str, Agent]:
+    if not agent.handoffs:
+        return {}
+    from openai_agents.classic.util._transforms import transform_string_function_style
+    from openai_agents.codex.agent import Agent
+
+    tools = params["dynamic_tools"]
+    used = {tool["name"] for tool in tools}
+    targets = {}
+    for target in agent.handoffs:
+        if (
+            not isinstance(target, Agent)
+            or not isinstance(target.name, str)
+            or not target.name.strip()
+        ):
+            raise ValueError("Each handoff target must be an Agent with a name")
+        name = transform_string_function_style(
+            f"transfer_to_{target.name}", warn_on_whitespace=False
+        )
+        if name in used or len(name) > 64:
+            raise ValueError(f"Duplicate or too long handoff tool name: {name!r}")
+        used.add(name)
+        targets[name] = target
+        tools.append(
+            {
+                "type": "function",
+                "name": name,
+                "description": f"Transfer the conversation to {target.name}.",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+                "deferLoading": False,
+            }
+        )
+    params["handoff_tools"] = list(targets)
+    return targets
 
 
 def _prepare_session(

@@ -11,9 +11,14 @@ from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
-from openai_agents.codex.errors import EngineError, RunError
+from openai_agents.codex.errors import (
+    _DEFAULT_MAX_TURNS,
+    EngineError,
+    RunError,
+    _validate_max_turns,
+)
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
-from openai_agents.codex.hooks import Hook
+from openai_agents.codex.hooks import Hook, RunHooks
 from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -48,7 +53,19 @@ class Agent:
     """The model ID to use for inference."""
 
     name: str | None = None
-    """Deprecated. Omit `name` and keep any display label in your application."""
+    """A handoff target needs a name. Other agents can omit it."""
+
+    handoffs: list["Agent"] = field(default_factory=list)
+    """Agents the model can transfer this conversation to.
+
+    Each named target adds a `transfer_to_<name>` tool. The target gets the
+    history, uses its own model, instructions and tools, and stays active in
+    the live session. It shares the session's provider and environment. Supply
+    the active agent again to restore its tools or handoffs from storage.
+    The first valid handoff in a batch takes effect after the batch finishes.
+    Only the main agent can transfer. Close native subagents first.
+    Use `as_tool()` when a specialist should return control to the caller.
+    """
 
     instructions: str | None = None
     """Replace the model's Codex base prompt. Use `None` for the default or `""` to clear it."""
@@ -151,9 +168,14 @@ class Agent:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
+        hooks: RunHooks | None = None,
+        context: Any = None,
         provider: ModelProvider | None = None,
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
+
+        Pass `hooks=RunHooks()` and `context=` to observe each turn in Python.
+        Supply them again when reopening the session.
 
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
@@ -166,6 +188,8 @@ class Agent:
             state=state,
             storage=storage,
             session_id=session_id,
+            hooks=hooks,
+            context=context,
             provider=provider,
         )
 
@@ -173,6 +197,7 @@ class Agent:
         self,
         input: str | None = None,
         *,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
         environment: Environment | EllipsisType = ...,
         workspace: str | PathLike[str] | None = None,
@@ -180,11 +205,22 @@ class Agent:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
+        hooks: RunHooks | None = None,
+        context: Any = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
+
+        Pass a `RunHooks` instance and optional `context` to observe agent
+        activation, handoffs and the final answer. Set command hooks on the agent.
+
+        `max_turns` limits the main agent to 10 model calls by default, including
+        handoffs. Each call counts once regardless of how many tools it requests.
+        Set `None` to remove the cap. Exceeding it raises `MaxTurnsExceeded`
+        before the next request. Separate runs and native children have their
+        own lifetimes. This cap does not bound their requests or undo tool effects.
 
         The following arguments are deprecated.
 
@@ -197,6 +233,11 @@ class Agent:
         text = _turn_input(input, text)
         run_steps = _model_steps.get()
         if run_steps is not None:
+            if self.handoffs or hooks is not None or context is not None:
+                raise RunError(
+                    "Model steps cannot run Python lifecycle hooks or handoffs",
+                    code="unsupported_step",
+                )
             options = (
                 workspace,
                 sandbox,
@@ -214,16 +255,20 @@ class Agent:
                     "Model steps require a fresh conversation without storage or an executor",
                     code="unsupported_step",
                 )
-            return await run_steps(self, text)
+            _validate_max_turns(max_turns)
+            return await run_steps(self, text, max_turns)
         return await _drain(
             self.stream(
                 text,
+                max_turns=max_turns,
                 environment=environment,
                 workspace=workspace,
                 sandbox=sandbox,
                 state=state,
                 storage=storage,
                 session_id=session_id,
+                hooks=hooks,
+                context=context,
                 provider=provider,
                 store=store,
                 conversation_id=conversation_id,
@@ -235,6 +280,7 @@ class Agent:
         self,
         input: str | None = None,
         *,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
         environment: Environment | EllipsisType = ...,
         workspace: str | PathLike[str] | None = None,
@@ -242,11 +288,15 @@ class Agent:
         state: ConversationState | None = None,
         storage: SessionStorage | None = None,
         session_id: str | None = None,
+        hooks: RunHooks | None = None,
+        context: Any = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
+
+        The `max_turns`, `hooks` and `context` arguments work as in `run()`.
 
         The following arguments are deprecated.
 
@@ -257,6 +307,7 @@ class Agent:
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
         """
         text = _turn_input(input, text)
+        _validate_max_turns(max_turns)
         if store is not None and storage is not None:
             raise ValueError("Pass either store or storage")
         result = None
@@ -270,9 +321,11 @@ class Agent:
                     state=conversation.state,
                     storage=storage,
                     session_id=session_id,
+                    hooks=hooks,
+                    context=context,
                     provider=provider,
                 ) as session,
-                aclosing(session.stream(text)) as events,
+                aclosing(session.stream(text, max_turns=max_turns)) as events,
             ):
                 while True:
                     event = await _next_turn_event(events)
@@ -292,8 +345,8 @@ class Agent:
         yield result
 
 
-_model_steps: ContextVar[Callable[[Agent, str], Awaitable[RunResult]] | None] = ContextVar(
-    "codex_model_steps", default=None
+_model_steps: ContextVar[Callable[[Agent, str, int | None], Awaitable[RunResult]] | None] = (
+    ContextVar("codex_model_steps", default=None)
 )
 
 
@@ -306,6 +359,7 @@ class Runner:
         agent: Agent,
         input: str | None = None,
         *,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
         environment: Environment | EllipsisType = ...,
         workspace: str | PathLike[str] | None = None,
@@ -322,6 +376,7 @@ class Runner:
             raise TypeError("Use openai_agents.classic.Runner for Classic agents")
         return await agent.run(
             input,
+            max_turns=max_turns,
             text=text,
             environment=environment,
             workspace=workspace,

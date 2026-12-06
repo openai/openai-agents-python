@@ -23,6 +23,7 @@ class SessionSettings:
     sandbox_id: str | None
     workspace_directory: str | None
     tool_policies: dict[str, list[str]] = field(default_factory=dict)
+    handoffs: list[str] = field(default_factory=list)
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
@@ -40,6 +41,9 @@ class SessionSettings:
             missing.append("approval_handler")
         if self.needs_hooks and not effective.hooks:
             missing.append("hooks")
+        for name in self.handoffs:
+            if not any(target.name == name for target in effective.handoffs):
+                missing.append(f"handoff to {name}")
         if self.agent.guardian and agent is None:
             missing.append("guardian")
         if missing:
@@ -71,6 +75,7 @@ class SessionSettings:
         agent = settings.agent
         if (
             agent.hooks
+            or agent.handoffs
             or agent.approval_handler is not None
             or any(
                 isinstance(t, FunctionTool)
@@ -138,7 +143,8 @@ def settings_for(
         # Earlier readers must reject snapshots that require newer live bindings.
         version=3 if provider_required else 2 if policies else 1,
         tool_policies=policies,
-        agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
+        agent=replace(agent, tools=tools, approval_handler=None, hooks=[], handoffs=[]),
+        handoffs=[target.name for target in agent.handoffs if target.name],
         needs_approval_handler=agent.approval_handler is not None,
         needs_hooks=bool(agent.hooks),
         sandbox_id=sandbox_id,

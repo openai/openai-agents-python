@@ -6,7 +6,7 @@ from openai_agents.codex.agent import Agent, Reasoning, Runner
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy, ApprovalRequest
 from openai_agents.codex.engine import Engine, codex_version
 from openai_agents.codex.environment import Environment, LocalEnvironment
-from openai_agents.codex.errors import EngineError, RunError, ToolError
+from openai_agents.codex.errors import EngineError, MaxTurnsExceeded, RunError, ToolError
 from openai_agents.codex.events import (
     CommandOutputDelta,
     GuardianAssessment,
@@ -23,7 +23,7 @@ from openai_agents.codex.events import (
     TextDelta,
     TurnStarted,
 )
-from openai_agents.codex.hooks import Hook, HookEvent
+from openai_agents.codex.hooks import Hook, HookEvent, RunHooks
 from openai_agents.codex.items import (
     CommandExecutionItem,
     ContextCompactionItem,
@@ -98,6 +98,7 @@ __all__ = [
     "ItemCompleted",
     "ItemStarted",
     "MessageItem",
+    "MaxTurnsExceeded",
     "ModelProvider",
     "PlanDelta",
     "PlanItem",
@@ -108,6 +109,7 @@ __all__ = [
     "ResponseUsage",
     "RunError",
     "RunEvent",
+    "RunHooks",
     "RunItem",
     "RunResult",
     "RunRetrying",
