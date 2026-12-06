@@ -82,7 +82,7 @@ def test_concurrent_providers_keep_their_keys_and_ignore_ambient_routing(mock_mo
                 assert (await right.run("Continue.")).output_text == "Right continuation."
                 for session in (left, right):
                     state = session.snapshot()
-                    assert state["version"] == state["sdk_settings"]["version"] == 3
+                    assert state["version"] == state["sdk_settings"]["version"] == 6
                     saved = state.to_json()
                     for secret in (
                         left_provider.api_key,
@@ -133,7 +133,7 @@ def test_provider_restore_requires_fresh_binding_for_raw_and_stored_state(mock_m
             assert raw.output_text == "Raw restore."
             async with Session.resume(identity, storage=storage, provider=fresh) as restored:
                 assert (await restored.run("Continue stored.")).output_text == "Stored restore."
-            assert snapshot["version"] == 3
+            assert snapshot["version"] == 6
             assert original.api_key not in snapshot.to_json()
             assert fresh.api_key not in snapshot.to_json()
 
@@ -196,7 +196,7 @@ def test_default_provider_keeps_environment_and_snapshot_behavior(mock_model, mo
         agent = Agent(model="offline-test")
         storage = InMemorySessionStorage()
         result = await agent.run("Hello.", storage=storage)
-        assert result.state["version"] == result.state["sdk_settings"]["version"] == 1
+        assert result.state["version"] == result.state["sdk_settings"]["version"] == 4
         assert "provider" not in result.state["sdk_settings"]
         assert "provider_required" not in result.state["sdk_settings"]
 

@@ -13,10 +13,40 @@ from openai_agents.codex.errors import RunError
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.tool import FunctionTool
 
+# Freeze the published presentation shapes; new Agent fields need a distinct contract.
+_PRESENTATION_SETTINGS_KEYS = frozenset(
+    {
+        "version",
+        "agent",
+        "needs_approval_handler",
+        "needs_hooks",
+        "sandbox_id",
+        "workspace_directory",
+        "tool_policies",
+    }
+)
+_PRESENTATION_AGENT_KEYS = frozenset(
+    {
+        "model",
+        "name",
+        "instructions",
+        "tools",
+        "reasoning",
+        "hooks",
+        "approval_policy",
+        "guardian",
+        "approval_handler",
+        "subagents",
+        "instructions_mode",
+        "tool_mode",
+        "codex_tools",
+    }
+)
+
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2, 3]
+    version: Literal[1, 2, 3, 4, 5, 6]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
@@ -71,6 +101,26 @@ class SessionSettings:
 
     @staticmethod
     def read(value: Any) -> "SessionSettings":
+        if isinstance(value, dict) and value.get("version") in (4, 5, 6):
+            if value["version"] == 5 and not value.get("tool_policies"):
+                raise RunError("Missing tool policy requirements", code="invalid_state")
+            agent = value.get("agent")
+            if (
+                type(value["version"]) is not int
+                or value.keys() != _PRESENTATION_SETTINGS_KEYS
+                or not isinstance(agent, dict)
+                or agent.keys() != _PRESENTATION_AGENT_KEYS
+                or agent["tool_mode"] not in ("direct", "codex")
+                or any(type(agent[key]) is not bool for key in ("codex_tools", "guardian"))
+                or (agent["subagents"] is not None and type(agent["subagents"]) is not bool)
+                or any(
+                    type(value[key]) is not bool
+                    for key in ("needs_approval_handler", "needs_hooks")
+                )
+                or not isinstance(value["tool_policies"], dict)
+                or (value["version"] == 4 and value["tool_policies"])
+            ):
+                raise RunError("Invalid presentation settings contract", code="invalid_state")
         settings = _settings.validate_python(value)
         agent = settings.agent
         if (
@@ -126,8 +176,9 @@ def settings_for(
         sandbox_id = environment.id
         directory = fspath(environment.cwd)
     settings = SessionSettings(
-        # Earlier readers must reject snapshots that require newer live bindings.
-        version=3 if provider_required else 2 if policies else 1,
+        # Earlier readers must reject the presentation and grant contract.
+        # Versions 5 and 6 retain the existing policy and provider requirements.
+        version=6 if provider_required else 5 if policies else 4,
         tool_policies=policies,
         agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
         needs_approval_handler=agent.approval_handler is not None,

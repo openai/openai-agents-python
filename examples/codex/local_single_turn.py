@@ -19,7 +19,7 @@ PROJECT = Path(__file__).with_name("shipping")
 
 
 async def main() -> None:
-    agent = Agent(model=os.environ["OPENAI_MODEL"])
+    agent = Agent(model=os.environ["OPENAI_MODEL"], codex_tools=True)
     check = (PROJECT / "check_shipping.py").read_text()
     with TemporaryDirectory() as directory:
         for source in PROJECT.glob("*.py"):

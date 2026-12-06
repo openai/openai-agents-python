@@ -124,7 +124,7 @@ def test_prepared_policy_snapshot_requires_a_capable_reader(mock_model: MockMode
             session_id = session.id
         async with storage.lock(session_id) as record:
             assert record.state is not None
-            assert record.state["version"] == record.state["sdk_settings"]["version"] == 2
+            assert record.state["version"] == record.state["sdk_settings"]["version"] == 5
             assert not mock_model.requests
 
     asyncio.run(run())
@@ -147,24 +147,24 @@ def test_policy_applies_to_an_existing_checkpoint_and_survives_interrupt(
 
         original = Agent(model="fixture", tools=[function_tool(pause)])
         first = await original.run("Start.", environment=None)
-        assert first.state["version"] == 1
+        assert first.state["version"] == 4
         guarded = Agent(model="fixture", tools=[function_tool(pause, policy_timeout=5)])
         async with guarded.session(state=first.state, environment=None) as session:
             prepared = session.snapshot()
-            assert prepared is not None and prepared["version"] == 2
-            assert first.state["version"] == 1
+            assert prepared is not None and prepared["version"] == 5
+            assert first.state["version"] == 4
             turn = asyncio.create_task(session.run("Pause."))
             await asyncio.wait_for(started.wait(), timeout=5)
             await session.interrupt()
             with pytest.raises(RunError):
                 await turn
             stopped = session.snapshot()
-            assert stopped is not None and stopped["version"] == 2
+            assert stopped is not None and stopped["version"] == 5
         with pytest.raises(RunError, match="policy_timeout"):
             await original.run("Resume.", state=stopped, environment=None)
         resumed = await guarded.run("Resume.", state=stopped, environment=None)
         assert resumed.output_text == "Resumed."
-        assert stopped["version"] == resumed.state["version"] == 2
+        assert stopped["version"] == resumed.state["version"] == 5
 
     asyncio.run(asyncio.wait_for(run(), timeout=15))
 
@@ -216,8 +216,8 @@ def test_saved_policy_requires_rebinding_before_model_or_tool_work(mock_model: M
 
     async def run() -> None:
         first = await agent.run("Prepare.", storage=storage, environment=None)
-        assert first.state["sdk_settings"]["version"] == 2
-        assert first.state["version"] == 2
+        assert first.state["sdk_settings"]["version"] == 5
+        assert first.state["version"] == 5
         saved = ConversationState.from_json(first.state.to_json())
         async with Engine() as engine:
             with pytest.raises(RunError, match="input_transform"):
@@ -241,7 +241,7 @@ def test_saved_policy_requires_rebinding_before_model_or_tool_work(mock_model: M
         assert calls == ["reviewed"]
         assert "PRIVATE_HANDLER_VALUE_831" not in result.state.to_json()
         assert "saved" in result.state.to_json()
-        assert result.state["version"] == saved["version"] == 2
+        assert result.state["version"] == saved["version"] == 5
 
     asyncio.run(run())
 

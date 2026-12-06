@@ -1,0 +1,98 @@
+{
+  "producer": "efc09fa292f5eb1dbed5dbd86d0dda528db9e6bb",
+  "settings": {
+    "1": {
+      "version": 1,
+      "agent": {
+        "model": "fixture",
+        "name": null,
+        "instructions": null,
+        "tools": [],
+        "reasoning": null,
+        "hooks": [],
+        "approval_policy": null,
+        "guardian": false,
+        "approval_handler": null,
+        "subagents": null,
+        "instructions_mode": "custom"
+      },
+      "needs_approval_handler": false,
+      "needs_hooks": false,
+      "sandbox_id": null,
+      "workspace_directory": null,
+      "tool_policies": {}
+    },
+    "2": {
+      "version": 2,
+      "agent": {
+        "model": "fixture",
+        "name": null,
+        "instructions": null,
+        "tools": [
+          {
+            "name": "kept",
+            "description": "",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "value": {
+                  "title": "Value",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "value"
+              ],
+              "title": "kept_args",
+              "type": "object"
+            },
+            "handler": null,
+            "needs_approval": false,
+            "type": "function",
+            "input_transform": null,
+            "output_transform": null,
+            "policy_timeout": 5.0,
+            "defer_loading": false
+          }
+        ],
+        "reasoning": null,
+        "hooks": [],
+        "approval_policy": null,
+        "guardian": false,
+        "approval_handler": null,
+        "subagents": null,
+        "instructions_mode": "custom"
+      },
+      "needs_approval_handler": false,
+      "needs_hooks": false,
+      "sandbox_id": null,
+      "workspace_directory": null,
+      "tool_policies": {
+        "kept": [
+          "policy_timeout"
+        ]
+      }
+    },
+    "3": {
+      "version": 3,
+      "agent": {
+        "model": "fixture",
+        "name": null,
+        "instructions": null,
+        "tools": [],
+        "reasoning": null,
+        "hooks": [],
+        "approval_policy": null,
+        "guardian": false,
+        "approval_handler": null,
+        "subagents": null,
+        "instructions_mode": "custom"
+      },
+      "needs_approval_handler": false,
+      "needs_hooks": false,
+      "sandbox_id": null,
+      "workspace_directory": null,
+      "tool_policies": {}
+    }
+  }
+}

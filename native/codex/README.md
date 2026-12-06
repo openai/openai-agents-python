@@ -122,7 +122,9 @@ Try [reopening a SQLite session after Python exits](../../docs/v1/sessions.md#re
 
 ## Choose where to run commands
 
-New sessions start without shell or file access. To grant access to the worker's current directory, pass `environment=LocalEnvironment()`. On resume by ID, supply the executor again or pass `environment=None` to disable it.
+By default, an agent can call registered Python functions directly. Choosing an executor sets where commands run. It does not enable native tools.
+
+To run commands in the worker's current directory, set `codex_tools=True` on the agent and pass `environment=LocalEnvironment()`. This enables the native tool set under the current approval policy. To resume with those tools, supply the current agent and executor again. Pass `environment=None` to disable the executor.
 
 | Argument | Execution |
 | --- | --- |
@@ -243,6 +245,7 @@ from openai_agents.codex import Hook
 
 agent = Agent(
     model=os.environ["OPENAI_MODEL"],
+    codex_tools=True,
     hooks=[
         Hook(
             event="PreToolUse",
@@ -334,7 +337,7 @@ from openai_agents.codex import (
 
 
 async def observe():
-    agent = Agent(model=os.environ["OPENAI_MODEL"])
+    agent = Agent(model=os.environ["OPENAI_MODEL"], codex_tools=True)
     workspace = LocalEnvironment(workspace_directory="./repo-copy")
     async with agent.stream("Run the tests.", environment=workspace) as events:
         async for event in events:
@@ -361,7 +364,7 @@ Try [checking a JSON answer offline](../../docs/v1/results.md#try-json-validatio
 
 ### Configure child agents
 
-Set `subagents=True` on the agent to enable Codex collaboration tools. Native children share the execution environment and inherit hooks, the reviewer, and Python tools. They can call those Python tools on the worker. A handler can receive concurrent requests from multiple threads, so use `request.thread_id` to distinguish them. The parent stream omits most child events, including child text and command output, although hook and Guardian events can include child thread IDs.
+To enable native collaboration, set `subagents=True`, `codex_tools=True` and `tool_mode="codex"` together on the agent. Supply all three settings again when you resume a session with native children. Native children share the execution environment and inherit hooks, the reviewer, and Python tools. They can call those Python tools on the worker. A handler can receive concurrent requests from multiple threads, so use `request.thread_id` to distinguish them. The parent stream omits most child events, including child text and command output, although hook and Guardian events can include child thread IDs.
 
 The parent can use `wait_agent` to collect a child's answer and send follow-ups while the session remains open. Closing the session closes the child tree. Checkpoints retain child histories. Supply current tools, hooks, and permissions again when resuming. Use `Agent.as_tool()` to expose a separately configured specialist.
 

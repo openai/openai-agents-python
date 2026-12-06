@@ -33,7 +33,7 @@ async def save(state_file: Path) -> None:
 
 async def resume(state_file: Path) -> None:
     state = ConversationState.from_json(state_file.read_bytes())
-    agent = Agent(model=os.environ["OPENAI_MODEL"])
+    agent = Agent(model=os.environ["OPENAI_MODEL"], codex_tools=True)
     with TemporaryDirectory() as directory:
         Path(directory, "orders.csv").write_text(
             "channel,status,amount\nkiosk,paid,17\nweb,paid,40\nkiosk,refunded,9\nkiosk,paid,6\n"

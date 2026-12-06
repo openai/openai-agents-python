@@ -125,7 +125,7 @@ Call `await lookup_in_sandbox(sandbox, model, entitled)`. The server starts in t
 
 If the agent already uses a trusted workspace, put reviewed guidance in `AGENTS.md`. Codex reads the file when it opens the workspace. Passing the same text through `Agent.instructions` would duplicate it.
 
-If the agent only needs instructions, pass trusted text to `Agent(model=model, instructions=trusted_text)` and use `await agent.run(prompt, environment=None)`. Custom instructions replace the default Codex prompt. Add `instructions_mode="codex"` to append the text to that prompt. A workspace also grants access to built-in shell and file tools. Python tools can run in either setup.
+If the agent only needs instructions, pass trusted text to `Agent(model=model, instructions=trusted_text)` and use `await agent.run(prompt, environment=None)`. Custom instructions replace the default Codex prompt. Add `instructions_mode="codex"` to append the text to that prompt. To use built-in shell and file tools, set `codex_tools=True` on the agent and supply an executor. A workspace alone does not grant tools. Python tools can run in either setup.
 
 `load_project_instructions` is deprecated. If you read custom files, enforce your application's file permissions and size limits before passing the text to the agent.
 

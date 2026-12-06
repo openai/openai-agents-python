@@ -26,7 +26,7 @@ B07,coffee
 
 
 async def clean_orders(box: Sandbox) -> None:
-    agent = Agent(model=os.environ["OPENAI_MODEL"])
+    agent = Agent(model=os.environ["OPENAI_MODEL"], codex_tools=True)
     async with agent.session(environment=box) as session:
         review = await session.run(
             "Read orders.csv and list the repeated order IDs. Leave the file as is."

@@ -688,7 +688,8 @@ def test_deferred_context_expands_on_session_open_without_inference(
     first = asyncio.run(materialize())
     second = asyncio.run(materialize())
     assert first.to_json() == second.to_json()
-    assert first.thread_id == saved.thread_id and first["version"] == 1
+    assert first.thread_id == saved.thread_id
+    assert first["version"] == first["sdk_settings"]["version"] == 4
     prompt = first["items"][0]["payload"]["base_instructions"]["text"]
     for request in mock_model.requests:
         if prompt:
