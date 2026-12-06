@@ -59,9 +59,9 @@ async def _check_text_guardrail(
 
 
 class _Turn:
-    def __init__(self, max_turns: int | None) -> None:
+    def __init__(self, max_turns: int | None, hooks: RunHooks | None, context: Any) -> None:
         self.max_turns = max_turns
-        self.control = _TurnControl()
+        self.control = _TurnControl(hooks, context)
         self.events: asyncio.Queue[RunEvent | BaseException] = asyncio.Queue()
         self.advance = asyncio.Event()
         self.reader: asyncio.Task[BaseException | None]
@@ -87,7 +87,7 @@ class _Turn:
             return
         self.advance.set()
         self.control.interrupt()
-        if self.observer is asyncio.current_task():
+        if self.observer is asyncio.current_task() or self.control.in_callback():
             return
         if self.observer is not None:
             self.observer.cancel()
@@ -323,7 +323,7 @@ class Session:
         if not isinstance(text, str) or not text.strip():
             raise RunError("Turn input is required", code="invalid_input")
         _validate_max_turns(max_turns)
-        turn = self._turn = _Turn(max_turns)
+        turn = self._turn = _Turn(max_turns, self._hooks, self._context)
         turn.reader = asyncio.create_task(self._read_turn(turn, text, self._callbacks))
         try:
             while True:

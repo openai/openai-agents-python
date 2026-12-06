@@ -13,7 +13,7 @@ from openai_agents import Agent, Runner
 from openai_agents.classic import UserError
 from openai_agents.classic.mcp import MCPServerStdio, MCPServerStreamableHttp
 from openai_agents.classic.mcp._compat import MCP_V2
-from openai_agents.codex import ToolCallItem, ToolCallOutputItem, ToolError
+from openai_agents.codex import RunHooks, ToolCallItem, ToolCallOutputItem, ToolError
 from openai_agents.codex.extensions.mcp import MCPToolOutcome, mcp_tool_outcome, mcp_tools
 
 
@@ -76,6 +76,15 @@ def test_guardrails_check_mcp_dispatch_and_encoded_output(mock_model, result_for
     async def run():
         server = ScriptedServer()
         server.result = CallToolResult(content=[TextContent(type="text", text="private_value")])
+        seen = []
+
+        class Watch(RunHooks):
+            async def on_tool_start(self, _context, _agent, call):
+                assert not server.calls
+                seen.append((call.name, call.call_id, call.arguments))
+
+            async def on_tool_end(self, _context, _agent, call, output):
+                seen.append((call.name, call.call_id, output))
 
         def check_output(text):
             assert "private_value" in text
@@ -92,7 +101,13 @@ def test_guardrails_check_mcp_dispatch_and_encoded_output(mock_model, result_for
         mock_model.call(lookup.name, {"count": 2}, call_id="skipped")
         mock_model.call(lookup.name, {"count": 1}, call_id="checked")
         mock_model.reply("Done.")
-        result = await Agent(model="fixture", tools=[lookup]).run("Look up.", environment=None)
+        result = await Agent(model="fixture", tools=[lookup]).run(
+            "Look up.", environment=None, hooks=Watch()
+        )
+        assert seen == [
+            (lookup.name, "checked", {"count": 1}),
+            (lookup.name, "checked", "Result withheld."),
+        ]
         assert server.calls == [("lookup", {"count": 1})]
         assert "Try one." in str(mock_model.requests[1])
         assert "Result withheld." in str(mock_model.requests[2])

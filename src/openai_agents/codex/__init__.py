@@ -23,7 +23,7 @@ from openai_agents.codex.events import (
     TextDelta,
     TurnStarted,
 )
-from openai_agents.codex.hooks import Hook, HookEvent, RunHooks
+from openai_agents.codex.hooks import Hook, HookEvent, RunHooks, ToolInvocation
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import (
     CommandExecutionItem,
@@ -137,6 +137,7 @@ __all__ = [
     "ToolCallOutputItem",
     "ToolError",
     "ToolGuardrailFunctionOutput",
+    "ToolInvocation",
     "TurnResult",
     "TurnStream",
     "TurnStarted",

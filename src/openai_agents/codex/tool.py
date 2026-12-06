@@ -28,10 +28,15 @@ class _InvalidToolArguments(Exception):
     """A decorated model invocation failed argument validation before dispatch."""
 
 
+_BeforeCall: TypeAlias = Callable[[dict[str, Any]], Awaitable[None]]
+
+
 @dataclass(frozen=True)
 class _FunctionHandler:
     handler: Callable[[dict[str, Any]], Awaitable[str]]
-    invoke: Callable[[dict[str, Any], Callable[[], None] | None, bool], Awaitable[str]]
+    invoke: Callable[
+        [dict[str, Any], Callable[[], None] | None, bool, _BeforeCall | None], Awaitable[str]
+    ]
 
 
 @dataclass(kw_only=True)
@@ -112,7 +117,11 @@ class FunctionTool:
         )
 
     def _handler_for_call(
-        self, check: Callable[[], None] | None, *, recover_argument_errors: bool = False
+        self,
+        check: Callable[[], None] | None,
+        *,
+        recover_argument_errors: bool = False,
+        before_call: _BeforeCall | None = None,
     ) -> Callable[[dict[str, Any]], str | Awaitable[str]]:
         """Bind this call's check without deciding where to schedule the handler."""
         handler = self.handler
@@ -121,9 +130,19 @@ class FunctionTool:
         if binding is not None:
 
             async def decorated(arguments: dict[str, Any]) -> str:
-                return await binding.invoke(arguments, check, recover_argument_errors)
+                return await binding.invoke(arguments, check, recover_argument_errors, before_call)
 
             return decorated
+        if before_call is not None:
+
+            async def observed(arguments: dict[str, Any]) -> str:
+                await before_call(arguments)
+                if check is not None:
+                    check()
+                value = handler(arguments)
+                return await value if inspect.isawaitable(value) else value
+
+            return observed
         if check is None or inspect.iscoroutinefunction(handler):
             # The caller has already checked authority on the event loop.
             return handler
@@ -283,6 +302,7 @@ def function_tool(
             arguments: dict[str, Any],
             check: Callable[[], None] | None,
             recover_argument_errors: bool,
+            before_call: _BeforeCall | None = None,
         ) -> str:
             try:
                 validated = adapter.validate_python(arguments)
@@ -293,6 +313,8 @@ def function_tool(
             bound = inspect.BoundArguments(signature, OrderedDict(validated))
             # Expand **kwargs separately so Python catches duplicate keywords.
             extra = bound.arguments.pop(kwargs_name) if kwargs_name else {}
+            if before_call is not None:
+                await before_call(arguments)
 
             def invoke() -> Any:
                 if check is not None:

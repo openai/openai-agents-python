@@ -369,7 +369,7 @@ class Agent:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
         Pass a `RunHooks` instance and optional `context` to observe agent
-        activation, handoffs and the final answer. Set command hooks on the agent.
+        activation, handoffs, local tool calls and the final answer. Set command hooks on the agent.
 
         `max_turns` limits the main agent to 10 model calls by default, including
         handoffs. Each call counts once regardless of how many tools it requests.
