@@ -15,6 +15,11 @@ from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.tool import FunctionTool
 
 
+def _check_legacy_limits(version: object, limits: object) -> None:
+    if version in (1, 2, 3) and limits is not None:
+        raise RunError("Legacy settings cannot include compaction limits", code="invalid_state")
+
+
 @dataclass
 class SessionSettings:
     version: Literal[1, 2, 3, 4]
@@ -74,10 +79,12 @@ class SessionSettings:
 
     @staticmethod
     def read(value: Any) -> "SessionSettings":
-        compaction = isinstance(value, dict) and value.get("version") == 4
+        version = value.get("version") if isinstance(value, dict) else None
+        stored_agent = value.get("agent") if isinstance(value, dict) else None
+        limits = stored_agent.get("limits") if isinstance(stored_agent, dict) else None
+        _check_legacy_limits(version, limits)
+        compaction = version == 4
         if compaction:
-            agent = value.get("agent")
-            limits = agent.get("limits") if isinstance(agent, dict) else None
             # Validate the writer's shape before defaults or extra-field filtering
             # can erase a foreign policy or a required live binding.
             if (

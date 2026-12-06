@@ -41,6 +41,7 @@ class _Turn:
         self.reader: asyncio.Task[BaseException | None]
         self.decision: asyncio.Task[bool] | None = None
         self.observed_compaction: RunResult | None = None
+        self.post_turn_outcome: RunResult | BaseException | None = None
 
     async def stop(self) -> None:
         if self.reader.done():
@@ -231,6 +232,9 @@ class Session:
         A compaction RunError retains the user turn's committed state, items and response usage.
         Other failures retain this evidence in a RunError cause and keep their original type.
 
+        Cancellation during the post-turn decision keeps CancelledError and exposes
+        the committed user turn's evidence in its RunError cause.
+
         details["completed_turn_id"] identifies that user turn.
 
         turn_id identifies compaction when the error supplies an ID.
@@ -354,11 +358,29 @@ class Session:
                     return
                 turn.advance.set()
         except asyncio.CancelledError as cancelled:
-            if text is None or self._compaction_predicate is not None:
+            if (
+                text is None
+                or self._compaction_predicate is not None
+                or turn.post_turn_outcome is not None
+            ):
                 try:
                     await turn.stop()
                 except Exception as cleanup:
                     raise cancelled from cleanup
+                outcome = turn.post_turn_outcome
+                if isinstance(outcome, RunResult):
+                    evidence = RunError(
+                        "Turn interrupted after completion",
+                        code="turn_aborted",
+                        details={"completed_turn_id": outcome.turn_id},
+                    )
+                    evidence.state = deepcopy(outcome.state)
+                    evidence.turn_id = outcome.turn_id
+                    evidence.new_items = list(outcome.new_items)
+                    evidence.usage = outcome.usage
+                    outcome = evidence
+                if outcome is not None and outcome is not cancelled:
+                    raise cancelled from outcome
             raise
         finally:
             await turn.stop()
@@ -375,6 +397,8 @@ class Session:
                 and self._compaction_predicate is not None
                 and not turn.control.stopping
             ):
+                # Retain committed work even if cancellation prevents queue delivery.
+                turn.post_turn_outcome = outcome
                 before = self.snapshot()
                 assert before is not None
                 outcome.state = deepcopy(before)
@@ -419,6 +443,7 @@ class Session:
                             thread=compacted.usage.thread,
                             model_context_window=compacted.usage.model_context_window,
                         )
+                turn.post_turn_outcome = outcome
             turn.events.put_nowait(outcome)
             return None
         except (Exception, asyncio.CancelledError) as failure:
@@ -449,6 +474,8 @@ class Session:
             # The live thread may have progressed beyond the last portable snapshot.
             self._callbacks = None
             self._compaction_predicate = None
+            if turn.post_turn_outcome is not None:
+                turn.post_turn_outcome = failure
             turn.events.put_nowait(failure)
             await self._engine._close()
             return failure

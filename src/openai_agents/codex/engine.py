@@ -432,6 +432,12 @@ class Engine:
                 params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
+            saved_agent = saved.get("agent") if isinstance(saved, dict) else None
+            if saved_version == 1 and isinstance(saved_agent, dict):
+                from openai_agents.codex._settings import _check_legacy_limits
+
+                # Legacy explicit-state restore does not otherwise bind saved settings.
+                _check_legacy_limits(saved_version, saved_agent.get("limits"))
             protected = saved_version in (2, 3, 4)
             if protected or state.get("version") in (2, 3, 4):
                 from openai_agents.codex._settings import SessionSettings
