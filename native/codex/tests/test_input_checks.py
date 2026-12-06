@@ -763,6 +763,7 @@ async def _combined_policy_snapshot(before_first_turn):
         "truncated_approval",
         "cleared_tool_marker",
         "cleared_input_flags",
+        "lowered_versions",
     ],
 )
 def test_v4_resume_rejects_inconsistent_policy_signals(bridge, stored, before_first_turn, damage):
@@ -795,6 +796,8 @@ def test_v4_resume_rejects_inconsistent_policy_signals(bridge, stored, before_fi
             settings["tool_policies"]["checked"].remove("needs_approval")
         elif damage == "cleared_tool_marker":
             settings["needs_tool_policies"] = False
+        elif damage == "lowered_versions":
+            damaged["version"] = settings["version"] = 1
         else:
             settings["needs_input_check"] = settings["needs_run_input_check"] = False
         if stored:
@@ -921,6 +924,47 @@ def test_v4_individual_tool_policy_remains_a_valid_binding(field):
     assert saved["needs_tool_policies"] is True
     assert saved["tool_policies"] == {"checked": [field]}
     assert SessionSettings.read(saved).bind(agent) is agent
+
+
+@pytest.mark.parametrize("api", ["agent_run", "agent_stream", "engine_run", "engine_stream"])
+@pytest.mark.parametrize("version", [1, 2, 3, True, 4.0, "4"])
+def test_legacy_versions_cannot_hide_input_requirements(bridge, api, version):
+    async def run():
+        protected = Agent(model="fixture", input_check=allow)
+        state = (await protected.run("first")).state
+        assert state["version"] == state["sdk_settings"]["version"] == 4
+        state["version"] = state["sdk_settings"]["version"] = version
+        original = deepcopy(state)
+        submitted = sum(len(instance.messages) for instance in bridge)
+        with pytest.raises(RunError) as caught:
+            await _invoke_admission_path(Agent(model="fixture"), api, "next", state=state)
+        assert caught.value.code == "invalid_state"
+        assert state == original
+        assert sum(len(instance.messages) for instance in bridge) == submitted
+
+    asyncio.run(run())
+
+
+def test_live_input_requirement_still_applies_to_plain_history(bridge):
+    async def run():
+        state = (await Agent(model="fixture").run("first")).state
+        seen = []
+
+        async def deny(text):
+            seen.append(text)
+            return False
+
+        with pytest.raises(RunError) as caught:
+            await Agent(model="fixture", input_check=deny).run("next", state=state)
+        assert caught.value.code == "input_rejected"
+        assert seen == ["next"]
+        assert not any(
+            message.get("params", {}).get("text") == "next"
+            for instance in bridge
+            for message in instance.messages
+        )
+
+    asyncio.run(run())
 
 
 async def _invoke_admission_path(agent, api, text, **options):

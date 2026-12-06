@@ -469,12 +469,12 @@ class Engine:
 
                 state = ConversationState(await expand_context(self, params))
                 params["state"] = state
+            from openai_agents.codex._settings import SessionSettings, _policy_version
+
             saved = state.get("sdk_settings")
-            saved_version = saved.get("version") if isinstance(saved, dict) else None
+            saved_version = _policy_version(saved)
             protected = saved_version in (2, 3, 4)
             if protected or state.get("version") in (2, 3, 4):
-                from openai_agents.codex._settings import SessionSettings
-
                 if not protected or state.get("version") != saved_version:
                     raise RunError("Invalid policy snapshot", code="invalid_state")
                 settings = SessionSettings.read(saved)

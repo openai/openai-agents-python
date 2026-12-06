@@ -15,6 +15,24 @@ from openai_agents.codex.messages import InputCheck
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.tool import FunctionTool
 
+_V4_REQUIREMENTS = (
+    "needs_input_check",
+    "needs_run_input_check",
+    "needs_provider",
+    "needs_tool_policies",
+)
+
+
+def _policy_version(value: Any) -> int | None:
+    if not isinstance(value, dict):
+        return None
+    version = value.get("version")
+    # Older writers never emitted these fields, even with false values. Check
+    # their presence before a legacy reader can skip live policy binding.
+    if type(version) is not int or (version != 4 and any(key in value for key in _V4_REQUIREMENTS)):
+        raise RunError("Invalid policy snapshot", code="invalid_state")
+    return version
+
 
 @dataclass
 class SessionSettings:
@@ -78,16 +96,10 @@ class SessionSettings:
 
     @staticmethod
     def read(value: Any) -> "SessionSettings":
-        if isinstance(value, dict) and value.get("version") == 4:
-            flags = (
-                "needs_input_check",
-                "needs_run_input_check",
-                "needs_provider",
-                "needs_tool_policies",
-            )
+        if _policy_version(value) == 4:
             policies = value.get("tool_policies")
             if (
-                any(type(value.get(key)) is not bool for key in flags)
+                any(type(value.get(key)) is not bool for key in _V4_REQUIREMENTS)
                 or not (value["needs_input_check"] or value["needs_run_input_check"])
                 or type(policies) is not dict
                 or bool(policies) != value["needs_tool_policies"]
@@ -211,12 +223,7 @@ def settings_for(
     result = cast(dict[str, Any], _settings.dump_python(settings, mode="json"))
     result["agent"].pop("input_check", None)
     if settings.version != 4:
-        for key in (
-            "needs_input_check",
-            "needs_run_input_check",
-            "needs_provider",
-            "needs_tool_policies",
-        ):
+        for key in _V4_REQUIREMENTS:
             result.pop(key)
     return result
 

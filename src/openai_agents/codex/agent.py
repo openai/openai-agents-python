@@ -86,7 +86,9 @@ class Agent:
 
     Errors, invalid replies and a 30-second timeout reject input before submission or saving.
 
-    Rebind on resume. Native subagent collaboration does not use Python destination checks.
+    Configure required checks in trusted application code on every resume. Authenticate
+    client-supplied state before use. A snapshot cannot prove which checks your app requires.
+    Native subagent collaboration does not use Python destination checks.
     """
 
     def as_tool(
