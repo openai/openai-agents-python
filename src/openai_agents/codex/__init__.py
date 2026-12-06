@@ -41,6 +41,7 @@ from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult, TurnResult
 from openai_agents.codex.sandbox import Sandbox, local_sandbox
 from openai_agents.codex.session import Session
+from openai_agents.codex.skills import Skill
 from openai_agents.codex.sqlite import SQLiteSessionStorage
 from openai_agents.codex.store import (
     ConversationStore,
@@ -100,6 +101,7 @@ __all__ = [
     "Sandbox",
     "Session",
     "SessionStorage",
+    "Skill",
     "SQLiteSessionStorage",
     "InMemorySessionStorage",
     "SessionNotFound",

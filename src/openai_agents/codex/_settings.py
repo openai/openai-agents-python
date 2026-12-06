@@ -11,7 +11,7 @@ from openai_agents.codex.agent import Agent
 from openai_agents.codex.environment import Environment, LocalEnvironment
 from openai_agents.codex.errors import RunError
 from openai_agents.codex.sandbox import Sandbox
-from openai_agents.codex.skills import _selector
+from openai_agents.codex.skills import _has_skill_settings, _selector
 from openai_agents.codex.tool import FunctionTool
 
 
@@ -42,7 +42,7 @@ class SessionSettings:
         if self.needs_approval_handler and effective.approval_handler is None:
             missing.append("approval_handler")
         if self.needs_skills and (agent is None or agent.skills is None):
-            missing.append("skills")
+            missing.append("skills (pass the current selection or skills=[])")
         if self.needs_hooks and not effective.hooks:
             missing.append("hooks")
         if self.agent.guardian and agent is None:
@@ -113,15 +113,6 @@ def _policy_fields(tool: FunctionTool) -> list[str]:
     return fields
 
 
-def _has_skill_settings(agent: Agent) -> bool:
-    return (
-        agent.skills is not None
-        or bool(agent.disabled_skills)
-        or agent.bundled_skills is not None
-        or agent.include_skill_instructions is not None
-    )
-
-
 def settings_for(
     agent: Agent, environment: Environment, *, provider_required: bool = False
 ) -> dict[str, Any]:
@@ -166,7 +157,9 @@ def settings_for(
         needs_provider=provider_required,
     )
     exclude = {"needs_skills", "needs_provider"} if settings.version < 4 else None
-    return cast(dict[str, Any], _settings.dump_python(settings, mode="json", exclude=exclude))
+    return cast(
+        dict[str, Any], _settings.dump_python(settings, mode="json", by_alias=True, exclude=exclude)
+    )
 
 
 _settings: TypeAdapter[SessionSettings] = TypeAdapter(SessionSettings)

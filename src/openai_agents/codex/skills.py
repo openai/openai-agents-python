@@ -1,9 +1,10 @@
 """Choose which skills an agent can use.
 
+Set `OPENAI_MODEL` to your model ID and run this in an async context.
+
 ```python
 import os
-from openai_agents.codex import Agent, LocalEnvironment
-from openai_agents.codex.skills import Skill
+from openai_agents.codex import Agent, LocalEnvironment, Skill
 
 rain = Skill(
     name="rain-report",
@@ -14,10 +15,10 @@ agent = Agent(model=os.environ["OPENAI_MODEL"], skills=[rain])
 result = await agent.run("Use $rain-report for Seattle.", environment=LocalEnvironment())
 ```
 
-Use `skills=[rain, "reports"]` to include skill packages in the `reports`
-directory. Pass a path to one `SKILL.md` file to select just that skill.
-Relative paths start at the Python process's working directory. Inline
-skills use the same `Skill` type as the classic SDK.
+Pass a list or tuple of skills and paths. For example, `skills=[rain, "reports"]`
+adds the skill packages from the `reports` directory. To select one skill, pass the
+path to its `SKILL.md` file.
+Relative paths start at the Python process's working directory.
 
 With `LocalEnvironment`, the SDK writes inline text to a private file for
 the session. Use a directory for skills with supporting files. With a
@@ -34,66 +35,60 @@ its own project `.agents/skills`.
 
 - `skills=[...]` replaces discovery. Use `skills=[]` to turn skills off.
 - `bundled_skills=False` skips just the bundled skills.
-- `include_skill_instructions=False` hides the catalog. Naming `$rain-report`
+- `include_skill_catalog=False` hides the catalog. Naming `$rain-report`
   still adds the full instructions to the request.
 - `disabled_skills=["rain-report", Path("reports/other/SKILL.md")]` blocks
-  both skills even when requested by name or path.
+  both skills even when requested by name or path. A bare string selects
+  a name. Use `Path("reports")` for a directory with that name.
 
 A skill can affect model behavior. Only select sources you trust. Disabling
 a skill stops new invocations. Earlier requests and skill text stay in
 the conversation. The executor keeps its own file permissions. When you
-reopen a saved session, supply explicit skills again with `agent.session(...)`.
-Workers that predate these options cannot resume sessions stored with them.
+resume from a session ID or `result.state`, supply explicit skills again
+or pass `skills=[]` to drop them. `Session.resume()` keeps saved restrictions.
+When you supply an agent, its skill settings apply to future requests.
+Older workers that cannot enforce these settings refuse to resume.
+Experimental model steps do not support skill settings.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from openai_agents.classic.sandbox.capabilities import Skill as Skill
     from openai_agents.codex.agent import Agent
-
-    _SkillSource = Skill | Path | str
-else:
-    # Live sources never round-trip through the saved Agent's Pydantic schema.
-    _SkillSource = object
 
 __all__ = ["Skill"]
 
 
-def __getattr__(name: str) -> Any:
-    if name == "Skill":
-        from openai_agents.classic.sandbox.capabilities import Skill
+@dataclass(frozen=True, kw_only=True)
+class Skill:
+    """Inline skill. To include supporting files, pass a directory to `Agent.skills`."""
 
-        globals()[name] = Skill
-        return Skill
-    raise AttributeError(name)
+    name: str
+    """Invoke with `$name`. Use 1 to 64 ASCII letters, digits, hyphens or underscores."""
+
+    description: str
+    """Tell the model when to use the skill."""
+
+    content: str | bytes
+    """Instructions as text or UTF-8 bytes."""
 
 
-def _source(source: _SkillSource) -> str | dict[str, str]:
+def _source(source: Skill | Path | str) -> str | dict[str, str]:
     if isinstance(source, (Path, str)):
         if not str(source).strip():
             raise ValueError("Skill paths cannot be empty")
         return str(Path(source).absolute())
 
-    from openai_agents.classic.sandbox.capabilities import Skill
-
     if not isinstance(source, Skill):
         raise TypeError("Expected a Skill or a path to a directory or SKILL.md")
-    if (
-        not isinstance(source.content, (str, bytes))
-        or source.scripts
-        or source.references
-        or source.assets
-        or source.deferred
-        or source.compatibility
-    ):
-        raise ValueError(
-            "Inline skills accept name, description and text. Use a directory for files."
-        )
     content = source.content.decode() if isinstance(source.content, bytes) else source.content
+    if not isinstance(content, str):
+        raise TypeError("Skill content must be text or UTF-8 bytes")
     return {"name": source.name, "description": source.description, "content": content}
 
 
@@ -106,15 +101,28 @@ def _selector(selector: str | Path) -> str | Path:
     return path if path.name == "SKILL.md" else path / "SKILL.md"
 
 
+def _has_skill_settings(agent: Agent) -> bool:
+    return (
+        agent.skills is not None
+        or bool(agent.disabled_skills)
+        or agent.bundled_skills is not None
+        or agent.include_skill_catalog is not None
+    )
+
+
 def _skill_options(agent: Agent) -> dict[str, object]:
-    if agent.skills is not None and not isinstance(agent.skills, list):
-        raise TypeError("skills must be a list or None")
-    if not isinstance(agent.disabled_skills, list):
-        raise TypeError("disabled_skills must be a list")
+    if agent.skills is not None and (
+        isinstance(agent.skills, (str, bytes)) or not isinstance(agent.skills, Sequence)
+    ):
+        raise TypeError("Pass skills as a sequence, for example skills=[path]")
+    if isinstance(agent.disabled_skills, (str, bytes)) or not isinstance(
+        agent.disabled_skills, Sequence
+    ):
+        raise TypeError("Pass disabled_skills as a sequence of names or paths")
     return {
         "sources": None if agent.skills is None else [_source(s) for s in agent.skills],
         "bundled": agent.bundled_skills,
-        "include_instructions": agent.include_skill_instructions,
+        "include_instructions": agent.include_skill_catalog,
         "disabled": [
             {"path" if isinstance(s, Path) else "name": str(s), "enabled": False}
             for s in map(_selector, agent.disabled_skills)

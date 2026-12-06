@@ -37,7 +37,7 @@ from openai_agents.codex.items import RunItem
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
-from openai_agents.codex.skills import _skill_options
+from openai_agents.codex.skills import _has_skill_settings, _skill_options
 from openai_agents.codex.store import ConversationStore, _lock_conversation
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import (
@@ -445,6 +445,7 @@ class Engine:
                 params["state"] = {**state, "version": 1}
         if (
             save_settings
+            or _has_skill_settings(agent)
             or provider is not None
             or (state is not None and "sdk_settings" in state)
             or any(

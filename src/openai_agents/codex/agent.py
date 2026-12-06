@@ -1,5 +1,5 @@
 import inspect
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -8,6 +8,7 @@ from pathlib import Path
 from types import EllipsisType
 from typing import Any, Literal
 
+from pydantic import AliasChoices
 from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
@@ -19,7 +20,7 @@ from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.session import Session
-from openai_agents.codex.skills import _SkillSource
+from openai_agents.codex.skills import Skill
 from openai_agents.codex.store import ConversationStore, SessionStorage, _lock_conversation
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import FunctionTool, Tool, function_tool
@@ -64,19 +65,26 @@ class Agent:
     hooks: list[Hook] = field(default_factory=list)
     """Codex command hooks to run on the selected executor."""
 
-    skills: list[_SkillSource] | None = None
+    skills: Sequence[Skill | Path | str] | None = None
     """Use only the supplied skills, SKILL.md files or directories. An empty list turns
     discovery off. With `None`, discover skills for the current environment.
     See `openai_agents.codex.skills` for examples and file access rules.
     """
 
-    include_skill_instructions: bool | None = None
-    """Set False to hide the automatic list. Explicit `$name` requests still work."""
+    # Keep the existing key in saved sessions.
+    include_skill_catalog: bool | None = field(
+        default=None,
+        metadata={
+            "validation_alias": AliasChoices("include_skill_catalog", "include_skill_instructions"),
+            "serialization_alias": "include_skill_instructions",
+        },
+    )
+    """Set False to hide the skill list from the model. Explicit `$name` requests still work."""
 
     bundled_skills: bool | None = None
     """Set False to skip bundled skills during discovery. Personal and project skills remain."""
 
-    disabled_skills: list[str | Path] = field(default_factory=list)
+    disabled_skills: Sequence[str | Path] = field(default_factory=list)
     """Exclude these names or SKILL.md paths, even from explicit requests."""
 
     approval_policy: ApprovalPolicy | None = None

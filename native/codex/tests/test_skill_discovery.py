@@ -12,7 +12,9 @@ from openai_agents.codex import (
     LocalEnvironment,
     ModelProvider,
     RunError,
+    RunResult,
     Session,
+    Skill,
     function_tool,
     local_sandbox,
 )
@@ -51,8 +53,6 @@ def test_local_legacy_roots_end_at_repo_boundary(mock_model: MockModel, workspac
 
 
 def test_explicit_skills_replace_discovery(mock_model: MockModel, workspace: Path) -> None:
-    from openai_agents.codex.skills import Skill
-
     write_skill(workspace / ".agents/skills", "ambient")
     single = write_skill(workspace / "manual", "picked")
     write_skill(workspace / "manual", "other")
@@ -96,8 +96,6 @@ def test_explicit_skills_replace_discovery(mock_model: MockModel, workspace: Pat
 
 
 def test_sandbox_gets_only_selected_content(mock_model: MockModel, workspace: Path) -> None:
-    from openai_agents.codex.skills import Skill
-
     write_skill(Path(os.environ["HOME"]) / ".agents/skills", "private")
     rain = Skill(name="rain", description="Format a report.", content="Include millimeters.")
     mock_model.reply("OK")
@@ -114,8 +112,6 @@ def test_sandbox_gets_only_selected_content(mock_model: MockModel, workspace: Pa
 
 
 def test_model_can_read_an_inline_skill_without_a_shell(mock_model: MockModel) -> None:
-    from openai_agents.codex.skills import Skill
-
     rain = Skill(name="rain", description="Format a report.", content="Include millimeters.")
     mock_model.respond(
         {
@@ -141,7 +137,7 @@ def test_skill_visibility_and_invocation(mock_model: MockModel, workspace: Path,
     agent = Agent(
         model="fixture-model",
         skills=[] if mode == "off" else None,
-        include_skill_instructions=mode != "hidden",
+        include_skill_catalog=mode != "hidden",
         bundled_skills=mode != "unbundled",
     )
     mock_model.reply("OK")
@@ -250,20 +246,81 @@ def test_resume_cannot_load_an_explicit_source_from_storage(
     asyncio.run(chat())
 
 
-def test_stored_denials_survive_reopening_without_an_agent(mock_model: MockModel) -> None:
+def test_agent_config_accepts_the_public_catalog_name() -> None:
+    from pydantic import TypeAdapter
+
+    adapter = TypeAdapter(Agent)
+    agent = Agent(model="test", include_skill_catalog=False)
+    assert adapter.validate_json(adapter.dump_json(agent)).include_skill_catalog is False
+
+
+@pytest.mark.parametrize("include_catalog", [False, True, None])
+def test_stored_skill_choices_survive_reopening_without_an_agent(
+    mock_model: MockModel, include_catalog: bool | None
+) -> None:
     storage = InMemorySessionStorage()
-    agent = Agent(model="fixture-model", disabled_skills=["map"])
+    agent = Agent(
+        model="fixture-model", disabled_skills=["map"], include_skill_catalog=include_catalog
+    )
     mock_model.reply("Done")
 
     async def chat() -> None:
         async with agent.session(storage=storage) as session:
             prepared = session.snapshot()
             assert prepared is not None and prepared["version"] == 4
+            # Existing version 4 snapshots must keep the original wire key.
+            saved = prepared["sdk_settings"]["agent"]
+            assert saved["include_skill_instructions"] is include_catalog
+            assert "include_skill_catalog" not in saved
         async with Session.resume(session.id, storage=storage) as resumed:
             result = await resumed.run("Hello")
             assert result.state["sdk_settings"]["agent"]["disabled_skills"] == ["map"]
+            assert (
+                result.state["sdk_settings"]["agent"]["include_skill_instructions"]
+                is include_catalog
+            )
 
     asyncio.run(chat())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "agent",
+    [
+        Agent(
+            model="test",
+            skills=[Skill(name="map", description="Directions", content="Use landmarks.")],
+        ),
+        Agent(model="test", skills=[]),
+        Agent(model="test", disabled_skills=["map"]),
+        Agent(model="test", include_skill_catalog=False),
+        Agent(model="test", bundled_skills=False),
+    ],
+    ids=["selected", "off", "disabled", "hidden", "unbundled"],
+)
+def test_returned_state_protects_skill_choices_without_storage(
+    mock_model: MockModel, agent: Agent, stream: bool
+) -> None:
+    async def chat() -> None:
+        mock_model.reply("First.")
+        if stream:
+            events = [event async for event in agent.stream("Start.")]
+            result = events[-1]
+            assert isinstance(result, RunResult)
+        else:
+            result = await agent.run("Start.")
+        state = result.state
+        assert state["version"] == state["sdk_settings"]["version"] == 4
+        if agent.skills:
+            with pytest.raises(RunError, match=r"skills=\[\]"):
+                await Agent(model="test", disabled_skills=["other"]).run("$map", state=state)
+        mock_model.reply("Second.")
+        await agent.run("$map", state=state)
+
+    asyncio.run(chat())
+    assert len(mock_model.requests) == 2
+    prompt = json.dumps(mock_model.requests[-1]["input"])
+    assert ("Use landmarks." in prompt) == bool(agent.skills)
 
 
 def test_skill_snapshot_still_requires_the_provider_and_tool_policies(
@@ -299,12 +356,10 @@ def test_skill_snapshot_still_requires_the_provider_and_tool_policies(
 
 
 @pytest.mark.parametrize("local", [True, False])
-@pytest.mark.parametrize("selection", ["replace", "discover", "deny", "off"])
+@pytest.mark.parametrize("selection", ["replace", "deny", "off"])
 def test_reopening_replaces_the_catalog_but_keeps_history(
     mock_model: MockModel, workspace: Path, local: bool, selection: str
 ) -> None:
-    from openai_agents.codex.skills import Skill
-
     env = LocalEnvironment(workspace_directory=workspace) if local else None
     old = Skill(name="map", description="Retired catalog entry.", content="Previous input.")
     new = Skill(name="directions", description="Current catalog entry.", content="Use landmarks.")
@@ -315,7 +370,7 @@ def test_reopening_replaces_the_catalog_but_keeps_history(
         first = await Agent(model="fixture-model", skills=[old]).run("Use $map.", environment=env)
         current = Agent(
             model="fixture-model",
-            skills=[new] if selection == "replace" else [] if selection == "off" else None,
+            skills={"replace": [new], "deny": [old], "off": []}[selection],
             disabled_skills=["map"] if selection == "deny" else [],
         )
         await current.run("Use $map and $directions.", state=first.state, environment=env)
@@ -341,7 +396,7 @@ def test_reopening_with_fewer_discovered_skills_removes_stale_listings(
         first = await Agent(model="fixture-model").run("Start.", environment=env)
         current = Agent(
             model="fixture-model",
-            include_skill_instructions=restriction != "hide",
+            include_skill_catalog=restriction != "hide",
             disabled_skills=["map"] if restriction == "deny" else [],
             bundled_skills=restriction != "unbundle",
         )
@@ -356,15 +411,13 @@ def test_reopening_with_fewer_discovered_skills_removes_stale_listings(
 
 
 def test_hidden_inline_skills_still_obey_name_blocks(mock_model: MockModel) -> None:
-    from openai_agents.codex.skills import Skill
-
-    active = Skill(name="active", description="Active catalog entry.", content="Active body.")
+    active = Skill(name="active", description="Active catalog entry.", content=b"Active body.")
     blocked = Skill(name="blocked", description="Blocked catalog entry.", content="Blocked body.")
     agent = Agent(
         model="fixture-model",
-        skills=[active, blocked],
-        disabled_skills=["blocked"],
-        include_skill_instructions=False,
+        skills=(active, blocked),
+        disabled_skills=("blocked",),
+        include_skill_catalog=False,
     )
     mock_model.reply("OK")
     asyncio.run(agent.run("$active $blocked"))
@@ -374,11 +427,22 @@ def test_hidden_inline_skills_still_obey_name_blocks(mock_model: MockModel) -> N
     assert "catalog entry." not in prompt
 
 
-def test_experimental_model_steps_reject_skill_file_grants() -> None:
+def test_a_single_skill_name_or_path_is_not_split_into_characters(mock_model: MockModel) -> None:
+    for agent in (
+        Agent(model="test", skills="reports"),
+        Agent(model="test", disabled_skills="rain"),
+    ):
+        with pytest.raises(TypeError, match="as a sequence"):
+            asyncio.run(agent.run("Hello"))
+    assert not mock_model.requests
+
+
+@pytest.mark.parametrize("skills", [["reports"], []])
+def test_experimental_model_steps_reject_skill_settings(skills: list[str]) -> None:
     from openai_agents.experimental.model_steps import use_model_steps
 
     async def dispatch(*_args: object) -> dict[str, object]:
         pytest.fail("A skill source was sent to an activity worker")
 
-    with use_model_steps(dispatch), pytest.raises(RunError, match="skill files"):
-        asyncio.run(Agent(model="test", skills=["reports"]).run("Hi"))
+    with use_model_steps(dispatch), pytest.raises(RunError, match="skill settings"):
+        asyncio.run(Agent(model="test", skills=skills).run("Hi"))
