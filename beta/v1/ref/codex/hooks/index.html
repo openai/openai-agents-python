@@ -1310,6 +1310,56 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.RunHooks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RunHooks
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="RunHooks">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.RunHooks.on_agent_start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_agent_start
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.RunHooks.on_handoff" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_handoff
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.RunHooks.on_agent_end" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_agent_end
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#openai_agents.codex.hooks.HookEvent" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1863,6 +1913,56 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.RunHooks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RunHooks
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="RunHooks">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.RunHooks.on_agent_start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_agent_start
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.RunHooks.on_handoff" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_handoff
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.RunHooks.on_agent_end" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_agent_end
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#openai_agents.codex.hooks.HookEvent" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2052,6 +2152,190 @@
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="openai_agents.codex.hooks.RunHooks" class="doc doc-heading">
+            <span class="doc doc-object-name doc-class-name">RunHooks</span>
+
+
+</h2>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Observe the active Python agent in a run or session.</p>
+<p>Override the async methods you need. Each receives the object passed as
+<code>context</code>. It stays in the application. The SDK ignores callback return
+values. An exception stops the run, including any pending transfer.
+The end hook runs after the session saves the answer. Interrupting a
+transfer before the target starts closes the session and leaves the
+last committed snapshot intact. Completed tool effects remain.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents.codex</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunHooks</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="k">class</span><span class="w"> </span><span class="nc">Watch</span><span class="p">(</span><span class="n">RunHooks</span><span class="p">):</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">on_agent_end</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">context</span><span class="p">,</span> <span class="n">agent</span><span class="p">,</span> <span class="n">output</span><span class="p">):</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>        <span class="n">context</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">agent</span><span class="p">,</span> <span class="n">output</span><span class="p">))</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="n">forecast</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="n">name</span><span class="o">=</span><span class="s2">&quot;Forecast&quot;</span><span class="p">,</span> <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">)</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="n">triage</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">,</span> <span class="n">handoffs</span><span class="o">=</span><span class="p">[</span><span class="n">forecast</span><span class="p">])</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="n">answers</span> <span class="o">=</span> <span class="p">[]</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">triage</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="s2">&quot;Will it rain?&quot;</span><span class="p">,</span> <span class="n">hooks</span><span class="o">=</span><span class="n">Watch</span><span class="p">(),</span> <span class="n">context</span><span class="o">=</span><span class="n">answers</span><span class="p">)</span>
+</span></code></pre></div>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.hooks.RunHooks.on_agent_start" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">on_agent_start</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">on_agent_start</span><span class="p">(</span><span class="n">context</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="n">agent</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="Agent
+
+
+  
+      dataclass
+   (openai_agents.codex.agent.Agent)" href="../agent/#openai_agents.codex.agent.Agent">Agent</a></span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Called before the agent's first request in a turn or after a transfer.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.hooks.RunHooks.on_handoff" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">on_handoff</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">on_handoff</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">context</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="n">from_agent</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="Agent
+
+
+  
+      dataclass
+   (openai_agents.codex.agent.Agent)" href="../agent/#openai_agents.codex.agent.Agent">Agent</a></span><span class="p">,</span> <span class="n">to_agent</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="Agent
+
+
+  
+      dataclass
+   (openai_agents.codex.agent.Agent)" href="../agent/#openai_agents.codex.agent.Agent">Agent</a></span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Called when control passes to another agent, before its start hook.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.hooks.RunHooks.on_agent_end" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">on_agent_end</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">on_agent_end</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">context</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="n">agent</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="Agent
+
+
+  
+      dataclass
+   (openai_agents.codex.agent.Agent)" href="../agent/#openai_agents.codex.agent.Agent">Agent</a></span><span class="p">,</span> <span class="n">output</span><span class="p">:</span> <span class="n"><span title="str">str</span></span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Called with the final answer. Intermediate messages do not trigger this hook.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
 
 
 
