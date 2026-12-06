@@ -7,7 +7,7 @@ import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from importlib import import_module
 from pathlib import Path
 from types import EllipsisType, ModuleType
@@ -363,6 +363,11 @@ class Engine:
         Closing this stream early shuts down the engine.
         """
         text = _turn_input(input, text)
+        if agent.should_trigger_compaction is not None:
+            raise RunError(
+                "Post-turn compaction requires Agent.run or agent.session",
+                code="unsupported_compaction",
+            )
         if self._busy:
             raise EngineError("Engine is already busy")
         self._busy = True
@@ -373,7 +378,9 @@ class Engine:
                 callbacks, _ = await self._open_session(
                     agent, target, conversation.state, provider=_provider(provider)
                 )
-                async with aclosing(self._stream_turn(text, callbacks)) as events:
+                async with aclosing(
+                    self._stream_turn(text, callbacks, checkpoint=conversation.state)
+                ) as events:
                     while True:
                         event = await _next_turn_event(events)
                         if isinstance(event, (RunResult, RunError)):
@@ -425,8 +432,8 @@ class Engine:
                 params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected = saved_version in (2, 3)
-            if protected or state.get("version") in (2, 3):
+            protected = saved_version in (2, 3, 4)
+            if protected or state.get("version") in (2, 3, 4):
                 from openai_agents.codex._settings import SessionSettings
 
                 if not protected or state.get("version") != saved_version:
@@ -434,17 +441,27 @@ class Engine:
                 settings = SessionSettings.read(saved)
                 if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
-                if settings.version == 3 and provider is None:
+                if settings.version == 4 and settings.agent.limits is None:
+                    raise RunError("Missing compaction settings", code="invalid_state")
+                if (settings.version == 3 or settings.needs_provider) and provider is None:
                     raise RunError(
                         "Supply provider= to resume this session", code="session_bindings_required"
                     )
-                settings.bind(agent)
+                bound_agent = settings.bind(agent)
+                if bound_agent is not agent:
+                    from openai_agents.codex.limits import RunLimits
+
+                    assert isinstance(bound_agent.limits, RunLimits)
+                    agent = bound_agent
+                    params["limits"] = asdict(bound_agent.limits)
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
                 params["state"] = {**state, "version": 1}
         if (
             save_settings
             or provider is not None
+            or agent.limits is not None
+            or agent.should_trigger_compaction is not None
             or (state is not None and "sdk_settings" in state)
             or any(
                 t.input_transform is not None
@@ -467,7 +484,7 @@ class Engine:
     def _save_settings(self, state: dict[str, Any]) -> None:
         if self._settings is not None:
             state["sdk_settings"] = deepcopy(self._settings)
-            if self._settings["version"] in (2, 3):
+            if self._settings["version"] in (2, 3, 4):
                 # Older explicit-state readers skip sdk_settings. Their native
                 # version gate must reject snapshots that require live bindings.
                 state["version"] = self._settings["version"]
@@ -502,7 +519,12 @@ class Engine:
         return reply["result"]
 
     async def _stream_turn(
-        self, text: str, callbacks: _Callbacks, control: _TurnControl | None = None
+        self,
+        text: str | None,
+        callbacks: _Callbacks,
+        control: _TurnControl | None = None,
+        *,
+        checkpoint: ConversationState | None,
     ) -> AsyncGenerator[RunEvent, None]:
         items: list[RunItem] = []
         responses: list[ResponseUsage] = []
@@ -510,7 +532,9 @@ class Engine:
         usage = Usage(responses=responses)
         finished = False
         try:
-            native = self._start_request("run", {"text": text})
+            native = self._start_request(
+                "run", {"compact": True} if text is None else {"text": text}
+            )
             if control is None:
                 control = _TurnControl()
             control.bind(native, self._request_id)
@@ -538,6 +562,10 @@ class Engine:
             if control.failure is not None:
                 raise control.failure
             data = self._result(reply)
+            if "failure" in data and "turn_id" not in data:
+                if turn_id is not None or checkpoint is None:
+                    raise EngineError("Unexpected failure before turn")
+                raise _context_pause(data["failure"], deepcopy(checkpoint))
             self._save_settings(data["state"])
             if self._session_id != data["state"]["thread_id"]:
                 data["state"]["session_id"] = self._session_id
@@ -573,9 +601,19 @@ class Engine:
         yield result
 
 
+def _context_pause(failure: dict[str, Any], state: ConversationState) -> RunError:
+    if failure["code"] != "context_window_exceeded":
+        raise EngineError("Unexpected terminal failure")
+    error = RunError(failure["message"], code=failure["code"])
+    error.state = state
+    return error
+
+
 def _turn_result(
     data: dict[str, Any], items: list[RunItem], usage: Usage, state: ConversationState
 ) -> RunResult:
+    if "failure" in data:
+        raise _context_pause(data["failure"], state)
     if "refusal" in data:
         refusal = data["refusal"]
         if refusal["code"] != "cyber_policy":
@@ -636,6 +674,11 @@ def _prepare_session(
     if agent.instructions_mode not in ("custom", "codex"):
         raise ValueError("instructions_mode must be 'custom' or 'codex'")
     append = agent.instructions_mode == "codex"
+    from openai_agents.codex.limits import RunLimits
+
+    limits = agent.limits
+    if limits is not None and not isinstance(limits, RunLimits):
+        raise TypeError("limits requires RunLimits")
     params: dict[str, Any] = {
         "approval_policy": policy,
         "hooks": _hook_config(agent.hooks),
@@ -659,6 +702,13 @@ def _prepare_session(
         "web_search": web_search,
         "state": state,
     }
+    params["limits"] = asdict(limits or RunLimits())
+    if agent.should_trigger_compaction is not None:
+        if limits is not None and limits.auto_compact:
+            raise RunError(
+                "Disable native auto_compact when using should_trigger_compaction",
+                code="unsupported_compaction",
+            )
     mcp_results = [f.name for f in functions.values() if isinstance(f, _MCPResultTool)]
     if mcp_results:
         params["mcp_result_tools"] = mcp_results

@@ -12,6 +12,10 @@ class EngineError(RuntimeError):
 class RunError(EngineError):
     """A failed run with the items and usage observed before the failure.
 
+    For a local ``context_window_exceeded`` pause, ``state`` holds the last settled
+    checkpoint. Compact the session before continuing. A missing ``turn_id`` means
+    the prompt was never submitted. Otherwise, check completed tools before retrying.
+
     For a settled ``cyber_policy`` failure, pass ``state`` to a new turn or continue
     the open session. Usage covers completed responses. The failing response ID
     is in ``details["response_id"]`` when available, otherwise it is ``None``.
@@ -50,7 +54,7 @@ class RunError(EngineError):
 
 
 def _is_resumable_refusal(error: RunError) -> bool:
-    return error.code == "cyber_policy" and error.state is not None
+    return error.code in {"cyber_policy", "context_window_exceeded"} and error.state is not None
 
 
 class ToolError(RunError):

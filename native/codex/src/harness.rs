@@ -1,3 +1,4 @@
+mod compaction;
 mod mcp_results;
 pub(crate) mod step;
 
@@ -74,6 +75,7 @@ struct OpenParams {
     approval_policy: AskForApproval,
     guardian: bool,
     subagents: Option<bool>,
+    limits: Option<compaction::Options>,
     workspace: Option<PathBuf>,
     sandbox: Option<Sandbox>,
     state: Option<ConversationState>,
@@ -355,6 +357,41 @@ async fn open_inner(
     if let Some(enabled) = params.subagents {
         overrides.push(("agents.enabled".into(), enabled.into()));
     }
+    if let Some(limits) = &params.limits {
+        limits
+            .validate()
+            .map_err(|error| RunFailure::new("invalid_input", error.to_string()))?;
+        if let Some(tokens) = limits.auto_compact_token_limit {
+            overrides.push(("model_auto_compact_token_limit".into(), tokens.into()));
+        }
+        if let Some(window) = limits.context_window {
+            overrides.push(("model_context_window".into(), window.into()));
+        }
+        if let Some(prompt) = &limits.compact_prompt {
+            overrides.push(("compact_prompt".into(), prompt.clone().into()));
+        }
+        if let Some(percent) = limits.post_turn_compact_threshold_percent {
+            overrides.push((
+                "model_post_turn_compact_threshold_percent".into(),
+                i64::from(percent).into(),
+            ));
+        }
+        if let Some(tokens) = limits.context_reminder_tokens {
+            overrides.extend([
+                ("features.token_budget.enabled".into(), true.into()),
+                (
+                    "features.token_budget.use_history_notes_extension".into(),
+                    false.into(),
+                ),
+                (
+                    "features.token_budget.reminder_threshold_tokens".into(),
+                    tokens.into(),
+                ),
+            ]);
+        }
+        // Keep requested compaction and its terminal history capture on the same task.
+        overrides.push(("features.async_compaction".into(), false.into()));
+    }
     if let Some(provider) = &params.provider {
         overrides.push(("openai_base_url".into(), provider.base_url.clone().into()));
     } else if let Ok(base_url) = std::env::var("OPENAI_BASE_URL") {
@@ -381,6 +418,29 @@ async fn open_inner(
         })
         .build()
         .await?;
+    if let Some(limits) = &params.limits {
+        ensure!(
+            limits
+                .context_window
+                .is_none_or(|window| config.model_context_window == Some(window))
+                && limits
+                    .auto_compact_token_limit
+                    .is_none_or(|tokens| config.model_auto_compact_token_limit == Some(tokens))
+                && limits
+                    .compact_prompt
+                    .as_ref()
+                    .is_none_or(|prompt| config.compact_prompt.as_ref() == Some(prompt))
+                && limits
+                    .post_turn_compact_threshold_percent
+                    .is_none_or(
+                        |percent| config.model_post_turn_compact_threshold_percent == percent
+                    ),
+            RunFailure::new(
+                "unsupported_compaction",
+                "core did not honor the requested compaction configuration"
+            )
+        );
+    }
     if let Some(provider) = &params.provider {
         // A managed provider override must never receive a different endpoint's key.
         ensure!(
@@ -546,6 +606,7 @@ async fn open_inner(
         refusals.clone(),
         params.mcp_result_tools,
         step.as_ref(),
+        params.limits.as_ref().map(|limits| limits.auto_compact),
     )
     .await?;
     // Set the prompt on open so a resumed session gets this agent's instructions.
@@ -694,6 +755,7 @@ async fn thread_manager(
     refusals: Arc<RefusalIds>,
     mcp_result_tools: HashSet<String>,
     step: Option<&step::Options<'_>>,
+    auto_compact: Option<bool>,
 ) -> Result<Arc<ThreadManager>> {
     let key = match provider {
         Some(provider) => provider.api_key,
@@ -754,6 +816,13 @@ async fn thread_manager(
     ));
     let provider = codex_core::ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(host);
     Ok(Arc::new_cyclic(|manager| {
+        if auto_compact == Some(false) {
+            let policy = Arc::new(compaction::Policy(manager.clone()));
+            extensions.thread_lifecycle_contributor(policy.clone());
+            if step.is_none() {
+                extensions.model_request_contributor(policy);
+            }
+        }
         codex_guardian_v2::install_reviewer(&mut extensions, manager.clone());
         ThreadManager::new(
             config,
@@ -786,24 +855,33 @@ pub async fn run_turn(
     let thread = &session.thread;
     let mut created = session.manager.subscribe_thread_created();
     let mut children = Children::new(&session.manager, session.thread_id).await?;
-    let text = params["text"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| RunFailure::new("invalid_input", "turn input is required"))?
-        .to_owned();
     // Clear before submission. A response can arrive before the submitter wakes up.
     if let Ok(mut failed) = session.refusals.failed.lock() {
         *failed = None;
     }
-    let submission = thread
-        .start_turn_if_idle(TurnInputRequest::user_input(vec![UserInput::Text {
-            text,
-            text_elements: Vec::new(),
-        }]))
-        .await?;
-    let turn_id = match submission {
-        StartIfIdleSubmission::Started { turn_id, .. } => turn_id,
-        StartIfIdleSubmission::NotSubmitted { reason } => bail!("turn rejected: {reason:?}"),
+    let manual = params.get("compact") == Some(&Value::Bool(true));
+    if !compaction::can_submit(thread, manual).await {
+        // Keep the current checkpoint and do not admit the rejected prompt.
+        return Ok(compaction::pause());
+    }
+    let turn_id = if manual {
+        thread.submit(Op::Compact).await?
+    } else {
+        let text = params["text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| RunFailure::new("invalid_input", "turn input is required"))?
+            .to_owned();
+        let submission = thread
+            .start_turn_if_idle(TurnInputRequest::user_input(vec![UserInput::Text {
+                text,
+                text_elements: Vec::new(),
+            }]))
+            .await?;
+        match submission {
+            StartIfIdleSubmission::Started { turn_id, .. } => turn_id,
+            StartIfIdleSubmission::NotSubmitted { reason } => bail!("turn rejected: {reason:?}"),
+        }
     };
 
     let mut events = TurnEvents::new(output.clone());
@@ -867,7 +945,11 @@ pub async fn run_turn(
                     "unexpected completed turn"
                 );
                 completed = Some(if let Some(error) = event.error {
-                    refusal(session, error)?
+                    if compaction::paused(thread, &error) {
+                        compaction::pause()
+                    } else {
+                        refusal(session, error)?
+                    }
                 } else if let Some(error) = policy_error.take() {
                     return Err(RunFailure::from(error).into());
                 } else {
@@ -876,6 +958,10 @@ pub async fn run_turn(
                 children.refresh(stopping).await?;
             }
             EventMsg::Error(error) if root => {
+                if compaction::paused(thread, &error) {
+                    // Wait for the terminal event before saving the tool results and usage.
+                    continue;
+                }
                 if !matches!(error.codex_error_info, Some(CodexErrorInfo::CyberPolicy)) {
                     return Err(RunFailure::from(error).into());
                 }

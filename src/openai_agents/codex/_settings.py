@@ -16,16 +16,20 @@ from openai_agents.codex.tool import FunctionTool
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2, 3]
+    version: Literal[1, 2, 3, 4]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
     sandbox_id: str | None
     workspace_directory: str | None
     tool_policies: dict[str, list[str]] = field(default_factory=dict)
+    needs_provider: bool = False
+    needs_compaction_decision: bool = False
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
+        if self.agent.limits is not None and effective.limits is None:
+            effective = replace(effective, limits=self.agent.limits)
         required = {t.name for t in self.agent.tools if isinstance(t, FunctionTool)}
         bound = {
             t.name for t in effective.tools if isinstance(t, FunctionTool) and t.handler is not None
@@ -40,6 +44,8 @@ class SessionSettings:
             missing.append("approval_handler")
         if self.needs_hooks and not effective.hooks:
             missing.append("hooks")
+        if self.needs_compaction_decision and effective.should_trigger_compaction is None:
+            missing.append("should_trigger_compaction")
         if self.agent.guardian and agent is None:
             missing.append("guardian")
         if missing:
@@ -72,6 +78,7 @@ class SessionSettings:
         if (
             agent.hooks
             or agent.approval_handler is not None
+            or agent.should_trigger_compaction is not None
             or any(
                 isinstance(t, FunctionTool)
                 and (
@@ -121,17 +128,29 @@ def settings_for(
     elif isinstance(environment, Sandbox):
         sandbox_id = environment.id
         directory = fspath(environment.cwd)
+    if agent.should_trigger_compaction is not None and agent.limits is None:
+        from openai_agents.codex.limits import RunLimits
+
+        agent = replace(agent, limits=RunLimits())
     settings = SessionSettings(
         # Earlier readers must reject snapshots that require newer live bindings.
-        version=3 if provider_required else 2 if policies else 1,
+        version=4 if agent.limits is not None else 3 if provider_required else 2 if policies else 1,
+        needs_provider=provider_required,
+        needs_compaction_decision=agent.should_trigger_compaction is not None,
         tool_policies=policies,
-        agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
+        agent=replace(
+            agent, tools=tools, approval_handler=None, hooks=[], should_trigger_compaction=None
+        ),
         needs_approval_handler=agent.approval_handler is not None,
         needs_hooks=bool(agent.hooks),
         sandbox_id=sandbox_id,
         workspace_directory=directory,
     )
-    return cast(dict[str, Any], _settings.dump_python(settings, mode="json"))
+    result = cast(dict[str, Any], _settings.dump_python(settings, mode="json"))
+    if settings.version != 4:
+        result.pop("needs_provider")
+        result.pop("needs_compaction_decision")
+    return result
 
 
 _settings: TypeAdapter[SessionSettings] = TypeAdapter(SessionSettings)

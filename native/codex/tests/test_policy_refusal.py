@@ -205,7 +205,7 @@ def test_only_settled_policy_refusals_can_resume(mock_model: MockModel) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("route", ["runner", "engine", "session"])
+@pytest.mark.parametrize("route", ["runner", "engine", "session", "session_stream"])
 def test_failed_refusal_commit_preserves_the_save_error_and_refusal(
     mock_model: MockModel, route: str
 ) -> None:
@@ -213,10 +213,11 @@ def test_failed_refusal_commit_preserves_the_save_error_and_refusal(
 
     async def run() -> None:
         backend = InMemorySessionStorage()
+        save_error = OSError("Synthetic save failure")
 
         async def fail_on_turn(state: ConversationState) -> ConversationState:
             if len(state["items"]) > 1:
-                raise OSError("Synthetic save failure")
+                raise save_error
             return state
 
         filtered = FilteredConversationStore(backend, transform=fail_on_turn)
@@ -224,20 +225,29 @@ def test_failed_refusal_commit_preserves_the_save_error_and_refusal(
         key = "owner"
         before = None
         with pytest.raises(OSError, match="Synthetic save failure") as raised:
-            if route == "session":
+            if route in ("session", "session_stream"):
                 async with agent.session(storage=filtered) as session:
                     key = session.id
                     before = session.snapshot()
-                    await session.run("Start")
+                    if route == "session":
+                        await session.run("Start")
+                    else:
+                        async for _event in session.stream("Start"):
+                            pass
             elif route == "engine":
                 async with Engine() as engine:
                     await engine.run(agent, "Start", store=filtered, conversation_id=key)
             else:
                 await Runner.run(agent, "Start", store=filtered, conversation_id=key)
+        assert raised.value is save_error
         refusal = raised.value.__cause__
         assert isinstance(refusal, RunError)
         assert refusal.code == "cyber_policy"
         assert refusal.details["response_id"] == "resp_refused"
+        assert refusal.state is not None and refusal.state != before
+        assert len(mock_model.requests) == 1
+        if route in ("session", "session_stream"):
+            assert session.snapshot() == before
         async with backend.lock(key) as record:
             assert record.state == before
 

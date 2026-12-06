@@ -7,7 +7,7 @@ from typing import Annotated
 import pytest
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from openai_agents.codex import Agent, ToolError, function_tool
+from openai_agents.codex import Agent, RunLimits, ToolError, function_tool
 
 
 @pytest.mark.parametrize("code_mode", [False, True])
@@ -58,8 +58,8 @@ def test_nested_validation_reaches_first_request_after_compaction_once(mock_mode
     def record(value: Annotated[int, Field(le=24)]) -> str:
         pytest.fail(f"Invalid arguments dispatched: {value}")
 
-    # Force real native compaction before the continuation. Scripted usage
-    # avoids a live request and the need for an oversized prompt.
+    # Opt into real in-turn automatic compaction to exercise recovery across it.
+    # Scripted usage avoids a live request and the need for an oversized prompt.
     mock_model.events(
         {"type": "response.created", "response": {"id": "resp_first"}},
         {
@@ -86,7 +86,9 @@ def test_nested_validation_reaches_first_request_after_compaction_once(mock_mode
     mock_model.reply("Again.")
 
     async def run():
-        async with Agent(model="gpt-6-sol", tools=[record]).session(environment=None) as session:
+        async with Agent(
+            model="gpt-6-sol", tools=[record], limits=RunLimits(auto_compact=True)
+        ).session(environment=None) as session:
             assert (await session.run("Record.")).final_output == "Done."
             assert (await session.run("Next.")).final_output == "Again."
 

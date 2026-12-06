@@ -14,6 +14,7 @@ from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook
+from openai_agents.codex.limits import RunLimits
 from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -79,6 +80,51 @@ class Agent:
 
     Codex supplies separate permission and skill messages in either mode.
     """
+
+    limits: RunLimits | dict[str, Any] | None = None
+    """Native compaction controls. Omission disables automatic compaction on new sessions.
+
+    On resume, omission retains saved controls; explicit RunLimits replaces them.
+    """
+
+    should_trigger_compaction: Callable[[ConversationState], bool | Awaitable[bool]] | None = None
+    """Opt into an application decision after each successfully committed user turn.
+
+    The callback receives a copy of the committed snapshot. Return True to compact
+    before the turn returns its result. Return False to keep the history intact.
+    The SDK disables native automatic compaction when you omit limits. If you pass
+    limits, set auto_compact=False so the runtime cannot bypass your decision.
+
+    Manual compact() also checks this callback and any predicate you supply,
+    unless you pass force=True. The SDK never saves callbacks. Provide the
+    callback again when you resume the session.
+
+    For example, compact after the application counts ten history items::
+
+        agent = Agent(
+            model="gpt-5.4",
+            should_trigger_compaction=lambda state: len(state["items"]) >= 10,
+        )
+        result = await agent.run("Remember these facts.")
+
+    The SDK evaluates this decision between turns. During automatic evaluation,
+    a callback failure raises RunError with code="compaction_decision_failed"
+    before any compaction request. Async callbacks must cooperate with cancellation.
+    Use Agent.run, Agent.stream or agent.session(); deprecated Engine calls and
+    model-step workflows do not support this callback. Legacy store/conversation_id
+    calls do not support it; use storage/session_id so the user turn commits first.
+    """
+
+    def __post_init__(self) -> None:
+        if isinstance(self.limits, dict):
+            self.limits = RunLimits(**self.limits)
+        if self.limits is not None and not isinstance(self.limits, RunLimits):
+            raise TypeError("limits requires RunLimits or its dictionary fields")
+        if self.should_trigger_compaction is not None:
+            if not callable(self.should_trigger_compaction):
+                raise TypeError("should_trigger_compaction requires a callable")
+            if self.limits is not None and self.limits.auto_compact:
+                raise ValueError("Disable native auto_compact when using should_trigger_compaction")
 
     def as_tool(
         self,
@@ -197,6 +243,11 @@ class Agent:
         text = _turn_input(input, text)
         run_steps = _model_steps.get()
         if run_steps is not None:
+            if self.limits is not None or self.should_trigger_compaction is not None:
+                raise RunError(
+                    "Model steps cannot honor native session compaction; use agent.session instead",
+                    code="unsupported_compaction",
+                )
             options = (
                 workspace,
                 sandbox,
@@ -259,6 +310,15 @@ class Agent:
         text = _turn_input(input, text)
         if store is not None and storage is not None:
             raise ValueError("Pass either store or storage")
+        if (
+            self.should_trigger_compaction is not None
+            and store is not None
+            and conversation_id is not None
+        ):
+            raise RunError(
+                "Automatic compaction requires storage/session_id instead of store/conversation_id",
+                code="unsupported_compaction",
+            )
         result = None
         try:
             async with (
