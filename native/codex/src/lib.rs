@@ -176,6 +176,7 @@ async fn serve(
                 }),
                 ("model_step", None) => harness::step::run(params, &paths, &mut stopped, &output).await,
                 ("prepare", Some(opened)) => opened.prepare().await,
+                ("import_history", Some(opened)) => opened.import_history(params).await,
                 ("run", Some(opened)) => {
                     // A full event queue must never prevent shutdown.
                     let result = tokio::select! {

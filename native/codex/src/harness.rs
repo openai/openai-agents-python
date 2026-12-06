@@ -273,6 +273,19 @@ pub struct Session {
 }
 
 impl Session {
+    pub async fn import_history(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Import {
+            turns: Vec<Vec<codex_protocol::models::ResponseItem>>,
+        }
+        let imported: Import = serde_json::from_value(params)?;
+        self.thread.checkpoint_preparation().await?;
+        let prepared =
+            ConversationState::capture(&self.thread, None, &self.manager, &self.graph).await?;
+        Ok(json!(prepared.import_history(imported.turns)?))
+    }
+
     pub async fn prepare(&self) -> Result<Value> {
         self.thread.checkpoint_preparation().await?;
         Ok(json!(

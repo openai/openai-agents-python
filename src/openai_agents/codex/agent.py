@@ -13,11 +13,13 @@ from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import EngineError, RunError
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
+from openai_agents.codex.extensions.sqlite_import import SQLiteHistory
 from openai_agents.codex.hooks import Hook
 from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.session import Session
+from openai_agents.codex.sqlite import SQLiteSessionStorage
 from openai_agents.codex.store import ConversationStore, SessionStorage, _lock_conversation
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import FunctionTool, Tool, function_tool
@@ -166,6 +168,59 @@ class Agent:
             state=state,
             storage=storage,
             session_id=session_id,
+            provider=provider,
+        )
+
+    async def import_sqlite(
+        self,
+        path: str | PathLike[str] | SQLiteHistory,
+        *,
+        session_id: str,
+        source_version: str,
+        storage: SQLiteSessionStorage,
+        approve: Callable[[list[dict[str, Any]]], Awaitable[bool]],
+        environment: Environment,
+        provider: ModelProvider | None = None,
+    ) -> ConversationState:
+        """Import a named v0.26.0 through v0.26.2 conversation into a separate SQLite store.
+
+        Stop the source writer and verify its version first. Approve every complete
+        turn, including historical function arguments and results, for release to
+        the destination. No model or historical tool runs during import. Pending
+        approvals, incomplete turns, opaque content and other schemas fail closed.
+
+        path may also be SQLiteHistory.from_export() of a prior private export.
+        It must retain the same session_id and verified source_version; current
+        whole-turn review and live bindings are required again.
+
+        Native SDK checkpoints use the existing state/storage APIs. Raw Codex
+        rollout files are not SQLite sessions and cannot be imported here.
+
+        Supply current tools, callbacks, credentials and an explicit environment
+        (None disables the executor). None of their live authority comes from the
+        source. Resume with this Agent, storage and the same session_id. Protected
+        bindings must be supplied again; this does not restore old permissions.
+
+        The destination name must be empty. Failure leaves its prior checkpoint
+        unchanged. After an uncertain commit, inspect the destination before retrying.
+        Read a private export with SQLiteHistory.read(), then call its export() and keep
+        the original file for rollback. Do not run both copies as active writers.
+
+        To roll back before any destination turn, stop its workers and explicitly
+        reopen the unchanged source in the original v0 runtime. If destination work
+        has already run, reconcile its effects before switching back; importing or
+        reverting a checkpoint cannot undo an external action.
+        """
+        from openai_agents.codex.extensions.sqlite_import import _import_sqlite
+
+        return await _import_sqlite(
+            self,
+            path,
+            session_id=session_id,
+            source_version=source_version,
+            storage=storage,
+            approve=approve,
+            environment=environment,
             provider=provider,
         )
 

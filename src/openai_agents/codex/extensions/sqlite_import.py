@@ -1,0 +1,465 @@
+"""Read and import completed v0 SQLite conversations without modifying their source."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import sqlite3
+from collections.abc import Awaitable, Callable
+from contextlib import closing
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, get_args
+
+from openai_agents.codex._threads import run_sync
+from openai_agents.codex.errors import RunError
+from openai_agents.codex.result import ConversationState
+from openai_agents.codex.store import _validate_id
+
+if TYPE_CHECKING:
+    from openai_agents.codex.agent import Agent
+    from openai_agents.codex.environment import Environment
+    from openai_agents.codex.provider import ModelProvider
+    from openai_agents.codex.sqlite import SQLiteSessionStorage
+
+__all__ = ["SQLiteHistory"]
+
+_SQLiteSourceVersion = Literal["0.26.0", "0.26.1", "0.26.2"]
+_SOURCE_VERSIONS = get_args(_SQLiteSourceVersion)
+_Turn = list[dict[str, Any]]
+_Approve = Callable[[_Turn], Awaitable[bool]]
+_UNSUPPORTED = (
+    "Unsupported SQLite history. Resume it in its original v0 runtime with current policies; "
+    "pending approvals, opaque records and non-text history cannot be imported. "
+    "SQLite messages do not contain the RunState approval, identity and policy bindings."
+)
+
+
+def _unsupported() -> RunError:
+    return RunError(_UNSUPPORTED, code="unsupported_history")
+
+
+_SOURCE_SCHEMA = {
+    ("table", "agent_sessions"): """CREATE TABLE agent_sessions (
+        session_id TEXT PRIMARY KEY,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""",
+    ("table", "agent_messages"): """CREATE TABLE agent_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        message_data TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (session_id) REFERENCES agent_sessions (session_id) ON DELETE CASCADE
+    )""",
+    ("index", "idx_agent_messages_session_id"): """CREATE INDEX idx_agent_messages_session_id
+        ON agent_messages (session_id, id)""",
+}
+
+
+def _schema_sql(sql: str) -> tuple[str, ...]:
+    # Preserve token boundaries: TEXT and the foreign declared type TE XT differ.
+    # These exact released layouts have no quoted identifiers or string literals.
+    tokens = [token.lower() for token in re.findall(r"\w+|[^\s\w]", sql, flags=re.ASCII)]
+    if tokens[:2] in (["create", "table"], ["create", "index"]):
+        if tokens[2:5] == ["if", "not", "exists"]:
+            del tokens[2:5]
+    if tokens[-1:] == [";"]:
+        tokens.pop()
+    return tuple(tokens)
+
+
+def _check_source_schema(db: sqlite3.Connection) -> None:
+    """Recognize the default writer's keys, types, collation and row ordering."""
+    objects = {
+        (kind, name): sql
+        for kind, name, sql in db.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
+        )
+    }
+    if not {("table", "agent_sessions"), ("table", "agent_messages")} <= objects.keys():
+        raise ValueError
+    for key, sql in objects.items():
+        if key not in _SOURCE_SCHEMA or _schema_sql(sql) != _schema_sql(_SOURCE_SCHEMA[key]):
+            raise ValueError
+    # The optional lookup index affects performance, not the selected rows or their order.
+    # Extra tables, views and triggers include AdvancedSQLiteSession branch metadata.
+
+
+def _separate_destination(destination: Path, source: Path | None) -> None:
+    """Inspect existing storage without creating a database, lock directory or sidecars."""
+    destination = destination.resolve()
+    if source is not None:
+        source = source.resolve(strict=True)
+        if source == destination or (
+            destination.exists() and os.path.samefile(source, destination)
+        ):
+            raise ValueError("Source and destination must be separate SQLite files")
+    if not destination.exists():
+        return
+    if any(
+        destination.with_name(destination.name + suffix).exists()
+        for suffix in ("-wal", "-shm", "-journal")
+    ):
+        raise ValueError("Import into a separate, closed SQLite destination")
+    invalid = False
+    try:
+        with closing(
+            sqlite3.connect(destination.as_uri() + "?mode=ro&immutable=1", uri=True)
+        ) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            for (name,) in db.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') "
+                "AND name NOT GLOB 'sqlite_*'"
+            ):
+                # Exports intentionally carry no source path. Recognize legacy stores,
+                # including configured Classic table names, before native storage writes.
+                if name in ("agent_sessions", "agent_messages", "message_structure"):
+                    invalid = True
+                    break
+                columns = {
+                    row[0] for row in db.execute("SELECT name FROM pragma_table_info(?)", (name,))
+                }
+                if {"id", "session_id", "message_data"} <= columns:
+                    invalid = True
+                    break
+    except sqlite3.DatabaseError:
+        invalid = True
+    if invalid:
+        raise ValueError("Source and destination must be separate SQLite files")
+
+
+def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _constant(_value: str) -> Any:
+    raise ValueError("Non-finite JSON")
+
+
+def _json(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_object, parse_constant=_constant)
+
+
+def _turns(items: list[Any]) -> list[_Turn]:
+    """Normalize completed SQLite exchanges without inferring approval state."""
+    turns: list[_Turn] = []
+    turn: _Turn = []
+    seen: set[str] = set()
+    pending: set[str] = set()
+    for raw in items:
+        if not isinstance(raw, dict) or raw.get("status", "completed") != "completed":
+            raise ValueError
+        item = deepcopy(raw)
+        kind, role = item.get("type"), item.get("role")
+        if kind in (None, "message") and role in ("user", "assistant"):
+            if item.keys() - {"type", "role", "content", "status", "id", "phase"}:
+                raise ValueError
+            if pending or (role == "assistant" and not turn):
+                raise ValueError
+            # An assistant message may precede a tool call in the same exchange.
+            if (
+                role == "user"
+                and turn
+                and (
+                    turn[-1]["type"] == "function_call_output"
+                    or turn[-1].get("role") == "assistant"
+                )
+            ):
+                turns.append(turn)
+                turn = []
+            if item.get("phase") not in (None, "final_answer"):
+                raise ValueError
+            content = item.get("content")
+            part_type = "input_text" if role == "user" else "output_text"
+            if isinstance(content, str):
+                content = [{"type": part_type, "text": content}]
+            if not isinstance(content, list) or not content:
+                raise ValueError
+            for part in content:
+                if (
+                    not isinstance(part, dict)
+                    or part.keys() - {"type", "text", "annotations", "logprobs"}
+                    or part.get("type") != part_type
+                    or not isinstance(part.get("text"), str)
+                    or part.get("annotations", []) != []
+                    or part.get("logprobs", []) != []
+                ):
+                    raise ValueError
+            # Codex ContentItem owns its wire shape, without Classic-only annotations.
+            item["content"] = [{"type": part_type, "text": part["text"]} for part in content]
+            item["type"] = "message"
+        elif kind == "function_call" and turn:
+            if item.keys() - {"type", "name", "call_id", "arguments", "id", "status"}:
+                raise ValueError
+            call_id, name = item.get("call_id"), item.get("name")
+            if not isinstance(call_id, str) or not call_id.strip() or call_id in seen:
+                raise ValueError
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError
+            arguments = _json(item["arguments"])
+            if not isinstance(arguments, dict):
+                raise ValueError
+            json.dumps(arguments, allow_nan=False).encode()
+            seen.add(call_id)
+            pending.add(call_id)
+        elif kind == "function_call_output" and turn:
+            if item.keys() - {"type", "call_id", "output", "id", "status"}:
+                raise ValueError
+            if item.get("call_id") not in pending or not isinstance(item.get("output"), str):
+                raise ValueError
+            pending.remove(item["call_id"])
+        else:
+            raise ValueError
+        if "id" in item and (not isinstance(item["id"], str) or not item["id"].strip()):
+            raise ValueError
+        item.pop("status", None)
+        turn.append(item)
+    if turn:
+        # stop_on_first_tool completes a run without a final assistant message.
+        if pending or (
+            turn[-1]["type"] != "function_call_output" and turn[-1].get("role") != "assistant"
+        ):
+            raise ValueError
+        turns.append(turn)
+    return turns
+
+
+class SQLiteHistory:
+    """A private export of a named SQLite conversation from v0.26.0 through v0.26.2.
+
+    Call read() with the source file, session name and explicit source_version.
+    v0 SQLite records no SDK version, callbacks, permissions or credentials. The
+    caller must verify the writer version and stop source writers before import.
+    Only the default agent_sessions/agent_messages schema and complete text turns
+    with paired direct function results are supported. No history window applies.
+
+    export() contains sensitive text, arguments and results, but no executable
+    approvals or live bindings. Keep it private. Import through Agent.import_sqlite
+    into a separate native store. Keep the original file for rollback; importing
+    neither deletes it nor grants permission to execute any historical action.
+    """
+
+    def __init__(self, session_id: str, turns: list[_Turn], *, source_version: str) -> None:
+        self._session_id = session_id
+        self._source_version = source_version
+        self._turns = deepcopy(turns)
+
+    @classmethod
+    async def read(
+        cls, path: str | os.PathLike[str], *, session_id: str, source_version: str
+    ) -> SQLiteHistory:
+        """Read the entire selected session in one read-only SQLite transaction.
+
+        Unsupported versions and schemas fail without opening an Agent or writing
+        source data. Checkpoint and close the original writer first. A remaining
+        WAL or shared-memory sidecar is rejected; no uncheckpointed rows are omitted.
+        """
+        _validate_id(session_id)
+        if source_version not in _SOURCE_VERSIONS:
+            raise RunError(
+                "Supply the original SQLite writer version from 0.26.0 through 0.26.2",
+                code="unsupported_history_version",
+            )
+
+        def read() -> list[Any]:
+            source = Path(path).resolve(strict=True)
+            if any(
+                source.with_name(source.name + suffix).exists()
+                for suffix in ("-wal", "-shm", "-journal")
+            ):
+                raise RunError(
+                    "Checkpoint and close the v0 SQLite writer before importing",
+                    code="history_source_busy",
+                )
+            # Immutable mode also prevents SQLite from creating source sidecars.
+            # The caller must keep all source writers stopped for this operation.
+            with closing(sqlite3.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                _check_source_schema(db)
+                if (
+                    db.execute(
+                        "SELECT 1 FROM agent_sessions WHERE session_id=? COLLATE BINARY",
+                        (session_id,),
+                    ).fetchone()
+                    is None
+                ):
+                    from openai_agents.codex.store import SessionNotFound
+
+                    raise SessionNotFound(session_id)
+                return [
+                    _json(row[0])
+                    for row in db.execute(
+                        "SELECT message_data FROM agent_messages "
+                        "WHERE session_id=? COLLATE BINARY ORDER BY id",
+                        (session_id,),
+                    )
+                ]
+
+        try:
+            items = await run_sync(read)
+            turns = _turns(items)
+        except (
+            sqlite3.DatabaseError,
+            ValueError,
+            TypeError,
+            KeyError,
+            RecursionError,
+            OverflowError,
+        ):
+            turns = None
+        if turns is None:
+            # Do not keep a parsing exception with source content as exception context.
+            raise _unsupported()
+        return cls(session_id, turns, source_version=source_version)
+
+    def export(self) -> str:
+        """Return a private version-1 JSON export, without a source path or live authority."""
+        return json.dumps(
+            {
+                "version": 1,
+                "source_version": self._source_version,
+                "session_id": self._session_id,
+                "turns": self._turns,
+            },
+            allow_nan=False,
+        )
+
+    @classmethod
+    def from_export(cls, data: str) -> SQLiteHistory:
+        """Read this class's version-1 export for a reviewed Agent.import_sqlite call.
+
+        Exports carry history, not approval or executor authority. Importing them
+        still requires current review, bindings and a separate empty destination.
+        """
+        try:
+            value = _json(data)
+            if not isinstance(value, dict) or value.keys() != {
+                "version",
+                "source_version",
+                "session_id",
+                "turns",
+            }:
+                raise ValueError
+            if (
+                type(value["version"]) is not int
+                or value["version"] != 1
+                or value["source_version"] not in _SOURCE_VERSIONS
+            ):
+                raise ValueError
+            _validate_id(value["session_id"])
+            turns = value["turns"]
+            if not isinstance(turns, list) or any(not isinstance(turn, list) for turn in turns):
+                raise ValueError
+            normalized = _turns([item for turn in turns for item in turn])
+            if normalized != turns:
+                raise ValueError
+            return cls(value["session_id"], normalized, source_version=value["source_version"])
+        except (ValueError, TypeError, KeyError, RecursionError, OverflowError, RunError):
+            pass
+        # The parser's exception can contain private source data.
+        raise _unsupported()
+
+
+async def _import_sqlite(
+    agent: Agent,
+    path: str | os.PathLike[str] | SQLiteHistory,
+    *,
+    session_id: str,
+    source_version: str,
+    storage: SQLiteSessionStorage,
+    approve: _Approve,
+    environment: Environment,
+    provider: ModelProvider | None,
+) -> ConversationState:
+    from openai_agents.codex._settings import settings_for
+    from openai_agents.codex.engine import Engine
+    from openai_agents.codex.sqlite import SQLiteSessionStorage
+
+    if type(storage) is not SQLiteSessionStorage:
+        raise TypeError("Import into a separate SQLiteSessionStorage")
+
+    source_path = None
+    if isinstance(path, SQLiteHistory):
+        history = SQLiteHistory.from_export(path.export())
+        if source_version != history._source_version:
+            raise RunError(
+                "SQLite export and source versions differ", code="unsupported_history_version"
+            )
+        if session_id != history._session_id:
+            raise RunError("SQLite export session identity changed", code="invalid_state")
+    else:
+        history = await SQLiteHistory.read(
+            path, session_id=session_id, source_version=source_version
+        )
+        source_path = Path(path)
+    await run_sync(lambda: _separate_destination(storage._path, source_path))
+    if not callable(approve):
+        raise TypeError("Supply a whole-turn approval callback")
+    # Approval is data release, never a saved tool-execution approval.
+    accepted: bool | None = False
+    try:
+        for turn in history._turns:
+            # A callback may suppress cancellation; settle it before scheduling another review.
+            (verdict,) = await asyncio.gather(approve(deepcopy(turn)))
+            if verdict is not True:
+                break
+        else:
+            accepted = True
+    except asyncio.CancelledError:
+        accepted = None
+    except Exception:
+        pass
+    if accepted is None:
+        raise asyncio.CancelledError
+    if not accepted:
+        raise RunError("History import was not approved", code="history_import_rejected")
+    # Review can suspend or replace the destination. Recheck before storage creates anything.
+    await run_sync(lambda: _separate_destination(storage._path, source_path))
+    async with storage.lock(session_id) as record:
+        if record.state is not None:
+            raise RunError("Destination session already exists", code="session_exists")
+        if agent.hooks and environment is None:
+            raise RunError("command hooks require an environment", code="invalid_input")
+        async with Engine() as engine:
+            # Preparation must not execute command hooks, including native shutdown hooks.
+            await engine._open_session(
+                replace(agent, hooks=[]), environment, None, provider=provider
+            )
+            state = ConversationState(
+                await engine._request("import_history", {"turns": history._turns})
+            )
+        state["session_id"] = session_id
+        settings = settings_for(agent, environment, provider_required=provider is not None)
+        settings.update(
+            version=4,
+            sqlite_import={
+                "version": 1,
+                "source_version": source_version,
+                "session_id": session_id,
+                "provider_required": provider is not None,
+                "call_ids": sorted(
+                    hashlib.sha256(item["call_id"].encode()).hexdigest()
+                    for turn in history._turns
+                    for item in turn
+                    if item["type"] == "function_call"
+                ),
+            },
+        )
+        # State/settings 5/4 identifies imports independently of Python model state 4/3.
+        state.update(version=5, sdk_settings=settings)
+        record.state = state
+    if record.state is None:
+        raise RunError("Import did not commit a checkpoint", code="invalid_state")
+    return deepcopy(record.state)

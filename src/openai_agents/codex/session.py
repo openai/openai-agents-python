@@ -75,6 +75,12 @@ class Session:
         session_id: str | None = None,
         provider: ModelProvider | None = None,
     ) -> None:
+        saved = state.get("sdk_settings") if state is not None else None
+        if isinstance(saved, dict) and saved.get("version") == 4:
+            raise RunError(
+                "Resume imported SQLite history with storage and its session_id",
+                code="session_bindings_required",
+            )
         self._agent = agent
         self._provider = _provider(provider)
         if session_id is not None:
@@ -115,10 +121,36 @@ class Session:
             from openai_agents.codex._settings import SessionSettings
 
             settings = SessionSettings.read(self._state["sdk_settings"])
+            if settings.version == 4:
+                imported = settings.sqlite_import
+                if (
+                    imported is None
+                    or self._state.get("session_id") != self.id
+                    or imported.session_id != self.id
+                ):
+                    raise RunError("SQLite import session identity changed", code="invalid_state")
             if self._environment is ...:
                 settings.require_no_executor()
                 self._environment = None
             agent = settings.bind(self._agent)
+            if settings.version == 4:
+                from openai_agents.codex._settings import settings_for
+
+                current = settings_for(agent, self._environment)
+                permissions = current.get("sandbox_permissions")
+                if (
+                    current["sandbox_id"],
+                    current["workspace_directory"],
+                    tuple(permissions) if permissions is not None else None,
+                ) != (
+                    settings.sandbox_id,
+                    settings.workspace_directory,
+                    settings.sandbox_permissions,
+                ):
+                    raise RunError(
+                        "Rebind the importing session's executor before resuming",
+                        code="session_bindings_required",
+                    )
             if self._environment is not None and self._agent is None:
                 raise RunError(
                     "Supply an agent with agent.session() to resume with an executor",
@@ -167,7 +199,9 @@ class Session:
                     if self._state is not None:
                         new_record = self._storage is not None and not self._resuming
                         settings = self._engine._settings
-                        if new_record or (settings is not None and settings["version"] in (2, 3)):
+                        if new_record or (
+                            settings is not None and settings["version"] in (2, 3, 4)
+                        ):
                             self._engine._save_settings(self._state)
                         record.state = self._state
                 # A store may replace the checkpoint at commit, just as it can after a turn.

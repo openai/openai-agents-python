@@ -36,6 +36,42 @@ pub struct ConversationState {
 }
 
 impl ConversationState {
+    pub fn import_history(mut self, turns: Vec<Vec<ResponseItem>>) -> Result<Self> {
+        ensure!(
+            prepared(&self.history.items) && self.children.is_empty(),
+            "expected a fresh prepared thread"
+        );
+        // Python validates complete turns and call/result links at the SQLite boundary.
+        // This bridge only converts those records to the pinned native history types.
+        for (index, items) in turns.into_iter().enumerate() {
+            let turn_id = format!("sqlite-import-{index}");
+            self.history
+                .items
+                .push(serde_json::from_value(serde_json::json!({
+                    "type": "event_msg", "payload": {
+                        "type": "task_started", "turn_id": turn_id,
+                        "model_context_window": null
+                    }
+                }))?);
+            for mut item in items {
+                item.set_turn_id_if_missing(&turn_id);
+                self.history
+                    .items
+                    .push(RolloutItem::ResponseItem(item.into()));
+            }
+            // These synthetic markers describe imported history, not execution.
+            self.history
+                .items
+                .push(serde_json::from_value(serde_json::json!({
+                    "type": "event_msg", "payload": {
+                        "type": "task_complete", "turn_id": turn_id,
+                        "last_agent_message": null
+                    }
+                }))?);
+        }
+        Ok(self)
+    }
+
     pub fn thread_usage(&self) -> Option<&TokenUsage> {
         self.history.items.iter().rev().find_map(|item| match item {
             RolloutItem::TokenUsageRecord(record) => Some(&record.thread_token_usage),

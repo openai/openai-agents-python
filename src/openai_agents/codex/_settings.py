@@ -10,19 +10,33 @@ from pydantic import TypeAdapter
 from openai_agents.codex.agent import Agent
 from openai_agents.codex.environment import Environment, LocalEnvironment
 from openai_agents.codex.errors import RunError
+from openai_agents.codex.extensions.sqlite_import import _SQLiteSourceVersion
 from openai_agents.codex.sandbox import Sandbox
-from openai_agents.codex.tool import FunctionTool
+from openai_agents.codex.tool import FunctionTool, WebSearchTool
+
+
+@dataclass
+class SQLiteImportSettings:
+    version: Literal[1]
+    source_version: _SQLiteSourceVersion
+    session_id: str
+    provider_required: bool
+    call_ids: list[str]
 
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2, 3]
+    version: Literal[1, 2, 3, 4]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
     sandbox_id: str | None
     workspace_directory: str | None
     tool_policies: dict[str, list[str]] = field(default_factory=dict)
+    sqlite_import: SQLiteImportSettings | None = None
+    sandbox_permissions: (
+        tuple[Literal["core", "all"], Literal["workspace-write", "external"]] | None
+    ) = None
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
@@ -47,6 +61,30 @@ class SessionSettings:
                 f"Resume with agent.session() to supply {', '.join(missing)}",
                 code="session_bindings_required",
             )
+        if self.version == 4:
+            # Presence alone cannot preserve permissions on a migrated conversation.
+            fields = ("approval_policy", "guardian", "subagents", "instructions_mode")
+            expected = {
+                t.name: (t.parameters, t.needs_approval, t.policy_timeout)
+                for t in self.agent.tools
+                if isinstance(t, FunctionTool)
+            }
+            actual = {
+                t.name: (t.parameters, t.needs_approval, t.policy_timeout)
+                for t in effective.tools
+                if isinstance(t, FunctionTool)
+            }
+            if (
+                agent is None
+                or actual != expected
+                or any(isinstance(tool, WebSearchTool) for tool in effective.tools)
+                != any(isinstance(tool, WebSearchTool) for tool in self.agent.tools)
+                or any(getattr(effective, name) != getattr(self.agent, name) for name in fields)
+            ):
+                raise RunError(
+                    "Rebind the importing Agent's tools and permissions before resuming",
+                    code="session_bindings_required",
+                )
         return effective
 
     def require_no_executor(self) -> None:
@@ -68,6 +106,23 @@ class SessionSettings:
     @staticmethod
     def read(value: Any) -> "SessionSettings":
         settings = _settings.validate_python(value)
+        imported = settings.sqlite_import
+        if settings.version == 4 and (
+            imported is None
+            or not imported.session_id.strip()
+            or len(set(imported.call_ids)) != len(imported.call_ids)
+            or any(
+                len(key) != 64 or any(c not in "0123456789abcdef" for c in key)
+                for key in imported.call_ids
+            )
+        ):
+            raise RunError("Invalid SQLite import requirements", code="invalid_state")
+        if settings.version != 4 and imported is not None:
+            raise RunError("Invalid SQLite import version", code="invalid_state")
+        if settings.version == 4 and (
+            (settings.sandbox_id is not None) != (settings.sandbox_permissions is not None)
+        ):
+            raise RunError("Invalid SQLite import sandbox permissions", code="invalid_state")
         agent = settings.agent
         if (
             agent.hooks
@@ -130,8 +185,15 @@ def settings_for(
         needs_hooks=bool(agent.hooks),
         sandbox_id=sandbox_id,
         workspace_directory=directory,
+        sandbox_permissions=(environment.inherit_env, environment.isolation)
+        if isinstance(environment, Sandbox)
+        else None,
     )
-    return cast(dict[str, Any], _settings.dump_python(settings, mode="json"))
+    data = cast(dict[str, Any], _settings.dump_python(settings, mode="json"))
+    data.pop("sqlite_import")
+    if settings.sandbox_permissions is None:
+        data.pop("sandbox_permissions")
+    return data
 
 
 _settings: TypeAdapter[SessionSettings] = TypeAdapter(SessionSettings)

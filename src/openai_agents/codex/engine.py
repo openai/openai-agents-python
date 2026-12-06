@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
 from types import EllipsisType, ModuleType
@@ -49,6 +50,7 @@ from openai_agents.codex.tool import (
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
 
 if TYPE_CHECKING:
+    from openai_agents.codex._settings import SQLiteImportSettings
     from openai_agents.codex.agent import Agent
 
 
@@ -82,6 +84,7 @@ class _Interrupted(RunError):
 class _Callbacks:
     functions: dict[str, FunctionTool]
     approve: ApprovalHandler | None
+    imported_calls: set[str] = field(default_factory=set)
 
 
 class _TurnControl:
@@ -164,6 +167,10 @@ class _TurnControl:
         self, key: str, callbacks: _Callbacks, request: ApprovalRequest
     ) -> dict[str, Any]:
         call = request.details
+        if hashlib.sha256(request.call_id.encode()).hexdigest() in callbacks.imported_calls:
+            raise RunError(
+                "Historical function call ID cannot execute again", code="duplicate_tool_call"
+            )
         tool = callbacks.functions.get(call["tool"])
         if call.get("namespace") or tool is None or tool.handler is None:
             raise EngineError(f"Unknown function tool {call['tool']!r}")
@@ -417,6 +424,7 @@ class Engine:
                     bound = tool.handler.bind(provider)
                     functions[name] = replace(tool, handler=bound._handler_for_call(None))
         self._settings = None
+        imported: SQLiteImportSettings | None = None
         if state is not None:
             if "_step_context" in state:
                 from openai_agents.experimental._step_context import expand_context
@@ -425,20 +433,38 @@ class Engine:
                 params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected = saved_version in (2, 3)
-            if protected or state.get("version") in (2, 3):
+            if saved_version == 4 and not save_settings:
+                raise RunError(
+                    "Resume imported SQLite history with Agent.session, storage and session_id",
+                    code="session_bindings_required",
+                )
+            protected = saved_version in (2, 3, 4)
+            if protected or state.get("version") in (2, 3, 5):
                 from openai_agents.codex._settings import SessionSettings
 
-                if not protected or state.get("version") != saved_version:
+                expected_version = 5 if saved_version == 4 else saved_version
+                if not protected or state.get("version") != expected_version:
                     raise RunError("Invalid policy snapshot", code="invalid_state")
                 settings = SessionSettings.read(saved)
                 if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
-                if settings.version == 3 and provider is None:
+                if (
+                    settings.version == 3
+                    or (
+                        settings.sqlite_import is not None
+                        and settings.sqlite_import.provider_required
+                    )
+                ) and provider is None:
                     raise RunError(
                         "Supply provider= to resume this session", code="session_bindings_required"
                     )
                 settings.bind(agent)
+                imported = settings.sqlite_import
+                if (
+                    settings.sqlite_import is not None
+                    and state.session_id != settings.sqlite_import.session_id
+                ):
+                    raise RunError("SQLite import session identity changed", code="invalid_state")
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
                 params["state"] = {**state, "version": 1}
@@ -458,7 +484,14 @@ class Engine:
             self._settings = settings_for(
                 agent, environment, provider_required=provider is not None
             )
+            if imported is not None:
+                rebound = replace(
+                    imported, provider_required=imported.provider_required or provider is not None
+                )
+                self._settings.update(version=4, sqlite_import=asdict(rebound))
         callbacks = _Callbacks(functions, agent.approval_handler)
+        if imported is not None:
+            callbacks.imported_calls = set(imported.call_ids)
         opened = await self._request("open", params)
         snapshot: dict[str, Any] = state or {}
         self._session_id = snapshot.get("session_id", opened["thread_id"])
@@ -467,7 +500,9 @@ class Engine:
     def _save_settings(self, state: dict[str, Any]) -> None:
         if self._settings is not None:
             state["sdk_settings"] = deepcopy(self._settings)
-            if self._settings["version"] in (2, 3):
+            if self._settings["version"] == 4:
+                state["version"] = 5
+            elif self._settings["version"] in (2, 3):
                 # Older explicit-state readers skip sdk_settings. Their native
                 # version gate must reject snapshots that require live bindings.
                 state["version"] = self._settings["version"]
