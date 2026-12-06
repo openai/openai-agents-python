@@ -340,7 +340,8 @@ async def mcp_tools(
         - Configure read limits on the transport. It decodes results before this adapter runs.
         - The application controls memory use in a custom transform.
         - Typed input and output guardrails use the same FunctionTool callback path.
-          Output checks see the encoded result, including its MCP error status.
+          Output checks see the final text after transformations. They can inspect
+          MCP error status if the transformations retain the encoded envelope.
           Guarded calls require the SDK's call_tool implementation so the check
           runs inside the request lock immediately before sending.
         - Native failure status is unavailable through the stock text-only function callback.

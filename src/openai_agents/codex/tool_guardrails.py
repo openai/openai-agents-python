@@ -52,8 +52,9 @@ class ToolGuardrailContext:
     """A trusted application's view of one check; never sent to the model.
 
     Arguments and output may contain private data. Callback mutation cannot
-    rewrite the actual call. MCP output retains the adapter's JSON envelope,
-    including isError and structuredContent when supported by that adapter.
+    rewrite the actual call. Output is the final text after any output transformation.
+    MCP JSON envelopes and their status fields are available only if those
+    transformations retain them.
     """
 
     tool_name: str
@@ -95,7 +96,6 @@ class _GuardrailDispatch:
 
     before: Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
     loop: asyncio.AbstractEventLoop
-    deadline: float
     identity: object = field(default_factory=object, repr=False)
     _sync_check: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
 
@@ -116,7 +116,9 @@ class _GuardrailDispatch:
         # owning loop and wait before performing any application effect.
         future = asyncio.run_coroutine_threadsafe(self._before_sync(arguments), self.loop)
         try:
-            future.result(timeout=max(0, self.deadline - self.loop.time()))
+            # The event-loop policy owns the deadline and records its typed verdict.
+            # Explicit turn cancellation still cancels _sync_check and releases this wait.
+            future.result()
         finally:
             future.cancel()
 

@@ -402,11 +402,7 @@ class _TurnControl:
         check()
         output = None
         cancelled = False
-        dispatch = (
-            _GuardrailDispatch(before, loop, deadline, identity=dispatch_identity)
-            if guarded
-            else None
-        )
+        dispatch = _GuardrailDispatch(before, loop, identity=dispatch_identity) if guarded else None
         if dispatch is not None:
             self._guardrail_dispatches[key] = dispatch
         token = _guardrail_dispatch.set(dispatch)
@@ -438,6 +434,22 @@ class _TurnControl:
             raise ToolError("Function tool failed", tool_name=tool.name, call_id=request.call_id)
         if guarded:
             check_deadline = loop.time() + timeout
+        if tool.output_transform is not None:
+            text = await _apply_policy(
+                tool.output_transform,
+                output["contentItems"][0].pop("text"),
+                deadline=check_deadline if guarded else loop.time() + timeout,
+                tool_name=tool.name,
+                call_id=request.call_id,
+            )
+            if not isinstance(text, str):
+                del text  # An invalid return value may still contain the unfiltered output.
+                raise ToolError(
+                    "Output policy must return text", tool_name=tool.name, call_id=request.call_id
+                )
+            output["contentItems"][0]["text"] = text
+            del text
+        if guarded:
             context = ToolGuardrailContext(
                 tool_name=tool.name,
                 call_id=request.call_id,
@@ -459,20 +471,6 @@ class _TurnControl:
             }
             if invalid_arguments:
                 output["invalidArguments"] = True
-        if tool.output_transform is not None:
-            text = await _apply_policy(
-                tool.output_transform,
-                output["contentItems"][0].pop("text"),
-                deadline=check_deadline if guarded else loop.time() + timeout,
-                tool_name=tool.name,
-                call_id=request.call_id,
-            )
-            if not isinstance(text, str):
-                del text  # An invalid return value may still contain the unfiltered output.
-                raise ToolError(
-                    "Output policy must return text", tool_name=tool.name, call_id=request.call_id
-                )
-            output["contentItems"][0]["text"] = text
         return output
 
 

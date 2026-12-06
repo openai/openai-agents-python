@@ -207,6 +207,328 @@ def test_output_check_preserves_completed_write_but_withholds_rejected_result(
         assert len(mock_model.requests) == 1
 
 
+@pytest.mark.parametrize("kind", ["sync", "async", "plain", "json"])
+@pytest.mark.parametrize("mode", ["decode", "sanitize", "no-transform"])
+@pytest.mark.parametrize("action", ["reject", "tripwire"])
+def test_output_guard_checks_the_final_transformed_text(mock_model, kind, mode, action):
+    import base64
+
+    effects, transforms, checked = [], [], []
+    blocked = "blocked-final-tool-output-regression"
+    payload = base64.b64encode(blocked.encode()).decode() if mode == "decode" else blocked
+    final = "public-safe" if mode == "sanitize" else blocked
+    if mode == "no-transform" and kind == "json":
+        final = json.dumps({"payload": payload}, separators=(",", ":"))
+
+    def save(payload: str):
+        effects.append(payload)
+        return {"payload": payload} if kind == "json" else payload
+
+    async def save_async(payload: str):
+        return save(payload)
+
+    def transform(text):
+        transforms.append(text)
+        if mode == "sanitize":
+            return "public-safe"
+        encoded = json.loads(text)["payload"] if kind == "json" else text
+        return base64.b64decode(encoded).decode()
+
+    async def transform_async(text):
+        return transform(text)
+
+    async def after(context):
+        checked.append(context)
+        assert context.executed and context.success is True
+        if blocked in context.output:
+            return getattr(ToolGuardrailDecision, action)("Output withheld")
+        return ToolGuardrailDecision.allow()
+
+    transformer = (
+        None if mode == "no-transform" else transform_async if kind == "async" else transform
+    )
+    if kind == "plain":
+        tool = FunctionTool(
+            name="save",
+            description="Save",
+            parameters={"type": "object", "properties": {"payload": {"type": "string"}}},
+            handler=lambda arguments: save(**arguments),
+            output_transform=transformer,
+            output_guardrails=(after,),
+        )
+    else:
+        tool = function_tool(
+            save_async if kind == "async" else save,
+            name_override="save",
+            output_transform=transformer,
+            output_guardrails=(after,),
+        )
+    mock_model.call("save", {"payload": payload}, call_id="final-output")
+    stopped = action == "tripwire" and mode != "sanitize"
+    if not stopped:
+        mock_model.reply("Done")
+
+    async def run():
+        if stopped:
+            with pytest.raises(ToolGuardrailTripwire) as failure:
+                await Agent(model="fixture", tools=[tool]).run("Save", environment=None)
+            evidence = failure.value.guardrail_results
+        else:
+            result = await Agent(model="fixture", tools=[tool]).run("Save", environment=None)
+            evidence = result.guardrail_results
+            item = outputs(result)[0]
+            assert item.output == (final if mode == "sanitize" else "Output withheld")
+            assert item.success is (mode == "sanitize")
+            forwarded = [
+                row["output"]
+                for row in mock_model.requests[-1]["input"]
+                if row.get("type") == "function_call_output"
+                and row.get("call_id") == "final-output"
+            ]
+            assert forwarded == [item.output]
+        assert len(evidence) == len(checked) == 1
+        assert checked[0].output == evidence[0].context.output == final
+        assert evidence[0].context.call_id == "final-output"
+
+    asyncio.run(run())
+    assert effects == [payload]
+    assert len(transforms) == (mode != "no-transform")
+    assert len(mock_model.requests) == (1 if stopped else 2)
+
+
+@pytest.mark.parametrize("outcome", ["tripwire", "raise", "invalid"])
+def test_transformed_blocked_output_has_trusted_evidence_without_raw_traceback_locals(
+    mock_model, outcome
+):
+    import traceback
+
+    calls = []
+
+    def transform(_):
+        calls.append("transform")
+        return "blocked-transformed-traceback-regression"
+
+    async def after(context):
+        calls.append("guard")
+        if outcome == "raise":
+            raise ValueError(context.output)
+        if outcome == "invalid":
+            return context.output
+        return ToolGuardrailDecision.tripwire("Output withheld")
+
+    @function_tool(output_transform=transform, output_guardrails=(after,))
+    def save():
+        calls.append("handler")
+        return "encoded-value"
+
+    mock_model.call("save", {}, call_id="blocked-output")
+
+    async def run():
+        with pytest.raises(ToolGuardrailTripwire) as stopped:
+            await Agent(model="fixture", tools=[save]).run("Save", environment=None)
+        diagnostic = "".join(
+            traceback.TracebackException.from_exception(stopped.value, capture_locals=True).format()
+        )
+        assert "blocked-transformed-traceback-regression" not in diagnostic
+        assert stopped.value.__cause__ is None and stopped.value.__context__ is None
+        assert (
+            stopped.value.guardrail_results[-1].context.output
+            == "blocked-transformed-traceback-regression"
+        )
+        assert stopped.value.guardrail_results[-1].context.executed
+
+    asyncio.run(run())
+    assert calls == ["handler", "transform", "guard"]
+    assert len(mock_model.requests) == 1
+
+
+@pytest.mark.parametrize("failure", ["handler", "transform-raise", "transform-invalid"])
+@pytest.mark.parametrize("kind", ["sync", "async", "plain"])
+def test_output_failure_does_not_guard_an_unforwardable_value_or_retry_work(
+    mock_model, failure, kind
+):
+    calls = []
+
+    def save():
+        calls.append("handler")
+        if failure == "handler":
+            raise ValueError("private-handler-failure")
+        return "private-handler-value"
+
+    async def save_async():
+        return save()
+
+    def transform(_):
+        calls.append("transform")
+        if failure == "transform-raise":
+            raise ValueError("private-transform-failure")
+        return {"private": "non-text-result"}
+
+    async def after(_):
+        calls.append("guard")
+        return ToolGuardrailDecision.allow()
+
+    if kind == "plain":
+        tool = FunctionTool(
+            name="save",
+            description="Save",
+            parameters={"type": "object"},
+            handler=lambda _: save(),
+            output_transform=transform,
+            output_guardrails=(after,),
+        )
+    else:
+        tool = function_tool(
+            save_async if kind == "async" else save,
+            name_override="save",
+            output_transform=transform,
+            output_guardrails=(after,),
+        )
+    mock_model.call("save", {})
+    with pytest.raises(ToolError):
+        asyncio.run(Agent(model="fixture", tools=[tool]).run("Save", environment=None))
+    assert calls == (["handler"] if failure == "handler" else ["handler", "transform"])
+    assert len(mock_model.requests) == 1
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+@pytest.mark.parametrize("result_format", ["envelope", "mcp"])
+@pytest.mark.parametrize("layer", ["adapter", "function"])
+@pytest.mark.parametrize("mode", ["decode", "sanitize"])
+def test_mcp_output_guard_checks_the_final_adapter_or_function_transform(
+    mock_model, transport, result_format, layer, mode
+):
+    import base64
+    from types import SimpleNamespace
+
+    calls, transformed, checked = [], [], []
+    blocked = "blocked-final-MCP-output-regression"
+    raw = base64.b64encode(blocked.encode()).decode() if mode == "decode" else blocked
+
+    async def invoke(name, arguments):
+        calls.append((name, arguments))
+        return CallToolResult(content=[TextContent(type="text", text=raw)])
+
+    def resolve(value):
+        transformed.append(value)
+        return base64.b64decode(value).decode() if mode == "decode" else "public-safe"
+
+    async def adapter_transform(payload):
+        return resolve(payload["content"][0])
+
+    async def function_transform(text):
+        envelope = json.loads(text)
+        if result_format == "mcp":
+            value = envelope["content"][0]["text"]
+        else:
+            value = json.loads(envelope["output"])["content"][0]
+        resolved = resolve(value)
+        if result_format == "mcp":
+            envelope["content"][0]["text"] = resolved
+        else:
+            envelope["output"] = resolved
+        return json.dumps(envelope, separators=(",", ":"))
+
+    async def after(context):
+        checked.append(context)
+        if blocked in context.output:
+            return ToolGuardrailDecision.reject("MCP output withheld")
+        return ToolGuardrailDecision.allow()
+
+    async def run():
+        server = local_server(transport)
+        server.session = cast(Any, SimpleNamespace(call_tool=invoke))
+        tool = (
+            await mcp_tools(
+                server,
+                server_name="local",
+                allowed_tools={"save"},
+                max_output_chars=1000,
+                result_format=result_format,
+                output_transform=adapter_transform if layer == "adapter" else None,
+                output_guardrails=(after,),
+            )
+        )[0]
+        if layer == "function":
+            tool = replace(tool, output_transform=function_transform)
+        mock_model.call(tool.name, {}, call_id="final-MCP")
+        mock_model.reply("Done")
+        result = await Agent(model="fixture", tools=[tool]).run("Read", environment=None)
+        output = outputs(result)[0]
+        assert len(checked) == len(result.guardrail_results) == 1
+        assert checked[0].output == result.guardrail_results[0].context.output
+        assert checked[0].executed and checked[0].success is True
+        if mode == "decode":
+            assert blocked in checked[0].output
+            assert output.output == "MCP output withheld" and output.success is False
+        else:
+            assert blocked not in checked[0].output
+            assert output.output == checked[0].output and output.success is True
+        assert [
+            item["output"]
+            for item in mock_model.requests[-1]["input"]
+            if item.get("type") == "function_call_output" and item.get("call_id") == "final-MCP"
+        ] == [output.output]
+        assert blocked not in output.output
+        assert server.session is not None
+
+    asyncio.run(run())
+    assert calls == [("save", {})] and transformed == [raw]
+    assert len(mock_model.requests) == 2
+
+
+@pytest.mark.parametrize("layer", ["adapter", "function"])
+@pytest.mark.parametrize("failure", ["raise", "invalid"])
+def test_mcp_failed_output_transform_never_guards_or_forwards_partial_output(
+    mock_model, layer, failure
+):
+    from types import SimpleNamespace
+
+    calls = []
+
+    async def invoke(_name, _arguments):
+        calls.append("handler")
+        return CallToolResult(
+            content=[TextContent(type="text", text="private-MCP-transform-error")]
+        )
+
+    async def transform(_):
+        calls.append("transform")
+        if failure == "raise":
+            raise ValueError("private-MCP-transform-error")
+        return {"private": "private-MCP-transform-error"}
+
+    async def guard(_):
+        calls.append("guard")
+        return ToolGuardrailDecision.allow()
+
+    async def run():
+        server = local_server("stdio")
+        server.session = cast(Any, SimpleNamespace(call_tool=invoke))
+        tool = (
+            await mcp_tools(
+                server,
+                server_name="local",
+                allowed_tools={"save"},
+                max_output_chars=1000,
+                result_format="mcp",
+                output_transform=transform if layer == "adapter" else None,
+                output_guardrails=(guard,),
+            )
+        )[0]
+        if layer == "function":
+            tool = replace(tool, output_transform=transform)
+        mock_model.call(tool.name, {})
+        with pytest.raises(ToolError) as stopped:
+            await Agent(model="fixture", tools=[tool]).run("Read", environment=None)
+        assert "private-MCP-transform-error" not in str(stopped.value)
+        assert stopped.value.guardrail_results == ()
+
+    asyncio.run(run())
+    assert calls == ["handler", "transform"]
+    assert len(mock_model.requests) == 1
+
+
 def test_input_tripwire_and_invalid_callback_fail_closed(mock_model):
     effects = []
 
@@ -292,8 +614,142 @@ def test_dispatch_checks_after_sync_worker_queue_and_stops_revoked_action(mock_m
     assert effects == [] and checked == ["dispatch"]
 
 
+def test_sync_input_check_waits_for_the_policy_timeout_verdict(monkeypatch):
+    from openai_agents.codex import ApprovalRequest, _tool_policy
+    from openai_agents.codex.engine import _Callbacks, _TurnControl
+
+    async def run():
+        ready, release, deadline_passed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        original = _tool_policy._apply_policy
+        effects = []
+        timers = []
+
+        async def settle(callback, value, **kwargs):
+            try:
+                return await original(callback, value, **kwargs)
+            except ToolError:
+                # Hold the failed verdict past the worker deadline to force the race.
+                timers.append(
+                    asyncio.get_running_loop().call_at(
+                        kwargs["deadline"] + 0.05, deadline_passed.set
+                    )
+                )
+                ready.set()
+                await release.wait()
+                raise
+
+        async def failed(_):
+            raise ValueError("synthetic policy failure")
+
+        @function_tool(input_guardrails=(failed,), policy_timeout=0.1)
+        def save() -> str:
+            effects.append("write")
+            return "saved"
+
+        monkeypatch.setattr(_tool_policy, "_apply_policy", settle)
+        control = _TurnControl()
+        request = ApprovalRequest(
+            kind="function_tool",
+            thread_id="thread",
+            turn_id="turn",
+            call_id="check",
+            details={"tool": "save", "arguments": {}},
+        )
+        call = asyncio.create_task(
+            control._invoke("check", _Callbacks({"save": save}, None), request)
+        )
+        control._pending["check"] = call
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+            dispatch = control._guardrail_dispatches["check"]
+            await asyncio.wait_for(deadline_passed.wait(), 2)
+            release.set()
+            with pytest.raises(ToolGuardrailTripwire, match="check failed"):
+                await call
+            assert effects == []
+            assert len(control.guardrail_results) == 1
+            evidence = control.guardrail_results[0]
+            assert evidence.context.call_id == "check" and evidence.context.stage == "dispatch"
+            assert evidence.context.executed is False and evidence.decision.action == "tripwire"
+            assert dispatch._sync_check is None and control._guardrail_dispatches == {}
+        finally:
+            release.set()
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            control._pending.clear()
+            for timer in timers:
+                timer.cancel()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize("check_kind", ["sync", "async"])
+@pytest.mark.parametrize("outcome", ["timeout", "failed"])
+def test_input_check_failure_keeps_typed_evidence_without_dispatch(
+    mock_model, kind, check_kind, outcome
+):
+    import time
+
+    effects, checked = [], []
+    finished = Event()
+
+    def sync_check(context):
+        checked.append(context.call_id)
+        try:
+            if outcome == "failed":
+                raise ValueError("synthetic policy failure")
+            time.sleep(0.12)
+            return ToolGuardrailDecision.allow()
+        finally:
+            finished.set()
+
+    async def async_check(context):
+        checked.append(context.call_id)
+        try:
+            if outcome == "failed":
+                raise ValueError("synthetic policy failure")
+            await asyncio.sleep(0.12)
+            return ToolGuardrailDecision.allow()
+        finally:
+            finished.set()
+
+    def save() -> str:
+        effects.append("write")
+        return "saved"
+
+    async def save_async() -> str:
+        return save()
+
+    guarded = function_tool(
+        save if kind == "sync" else save_async,
+        name_override="save",
+        input_guardrails=(sync_check if check_kind == "sync" else async_check,),
+        policy_timeout=0.03,
+    )
+    mock_model.call("save", {}, call_id="failed-check")
+
+    async def run():
+        try:
+            with pytest.raises(ToolGuardrailTripwire, match="check failed") as failure:
+                await Agent(model="fixture", tools=[guarded]).run("Save", environment=None)
+            evidence = failure.value.guardrail_results
+            assert len(evidence) == 1
+            assert evidence[0].context.call_id == "failed-check"
+            assert evidence[0].context.executed is False
+            assert evidence[0].decision.action == "tripwire"
+        finally:
+            # A sleeping synchronous policy may outlive the verdict, but never owns the effect.
+            assert await asyncio.to_thread(finished.wait, 2)
+        assert checked == ["failed-check"] and effects == []
+
+    asyncio.run(run())
+    assert len(mock_model.requests) == 1
+
+
 @pytest.mark.parametrize("stop", ["interrupt", "cancel"])
-def test_interrupt_cancels_pending_sync_dispatch_check_and_session_reuses(mock_model, stop):
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_interrupt_cancels_pending_sync_dispatch_check_and_session_reuses(mock_model, stop, kind):
     effects = []
     mock_model.call("save", {"label": "blocked"}, call_id="blocked-check")
     mock_model.call("save", {"label": "resumed"}, call_id="resumed-check")
@@ -312,12 +768,20 @@ def test_interrupt_cancels_pending_sync_dispatch_check_and_session_reuses(mock_m
                     raise
             return ToolGuardrailDecision.allow()
 
-        @function_tool(needs_approval=True, input_guardrails=(check,))
         def save(label: str) -> str:
             effects.append(label)
             return label
 
-        agent = Agent(model="fixture", tools=[save], approval_handler=lambda _: True)
+        async def save_async(label: str) -> str:
+            return save(label)
+
+        guarded = function_tool(
+            save if kind == "sync" else save_async,
+            name_override="save",
+            needs_approval=True,
+            input_guardrails=(check,),
+        )
+        agent = Agent(model="fixture", tools=[guarded], approval_handler=lambda _: True)
         async with agent.session(environment=None) as session:
             call = asyncio.create_task(session.run("Save"))
             stopping = None
