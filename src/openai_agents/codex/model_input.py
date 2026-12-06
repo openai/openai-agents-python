@@ -42,14 +42,14 @@ Use trusted Python code. A filter can read and change what the model sees.
 It cannot redact stored conversations or control tool access. It does not
 run on requests from native children, Guardian or separate agent runs.
 
-Filtered sessions use a private, authenticated HTTP listener on 127.0.0.1
+Input filters and Python model hooks use a private, authenticated HTTP listener on 127.0.0.1
 and stream full Responses requests to the configured provider. They do not
 use WebSocket continuations. If you use an HTTP proxy, include 127.0.0.1
 in NO_PROXY. Managed network routing is unsupported.
 
 The listener rejects requests larger than 16 MiB before calling the filter.
 The limit applies to the full JSON body, including history and embedded
-images. Omit the filter if you need to send a larger request. The engine
+images. Omit the filter and model hooks to send a larger request. The engine
 can retry a provider connection failure and call the filter again. An
 exception in the filter stops the request.
 """

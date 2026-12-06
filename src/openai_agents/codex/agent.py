@@ -306,8 +306,9 @@ class Agent:
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
 
-        Pass `hooks=RunHooks()` and `context=` to observe each turn in Python.
-        Supply them again when reopening the session.
+        Pass a `RunHooks` subclass instance and optional `context` to observe
+        each turn in Python. Its model hooks share the input filter's request
+        limit and network requirements. Supply hooks again on resume.
 
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
@@ -369,7 +370,8 @@ class Agent:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
         Pass a `RunHooks` instance and optional `context` to observe agent
-        activation, handoffs, local tool calls and the final answer. Set command hooks on the agent.
+        activation, handoffs, model requests and responses, local tool calls
+        and the final answer. Set command hooks on the agent.
 
         `max_turns` limits the main agent to 10 model calls by default, including
         handoffs. Each call counts once regardless of how many tools it requests.

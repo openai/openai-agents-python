@@ -8,6 +8,7 @@ from openai_agents.codex import (
     Engine,
     GuardianAssessment,
     RunError,
+    RunHooks,
     RunResult,
     function_tool,
 )
@@ -26,6 +27,15 @@ def command(model, name):
 
 
 def test_guardian_reviews_escalated_command(mock_model, workspace):
+    observed = []
+
+    class Watch(RunHooks):
+        async def on_model_request(self, context, _agent, request):
+            context.append(request.thread_id)
+
+        async def on_model_response(self, context, _agent, response):
+            context.append(response.response_id)
+
     command(mock_model, "reviewed")
     mock_model.reply(
         json.dumps(
@@ -44,7 +54,12 @@ def test_guardian_reviews_escalated_command(mock_model, workspace):
 
     async def run():
         agent = Agent(model="gpt-5.4", guardian=True, approval_handler=unexpected)
-        return [e async for e in agent.stream("Create reviewed.", workspace=workspace)]
+        return [
+            e
+            async for e in agent.stream(
+                "Create reviewed.", workspace=workspace, hooks=Watch(), context=observed
+            )
+        ]
 
     events = asyncio.run(run())
     statuses = [e.assessment["status"] for e in events if isinstance(e, GuardianAssessment)]
@@ -54,6 +69,8 @@ def test_guardian_reviews_escalated_command(mock_model, workspace):
     assert isinstance(result, RunResult)
     assert result.usage.turn is not None and result.usage.turn.total_tokens == 4
     assert result.usage.turn_with_subagents == result.usage.turn
+    assert observed.count(result.state.thread_id) == 2
+    assert len(observed) == 4 and "resp_1" in observed and "resp_3" in observed
 
 
 def test_interrupt_approval_then_request_again(mock_model, workspace):

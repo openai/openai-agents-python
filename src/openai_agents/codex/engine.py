@@ -609,7 +609,7 @@ class Engine:
         try:
             native = self._start_request(method, params)
             result = self._result(await _receive(native))
-            if self._filter is not None and method == "open":
+            if self._filter is not None and method in ("open", "handoff"):
                 self._filter.thread_id = result["thread_id"]
             return result
         except RunError:
@@ -647,6 +647,7 @@ class Engine:
         *,
         max_turns: int | None,
         on_handoff: Callable[[_Callbacks], Awaitable[None]] | None = None,
+        on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         check_output: Callable[[str], Awaitable[bool | None]] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         items: list[RunItem] = []
@@ -655,7 +656,10 @@ class Engine:
         finished = False
         try:
             method = "run" if check_output is None else "run_guarded"
-            native = self._start_request(method, {"text": text, "max_turns": max_turns})
+            observe = {}
+            if self._filter is not None and self._filter.observe is not None:
+                observe["observe_model_responses"] = on_model_response is not None
+            native = self._start_request(method, {"text": text, "max_turns": max_turns, **observe})
             if control is None:
                 control = _TurnControl()
             control.bind(native, self._request_id)
@@ -663,6 +667,10 @@ class Engine:
                 if self._native is not native:
                     raise EngineError("Engine closed during the turn")
                 reply = await _receive(native)
+                if reply.get("method") == "model/response" and on_model_response is not None:
+                    await on_model_response(reply["params"])
+                    del reply
+                    continue
                 if reply.get("method") == "callback/request":
                     control.dispatch(callbacks, reply, self._function_limit)
                     continue
@@ -699,7 +707,7 @@ class Engine:
                         await on_handoff(callbacks)
                     if control.stopping:
                         raise _Interrupted(None)
-                    native = self._start_request(method, {})
+                    native = self._start_request(method, observe)
                     control.bind(native, self._request_id)
                     continue
                 event = _parse_event(reply["method"], reply["params"])
@@ -760,6 +768,8 @@ class Engine:
             failure.usage = usage
             raise
         except (KeyError, TypeError, ValueError, OSError) as error:
+            if control is not None and control.failure is error:
+                raise
             raise EngineError(f"Engine exchange failed: {error}") from error
         finally:
             if control is not None:

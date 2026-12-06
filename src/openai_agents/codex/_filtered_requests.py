@@ -7,11 +7,14 @@ import inspect
 import json
 import os
 import secrets
+from collections.abc import Awaitable, Callable
 from typing import Any
+from uuid import uuid4
 
 import h11
 import httpx2
 
+from openai_agents.codex.hooks import ModelRequest
 from openai_agents.codex.model_input import ModelInput, ModelInputFilter
 from openai_agents.codex.provider import ModelProvider
 
@@ -32,7 +35,7 @@ def _send_error(
     writer.write(conn.send(h11.EndOfMessage()))
 
 
-async def _edit(body: dict[str, Any], callback: ModelInputFilter) -> None:
+async def _edit(body: dict[str, Any], callback: ModelInputFilter | None) -> ModelInput:
     items = body["input"]
     instructions = body.get("instructions")
     base = None
@@ -46,7 +49,8 @@ async def _edit(body: dict[str, Any], callback: ModelInputFilter) -> None:
             instructions = base["content"][0]["text"]
             break
 
-    result = callback(ModelInput(input=items, instructions=instructions))
+    data = ModelInput(input=items, instructions=instructions)
+    result = callback(data) if callback is not None else data
     if inspect.isawaitable(result):
         result = await result
     if not isinstance(result, ModelInput) or not isinstance(result.input, list):
@@ -63,13 +67,15 @@ async def _edit(body: dict[str, Any], callback: ModelInputFilter) -> None:
         body["instructions"] = result.instructions
     else:
         body.pop("instructions", None)
+    return result
 
 
 class _FilteredRequests:
     """A session-private HTTP endpoint. Only the provider receives its real key."""
 
-    def __init__(self, callback: ModelInputFilter, provider: ModelProvider | None) -> None:
+    def __init__(self, callback: ModelInputFilter | None, provider: ModelProvider | None) -> None:
         self.callback = callback
+        self.observe: Callable[[str, ModelRequest], Awaitable[None]] | None = None
         self.thread_id: str | None = None
         self.token = secrets.token_urlsafe(32)
         self.tasks: dict[asyncio.StreamWriter, asyncio.Task[None]] = {}
@@ -92,7 +98,7 @@ class _FilteredRequests:
 
     @classmethod
     async def open(
-        cls, callback: ModelInputFilter, provider: ModelProvider | None
+        cls, callback: ModelInputFilter | None, provider: ModelProvider | None
     ) -> _FilteredRequests:
         # Never route a private loopback request through an ambient HTTP proxy.
         if any(os.getenv(key) for key in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")):
@@ -100,7 +106,9 @@ class _FilteredRequests:
             if not bypass or any(
                 not {"*", "127.0.0.1"}.intersection(value.split(",")) for value in bypass
             ):
-                raise ValueError("A model input filter requires 127.0.0.1 in NO_PROXY")
+                raise ValueError(
+                    "Model input filters and model hooks require 127.0.0.1 in NO_PROXY"
+                )
         relay = cls(callback, provider)
         relay.server = await asyncio.start_server(relay._accept, "127.0.0.1", 0)
         return relay
@@ -161,7 +169,7 @@ class _FilteredRequests:
                 return
             length = int(headers.get(b"content-length", b"0"))
             if length > 16 * 1024 * 1024:
-                _send_error(conn, writer, 413, "The model input filter request exceeds 16 MiB.")
+                _send_error(conn, writer, 413, "The model request exceeds 16 MiB.")
                 return
             if length <= 0:
                 raise ValueError("Unsupported request size")
@@ -208,7 +216,21 @@ class _FilteredRequests:
             # Register this task before entering application code, even under
             # an eager task factory.
             await asyncio.sleep(0)
-            await _edit(body, self.callback)
+            data = await _edit(body, self.callback)
+            metadata = body["client_metadata"]
+            generation = metadata.pop("agents_sdk_generation", None)
+            if self.observe is not None and generation is not None and not writer.is_closing():
+                await self.observe(
+                    generation,
+                    ModelRequest(
+                        request_id=uuid4().hex,
+                        thread_id=metadata["thread_id"],
+                        turn_id=metadata["turn_id"],
+                        model=body["model"],
+                        instructions=data.instructions,
+                        input=data.input,
+                    ),
+                )
             if writer.is_closing():
                 return
         upstream = {
