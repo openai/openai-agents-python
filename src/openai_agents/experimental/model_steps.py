@@ -55,6 +55,7 @@ from openai_agents.codex.engine import Engine, _prepare_session, _receive, _turn
 from openai_agents.codex.errors import MaxTurnsExceeded, RunError
 from openai_agents.codex.events import ItemCompleted, ResponseCompleted, _parse_event
 from openai_agents.codex.result import ConversationState, RunResult
+from openai_agents.codex.skills import _has_skill_settings
 from openai_agents.codex.tool import FunctionTool
 from openai_agents.codex.usage import TokenUsage, Usage
 
@@ -516,6 +517,8 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
         or agent.approval_policy not in (None, "never")
     ):
         raise ValueError("Unsupported agent policy, hook or subagent")
+    if _has_skill_settings(agent):
+        raise ValueError("Model steps do not support skill settings")
     invokers = {}
     tools = []
     for tool in agent.tools:

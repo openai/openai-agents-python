@@ -1,5 +1,6 @@
 mod handoff;
 mod mcp_results;
+mod skills;
 pub(crate) mod step;
 
 use std::collections::HashSet;
@@ -46,10 +47,7 @@ use codex_protocol::protocol::{
     TurnAbortReason, TurnEnvironmentRequest,
 };
 use codex_skills::{install_system_skills, system_cache_root_dir};
-use codex_skills_extension::{
-    ExecutorSkillProvider, HostSkillProvider, HostSkillsSnapshot, SkillProviders,
-    SkillsExtensionConfig,
-};
+use codex_skills_extension::HostSkillsSnapshot;
 use codex_thread_store::InMemoryThreadStore;
 use codex_utils_path_uri::PathUri;
 use futures::StreamExt;
@@ -89,6 +87,8 @@ struct OpenParams {
     skip_project_instructions: bool,
     workspace: Option<PathBuf>,
     sandbox: Option<Sandbox>,
+    #[serde(default)]
+    skill_options: skills::Options,
     state: Option<ConversationState>,
 }
 
@@ -433,9 +433,12 @@ async fn open_inner(
     // The alpha.4 digest covers skills rendered under the temporary Codex home.
     // Use Core's original layout for that prefix, without linking the shared cache.
     let legacy_context = step.as_ref().is_some_and(|s| s.legacy_context);
-    let bundled_skills = legacy_context
-        || (local_workspace
-            && tokio::task::block_in_place(|| link_bundled_skills(scratch.path())).is_ok());
+    let skills = &params.skill_options;
+    let bundled_skills = skills.discover()
+        && skills.bundled != Some(false)
+        && (legacy_context
+            || (local_workspace
+                && tokio::task::block_in_place(|| link_bundled_skills(scratch.path())).is_ok()));
     let search = if params.web_search {
         "live"
     } else {
@@ -459,6 +462,12 @@ async fn open_inner(
     }
     if let Some(enabled) = params.subagents {
         overrides.push(("agents.enabled".into(), enabled.into()));
+    }
+    if skills.bundled.is_some() {
+        overrides.push(("skills.bundled.enabled".into(), bundled_skills.into()));
+    }
+    if let Some(include) = skills.include_instructions {
+        overrides.push(("skills.include_instructions".into(), include.into()));
     }
     if let Some(provider) = &params.provider {
         overrides.push(("openai_base_url".into(), provider.base_url.clone().into()));
@@ -486,6 +495,7 @@ async fn open_inner(
         })
         .build()
         .await?;
+    skills.configure(&mut config)?;
     if let Some(provider) = &params.provider {
         // A managed provider override must never receive a different endpoint's key.
         ensure!(
@@ -664,6 +674,7 @@ async fn open_inner(
     let manager = thread_manager(
         &config,
         params.provider,
+        skills,
         store.clone(),
         graph.clone(),
         environments,
@@ -735,7 +746,7 @@ async fn open_inner(
             ),
             ..Default::default()
         },
-        None => conversation_tools(&config, &params.dynamic_tools),
+        None => conversation_tools(&config, &params.dynamic_tools, !skills.discover()),
     });
     let mut options = StartThreadOptions::new(config);
     if params.load_user_instructions {
@@ -798,6 +809,7 @@ async fn open_inner(
 fn conversation_tools(
     config: &Config,
     functions: &[DynamicToolSpec],
+    selected_skills: bool,
 ) -> codex_extension_api::ToolPolicy {
     use codex_extension_api::{ToolName, ToolPolicy};
     let mut allowed = ["web_search", "update_plan", "exec", "wait"]
@@ -821,6 +833,9 @@ fn conversation_tools(
             allowed.push(ToolName::plain(&function.name));
         }
     }
+    if selected_skills {
+        allowed.extend(["list", "read"].map(|name| ToolName::namespaced("skills", name)));
+    }
     ToolPolicy {
         allowed_tools: Some(allowed),
         ..Default::default()
@@ -830,6 +845,7 @@ fn conversation_tools(
 async fn thread_manager(
     config: &Config,
     provider: Option<ModelProvider>,
+    skills: &skills::Options,
     store: Arc<InMemoryThreadStore>,
     graph: Arc<AgentGraph>,
     environments: EnvironmentManager,
@@ -863,28 +879,12 @@ async fn thread_manager(
         extensions.model_request_contributor(Arc::new(step::OneGeneration::default()));
         extensions.tool_contributor(step.strict.clone());
     }
-    if environments.try_local_environment().is_none() && !step.is_some_and(|s| s.legacy_context) {
+    let local = environments.try_local_environment().is_some();
+    if skills.discover() && !local && !step.is_some_and(|s| s.legacy_context) {
         // Scope the step snapshot before the skills extension builds its catalog.
         extensions.tool_contributor(Arc::new(RepositorySkillsOnly));
     }
-    let providers = SkillProviders::new()
-        .with_executor_provider(Arc::new(
-            ExecutorSkillProvider::new_with_restriction_product(
-                SessionSource::Exec.restriction_product(),
-            ),
-        ))
-        .with_host_provider(Arc::new(HostSkillProvider::new()));
-    codex_skills_extension::install_with_providers(&mut extensions, providers, |config| {
-        SkillsExtensionConfig {
-            include_instructions: config.include_skill_instructions,
-            catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
-            omit_descriptions: config.features.enabled(Feature::OmitSkillDescriptions),
-            max_context_tokens: config.skill_max_context_tokens,
-            bundled_skills_enabled: config.bundled_skills_enabled(),
-            cloud_skill_enabled: config.cloud_skill_enabled,
-            shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
-        }
-    });
+    skills.install(&mut extensions, config, local).await?;
     // Core's default discovery would look beside the Python interpreter.
     let executable = config
         .codex_self_exe
@@ -895,7 +895,7 @@ async fn thread_manager(
         std::env::consts::EXE_SUFFIX
     ));
     let provider = codex_core::ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(host);
-    Ok(Arc::new_cyclic(|manager| {
+    let manager = Arc::new_cyclic(|manager| {
         codex_guardian_v2::install_reviewer(&mut extensions, manager.clone());
         ThreadManager::new(
             config,
@@ -915,7 +915,13 @@ async fn thread_manager(
             None,
         )
         .with_code_mode_session_provider(mcp_results::provider(provider, mcp_result_tools))
-    }))
+    });
+    if local && step.is_none() && skills.discover() {
+        manager
+            .skills_service()
+            .set_extra_roots(skills::legacy_roots(config));
+    }
+    Ok(manager)
 }
 
 pub async fn run_turn(

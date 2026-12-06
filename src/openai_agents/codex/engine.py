@@ -40,6 +40,7 @@ from openai_agents.codex.items import RunItem
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
+from openai_agents.codex.skills import _has_skill_settings, _skill_options
 from openai_agents.codex.store import ConversationStore, _lock_conversation
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import (
@@ -481,8 +482,8 @@ class Engine:
                 params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected = saved_version in (2, 3)
-            if protected or state.get("version") in (2, 3):
+            protected = saved_version in (2, 3, 4)
+            if protected or state.get("version") in (2, 3, 4):
                 from openai_agents.codex._settings import SessionSettings
 
                 if not protected or state.get("version") != saved_version:
@@ -490,7 +491,7 @@ class Engine:
                 settings = SessionSettings.read(saved)
                 if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
-                if settings.version == 3 and provider is None:
+                if (settings.version == 3 or settings.needs_provider) and provider is None:
                     raise RunError(
                         "Supply provider= to resume this session", code="session_bindings_required"
                     )
@@ -500,6 +501,7 @@ class Engine:
                 params["state"] = {**state, "version": 1}
         if (
             save_settings
+            or _has_skill_settings(agent)
             or provider is not None
             or (state is not None and "sdk_settings" in state)
             or any(t._has_policy for t in functions.values())
@@ -521,10 +523,9 @@ class Engine:
     def _save_settings(self, state: dict[str, Any]) -> None:
         if self._settings is not None:
             state["sdk_settings"] = deepcopy(self._settings)
-            if self._settings["version"] in (2, 3):
-                # Older explicit-state readers skip sdk_settings. Their native
-                # version gate must reject snapshots that require live bindings.
-                state["version"] = self._settings["version"]
+            # Older readers can skip sdk_settings. Their native version check
+            # must reject snapshots requiring newer bindings or restrictions.
+            state["version"] = self._settings["version"]
 
     async def _request(self, method: str, params: dict[str, Any]) -> Any:
         try:
@@ -788,6 +789,7 @@ def _prepare_session(
             for f in functions.values()
         ],
         "web_search": web_search,
+        "skill_options": _skill_options(agent),
         "state": state,
     }
     mcp_results = [f.name for f in functions.values() if isinstance(f, _MCPResultTool)]
