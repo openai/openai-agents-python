@@ -713,6 +713,12 @@ provider = OpenAIProvider(
 
 For [`MultiProvider`][agents.MultiProvider], use `openai_buffer_streamed_tool_calls=True`.
 
+### Missing tool results on later turns
+
+If a Chat Completions request omits a saved tool result, use `await session.get_items()` to compare the `call_id` values on the `function_call` items. When different calls share an ID across turns, the runner can omit earlier results and send the latest call under the wrong user message.
+
+The provider or gateway should assign a unique ID to each new call in the conversation and keep the original ID when replaying the same call. Updating the provider or gateway leaves existing session history unchanged.
+
 ### Structured outputs support
 
 Some model providers don't have support for [structured outputs](https://platform.openai.com/docs/guides/structured-outputs). This sometimes results in an error that looks something like this:
