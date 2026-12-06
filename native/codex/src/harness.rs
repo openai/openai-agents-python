@@ -66,6 +66,7 @@ struct OpenParams {
     instructions: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
+    tool_mode: Option<ToolMode>,
     dynamic_tools: Vec<DynamicToolSpec>,
     #[serde(default)]
     mcp_result_tools: HashSet<String>,
@@ -582,15 +583,19 @@ async fn open_inner(
         }
     });
     config.base_instructions = Some(prompt);
-    if !legacy_context
+    let direct_step = !legacy_context
         && step_tools.is_some_and(|tools| !tools.is_empty())
-        && model_info.tool_mode == Some(ToolMode::CodeModeOnly)
-    {
+        && model_info.tool_mode == Some(ToolMode::CodeModeOnly);
+    if direct_step {
         // Steps replay direct calls. Send the fixed tool list with each request
         // so incremental catalog updates stay out of the replay history.
         config
             .features
             .set_enabled(Feature::IncrementalTools, false)?;
+    }
+    // The catalog takes precedence over feature flags. Override it only in
+    // this thread's config, retaining the selected model's other settings.
+    if direct_step || params.tool_mode == Some(ToolMode::Direct) {
         let mut model = Arc::unwrap_or_clone(model_info.model);
         model.tool_mode = Some(ToolMode::Direct);
         config.model_catalog = Some(ModelsResponse {
@@ -628,7 +633,13 @@ async fn open_inner(
         }
         None => initial_history,
     };
-    if let Some(policy) = tool_policy {
+    if let Some(mut policy) = tool_policy {
+        // Core only exposes search when a registered tool is deferred.
+        if params.tool_mode == Some(ToolMode::Direct)
+            && let Some(allowed) = &mut policy.allowed_tools
+        {
+            allowed.push(codex_extension_api::ToolName::plain("tool_search"));
+        }
         options.thread_extension_init.insert(policy);
     }
     let restored_items = match &options.initial_history {

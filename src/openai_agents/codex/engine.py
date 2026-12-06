@@ -635,6 +635,8 @@ def _prepare_session(
         raise ValueError(f"Unknown approval policy {policy!r}")
     if agent.instructions_mode not in ("custom", "codex"):
         raise ValueError("instructions_mode must be 'custom' or 'codex'")
+    if agent.tool_mode not in (None, "direct"):
+        raise ValueError("tool_mode must be 'direct' or None")
     append = agent.instructions_mode == "codex"
     params: dict[str, Any] = {
         "approval_policy": policy,
@@ -646,6 +648,7 @@ def _prepare_session(
         "instructions": (agent.instructions or None) if append else None,
         "reasoning_effort": agent.reasoning.effort if agent.reasoning else None,
         "reasoning_summary": agent.reasoning.summary if agent.reasoning else None,
+        "tool_mode": agent.tool_mode,
         "dynamic_tools": [
             {
                 "type": "function",

@@ -74,6 +74,29 @@ class Agent:
     subagents: bool | None = None
     """Set True to enable Codex collaboration, False to disable it, or use the model default."""
 
+    tool_mode: Literal["direct"] | None = None
+    """Set `"direct"` to let the model call tools without Code Mode.
+
+    `None` uses the model's default. To expose only your functions, also
+    disable subagents and run without an executor.
+
+    ```python
+    from openai_agents.codex import Agent, function_tool
+
+    @function_tool
+    def get_forecast(city: str) -> str:
+        return f"Light rain in {city}"
+
+    agent = Agent(
+        model="gpt-6.2-sol", tools=[get_forecast], tool_mode="direct", subagents=False
+    )
+    result = await agent.run("Is it raining in Seattle?")
+    ```
+
+    Deferred functions use tool search on supported models. A workspace still
+    provides shell and file tools. Approval rules still apply.
+    """
+
     instructions_mode: Literal["custom", "codex"] = "custom"
     """Set `"codex"` to append `instructions` to the default prompt with its generic agent identity.
 
