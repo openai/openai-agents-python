@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
 use codex_agent_graph_store::AgentGraphStore;
-use codex_app_server_protocol::{JSONRPCMessage, RequestId};
+use codex_app_server_protocol::{JSONRPCMessage, RequestId, ThreadItemPayload};
 use codex_core::config::{
     ConfigBuilder, ConfigOverrides, LoaderOverrides, find_codex_home,
     load_config_toml_with_layer_stack,
@@ -40,7 +40,7 @@ use codex_protocol::config_types::{
 };
 use codex_protocol::hooks::HookEventsToml;
 use codex_protocol::models::{
-    BaseInstructionsProvenance, PermissionProfile, PermissionProfileSnapshot,
+    BaseInstructionsProvenance, PermissionProfile, PermissionProfileSnapshot, ResponseItem,
 };
 use codex_protocol::openai_models::{ModelsResponse, ReasoningEffort, ToolMode};
 use codex_protocol::protocol::{
@@ -251,9 +251,14 @@ struct RootRequests {
     remaining: Mutex<Option<u64>>,
     transfer: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     other_usage: ThreadUsage,
+    // Request-only observers need a generation tag but no reply payload.
+    model_observer: OnceLock<Option<Output>>,
 }
 
-struct Attempt(Arc<Mutex<Option<String>>>);
+struct Attempt {
+    failed: Arc<Mutex<Option<String>>>,
+    observer: Option<(String, Output)>,
+}
 
 type ThreadUsage = Arc<Mutex<HashMap<String, Option<TokenUsage>>>>;
 
@@ -313,22 +318,88 @@ impl ModelRequestContributor for RootRequests {
         if let Some(left) = self.remaining.lock().unwrap().as_mut() {
             *left = left.saturating_sub(1);
         }
-        Some(Box::new(Attempt(self.failed.clone())))
+        let observer = self.model_observer.get().and_then(|output| {
+            // HTTP retries can share a generation. The private relay assigns an
+            // attempt ID on each send and removes this key before forwarding.
+            let generation = ThreadId::new().to_string();
+            input
+                .client_metadata
+                .get_or_insert_default()
+                .insert("agents_sdk_generation".into(), generation.clone());
+            output.as_ref().map(|output| (generation, output.clone()))
+        });
+        Some(Box::new(Attempt {
+            failed: self.failed.clone(),
+            observer,
+        }))
     }
 }
 
 impl ModelResponseInterceptor for Attempt {
     fn intercept(self: Box<Self>, stream: ModelResponseStream) -> ModelResponseStream {
         let mut id = None;
-        Box::pin(stream.inspect(move |event| match event {
+        let failed = self.failed;
+        let stream = stream.inspect(move |event| match event {
             Ok(ResponseEvent::Created { response_id }) => id.clone_from(response_id),
             Err(ModelResponseError::CyberPolicy { .. }) => {
-                if let Ok(mut failed) = self.0.lock() {
+                if let Ok(mut failed) = failed.lock() {
                     *failed = id.take();
                 }
             }
             _ => {}
+        });
+        let Some((generation, output)) = self.observer else {
+            return Box::pin(stream);
+        };
+        // Keep only completed model items from this stream. A failed
+        // attempt drops its partial reply when Core drops the stream.
+        let mut items = Vec::new();
+        Box::pin(stream.then(move |event| {
+            let mut completed = None;
+            match &event {
+                Ok(ResponseEvent::OutputItemDone(item)) => {
+                    if let Some(item) = model_output(item) {
+                        items.push(item);
+                    }
+                }
+                Ok(ResponseEvent::Completed {
+                    response_id,
+                    token_usage,
+                    ..
+                }) => {
+                    let reply = json!({
+                        "method": "model/response",
+                        "params": {
+                            "generation": generation, "response_id": response_id,
+                            "token_usage": token_usage, "items": std::mem::take(&mut items)
+                        }
+                    });
+                    completed = Some((output.clone(), reply));
+                }
+                _ => {}
+            }
+            async move {
+                if let Some((output, reply)) = completed {
+                    // A closed channel means the Python engine has shut down.
+                    let _ = crate::send(&output, reply).await;
+                }
+                event
+            }
         }))
+    }
+}
+
+fn model_output(item: &ResponseItem) -> Option<Value> {
+    match item {
+        ResponseItem::FunctionCall { .. }
+        | ResponseItem::CustomToolCall { .. }
+        | ResponseItem::LocalShellCall { .. }
+        | ResponseItem::ToolSearchCall { .. } => Some(json!(item)),
+        ResponseItem::Message { role, .. } if role != "assistant" => None,
+        ResponseItem::Message { .. } | ResponseItem::WebSearchCall { .. } => {
+            codex_core::parse_turn_item(item).map(|item| json!(ThreadItemPayload::from(item)))
+        }
+        _ => None,
     }
 }
 
@@ -556,7 +627,7 @@ async fn open_inner(
             ensure!(
                 !config.http_client_factory().network_policy().is_managed()
                     && !config.respect_system_proxy,
-                "model input filters cannot forward requests under managed network routing"
+                "model input filters and model hooks cannot forward requests under managed network routing"
             );
             // A WebSocket continuation could reuse an earlier filtered prompt.
             config.model_provider.supports_websockets = false;
@@ -980,6 +1051,12 @@ pub async fn run_turn(
     output: &Output,
 ) -> Result<Value> {
     let thread = &session.thread;
+    if let Some(responses) = params["observe_model_responses"].as_bool() {
+        session
+            .requests
+            .model_observer
+            .get_or_init(|| responses.then(|| output.clone()));
+    }
     let mut created = session.manager.subscribe_thread_created();
     let mut children = Children::new(&session.manager, session.thread_id).await?;
     // Clear before submission. A response can arrive before the submitter wakes up.

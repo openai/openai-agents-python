@@ -3,8 +3,40 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, get_args
 
+from openai_agents.codex.items import RunItem
+from openai_agents.codex.usage import TokenUsage
+
 if TYPE_CHECKING:
     from openai_agents.codex.agent import Agent
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelRequest:
+    """One attempt to send the active agent's input, after any model input filter."""
+
+    request_id: str
+    """The SDK assigns a new ID on every retry."""
+    thread_id: str
+    turn_id: str
+    model: str
+    instructions: str | None = field(repr=False)
+    input: list[dict[str, Any]] = field(repr=False)
+    """A detached copy of the Responses input items, as in `ModelInput`."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelResponse:
+    """The model's completed reply to the attempt with the same `request_id`."""
+
+    request_id: str
+    thread_id: str
+    turn_id: str
+    response_id: str
+    """The provider's response ID."""
+    tokens: TokenUsage | None
+    """Counts for this response, if the provider reported them."""
+    output: list[RunItem] = field(repr=False)
+    """Assistant messages and tool calls from this response in model order."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -35,6 +67,24 @@ class RunHooks:
     The agent owns the handler. Use `call.thread_id` to identify a subagent.
     Separate agent runs have their own hooks. Supply hooks again on resume.
 
+    Model observers cover the main agent and handoff targets. Native children
+    and private Guardian reviews are excluded. Match replies to attempts by
+    `request_id`. A retry gets a new ID. An attempt can fail without a reply.
+    A later request can arrive before you read an earlier response. Changes
+    to the copies have no effect on the run. Use `model_input_filter` to
+    edit the input.
+
+    With `output_guardrail`, a later request can contain unchecked text from
+    an earlier reply. The SDK holds both model observations in memory until
+    it accepts and saves the answer. It drops them if the guardrail rejects
+    the answer or the turn fails before the save. An observer error after
+    the save leaves the checkpoint intact.
+
+    Overriding a model hook uses the same private HTTP listener and 16 MiB
+    request limit as a model input filter. See `openai_agents.codex.model_input`
+    for proxy and network requirements. Observations can contain sensitive
+    conversation data.
+
     ```python
     from openai_agents.codex import Agent, RunHooks
 
@@ -54,6 +104,34 @@ class RunHooks:
 
     async def on_handoff(self, context: Any, from_agent: Agent, to_agent: Agent) -> None:
         """Called when control passes to another agent, before its start hook."""
+
+    async def on_model_request(self, context: Any, agent: Agent, request: ModelRequest) -> None:
+        """Observe the filtered input before sending it, or after a guarded turn."""
+
+    async def on_model_response(self, context: Any, agent: Agent, response: ModelResponse) -> None:
+        """Observe a completed reply, or wait for the output guardrail to accept the turn.
+
+        This example counts input items and tokens without logging their content.
+        Set `OPENAI_MODEL` and run it in an async function.
+
+        ```python
+        import os
+
+        from openai_agents.codex import Agent, ModelRequest, ModelResponse, RunHooks
+
+        class Measure(RunHooks):
+            async def on_model_request(self, context, agent, request: ModelRequest):
+                context[request.request_id] = len(request.input)
+
+            async def on_model_response(self, context, agent, response: ModelResponse):
+                count = context.pop(response.request_id)
+                tokens = response.tokens.total_tokens if response.tokens else None
+                print(response.response_id, count, tokens)
+
+        agent = Agent(model=os.environ["OPENAI_MODEL"])
+        await agent.run("Name a planet.", hooks=Measure(), context={})
+        ```
+        """
 
     async def on_tool_start(self, context: Any, agent: Agent, call: ToolInvocation) -> None:
         """Observe a call just before the Python handler runs.

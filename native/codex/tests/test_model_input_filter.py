@@ -5,7 +5,14 @@ from dataclasses import replace
 import httpx2
 import pytest
 
-from openai_agents.codex import Agent, RunError, RunResult, SQLiteSessionStorage, function_tool
+from openai_agents.codex import (
+    Agent,
+    RunError,
+    RunHooks,
+    RunResult,
+    SQLiteSessionStorage,
+    function_tool,
+)
 
 
 def test_filter_is_available_on_each_run_entry_point(mock_model):
@@ -113,6 +120,15 @@ def test_filter_failure_sends_no_request_and_keeps_details_private(mock_model):
 def test_filtered_run_recovers_from_a_provider_disconnect(tmp_path, monkeypatch):
     from openai_agents.codex import testing
 
+    attempts, completed = [], []
+
+    class Watch(RunHooks):
+        async def on_model_request(self, _context, _agent, request):
+            attempts.append(request.request_id)
+
+        async def on_model_response(self, _context, _agent, response):
+            completed.append(response.request_id)
+
     # A scripted response cannot close the provider connection before sending headers.
     scripted_handler = testing._handler
 
@@ -132,9 +148,12 @@ def test_filtered_run_recovers_from_a_provider_disconnect(tmp_path, monkeypatch)
     monkeypatch.setattr(testing, "_handler", handler)
     with testing.mock_responses(tmp_path) as model:
         model.reply("Recovered.")
-        result = asyncio.run(Agent(model="test").run("Hello", model_input_filter=lambda d: d))
+        result = asyncio.run(
+            Agent(model="test").run("Hello", model_input_filter=lambda d: d, hooks=Watch())
+        )
         assert result.final_output == "Recovered."
-        assert len(model.requests) == 2
+        assert len(model.requests) == len(set(attempts)) == 2
+        assert completed == attempts[1:]
 
 
 def test_interrupted_filter_finishes_cleanup_before_session_continues(mock_model):

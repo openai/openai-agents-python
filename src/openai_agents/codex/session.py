@@ -21,7 +21,9 @@ from openai_agents.codex.errors import (
     _validate_max_turns,
 )
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
+from openai_agents.codex.hooks import ModelRequest, ModelResponse, RunHooks
 from openai_agents.codex.input_guardrail import UserInputGuardrail
+from openai_agents.codex.items import _parse_item
 from openai_agents.codex.model_input import ModelInputFilter
 from openai_agents.codex.output_guardrail import FinalOutputGuardrail
 from openai_agents.codex.provider import ModelProvider, _provider
@@ -34,10 +36,10 @@ from openai_agents.codex.store import (
     _validate_id,
 )
 from openai_agents.codex.stream import _turn_stream
+from openai_agents.codex.usage import TokenUsage
 
 if TYPE_CHECKING:
     from openai_agents.codex.agent import Agent
-    from openai_agents.codex.hooks import RunHooks
 
 
 _T = TypeVar("_T")
@@ -66,12 +68,21 @@ class _Turn:
         self.advance = asyncio.Event()
         self.reader: asyncio.Task[BaseException | None]
         self.observer: asyncio.Task[Any] | None = None
+        self.model_attempts: dict[str, tuple[Agent, str, str, str]] = {}
+        self.guarded_observations: list[tuple[Agent, ModelRequest | ModelResponse]] = []
 
     async def observe(self, callback: Coroutine[Any, Any, _T]) -> _T | None:
         if self.control.stopping:
             callback.close()
             return None
-        task = asyncio.create_task(callback)
+
+        async def invoke() -> _T | None:
+            # Register the observer before it can interrupt its own turn, even
+            # if the event loop starts tasks eagerly.
+            await asyncio.sleep(0)
+            return None if self.control.stopping else await callback
+
+        task = asyncio.create_task(invoke())
         self.observer = task
         try:
             return await task
@@ -80,6 +91,7 @@ class _Turn:
                 raise
             return None
         finally:
+            callback.close()  # The task may have been cancelled before awaiting it.
             self.observer = None
 
     async def stop(self) -> None:
@@ -137,6 +149,12 @@ class Session:
         self._output_guardrail = output_guardrail
         self._agent = agent
         self._hooks = hooks
+        self._observe_requests = (
+            hooks is not None and type(hooks).on_model_request is not RunHooks.on_model_request
+        )
+        self._observe_responses = (
+            hooks is not None and type(hooks).on_model_response is not RunHooks.on_model_response
+        )
         self._context = context
         self._provider = _provider(provider)
         if session_id is not None:
@@ -221,12 +239,18 @@ class Session:
                     elif self._storage is not None and record.state is not None:
                         raise EngineError(f"Session {self.id!r} already exists")
                     agent = self._bind()
-                    if self._input_filter is not None:
+                    if (
+                        self._input_filter is not None
+                        or self._observe_requests
+                        or self._observe_responses
+                    ):
                         from openai_agents.codex._filtered_requests import _FilteredRequests
 
                         self._engine._filter = await _FilteredRequests.open(
                             self._input_filter, self._provider
                         )
+                        if self._observe_requests or self._observe_responses:
+                            self._engine._filter.observe = self._model_request
                     callbacks, self._state = await self._engine._open_session(
                         agent,
                         self._environment,
@@ -387,6 +411,15 @@ class Session:
                 and outcome.final_output is not None
             ):
                 assert self._callbacks is not None
+                for agent, observation in turn.guarded_observations:
+                    if isinstance(observation, ModelRequest):
+                        await turn.observe(
+                            self._hooks.on_model_request(self._context, agent, observation)
+                        )
+                    else:
+                        await turn.observe(
+                            self._hooks.on_model_response(self._context, agent, observation)
+                        )
                 await turn.observe(
                     self._hooks.on_final_output(
                         self._context, self._callbacks.agent, outcome.final_output
@@ -407,7 +440,63 @@ class Session:
             await self._engine._close()
             return failure
         finally:
+            turn.guarded_observations.clear()
+            turn.model_attempts.clear()
             self._turn = None
+
+    async def _model_request(self, generation: str, request: ModelRequest) -> None:
+        turn = self._turn
+        assert turn is not None and self._callbacks is not None and self._hooks is not None
+        if turn.control.stopping:
+            raise asyncio.CancelledError
+        agent = self._callbacks.agent
+        if self._observe_responses:
+            # Only the last HTTP attempt for a generation can complete. Never
+            # retain the prompt just to identify the response.
+            turn.model_attempts[generation] = (
+                agent,
+                request.request_id,
+                request.thread_id,
+                request.turn_id,
+            )
+        if self._observe_requests:
+            request = deepcopy(request)
+            if self._output_guardrail is not None:
+                turn.guarded_observations.append((agent, request))
+                return
+            try:
+                # The relay cancels this callback if the engine closes the request.
+                await self._hooks.on_model_request(self._context, agent, request)
+            except Exception as error:
+                turn.control.failure = error
+                turn.control.interrupt()
+            if turn.control.stopping:
+                raise asyncio.CancelledError
+
+    async def _model_response(self, data: dict[str, Any]) -> None:
+        turn = self._turn
+        assert turn is not None and self._hooks is not None
+        if turn.control.stopping:
+            return
+        agent, request_id, thread_id, turn_id = turn.model_attempts.pop(data["generation"])
+        counts = data["token_usage"]
+        response = ModelResponse(
+            request_id=request_id,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            response_id=data["response_id"],
+            tokens=TokenUsage(**counts) if counts is not None else None,
+            output=[_parse_item(item) for item in data["items"]],
+        )
+        if self._output_guardrail is not None:
+            turn.guarded_observations.append((agent, response))
+        else:
+            try:
+                await turn.observe(self._hooks.on_model_response(self._context, agent, response))
+            except Exception as error:
+                turn.control.failure = error
+                turn.control.interrupt()
+                raise
 
     async def _forward(self, turn: _Turn, text: str, callbacks: _Callbacks) -> RunResult:
         async def activate(next_callbacks: _Callbacks) -> None:
@@ -437,6 +526,7 @@ class Session:
                 callbacks,
                 turn.control,
                 on_handoff=activate,
+                on_model_response=self._model_response if self._observe_responses else None,
                 max_turns=turn.max_turns,
                 check_output=check_output if self._output_guardrail is not None else None,
             )
