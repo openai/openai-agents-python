@@ -2178,6 +2178,14 @@
 
 
 
+
+
+
+
+
+
+
+
 <div class="doc doc-object doc-class">
 
 
@@ -2420,9 +2428,21 @@ messages close the transport. Discover tools again after reconnecting.</p>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">allowed_tools</span><span class="p">:</span> <span class="n"><span title="collections.abc.Collection">Collection</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">],</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">max_output_chars</span><span class="p">:</span> <span class="n"><span title="int">int</span></span><span class="p">,</span>
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">output_transform</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex.extensions.mcp._OutputTransform">_OutputTransform</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">needs_approval</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">result_format</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">&quot;envelope&quot;</span><span class="p">,</span> <span class="s2">&quot;mcp&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;envelope&quot;</span><span class="p">,</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="list">list</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="InputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.tool.InputGuardrail)" href="../../tool/#openai_agents.codex.tool.InputGuardrail">InputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="OutputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.tool.OutputGuardrail)" href="../../tool/#openai_agents.codex.tool.OutputGuardrail">OutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">needs_approval</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">result_format</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">&quot;envelope&quot;</span><span class="p">,</span> <span class="s2">&quot;mcp&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;envelope&quot;</span><span class="p">,</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="list">list</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
 
 
   
@@ -2448,6 +2468,10 @@ Use a distinct <code>server_name</code> for each server in an agent.</p>
 <li>The agent must approve each call when the server or <code>needs_approval</code> requires it.</li>
 <li>Callable approval policies require approval on every call without a Classic context.</li>
 <li>Classic guardrails, dynamic filters and other runner callbacks prevent discovery.</li>
+<li>Supply <code>input_guardrail</code> and <code>output_guardrail</code> here to check each allowed
+  call. They take the same decisions as <code>function_tool</code>. The output guardrail
+  checks encoded text after transformation, including any structured content.
+  A rejection returns feedback in place of the whole result.</li>
 <li>Custom <code>list_tools</code> and <code>call_tool</code> overrides must forward <code>_page_check</code> and
   <code>_dispatch_check</code>, respectively. Check each decoded page before retaining tools.</li>
 </ul>

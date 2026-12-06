@@ -1774,6 +1774,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.FunctionTool.input_guardrail" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        input_guardrail
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.FunctionTool.output_guardrail" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        output_guardrail
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.FunctionTool.policy_timeout" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1872,6 +1894,78 @@
     <span class="md-ellipsis">
       
         turn
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ToolGuardrailFunctionOutput
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="ToolGuardrailFunctionOutput">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput.output_info" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        output_info
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput.behavior" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        behavior
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput.allow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        allow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput.reject_content" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        reject_content
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput.raise_exception" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        raise_exception
       
     </span>
   </a>
@@ -3995,6 +4089,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.FunctionTool.input_guardrail" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        input_guardrail
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.FunctionTool.output_guardrail" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        output_guardrail
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.FunctionTool.policy_timeout" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4093,6 +4209,78 @@
     <span class="md-ellipsis">
       
         turn
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ToolGuardrailFunctionOutput
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="ToolGuardrailFunctionOutput">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput.output_info" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        output_info
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput.behavior" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        behavior
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput.allow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        allow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput.reject_content" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        reject_content
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolGuardrailFunctionOutput.raise_exception" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        raise_exception
       
     </span>
   </a>
@@ -7549,8 +7737,7 @@ Use @function_tool or asyncio.to_thread for blocking work.</p>
 
         <p>Replace decoded arguments before approval and execution.</p>
 <p>Raising stops the turn with ToolError.
-To reject one call and continue, set needs_approval=True and return False from
-the agent's approval handler.</p>
+To skip one call with feedback, use an input_guardrail.</p>
 
     </div>
 
@@ -7601,6 +7788,76 @@ the agent's approval handler.</p>
 
 
 
+<h3 id="openai_agents.codex.FunctionTool.input_guardrail" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">input_guardrail</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="InputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.tool.InputGuardrail)" href="tool/#openai_agents.codex.tool.InputGuardrail">InputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Check a copy of the transformed arguments after approval, just before dispatch.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.FunctionTool.output_guardrail" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">output_guardrail</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="OutputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.tool.OutputGuardrail)" href="tool/#openai_agents.codex.tool.OutputGuardrail">OutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Check the transformed result before the engine sees it. Effects cannot be undone.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
 <h3 id="openai_agents.codex.FunctionTool.policy_timeout" class="doc doc-heading">
             <span class="doc doc-object-name doc-attribute-name">policy_timeout</span>
 
@@ -7616,9 +7873,9 @@ the agent's approval handler.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Seconds for input transformation plus approval, and separately for output transformation.</p>
-<p>Transformations default to 30 seconds. With no transformations, None preserves
-existing behavior; a finite timeout also enables bounded approval alone.
+        <p>Seconds for input checks and approval, and separately for output checks.</p>
+<p>Transforms and guardrails default to 30 seconds. A finite timeout also bounds
+approval when the tool has no other policies.
 Callbacks must not perform protected effects: timeouts discard late results
 but cannot stop synchronous threads or cancellation-resistant application code.
 Each process allows 32 concurrent evaluations and 32 synchronous workers.
@@ -7752,9 +8009,21 @@ automatically show the definition when discovery is unavailable.</p>
   
       module-attribute
    (openai_agents.codex.tool.OutputTransform)" href="tool/#openai_agents.codex.tool.OutputTransform">OutputTransform</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">policy_timeout</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">defer_loading</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="InputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.tool.InputGuardrail)" href="tool/#openai_agents.codex.tool.InputGuardrail">InputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="OutputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.tool.OutputGuardrail)" href="tool/#openai_agents.codex.tool.OutputGuardrail">OutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">policy_timeout</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">defer_loading</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
 
 
   
@@ -7777,9 +8046,21 @@ automatically show the definition when discovery is unavailable.</p>
   
       module-attribute
    (openai_agents.codex.tool.OutputTransform)" href="tool/#openai_agents.codex.tool.OutputTransform">OutputTransform</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">policy_timeout</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">defer_loading</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.Callable">Callable</span></span><span class="p">[[</span><span class="n"><span title="openai_agents.codex.tool._Function">_Function</span></span><span class="p">],</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="InputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.tool.InputGuardrail)" href="tool/#openai_agents.codex.tool.InputGuardrail">InputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="OutputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.tool.OutputGuardrail)" href="tool/#openai_agents.codex.tool.OutputGuardrail">OutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">policy_timeout</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">defer_loading</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.Callable">Callable</span></span><span class="p">[[</span><span class="n"><span title="openai_agents.codex.tool._Function">_Function</span></span><span class="p">],</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
 
 
   
@@ -7804,9 +8085,21 @@ automatically show the definition when discovery is unavailable.</p>
   
       module-attribute
    (openai_agents.codex.tool.OutputTransform)" href="tool/#openai_agents.codex.tool.OutputTransform">OutputTransform</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">policy_timeout</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">defer_loading</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="InputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.tool.InputGuardrail)" href="tool/#openai_agents.codex.tool.InputGuardrail">InputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="OutputGuardrail
+
+
+  
+      module-attribute
+   (openai_agents.codex.tool.OutputGuardrail)" href="tool/#openai_agents.codex.tool.OutputGuardrail">OutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">policy_timeout</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">defer_loading</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
 
 
   
@@ -7822,6 +8115,25 @@ automatically show the definition when discovery is unavailable.</p>
     <div class="doc doc-contents ">
 
         <p>Turn a sync or async function into a tool using its signature and docstring.</p>
+<p>Guardrails can be synchronous or asynchronous. Return <code>allow()</code> to proceed,
+<code>reject_content(message)</code> to send feedback in place of the result, or
+<code>raise_exception()</code> to stop the turn with <code>ToolError</code>. The input check runs
+after any required approval and can still veto the call. An output rejection
+preserves the call's effects and success status. <code>PostToolUse</code> sees the
+replacement text. Each guardrail runs after its transform. The SDK ignores <code>output_info</code>.
+Supply the guardrails again when resuming.</p>
+<p>Example::</p>
+<div class="language-text highlight"><pre><span></span><code>from openai_agents.codex import ToolGuardrailFunctionOutput as Decision, function_tool
+
+def check_count(args):
+    if args[&quot;count&quot;] &gt; 10:
+        return Decision.reject_content(&quot;Request at most 10 items.&quot;)
+    return Decision.allow()
+
+@function_tool(input_guardrail=check_count)
+def reserve(count: int) -&gt; str:
+    return f&quot;Reserved {count} items.&quot;
+</code></pre></div>
 <p>Set <code>defer_loading=True</code> to leave the definition out of the initial context.
 With Code Mode, the model can look it up in <code>ALL_TOOLS</code>.</p>
 
@@ -8013,6 +8325,424 @@ With Code Mode, the model can look it up in <code>ALL_TOOLS</code>.</p>
     <div class="doc doc-contents ">
 
         <p>Exact total for these responses, when all supplied usage.</p>
+
+    </div>
+
+</div>
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="openai_agents.codex.ToolGuardrailFunctionOutput" class="doc doc-heading">
+            <span class="doc doc-object-name doc-class-name">ToolGuardrailFunctionOutput</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+</h2>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>The output of a tool guardrail function.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.ToolGuardrailFunctionOutput.output_info" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">output_info</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">output_info</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Optional data about checks performed. For example, the guardrail could include
+information about the checks it performed and granular results.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.ToolGuardrailFunctionOutput.behavior" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">behavior</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">behavior</span><span class="p">:</span> <span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n"><span title="openai_agents.classic.tool_guardrails.RejectContentBehavior">RejectContentBehavior</span></span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">|</span> <span class="n"><span title="openai_agents.classic.tool_guardrails.RaiseExceptionBehavior">RaiseExceptionBehavior</span></span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="o">|</span> <span class="n"><span title="openai_agents.classic.tool_guardrails.AllowBehavior">AllowBehavior</span></span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="p">)</span> <span class="o">=</span> <span class="n"><span title="dataclasses.field">field</span></span><span class="p">(</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n"><span title="dataclasses.field(default_factory)">default_factory</span></span><span class="o">=</span><span class="k">lambda</span><span class="p">:</span> <span class="n"><span title="openai_agents.classic.tool_guardrails.AllowBehavior">AllowBehavior</span></span><span class="p">(</span><span class="n"><span title="openai_agents.classic.tool_guardrails.AllowBehavior(type)">type</span></span><span class="o">=</span><span class="s2">&quot;allow&quot;</span><span class="p">)</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Defines how the system should respond when this guardrail result is processed.
+- allow: Allow normal tool execution to continue without interference (default)
+- reject_content: Reject the tool call/output but continue execution with a message to the model
+- raise_exception: Halt execution by raising a ToolGuardrailTripwireTriggered exception</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.ToolGuardrailFunctionOutput.allow" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">allow</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">allow</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">output_info</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="ToolGuardrailFunctionOutput
+
+
+  
+      dataclass
+   (openai_agents.classic.tool_guardrails.ToolGuardrailFunctionOutput)" href="#openai_agents.codex.ToolGuardrailFunctionOutput">ToolGuardrailFunctionOutput</a></span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Create a guardrail output that allows the tool execution to continue normally.</p>
+
+
+<p><span class="doc-section-title">Parameters:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+          <th>Default</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                <code>output_info</code>
+            </td>
+            <td>
+                  <code><span title="typing.Any">Any</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional data about checks performed.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+    <p><span class="doc-section-title">Returns:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="ToolGuardrailFunctionOutput
+
+
+  
+      dataclass
+   (openai_agents.classic.tool_guardrails.ToolGuardrailFunctionOutput)" href="#openai_agents.codex.ToolGuardrailFunctionOutput">ToolGuardrailFunctionOutput</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>ToolGuardrailFunctionOutput configured to allow normal execution.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.ToolGuardrailFunctionOutput.reject_content" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">reject_content</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">reject_content</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">message</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n">output_info</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span> <span class="o">=</span> <span class="kc">None</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="ToolGuardrailFunctionOutput
+
+
+  
+      dataclass
+   (openai_agents.classic.tool_guardrails.ToolGuardrailFunctionOutput)" href="#openai_agents.codex.ToolGuardrailFunctionOutput">ToolGuardrailFunctionOutput</a></span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Create a guardrail output that rejects the tool call/output but continues execution.</p>
+
+
+<p><span class="doc-section-title">Parameters:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+          <th>Default</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                <code>message</code>
+            </td>
+            <td>
+                  <code><span title="str">str</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Message to send to the model instead of the tool result.</p>
+              </div>
+            </td>
+            <td>
+                <em>required</em>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td>
+                <code>output_info</code>
+            </td>
+            <td>
+                  <code><span title="typing.Any">Any</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional data about checks performed.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+    <p><span class="doc-section-title">Returns:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="ToolGuardrailFunctionOutput
+
+
+  
+      dataclass
+   (openai_agents.classic.tool_guardrails.ToolGuardrailFunctionOutput)" href="#openai_agents.codex.ToolGuardrailFunctionOutput">ToolGuardrailFunctionOutput</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>ToolGuardrailFunctionOutput configured to reject the content.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.ToolGuardrailFunctionOutput.raise_exception" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">raise_exception</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">raise_exception</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">output_info</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="ToolGuardrailFunctionOutput
+
+
+  
+      dataclass
+   (openai_agents.classic.tool_guardrails.ToolGuardrailFunctionOutput)" href="#openai_agents.codex.ToolGuardrailFunctionOutput">ToolGuardrailFunctionOutput</a></span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Create a guardrail output that raises an exception to halt execution.</p>
+
+
+<p><span class="doc-section-title">Parameters:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+          <th>Default</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                <code>output_info</code>
+            </td>
+            <td>
+                  <code><span title="typing.Any">Any</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional data about checks performed.</p>
+              </div>
+            </td>
+            <td>
+                  <code>None</code>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
+
+    <p><span class="doc-section-title">Returns:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="ToolGuardrailFunctionOutput
+
+
+  
+      dataclass
+   (openai_agents.classic.tool_guardrails.ToolGuardrailFunctionOutput)" href="#openai_agents.codex.ToolGuardrailFunctionOutput">ToolGuardrailFunctionOutput</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>ToolGuardrailFunctionOutput configured to raise an exception.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
+
 
     </div>
 
