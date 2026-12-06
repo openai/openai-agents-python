@@ -17,13 +17,14 @@ from openai_agents.codex.tool import FunctionTool
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2, 3]
+    version: Literal[1, 2, 3, 4]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
     sandbox_id: str | None
     workspace_directory: str | None
     needs_skills: bool = False
+    needs_provider: bool = False
     tool_policies: dict[str, list[str]] = field(default_factory=dict)
 
     def bind(self, agent: Agent | None) -> Agent:
@@ -75,6 +76,11 @@ class SessionSettings:
         agent = settings.agent
         if agent.skills:
             raise RunError("Stored settings cannot grant skill access", code="invalid_state")
+        if settings.version == 4 and (
+            not {"needs_provider", "needs_skills", "tool_policies"}.issubset(value)
+            or not _has_skill_settings(agent)
+        ):
+            raise RunError("Incomplete skill snapshot", code="invalid_state")
         if (
             agent.hooks
             or agent.approval_handler is not None
@@ -107,6 +113,15 @@ def _policy_fields(tool: FunctionTool) -> list[str]:
     return fields
 
 
+def _has_skill_settings(agent: Agent) -> bool:
+    return (
+        agent.skills is not None
+        or bool(agent.disabled_skills)
+        or agent.bundled_skills is not None
+        or agent.include_skill_instructions is not None
+    )
+
+
 def settings_for(
     agent: Agent, environment: Environment, *, provider_required: bool = False
 ) -> dict[str, Any]:
@@ -134,9 +149,13 @@ def settings_for(
             skills=[] if needs_skills else agent.skills,
             disabled_skills=[_selector(s) for s in agent.disabled_skills],
         )
+    # Earlier readers must reject snapshots that need newer bindings. Version
+    # 4 carries the provider requirement separately so both policies survive.
+    version: Literal[1, 2, 3, 4] = 3 if provider_required else 2 if policies else 1
+    if _has_skill_settings(agent):
+        version = 4
     settings = SessionSettings(
-        # Earlier readers must reject snapshots that require newer live bindings.
-        version=3 if provider_required else 2 if policies else 1,
+        version=version,
         tool_policies=policies,
         agent=replace(agent, tools=tools, approval_handler=None, hooks=[]),
         needs_approval_handler=agent.approval_handler is not None,
@@ -144,8 +163,10 @@ def settings_for(
         sandbox_id=sandbox_id,
         workspace_directory=directory,
         needs_skills=needs_skills,
+        needs_provider=provider_required,
     )
-    return cast(dict[str, Any], _settings.dump_python(settings, mode="json"))
+    exclude = {"needs_skills", "needs_provider"} if settings.version < 4 else None
+    return cast(dict[str, Any], _settings.dump_python(settings, mode="json", exclude=exclude))
 
 
 _settings: TypeAdapter[SessionSettings] = TypeAdapter(SessionSettings)

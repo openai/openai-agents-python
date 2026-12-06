@@ -10,8 +10,10 @@ from openai_agents.codex import (
     Agent,
     InMemorySessionStorage,
     LocalEnvironment,
+    ModelProvider,
     RunError,
     Session,
+    function_tool,
     local_sandbox,
 )
 from openai_agents.codex.testing import MockModel
@@ -228,10 +230,13 @@ def test_resume_cannot_load_an_explicit_source_from_storage(
 
     async def chat() -> None:
         first = await agent.run("Start", storage=storage)
+        assert first.state["version"] == first.state["sdk_settings"]["version"] == 4
         assert str(path) not in json.dumps(first.state["sdk_settings"])
         with pytest.raises(RunError, match="skills"):
             async with Session.resume(first.session_id, storage=storage):
                 pytest.fail("Storage granted file access")
+        with pytest.raises(RunError, match="skills"):
+            await Agent(model="fixture-model").run("Resume", state=first.state)
         await agent.run("$invoice", session_id=first.session_id, storage=storage)
         assert "Body of invoice." in json.dumps(mock_model.requests[-1]["input"])
         async with storage.lock(first.session_id) as record:
@@ -240,6 +245,54 @@ def test_resume_cannot_load_an_explicit_source_from_storage(
         with pytest.raises(RunError) as error:
             async with Session.resume(first.session_id, storage=storage):
                 pytest.fail("A forged path granted file access")
+        assert error.value.code == "invalid_state"
+
+    asyncio.run(chat())
+
+
+def test_stored_denials_survive_reopening_without_an_agent(mock_model: MockModel) -> None:
+    storage = InMemorySessionStorage()
+    agent = Agent(model="fixture-model", disabled_skills=["map"])
+    mock_model.reply("Done")
+
+    async def chat() -> None:
+        async with agent.session(storage=storage) as session:
+            prepared = session.snapshot()
+            assert prepared is not None and prepared["version"] == 4
+        async with Session.resume(session.id, storage=storage) as resumed:
+            result = await resumed.run("Hello")
+            assert result.state["sdk_settings"]["agent"]["disabled_skills"] == ["map"]
+
+    asyncio.run(chat())
+
+
+def test_skill_snapshot_still_requires_the_provider_and_tool_policies(
+    mock_model: MockModel,
+) -> None:
+    def report() -> str:
+        return "Rain"
+
+    guarded = function_tool(report, policy_timeout=10)
+    agent = Agent(model="fixture-model", skills=[], tools=[guarded])
+    provider = ModelProvider(api_key="mock-skill-key", base_url=os.environ["OPENAI_BASE_URL"])
+    mock_model.reply("First")
+    mock_model.reply("Second")
+
+    async def chat() -> None:
+        first = await agent.run("Start", provider=provider)
+        saved = first.state
+        assert saved["version"] == saved["sdk_settings"]["version"] == 4
+        assert provider.api_key not in saved.to_json()
+        with pytest.raises(RunError, match="provider="):
+            await agent.run("Continue", state=saved)
+        with pytest.raises(RunError, match="policy_timeout"):
+            plain = Agent(model="fixture-model", skills=[], tools=[function_tool(report)])
+            await plain.run("Continue", state=saved, provider=provider)
+        result = await agent.run("Continue", state=saved, provider=provider)
+        assert result.output_text == "Second"
+        del saved["sdk_settings"]["needs_provider"]
+        with pytest.raises(RunError) as error:
+            await agent.run("Continue", state=saved)
         assert error.value.code == "invalid_state"
 
     asyncio.run(chat())

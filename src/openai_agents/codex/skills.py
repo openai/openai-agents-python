@@ -43,6 +43,7 @@ A skill can affect model behavior. Only select sources you trust. Disabling
 a skill stops new invocations. Earlier requests and skill text stay in
 the conversation. The executor keeps its own file permissions. When you
 reopen a saved session, supply explicit skills again with `agent.session(...)`.
+Workers that predate these options cannot resume sessions stored with them.
 """
 
 from __future__ import annotations
