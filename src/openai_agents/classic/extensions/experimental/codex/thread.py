@@ -156,7 +156,8 @@ class Thread:
                     if isinstance(parsed, ThreadStartedEvent):
                         # Capture the thread id so callers can resume later.
                         self._id = parsed.thread_id
-                    if isinstance(parsed, (TurnCompletedEvent, TurnFailedEvent, ThreadErrorEvent)):
+                    # Error events may be followed by retries, not turn completion.
+                    if isinstance(parsed, (TurnCompletedEvent, TurnFailedEvent)):
                         terminal_received = True
                     yield parsed
             if not terminal_received:
