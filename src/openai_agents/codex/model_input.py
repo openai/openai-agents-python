@@ -2,25 +2,34 @@
 
 Pass `call_model_input_filter` to `agent.run()`, `agent.stream()`, or
 `agent.session()`. The function receives `ModelInputData` directly and
-returns it or a replacement. It can be async. For example, take one update
-from an application queue when the next request is ready.
+returns it or a replacement. It can be async.
+
+This filter asks for Celsius when the last input item is a tool result
+ending in ` °F`. A direct call returns text. In Code Mode, the reading
+can be in the last item of a list. A retry gets the same note.
+
+Set `OPENAI_MODEL` to your model ID and run this in an async context.
 
 ```python
 import os
-from collections import deque
 
-from openai_agents import Agent
+from openai_agents.codex import Agent, function_tool
 from openai_agents.codex.model_input import ModelInputData
 
-updates = deque(["Use metric units for this answer."])
+@function_tool
+def read_temperature() -> str:
+    return "77 °F"
 
-def correct(data: ModelInputData) -> ModelInputData:
-    if updates:
-        data.input.append({"role": "user", "content": updates.popleft()})
+def use_celsius(data: ModelInputData) -> ModelInputData:
+    reading = data.input[-1].get("output") if data.input else None
+    if isinstance(reading, list) and reading:
+        reading = reading[-1].get("text")
+    if isinstance(reading, str) and reading.endswith(" °F"):
+        data.input.append({"role": "user", "content": "Report the temperature in Celsius."})
     return data
 
-agent = Agent(model=os.environ["OPENAI_MODEL"])
-result = await agent.run("How long is a marathon?", call_model_input_filter=correct)
+agent = Agent(model=os.environ["OPENAI_MODEL"], tools=[read_temperature])
+result = await agent.run("Read the temperature.", call_model_input_filter=use_celsius)
 ```
 
 `instructions` holds the base prompt. Set it to `None` to omit it.
