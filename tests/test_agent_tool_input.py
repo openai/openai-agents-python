@@ -38,6 +38,37 @@ async def test_resolve_agent_tool_input_falls_back_to_json() -> None:
 
 
 @pytest.mark.asyncio
+async def test_resolve_agent_tool_input_preserves_non_ascii() -> None:
+    result = await resolve_agent_tool_input(params={"city": "Москва 東京"})
+    assert result == '{"city": "Москва 東京"}'
+    assert "\\u" not in result
+
+
+@pytest.mark.asyncio
+async def test_default_builder_preserves_non_ascii() -> None:
+    from agents.agent_tool_input import default_tool_input_builder
+
+    result = default_tool_input_builder(
+        {
+            "params": {"city": "Москва 東京"},
+            "summary": None,
+            "json_schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string", "description": "Город"}},
+            },
+        }
+    )
+    assert "Москва 東京" in result
+    assert "Город" in result
+    assert "\\u" not in result
+
+
+def test_schema_summary_labels_preserve_non_ascii() -> None:
+    assert _format_enum_label(["Москва", "東京"]) == 'enum("Москва" | "東京")'
+    assert _format_literal_label({"const": "Москва"}) == 'literal("Москва")'
+
+
+@pytest.mark.asyncio
 async def test_resolve_agent_tool_input_preserves_input_with_extra_fields() -> None:
     result = await resolve_agent_tool_input(params={"input": "hello", "target": "world"})
     assert result == json.dumps({"input": "hello", "target": "world"})
@@ -125,3 +156,10 @@ def test_private_schema_helper_edge_cases() -> None:
     assert _format_enum_label([]) == "enum"
     assert "..." in _format_enum_label([1, 2, 3, 4, 5, 6])
     assert _format_literal_label({}) == "literal"
+
+
+def test_unicode_preview_limits() -> None:
+    values = ["一", "二", "三", "四", "五", "六"]
+    five = 'enum("一" | "二" | "三" | "四" | "五")'
+    assert _format_enum_label(values[:5]) == five
+    assert _format_enum_label(values) == five[:-1] + " | ...)"

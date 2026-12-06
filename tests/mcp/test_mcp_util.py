@@ -2854,6 +2854,14 @@ class StructuredContentTestServer(FakeMCPServer):
         # Scenario 9: use_structured_content=True, empty content, no structured content
         # Should return empty array
         (True, [], None, []),
+        # Scenario 10: use_structured_content=True with non-ASCII structured content
+        # Should keep non-ASCII characters instead of \uXXXX escapes
+        (
+            True,
+            [TextContent(text="ignored", type="text")],
+            {"city": "Москва 東京"},
+            '{"city": "Москва 東京"}',
+        ),
     ],
 )
 @pytest.mark.asyncio

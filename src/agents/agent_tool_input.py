@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import inspect
-import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, TypedDict, cast
@@ -9,6 +8,7 @@ from typing import Any, TypedDict, cast
 from pydantic import BaseModel
 
 from .items import TResponseInputItem
+from .util._json import json_dumps
 
 STRUCTURED_INPUT_PREAMBLE = (
     "You are being called as a tool. The following is structured input data and, when "
@@ -54,7 +54,7 @@ def default_tool_input_builder(options: StructuredToolInputBuilderOptions) -> st
     sections.append("## Structured Input Data:")
     sections.append("")
     sections.append("```")
-    sections.append(json.dumps(options.get("params"), indent=2) or "null")
+    sections.append(json_dumps(options.get("params"), indent=2) or "null")
     sections.append("```")
     sections.append("")
 
@@ -63,7 +63,7 @@ def default_tool_input_builder(options: StructuredToolInputBuilderOptions) -> st
         sections.append("## Input JSON Schema:")
         sections.append("")
         sections.append("```")
-        sections.append(json.dumps(json_schema, indent=2))
+        sections.append(json_dumps(json_schema, indent=2))
         sections.append("```")
         sections.append("")
     else:
@@ -104,7 +104,7 @@ async def resolve_agent_tool_input(
     if is_agent_tool_input(params) and _has_only_input_field(params):
         return cast(str, params["input"])
 
-    return json.dumps(params)
+    return json_dumps(params)
 
 
 def build_structured_input_schema_info(
@@ -257,12 +257,12 @@ def _read_schema_description(value: Any) -> str | None:
 def _format_enum_label(values: list[Any] | None) -> str:
     if not values:
         return "enum"
-    preview = " | ".join(json.dumps(value) for value in values[:5])
+    preview = " | ".join(json_dumps(value) for value in values[:5])
     suffix = " | ..." if len(values) > 5 else ""
     return f"enum({preview}{suffix})"
 
 
 def _format_literal_label(schema: dict[str, Any]) -> str:
     if "const" in schema:
-        return f"literal({json.dumps(schema['const'])})"
+        return f"literal({json_dumps(schema['const'])})"
     return "literal"

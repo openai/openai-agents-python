@@ -34,6 +34,7 @@ from ..tool import (
 from ..tool_context import ToolContext
 from ..tracing import FunctionSpanData, get_current_span, mcp_tools_span
 from ..util._custom_data import maybe_extract_custom_data
+from ..util._json import json_dumps
 from ..util._types import MaybeAwaitable
 from ._logging import get_mcp_server_log_message, get_mcp_server_log_name
 
@@ -812,7 +813,7 @@ class MCPUtil:
         tool_output: ToolOutput
         structured_content = result_structured_content(result)
         if server.use_structured_content and structured_content and not result_is_error(result):
-            tool_output = json.dumps(structured_content)
+            tool_output = json_dumps(structured_content)
         else:
             tool_output_list: list[ToolOutputItem] = []
             for item in result.content:

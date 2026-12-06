@@ -1,10 +1,46 @@
 import json
 from types import MappingProxyType
 
+import pytest
 from openai.types.responses.response_output_message_param import ResponseOutputMessageParam
 from openai.types.responses.response_output_text_param import ResponseOutputTextParam
 
-from agents.util._json import _to_dump_compatible
+from agents.util._json import _to_dump_compatible, json_dumps
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\x7f",
+        "".join(chr(point) for point in range(0x7F, 0xA0)),
+        "\u061c\u200e\u200f",
+        "\u2028\u2029\u202a\u202b\u202c\u202d\u202e",
+        "\u2066\u2067\u2068\u2069",
+        "\ud800\udbff\udc00\udfff",
+        "\ud83d\ude00",
+        '\x00\b\f\n\r\t\x1f"\\',
+    ],
+)
+def test_json_dumps_preserves_selected_escapes(text: str) -> None:
+    value = {text: text}
+    rendered = json_dumps(value)
+    assert rendered == json.dumps(value)
+    assert json.loads(rendered) == json.loads(json.dumps(value))
+    rendered.encode("utf-8")
+
+
+def test_json_dumps_keeps_ordinary_unicode_and_literal_escapes() -> None:
+    text = (
+        "Москва 東京 😀 می\u200cروم 👩\u200d💻"
+        "~\xa0\u061b\u061d\u200b\u2010\u2027\u202f\u2065\u206a\ud7ff\ue000"
+        r" \u202e \u007f \ud800 \n \\"
+    )
+    assert json_dumps({"text": text}) == json.dumps({"text": text}, ensure_ascii=False)
+
+
+def test_json_dumps_preserves_formatted_lines() -> None:
+    rendered = json_dumps({"text": "東京\u2028\u2029\x85\x7f"}, indent=2)
+    assert rendered.splitlines() == ["{", '  "text": "東京\\u2028\\u2029\\u0085\\u007f"', "}"]
 
 
 def test_to_dump_compatible():
