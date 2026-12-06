@@ -380,7 +380,9 @@ class AsyncSQLiteSession(SessionABC):
         except (json.JSONDecodeError, TypeError):
             return None
 
-        async def replace_suffix(start: int, output: list[TResponseInputItem]) -> bool:
+        async def replace_suffix(
+            start: int, output: list[TResponseInputItem], selected: list[int] | None
+        ) -> bool:
             expected = rows[start:]
             if not expected:
                 return False
@@ -419,17 +421,24 @@ class AsyncSQLiteSession(SessionABC):
                             )
                             if expired_end != prefix[-1][0] or len(prefix) < limit:
                                 break
-                    await conn.execute(
-                        f"DELETE FROM {self.messages_table} WHERE session_id = ? AND id >= ?",
-                        (self.session_id, expected[0][0]),
-                    )
+                    if selected is None:
+                        await conn.execute(
+                            f"DELETE FROM {self.messages_table} WHERE session_id = ? AND id >= ?",
+                            (self.session_id, expected[0][0]),
+                        )
+                    else:
+                        # Retain stored nulls and replace only the selected visible rows.
+                        await conn.executemany(
+                            f"DELETE FROM {self.messages_table} WHERE session_id = ? AND id = ?",
+                            ((self.session_id, rows[index][0]) for index in selected),
+                        )
                     await self._insert_items(conn, output)
                     await conn.commit()
                     return True
 
             return await _await_mutation(replace())
 
-        return _CompactionSnapshot(items, complete, replace_suffix)
+        return _CompactionSnapshot.from_raw_items(items, complete, replace_suffix)
 
     async def add_items(self, items: list[TResponseInputItem]) -> None:
         """Add new items to the conversation history.
