@@ -22,6 +22,7 @@ from openai_agents.codex.errors import (
 )
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook, RunHooks
+from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.output_guardrail import FinalOutputGuardrail
 from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
@@ -300,6 +301,7 @@ class Agent:
         context: Any = None,
         provider: ModelProvider | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
+        input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
@@ -309,6 +311,11 @@ class Agent:
 
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
+
+        Pass `input_guardrail` to check the original prompt once per turn.
+        Return True to accept it. Rejection raises `RunError` before any model
+        or tool call and leaves the session usable. Supply the check again on
+        resume. See `openai_agents.codex.input_guardrail` for an example.
 
         Pass `output_guardrail` to check the final answer before saving it.
         Return True to accept it. The check can be async. On rejection, the
@@ -334,6 +341,7 @@ class Agent:
             context=context,
             provider=provider,
             model_input_filter=model_input_filter,
+            input_guardrail=input_guardrail,
             output_guardrail=output_guardrail,
         )
 
@@ -355,6 +363,7 @@ class Agent:
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
+        input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
@@ -376,11 +385,13 @@ class Agent:
         - `store=` and `conversation_id=` → start a session with `storage=`. To resume,
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
 
-        See `Agent.session` for `model_input_filter` and `output_guardrail`.
+        See `Agent.session` for `input_guardrail`, `output_guardrail` and `model_input_filter`.
         """
         text = _turn_input(input, text)
         run_steps = _model_steps.get()
         if run_steps is not None:
+            if input_guardrail is not None:
+                raise RunError("Model steps cannot check user input", code="unsupported_step")
             if output_guardrail is not None:
                 raise RunError("Model steps cannot check final output", code="unsupported_step")
             if self.handoffs or hooks is not None or context is not None:
@@ -422,6 +433,7 @@ class Agent:
                 context=context,
                 provider=provider,
                 model_input_filter=model_input_filter,
+                input_guardrail=input_guardrail,
                 output_guardrail=output_guardrail,
                 store=store,
                 conversation_id=conversation_id,
@@ -447,6 +459,7 @@ class Agent:
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
+        input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
@@ -463,7 +476,7 @@ class Agent:
         - `store=` and `conversation_id=` → start a session with `storage=`. To resume,
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
 
-        See `Agent.session` for `model_input_filter` and `output_guardrail`.
+        See `Agent.session` for `input_guardrail`, `output_guardrail` and `model_input_filter`.
         """
         text = _turn_input(input, text)
         _validate_max_turns(max_turns)
@@ -484,6 +497,7 @@ class Agent:
                     context=context,
                     provider=provider,
                     model_input_filter=model_input_filter,
+                    input_guardrail=input_guardrail,
                     output_guardrail=output_guardrail,
                 ) as session,
                 aclosing(session.stream(text, max_turns=max_turns)) as events,

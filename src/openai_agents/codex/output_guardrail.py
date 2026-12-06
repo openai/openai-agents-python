@@ -48,23 +48,9 @@ a deadline, wrap `session.run()` in `asyncio.wait_for()`. After cancellation,
 reopen the stored session or pass `session.snapshot()` to a new run.
 """
 
-import asyncio
 from collections.abc import Awaitable, Callable
 from typing import TypeAlias
 
 __all__ = ["FinalOutputGuardrail"]
 
 FinalOutputGuardrail: TypeAlias = Callable[[str], bool | Awaitable[bool]]
-
-
-async def _check_final_output(check: FinalOutputGuardrail, text: str) -> bool | None:
-    from openai_agents.codex._tool_policy import _start_policy
-
-    task = _start_policy(check, text)
-    if task is None:
-        return None
-    try:
-        ok, decision = await asyncio.shield(task)
-        return decision if ok and type(decision) is bool else None
-    finally:
-        task.cancel()

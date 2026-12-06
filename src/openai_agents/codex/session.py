@@ -21,8 +21,9 @@ from openai_agents.codex.errors import (
     _validate_max_turns,
 )
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
+from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.model_input import ModelInputFilter
-from openai_agents.codex.output_guardrail import FinalOutputGuardrail, _check_final_output
+from openai_agents.codex.output_guardrail import FinalOutputGuardrail
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -40,6 +41,21 @@ if TYPE_CHECKING:
 
 
 _T = TypeVar("_T")
+
+
+async def _check_text_guardrail(
+    check: UserInputGuardrail | FinalOutputGuardrail, text: str
+) -> bool | None:
+    from openai_agents.codex._tool_policy import _start_policy
+
+    task = _start_policy(check, text)
+    if task is None:
+        return None
+    try:
+        ok, decision = await asyncio.shield(task)
+        return decision if ok and type(decision) is bool else None
+    finally:
+        task.cancel()
 
 
 class _Turn:
@@ -110,8 +126,12 @@ class Session:
         context: Any = None,
         provider: ModelProvider | None = None,
         model_input_filter: ModelInputFilter | None = None,
+        input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
     ) -> None:
+        if input_guardrail is not None and not callable(input_guardrail):
+            raise TypeError("input_guardrail must be callable")
+        self._input_guardrail = input_guardrail
         if output_guardrail is not None and not callable(output_guardrail):
             raise TypeError("output_guardrail must be callable")
         self._output_guardrail = output_guardrail
@@ -147,6 +167,7 @@ class Session:
         environment: Environment | EllipsisType = ...,
         provider: ModelProvider | None = None,
         model_input_filter: ModelInputFilter | None = None,
+        input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
     ) -> Session:
         """Resume without an executor. Use agent.session() for current tools and permissions."""
@@ -158,6 +179,7 @@ class Session:
             environment=environment,
             provider=provider,
             model_input_filter=model_input_filter,
+            input_guardrail=input_guardrail,
             output_guardrail=output_guardrail,
         )
 
@@ -211,6 +233,7 @@ class Session:
                         self._state,
                         save_settings=self._storage is not None,
                         provider=self._provider,
+                        input_guardrail=self._input_guardrail,
                         output_guarded=self._output_guardrail is not None,
                     )
                     if self._storage is not None:
@@ -269,9 +292,9 @@ class Session:
 
         Use ``asyncio.wait_for(session.run(...), timeout=...)`` for a local deadline.
         Cancellation interrupts this turn and waits for callback and snapshot cleanup
-        before propagating. With an output guardrail, reopen the saved session
-        after an interruption. Otherwise a successful interruption leaves the
-        session usable. Cleanup can exceed the deadline.
+        before propagating. If the turn started and you use an output guardrail,
+        reopen the saved session. Otherwise you can continue in the same session
+        after a successful interruption. Cleanup can exceed the deadline.
         No successor turn is started automatically.
 
         The main agent has a fresh `max_turns` budget per call, as in `Agent.run`.
@@ -319,6 +342,22 @@ class Session:
     ) -> BaseException | None:
         outcome: RunResult | RunError | None = None
         try:
+            if callbacks.input_guardrail is not None:
+                # Reserve the session while checking, but don't submit a turn or
+                # write a checkpoint. An accepted prompt still needs the lock below.
+                decision = await turn.observe(
+                    _check_text_guardrail(callbacks.input_guardrail, text)
+                )
+                if turn.control.stopping or decision is not True:
+                    if turn.control.stopping:
+                        error = RunError("Turn interrupted", code="turn_aborted")
+                    elif decision is False:
+                        error = RunError("User input rejected", code="input_rejected")
+                    else:
+                        error = RunError("Input guardrail failed", code="input_guardrail_failed")
+                    error.state = self.snapshot()
+                    turn.events.put_nowait(error)
+                    return None
             async with self._lock() as record:
                 if record.state != self._state:
                     raise RunError(
@@ -383,7 +422,7 @@ class Session:
 
         async def check_output(candidate: str) -> bool | None:
             assert self._output_guardrail is not None
-            return await turn.observe(_check_final_output(self._output_guardrail, candidate))
+            return await turn.observe(_check_text_guardrail(self._output_guardrail, candidate))
 
         await activate(callbacks)
         if self._hooks is not None and turn.control.stopping:

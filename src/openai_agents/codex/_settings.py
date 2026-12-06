@@ -17,7 +17,7 @@ from openai_agents.codex.tool import FunctionTool
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2, 3, 4, 5]
+    version: Literal[1, 2, 3, 4, 5, 6]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
@@ -27,6 +27,7 @@ class SessionSettings:
     needs_provider: bool = False
     tool_policies: dict[str, list[str]] = field(default_factory=dict)
     handoffs: list[str] = field(default_factory=list)
+    needs_output_guardrail: bool = False
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
@@ -88,6 +89,8 @@ class SessionSettings:
             "tool_policies",
         }.issubset(value):
             raise RunError("Incomplete session snapshot", code="invalid_state")
+        if settings.version == 6 and type(value.get("needs_output_guardrail")) is not bool:
+            raise RunError("Incomplete guardrail snapshot", code="invalid_state")
         if settings.version == 4 and not _has_skill_settings(agent):
             raise RunError("Incomplete skill snapshot", code="invalid_state")
         if (
@@ -134,6 +137,7 @@ def settings_for(
     environment: Environment,
     *,
     provider_required: bool = False,
+    input_guarded: bool = False,
     output_guarded: bool = False,
 ) -> dict[str, Any]:
     policies = {
@@ -169,14 +173,18 @@ def settings_for(
         )
     # Earlier readers must reject snapshots that need newer bindings. Version
     # 4 carries the provider requirement separately so both policies survive.
-    version: Literal[1, 2, 3, 4, 5] = 3 if provider_required else 2 if policies else 1
+    version: Literal[1, 2, 3, 4, 5, 6] = 3 if provider_required else 2 if policies else 1
     if _has_skill_settings(agent):
         version = 4
     if output_guarded:
         # Version 5 also requires a live final-output guardrail.
         version = 5
+    if input_guarded:
+        # Version 6 requires an input check and records whether output is also protected.
+        version = 6
     settings = SessionSettings(
         version=version,
+        needs_output_guardrail=output_guarded,
         tool_policies=policies,
         agent=replace(agent, tools=tools, approval_handler=None, hooks=[], handoffs=[]),
         handoffs=[target.name for target in agent.handoffs if target.name],
@@ -187,7 +195,9 @@ def settings_for(
         needs_skills=needs_skills,
         needs_provider=provider_required,
     )
-    exclude = {"needs_skills", "needs_provider"} if settings.version < 4 else None
+    exclude = {"needs_skills", "needs_provider"} if settings.version < 4 else set()
+    if settings.version < 6:
+        exclude.add("needs_output_guardrail")
     return cast(
         dict[str, Any], _settings.dump_python(settings, mode="json", by_alias=True, exclude=exclude)
     )

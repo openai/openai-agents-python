@@ -24,6 +24,7 @@ from openai_agents.codex.events import (
     TurnStarted,
 )
 from openai_agents.codex.hooks import Hook, HookEvent, RunHooks
+from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import (
     CommandExecutionItem,
     ContextCompactionItem,
@@ -141,6 +142,7 @@ __all__ = [
     "TurnStarted",
     "UnknownItem",
     "Usage",
+    "UserInputGuardrail",
     "WebSearchItem",
     "WebSearchTool",
     "codex_version",
