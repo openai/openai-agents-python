@@ -81,15 +81,16 @@ class Agent:
     Codex supplies separate permission and skill messages in either mode.
     """
 
-    project_instructions: ProjectInstructions | None = None
-    """Use reviewed project guidance at its original user instruction level.
+    project_instructions: str | ProjectInstructions | None = None
+    """Supply project guidance as user context, separate from the agent's base prompt.
 
-    None disables unmanaged project and personal discovery. Use
-    ``ProjectInstructions.load(root=project, trusted=True)`` and review the selected text
-    and sources before opening. The SDK rechecks the files when the session opens
-    and holds the selection fixed for that session. This option preserves managed
-    restrictions and leaves tools, skills and hooks unchanged. Restoring a saved
-    selection requires a current Agent. Earlier text stays in conversation history.
+    Pass text directly, for example ``project_instructions=path.read_text(encoding="utf-8")``.
+    The SDK treats strings literally and never opens a path in the text. By default
+    it skips personal and project files, even when the agent has workspace access.
+
+    For file discovery, pass a snapshot from the project_instructions extension.
+    The SDK rechecks those files when the session opens. Guidance stays fixed for
+    the session. Supply a current Agent to resume. Earlier text stays in history.
     """
 
     def as_tool(

@@ -21,7 +21,6 @@ from openai_agents.codex.events import (
     TextDelta,
     TurnStarted,
 )
-from openai_agents.codex.extensions.project_instructions import ProjectInstructions
 from openai_agents.codex.hooks import Hook, HookEvent
 from openai_agents.codex.items import (
     CommandExecutionItem,
@@ -86,7 +85,6 @@ __all__ = [
     "ModelProvider",
     "PlanDelta",
     "PlanItem",
-    "ProjectInstructions",
     "Reasoning",
     "ReasoningItem",
     "ReasoningSummaryDelta",

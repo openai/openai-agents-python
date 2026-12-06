@@ -641,9 +641,12 @@ def _prepare_session(
     from openai_agents.codex.extensions.project_instructions import ProjectInstructions
 
     guidance = agent.project_instructions
-    if guidance is not None and not isinstance(guidance, ProjectInstructions):
-        raise TypeError("project_instructions must be a reviewed ProjectInstructions or None")
-    selected_instructions = guidance._revalidate() if guidance is not None else ""
+    if isinstance(guidance, ProjectInstructions):
+        selected_instructions = guidance._revalidate()
+    elif guidance is None or isinstance(guidance, str):
+        selected_instructions = guidance or ""
+    else:
+        raise TypeError("project_instructions must be text, a ProjectInstructions snapshot or None")
     append = agent.instructions_mode == "codex"
     params: dict[str, Any] = {
         "approval_policy": policy,

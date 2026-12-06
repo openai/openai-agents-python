@@ -123,10 +123,25 @@ Call `await lookup_in_sandbox(sandbox, model, entitled)`. The server starts in t
 
 ## Load explicit project guidance
 
-Opening a workspace gives the agent access to built-in tools. It does not load personal or project guidance. To select guidance, first verify that your application trusts the directory and its files. Pass an absolute path as `project` and inspect the selected sources and text before you run the agent.
+Opening a workspace no longer loads personal or project files automatically. If your application already knows which file it trusts, pass its text directly.
 
 ```python
-from openai_agents.codex import Agent, ProjectInstructions
+from pathlib import Path
+
+from openai_agents.codex import Agent
+
+agent = Agent(
+    model=model,
+    project_instructions=Path("AGENTS.md").read_text(encoding="utf-8"),
+)
+```
+
+The SDK sends the text as user context. It treats paths and import lines in the text literally. `Agent.instructions` controls the base prompt separately. It replaces the default Codex prompt unless you set `instructions_mode="codex"` to append your text.
+
+For nested projects, use the extension to discover and inspect the files. First verify that your application trusts the directory and its files. Pass an absolute path as `project`.
+
+```python
+from openai_agents.codex.extensions.project_instructions import ProjectInstructions
 
 selection = ProjectInstructions.load(root=project, trusted=True)
 for source in selection.sources:
@@ -134,9 +149,9 @@ for source in selection.sources:
 print(selection.instructions)
 ```
 
-After review, use `Agent(model=model, project_instructions=selection)`. The SDK checks the selection again when the session opens. It sends approved guidance as user instructions. Use `await agent.run(prompt, environment=None)` to keep shell and file tools disabled. Supply a current Agent when resuming a session with a saved selection.
+After review, use `Agent(model=model, project_instructions=selection)`. The SDK checks the selected files again when the session opens. The older `load_project_instructions` helper is deprecated.
 
-`Agent.instructions` controls the base prompt separately. It replaces the default Codex prompt unless you set `instructions_mode="codex"` to append your text. The older `load_project_instructions` helper is deprecated.
+Both forms work with `await agent.run(prompt, environment=None)` to keep shell and file tools disabled. Supply a current Agent when resuming a session that used project guidance.
 
 ## Handle structured gateway status
 

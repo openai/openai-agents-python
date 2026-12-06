@@ -5,8 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from openai_agents.codex import Agent, LocalEnvironment, ProjectInstructions, RunError
+from openai_agents.codex import Agent, LocalEnvironment, RunError
 from openai_agents.codex.extensions.project_instructions import (
+    ProjectInstructions,
     load_project_instructions,
 )
 
@@ -293,10 +294,37 @@ def test_first_writable_request_disables_guidance_then_loads_only_trusted_chain(
     assert str(first).count("APPLICATION_BASE") == str(second).count("APPLICATION_BASE") == 1
 
 
-def test_project_instructions_load_and_legacy_loader_keep_distinct_selection_rules(tmp_path):
-    from openai_agents.codex.extensions import project_instructions
+@pytest.mark.parametrize("mode", ["custom", "codex"])
+def test_app_supplied_text_is_user_guidance_and_does_not_read_files(mock_model, workspace, mode):
+    source = workspace / "AGENTS.md"
+    source.write_text("APPLICATION_SELECTED\n@details.md", encoding="utf-8")
+    (workspace / "details.md").write_text("IMPLICIT_IMPORT")
+    agent = Agent(
+        model="test-model",
+        instructions="APP_PROMPT",
+        instructions_mode=mode,
+        project_instructions=source.read_text(encoding="utf-8"),
+    )
+    source.write_text("IMPLICIT_DISCOVERY")
+    mock_model.reply("Done")
+    asyncio.run(agent.run("Check", environment=LocalEnvironment(workspace_directory=workspace)))
+    (request,) = mock_model.requests
+    assert str(request).count("APP_PROMPT") == 1
+    assert str(request).count("APPLICATION_SELECTED") == 1
+    assert "IMPLICIT_" not in str(request)
+    (message,) = [item for item in request["input"] if "APPLICATION_SELECTED" in str(item)]
+    assert message["role"] == "user"
+    assert "@details.md" in str(message)
 
-    assert ProjectInstructions is project_instructions.ProjectInstructions
+
+def test_path_objects_are_not_implicit_permission_to_read_project_files(mock_model, tmp_path):
+    agent = Agent(model="test-model", project_instructions=tmp_path / "missing")
+    with pytest.raises(TypeError, match="project_instructions"):
+        asyncio.run(agent.run("Check", environment=None))
+    assert not mock_model.requests
+
+
+def test_project_instructions_load_and_legacy_loader_keep_distinct_selection_rules(tmp_path):
     (tmp_path / "AGENTS.override.md").write_text("override")
     (tmp_path / "AGENTS.md").write_text("ordinary")
     with pytest.raises(TypeError, match="trusted"):
@@ -512,8 +540,9 @@ def test_selected_guidance_without_workspace_grants_no_executor(mock_model, tmp_
     assert "apply_patch" not in str(first["tools"])
 
 
+@pytest.mark.parametrize("use_text", [False, True])
 def test_prepared_selection_rejects_legacy_readers_and_rebinds_before_inference(
-    mock_model, tmp_path
+    mock_model, tmp_path, use_text
 ):
     from typing import Literal
 
@@ -523,7 +552,9 @@ def test_prepared_selection_rejects_legacy_readers_and_rebinds_before_inference(
 
     source = tmp_path / "selected"
     source.write_text("PREPARED_SELECTION")
-    selected = ProjectInstructions.load(trusted=True, files=(source,))
+    selected = (
+        source.read_text() if use_text else ProjectInstructions.load(trusted=True, files=(source,))
+    )
     agent = Agent(model="test-model", project_instructions=selected)
     storage = InMemorySessionStorage()
     mock_model.reply("Selected")
