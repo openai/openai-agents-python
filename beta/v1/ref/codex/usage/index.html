@@ -1122,6 +1122,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.usage.Usage.turn_with_subagents" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        turn_with_subagents
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2151,6 +2162,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.usage.Usage.turn_with_subagents" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        turn_with_subagents
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2253,6 +2275,18 @@
 
 
 <div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -2611,7 +2645,7 @@
 
     <div class="doc doc-contents ">
 
-        <p>One entry per completed model response in this turn, in arrival order.</p>
+        <p>Completed responses from the parent thread in this turn, in arrival order.</p>
 
     </div>
 
@@ -2639,7 +2673,7 @@
 
     <div class="doc doc-contents ">
 
-        <p>All reported tokens in the conversation through the completed turn.</p>
+        <p>All reported tokens in the parent thread through the completed turn.</p>
 
     </div>
 
@@ -2692,7 +2726,37 @@
 
     <div class="doc doc-contents ">
 
-        <p>Exact total for these responses, when all supplied usage.</p>
+        <p>Tokens for the parent's completed responses in this turn, when known.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.usage.Usage.turn_with_subagents" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">turn_with_subagents</span><span class="p">:</span> <span class="n">TokenUsage</span> <span class="o">|</span> <span class="kc">None</span></code>
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+</h3>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Tokens for responses completed by the parent and its native subagents this turn.</p>
+<p>Earlier turns, private Guardian reviews and agents called as tools are excluded.
+On a RunError, only responses observed before the failure count.
+Returns None if no response completed or any response omitted usage.</p>
 
     </div>
 
