@@ -86,6 +86,8 @@ struct OpenParams {
 struct ModelProvider {
     base_url: String,
     api_key: String,
+    #[serde(default)]
+    input_filter: bool,
 }
 
 #[derive(Deserialize)]
@@ -422,6 +424,15 @@ async fn open_inner(
         );
         // The built-in provider reads organization and project headers from the process.
         config.model_provider.env_http_headers = None;
+        if provider.input_filter {
+            ensure!(
+                !config.http_client_factory().network_policy().is_managed()
+                    && !config.respect_system_proxy,
+                "model input filters cannot forward requests under managed network routing"
+            );
+            // A WebSocket continuation could reuse an earlier filtered prompt.
+            config.model_provider.supports_websockets = false;
+        }
         config.model_providers.insert(
             config.model_provider_id.clone(),
             config.model_provider.clone(),

@@ -52,6 +52,7 @@ from openai_agents.codex.tool import (
 from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
 
 if TYPE_CHECKING:
+    from openai_agents.codex._filtered_requests import _FilteredRequests
     from openai_agents.codex.agent import Agent
 
 
@@ -319,6 +320,7 @@ class Engine:
     def __init__(self) -> None:
         self.codex_version: str | None = None
         self._native: _NativeEngine | None = None
+        self._filter: _FilteredRequests | None = None
         self._request_id = 0
         self._busy = False
 
@@ -344,6 +346,10 @@ class Engine:
                 await native.close()
             except RuntimeError as exc:
                 raise EngineError(f"Codex shutdown failed: {exc}") from exc
+            finally:
+                if self._filter is not None:
+                    await self._filter.close()
+                    self._filter = None
 
     async def run(
         self,
@@ -456,6 +462,8 @@ class Engine:
                     # Keep the reusable tool and its policies independent of any one session.
                     bound = tool.handler.bind(provider)
                     functions[name] = replace(tool, handler=bound._handler_for_call(None))
+        if self._filter is not None:
+            params["provider"] = self._filter.connection
         self._settings = None
         if state is not None:
             if "_step_context" in state:
@@ -513,7 +521,10 @@ class Engine:
     async def _request(self, method: str, params: dict[str, Any]) -> Any:
         try:
             native = self._start_request(method, params)
-            return self._result(await _receive(native))
+            result = self._result(await _receive(native))
+            if self._filter is not None and method == "open":
+                self._filter.thread_id = result["thread_id"]
+            return result
         except RunError:
             raise
         except BaseException:
@@ -636,6 +647,8 @@ class Engine:
         finally:
             if control is not None:
                 await control.finish()
+                if control.stopping and self._filter is not None:
+                    await self._filter.interrupt()
             if not finished:
                 await self._close()
         yield result

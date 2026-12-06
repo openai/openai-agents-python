@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from typing_extensions import deprecated as _deprecated
 
+from openai_agents.codex import model_input
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import (
@@ -171,6 +172,7 @@ class Agent:
         hooks: RunHooks | None = None,
         context: Any = None,
         provider: ModelProvider | None = None,
+        model_input_filter: model_input.ModelInputFilter | None = None,
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
 
@@ -179,6 +181,13 @@ class Agent:
 
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
+
+        Use `model_input_filter` to replace the main agent's model input
+        for each request. It receives and returns `ModelInput` and may
+        be async. Its edits stay out of conversation history. Supply the
+        filter again when reopening. Filtered requests have a 16 MiB limit,
+        including history and images. See `openai_agents.codex.model_input`
+        for an example and the loopback HTTP requirements.
         """
         return Session(
             self,
@@ -191,6 +200,7 @@ class Agent:
             hooks=hooks,
             context=context,
             provider=provider,
+            model_input_filter=model_input_filter,
         )
 
     async def run(
@@ -210,6 +220,7 @@ class Agent:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
+        model_input_filter: model_input.ModelInputFilter | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
@@ -229,6 +240,8 @@ class Agent:
         - `sandbox=box` → use `environment=box`.
         - `store=` and `conversation_id=` → start a session with `storage=`. To resume,
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
+
+        See `Agent.session` for `model_input_filter`.
         """
         text = _turn_input(input, text)
         run_steps = _model_steps.get()
@@ -239,6 +252,7 @@ class Agent:
                     code="unsupported_step",
                 )
             options = (
+                model_input_filter,
                 workspace,
                 sandbox,
                 state,
@@ -270,6 +284,7 @@ class Agent:
                 hooks=hooks,
                 context=context,
                 provider=provider,
+                model_input_filter=model_input_filter,
                 store=store,
                 conversation_id=conversation_id,
             )
@@ -293,6 +308,7 @@ class Agent:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
+        model_input_filter: model_input.ModelInputFilter | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
@@ -305,6 +321,8 @@ class Agent:
         - `sandbox=box` → use `environment=box`.
         - `store=` and `conversation_id=` → start a session with `storage=`. To resume,
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
+
+        See `Agent.session` for `model_input_filter`.
         """
         text = _turn_input(input, text)
         _validate_max_turns(max_turns)
@@ -324,6 +342,7 @@ class Agent:
                     hooks=hooks,
                     context=context,
                     provider=provider,
+                    model_input_filter=model_input_filter,
                 ) as session,
                 aclosing(session.stream(text, max_turns=max_turns)) as events,
             ):

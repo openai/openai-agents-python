@@ -21,6 +21,7 @@ from openai_agents.codex.errors import (
     _validate_max_turns,
 )
 from openai_agents.codex.events import RunEvent, _drain, _turn_input
+from openai_agents.codex.model_input import ModelInputFilter
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
@@ -102,6 +103,7 @@ class Session:
         hooks: RunHooks | None = None,
         context: Any = None,
         provider: ModelProvider | None = None,
+        model_input_filter: ModelInputFilter | None = None,
     ) -> None:
         self._agent = agent
         self._hooks = hooks
@@ -119,6 +121,7 @@ class Session:
         self._environment = _resolve_environment(environment, workspace, sandbox)
         self._state = ConversationState(deepcopy(state)) if state is not None else None
         self._engine = Engine()
+        self._input_filter = model_input_filter
         self._callbacks: _Callbacks | None = None
         self._lifecycle = asyncio.Lock()
         self._entered = False
@@ -133,11 +136,17 @@ class Session:
         storage: SessionStorage,
         environment: Environment | EllipsisType = ...,
         provider: ModelProvider | None = None,
+        model_input_filter: ModelInputFilter | None = None,
     ) -> Session:
         """Resume without an executor. Use agent.session() for current tools and permissions."""
         _validate_id(session_id)
         return cls(
-            None, storage=storage, session_id=session_id, environment=environment, provider=provider
+            None,
+            storage=storage,
+            session_id=session_id,
+            environment=environment,
+            provider=provider,
+            model_input_filter=model_input_filter,
         )
 
     def _bind(self) -> Agent:
@@ -178,6 +187,12 @@ class Session:
                     elif self._storage is not None and record.state is not None:
                         raise EngineError(f"Session {self.id!r} already exists")
                     agent = self._bind()
+                    if self._input_filter is not None:
+                        from openai_agents.codex._filtered_requests import _FilteredRequests
+
+                        self._engine._filter = await _FilteredRequests.open(
+                            self._input_filter, self._provider
+                        )
                     callbacks, self._state = await self._engine._open_session(
                         agent,
                         self._environment,
@@ -373,6 +388,11 @@ class Session:
     async def interrupt(self) -> None:
         """Stop the active turn and wait until its snapshot is ready. Idle calls do nothing."""
         if self._turn is not None:
+            if self._engine._filter is not None and self._engine._filter.interrupt_from_filter():
+                # The turn waits for this callback to finish during cleanup.
+                self._turn.advance.set()
+                self._turn.control.interrupt()
+                return
             await self._turn.stop()
 
     @_deprecated("Use await session.interrupt().", category=None)
