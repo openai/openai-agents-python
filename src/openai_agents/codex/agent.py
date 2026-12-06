@@ -125,6 +125,19 @@ class Agent:
     tools: list[Tool] = field(default_factory=list)
     """Tools to make available alongside the harness's default tools."""
 
+    max_function_tool_concurrency: int | Literal["auto"] | None = "auto"
+    """Limit simultaneous Python tool calls in each agent thread.
+
+    For example, `max_function_tool_concurrency=2` lets two of five lookups
+    in a Code Mode script run at once. Set `1` to run one at a time or
+    `None` to remove the SDK limit. The default keeps live threads serial
+    and lets experimental model steps run a batch concurrently.
+
+    A slot covers input checks, approval, execution and output checks.
+    Each subagent has its own slots. This setting does not change how many
+    tools the model can request.
+    """
+
     reasoning: Reasoning | None = None
     """Overrides for the model's reasoning settings."""
 
@@ -237,6 +250,16 @@ class Agent:
         tool = bind(None)
         tool.handler = _AgentToolHandler(tool._handler_for_call(None), bind)
         return tool
+
+    def _function_limit(self, default: int | None) -> int | None:
+        limit = self.max_function_tool_concurrency
+        if limit == "auto":
+            return default
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError(
+                "max_function_tool_concurrency must be 'auto', None or a positive integer"
+            )
+        return limit
 
     def session(
         self,

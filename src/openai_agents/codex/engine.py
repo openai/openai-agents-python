@@ -5,7 +5,7 @@ import inspect
 import json
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from importlib import import_module
@@ -103,7 +103,7 @@ class _TurnControl:
         self.failure: BaseException | None = None
         self._pending: dict[str, asyncio.Task[None]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
-        self._tool_locks: dict[str, asyncio.Lock] = {}
+        self._tool_slots: dict[str, asyncio.Semaphore] = {}
 
     def bind(self, engine: _NativeEngine, request_id: int) -> None:
         self._engine = engine
@@ -135,14 +135,21 @@ class _TurnControl:
             self.cancel(key)
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tool_slots.clear()
         # A failed turn can close the native session before Python finishes forwarding its error.
         self._engine = None
 
-    def dispatch(self, callbacks: _Callbacks, reply: dict[str, Any]) -> None:
+    def dispatch(self, callbacks: _Callbacks, reply: dict[str, Any], limit: int | None) -> None:
         if self.stopping:
             return
         key = reply["id"]
         request = ApprovalRequest(**reply["params"])
+        if (
+            limit is not None
+            and request.kind == "function_tool"
+            and request.thread_id not in self._tool_slots
+        ):
+            self._tool_slots[request.thread_id] = asyncio.Semaphore(limit)
         task = asyncio.create_task(self._respond(key, callbacks, request))
         self._pending[key] = task
         self._tasks.add(task)
@@ -155,8 +162,8 @@ class _TurnControl:
         output: bool | dict[str, Any]
         try:
             if request.kind == "function_tool":
-                # Keep function invocations ordered within each Codex thread.
-                async with self._tool_locks.setdefault(request.thread_id, asyncio.Lock()):
+                # Waiting for a slot must not block reading cancellations or other threads.
+                async with self._tool_slots.get(request.thread_id) or nullcontext():
                     output = await self._invoke(key, callbacks, request)
             else:
                 output = await _approve(callbacks.approve, request)
@@ -451,6 +458,7 @@ class Engine:
         # Keep omission distinct from explicit None until resume checks have run.
         if environment is ...:
             environment = None
+        self._function_limit = agent._function_limit(default=1)
         params, functions = _prepare_session(agent, environment, state)
         targets = _add_handoffs(agent, params)
         if provider is not None:
@@ -576,7 +584,7 @@ class Engine:
                     raise EngineError("Engine closed during the turn")
                 reply = await _receive(native)
                 if reply.get("method") == "callback/request":
-                    control.dispatch(callbacks, reply)
+                    control.dispatch(callbacks, reply, self._function_limit)
                     continue
                 if reply.get("method") == "callback/cancel":
                     control.cancel(reply["params"]["id"])

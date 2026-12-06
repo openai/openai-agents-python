@@ -46,6 +46,7 @@ import json
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -77,7 +78,8 @@ def use_model_steps(
     methods bypass this scope. Child tasks inherit it. Await them before exiting.
 
     Use fresh text turns without an executor, policies or subagents. Calls in one model response
-    run concurrently. Their results return in model order before the next step.
+    run concurrently by default. Set `Agent.max_function_tool_concurrency` to a
+    positive integer to limit them. Results return in model order before the next step.
     Use a manual async Codex FunctionTool or a plain Classic function tool.
     If a strict Classic call omits a required top-level argument, the model
     gets one chance per turn to correct the batch before any callback runs.
@@ -573,14 +575,22 @@ def _params(settings: _Payload) -> _Payload:
     return params
 
 
-async def _invoke_batch(calls: list[_Payload], invokers: dict[str, _Invoke]) -> list[_Payload]:
+@dataclass(frozen=True)
+class _Invokers:
+    """Keep local scheduling choices and functions out of the worker payload."""
+
+    functions: dict[str, _Invoke]
+    limit: int | None
+
+
+async def _invoke_batch(calls: list[_Payload], invokers: _Invokers) -> list[_Payload]:
     # Check the whole batch before starting any workflow callbacks.
-    if not calls or any(call["name"] not in invokers for call in calls):
+    if not calls or any(call["name"] not in invokers.functions for call in calls):
         raise RunError("Unexpected workflow tool", code="invalid_step")
 
     async def invoke(call: _Payload) -> _Payload:
         try:
-            output = await invokers[call["name"]](call["call_id"], call["arguments"])
+            output = await invokers.functions[call["name"]](call["call_id"], call["arguments"])
         except (TypeError, ValueError) as exc:
             raise RunError("Invalid workflow tool invocation", code="invalid_step") from exc
         if not isinstance(output, str):
@@ -589,7 +599,23 @@ async def _invoke_batch(calls: list[_Payload], invokers: dict[str, _Invoke]) -> 
 
     if len(calls) == 1:
         return [await invoke(calls[0])]
-    tasks = [asyncio.create_task(invoke(call)) for call in calls]
+    slots = asyncio.Semaphore(invokers.limit) if invokers.limit is not None else None
+    failed = False
+
+    async def dispatch(call: _Payload) -> _Payload:
+        nonlocal failed
+        if slots is None:
+            return await invoke(call)
+        async with slots:
+            if failed:
+                raise asyncio.CancelledError
+            try:
+                return await invoke(call)
+            except (Exception, asyncio.CancelledError):
+                failed = True
+                raise
+
+    tasks = [asyncio.create_task(dispatch(call)) for call in calls]
     try:
         # gather preserves model order even when activities finish in reverse.
         return list(await asyncio.gather(*tasks))
@@ -602,7 +628,8 @@ async def _invoke_batch(calls: list[_Payload], invokers: dict[str, _Invoke]) -> 
 
 async def _run(execute: _Execute, agent: Agent, prompt: str, max_turns: int | None) -> RunResult:
     try:
-        settings, invokers = _settings(agent)
+        settings, functions = _settings(agent)
+        invokers = _Invokers(functions, agent._function_limit(default=None))
         _params(settings)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Expected a nonempty text prompt")
