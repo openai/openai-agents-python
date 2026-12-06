@@ -2,6 +2,7 @@ import inspect
 import math
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, TypeAlias, cast, get_type_hints, overload
 
@@ -24,6 +25,8 @@ class _InvalidToolArguments(Exception):
 class _FunctionHandler:
     handler: Callable[[dict[str, Any]], Awaitable[str]]
     invoke: Callable[[dict[str, Any], Callable[[], None] | None, bool], Awaitable[str]]
+    validate: Callable[[dict[str, Any]], dict[str, Any]]
+    invoke_prepared: Callable[[dict[str, Any], Callable[[], None] | None], Awaitable[str]]
 
 
 @dataclass(kw_only=True)
@@ -89,7 +92,11 @@ class FunctionTool:
             raise ValueError("policy_timeout must be finite and greater than zero")
 
     def _handler_for_call(
-        self, check: Callable[[], None] | None, *, recover_argument_errors: bool = False
+        self,
+        check: Callable[[], None] | None,
+        *,
+        recover_argument_errors: bool = False,
+        prepared: bool = False,
     ) -> Callable[[dict[str, Any]], str | Awaitable[str]]:
         """Bind this call's check without deciding where to schedule the handler."""
         handler = self.handler
@@ -98,6 +105,8 @@ class FunctionTool:
         if binding is not None:
 
             async def decorated(arguments: dict[str, Any]) -> str:
+                if prepared:
+                    return await binding.invoke_prepared(arguments, check)
                 return await binding.invoke(arguments, check, recover_argument_errors)
 
             return decorated
@@ -116,6 +125,12 @@ class FunctionTool:
         if isinstance(binding, _FunctionHandler) and binding.handler is self.handler:
             return binding
         return None
+
+    def _prepare_review(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        binding = self._decorated_handler()
+        if binding is None:
+            raise ValueError("Durable calls require a decorated function")
+        return deepcopy(binding.validate(arguments))
 
 
 def _with_numeric_tuple_items(schema: dict[str, Any]) -> dict[str, Any]:
@@ -240,6 +255,11 @@ def function_tool(
                 if not recover_argument_errors:
                     raise
                 raise _InvalidToolArguments from None
+            return await invoke_prepared(validated, check)
+
+        async def invoke_prepared(
+            validated: dict[str, Any], check: Callable[[], None] | None
+        ) -> str:
             bound = inspect.BoundArguments(signature, OrderedDict(validated))
             # Expand **kwargs separately so Python catches duplicate keywords.
             extra = bound.arguments.pop(kwargs_name) if kwargs_name else {}
@@ -262,7 +282,9 @@ def function_tool(
         async def handler(arguments: dict[str, Any]) -> str:
             return await invoke_with_check(arguments, None, False)
 
-        handler.__dict__["_invoke_with_check"] = _FunctionHandler(handler, invoke_with_check)
+        handler.__dict__["_invoke_with_check"] = _FunctionHandler(
+            handler, invoke_with_check, adapter.validate_python, invoke_prepared
+        )
 
         return FunctionTool(
             name=name,

@@ -41,28 +41,34 @@ workflows with recorded histories.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 from openai_agents.codex.agent import Agent, Reasoning, _model_steps
+from openai_agents.codex.approvals import ApprovalHandler, ApprovalRequest
 from openai_agents.codex.engine import Engine, _prepare_session, _receive, _turn_result
 from openai_agents.codex.errors import RunError
 from openai_agents.codex.events import ItemCompleted, ResponseCompleted, _parse_event
+from openai_agents.codex.provider import ModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.tool import FunctionTool
 from openai_agents.codex.usage import TokenUsage, Usage
 
 from ._step_context import defer_context
+from ._tool_context import ToolContext, _tool_context
 
 __all__ = ["run_model_step", "use_model_steps"]
 
 _Payload = dict[str, Any]
 _Execute = Callable[[_Payload], Awaitable[_Payload]]
+_DECLINED = object()
+_approval_tasks: set[asyncio.Task[tuple[bool, Any]]] = set()
 
 
 @contextmanager
@@ -102,13 +108,16 @@ def use_model_steps(
             _model_steps.reset(token)
 
 
-async def run_model_step(request: dict[str, Any]) -> dict[str, Any]:
+async def run_model_step(
+    request: dict[str, Any], *, provider: ModelProvider | None = None
+) -> dict[str, Any]:
     """Execute one model step in a worker. Return an opaque JSON result.
 
     Only pass requests produced by use_model_steps. Each request opens a fresh
     engine and either starts the turn or loads the model input and latest results.
     Only the calling workflow assembles cumulative usage and resumable state.
     No tool callback executes in this operation. Retries may repeat inference.
+    Bind provider on the worker; credentials never belong in the recorded request.
     A RunError with code "unsupported_step" indicates an unsupported response.
     Do not retry that failure or a ValueError from an invalid request.
     """
@@ -128,6 +137,8 @@ async def run_model_step(request: dict[str, Any]) -> dict[str, Any]:
         data = {"agent": params, "input": step, "history": history, "strict_tools": list(required)}
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("Invalid model step request") from exc
+    if provider is not None:
+        params["provider"] = {"base_url": provider.base_url, "api_key": provider.api_key}
     events: list[_Payload] = []
     async with Engine() as engine:
         native = engine._start_request("model_step", data)
@@ -434,10 +445,62 @@ def _assemble(
     return ConversationState({**state, "items": rows}), counts
 
 
-_Invoke = Callable[[str, _Payload], Awaitable[Any]]
+_Invoke = Callable[[ToolContext, _Payload], Awaitable[Any]]
+_Handler = Callable[[_Payload], Awaitable[Any]]
+_Dispatch = Callable[[ToolContext, _Payload, ApprovalHandler | None, _Handler], Awaitable[Any]]
 
 
-def _tool(tool: object) -> tuple[_Payload, _Invoke]:
+async def _review_step(handler: ApprovalHandler, request: ApprovalRequest) -> bool:
+    async def evaluate() -> tuple[bool, Any]:
+        try:
+            decision = await cast(Awaitable[bool], handler(request))
+            return (True, decision) if type(decision) is bool else (False, None)
+        except (Exception, asyncio.CancelledError):
+            return False, None
+
+    task = asyncio.create_task(evaluate())
+    _approval_tasks.add(task)
+    task.add_done_callback(_approval_tasks.discard)
+    try:
+        ok, decision = await asyncio.shield(task)
+    finally:
+        task.cancel()
+    if not ok or type(decision) is not bool:
+        raise RunError("Workflow approval failed", code="approval_error")
+    return decision
+
+
+def _approval_request(call: ToolContext, arguments: _Payload) -> ApprovalRequest:
+    return ApprovalRequest(
+        kind="function_tool",
+        thread_id=call.thread_id,
+        turn_id=call.turn_id,
+        call_id=call.call_id,
+        details={"tool": call.tool_name, "arguments": deepcopy(arguments)},
+    )
+
+
+async def _dispatch(
+    call: ToolContext, arguments: _Payload, reviewer: ApprovalHandler | None, handler: _Handler
+) -> Any:
+    token = _tool_context.set(call)
+    try:
+        if reviewer is not None and not await _review_step(
+            reviewer, _approval_request(call, arguments)
+        ):
+            return _DECLINED
+        return await handler(arguments)
+    finally:
+        _tool_context.reset(token)
+
+
+def _tool(
+    tool: object,
+    *,
+    approval_scope: str | None = None,
+    approval_handler: ApprovalHandler | None = None,
+    dispatch: _Dispatch = _dispatch,
+) -> tuple[_Payload, _Invoke]:
     if type(tool) is FunctionTool:
         if tool.defer_loading:
             raise ValueError("Model steps do not support defer_loading")
@@ -446,21 +509,63 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
         if (
             not inspect.iscoroutinefunction(handler)
             or getattr(handler, "_invoke_with_check", None) is not None
-            or tool.needs_approval
+            or (tool.needs_approval and approval_scope is None)
+            or type(tool.needs_approval) is not bool
             or tool.input_transform is not None
             or tool.output_transform is not None
             or tool.policy_timeout is not None
         ):
             raise ValueError("Expected a manual async function tool without policies")
 
-        async def invoke_native(_call_id: str, arguments: _Payload) -> Any:
-            return await handler(arguments)
+        name = tool.name
+        schema = deepcopy(tool.parameters) if approval_scope is not None else tool.parameters
+        needs_approval = tool.needs_approval
+        if needs_approval and approval_handler is None:
+            raise ValueError("Approval steps require an async approval_handler")
+
+        async def invoke_checked(arguments: _Payload) -> Any:
+            try:
+                return await handler(arguments)
+            except Exception:
+                pass
+            raise RunError("Workflow tool callback failed", code="tool_error")
+
+        async def invoke_native(call: ToolContext, arguments: _Payload) -> Any:
+            if approval_scope is None:
+                return await handler(arguments)
+            arguments = deepcopy(arguments)
+            fingerprint = json.dumps(
+                [
+                    approval_scope,
+                    call.thread_id,
+                    call.turn_id,
+                    call.call_id,
+                    name,
+                    schema,
+                    arguments,
+                ],
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            context = ToolContext(
+                thread_id=call.thread_id,
+                turn_id=call.turn_id,
+                call_id=call.call_id,
+                tool_name=name,
+                action_id=hashlib.sha256(fingerprint.encode()).hexdigest(),
+            )
+            del fingerprint
+            return await dispatch(
+                context, arguments, approval_handler if needs_approval else None, invoke_checked
+            )
 
         return {
-            "name": tool.name,
+            "name": name,
             "description": tool.description,
             "type": "function",
-            "inputSchema": tool.parameters,
+            "inputSchema": deepcopy(schema) if approval_scope is not None else schema,
         }, invoke_native
 
     # Existing integrations use Classic function tools to schedule their own activities.
@@ -470,7 +575,7 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
         get_function_tool_origin,
         get_function_tool_responses_only_features,
     )
-    from openai_agents.classic.tool_context import ToolContext
+    from openai_agents.classic.tool_context import ToolContext as ClassicToolContext
 
     if type(tool) is not ClassicTool:
         raise ValueError("Expected a plain function tool")
@@ -488,10 +593,10 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
         raise ValueError("Unsupported Classic tool policy or extension")
     callback, name = tool.on_invoke_tool, tool.name
 
-    async def invoke_classic(call_id: str, arguments: _Payload) -> Any:
+    async def invoke_classic(call: ToolContext, arguments: _Payload) -> Any:
         raw = json.dumps(arguments, allow_nan=False)
-        context: ToolContext[Any] = ToolContext(
-            context=None, tool_name=name, tool_call_id=call_id, tool_arguments=raw
+        context: ClassicToolContext[Any] = ClassicToolContext(
+            context=None, tool_name=name, tool_call_id=call.call_id, tool_arguments=raw
         )
         return await callback(context, raw)
 
@@ -504,20 +609,30 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
     }, invoke_classic
 
 
-def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
+def _settings(
+    agent: Agent, *, approval_scope: str | None = None, dispatch: _Dispatch = _dispatch
+) -> tuple[_Payload, dict[str, _Invoke]]:
     if (
         type(agent) is not Agent
         or agent.subagents not in (False, None)
         or agent.hooks
         or agent.guardian
-        or agent.approval_handler is not None
+        or (
+            agent.approval_handler is not None
+            and (approval_scope is None or not inspect.iscoroutinefunction(agent.approval_handler))
+        )
         or agent.approval_policy not in (None, "never")
     ):
         raise ValueError("Unsupported agent policy, hook or subagent")
     invokers = {}
     tools = []
     for tool in agent.tools:
-        spec, invoke = _tool(tool)
+        spec, invoke = _tool(
+            tool,
+            approval_scope=approval_scope,
+            approval_handler=agent.approval_handler,
+            dispatch=dispatch,
+        )
         name = spec["name"]
         if not name or name in invokers:
             raise ValueError("Empty or duplicate workflow tool name")
@@ -573,22 +688,36 @@ def _params(settings: _Payload) -> _Payload:
     return params
 
 
-async def _invoke_batch(calls: list[_Payload], invokers: dict[str, _Invoke]) -> list[_Payload]:
+async def _invoke_batch(
+    calls: list[_Payload],
+    invokers: dict[str, _Invoke],
+    *,
+    thread_id: str,
+    turn_id: str,
+    sequential: bool = False,
+) -> list[_Payload]:
     # Check the whole batch before starting any workflow callbacks.
     if not calls or any(call["name"] not in invokers for call in calls):
         raise RunError("Unexpected workflow tool", code="invalid_step")
 
     async def invoke(call: _Payload) -> _Payload:
         try:
-            output = await invokers[call["name"]](call["call_id"], call["arguments"])
+            context = ToolContext(thread_id, turn_id, call["call_id"], call["name"])
+            output = await invokers[call["name"]](context, call["arguments"])
         except (TypeError, ValueError) as exc:
             raise RunError("Invalid workflow tool invocation", code="invalid_step") from exc
+        if output is _DECLINED:
+            return {
+                "call_id": call["call_id"],
+                "output": "Rejected by application",
+                "success": False,
+            }
         if not isinstance(output, str):
             raise RunError("Expected a text tool result", code="invalid_step")
         return {"call_id": call["call_id"], "output": output}
 
-    if len(calls) == 1:
-        return [await invoke(calls[0])]
+    if len(calls) == 1 or sequential:
+        return [await invoke(call) for call in calls]
     tasks = [asyncio.create_task(invoke(call)) for call in calls]
     try:
         # gather preserves model order even when activities finish in reverse.
@@ -600,9 +729,16 @@ async def _invoke_batch(calls: list[_Payload], invokers: dict[str, _Invoke]) -> 
         raise
 
 
-async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
+async def _run(
+    execute: _Execute,
+    agent: Agent,
+    prompt: str,
+    *,
+    approval_scope: str | None = None,
+    dispatch: _Dispatch = _dispatch,
+) -> RunResult:
     try:
-        settings, invokers = _settings(agent)
+        settings, invokers = _settings(agent, approval_scope=approval_scope, dispatch=dispatch)
         _params(settings)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Expected a nonempty text prompt")
@@ -637,7 +773,13 @@ async def _run(execute: _Execute, agent: Agent, prompt: str) -> RunResult:
                 for call in calls
             ]
         else:
-            outputs = await _invoke_batch(calls, invokers)
+            outputs = await _invoke_batch(
+                calls,
+                invokers,
+                thread_id=final["history"]["thread_id"],
+                turn_id=turn_id,
+                sequential=approval_scope is not None,
+            )
         history = final["history"]
         batch = history["items"]
         records.extend(batch)

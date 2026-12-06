@@ -5,7 +5,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from os import PathLike
 from types import EllipsisType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from typing_extensions import deprecated as _deprecated
 
@@ -22,11 +22,16 @@ from openai_agents.codex.store import ConversationStore, SessionStorage, _lock_c
 from openai_agents.codex.stream import _next_turn_event, _turn_stream
 from openai_agents.codex.tool import FunctionTool, Tool, function_tool
 
+if TYPE_CHECKING:
+    from openai_agents.experimental.durable import PausedAction, SQLiteModelSteps
+
 
 @dataclass(frozen=True)
 class _AgentToolHandler:
     default: Callable[[dict[str, Any]], str | Awaitable[str]]
     bind: Callable[[ModelProvider], FunctionTool]
+    agent: "Agent | None" = field(default=None, repr=False)
+    recoverable: bool = False
 
     def __call__(self, arguments: dict[str, Any]) -> str | Awaitable[str]:
         return self.default(arguments)
@@ -139,7 +144,15 @@ class Agent:
             return run_agent
 
         tool = bind(None)
-        tool.handler = _AgentToolHandler(tool._handler_for_call(None), bind)
+        tool.handler = _AgentToolHandler(
+            tool._handler_for_call(None),
+            bind,
+            self,
+            custom_output_extractor is None
+            and (environment is ... or environment is None)
+            and workspace is None
+            and sandbox is None,
+        )
         return tool
 
     def session(
@@ -155,6 +168,9 @@ class Agent:
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
 
+        storage saves settled native checkpoints, not pending approvals or dispatch receipts.
+        Use run(durable=..., operation_id=...) for recoverable direct function approvals.
+
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
         """
@@ -169,6 +185,7 @@ class Agent:
             provider=provider,
         )
 
+    @overload
     async def run(
         self,
         input: str | None = None,
@@ -183,8 +200,51 @@ class Agent:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ModelProvider | None = None,
-    ) -> RunResult:
+        durable: None = None,
+        operation_id: None = None,
+        approve: None = None,
+    ) -> RunResult: ...
+
+    @overload
+    async def run(
+        self,
+        input: "str | PausedAction | None" = None,
+        *,
+        text: str | None = None,
+        durable: "SQLiteModelSteps",
+        operation_id: str | None = None,
+        approve: bool | None = None,
+        environment: None | EllipsisType = ...,
+    ) -> "RunResult | PausedAction": ...
+
+    async def run(
+        self,
+        input: "str | PausedAction | None" = None,
+        *,
+        text: str | None = None,
+        environment: Environment | EllipsisType = ...,
+        workspace: str | PathLike[str] | None = None,
+        sandbox: Sandbox | None = None,
+        state: ConversationState | None = None,
+        storage: SessionStorage | None = None,
+        session_id: str | None = None,
+        store: ConversationStore | None = None,
+        conversation_id: str | None = None,
+        provider: ModelProvider | None = None,
+        durable: "SQLiteModelSteps | None" = None,
+        operation_id: str | None = None,
+        approve: bool | None = None,
+    ) -> "RunResult | PausedAction":
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
+
+        With durable=SQLiteModelSteps, supply operation_id to journal a fresh text run.
+        The result can be a PausedAction. Recreate the journal and agent on another worker,
+        then call run(durable=journal, operation_id=...) to resume the operation.
+        This can execute an unstarted saved grant after current policy review.
+        Read an exact pending proposal without dispatch via journal.inspect_approval().
+        Pass the PausedAction from run() to run(pending, durable=journal, approve=True or False).
+        Approval still requires the current approval_handler and matching journal bindings.
+        Native sessions, executors and streaming do not gain restartable approvals.
 
         The following arguments are deprecated.
 
@@ -194,8 +254,59 @@ class Agent:
         - `store=` and `conversation_id=` → start a session with `storage=`. To resume,
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
         """
-        text = _turn_input(input, text)
         run_steps = _model_steps.get()
+        if durable is not None:
+            from openai_agents.experimental.durable import PausedAction, SQLiteModelSteps
+
+            if not isinstance(durable, SQLiteModelSteps):
+                raise TypeError("durable requires SQLiteModelSteps")
+            if (environment is not ... and environment is not None) or any(
+                value is not None
+                for value in (
+                    workspace,
+                    sandbox,
+                    state,
+                    storage,
+                    session_id,
+                    store,
+                    conversation_id,
+                    provider,
+                )
+            ):
+                raise RunError(
+                    "Durable Agent runs use the journal's provider and operation ID, "
+                    "without native session storage, an executor or a model-step scope",
+                    code="unsupported_step",
+                )
+            if isinstance(input, PausedAction):
+                if text is not None:
+                    raise TypeError("Pass either a PausedAction or text")
+                operation = input.call.operation_id
+                if operation is None or input.call.action_id is None:
+                    raise ValueError("The pending action has no durable identity")
+                if operation_id is not None and operation_id != operation:
+                    raise ValueError("operation_id does not match the pending action")
+                if approve is None:
+                    return await durable.resume(self, operation_id=operation)
+                return await durable.resume(
+                    self,
+                    operation_id=operation,
+                    action_id=input.call.action_id,
+                    version=input.version,
+                    approve=approve,
+                )
+            if approve is not None:
+                raise TypeError("Supply the exact PausedAction to approve or reject it")
+            if operation_id is None:
+                raise ValueError("Supply operation_id for a durable Agent run")
+            if input is None and text is None:
+                return await durable.resume(self, operation_id=operation_id)
+            return await durable.start(self, _turn_input(input, text), operation_id=operation_id)
+        if operation_id is not None or approve is not None:
+            raise TypeError("operation_id and approve require durable=")
+        if input is not None and not isinstance(input, str):
+            raise TypeError("Resuming a PausedAction requires durable=")
+        text = _turn_input(input, text)
         if run_steps is not None:
             options = (
                 workspace,

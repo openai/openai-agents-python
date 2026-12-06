@@ -59,6 +59,10 @@ class _Turn:
 class Session:
     """One live conversation. Open with `async with agent.session() as session`.
 
+    Storage contains settled checkpoints, not pending callbacks or dispatch receipts.
+    This session path does not journal pending decisions across worker loss.
+    Use Agent.run(durable=..., operation_id=...) for recoverable direct function approvals.
+
     `workspace=path` and `sandbox=box` are deprecated. Use
     `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
     """
