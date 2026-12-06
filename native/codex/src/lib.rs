@@ -168,6 +168,7 @@ async fn serve(
                 _ => bail!("expected a request"),
             };
             let params = request.params.unwrap_or_default();
+            let mut subagent_usage = Vec::new();
             let result = match (request.method.as_str(), session.as_mut()) {
                 ("open", None) | ("handoff", Some(_)) => {
                     let resume = if let Some(mut previous) = session.take() {
@@ -194,6 +195,7 @@ async fn serve(
                         _ = &mut stopped => break,
                         result = harness::run_turn(opened, &request.id, params, guarded, &mut input, &output) => result,
                     };
+                    subagent_usage = opened.take_subagent_usage().await?;
                     if result.is_err() {
                         session.take().unwrap().close().await?;
                     }
@@ -210,13 +212,16 @@ async fn serve(
             if stopped.is_terminated() {
                 break;
             }
-            let reply = match result {
+            let mut reply = match result {
                 Ok(result) => json!({"id": request.id, "result": result}),
                 Err(error) => json!({"id": request.id, "error": {
                     "message": format!("{error:#}"),
                     "data": error.downcast_ref::<events::RunFailure>().map(|failure| &failure.info)
                 }}),
             };
+            if !subagent_usage.is_empty() {
+                reply["subagent_usage"] = json!(subagent_usage);
+            }
             tokio::select! {
                 _ = &mut stopped => break,
                 result = send(&output, reply) => result?,

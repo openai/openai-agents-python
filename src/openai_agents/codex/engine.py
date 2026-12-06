@@ -52,7 +52,7 @@ from openai_agents.codex.tool import (
     _MCPResultTool,
     _with_numeric_tuple_items,
 )
-from openai_agents.codex.usage import ResponseUsage, TokenUsage, Usage
+from openai_agents.codex.usage import TokenUsage, Usage
 
 if TYPE_CHECKING:
     from openai_agents.codex._filtered_requests import _FilteredRequests
@@ -601,9 +601,8 @@ class Engine:
         check_output: Callable[[str], Awaitable[bool | None]] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         items: list[RunItem] = []
-        responses: list[ResponseUsage] = []
         turn_id = None
-        usage = Usage(responses=responses)
+        usage = Usage(responses=[])
         finished = False
         try:
             method = "run" if check_output is None else "run_guarded"
@@ -622,6 +621,10 @@ class Engine:
                     control.cancel(reply["params"]["id"])
                     continue
                 if "method" not in reply:
+                    usage._subagent_tokens.extend(
+                        TokenUsage(**counts) if counts is not None else None
+                        for counts in reply.get("subagent_usage", ())
+                    )
                     if control.failure is not None:
                         raise control.failure
                     data = self._result(reply)
@@ -656,7 +659,7 @@ class Engine:
                 elif isinstance(event, ItemCompleted):
                     items.append(event.item)
                 elif isinstance(event, ResponseCompleted):
-                    responses.append(event.response)
+                    usage.responses.append(event.response)
                 if check_output is not None and (
                     event.type in ("text_delta", "plan_delta")
                     or isinstance(event, (ItemStarted, ItemCompleted))
@@ -688,8 +691,8 @@ class Engine:
             if turn_id is None or data["turn_id"] != turn_id:
                 raise EngineError("Unexpected completed turn")
             counts = data["thread_usage"]
-            usage = Usage(
-                responses=responses,
+            usage = replace(
+                usage,
                 thread=TokenUsage(**counts) if counts is not None else None,
                 model_context_window=data["model_context_window"],
             )

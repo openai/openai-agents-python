@@ -1,4 +1,6 @@
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from itertools import chain
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -22,18 +24,36 @@ class ResponseUsage:
 @dataclass(frozen=True, kw_only=True)
 class Usage:
     responses: list[ResponseUsage]
-    """One entry per completed model response in this turn, in arrival order."""
+    """Completed responses from the parent thread in this turn, in arrival order."""
 
     thread: TokenUsage | None = None
-    """All reported tokens in the conversation through the completed turn."""
+    """All reported tokens in the parent thread through the completed turn."""
 
     model_context_window: int | None = None
+    _subagent_tokens: list[TokenUsage | None] = field(default_factory=list, repr=False)
 
     @property
     def turn(self) -> TokenUsage | None:
-        """Exact total for these responses, when all supplied usage."""
-        counts = [response.tokens for response in self.responses if response.tokens is not None]
-        if not counts or len(counts) != len(self.responses):
+        """Tokens for the parent's completed responses in this turn, when known."""
+        return self._total(())
+
+    @property
+    def turn_with_subagents(self) -> TokenUsage | None:
+        """Tokens for responses completed by the parent and its native subagents this turn.
+
+        Earlier turns, private Guardian reviews and agents called as tools are excluded.
+        On a RunError, only responses observed before the failure count.
+        Returns None if no response completed or any response omitted usage.
+        """
+        return self._total(self._subagent_tokens)
+
+    def _total(self, subagents: Iterable[TokenUsage | None]) -> TokenUsage | None:
+        counts = []
+        for tokens in chain((response.tokens for response in self.responses), subagents):
+            if tokens is None:
+                return None
+            counts.append(tokens)
+        if not counts:
             return None
         return TokenUsage(
             input_tokens=sum(c.input_tokens for c in counts),
