@@ -69,7 +69,7 @@ class FunctionTool:
     """
 
     input_guardrail: InputGuardrail | None = None
-    """Check a copy of the transformed arguments before approval and dispatch."""
+    """Check a copy of the transformed arguments after approval, just before dispatch."""
 
     output_guardrail: OutputGuardrail | None = None
     """Check the transformed result before the engine sees it. Effects cannot be undone."""
@@ -242,10 +242,11 @@ def function_tool(
 
     Guardrails can be synchronous or asynchronous. Return ``allow()`` to proceed,
     ``reject_content(message)`` to send feedback in place of the result, or
-    ``raise_exception()`` to stop the turn with ``ToolError``. An input rejection
-    skips approval and the call. An output rejection leaves the call's effects
-    intact. Guardrails run after their corresponding transforms. The SDK ignores
-    ``output_info``. Supply the guardrails again when resuming.
+    ``raise_exception()`` to stop the turn with ``ToolError``. The input check runs
+    after any required approval and can still veto the call. An output rejection
+    preserves the call's effects and success status. ``PostToolUse`` sees the
+    replacement text. Each guardrail runs after its transform. The SDK ignores ``output_info``.
+    Supply the guardrails again when resuming.
 
     Example::
 

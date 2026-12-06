@@ -206,17 +206,6 @@ class _TurnControl:
             # Neither a retained policy value nor approval-handler mutation may
             # change the arguments after their approval.
             arguments = deepcopy(arguments)
-        if tool.input_guardrail is not None:
-            feedback = await _check_guardrail(
-                tool.input_guardrail,
-                deepcopy(arguments),
-                phase="input",
-                deadline=deadline,
-                tool_name=tool.name,
-                call_id=request.call_id,
-            )
-            if feedback is not None:
-                return _rejected(feedback)
         if tool.needs_approval:
             review = deepcopy(request)
             review.details["arguments"] = deepcopy(arguments)
@@ -237,6 +226,18 @@ class _TurnControl:
                     )
             if not approved:
                 return _rejected("Rejected by application")
+
+        if tool.input_guardrail is not None:
+            feedback = await _check_guardrail(
+                tool.input_guardrail,
+                deepcopy(arguments),
+                phase="input",
+                deadline=deadline,
+                tool_name=tool.name,
+                call_id=request.call_id,
+            )
+            if feedback is not None:
+                return _rejected(feedback)
 
         def check() -> None:
             if key not in self._pending or self.stopping or loop.time() >= deadline:
@@ -287,9 +288,9 @@ class _TurnControl:
                     tool_name=tool.name,
                     call_id=request.call_id,
                 )
-                if feedback is not None:
-                    return _rejected(feedback)
-                output["contentItems"][0]["text"] = text
+                # PostToolUse runs only for completed calls. Keep the handler's
+                # success status and publish only the text the guardrail allows.
+                output["contentItems"][0]["text"] = text if feedback is None else feedback
             finally:
                 del text
         return output

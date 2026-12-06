@@ -3,12 +3,17 @@ from __future__ import annotations
 import asyncio
 import traceback
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from openai_agents.codex import (
     Agent,
+    ApprovalRequest,
+    Hook,
+    HookStarted,
+    LocalEnvironment,
     RunError,
     ToolCallOutputItem,
     ToolError,
@@ -18,12 +23,23 @@ from openai_agents.codex import (
 from openai_agents.codex.testing import MockModel
 
 
-def test_rejected_input_skips_approval_and_call(mock_model: MockModel) -> None:
+def test_guardrail_can_veto_an_approved_call(mock_model: MockModel) -> None:
+    limit = 10
     seen = []
 
+    async def approve(request: ApprovalRequest) -> bool:
+        nonlocal limit
+        seen.append("approval")
+        await asyncio.sleep(0)
+        limit = 5
+        request.details["arguments"]["count"] = 1
+        return True
+
     def check(args: dict[str, Any]) -> Decision:
-        seen.append(args["count"])
-        return Decision.reject_content("Use a smaller count.")
+        seen.append("check")
+        if args["count"] > limit:
+            return Decision.reject_content("Use a smaller count.")
+        return Decision.allow()
 
     @function_tool(input_guardrail=check, needs_approval=True)
     def publish(count: int) -> str:
@@ -31,13 +47,9 @@ def test_rejected_input_skips_approval_and_call(mock_model: MockModel) -> None:
 
     mock_model.call("publish", {"count": 10})
     mock_model.reply("Done.")
-    agent = Agent(
-        model="fixture",
-        tools=[publish],
-        approval_handler=lambda _: pytest.fail("A rejected call needs no approval"),
-    )
+    agent = Agent(model="fixture", tools=[publish], approval_handler=approve)
     result = asyncio.run(agent.run("Publish.", environment=None))
-    assert seen == [10]
+    assert seen == ["approval", "check"]
     assert "Use a smaller count." in str(mock_model.requests[1])
     assert result.final_output == "Done."
 
@@ -119,6 +131,44 @@ def test_code_mode_observes_only_guardrail_feedback(mock_model: MockModel) -> No
     result = asyncio.run(agent.run("Look up.", environment=None))
     assert "Unavailable" in str(mock_model.requests[1])
     assert "secret_token" not in str(result.new_items) + result.state.to_json()
+
+
+def test_post_tool_use_runs_only_for_a_completed_call(
+    mock_model: MockModel, workspace: Path
+) -> None:
+    @function_tool(
+        input_guardrail=lambda args: (
+            Decision.allow() if args["count"] == 1 else Decision.reject_content("Try one.")
+        ),
+        output_guardrail=lambda _: Decision.reject_content("Withheld."),
+    )
+    def lookup(count: int) -> str:
+        return f"private_value {count}"
+
+    mock_model.call("lookup", {"count": 2})
+    mock_model.call("lookup", {"count": 1})
+    mock_model.reply("Done.")
+    agent = Agent(
+        model="fixture",
+        tools=[lookup],
+        hooks=[Hook(event="PostToolUse", command="echo {}")],
+    )
+
+    async def run() -> None:
+        environment = LocalEnvironment(workspace_directory=workspace)
+        async with agent.stream("Look up.", environment=environment) as stream:
+            events = [event async for event in stream]
+            result = await stream.get_final_result()
+        assert sum(isinstance(e, HookStarted) for e in events) == 1
+        assert [
+            (i.output, i.success) for i in result.new_items if isinstance(i, ToolCallOutputItem)
+        ] == [
+            ("Try one.", False),
+            ("Withheld.", True),
+        ]
+        assert "private_value" not in str(events) + result.state.to_json()
+
+    asyncio.run(run())
 
 
 def test_invalid_guardrail_result_stops_dispatch(mock_model: MockModel) -> None:
