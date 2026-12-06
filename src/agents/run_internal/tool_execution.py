@@ -1881,6 +1881,14 @@ class _FunctionToolBatchExecutor:
                         tool_context=tool_context,
                         agent_hooks=agent_hooks,
                     )
+            except asyncio.CancelledError:
+                try:
+                    if span_fn.error is None:
+                        span_fn.set_error(SpanError(message="Function span cancelled", data=None))
+                except Exception:
+                    # Tracing must not replace the cancellation being propagated.
+                    pass
+                raise
             except Exception as e:
                 trace_error = get_trace_tool_error(
                     trace_include_sensitive_data=self.config.trace_include_sensitive_data,
