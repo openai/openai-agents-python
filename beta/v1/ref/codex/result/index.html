@@ -2617,7 +2617,7 @@
 
 
 <h3 id="openai_agents.codex.result.RunResult.final_output" class="doc doc-heading">
-            <code class="highlight language-python"><span class="n">final_output</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span></code>
+            <code class="highlight language-python"><span class="n">final_output</span><span class="p">:</span> <span class="n">Any</span></code>
 
   <span class="doc doc-labels">
       <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
@@ -2628,7 +2628,7 @@
 
     <div class="doc doc-contents ">
 
-        <p>The final assistant message, if the turn produced one.</p>
+        <p>The validated Python value, plain text, or None when there is no final answer.</p>
 
     </div>
 
@@ -2785,6 +2785,8 @@
 
 
     <div class="doc doc-contents ">
+
+        <p>The accepted assistant text, including the original JSON for a typed answer.</p>
 
     </div>
 

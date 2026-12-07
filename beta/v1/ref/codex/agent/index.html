@@ -1087,6 +1087,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.output_type" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        output_type
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.agent.Agent.as_tool" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2432,6 +2443,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.output_type" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        output_type
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.agent.Agent.as_tool" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2608,6 +2630,10 @@
 
 
 <div class="doc doc-children">
+
+
+
+
 
 
 
@@ -3658,6 +3684,44 @@ provides shell and file tools. Approval rules still apply.</p>
 
 
 
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.agent.Agent.output_type" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">output_type</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">output_type</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex._structured_output.OutputType">OutputType</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Set a default answer type or supply a JSON Schema with an object root.</p>
+<p>For example, with <code>output_type=Forecast</code> where <code>Forecast</code> is a Pydantic
+model, <code>result.final_output</code> is a <code>Forecast</code>. A schema dictionary returns
+a decoded object. <code>result.output_text</code> keeps the original text.</p>
+<p>The SDK sends a strict schema and checks the answer before saving it.
+Structured answers use the schema and size limits of <code>json_schema_check</code>.
+Reopen stored sessions with the agent to bind its default again.
+For a structured specialist, use <code>as_tool()</code>. Handoffs cannot preserve
+the schema and fail before the first request.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
 <div class="doc doc-object doc-function">
 
 
@@ -3884,7 +3948,8 @@ for an example and the loopback HTTP requirements.</p>
   
       module-attribute
    (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="../output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
+</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">output_type</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex._structured_output.OutputType">OutputType</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
 
 
   
@@ -3911,7 +3976,10 @@ own lifetimes. This cap does not bound their requests or undo tool effects.</p>
 <li><code>store=</code> and <code>conversation_id=</code> → start a session with <code>storage=</code>. To resume,
   pass <code>storage=</code>, the stored Codex <code>session_id=</code> and the current <code>environment=</code>.</li>
 </ul>
-<p>See <code>Agent.session</code> for <code>input_guardrail</code>, <code>output_guardrail</code> and <code>model_input_filter</code>.</p>
+<p>Pass <code>output_type</code> to override the agent default for this turn only.
+Use <code>str</code> for plain text. An invalid answer raises <code>RunError</code> with code
+<code>output_rejected</code>. Completed tools remain in the returned error state.
+See <code>Agent.session</code> for guardrails and <code>model_input_filter</code>.</p>
 
 
     </div>
@@ -3989,7 +4057,8 @@ own lifetimes. This cap does not bound their requests or undo tool effects.</p>
   
       module-attribute
    (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="../output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
+</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">output_type</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex._structured_output.OutputType">OutputType</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
 
   
       module-attribute
@@ -3999,7 +4068,8 @@ own lifetimes. This cap does not bound their requests or undo tool effects.</p>
     <div class="doc doc-contents ">
 
         <p>Yield live events, then the result after shutdown and any store commit.</p>
-<p>With <code>output_guardrail</code>, read the accepted answer from the final result.
+<p>With an output guardrail or a structured answer, read the accepted
+answer from the final result. <code>output_type</code> works as in <code>run()</code>.
 The stream omits assistant message events and text deltas.
 The <code>max_turns</code>, <code>hooks</code> and <code>context</code> arguments work as in <code>run()</code>.</p>
 <p>The following arguments are deprecated.</p>
