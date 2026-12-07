@@ -51,6 +51,10 @@ class FilteredConversationStore:
         *,
         transform: Callable[[ConversationState], Awaitable[ConversationState]],
     ) -> None:
+        from openai_agents.codex.sqlite import SQLiteSessionStorage
+
+        if isinstance(store, SQLiteSessionStorage) and store.checkpoint_during_turn:
+            raise ValueError("FilteredConversationStore does not support checkpoints during a turn")
         self._store = store
         self._transform = transform
 

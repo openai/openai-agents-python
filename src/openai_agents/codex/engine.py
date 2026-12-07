@@ -111,6 +111,10 @@ class _TurnControl:
         self._pending: dict[str, asyncio.Task[None]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._tool_slots: dict[str, asyncio.Semaphore] = {}
+        self.checkpoint: (
+            Callable[[ApprovalRequest, dict[str, Any], dict[str, Any] | None], Awaitable[None]]
+            | None
+        ) = None
 
     def bind(self, engine: _NativeEngine, request_id: int) -> None:
         self._engine = engine
@@ -203,25 +207,32 @@ class _TurnControl:
 
         async def start(arguments: dict[str, Any]) -> None:
             nonlocal invocation
-            assert hooks is not None
-            invocation = ToolInvocation(
-                name=call["tool"],
-                thread_id=request.thread_id,
-                turn_id=request.turn_id,
-                call_id=request.call_id,
-                arguments=deepcopy(arguments),
-            )
-            try:
-                await hooks.on_tool_start(self._context, callbacks.agent, deepcopy(invocation))
-            except Exception as error:
-                # Preserve the observer failure before tool policies redact handler errors.
-                self._fail(key, error)
-                raise
+            if hooks is not None:
+                invocation = ToolInvocation(
+                    name=call["tool"],
+                    thread_id=request.thread_id,
+                    turn_id=request.turn_id,
+                    call_id=request.call_id,
+                    arguments=deepcopy(arguments),
+                )
+                try:
+                    await hooks.on_tool_start(self._context, callbacks.agent, deepcopy(invocation))
+                except Exception as error:
+                    # Preserve observer failures before tool policies redact errors.
+                    self._fail(key, error)
+                    raise
             if key not in self._pending:
-                # The observer may have caught cancellation or interrupted its own turn.
+                raise asyncio.CancelledError
+            if self.checkpoint is not None:
+                try:
+                    await self.checkpoint(request, arguments, None)
+                except Exception as error:
+                    self._fail(key, error)
+                    raise
+            if key not in self._pending or self.stopping:
                 raise asyncio.CancelledError
 
-        before_call = start if hooks is not None else None
+        before_call = start if hooks is not None or self.checkpoint is not None else None
         if tool._has_policy:
             output = await self._invoke_with_policy(key, callbacks, request, tool, before_call)
         else:
@@ -236,6 +247,8 @@ class _TurnControl:
                 recover_argument_errors=not tool.needs_approval,
                 before_call=before_call,
             )
+        if self.checkpoint is not None and key in self._pending:
+            await self.checkpoint(request, call["arguments"], output)
         if hooks is not None and invocation is not None and key in self._pending:
             await hooks.on_tool_end(
                 self._context, callbacks.agent, invocation, output["contentItems"][0]["text"]
@@ -510,6 +523,11 @@ class Engine:
         provider: ModelProvider | None = None,
         handoff: bool = False,
     ) -> tuple[_Callbacks, ConversationState | None]:
+        recovery_state = state if state is not None and "sdk_recovery" in state else None
+        if state is not None:
+            from openai_agents.codex._recovery import restore
+
+            state = restore(state)
         # Keep omission distinct from explicit None until resume checks have run.
         if environment is ...:
             environment = None
@@ -596,14 +614,18 @@ class Engine:
         if not handoff:
             snapshot: dict[str, Any] = state or {}
             self._session_id = snapshot.get("session_id", opened["thread_id"])
-        return callbacks, state
+        return callbacks, recovery_state if recovery_state is not None else state
 
     def _save_settings(self, state: dict[str, Any]) -> None:
         if self._settings is not None:
             state["sdk_settings"] = deepcopy(self._settings)
             # Older readers can skip sdk_settings. Their native version check
             # must reject snapshots requiring newer bindings or restrictions.
-            state["version"] = self._settings["version"]
+            if "sdk_recovery" in state:
+                state["sdk_recovery"]["state_version"] = self._settings["version"]
+                state["version"] = 9
+            else:
+                state["version"] = self._settings["version"]
 
     async def _request(self, method: str, params: dict[str, Any]) -> Any:
         try:
@@ -648,6 +670,7 @@ class Engine:
         max_turns: int | None,
         on_handoff: Callable[[_Callbacks], Awaitable[None]] | None = None,
         on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_checkpoint: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         check_output: Callable[[str], Awaitable[bool | None]] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         items: list[RunItem] = []
@@ -657,6 +680,8 @@ class Engine:
         try:
             method = "run" if check_output is None else "run_guarded"
             observe = {}
+            if on_checkpoint is not None:
+                observe["checkpoint_during_turn"] = True
             if self._filter is not None and self._filter.observe is not None:
                 observe["observe_model_responses"] = on_model_response is not None
             native = self._start_request(method, {"text": text, "max_turns": max_turns, **observe})
@@ -667,6 +692,11 @@ class Engine:
                 if self._native is not native:
                     raise EngineError("Engine closed during the turn")
                 reply = await _receive(native)
+                if reply.get("method") == "turn/checkpoint" and on_checkpoint is not None:
+                    self._save_settings(reply["params"]["state"])
+                    await on_checkpoint(reply["params"])
+                    del reply
+                    continue
                 if reply.get("method") == "model/response" and on_model_response is not None:
                     await on_model_response(reply["params"])
                     del reply
