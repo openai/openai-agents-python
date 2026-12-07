@@ -82,6 +82,8 @@ struct OpenParams {
     guardian: bool,
     subagents: Option<bool>,
     #[serde(default)]
+    subagent_roles: std::collections::BTreeMap<String, NativeAgentRole>,
+    #[serde(default)]
     load_config: bool,
     #[serde(default)]
     load_user_instructions: bool,
@@ -92,6 +94,73 @@ struct OpenParams {
     #[serde(default)]
     skill_options: skills::Options,
     state: Option<ConversationState>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeAgentRole {
+    description: String,
+    instructions: Option<String>,
+    model: Option<String>,
+    reasoning: Option<RoleReasoning>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleReasoning {
+    effort: Option<ReasoningEffort>,
+    summary: Option<ReasoningSummary>,
+}
+
+fn register_roles(
+    config: &mut codex_core::config::Config,
+    roles: std::collections::BTreeMap<String, NativeAgentRole>,
+) -> Result<()> {
+    for (index, (name, role)) in roles.into_iter().enumerate() {
+        ensure!(
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')),
+            "invalid agent role name"
+        );
+        ensure!(
+            !role.description.trim().is_empty(),
+            "agent role description is required"
+        );
+        let mut contents = String::new();
+        for (key, value) in [
+            (
+                "developer_instructions",
+                serde_json::to_value(role.instructions)?,
+            ),
+            ("model", serde_json::to_value(role.model)?),
+            (
+                "model_reasoning_effort",
+                serde_json::to_value(role.reasoning.as_ref().and_then(|r| r.effort.as_ref()))?,
+            ),
+            (
+                "model_reasoning_summary",
+                serde_json::to_value(role.reasoning.as_ref().and_then(|r| r.summary.as_ref()))?,
+            ),
+        ] {
+            if !value.is_null() {
+                contents.push_str(&format!("{key} = {value}\n"));
+            }
+        }
+        // Materialize a bounded role, never a caller-supplied config path.
+        let path = config.codex_home.join(format!("sdk-role-{index}.toml"));
+        std::fs::write(&path, contents)?;
+        config.agent_roles.insert(
+            name,
+            codex_core::config::AgentRoleConfig {
+                description: Some(role.description),
+                config_file: Some(path.to_path_buf()),
+                nickname_candidates: None,
+            },
+        );
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -623,6 +692,12 @@ async fn open_inner(
         .build()
         .await?;
     skills.configure(&mut config)?;
+    let role_instructions = params
+        .subagent_roles
+        .iter()
+        .map(|(name, role)| (name.clone(), role.instructions.clone()))
+        .collect();
+    register_roles(&mut config, params.subagent_roles)?;
     if let Some(provider) = &params.provider {
         // A managed provider override must never receive a different endpoint's key.
         ensure!(
@@ -657,7 +732,13 @@ async fn open_inner(
     } else {
         match params.state {
             Some(state) => state
-                .restore(&store, &graph, &config, &params.dynamic_tools)
+                .restore(
+                    &store,
+                    &graph,
+                    &config,
+                    &params.dynamic_tools,
+                    &role_instructions,
+                )
                 .await
                 .map_err(|e| RunFailure::new("invalid_state", format!("{e:#}")))?,
             None => InitialHistory::New,

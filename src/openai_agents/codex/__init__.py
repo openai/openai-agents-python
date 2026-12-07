@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
-from openai_agents.codex.agent import Agent, Reasoning, Runner
+from openai_agents.codex.agent import Agent, Reasoning, Runner, SubagentRole
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy, ApprovalRequest
 from openai_agents.codex.engine import Engine, codex_version
 from openai_agents.codex.environment import Environment, LocalEnvironment
@@ -85,6 +85,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "__version__",
     "Agent",
+    "SubagentRole",
     "ApprovalHandler",
     "ApprovalPolicy",
     "ApprovalRequest",

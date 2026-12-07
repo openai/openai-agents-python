@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
 from types import EllipsisType, ModuleType
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from typing_extensions import deprecated as _deprecated
 
@@ -634,8 +634,11 @@ class Engine:
                 params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected = saved_version in (2, 3, 4, 5, 6, 7)
-            if protected or state.get("version") in (2, 3, 4, 5, 6, 7):
+            protected = saved_version in (2, 3, 4, 5, 6, 7, 8)
+            role_snapshot = isinstance(saved, dict) and (
+                "required_subagent_roles" in saved or "needs_output_type" in saved
+            )
+            if protected or role_snapshot or state.get("version") in (2, 3, 4, 5, 6, 7, 8):
                 from openai_agents.codex._settings import SessionSettings
 
                 if not protected or state.get("version") != saved_version:
@@ -669,6 +672,7 @@ class Engine:
             save_settings
             or input_guardrail is not None
             or output_guarded
+            or bool(agent.subagent_roles)
             or agent.output_type is not None
             or _has_skill_settings(agent)
             or provider is not None
@@ -1017,6 +1021,21 @@ def _add_handoffs(agent: Agent, params: dict[str, Any]) -> dict[str, Agent]:
     return targets
 
 
+def _subagent_roles(agent: Agent) -> dict[str, Any]:
+    from pydantic import TypeAdapter
+
+    from openai_agents.codex.agent import SubagentRole, _read_subagent_role
+
+    roles = {name: _read_subagent_role(role) for name, role in agent.subagent_roles.items()}
+    for name, role in roles.items():
+        if not name or not all(c.isascii() and (c.isalnum() or c in "_-") for c in name):
+            raise ValueError("Role names must contain only ASCII letters, digits, '_' or '-'")
+        if not role.description.strip():
+            raise ValueError(f"Role {name!r} needs a non-empty description")
+    adapter: TypeAdapter[dict[str, SubagentRole]] = TypeAdapter(dict[str, SubagentRole])
+    return cast(dict[str, Any], adapter.dump_python(roles, mode="json"))
+
+
 def _prepare_session(
     agent: Agent,
     environment: Environment,
@@ -1054,6 +1073,7 @@ def _prepare_session(
         "hooks": _hook_config(agent.hooks),
         "guardian": agent.guardian,
         "subagents": agent.subagents,
+        "subagent_roles": _subagent_roles(agent),
         "model": agent.model,
         "base_instructions": None if append else agent.instructions,
         "instructions": (agent.instructions or None) if append else None,
