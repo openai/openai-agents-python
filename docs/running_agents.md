@@ -495,9 +495,7 @@ from agents.models.openai_provider import OpenAIProvider
 async def run_batch(prompts):
     async with AsyncOpenAI() as client:
         config = RunConfig(
-            model_provider=OpenAIProvider(
-                openai_client=client, use_responses_websocket=False
-            )
+            model_provider=OpenAIProvider(openai_client=client, use_responses_websocket=False)
         )
         agent = Agent(name="Assistant")
         outputs = []
