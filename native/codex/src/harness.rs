@@ -1042,6 +1042,62 @@ async fn thread_manager(
     Ok(manager)
 }
 
+pub async fn compact(
+    session: &Session,
+    request_id: &RequestId,
+    input: &mut Input,
+) -> Result<Value> {
+    let thread = &session.thread;
+    // Manual compaction runs outside a user turn. The next turn sets its own budget.
+    *session.requests.remaining.lock().unwrap() = None;
+    let turn_id = thread.submit(Op::Compact).await?;
+    let mut compacted = false;
+    loop {
+        tokio::select! {
+            event = thread.next_event() => match event?.msg {
+                EventMsg::TurnStarted(event) => {
+                    ensure!(event.turn_id == turn_id, "unexpected compaction turn");
+                }
+                EventMsg::ItemCompleted(event) => {
+                    if event.turn_id == turn_id
+                        && matches!(event.item, codex_protocol::items::TurnItem::ContextCompaction(_))
+                    {
+                        compacted = true;
+                    }
+                }
+                EventMsg::Error(error) => return Err(RunFailure::from(error).into()),
+                EventMsg::TurnAborted(event) => {
+                    return Err(event.error.map(RunFailure::from).unwrap_or_else(|| {
+                        RunFailure::new("turn_aborted", "Compaction interrupted")
+                    }).into());
+                }
+                EventMsg::TurnComplete(event) => {
+                    ensure!(event.turn_id == turn_id, "unexpected completed compaction");
+                    if let Some(error) = event.error {
+                        return Err(RunFailure::from(error).into());
+                    }
+                    ensure!(compacted, "compaction did not replace history");
+                    return Ok(json!(ConversationState::capture(
+                        thread, Some(&turn_id), &session.manager, &session.graph,
+                    ).await?));
+                }
+                _ => {}
+            },
+            line = input.recv() => {
+                let line = line.context("client disconnected during compaction")?;
+                match serde_json::from_str(&line)? {
+                    JSONRPCMessage::Notification(n) => {
+                        if n.method == "interrupt" && n.params.unwrap_or_default()["request_id"] == json!(request_id) {
+                            thread.submit(Op::Interrupt).await?;
+                        }
+                    }
+                    _ => bail!("unexpected message during compaction"),
+                }
+            }
+        }
+    }
+}
+
 pub async fn run_turn(
     session: &mut Session,
     request_id: &RequestId,
