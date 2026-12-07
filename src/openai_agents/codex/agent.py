@@ -346,6 +346,33 @@ class Agent:
             output_guardrail=output_guardrail,
         )
 
+    async def resume_approval(
+        self,
+        session_id: str,
+        *,
+        storage: SessionStorage,
+        turn_id: str,
+        call_id: str,
+    ) -> bool:
+        """Ask the current app to decide one saved approval, without a model request.
+
+        The tool must still declare needs_approval=True and the same non-secret
+        approval_revision, schema and policies. The app must bump its revision
+        when implementation, destination/account or policy semantics change.
+        The saved transformed arguments pass through fresh approval and current
+        guardrails; the input transform does not run again. Return False when
+        approval or an input guardrail blocks dispatch, True after a checked
+        result is saved. Failures raise. Continue with run() or stream() and a
+        new prompt. A crash after dispatch requires tool-outcome reconciliation.
+        To refuse a pending call even after a tool changes or is removed, use
+        ``await storage.deny_approval(session_id, turn_id, call_id)``.
+        Protect the SQLite file from edits. Revision checks do not authenticate
+        stored records.
+        """
+        from openai_agents.codex._pending_approval import resume
+
+        return await resume(self, session_id, storage, turn_id, call_id)
+
     async def run(
         self,
         input: str | None = None,

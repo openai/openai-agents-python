@@ -128,10 +128,24 @@ fn tool_schema_survives_compaction(schema: &str) -> bool {
     visible == full
 }
 
+#[pyfunction]
+fn pending_tool_call(snapshot: &str, turn_id: &str, call_id: &str) -> PyResult<String> {
+    // Snapshot parse failures can contain private values. Return only a fixed
+    // error across the Python boundary, with no original exception attached.
+    let result = (|| -> Result<String> {
+        let state: state::ConversationState = serde_json::from_str(snapshot)?;
+        Ok(serde_json::to_string(
+            &state.pending_tool_call(turn_id, call_id)?,
+        )?)
+    })();
+    result.map_err(|_| pyo3::exceptions::PyValueError::new_err("Invalid pending approval snapshot"))
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Engine>()?;
     module.add_function(wrap_pyfunction!(tool_schema_survives_compaction, module)?)?;
+    module.add_function(wrap_pyfunction!(pending_tool_call, module)?)?;
     module.add_function(wrap_pyfunction!(mcp::open_mcp_stdio, module)?)?;
     module.add(
         "codex_version",
