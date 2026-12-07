@@ -555,13 +555,12 @@ async def test_parallel_guardrail_trip_cancels_model_task():
         )
 
     model = ScriptedModel()
-    original_get_response = model.get_response
 
-    async def slow_get_response(*args, **kwargs):
+    async def pending_response(*args, **kwargs):
         model_started.set()
         try:
-            await asyncio.sleep(0.02)
-            return await original_get_response(*args, **kwargs)
+            # Keep the model call pending until the guardrail cancels it.
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
             model_cancelled.set()
             raise
@@ -574,11 +573,10 @@ async def test_parallel_guardrail_trip_cancels_model_task():
         input_guardrails=[tripwire_after_model_starts],
         model=model,
     )
-    model.enqueue([get_text_message("should_not_finish")])
 
-    with patch.object(model, "get_response", side_effect=slow_get_response):
+    with patch.object(model, "get_response", side_effect=pending_response):
         with pytest.raises(InputGuardrailTripwireTriggered):
-            await Runner.run(agent, "trigger guardrail")
+            await asyncio.wait_for(Runner.run(agent, "trigger guardrail"), timeout=5)
 
     await asyncio.wait_for(model_finished.wait(), timeout=1)
     assert model_started.is_set() is True
