@@ -1848,6 +1848,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.Hook.from_file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        from_file
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2733,6 +2744,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.Hook.from_file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        from_file
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2835,6 +2857,30 @@
 
 
 <div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -4081,6 +4127,58 @@ end callback. Effects of a completed handler remain if an observer raises.</p>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.hooks.Hook.from_file" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">from_file</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-staticmethod"><code>staticmethod</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">from_file</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">path</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><span title="os.PathLike">PathLike</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">],</span> <span class="o">*</span><span class="p">,</span> <span class="n">trusted_sha256</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="list">list</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="Hook
+
+
+  
+      dataclass
+   (openai_agents.codex.hooks.Hook)" href="#openai_agents.codex.hooks.Hook">Hook</a></span><span class="p">]</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Load reviewed command declarations from a personal or project <code>hooks.json</code>.</p>
+<p>Pass an absolute application-owned path and the SHA-256 hex digest of
+bytes you have reviewed. <code>None</code> skips the file without reading it.
+If you supply a digest, the file must match before the SDK loads it.
+The SDK rechecks the source of each loaded hook when a session opens
+or resumes. A missing or changed file raises <code>RunError</code> before the
+executor opens. Review the file and supply the current hooks again.
+Saved state cannot grant trust.</p>
+<p>The file uses Codex's <code>{"hooks": {"PreToolUse": [{"matcher": "Bash",
+"hooks": [{"type": "command", "command": "exit 2"}]}]}}</code> format.
+Only event, matcher, command and timeout are supported. Other fields
+raise <code>ValueError</code> after digest verification. Reads are limited to 1 MiB.</p>
+<p>Commands run on the selected executor, as with ordinary <code>Hook</code> values.
+Paths in a command refer to that executor's filesystem. This method
+verifies declarations, not scripts or other command dependencies. It
+does not discover files, import Codex approval state, or refresh an
+already open session. Review and authorize dependencies separately.</p>
+
 
     </div>
 
