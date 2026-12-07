@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, get_args
 
+from openai_agents.codex.errors import RunError
 from openai_agents.codex.items import RunItem
 from openai_agents.codex.usage import TokenUsage
 
@@ -199,9 +200,10 @@ class Hook:
 
         Pass an absolute application-owned path and the SHA-256 hex digest of
         bytes you have reviewed. ``None`` skips the file without reading it.
-        Missing or changed files yield no hooks. The SDK checks the file again
-        when opening a session, including resume, and skips stale declarations.
-        Supply these hooks again on resume; stored state cannot grant trust.
+        Missing or changed files yield no hooks at load time. Once loaded,
+        the file must still match when a session opens or resumes. Otherwise
+        the SDK raises ``RunError`` before opening the executor. Review the file
+        again and supply the current hooks. Saved state cannot grant trust.
 
         The file uses Codex's ``{"hooks": {"PreToolUse": [{"matcher": "Bash",
         "hooks": [{"type": "command", "command": "exit 2"}]}]}}`` format.
@@ -302,18 +304,19 @@ def _read_hook_file(path: Path) -> bytes | None:
 
 def _hook_config(hooks: list[Hook]) -> dict[str, list[dict[str, Any]]]:
     config: dict[str, list[dict[str, Any]]] = {}
-    verified: dict[tuple[Path, str], bool] = {}
+    verified: set[tuple[Path, str]] = set()
     for hook in hooks:
         if isinstance(hook, _FileHook):
             key = (hook.source, hook.trusted_sha256)
             if key not in verified:
                 contents = _read_hook_file(hook.source)
-                verified[key] = (
-                    contents is not None
-                    and hashlib.sha256(contents).hexdigest() == hook.trusted_sha256
-                )
-            if not verified[key]:
-                continue
+                if contents is None or hashlib.sha256(contents).hexdigest() != hook.trusted_sha256:
+                    raise RunError(
+                        "A loaded hook file changed or is unavailable. "
+                        "Review the file and supply hooks again.",
+                        code="session_bindings_required",
+                    )
+                verified.add(key)
         config.setdefault(hook.event, []).append(
             {
                 "matcher": hook.matcher,

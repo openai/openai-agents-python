@@ -11,12 +11,10 @@ import openai_agents.codex.engine as engine_module
 from openai_agents.codex import Agent, Hook, InMemorySessionStorage, RunError, Session
 
 
-def write_hooks(path, command):
+def write_hooks(path, command, *, event="UserPromptSubmit"):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        json.dumps(
-            {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": command}]}]}}
-        )
+        json.dumps({"hooks": {event: [{"hooks": [{"type": "command", "command": command}]}]}})
     )
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -54,13 +52,12 @@ def test_executor_personal_and_project_files_run_and_stream(mock_model, workspac
     asyncio.run(run())
 
 
-def test_executor_changed_file_is_skipped_on_stored_resume(mock_model, workspace):
+def test_executor_changed_file_requires_new_approval_on_resume(mock_model, workspace):
     path = workspace / ".codex/hooks.json"
     hooks = Hook.from_file(path, trusted_sha256=write_hooks(path, "touch approved"))
     storage = InMemorySessionStorage()
     agent = Agent(model="test", hooks=hooks)
     mock_model.reply("First.")
-    mock_model.reply("Second.")
     mock_model.reply("Third.")
 
     async def run():
@@ -73,7 +70,8 @@ def test_executor_changed_file_is_skipped_on_stored_resume(mock_model, workspace
         with pytest.raises(RunError, match="hooks"):
             async with Session.resume(key, storage=storage, environment=None):
                 pytest.fail("Storage cannot authorize hooks")
-        await agent.run("Second.", session_id=key, storage=storage, workspace=workspace)
+        with pytest.raises(RunError, match="hook file"):
+            await agent.run("Second.", session_id=key, storage=storage, workspace=workspace)
         assert not (workspace / "approved").exists()
         assert not (workspace / "changed").exists()
         agent.hooks = Hook.from_file(path, trusted_sha256=digest)
@@ -127,58 +125,50 @@ def test_replaced_file_does_not_block_or_follow_symlink(tmp_path):
     assert Hook.from_file(path, trusted_sha256=digest) == []
 
 
-def test_file_registration_is_revalidated_on_stored_reopen(mock_model, workspace):
+@pytest.mark.parametrize("deleted", [False, True], ids=["changed", "deleted"])
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+def test_stale_file_blocks_open_and_resume_before_executor(mock_model, workspace, deleted, stream):
     path = workspace / ".codex/hooks.json"
-    hooks = Hook.from_file(path, trusted_sha256=write_hooks(path, "echo approved"))
+    digest = write_hooks(path, "exit 2", event="PreToolUse")
+    hooks = Hook.from_file(path, trusted_sha256=digest)
+    # A second valid hook must not mask the missing restriction.
+    hooks.append(Hook(event="Stop", command="echo done"))
     agent = Agent(model="test", hooks=hooks)
     storage = InMemorySessionStorage()
-    observed = []
-    original = engine_module._hook_config
 
-    def record(hooks):
-        config = original(hooks)
-        observed.append(config)
-        return config
-
-    async def open_sessions():
+    async def run():
         async with agent.session(storage=storage, workspace=workspace) as session:
             key = session.id
-        digest = write_hooks(path, "echo changed")
-        with pytest.raises(RunError, match="hooks"):
-            async with Session.resume(key, storage=storage, environment=None):
-                pytest.fail("Stored declarations must not grant trust")
-        async with agent.session(storage=storage, session_id=key, workspace=workspace):
-            pass
+        if deleted:
+            path.unlink()
+        else:
+            write_hooks(path, "echo changed")
+
+        # Opening the native session is what makes the executor available.
+        with patch.object(
+            engine_module.Engine,
+            "_start_request",
+            side_effect=AssertionError("stale policy reached the native engine"),
+        ):
+            for session_id in (None, key):
+                with pytest.raises(RunError, match="hook file") as exc:
+                    if stream:
+                        async with agent.stream(
+                            "Go.", storage=storage, session_id=session_id, workspace=workspace
+                        ) as events:
+                            await events.get_final_result()
+                    else:
+                        await agent.run(
+                            "Go.", storage=storage, session_id=session_id, workspace=workspace
+                        )
+                assert exc.value.code == "session_bindings_required"
+        digest = write_hooks(path, "echo reviewed")
         agent.hooks = Hook.from_file(path, trusted_sha256=digest)
         async with agent.session(storage=storage, session_id=key, workspace=workspace):
             pass
-        path.unlink()
-        async with agent.session(storage=storage, session_id=key, workspace=workspace):
-            pass
 
-    with patch.object(engine_module, "_hook_config", record):
-        asyncio.run(open_sessions())
+    asyncio.run(run())
     assert mock_model.requests == []
-    assert observed == [
-        {
-            "UserPromptSubmit": [
-                {
-                    "matcher": None,
-                    "hooks": [{"type": "command", "command": "echo approved", "timeout": None}],
-                }
-            ]
-        },
-        {},
-        {
-            "UserPromptSubmit": [
-                {
-                    "matcher": None,
-                    "hooks": [{"type": "command", "command": "echo changed", "timeout": None}],
-                }
-            ]
-        },
-        {},
-    ]
 
 
 def test_untrusted_path_is_not_read_and_tokens_are_preserved(tmp_path):
@@ -200,7 +190,8 @@ def test_untrusted_path_is_not_read_and_tokens_are_preserved(tmp_path):
 
     with patch("openai_agents.codex.hooks._read_hook_file", replace_after_read):
         assert _hook_config(hooks)["UserPromptSubmit"][0]["hooks"][0]["command"] == command
-    assert _hook_config(hooks) == {}
+    with pytest.raises(RunError, match="hook file"):
+        _hook_config(hooks)
 
 
 @pytest.mark.parametrize(
