@@ -77,7 +77,7 @@ asyncio.run(main())
 
 Expect the name of a neighborhood, such as Alfama. Use [`agent.stream()`](../../docs/v1/streaming.md) for live events or `agent.session()` for follow-up turns.
 
-Custom `instructions` replace the default Codex prompt. Omit `instructions` or set it to `None` to keep the default. To preserve the append behavior from alpha.3, set `instructions_mode="codex"`.
+In alpha.5, custom `instructions` replace the default Codex prompt. Omit `instructions` or pass `None` to keep the default. To append your instructions to the default prompt, set `instructions_mode="codex"`.
 
 ## Run and resume a conversation
 

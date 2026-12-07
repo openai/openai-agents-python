@@ -20,9 +20,9 @@ Use `await agent.run(prompt)` for a completed turn or [stream events](streaming.
 
 Set `instructions` on `Agent` for guidance across turns. Pass each task to `agent.run()`.
 
-By default, custom instructions replace the Codex base prompt. For example, `instructions="Use metric units."` makes that sentence the base prompt. Omit `instructions` or pass `None` to keep the default prompt. Set `instructions=""` to clear the base prompt.
+In alpha.5, custom instructions replace the Codex base prompt by default. For example, `instructions="Use metric units."` makes that sentence the base prompt. Omit `instructions` or pass `None` to keep the default prompt. Set `instructions=""` to clear the base prompt.
 
-To append instructions to the default prompt as in alpha.3, set `instructions_mode="codex"`. In this mode, an empty string keeps the default prompt.
+To append instructions to the default prompt, set `instructions_mode="codex"`. In this mode, an empty string keeps the default prompt.
 
 The SDK adapts the [bundled Codex prompts](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/models.json) to start with "You are an AI agent." Codex sends permission and skill instructions separately, even if you replace or clear the base prompt.
 

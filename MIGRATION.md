@@ -82,7 +82,7 @@ async def answer(model: str, prompt: str) -> str | None:
 print(asyncio.run(answer(os.environ["OPENAI_MODEL"], "Suggest a walk in Lisbon.")))
 ```
 
-The custom `instructions` replace the Codex base prompt. Omit `instructions` or pass `None` to keep the default. When upgrading from alpha.3, [set `instructions_mode="codex"`](docs/v1/runtime.md#set-agent-instructions) to keep appending your instructions to the default prompt.
+In alpha.5, custom `instructions` replace the Codex base prompt by default. Omit `instructions` or pass `None` to keep the base prompt. If your workflow appends instructions to the base prompt, [set `instructions_mode="codex"`](docs/v1/runtime.md#set-agent-instructions).
 
 `result.output_text` holds the last assistant message's text, or `None` if no text is available. [Check the message's phase](docs/v1/streaming.md#use-the-completed-result) if you need to exclude commentary.
 

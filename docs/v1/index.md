@@ -157,7 +157,7 @@ Run the script with your virtual environment's Python. It sends the prompt and t
 - [Call a specialist agent as a tool](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md#trace-a-reviewed-result-offline).
 - [Choose which MCP tools to expose](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/tool_access.md#expose-selected-mcp-tools).
 
-[Agent instructions](runtime.md#set-agent-instructions) now replace the default Codex prompt. To append instructions as in alpha.3, set `instructions_mode="codex"`. See the [Codex API reference](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/) for details.
+In alpha.5, [custom instructions](runtime.md#set-agent-instructions) replace the default Codex prompt. To append your instructions to that prompt, set `instructions_mode="codex"`. See the [Codex API reference](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/) for details.
 
 <a id="choose-an-interface"></a>
 <a id="choose-an-agent-product"></a>

@@ -64,7 +64,7 @@ Each run makes a billable model request. Run the script twice from the same dire
 
 An unknown ID raises `SessionNotFound`. Check the ID and the database path. In a shared application, check that the caller can access the session before opening it.
 
-When upgrading from alpha.3, stop and upgrade all workers that share a Codex SQLite database together. The storage implementation now reclaims unused lock files. Back up the database before upgrading, and keep Classic session databases separate.
+If you upgrade from alpha.3 to alpha.5, stop all workers that share a Codex SQLite database. Back up the database, then upgrade the workers together. The two versions handle SQLite lock files differently. Keep Classic session databases separate.
 
 ## Choose how to continue later
 
