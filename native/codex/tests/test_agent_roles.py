@@ -1,5 +1,6 @@
 import asyncio
 import json
+import traceback
 from typing import Any, cast
 
 import pytest
@@ -437,8 +438,26 @@ def test_sqlite_combines_answer_roles_and_guardrail_bindings(
     asyncio.run(exercise())
 
 
+def _assert_private_error(error, secret):
+    assert secret not in repr((str(error), error.args, vars(error)))
+    assert error.__context__ is error.__cause__ is None
+    # The first frame belongs to the test, which created the credential.
+    frames = traceback.TracebackException.from_exception(error, capture_locals=True).stack
+    assert all(secret not in repr(frame.locals) for frame in frames[1:])
+
+
 @pytest.mark.parametrize(
-    "field", ["tools", "provider", "api_key", "sandbox", "description", "instructions", "model"]
+    "field",
+    [
+        "tools",
+        "provider",
+        "api_key",
+        "sandbox",
+        "description",
+        "instructions",
+        "model",
+        "reasoning",
+    ],
 )
 def test_rejected_role_fields_do_not_expose_submitted_credentials(tmp_path, field):
     secret = "fixture-credential-that-must-not-appear"
@@ -446,6 +465,22 @@ def test_rejected_role_fields_do_not_expose_submitted_credentials(tmp_path, fiel
     path.write_text(json.dumps({"description": "Forecast weather.", field: {"api_key": secret}}))
     with pytest.raises(ValueError) as rejected:
         SubagentRole.from_file(path)
-    assert secret not in str(rejected.value)
-    assert secret not in repr(vars(rejected.value))
-    assert rejected.value.__context__ is rejected.value.__cause__ is None
+    _assert_private_error(rejected.value, secret)
+
+
+@pytest.mark.parametrize(
+    ("ending", "detail"),
+    [
+        (b",}", r"line \d+, column \d+"),
+        (b"}\xff", "UTF-8"),
+        (b',"nested":' + b"[" * 20_000, "JSON"),
+    ],
+    ids=["syntax", "encoding", "nesting"],
+)
+def test_invalid_role_file_does_not_expose_its_contents(tmp_path, ending, detail):
+    secret = "fixture-credential-that-must-not-appear"
+    path = tmp_path / "role.json"
+    path.write_bytes(b'{"api_key":"' + secret.encode() + b'"' + ending)
+    with pytest.raises(ValueError, match=detail) as rejected:
+        SubagentRole.from_file(path)
+    _assert_private_error(rejected.value, secret)

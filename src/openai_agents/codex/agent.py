@@ -78,27 +78,44 @@ class SubagentRole:
         by your application. Their instructions become trusted developer guidance.
         Tool, executor, provider and credential settings are rejected.
         """
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
-        return _read_subagent_role(value)
+        return _read_subagent_role(_load_role_json(Path(path)))
+
+
+def _load_role_json(path: Path) -> Any:
+    with path.open(encoding="utf-8") as file:
+        try:
+            return json.load(file)
+        except UnicodeDecodeError:
+            message = "Subagent role file must contain valid UTF-8."
+        except json.JSONDecodeError as error:
+            message = (
+                f"Invalid JSON in subagent role file at line {error.lineno}, column {error.colno}."
+            )
+        except (ValueError, RecursionError):
+            message = "Subagent role file exceeds a JSON decoder limit."
+    # Decoders retain the input. Keep their errors out of the exception chain.
+    raise ValueError(message)
 
 
 def _read_subagent_role(value: Any) -> SubagentRole:
     from pydantic import TypeAdapter, ValidationError
 
-    if isinstance(value, dict) and isinstance(value.get("reasoning"), dict):
-        if value["reasoning"].keys() - {"effort", "summary"}:
-            raise ValueError("Role reasoning accepts only effort and summary")
-    role = None
-    try:
-        role = TypeAdapter(SubagentRole).validate_python(value)
-    except ValidationError:
-        pass
-    # Raise outside the handler so the error does not retain submitted settings in __context__.
-    if role is None:
-        raise ValueError(
-            "Invalid subagent role. Use description, instructions, model and reasoning only."
-        )
-    return role
+    if (
+        isinstance(value, dict)
+        and isinstance(value.get("reasoning"), dict)
+        and value["reasoning"].keys() - {"effort", "summary"}
+    ):
+        message = "Role reasoning accepts only effort and summary"
+    else:
+        try:
+            return TypeAdapter(SubagentRole).validate_python(value)
+        except ValidationError:
+            message = (
+                "Invalid subagent role. Use description, instructions, model and reasoning only."
+            )
+    # Keep rejected settings out of both traceback locals and the exception chain.
+    del value
+    raise ValueError(message)
 
 
 @dataclass(kw_only=True)
