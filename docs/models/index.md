@@ -676,7 +676,11 @@ The SDK uses the Responses API by default, but many other LLM providers still do
 
 ### Chat Completions compatibility options
 
-When you route through Chat Completions, the SDK preserves compatibility by silently dropping Responses-only fields that Chat Completions cannot send, such as `previous_response_id`, `conversation_id`, the Responses API `prompt` field, or tool outputs that are not text-only. If you want those mismatches to fail fast during development, enable strict feature validation on the OpenAI provider:
+When you start a Chat Completions run, omit `conversation_id` and `previous_response_id` and keep `auto_previous_response_id=False`. Otherwise, the runner can send a tool result without the matching call. On resume, these defaults leave the settings saved in `RunState` unchanged.
+
+To [keep history across runs](../running_agents.md#choose-a-memory-strategy), use a session or pass `result.to_input_list()` with the next user message. If you redact data in `call_model_input_filter`, check earlier items each time the runner includes them.
+
+The OpenAI Chat Completions adapter warns when it ignores an explicit conversation ID, response ID, or reusable prompt. It also warns when it replaces a tool result that has no text. Set `strict_feature_validation=True` to raise an error in these cases. With `auto_previous_response_id=True` alone, a fresh run has no response ID to validate.
 
 ```python
 from agents import Agent, OpenAIProvider, RunConfig, Runner
