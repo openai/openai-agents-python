@@ -8046,6 +8046,7 @@ version = "1.0.0-alpha.4"
 dependencies = [
  "anyhow",
  "codex-agent-graph-store",
+ "codex-analytics",
  "codex-app-server-protocol",
  "codex-async-utils",
  "codex-code-mode-protocol",
@@ -8053,6 +8054,8 @@ dependencies = [
  "codex-core-api",
  "codex-exec-server",
  "codex-extension-api",
+ "codex-guardian-context",
+ "codex-guardian-reviewer",
  "codex-guardian-v2",
  "codex-history",
  "codex-login",

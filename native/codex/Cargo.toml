@@ -21,12 +21,15 @@ codex-async-utils = { git = "https://github.com/openai/codex", tag = "rust-v0.17
 codex-utils-rustls-provider = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 anyhow = "1"
 codex-agent-graph-store = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
+codex-analytics = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-app-server-protocol = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-code-mode-protocol = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-core = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-core-api = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-exec-server = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-extension-api = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
+codex-guardian-context = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
+codex-guardian-reviewer = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-guardian-v2 = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-history = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }
 codex-login = { git = "https://github.com/openai/codex", tag = "rust-v0.172.0" }

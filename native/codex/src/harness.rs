@@ -488,7 +488,7 @@ pub struct Session {
     resume_turn: Option<String>,
     pub(crate) thread: Arc<CodexThread>,
     pub thread_id: ThreadId,
-    manager: Arc<ThreadManager>,
+    pub(crate) manager: Arc<ThreadManager>,
     graph: Arc<AgentGraph>,
     _scratch: tempfile::TempDir,
     restored_items: usize,
