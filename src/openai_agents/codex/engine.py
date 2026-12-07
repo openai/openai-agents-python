@@ -911,6 +911,9 @@ def _prepare_session(
         raise ValueError("instructions_mode must be 'custom' or 'codex'")
     if agent.tool_mode not in (None, "direct"):
         raise ValueError("tool_mode must be 'direct' or None")
+    limit = agent.auto_compact_token_limit
+    if limit is not None and (type(limit) is not int or not 0 < limit < 2**63):
+        raise ValueError("auto_compact_token_limit must be a positive 64-bit integer")
     append = agent.instructions_mode == "codex"
     params: dict[str, Any] = {
         "approval_policy": policy,
@@ -925,6 +928,7 @@ def _prepare_session(
         "skip_project_instructions": not agent.load_project_instructions,
         "reasoning_effort": agent.reasoning.effort if agent.reasoning else None,
         "reasoning_summary": agent.reasoning.summary if agent.reasoning else None,
+        "auto_compact_token_limit": limit,
         "tool_mode": agent.tool_mode,
         "dynamic_tools": [
             {

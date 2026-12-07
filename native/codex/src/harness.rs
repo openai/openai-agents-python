@@ -69,6 +69,7 @@ struct OpenParams {
     instructions: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
+    auto_compact_token_limit: Option<i64>,
     tool_mode: Option<ToolMode>,
     dynamic_tools: Vec<DynamicToolSpec>,
     #[serde(default)]
@@ -806,6 +807,13 @@ async fn open_inner(
         .models_manager_for_config(&config)
         .get_model_info(&model, &config.to_models_manager_config())
         .await;
+    if let Some(limit) = params.auto_compact_token_limit {
+        config.model_auto_compact_token_limit = Some(
+            model_info
+                .auto_compact_token_limit()
+                .map_or(limit, |default| limit.min(default)),
+        );
+    }
     let bundled = params.base_instructions.is_none()
         && config.base_instructions.is_none()
         && config.model_catalog.is_none()
