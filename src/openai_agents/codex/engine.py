@@ -479,6 +479,8 @@ class Engine:
         text = _turn_input(input, text)
         if self._busy:
             raise EngineError("Engine is already busy")
+        if agent.output_type is not None and agent.output_type is not str:
+            raise ValueError("Use Agent.run() or Agent.stream() for structured answers.")
         _validate_max_turns(max_turns)
         self._busy = True
         result = None
@@ -554,14 +556,16 @@ class Engine:
                 params["state"] = state
             saved = state.get("sdk_settings")
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected = saved_version in (2, 3, 4, 5, 6)
-            if protected or state.get("version") in (2, 3, 4, 5, 6):
+            protected = saved_version in (2, 3, 4, 5, 6, 7)
+            if protected or state.get("version") in (2, 3, 4, 5, 6, 7):
                 from openai_agents.codex._settings import SessionSettings
 
                 if not protected or state.get("version") != saved_version:
                     raise RunError("Invalid policy snapshot", code="invalid_state")
                 settings = SessionSettings.read(saved)
-                if settings.version == 6 and input_guardrail is None:
+                if (
+                    settings.version == 6 or settings.needs_input_guardrail
+                ) and input_guardrail is None:
                     raise RunError(
                         "Supply input_guardrail= to resume this session",
                         code="session_bindings_required",
@@ -587,6 +591,7 @@ class Engine:
             save_settings
             or input_guardrail is not None
             or output_guarded
+            or agent.output_type is not None
             or _has_skill_settings(agent)
             or provider is not None
             or (state is not None and "sdk_settings" in state)
@@ -672,6 +677,7 @@ class Engine:
         on_model_response: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_checkpoint: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         check_output: Callable[[str], Awaitable[bool | None]] | None = None,
+        output_schema: dict[str, Any] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         items: list[RunItem] = []
         turn_id = None
@@ -684,7 +690,10 @@ class Engine:
                 observe["checkpoint_during_turn"] = True
             if self._filter is not None and self._filter.observe is not None:
                 observe["observe_model_responses"] = on_model_response is not None
-            native = self._start_request(method, {"text": text, "max_turns": max_turns, **observe})
+            params: dict[str, Any] = {"text": text, "max_turns": max_turns, **observe}
+            if output_schema is not None:
+                params["output_schema"] = output_schema
+            native = self._start_request(method, params)
             if control is None:
                 control = _TurnControl()
             control.bind(native, self._request_id)
@@ -893,6 +902,8 @@ def _add_handoffs(agent: Agent, params: dict[str, Any]) -> dict[str, Agent]:
             or not target.name.strip()
         ):
             raise ValueError("Each handoff target must be an Agent with a name")
+        if target.output_type is not None and target.output_type is not str:
+            raise ValueError("Structured answers cannot cross handoffs. Use Agent.as_tool().")
         name = transform_string_function_style(
             f"transfer_to_{target.name}", warn_on_whitespace=False
         )

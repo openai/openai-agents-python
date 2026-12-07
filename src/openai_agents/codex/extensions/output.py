@@ -62,7 +62,7 @@ async def accept_output(
     else:
         result = await source
 
-    text = result.final_output
+    text = result.output_text
     if text is None:
         raise OutputRejected("Turn completed without final text")
     for item in reversed(result.new_items):
