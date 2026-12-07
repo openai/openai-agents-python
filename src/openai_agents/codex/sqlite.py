@@ -5,11 +5,13 @@ import os
 import sqlite3
 import stat
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager, closing
+from copy import deepcopy
 from pathlib import Path
 
 from openai_agents.codex._threads import run_sync
+from openai_agents.codex.errors import RunError
 from openai_agents.codex.result import ConversationState
 from openai_agents.codex.store import StoredConversation, _busy, _validate_id
 
@@ -20,7 +22,22 @@ _RETIRED = bytes(100)
 class SQLiteSessionStorage:
     """Persist snapshots in a local database. Workers share the same file path."""
 
-    def __init__(self, path: str | os.PathLike[str]) -> None:
+    def __init__(
+        self, path: str | os.PathLike[str], *, checkpoint_during_turn: bool = False
+    ) -> None:
+        """Optionally checkpoint direct main-agent local tools during each turn.
+
+        Checkpointing requires direct tools, disabled native subagents and no
+        executor or handoffs. A crash after dispatch can leave an uncertain
+        effect. Resume then requires explicit application reconciliation with
+        `resolve_tool`, even when reopening without this option. Checked results
+        resume under a new prompt without invoking the original handlers again.
+        Checkpoints store transformed arguments in JSON form. For example, a
+        Python date is stored as an ISO date string. The live tool still gets
+        the original Python value.
+        Reopen the saved session after an interruption.
+        """
+        self.checkpoint_during_turn = checkpoint_during_turn
         if os.fspath(path) == ":memory:":
             raise ValueError("Use InMemorySessionStorage for sessions in memory")
         self._path = Path(path).resolve()
@@ -110,9 +127,74 @@ class SQLiteSessionStorage:
         stack = ExitStack()
         try:
             record = await run_sync(lambda: self._load(stack, conversation_id))
+            if self.checkpoint_during_turn:
+                record = _Checkpoint(record.state, lambda state: self._save(conversation_id, state))
             yield record
             state = record.state
             if state is not None:
                 await run_sync(lambda: self._save(conversation_id, state))
         finally:
             await run_sync(stack.close)
+
+    async def resolve_tool(
+        self,
+        session_id: str,
+        turn_id: str,
+        call_id: str,
+        *,
+        output: str,
+    ) -> None:
+        """Record an app-verified outcome for an uncertain call without running it.
+
+        Check the external system before supplying the model-visible result.
+        Both IDs must match a still-unresolved call. This does not retry the
+        handler, approve another call, or undo an effect. Use the current tool
+        output policies when deciding what text is safe to persist and disclose.
+        """
+        from openai_agents.codex._recovery import _read
+
+        _validate_id(turn_id)
+        _validate_id(call_id)
+        if not isinstance(output, str):
+            raise TypeError("Reconciliation requires text output")
+        async with self.lock(session_id) as record:
+            recovery = _read(record.state) if record.state is not None else None
+            call = recovery["calls"].get(call_id) if recovery is not None else None
+            if (
+                recovery is None
+                or recovery["turn_id"] != turn_id
+                or call is None
+                or "output" in call
+            ):
+                raise RunError("No matching unresolved tool call", code="tool_reconciliation_stale")
+            call["output"] = {
+                "success": True,
+                "contentItems": [{"type": "inputText", "text": output}],
+            }
+
+
+class _Checkpoint(StoredConversation):
+    """A private SQLite record that can commit without releasing its session lock."""
+
+    def __init__(
+        self, state: ConversationState | None, save: Callable[[ConversationState], None]
+    ) -> None:
+        super().__init__(state)
+        self._save = save
+
+    async def checkpoint(self, state: ConversationState) -> None:
+        saved = deepcopy(state)
+        committed = False
+
+        def save() -> None:
+            nonlocal committed
+            self._save(saved)
+            committed = True
+
+        try:
+            await run_sync(save)
+        finally:
+            # Cancellation can arrive after SQLite commits but before its await
+            # returns. Cleanup must see that commit before saving another state.
+            if committed:
+                self.state = saved

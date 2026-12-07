@@ -9,6 +9,7 @@ from types import EllipsisType
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
+from pydantic_core import to_jsonable_python
 from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
@@ -29,6 +30,7 @@ from openai_agents.codex.output_guardrail import FinalOutputGuardrail
 from openai_agents.codex.provider import ModelProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
+from openai_agents.codex.sqlite import _Checkpoint
 from openai_agents.codex.store import (
     SessionNotFound,
     SessionStorage,
@@ -40,6 +42,7 @@ from openai_agents.codex.usage import TokenUsage
 
 if TYPE_CHECKING:
     from openai_agents.codex.agent import Agent
+    from openai_agents.codex.approvals import ApprovalRequest
 
 
 _T = TypeVar("_T")
@@ -68,6 +71,9 @@ class _Turn:
         self.advance = asyncio.Event()
         self.reader: asyncio.Task[BaseException | None]
         self.observer: asyncio.Task[Any] | None = None
+        self.record: _Checkpoint | None = None
+        self.progress: ConversationState | None = None
+        self.progress_lock = asyncio.Lock()
         self.model_attempts: dict[str, tuple[Agent, str, str, str]] = {}
         self.guarded_observations: list[tuple[Agent, ModelRequest | ModelResponse]] = []
 
@@ -238,7 +244,27 @@ class Session:
                         self._state = record.state
                     elif self._storage is not None and record.state is not None:
                         raise EngineError(f"Session {self.id!r} already exists")
+                    if self._state is not None:
+                        from openai_agents.codex._recovery import check
+
+                        check(self._state)
                     agent = self._bind()
+                    if isinstance(record, _Checkpoint):
+                        from openai_agents.codex.tool import FunctionTool
+
+                        if (
+                            agent.tool_mode != "direct"
+                            or agent.subagents is not False
+                            or self._environment not in (..., None)
+                            or agent.handoffs
+                            or agent.guardian
+                            or any(not isinstance(tool, FunctionTool) for tool in agent.tools)
+                        ):
+                            raise RunError(
+                                "Turn checkpoints require direct local functions, subagents=False, "
+                                "no executor, no Guardian and no handoffs",
+                                code="unsupported_checkpoint_mode",
+                            )
                     if (
                         self._input_filter is not None
                         or self._observe_requests
@@ -387,6 +413,14 @@ class Session:
                     raise RunError(
                         "Stored session changed. Reopen it by ID.", code="session_changed"
                     )
+                if record.state is not None:
+                    from openai_agents.codex._recovery import check
+
+                    # Unknown effects also block another turn in this session.
+                    check(record.state)
+                if isinstance(record, _Checkpoint):
+                    turn.record = record
+                    turn.control.checkpoint = self._checkpoint_tool
                 try:
                     outcome = await self._forward(turn, text, callbacks)
                 except RunError as stopped:
@@ -399,10 +433,22 @@ class Session:
                     self._callbacks = None
                     await self._engine._close()
                 else:
-                    record.state = deepcopy(outcome.state)
+                    from openai_agents.codex._recovery import has_unknown
+
+                    if turn.progress is not None and (
+                        isinstance(outcome, _Interrupted) or has_unknown(turn.progress)
+                    ):
+                        record.state = deepcopy(turn.progress)
+                        outcome.state = deepcopy(turn.progress)
+                    else:
+                        record.state = deepcopy(outcome.state)
             self._state = record.state
             if self._output_guardrail is not None and isinstance(outcome, RunError):
                 # The native thread can still contain messages omitted from the snapshot.
+                self._callbacks = None
+                await self._engine._close()
+            elif turn.record is not None and isinstance(outcome, _Interrupted):
+                # Reopen to restore receipts saved just before callback cancellation.
                 self._callbacks = None
                 await self._engine._close()
             if (
@@ -443,6 +489,51 @@ class Session:
             turn.guarded_observations.clear()
             turn.model_attempts.clear()
             self._turn = None
+
+    async def _checkpoint_progress(self, data: dict[str, Any]) -> None:
+        from openai_agents.codex._recovery import progress
+
+        turn = self._turn
+        assert turn is not None and turn.record is not None
+        async with turn.progress_lock:
+            state = progress(data["state"], data["turn_id"], turn.progress)
+            state["session_id"] = self.id
+            await self._save_progress(turn, state)
+
+    async def _save_progress(self, turn: _Turn, state: ConversationState) -> None:
+        assert turn.record is not None
+        try:
+            await turn.record.checkpoint(state)
+        finally:
+            # Publish a completed save even when its acknowledgment was cancelled.
+            if turn.record.state == state:
+                turn.progress = state
+                self._state = deepcopy(state)
+
+    async def _checkpoint_tool(
+        self, request: ApprovalRequest, arguments: dict[str, Any], output: dict[str, Any] | None
+    ) -> None:
+        from openai_agents.codex._recovery import _read
+
+        turn = self._turn
+        assert turn is not None and turn.record is not None
+        async with turn.progress_lock:
+            assert turn.progress is not None
+            state = ConversationState(deepcopy(turn.progress))
+            recovery = _read(state)
+            assert recovery is not None and recovery["turn_id"] == request.turn_id
+            if output is None:
+                if request.call_id in recovery["calls"]:
+                    raise RunError("Repeated tool call identity", code="invalid_state")
+                recovery["calls"][request.call_id] = {
+                    "name": request.details["tool"],
+                    "arguments": to_jsonable_python(arguments),
+                }
+            elif request.call_id in recovery["calls"]:
+                recovery["calls"][request.call_id]["output"] = deepcopy(output)
+            else:
+                return  # Approval or validation rejected the call before dispatch.
+            await self._save_progress(turn, state)
 
     async def _model_request(self, generation: str, request: ModelRequest) -> None:
         turn = self._turn
@@ -527,6 +618,7 @@ class Session:
                 turn.control,
                 on_handoff=activate,
                 on_model_response=self._model_response if self._observe_responses else None,
+                on_checkpoint=self._checkpoint_progress if turn.record is not None else None,
                 max_turns=turn.max_turns,
                 check_output=check_output if self._output_guardrail is not None else None,
             )

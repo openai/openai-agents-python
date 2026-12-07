@@ -1159,6 +1159,22 @@ pub async fn run_turn(
         {
             continue;
         }
+        if params["checkpoint_during_turn"] == true
+            && root
+            && matches!(
+                &msg,
+                EventMsg::UserMessage(_) | EventMsg::DynamicToolCallRequest(_)
+            )
+        {
+            let state = ConversationState::capture_progress(&source, &turn_id).await?;
+            crate::send(
+                output,
+                json!({"method": "turn/checkpoint", "params": {
+                    "state": state, "turn_id": turn_id
+                }}),
+            )
+            .await?;
+        }
         if callbacks
             .handle(&msg, id, &source, root.then_some(&events), stopping)
             .await?

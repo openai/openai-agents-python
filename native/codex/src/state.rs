@@ -7,6 +7,7 @@ use codex_core::config::Config;
 use codex_core_api::{AbsolutePathBuf, CodexThread, DynamicToolSpec, EventMsg, ThreadManager};
 use codex_history::{InitialHistory, ResponseItemEnvelope, ResumedHistory, RolloutItem};
 use codex_protocol::AgentPath;
+use codex_protocol::dynamic_tools::DynamicToolResponse;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::{ContentItem, ContentItemMetadata, ResponseItem};
 use codex_protocol::protocol::{
@@ -29,12 +30,31 @@ pub(crate) const EXPLICIT_SKILLS: &str = "agents_explicit_skills";
 #[derive(Serialize, Deserialize)]
 pub struct ConversationState {
     version: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "sdk_recovery"
+    )]
+    recovery: Option<ToolRecovery>,
     #[serde(default)]
     codex_revision: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     children: Vec<StoredThreadHistory>,
     #[serde(flatten)]
     history: StoredThreadHistory,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ToolRecovery {
+    version: u32,
+    turn_id: String,
+    calls: HashMap<String, RecoveredTool>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecoveredTool {
+    name: String,
+    output: Option<DynamicToolResponse>,
 }
 
 impl ConversationState {
@@ -90,9 +110,39 @@ impl ConversationState {
         Ok(Self {
             children,
             version: STATE_VERSION,
+            recovery: None,
             codex_revision: env!("CODEX_REVISION").to_owned(),
             history,
         })
+    }
+
+    /// Save actual accepted input and calls as interrupted work, omitting unchecked answers.
+    pub async fn capture_progress(thread: &CodexThread, turn_id: &str) -> Result<Self> {
+        thread.flush_rollout().await?;
+        let history = thread.load_history(false).await?;
+        let mut state = Self {
+            children: Vec::new(),
+            version: STATE_VERSION,
+            recovery: None,
+            codex_revision: env!("CODEX_REVISION").to_owned(),
+            history,
+        };
+        state.discard_output(turn_id)?;
+        state
+            .history
+            .items
+            .push(RolloutItem::EventMsg(EventMsg::TurnAborted(
+                codex_protocol::protocol::TurnAbortedEvent {
+                    root_turn_id: None,
+                    turn_id: Some(turn_id.to_owned()),
+                    reason: TurnAbortReason::Interrupted,
+                    error: None,
+                    started_at: None,
+                    completed_at: None,
+                    duration_ms: None,
+                },
+            )));
+        Ok(state)
     }
 
     /// Exclude the root turn's assistant messages from both model replay and event history.
@@ -134,6 +184,95 @@ impl ConversationState {
         Ok(())
     }
 
+    fn restore_tool_results(&mut self, recovery: ToolRecovery) -> Result<()> {
+        use codex_protocol::models::{
+            FunctionCallOutputBody, FunctionCallOutputContentItem, FunctionCallOutputPayload,
+        };
+
+        ensure!(recovery.version == 1, "unsupported tool recovery version");
+        ensure!(
+            self.children.is_empty(),
+            "tool recovery excludes native children"
+        );
+        let terminal = self
+            .history
+            .items
+            .pop()
+            .context("missing recovery interruption")?;
+        ensure!(
+            matches!(&terminal, RolloutItem::EventMsg(EventMsg::TurnAborted(event))
+                if event.turn_id.as_deref() == Some(recovery.turn_id.as_str())
+                    && event.reason == TurnAbortReason::Interrupted && event.error.is_none()),
+            "invalid recovery interruption"
+        );
+        let mut in_turn = false;
+        let mut calls = Vec::new();
+        let mut call_ids = HashSet::new();
+        let mut outputs = HashSet::new();
+        for item in &self.history.items {
+            if let RolloutItem::EventMsg(EventMsg::TurnStarted(event)) = item {
+                in_turn = event.turn_id == recovery.turn_id;
+            }
+            if !in_turn {
+                continue;
+            }
+            if let RolloutItem::ResponseItem(row) = item {
+                match &row.item {
+                    ResponseItem::FunctionCall { call_id, name, .. } => {
+                        ensure!(
+                            call_ids.insert(call_id.clone()),
+                            "duplicate recovered call ID"
+                        );
+                        calls.push((call_id.clone(), name.clone()));
+                    }
+                    ResponseItem::FunctionCallOutput {
+                        call_id: Some(id), ..
+                    } => {
+                        outputs.insert(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut receipts = recovery.calls;
+        for (call_id, name) in calls {
+            let Some(call) = receipts.remove(&call_id) else {
+                continue;
+            };
+            ensure!(name == call.name, "missing matching recovered tool call");
+            let result = call
+                .output
+                .context("tool outcome requires application reconciliation")?;
+            if outputs.contains(&call_id) {
+                continue;
+            }
+            let output = FunctionCallOutputPayload {
+                body: FunctionCallOutputBody::ContentItems(
+                    result
+                        .content_items
+                        .into_iter()
+                        .map(FunctionCallOutputContentItem::from)
+                        .collect(),
+                ),
+                success: Some(result.success),
+            };
+            self.history.items.push(RolloutItem::ResponseItem(
+                ResponseItem::FunctionCallOutput {
+                    id: None,
+                    call_id: Some(call_id),
+                    name: None,
+                    namespace: None,
+                    output,
+                    internal_chat_message_metadata_passthrough: None,
+                }
+                .into(),
+            ));
+        }
+        ensure!(receipts.is_empty(), "missing matching recovered tool call");
+        self.history.items.push(terminal);
+        Ok(())
+    }
+
     pub async fn restore(
         mut self,
         store: &InMemoryThreadStore,
@@ -146,6 +285,9 @@ impl ConversationState {
             "unsupported state version {}",
             self.version
         );
+        if let Some(recovery) = self.recovery.take() {
+            self.restore_tool_results(recovery)?;
+        }
         ensure!(
             prepared(&self.history.items) || resumable_turn(&self.history.items).is_some(),
             "state must end at a completed or interrupted turn"
