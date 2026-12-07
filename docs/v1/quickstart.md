@@ -32,13 +32,13 @@ If activation fails, stop here. Before installing, run `python -c "import sys; p
 
 ## 2. Install v1
 
-With your [virtual environment](#1-choose-a-python-environment) active, run the command for your platform. Each command verifies the SHA-256 hash of its [GitHub release wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.4). A plain `pip install openai-agents` can select v0.
+With your [virtual environment](#1-choose-a-python-environment) active, run the command for your platform. Each command verifies the SHA-256 hash of its [GitHub release wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.5). A plain `pip install openai-agents` can select v0.
 
 <details class="install" markdown="1">
 <summary>macOS 11 or newer (Apple Silicon)</summary>
 
 ```sh
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-macosx_11_0_arm64.whl#sha256=f70e1696a01c83a8082e8e3fed676022005681e6d1987e3d18a9fe77baf6dd6e"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-macosx_11_0_arm64.whl#sha256=a020465f056e8e5fcd31b0d5cf88b5b472c91b6d86344c88ef59b2e0a5f42355"
 ```
 
 </details>
@@ -47,7 +47,7 @@ python -m pip install --only-binary=:all: "https://github.com/openai/openai-agen
 <summary>Linux x86-64 (glibc 2.28 or newer)</summary>
 
 ```sh
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=d2a45e49bae501d10a196b812ae3ba2b252be384e3e60891b9c51158fb7017e9"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=71a21c645ad38d2604cdc7edf4b23cdd50d93b73e63c4393e541e1d19f925537"
 ```
 
 </details>
@@ -56,7 +56,7 @@ python -m pip install --only-binary=:all: "https://github.com/openai/openai-agen
 <summary>Linux ARM64 (glibc 2.28 or newer)</summary>
 
 ```sh
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=dd4589c1ebac43b76d4f85036725092fa153788fce28c5b993a26f46cf94014d"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=2126cf2648a3850fc25f65f5fd649dec98f02212dbd8ebd8441d779bc069c604"
 ```
 
 </details>
@@ -65,20 +65,23 @@ python -m pip install --only-binary=:all: "https://github.com/openai/openai-agen
 <summary>Windows x64</summary>
 
 ```powershell
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-win_amd64.whl#sha256=1295f9d12af5fbb447b6e71757a71a38513c7e8e6591a9336c00f32388d270b0"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-win_amd64.whl#sha256=60b1a0d786c72f73a483e0f4838b3321cd086a4592f4db24e5df86f0bb5a4dbc"
 ```
 
 </details>
 
 ## 3. Check the installation
 
-Run the offline check. It needs no API key and makes no model request.
+Check the SDK and the embedded Codex runtime separately. Neither command needs an API key or makes a model request.
 
 ```sh
+python -I -c "from openai_agents import __version__; print(__version__)"
 python -I -m openai_agents.codex
 ```
 
-Expect `0.172.0`, the version of the embedded Codex runtime. If the check fails, run `python -m pip show openai-agents`. Confirm that the active environment contains SDK version `1.0.0a4`.
+Expect `1.0.0a5` for the SDK and `0.172.0` for Codex. Different SDK releases can include the same Codex version.
+
+If either check fails, run `python -m pip show openai-agents` to see the installed version and location. If the SDK version differs, [install the wheel for your platform](#2-install-v1) in the active environment and check again.
 
 <a id="4-run-the-tutor"></a>
 

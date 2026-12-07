@@ -1,6 +1,6 @@
 # Install v1 and run a Codex session
 
-The [OpenAI Agents SDK GitHub release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.4) provides platform wheels with the Codex engine. pip installs the matching helper binaries.
+The [OpenAI Agents SDK GitHub release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.5) provides platform wheels with the Codex engine. pip installs the matching helper binaries.
 
 - [Install v1](#install-v1) and [run a first turn](#run-your-first-turn).
 - [Save conversations](#run-and-resume-a-conversation) and [choose an executor](#choose-where-to-run-commands).
@@ -47,10 +47,11 @@ These Modal releases expose different sandbox APIs. Use separate virtual environ
 ### Check the installation
 
 ```sh
+python -I -c "from openai_agents import __version__; print(__version__)"
 python -I -m openai_agents.codex
 ```
 
-The command loads the native extension and prints `0.172.0`, the linked Codex version. It needs no API key and makes no model request. The SDK package version is `1.0.0a4`.
+The first command prints the SDK version, `1.0.0a5`. The second loads the native extension and prints the Codex version, `0.172.0`. Neither command needs an API key or makes a model request.
 
 ## Run your first turn
 

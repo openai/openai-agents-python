@@ -2,7 +2,7 @@
 
 The OpenAI Agents SDK keeps the `openai-agents` distribution name in v1 and moves imports from `agents` to `openai_agents`. Keep the Python loop with Classic, or port a text workflow to Codex. The wheel has no `agents` alias. Changing imports doesn't migrate code or conversations automatically.
 
-Keep your v0 dependency lock. [Install v1 in a separate virtual environment](docs/v1/quickstart.md) using a wheel from the [GitHub release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.4). The package version is `1.0.0a4` and the embedded Codex version is `0.172.0`. Test one workflow at a time. Classic support during v1.x focuses on major bugs and security fixes. For a shorter overview, see [plan a v1 migration](docs/v1/migration.md).
+Keep your v0 dependency lock. [Install v1 in a separate virtual environment](docs/v1/quickstart.md) using a wheel from the [GitHub release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.5). The package version is `1.0.0a5` and the embedded Codex version is `0.172.0`. Test one workflow at a time. Classic support during v1.x focuses on major bugs and security fixes. For a shorter overview, see [plan a v1 migration](docs/v1/migration.md).
 
 ## Update existing imports
 

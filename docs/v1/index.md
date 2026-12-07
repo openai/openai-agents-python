@@ -51,7 +51,7 @@ print(result.output_text)
 
 ## Installation
 
-Use standard 64-bit CPython 3.10–3.14. Install the OpenAI Agents SDK from the [GitHub release wheels](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.4), which include the Codex runtime. A plain `pip install openai-agents` can install v0.
+Use standard 64-bit CPython 3.10–3.14. Install the OpenAI Agents SDK from the [GitHub release wheels](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.5), which include the Codex runtime. A plain `pip install openai-agents` can install v0.
 
 Open a terminal in a new folder. Choose your platform to create a virtual environment, install the SDK, and check it offline. The macOS wheel requires Apple Silicon.
 
@@ -60,7 +60,8 @@ Open a terminal in a new folder. Choose your platform to create a virtual enviro
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-macosx_11_0_arm64.whl#sha256=f70e1696a01c83a8082e8e3fed676022005681e6d1987e3d18a9fe77baf6dd6e"
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-macosx_11_0_arm64.whl#sha256=a020465f056e8e5fcd31b0d5cf88b5b472c91b6d86344c88ef59b2e0a5f42355"
+.venv/bin/python -I -c "from openai_agents import __version__; print(__version__)"
 .venv/bin/python -I -m openai_agents.codex
 ```
 
@@ -71,7 +72,8 @@ python3 -m venv .venv
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=d2a45e49bae501d10a196b812ae3ba2b252be384e3e60891b9c51158fb7017e9"
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=71a21c645ad38d2604cdc7edf4b23cdd50d93b73e63c4393e541e1d19f925537"
+.venv/bin/python -I -c "from openai_agents import __version__; print(__version__)"
 .venv/bin/python -I -m openai_agents.codex
 ```
 
@@ -82,7 +84,8 @@ python3 -m venv .venv
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=dd4589c1ebac43b76d4f85036725092fa153788fce28c5b993a26f46cf94014d"
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=2126cf2648a3850fc25f65f5fd649dec98f02212dbd8ebd8441d779bc069c604"
+.venv/bin/python -I -c "from openai_agents import __version__; print(__version__)"
 .venv/bin/python -I -m openai_agents.codex
 ```
 
@@ -93,13 +96,14 @@ python3 -m venv .venv
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.4/openai_agents-1.0.0a4-cp310-abi3-win_amd64.whl#sha256=1295f9d12af5fbb447b6e71757a71a38513c7e8e6591a9336c00f32388d270b0"
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-win_amd64.whl#sha256=60b1a0d786c72f73a483e0f4838b3321cd086a4592f4db24e5df86f0bb5a4dbc"
+.\.venv\Scripts\python.exe -I -c "from openai_agents import __version__; print(__version__)"
 .\.venv\Scripts\python.exe -I -m openai_agents.codex
 ```
 
 </details>
 
-The last command should print `0.172.0`, the Codex runtime version. If a command fails, [troubleshoot setup](quickstart.md#troubleshoot-setup) before continuing.
+The last two commands should print `1.0.0a5` for the SDK and `0.172.0` for the Codex runtime. If a command fails, [troubleshoot setup](quickstart.md#troubleshoot-setup) before continuing.
 
 ### Run the example
 

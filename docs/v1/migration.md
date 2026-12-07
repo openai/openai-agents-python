@@ -2,7 +2,7 @@
 
 # Migrating from v0
 
-v0 and v1 of the OpenAI Agents SDK use the same `openai-agents` distribution name. Keep your v0 dependency lock and [install v1 in a separate environment](quickstart.md) using a wheel from the [GitHub release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.4). The import selects the runtime. The wheel uses `openai_agents` and has no `agents` alias.
+v0 and v1 of the OpenAI Agents SDK use the same `openai-agents` distribution name. Keep your v0 dependency lock and [install v1 in a separate environment](quickstart.md) using a wheel from the [GitHub release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.5). The import selects the runtime. The wheel uses `openai_agents` and has no `agents` alias.
 
 <a id="keep-a-workflow-on-the-python-loop"></a>
 
