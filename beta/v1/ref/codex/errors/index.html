@@ -2660,11 +2660,13 @@
 
 
         <p>A failed run with the items and usage observed before the failure.</p>
-<p>For <code>input_rejected</code> or <code>input_guardrail_failed</code>, no turn started.
-The live session remains open. <code>state</code> holds its last snapshot, if any.</p>
+<p>On initial input, <code>input_rejected</code> or <code>input_guardrail_failed</code> means
+no turn started. The open session keeps its last snapshot in <code>state</code>.
+On <code>Session.steer()</code>, these errors reject only the correction. The
+turn continues. Use <code>session.snapshot()</code> to read the last saved state.</p>
 <p>For <code>output_rejected</code> or <code>output_guardrail_failed</code>, resume from <code>state</code>
-with a live output guardrail. The session closes after saving completed
-tool calls and results without the turn's assistant messages.</p>
+with the agent and any required guardrails. The session closes after
+saving completed tool calls and results without the turn's assistant messages.</p>
 <p>For a settled <code>cyber_policy</code> failure, pass <code>state</code> to a new turn or continue
 the open session. Usage covers completed responses. The failing response ID
 is in <code>details["response_id"]</code> when available, otherwise it is <code>None</code>.

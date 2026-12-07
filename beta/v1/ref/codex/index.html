@@ -2056,6 +2056,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Session.active_turn_id" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        active_turn_id
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.Session.steer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        steer
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Session.cancel" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4947,6 +4969,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Session.active_turn_id" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        active_turn_id
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.Session.steer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        steer
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Session.cancel" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7401,11 +7445,13 @@ replaying the turn or tool call is safe, even when the value is True.</p>
 
 
         <p>A failed run with the items and usage observed before the failure.</p>
-<p>For <code>input_rejected</code> or <code>input_guardrail_failed</code>, no turn started.
-The live session remains open. <code>state</code> holds its last snapshot, if any.</p>
+<p>On initial input, <code>input_rejected</code> or <code>input_guardrail_failed</code> means
+no turn started. The open session keeps its last snapshot in <code>state</code>.
+On <code>Session.steer()</code>, these errors reject only the correction. The
+turn continues. Use <code>session.snapshot()</code> to read the last saved state.</p>
 <p>For <code>output_rejected</code> or <code>output_guardrail_failed</code>, resume from <code>state</code>
-with a live output guardrail. The session closes after saving completed
-tool calls and results without the turn's assistant messages.</p>
+with the agent and any required guardrails. The session closes after
+saving completed tool calls and results without the turn's assistant messages.</p>
 <p>For a settled <code>cyber_policy</code> failure, pass <code>state</code> to a new turn or continue
 the open session. Usage covers completed responses. The failing response ID
 is in <code>details["response_id"]</code> when available, otherwise it is <code>None</code>.
@@ -9997,6 +10043,70 @@ Idle calls do nothing. Use <code>interrupt()</code> to cancel active tools immed
     <div class="doc doc-contents ">
 
         <p>Stop the active turn and wait until its snapshot is ready. Idle calls do nothing.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.Session.active_turn_id" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">active_turn_id</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">active_turn_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>The running turn's ID after it starts, or None while idle or starting.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.Session.steer" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">steer</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">steer</span><span class="p">(</span><span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">turn_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Check and submit a correction to this exact active turn.</p>
+<p>Return when Codex accepts the correction. To confirm it reached history,
+wait for the turn to finish and inspect its state or <code>snapshot()</code>.
+The input guardrail checks this text separately. Stale or idle IDs raise a
+<code>RunError</code> with code <code>stale_turn</code> without starting another turn.
+Cancellation before submission prevents steering. Codex may accept a
+correction submitted before cancellation. Inspect the settled checkpoint before retrying.</p>
 
 
     </div>
