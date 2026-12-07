@@ -680,7 +680,11 @@ SDK 默认使用 Responses API，但许多其他 LLM 提供商仍不支持它。
 
 ### Chat Completions 兼容性选项 {#chat-completions-compatibility-options}
 
-通过 Chat Completions 路由时，SDK 会静默丢弃 Chat Completions 无法发送的仅限 Responses 字段，以保持兼容性，例如 `previous_response_id`、`conversation_id`、Responses API 的 `prompt` 字段，或并非纯文本的工具输出。如果希望在开发过程中让这些不匹配快速失败，请在OpenAI提供商上启用严格功能验证：
+开始 Chat Completions 运行时，请省略 `conversation_id` 和 `previous_response_id`，并保持 `auto_previous_response_id=False`。否则，Runner 可能会发送工具结果，却没有发送对应的调用。恢复运行时，这些默认值不会改变 `RunState` 中保存的设置。
+
+如需[跨运行保留历史记录](../running_agents.md#choose-a-memory-strategy)，请使用会话，或将 `result.to_input_list()` 与下一条用户消息一并传入。如果在 `call_model_input_filter` 中对数据进行脱敏，请在 Runner 每次包含较早的输入项时都检查这些项。
+
+当 OpenAI Chat Completions 适配器忽略显式设置的对话 ID、响应 ID 或可复用提示词时，会发出警告。如果适配器替换了不含文本的工具结果，也会发出警告。设置 `strict_feature_validation=True` 可在这些情况下抛出错误。如果仅设置 `auto_previous_response_id=True`，新运行中没有可供验证的响应 ID。
 
 ```python
 from agents import Agent, OpenAIProvider, RunConfig, Runner

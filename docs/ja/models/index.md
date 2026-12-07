@@ -677,7 +677,11 @@ SDK はデフォルトで Responses API を使用しますが、他の多くの 
 
 ### Chat Completions の互換性オプション {#chat-completions-compatibility-options}
 
-Chat Completions を介してルーティングする場合、SDK は、Chat Completions では送信できない Responses 専用フィールドを暗黙的に削除することで互換性を維持します。これには `previous_response_id`、`conversation_id`、Responses API の `prompt` フィールド、テキストのみではないツール出力などが含まれます。開発中にこれらの不一致を即座に失敗させる場合は、OpenAI プロバイダーで厳格な機能検証を有効にします。
+Chat Completions の実行を開始する場合は、`conversation_id` と `previous_response_id` を指定せず、`auto_previous_response_id=False` を維持してください。そうしないと、Runner が対応する呼び出しを含めずにツールの実行結果を送信することがあります。再開時には、これらのデフォルト設定でも `RunState` に保存された設定はそのまま維持されます。
+
+実行間で[履歴を保持する](../running_agents.md#choose-a-memory-strategy)には、セッションを使用するか、次のユーザーメッセージとともに `result.to_input_list()` を渡してください。`call_model_input_filter` でデータを伏せる場合は、Runner が以前の項目を入力に含めるたびに、それらも確認してください。
+
+OpenAI Chat Completions アダプターは、明示的な会話 ID、レスポンス ID、または再利用可能なプロンプトを無視する場合に警告を出します。また、テキストを含まないツールの実行結果を置き換える場合にも警告を出します。これらの場合にエラーを発生させるには、`strict_feature_validation=True` を設定してください。`auto_previous_response_id=True` だけを指定した新しい実行では、検証対象のレスポンス ID がまだ存在しません。
 
 ```python
 from agents import Agent, OpenAIProvider, RunConfig, Runner
