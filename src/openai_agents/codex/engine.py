@@ -332,12 +332,9 @@ class _TurnControl:
             # change the arguments after their approval.
             arguments = deepcopy(arguments)
         if tool.needs_approval:
-            if (
-                self.pending_approval is not None
-                and tool.approval_revision is not None
-                and approval_current is None
-            ):
-                await self.pending_approval(request, tool, arguments)
+            save_approval = self.pending_approval if tool.approval_revision is not None else None
+            if save_approval is not None and approval_current is None:
+                await save_approval(request, tool, arguments)
             review = deepcopy(request)
             review.details["arguments"] = deepcopy(arguments)
             approved = False
@@ -348,6 +345,7 @@ class _TurnControl:
                     deadline=deadline,
                     tool_name=tool.name,
                     call_id=request.call_id,
+                    pending_approval=save_approval is not None or approval_current is not None,
                 )
                 if not isinstance(approved, bool):
                     raise ToolError(

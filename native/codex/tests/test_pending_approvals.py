@@ -9,6 +9,7 @@ import sys
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from threading import Event
 from typing import Annotated
 
 import pytest
@@ -20,6 +21,7 @@ from openai_agents.codex import (
     FunctionTool,
     RunError,
     SQLiteSessionStorage,
+    ToolError,
     ToolGuardrailFunctionOutput as Decision,
     function_tool,
 )
@@ -788,3 +790,76 @@ def test_bare_recoverable_approval_cannot_swallow_cancellation_and_dispatch(mock
 
     asyncio.run(asyncio.wait_for(run(), 15))
     assert not effects and len(mock_model.requests) == 1
+
+
+@pytest.mark.parametrize("mode", ["run", "stream"])
+def test_waiting_approvals_leave_capacity_for_guardrails(mock_model, tmp_path, mode):
+    script_pending(mock_model)
+    worker(tmp_path, mode, "pending", variant="bare")
+    seen = []
+
+    @function_tool(needs_approval=True, approval_revision="reserve-account-a-v1")
+    def write(value: int) -> str:
+        seen.append(f"write {value}")
+        return "Written."
+
+    @function_tool(input_guardrail=lambda _: Decision.allow())
+    def read() -> str:
+        seen.append("read")
+        return "Value."
+
+    async def run():
+        storage, sid, tid = await pending(tmp_path)
+        loop = asyncio.get_running_loop()
+        entered: asyncio.Queue[str] = asyncio.Queue()
+        release = Event()
+
+        def wait_for_review(request):
+            loop.call_soon_threadsafe(entered.put_nowait, request.call_id)
+            release.wait()
+            return False
+
+        agent = Agent(
+            model="test",
+            tool_mode="direct",
+            subagents=False,
+            tools=[write],
+            approval_handler=wait_for_review,
+            max_function_tool_concurrency=32,
+        )
+        mock_model.respond(
+            *[
+                {
+                    "type": "function_call",
+                    "name": "write",
+                    "call_id": f"write-{i}",
+                    "arguments": json.dumps({"value": i}),
+                }
+                for i in range(32)
+            ]
+        )
+        async with agent.session(storage=storage) as current:
+            if mode == "run":
+                task = asyncio.create_task(current.run("Write."))
+            else:
+                task = asyncio.create_task(current.stream("Write.").get_final_result())
+            try:
+                assert len({await entered.get() for _ in range(32)}) == 32
+                mock_model.call("read", {}, call_id="read")
+                mock_model.reply("Checked.")
+                reader = Agent(model="test", tool_mode="direct", subagents=False, tools=[read])
+                assert (await reader.run("Read.")).output_text == "Checked."
+                mock_model.reply("Refused.")
+                # Resuming cannot bypass the full approval limit. Refusing needs no slot.
+                resumed = replace(agent, approval_handler=lambda _: True)
+                with pytest.raises(ToolError, match="capacity exhausted"):
+                    await resumed.resume_approval(
+                        sid, storage=storage, turn_id=tid, call_id="write"
+                    )
+                await storage.deny_approval(sid, tid, "write")
+            finally:
+                release.set()
+                await task
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+    assert seen == ["read"]

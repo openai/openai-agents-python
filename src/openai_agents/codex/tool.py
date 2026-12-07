@@ -86,7 +86,8 @@ class FunctionTool:
     approval when the tool has no other policies.
     Callbacks must not perform protected effects: timeouts discard late results
     but cannot stop synchronous threads or cancellation-resistant application code.
-    Each process allows 32 concurrent evaluations and 32 synchronous workers.
+    Tool and turn policies share 32 concurrent evaluations and 32 synchronous
+    workers per process. See `approval_revision` for the separate approval limits.
     A timed-out task or thread keeps its slot until it exits. If a required
     slot is unavailable, the check fails before dispatch.
     This policy does not redact native call history or model events.
@@ -106,6 +107,9 @@ class FunctionTool:
     Set with needs_approval=True and SQLite turn checkpoints. Change it when
     the implementation, destination/account or policy semantics change. Resume
     requires the same declaration and revision plus a fresh app decision.
+    Checkpointed approval handlers share a separate limit of 32 evaluations
+    and 32 synchronous workers per process, including after a restart.
+    When those slots are full, you can still deny a pending call.
     Return plain JSON values from the input transform if a later worker must
     be able to approve the call. If conversion changes a Python type, a later
     worker can only deny the call with `storage.deny_approval()`.
