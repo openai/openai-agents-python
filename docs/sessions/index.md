@@ -81,6 +81,8 @@ Return the final list of input items that should be sent to the model.
 
 The callback receives copies of both lists, so you can safely mutate them. The SDK uses the returned list to prepare the model input and separately identifies which items to append to the session. Reordering or filtering history does not save old items again.
 
+The next two callbacks assume each saved turn contains exactly two items, a user message followed by an assistant reply. For turns with reasoning or tool calls, see [Limiting retrieved history](#limiting-retrieved-history).
+
 ```python
 from agents import Agent, RunConfig, Runner, SQLiteSession
 
@@ -103,7 +105,7 @@ result = await Runner.run(
 
 To rewrite current-turn items, edit them in place or replace them with fresh objects in `new_input`, then return those same objects. You can build a new list, as `keep_recent_history` does above. If you return a copy without putting it in `new_input`, the SDK can match it to a history item with the same fields and values, even one you omitted from the returned list. In that case, the model sees the rewrite, but the SDK does not append it to the session.
 
-In a conversation with just one user message and one assistant reply per turn, the last two history items are the previous exchange. The following callback keeps that exchange in the model input and trims whitespace from the new messages. It expects each item in `new_input` to be a user message dictionary with string `content`.
+The following callback keeps the previous exchange and trims whitespace from the new messages. It expects each item in `new_input` to be a user message dictionary with string `content`.
 
 ```python
 def trim_user_messages(history, new_input):
@@ -117,15 +119,27 @@ If you need a later final pass immediately before the model call, use [`call_mod
 
 ## Limiting retrieved history
 
-Use [`SessionSettings`][agents.memory.SessionSettings] to control how much history is fetched before each run.
+Use [`SessionSettings`][agents.memory.SessionSettings] to control how much history the runner retrieves. To override the session's limit for one run, use [`RunConfig.session_settings`][agents.run.RunConfig.session_settings].
 
--   `SessionSettings(limit=None)` (default): retrieve all available session items
--   `SessionSettings(limit=N)`: retrieve only the most recent `N` items
+-   `SessionSettings(limit=None)` on a run uses the session's default. Leave the limit unset on both to retrieve all available history.
+-   `SessionSettings(limit=N)` retrieves up to `N` of the most recent items when `N` is a positive integer.
 
-You can apply this per run via [`RunConfig.session_settings`][agents.run.RunConfig.session_settings]:
+An item limit can split a turn. The Responses API can reject a request that includes a function call without [the reasoning item that came with it](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context).
+
+To keep a limit, you can skip any partial turn at the start of the retrieved history. This example assumes each saved turn is complete and starts with its only user message. If the runner retrieves some items but no user message, the callback raises `ValueError` before the model request. Increase the limit to include the most recent turn.
 
 ```python
 from agents import Agent, RunConfig, Runner, SessionSettings, SQLiteSession
+
+
+def keep_complete_turns(history, new_input):
+    if not history:
+        return new_input
+    for index, item in enumerate(history):
+        if item.get("role") == "user":
+            return history[index:] + new_input
+    raise ValueError("Increase the history limit to include a complete turn.")
+
 
 agent = Agent(name="Assistant")
 session = SQLiteSession("conversation_123")
@@ -134,11 +148,12 @@ result = await Runner.run(
     agent,
     "Summarize our recent discussion.",
     session=session,
-    run_config=RunConfig(session_settings=SessionSettings(limit=50)),
+    run_config=RunConfig(
+        session_settings=SessionSettings(limit=50),
+        session_input_callback=keep_complete_turns,
+    ),
 )
 ```
-
-If your session implementation exposes default session settings, each non-`None` value in `RunConfig.session_settings` overrides the corresponding default for that run. This is useful for long conversations where you want to cap retrieval size without changing the session's default behavior.
 
 ## Memory operations
 
