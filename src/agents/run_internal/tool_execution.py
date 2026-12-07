@@ -100,6 +100,7 @@ from ..tool_guardrails import (
     ToolOutputGuardrailResult,
 )
 from ..tracing import Span, SpanError, function_span, get_current_trace
+from ..tracing.provider import _function_tool_id_callback
 from ..util import _coro, _error_tracing
 from ..util._approvals import evaluate_function_tool_approval
 from ..util._asyncio_tasks import _consume_future_exception, gather_with_cancel
@@ -1845,7 +1846,11 @@ class _FunctionToolBatchExecutor:
             or get_function_tool_trace_name(func_tool)
             or func_tool.name
         )
-        with function_span(trace_tool_name) as span_fn:
+        span = function_span(trace_tool_name)
+        notify = None if self.config.tracing_disabled else _function_tool_id_callback(span)
+        with span as span_fn:
+            if notify is not None and tool_call.call_id:
+                notify(tool_call.call_id)
             tool_context_namespace = get_tool_call_namespace(raw_tool_call)
             if tool_context_namespace is None:
                 tool_context_namespace = get_tool_call_namespace(tool_call)

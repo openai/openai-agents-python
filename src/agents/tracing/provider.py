@@ -17,6 +17,7 @@ from ..logger import log_model_and_tool_action_error, logger
 from .config import TracingConfig
 from .processor_interface import TracingProcessor
 from .scope import Scope
+from .span_data import FunctionSpanData
 from .spans import NoOpSpan, Span, SpanImpl, TSpanData
 from .traces import NoOpTrace, Trace, TraceImpl
 
@@ -217,6 +218,34 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
                     e,
                     diagnostic_extra=partial(_processor_diagnostic_extra, processor),
                 )
+
+
+def _function_tool_id_callback(span: Span[FunctionSpanData]) -> Callable[[str], None] | None:
+    if not isinstance(span, SpanImpl) or not isinstance(
+        span._processor, SynchronousMultiTracingProcessor
+    ):
+        return None
+    group = span._processor
+    processors = group._processors
+
+    def notify(call_id: str) -> None:
+        for processor in processors:
+            # A replacement processor may not have received on_span_start.
+            if group._processors is not processors:
+                return
+            try:
+                cls = type(processor)
+                if (
+                    issubclass(cls, TracingProcessor)
+                    and cls.on_function_tool_call_id
+                    is not TracingProcessor.on_function_tool_call_id
+                ):
+                    processor.on_function_tool_call_id(span, call_id)
+            except Exception:
+                # The exception can contain the ID even when span content is disabled.
+                logger.error("Error in trace processor during on_function_tool_call_id")
+
+    return notify
 
 
 class TraceProvider(ABC):

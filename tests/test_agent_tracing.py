@@ -13,18 +13,119 @@ from agents.lifecycle import AgentHooks
 from agents.result import RunResult, RunResultStreaming
 from agents.run_context import RunContextWrapper
 from agents.sandbox.runtime import SandboxRuntime
-from agents.testing import ModelCall, ModelStep, ScriptedModel
-from agents.tracing import get_current_span
+from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
+from agents.tool_context import ToolContext
+from agents.tool_guardrails import ToolGuardrailFunctionOutput, tool_input_guardrail
+from agents.tracing import Span, get_current_span, setup as tracing_setup
+from agents.tracing.provider import DefaultTraceProvider
+from agents.tracing.span_data import FunctionSpanData
 from agents.usage import Usage
 
 from .test_responses import get_function_tool_call, get_handoff_tool_call, get_text_message
 from .testing_processor import (
+    SpanProcessorForTests,
     assert_no_traces,
     fetch_events,
     fetch_normalized_spans,
     fetch_ordered_spans,
     fetch_traces,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_function_call_ids_reach_only_opted_in_processors(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, streamed: bool
+) -> None:
+    seen: dict[str, Span[FunctionSpanData]] = {}
+    invoked = []
+    second_started = asyncio.Event()
+
+    class Processor(SpanProcessorForTests):
+        def on_function_tool_call_id(self, span: Span[FunctionSpanData], call_id: str) -> None:
+            seen[call_id] = span
+
+    class FailingProcessor(SpanProcessorForTests):
+        def on_function_tool_call_id(self, span: Span[FunctionSpanData], call_id: str) -> None:
+            raise RuntimeError(call_id)
+
+    ordinary = SpanProcessorForTests()
+    provider = DefaultTraceProvider()
+    provider.set_processors([FailingProcessor(), Processor(), ordinary])
+    monkeypatch.setattr(tracing_setup, "GLOBAL_TRACE_PROVIDER", provider)
+
+    @tool_input_guardrail
+    def check(data):
+        if data.context.tool_call_id == "private-blocked":
+            return ToolGuardrailFunctionOutput.reject_content(message="blocked", output_info=None)
+        return ToolGuardrailFunctionOutput(output_info=None)
+
+    @function_tool(tool_input_guardrails=[check], failure_error_function=None)
+    async def lookup(ctx: ToolContext) -> str:
+        assert seen[ctx.tool_call_id] is get_current_span()
+        invoked.append(ctx.tool_call_id)
+        if ctx.tool_call_id == "private-first":
+            await asyncio.wait_for(second_started.wait(), timeout=5)
+        else:
+            second_started.set()
+        return "ok"
+
+    ids = ("private-first", "private-second", "private-blocked")
+    model = ScriptedModel(
+        [[function_call("lookup", {}, call_id=i) for i in ids], [assistant_message("done")]]
+    )
+    agent = Agent(name="test", model=model, tools=[lookup])
+    config = RunConfig(trace_include_sensitive_data=False)
+    if streamed:
+        result = Runner.run_streamed(agent, "go", run_config=config)
+        async for _ in result.stream_events():
+            pass
+        assert result.final_output == "done"
+    else:
+        assert (await Runner.run(agent, "go", run_config=config)).final_output == "done"
+
+    assert set(seen) == set(ids)
+    assert sorted(invoked) == list(ids[:2])
+    spans = [s for s in ordinary.get_ordered_spans() if s.span_data.type == "function"]
+    assert len(spans) == len(set(seen.values())) == 3
+    assert all(
+        not hasattr(s.span_data, "call_id") and "private-" not in str(s.export()) for s in spans
+    )
+    assert "private-" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_function_call_id_skips_a_new_processor_registered_during_span_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = []
+    provider = DefaultTraceProvider()
+
+    class Replacement(SpanProcessorForTests):
+        def on_function_tool_call_id(self, span: Span[FunctionSpanData], call_id: str) -> None:
+            seen.append(call_id)
+
+    class Initial(SpanProcessorForTests):
+        def on_span_start(self, span):
+            if span.span_data.type == "function":
+                provider.set_processors([Replacement()])
+
+    provider.set_processors([Initial()])
+    monkeypatch.setattr(tracing_setup, "GLOBAL_TRACE_PROVIDER", provider)
+
+    @function_tool
+    def lookup() -> str:
+        return "ok"
+
+    model = ScriptedModel(
+        [
+            [function_call("lookup", {}, call_id="first")],
+            [function_call("lookup", {}, call_id="second")],
+            [assistant_message("done")],
+        ]
+    )
+    await Runner.run(Agent(name="test", model=model, tools=[lookup]), "go")
+    assert seen == ["second"]
 
 
 def _make_approval_agent(model: ScriptedModel) -> Agent[None]:
