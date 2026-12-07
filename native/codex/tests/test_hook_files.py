@@ -1,0 +1,241 @@
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+import openai_agents.codex.engine as engine_module
+from openai_agents.codex import Agent, Hook, InMemorySessionStorage, RunError, Session
+
+
+def write_hooks(path, command):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": command}]}]}}
+        )
+    )
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_alpha_does_not_discover_hook_files(mock_model, workspace):
+    write_hooks(Path(os.environ["CODEX_HOME"]) / "hooks.json", "touch personal")
+    write_hooks(workspace / ".codex/hooks.json", "touch project")
+    mock_model.reply("Ready.")
+    asyncio.run(Agent(model="test", load_config=True).run("Hello.", workspace=workspace))
+    assert not (workspace / "personal").exists()
+    assert not (workspace / "project").exists()
+
+
+def test_executor_personal_and_project_files_run_and_stream(mock_model, workspace):
+    personal = Path(os.environ["CODEX_HOME"]) / "hooks.json"
+    project = workspace / ".codex/hooks.json"
+    hooks = Hook.from_file(personal, trusted_sha256=write_hooks(personal, "touch personal"))
+    hooks += Hook.from_file(project, trusted_sha256=write_hooks(project, "touch project"))
+    mock_model.reply("First.")
+    mock_model.reply("Second.")
+
+    async def run():
+        agent = Agent(model="test", hooks=hooks)
+        await agent.run("Hello.", workspace=workspace)
+        assert (workspace / "personal").exists()
+        assert (workspace / "project").exists()
+        (workspace / "personal").unlink()
+        (workspace / "project").unlink()
+        async with agent.stream("Again.", workspace=workspace) as stream:
+            async for _ in stream:
+                pass
+        assert (workspace / "personal").exists()
+        assert (workspace / "project").exists()
+
+    asyncio.run(run())
+
+
+def test_executor_changed_file_is_skipped_on_stored_resume(mock_model, workspace):
+    path = workspace / ".codex/hooks.json"
+    hooks = Hook.from_file(path, trusted_sha256=write_hooks(path, "touch approved"))
+    storage = InMemorySessionStorage()
+    agent = Agent(model="test", hooks=hooks)
+    mock_model.reply("First.")
+    mock_model.reply("Second.")
+    mock_model.reply("Third.")
+
+    async def run():
+        async with agent.session(storage=storage, workspace=workspace) as session:
+            await session.run("First.")
+            key = session.id
+        assert (workspace / "approved").exists()
+        (workspace / "approved").unlink()
+        digest = write_hooks(path, "touch changed")
+        with pytest.raises(RunError, match="hooks"):
+            async with Session.resume(key, storage=storage, environment=None):
+                pytest.fail("Storage cannot authorize hooks")
+        await agent.run("Second.", session_id=key, storage=storage, workspace=workspace)
+        assert not (workspace / "approved").exists()
+        assert not (workspace / "changed").exists()
+        agent.hooks = Hook.from_file(path, trusted_sha256=digest)
+        await agent.run("Third.", session_id=key, storage=storage, workspace=workspace)
+        assert (workspace / "changed").exists()
+
+    asyncio.run(run())
+
+
+def test_untrusted_changed_missing_and_unsupported_files(tmp_path):
+    path = tmp_path / "hooks.json"
+    digest = write_hooks(path, "exit 2")
+    assert Hook.from_file(path, trusted_sha256=None) == []
+    assert Hook.from_file(path, trusted_sha256="0" * 64) == []
+    path.write_text("not JSON")
+    assert Hook.from_file(path, trusted_sha256=digest) == []
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="Invalid trusted") as error:
+        Hook.from_file(path, trusted_sha256=digest)
+    assert error.value.__context__ is None
+    path.unlink()
+    assert Hook.from_file(path, trusted_sha256=digest) == []
+    path.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {"hooks": [{"type": "command", "command": "exit 2", "async": True}]}
+                    ]
+                }
+            }
+        )
+    )
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="Only command"):
+        Hook.from_file(path, trusted_sha256=digest)
+
+
+def test_replaced_file_does_not_block_or_follow_symlink(tmp_path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO replacement is a Unix boundary")
+    path = tmp_path / "hooks.json"
+    digest = write_hooks(path, "exit 2")
+    path.unlink()
+    os.mkfifo(path)
+    assert Hook.from_file(path, trusted_sha256=digest) == []
+    path.unlink()
+    other = tmp_path / "other.json"
+    write_hooks(other, "exit 2")
+    path.symlink_to(other)
+    assert Hook.from_file(path, trusted_sha256=digest) == []
+
+
+def test_file_registration_is_revalidated_on_stored_reopen(mock_model, workspace):
+    path = workspace / ".codex/hooks.json"
+    hooks = Hook.from_file(path, trusted_sha256=write_hooks(path, "echo approved"))
+    agent = Agent(model="test", hooks=hooks)
+    storage = InMemorySessionStorage()
+    observed = []
+    original = engine_module._hook_config
+
+    def record(hooks):
+        config = original(hooks)
+        observed.append(config)
+        return config
+
+    async def open_sessions():
+        async with agent.session(storage=storage, workspace=workspace) as session:
+            key = session.id
+        digest = write_hooks(path, "echo changed")
+        with pytest.raises(RunError, match="hooks"):
+            async with Session.resume(key, storage=storage, environment=None):
+                pytest.fail("Stored declarations must not grant trust")
+        async with agent.session(storage=storage, session_id=key, workspace=workspace):
+            pass
+        agent.hooks = Hook.from_file(path, trusted_sha256=digest)
+        async with agent.session(storage=storage, session_id=key, workspace=workspace):
+            pass
+        path.unlink()
+        async with agent.session(storage=storage, session_id=key, workspace=workspace):
+            pass
+
+    with patch.object(engine_module, "_hook_config", record):
+        asyncio.run(open_sessions())
+    assert mock_model.requests == []
+    assert observed == [
+        {
+            "UserPromptSubmit": [
+                {
+                    "matcher": None,
+                    "hooks": [{"type": "command", "command": "echo approved", "timeout": None}],
+                }
+            ]
+        },
+        {},
+        {
+            "UserPromptSubmit": [
+                {
+                    "matcher": None,
+                    "hooks": [{"type": "command", "command": "echo changed", "timeout": None}],
+                }
+            ]
+        },
+        {},
+    ]
+
+
+def test_untrusted_path_is_not_read_and_tokens_are_preserved(tmp_path):
+    from openai_agents.codex.hooks import _hook_config
+
+    with patch("openai_agents.codex.hooks._read_hook_file", side_effect=AssertionError("read")):
+        assert Hook.from_file(tmp_path / "not-authorized", trusted_sha256=None) == []
+    path = tmp_path / "hooks.json"
+    command = "echo '$HOME ${CLAUDE_PLUGIN_ROOT}'"
+    digest = write_hooks(path, command)
+    hooks = Hook.from_file(path, trusted_sha256=digest)
+    assert _hook_config(hooks)["UserPromptSubmit"][0]["hooks"][0]["command"] == command
+    # Even a replacement after validation can only submit the captured command.
+    contents = path.read_bytes()
+
+    def replace_after_read(_source):
+        write_hooks(path, "echo unreviewed")
+        return contents
+
+    with patch("openai_agents.codex.hooks._read_hook_file", replace_after_read):
+        assert _hook_config(hooks)["UserPromptSubmit"][0]["hooks"][0]["command"] == command
+    assert _hook_config(hooks) == {}
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("async", True),
+        ("run_once", True),
+        ("conditions", {"tool": "safe"}),
+        ("timeout", 0),
+        ("timeout", True),
+        ("timeout", "10"),
+    ],
+)
+def test_unsupported_handler_conditions_reject_the_whole_file(tmp_path, field, value):
+    path = tmp_path / "hooks.json"
+    handler = {"type": "command", "command": "echo guarded", field: value}
+    path.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {"hooks": [{"type": "command", "command": "echo earlier"}, handler]}
+                    ]
+                }
+            }
+        )
+    )
+    with pytest.raises(ValueError):
+        Hook.from_file(path, trusted_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def test_duplicate_fields_are_rejected_and_metadata_is_supported(tmp_path):
+    path = tmp_path / "hooks.json"
+    path.write_text('{"hooks": {}, "hooks": {}}')
+    with pytest.raises(ValueError, match="Invalid trusted"):
+        Hook.from_file(path, trusted_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    path.write_text('{"description": "Reviewed hooks", "hooks": {}}')
+    assert Hook.from_file(path, trusted_sha256=hashlib.sha256(path.read_bytes()).hexdigest()) == []

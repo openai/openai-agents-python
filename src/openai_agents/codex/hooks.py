@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import stat
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, get_args
 
 from openai_agents.codex.items import RunItem
@@ -188,10 +193,127 @@ class Hook:
         if self.timeout is not None and (type(self.timeout) is not int or self.timeout <= 0):
             raise ValueError("Hook timeout must be a positive integer")
 
+    @staticmethod
+    def from_file(path: str | os.PathLike[str], *, trusted_sha256: str | None) -> list[Hook]:
+        """Load reviewed command declarations from a personal or project ``hooks.json``.
+
+        Pass an absolute application-owned path and the SHA-256 hex digest of
+        bytes you have reviewed. ``None`` skips the file without reading it.
+        Missing or changed files yield no hooks. The SDK checks the file again
+        when opening a session, including resume, and skips stale declarations.
+        Supply these hooks again on resume; stored state cannot grant trust.
+
+        The file uses Codex's ``{"hooks": {"PreToolUse": [{"matcher": "Bash",
+        "hooks": [{"type": "command", "command": "exit 2"}]}]}}`` format.
+        Only event, matcher, command and timeout are supported. Other fields
+        raise ``ValueError`` after digest verification. Reads are limited to 1 MiB.
+
+        Commands run on the selected executor, as with ordinary ``Hook`` values.
+        Paths in a command refer to that executor's filesystem. This method
+        verifies declarations, not scripts or other command dependencies. It
+        does not discover files, import Codex approval state, or refresh an
+        already open session. Review and authorize dependencies separately.
+        """
+        if trusted_sha256 is None:
+            return []
+        if len(trusted_sha256) != 64 or any(c not in "0123456789abcdef" for c in trusted_sha256):
+            raise ValueError("trusted_sha256 must be a lowercase SHA-256 hex digest")
+        source = Path(path)
+        if not source.is_absolute():
+            raise ValueError("Hook file path must be absolute")
+        contents = _read_hook_file(source)
+        if contents is None or hashlib.sha256(contents).hexdigest() != trusted_sha256:
+            return []
+        try:
+            document = json.loads(contents, object_pairs_hook=_hook_object)
+        except (ValueError, RecursionError):
+            # Decoder exceptions retain the source, which can contain private commands.
+            document = None
+        if not isinstance(document, dict):
+            raise ValueError("Invalid trusted hooks.json")
+        if set(document) - {"hooks", "description"} or not isinstance(
+            document.get("description"), (str, type(None))
+        ):
+            raise ValueError("Hook file must contain hooks and optional description")
+        events = document.get("hooks", {})
+        if not isinstance(events, dict):
+            raise ValueError("Hook file hooks must be an object")
+        result: list[Hook] = []
+        for event, groups in events.items():
+            if event not in get_args(HookEvent) or not isinstance(groups, list):
+                raise ValueError("Unsupported hook file event or groups")
+            for group in groups:
+                if (
+                    not isinstance(group, dict)
+                    or set(group) - {"matcher", "hooks"}
+                    or not isinstance(group.get("hooks"), list)
+                    or not isinstance(group.get("matcher", ""), (str, type(None)))
+                ):
+                    raise ValueError("Unsupported hook file matcher group")
+                for handler in group["hooks"]:
+                    if (
+                        not isinstance(handler, dict)
+                        or set(handler) - {"type", "command", "timeout"}
+                        or handler.get("type") != "command"
+                        or not isinstance(handler.get("command"), str)
+                    ):
+                        raise ValueError("Only command hook file handlers are supported")
+                    result.append(
+                        _FileHook(
+                            event=event,
+                            matcher=group.get("matcher"),
+                            command=handler["command"],
+                            timeout=handler.get("timeout"),
+                            source=source,
+                            trusted_sha256=trusted_sha256,
+                        )
+                    )
+        return result
+
+
+@dataclass(frozen=True, kw_only=True)
+class _FileHook(Hook):
+    source: Path
+    trusted_sha256: str
+
+
+def _hook_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate hook file field")
+        result[key] = value
+    return result
+
+
+def _read_hook_file(path: Path) -> bytes | None:
+    # Nonblocking open avoids hanging on a replaced FIFO. Reject symlink leaves
+    # where supported; hash verification remains the declaration trust boundary.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return None
+            contents = source.read(1024 * 1024 + 1)
+    except OSError:
+        return None
+    return contents if len(contents) <= 1024 * 1024 else None
+
 
 def _hook_config(hooks: list[Hook]) -> dict[str, list[dict[str, Any]]]:
     config: dict[str, list[dict[str, Any]]] = {}
+    verified: dict[tuple[Path, str], bool] = {}
     for hook in hooks:
+        if isinstance(hook, _FileHook):
+            key = (hook.source, hook.trusted_sha256)
+            if key not in verified:
+                contents = _read_hook_file(hook.source)
+                verified[key] = (
+                    contents is not None
+                    and hashlib.sha256(contents).hexdigest() == hook.trusted_sha256
+                )
+            if not verified[key]:
+                continue
         config.setdefault(hook.event, []).append(
             {
                 "matcher": hook.matcher,
