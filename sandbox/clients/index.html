@@ -5307,6 +5307,7 @@
 <p class="admonition-title">Unix-local execution limits</p>
 <p><code>UnixLocalSandboxClient</code> runs commands as local host processes. On Linux, this backend adds no OS-level confinement: commands can access files and network resources permitted by the host process and any external isolation. A workspace directory, <code>HOME</code>, or <code>cwd</code> does not restrict that access.</p>
 <p>On macOS, this backend uses <code>sandbox-exec</code> to apply filesystem restrictions. Those restrictions do not provide network isolation or the same boundary as a container.</p>
+<p>To set a 30-second timeout for a command, use <code>await session.exec(command, timeout=30)</code>. When that timeout expires, Unix-local tries to stop the command's process group and raises <code>ExecTimeoutError</code>. If your code or <code>asyncio.wait_for()</code> cancels the call first, the command can keep running and changing files.</p>
 <p>Use Unix-local for trusted local development or within an externally isolated environment. For untrusted commands, including commands influenced by untrusted inputs, choose an appropriately configured Docker or hosted sandbox, or provide external isolation. Review the selected environment's permissions, mounts, credentials, and network access for your workload.</p>
 </div>
 <h2 id="local-clients">Local clients</h2>
