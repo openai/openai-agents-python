@@ -17,7 +17,7 @@ from openai_agents.codex.tool import FunctionTool
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2, 3, 4, 5, 6, 7]
+    version: Literal[1, 2, 3, 4, 5, 6, 7, 8]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
@@ -29,6 +29,8 @@ class SessionSettings:
     handoffs: list[str] = field(default_factory=list)
     needs_output_guardrail: bool = False
     needs_input_guardrail: bool = False
+    required_subagent_roles: list[str] = field(default_factory=list)
+    needs_output_type: bool = False
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
@@ -37,7 +39,14 @@ class SessionSettings:
             t.name for t in effective.tools if isinstance(t, FunctionTool) and t.handler is not None
         }
         missing = sorted(required - bound)
-        if self.version == 7 and (effective.output_type is None or effective.output_type is str):
+        missing.extend(
+            f"subagent role {name!r}"
+            for name in self.required_subagent_roles
+            if agent is None or name not in agent.subagent_roles
+        )
+        if (self.version == 7 or self.needs_output_type) and (
+            effective.output_type is None or effective.output_type is str
+        ):
             missing.append("output_type")
         if agent is None and (effective.load_user_instructions or effective.load_config):
             missing.append("current permission to read personal files")
@@ -82,6 +91,26 @@ class SessionSettings:
 
     @staticmethod
     def read(value: Any) -> "SessionSettings":
+        if (
+            isinstance(value, dict)
+            and isinstance(value.get("agent"), dict)
+            and value["agent"].get("subagent_roles")
+        ):
+            raise RunError("Stored settings cannot grant subagent roles", code="invalid_state")
+        version = value.get("version") if isinstance(value, dict) else None
+        if version == 8:
+            names = value.get("required_subagent_roles")
+            if (
+                not isinstance(names, list)
+                or not names
+                or any(type(name) is not str or not name for name in names)
+                or type(value.get("needs_output_type")) is not bool
+            ):
+                raise RunError("Incomplete subagent role snapshot", code="invalid_state")
+        elif isinstance(value, dict) and (
+            "required_subagent_roles" in value or "needs_output_type" in value
+        ):
+            raise RunError("Invalid subagent role snapshot version", code="invalid_state")
         settings = _settings.validate_python(value)
         agent = settings.agent
         if agent.skills:
@@ -94,7 +123,7 @@ class SessionSettings:
             raise RunError("Incomplete session snapshot", code="invalid_state")
         if settings.version >= 6 and type(value.get("needs_output_guardrail")) is not bool:
             raise RunError("Incomplete guardrail snapshot", code="invalid_state")
-        if settings.version == 7 and type(value.get("needs_input_guardrail")) is not bool:
+        if settings.version >= 7 and type(value.get("needs_input_guardrail")) is not bool:
             raise RunError("Incomplete guardrail snapshot", code="invalid_state")
         if agent.output_type is not None:
             raise RunError("Stored settings cannot bind an output type", code="invalid_state")
@@ -180,7 +209,7 @@ def settings_for(
         )
     # Earlier readers must reject snapshots that need newer bindings. Version
     # 4 carries the provider requirement separately so both policies survive.
-    version: Literal[1, 2, 3, 4, 5, 6, 7] = 3 if provider_required else 2 if policies else 1
+    version: Literal[1, 2, 3, 4, 5, 6, 7, 8] = 3 if provider_required else 2 if policies else 1
     if _has_skill_settings(agent):
         version = 4
     if output_guarded:
@@ -192,13 +221,23 @@ def settings_for(
     if agent.output_type is not None and agent.output_type is not str:
         # Older readers cannot enforce a structured default. The caller supplies it again.
         version = 7
+    if agent.subagent_roles:
+        version = 8
     settings = SessionSettings(
         version=version,
         needs_output_guardrail=output_guarded,
         needs_input_guardrail=input_guarded,
+        required_subagent_roles=sorted(agent.subagent_roles),
+        needs_output_type=agent.output_type is not None and agent.output_type is not str,
         tool_policies=policies,
         agent=replace(
-            agent, tools=tools, approval_handler=None, hooks=[], handoffs=[], output_type=None
+            agent,
+            tools=tools,
+            approval_handler=None,
+            hooks=[],
+            handoffs=[],
+            output_type=None,
+            subagent_roles={},
         ),
         handoffs=[target.name for target in agent.handoffs if target.name],
         needs_approval_handler=agent.approval_handler is not None,
@@ -209,6 +248,8 @@ def settings_for(
         needs_provider=provider_required,
     )
     exclude = {"needs_skills", "needs_provider"} if settings.version < 4 else set()
+    if settings.version < 8:
+        exclude.update({"required_subagent_roles", "needs_output_type"})
     if settings.version < 6:
         exclude.add("needs_output_guardrail")
     if settings.version < 7:

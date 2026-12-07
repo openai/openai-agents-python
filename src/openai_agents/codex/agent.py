@@ -1,4 +1,5 @@
 import inspect
+import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from contextvars import ContextVar
@@ -6,7 +7,7 @@ from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
 from types import EllipsisType
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import AliasChoices
 from typing_extensions import deprecated as _deprecated
@@ -50,6 +51,54 @@ class Reasoning:
 
     effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
     summary: Literal["auto", "concise", "detailed"] | None = None
+
+
+@dataclass(kw_only=True)
+class SubagentRole:
+    """Trusted instructions and model settings for a named native specialist.
+
+    Register with `Agent(subagent_roles={"forecast": role}, subagents=True, model="test")`.
+    Specialists inherit the parent's tools, provider and permissions.
+    Instructions can appear in model requests and saved conversation history.
+    """
+
+    __pydantic_config__: ClassVar[dict[str, Any]] = {"extra": "forbid"}
+
+    description: str
+    instructions: str | None = None
+    model: str | None = None
+    reasoning: Reasoning | None = None
+
+    @classmethod
+    def from_file(cls, path: str | PathLike[str]) -> "SubagentRole":
+        """Load trusted role settings from a JSON file.
+
+        The file accepts description, instructions, model and reasoning.
+        Loading project settings never loads role files. Read only files controlled
+        by your application. Their instructions become trusted developer guidance.
+        Tool, executor, provider and credential settings are rejected.
+        """
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        return _read_subagent_role(value)
+
+
+def _read_subagent_role(value: Any) -> SubagentRole:
+    from pydantic import TypeAdapter, ValidationError
+
+    if isinstance(value, dict) and isinstance(value.get("reasoning"), dict):
+        if value["reasoning"].keys() - {"effort", "summary"}:
+            raise ValueError("Role reasoning accepts only effort and summary")
+    role = None
+    try:
+        role = TypeAdapter(SubagentRole).validate_python(value)
+    except ValidationError:
+        pass
+    # Raise outside the handler so the error does not retain submitted settings in __context__.
+    if role is None:
+        raise ValueError(
+            "Invalid subagent role. Use description, instructions, model and reasoning only."
+        )
+    return role
 
 
 @dataclass(kw_only=True)
@@ -192,6 +241,13 @@ class Agent:
 
     subagents: bool | None = None
     """Set True to enable Codex collaboration, False to disable it, or use the model default."""
+
+    subagent_roles: dict[str, SubagentRole] = field(default_factory=dict)
+    """Register trusted native specialists selected by `agent_type` when spawning.
+
+    Set `subagents=True` to enable collaboration. Reopen saved sessions with
+    current role definitions. Stored settings cannot authorize a role.
+    """
 
     tool_mode: Literal["direct"] | None = None
     """Set `"direct"` to let the model call tools without Code Mode.

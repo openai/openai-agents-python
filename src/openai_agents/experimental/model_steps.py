@@ -513,6 +513,7 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
     if (
         type(agent) is not Agent
         or agent.subagents not in (False, None)
+        or agent.subagent_roles
         or agent.hooks
         or agent.guardian
         or agent.approval_handler is not None

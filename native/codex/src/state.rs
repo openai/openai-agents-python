@@ -383,6 +383,7 @@ impl ConversationState {
         graph: &AgentGraph,
         config: &Config,
         tools: &[DynamicToolSpec],
+        role_instructions: &HashMap<String, Option<String>>,
     ) -> Result<InitialHistory> {
         ensure!(
             self.version == STATE_VERSION,
@@ -407,6 +408,7 @@ impl ConversationState {
         let mut paths = HashMap::from([(root.id, AgentPath::root())]);
         let mut names = HashSet::new();
         for child in &mut self.children {
+            rebind_role_instructions(child, role_instructions);
             let (meta, items) = bind_history(child, config, tools)?;
             let parent = meta
                 .source
@@ -453,6 +455,89 @@ impl ConversationState {
             history_revision: None,
             rollout_path: None,
         }))
+    }
+}
+
+// Role guidance comes from the current application, never a stored developer fragment.
+fn rebind_role_instructions(
+    history: &mut StoredThreadHistory,
+    roles: &HashMap<String, Option<String>>,
+) {
+    let Some(RolloutItem::SessionMeta(header)) = history.items.first() else {
+        return;
+    };
+    let Some(role) = header.meta.source.get_agent_role() else {
+        return;
+    };
+    let Some(instructions) = roles.get(&role) else {
+        return;
+    };
+    fn keep(message: &mut ResponseItemEnvelope) -> bool {
+        let ResponseItem::Message {
+            role,
+            content,
+            internal_chat_message_metadata_passthrough: Some(meta),
+            ..
+        } = &mut message.item
+        else {
+            return true;
+        };
+        let Some(kinds) = &mut meta.content_item_kinds else {
+            return true;
+        };
+        if role != "developer" || kinds.len() != content.len() {
+            return true;
+        }
+        for i in (0..content.len()).rev() {
+            if kinds[i].as_str() == "generic.developer_instructions" {
+                content.remove(i);
+                kinds.remove(i);
+                if let Some(metadata) = &mut meta.content_item_metadata
+                    && i < metadata.len()
+                {
+                    metadata.remove(i);
+                }
+            }
+        }
+        !content.is_empty()
+    }
+    history.items.retain_mut(|item| {
+        match item {
+            RolloutItem::ResponseItem(message) => return keep(message),
+            RolloutItem::Compacted(compacted) => {
+                if let Some(history) = &mut compacted.replacement_history {
+                    history.retain_mut(keep);
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    if let Some(instructions) = instructions.as_ref().filter(|s| !s.is_empty()) {
+        history.items.push(RolloutItem::ResponseItem(
+            ResponseItem::Message {
+                encrypted_content: None,
+                status: None,
+                id: None,
+                role: "developer".into(),
+                content: vec![ContentItem::InputText {
+                    text: instructions.clone(),
+                }],
+                phase: None,
+                internal_chat_message_metadata_passthrough: Some(
+                    codex_protocol::models::InternalChatMessageMetadataPassthrough {
+                        content_item_kinds: Some(vec![codex_protocol::models::ContentItemKind(
+                            "generic.developer_instructions".into(),
+                        )]),
+                        content_item_metadata: Some(vec![
+                            ContentItemMetadata::developer_instructions(false),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+            }
+            .into(),
+        ));
     }
 }
 
