@@ -5258,6 +5258,7 @@
       instance-attribute
   " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a>. The context remains local to your application and is not sent to the model. See <a href="../../context/">Context management</a> for typing and lifecycle guidance.</p>
 <h3 id="configure-openai-speech-models">Configure OpenAI speech models</h3>
+<p>OpenAI will shut down <code>gpt-4o-mini-tts</code>, the default text-to-speech model for <code>VoicePipeline</code>, on <strong>January 6, 2027</strong>. The <a href="https://developers.openai.com/api/docs/guides/text-to-speech">recommended replacement</a>, <code>gpt-realtime-2.1-mini</code>, requires the Realtime API. If you pass a model name as <code>tts_model</code>, the default OpenAI provider still uses the Speech API. To keep your workflow, implement <a class="autorefs autorefs-internal" title="TTSModel" href="../../ref/voice/model/#agents.voice.model.TTSModel"><code>TTSModel</code></a> and pass an instance as <code>tts_model</code>.</p>
 <p>Pass <a class="autorefs autorefs-internal" title="STTModelSettings
 
 
