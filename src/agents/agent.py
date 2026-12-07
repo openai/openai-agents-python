@@ -763,6 +763,9 @@ class Agent(AgentBase, Generic[TContext]):
                     f"Failed to serialize structured tool input for {tool_name}: {exc}"
                 ) from exc
 
+        from .run_internal.guardrails import agent_tool_input_guardrails
+
+        @agent_tool_input_guardrails()
         async def _run_agent_impl(context: ToolContext, input_json: str) -> Any:
             from .run import DEFAULT_MAX_TURNS, Runner
             from .tool_context import ToolContext

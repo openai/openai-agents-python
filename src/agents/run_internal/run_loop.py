@@ -143,6 +143,8 @@ from .guardrails import (
     run_output_guardrails,
     run_single_input_guardrail,
     run_single_output_guardrail,
+    track_input_guardrail_task,
+    wait_for_parent_input_guardrails,
 )
 from .items import (
     REJECTION_MESSAGE,
@@ -1937,6 +1939,7 @@ async def start_streaming(
                             current_span,
                         )
                     )
+                    track_input_guardrail_task(streamed_result._input_guardrails_task)
             try:
                 if run_state is not None and _has_output_guardrails(current_agent, run_config):
                     _synchronize_accepted_run_state(
@@ -2182,7 +2185,10 @@ async def start_streaming(
                 if server_conversation_tracker is not None:
                     server_conversation_tracker.track_server_items(turn_result.model_response)
 
-                if isinstance(turn_result.next_step, NextStepHandoff):
+                if isinstance(turn_result.next_step, NextStepHandoff) or (
+                    isinstance(turn_result.next_step, NextStepRunAgain)
+                    and (max_turns is None or current_turn < max_turns)
+                ):
                     # A failed input check makes this completed speculative turn non-resumable:
                     # replaying it would skip the starting agent's guardrails. Keep its executed
                     # call/output records coherent instead of partially rolling back history.
@@ -2196,6 +2202,8 @@ async def start_streaming(
                         if run_state is not None:
                             run_state._terminal_unrecoverable = True
                         raise
+
+                if isinstance(turn_result.next_step, NextStepHandoff):
                     current_agent = turn_result.next_step.new_agent
                     if run_state is not None:
                         run_state._current_agent = current_agent
@@ -2541,6 +2549,7 @@ async def run_single_turn_streamed(
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
 ) -> SingleStepResult:
     """Run a single streamed turn and emit events as results arrive."""
+    await wait_for_parent_input_guardrails()
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
 
@@ -2990,6 +2999,7 @@ async def run_single_turn(
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
 ) -> SingleStepResult:
     """Run a single non-streaming turn of the agent loop."""
+    await wait_for_parent_input_guardrails()
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
     try:

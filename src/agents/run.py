@@ -106,7 +106,7 @@ from .run_internal.error_handlers import (
     build_run_error_data,
     resolve_run_error_handler_result,
 )
-from .run_internal.guardrails import input_guardrail_tool_gate_scope
+from .run_internal.guardrails import input_guardrail_tool_gate_scope, track_input_guardrail_task
 from .run_internal.items import (
     copy_input_items,
     ensure_nested_history_run_item_occurrence_key,
@@ -1865,6 +1865,7 @@ class AgentRunner:
                                         input_guardrail_results,
                                     )
                                 )
+                                track_input_guardrail_task(guardrail_task)
                                 guardrail_model_future = asyncio.gather(guardrail_task, model_task)
                                 guardrail_model_future.add_done_callback(_consume_future_exception)
                                 parent_cancelled = False
