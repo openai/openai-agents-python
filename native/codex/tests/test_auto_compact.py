@@ -2,7 +2,8 @@ import asyncio
 
 import pytest
 
-from openai_agents.codex import Agent, Session, SQLiteSessionStorage
+from openai_agents.codex import Agent, RunError, Session, SQLiteSessionStorage
+from openai_agents.experimental.model_steps import use_model_steps
 
 
 def long_reply(model, tokens):
@@ -50,7 +51,7 @@ def test_auto_compaction_after_resume(mock_model, tmp_path, streaming, limit, to
 
     async def run():
         db = SQLiteSessionStorage(tmp_path / "turns.db")
-        agent = Agent(model="gpt-6-sol", auto_compact_token_limit=limit)
+        agent = Agent(model="test", auto_compact_token_limit=limit)
         async with agent.session(environment=None, storage=db) as session:
             first = await turn(session, "Start")
             assert first.usage.turn.total_tokens == tokens
@@ -70,3 +71,12 @@ def test_invalid_limit_fails_before_model_work(mock_model, limit):
     with pytest.raises(ValueError, match="auto_compact_token_limit"):
         asyncio.run(Agent(model="test", auto_compact_token_limit=limit).run("Start"))
     assert not mock_model.requests
+
+
+@pytest.mark.parametrize("limit", [0, 32_000])
+def test_model_steps_reject_compaction_override_before_dispatch(limit):
+    async def dispatch(_request):
+        pytest.fail("A model step must not discard the compaction limit")
+
+    with use_model_steps(dispatch), pytest.raises(RunError, match="auto_compact_token_limit"):
+        asyncio.run(Agent(model="test", auto_compact_token_limit=limit).run("Start"))

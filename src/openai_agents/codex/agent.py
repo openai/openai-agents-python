@@ -151,7 +151,8 @@ class Agent:
 
     Set a positive integer or leave it at `None` to use the model's limit.
     A larger value cannot raise the model's limit. The count measures the
-    current context, so it can decrease after compaction.
+    current context, so it can decrease after compaction. Experimental
+    model steps do not support this override.
     """
 
     hooks: list[Hook] = field(default_factory=list)

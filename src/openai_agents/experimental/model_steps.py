@@ -519,6 +519,8 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
         raise ValueError("Unsupported agent policy, hook or subagent")
     if _has_skill_settings(agent):
         raise ValueError("Model steps do not support skill settings")
+    if agent.auto_compact_token_limit is not None:
+        raise ValueError("Model steps do not support auto_compact_token_limit")
     invokers = {}
     tools = []
     for tool in agent.tools:
