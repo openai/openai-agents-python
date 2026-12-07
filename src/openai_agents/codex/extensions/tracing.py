@@ -248,7 +248,11 @@ async def trace_stream(
     context: Context | None = None,
     correlation_id: str | None = None,
 ) -> AsyncIterator[TurnStream]:
-    """Observe one public stream with application-owned tracing, disabled without a tracer."""
+    """Observe a public stream with an application-supplied tracer.
+
+    With no tracer, yield the original stream. A detached turn keeps its spans
+    open until it finishes or the app explicitly closes the stream.
+    """
     if tracer is None:
         async with stream:
             yield stream
@@ -265,18 +269,18 @@ async def trace_stream(
             observation.fail(error)
             raise
 
-    observed = TurnStream(forward())
+    forwarded = forward()
     primary_failure = False
-    try:
-        yield observed
-    except BaseException as error:
-        primary_failure = True
-        observation.fail(error)
-        raise
-    finally:
+    closed = False
+
+    async def close() -> None:
+        nonlocal closed
+        if closed:
+            return
+        closed = True
         cleanup_failure: BaseException | None = None
         try:
-            for source in (observed, stream):
+            for source in (forwarded, stream):
                 try:
                     await source.aclose()
                 except BaseException as error:
@@ -287,3 +291,14 @@ async def trace_stream(
                 raise cleanup_failure
         finally:
             observation.finish()
+
+    async with TurnStream(forwarded) as observed:
+        # Keep cleanup with the reader, even if it moves to a background task
+        # or is closed before the first event.
+        observed._close_events = close
+        try:
+            yield observed
+        except BaseException as error:
+            primary_failure = True
+            observation.fail(error)
+            raise

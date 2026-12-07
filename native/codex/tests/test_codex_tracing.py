@@ -122,6 +122,50 @@ def test_disabled_tracing_preserves_the_original_stream(
     assert exporter.get_finished_spans() == ()
 
 
+@pytest.mark.parametrize("close", [False, True])
+def test_detached_traced_turn_owns_its_spans_until_completion(
+    mock_model: MockModel,
+    recording: tuple[TracerProvider, InMemorySpanExporter],
+    close: bool,
+) -> None:
+    from openai_agents.codex import function_tool
+
+    provider, exporter = recording
+    mock_model.call("wait", {})
+    if not close:
+        mock_model.reply("Done")
+
+    async def run() -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        @function_tool
+        async def wait() -> str:
+            started.set()
+            await release.wait()
+            return "private-receipt"
+
+        agent = Agent(model="test", tools=[wait])
+        async with trace_stream(
+            agent.stream("Wait"), tracer=provider.get_tracer(__name__)
+        ) as events:
+            await events.detach()
+            await started.wait()
+        assert not any(span.name == "codex.run" for span in exporter.get_finished_spans())
+        if close:
+            await events.aclose()
+            with pytest.raises(asyncio.CancelledError):
+                await events.get_final_result()
+        else:
+            release.set()
+            assert (await events.get_final_result()).output_text == "Done"
+
+    asyncio.run(asyncio.wait_for(run(), 15))
+    (root,) = [span for span in exporter.get_finished_spans() if span.name == "codex.run"]
+    assert root.attributes is not None
+    assert root.attributes["codex.outcome"] == ("cancelled" if close else "completed")
+    assert "private-receipt" not in repr(root.attributes)
+
+
 def test_explicit_parent_and_unused_stream_close(
     recording: tuple[TracerProvider, InMemorySpanExporter],
 ) -> None:
