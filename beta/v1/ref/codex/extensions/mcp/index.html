@@ -2582,7 +2582,8 @@ messages close the transport. Discover tools again after reconnecting.</p>
    (openai_agents.codex.tool.OutputGuardrail)" href="../../tool/#openai_agents.codex.tool.OutputGuardrail">OutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">needs_approval</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
 </span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">result_format</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s2">&quot;envelope&quot;</span><span class="p">,</span> <span class="s2">&quot;mcp&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;envelope&quot;</span><span class="p">,</span>
-</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="list">list</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">guardian</span><span class="p">:</span> <span class="n"><span title="collections.abc.Mapping">Mapping</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="bool">bool</span></span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="list">list</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
 
 
   
@@ -2595,6 +2596,12 @@ messages close the transport. Discover tools again after reconnecting.</p>
         <p>Discover an explicit allowlist on an already connected MCP server.</p>
 <p>Pass the returned <code>FunctionTool</code> objects to <code>Agent.tools</code>.
 Use a distinct <code>server_name</code> for each server in an agent.</p>
+<p>With <code>Agent(guardian=True)</code>, Guardian privately reviews each call before
+dispatch, including tools that advertise a read-only hint. Use the server's
+original tool names in <code>guardian</code>. For example, <code>{"lookup": False, "save": True}</code>
+skips review for a trusted lookup and requires a Guardian-enabled agent for
+save. Omitted names follow the agent setting. Application approval and input
+guardrails still apply to every tool that requires them.</p>
 
 
 <details class="lifecycle" open>
