@@ -254,7 +254,40 @@ class _FilteredRequests:
                 )
             if writer.is_closing():
                 return
-        if route.adapter is not None:
+        await route.forward(conn, writer, headers, body)
+
+
+class _ProviderRoute:
+    """Capture a trusted provider without exposing its credentials to native code."""
+
+    def __init__(self, provider: ModelProvider | PythonModelProvider | None) -> None:
+        self.provider = provider
+        self.headers: dict[str, str] = {}
+        self.adapter = provider.adapter if isinstance(provider, PythonModelProvider) else None
+        if isinstance(provider, PythonModelProvider):
+            return
+        if provider is None:
+            provider = ModelProvider(
+                base_url=os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1",
+                api_key=os.getenv("OPENAI_API_KEY", ""),
+            )
+            for key, header in (
+                ("OPENAI_ORGANIZATION", "openai-organization"),
+                ("OPENAI_PROJECT", "openai-project"),
+            ):
+                if value := os.getenv(key):
+                    self.headers[header] = value
+        self.url = provider.base_url.rstrip("/") + "/responses"
+        self.headers["authorization"] = "Bearer " + provider.api_key
+
+    async def forward(
+        self,
+        conn: h11.Connection,
+        writer: asyncio.StreamWriter,
+        headers: dict[bytes, bytes],
+        body: dict[str, Any],
+    ) -> None:
+        if self.adapter is not None:
             if (
                 body.get("store") is not False
                 or body.get("previous_response_id")
@@ -268,7 +301,7 @@ class _FilteredRequests:
                     "Omit the remote history ID or use a Responses endpoint.",
                 )
                 return
-            events = route.adapter(body)
+            events = self.adapter(body)
             try:
                 async for event in events:
                     # Encode before sending headers so invalid first events fail closed.
@@ -304,13 +337,13 @@ class _FilteredRequests:
             if k.startswith(b"x-codex-")
             or k in {b"user-agent", b"originator", b"openai-beta", b"session_id"}
         }
-        upstream.update(route.headers)
+        upstream.update(self.headers)
         try:
             async with (
                 httpx2.AsyncClient(
-                    timeout=300, trust_env=route.url.lower().startswith("https:")
+                    timeout=300, trust_env=self.url.lower().startswith("https:")
                 ) as client,
-                client.stream("POST", route.url, headers=upstream, json=body) as response,
+                client.stream("POST", self.url, headers=upstream, json=body) as response,
             ):
                 if response.is_redirect:
                     raise ValueError("Redirects are disabled")
@@ -330,27 +363,3 @@ class _FilteredRequests:
                 writer.write(conn.send(h11.EndOfMessage()))
         except (httpx2.NetworkError, httpx2.TimeoutException, httpx2.RemoteProtocolError):
             _send_error(conn, writer, 502, "The connection to the model provider failed.")
-
-
-class _ProviderRoute:
-    """Capture a trusted provider without exposing its credentials to native code."""
-
-    def __init__(self, provider: ModelProvider | PythonModelProvider | None) -> None:
-        self.provider = provider
-        self.headers: dict[str, str] = {}
-        self.adapter = provider.adapter if isinstance(provider, PythonModelProvider) else None
-        if isinstance(provider, PythonModelProvider):
-            return
-        if provider is None:
-            provider = ModelProvider(
-                base_url=os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1",
-                api_key=os.getenv("OPENAI_API_KEY", ""),
-            )
-            for key, header in (
-                ("OPENAI_ORGANIZATION", "openai-organization"),
-                ("OPENAI_PROJECT", "openai-project"),
-            ):
-                if value := os.getenv(key):
-                    self.headers[header] = value
-        self.url = provider.base_url.rstrip("/") + "/responses"
-        self.headers["authorization"] = "Bearer " + provider.api_key
