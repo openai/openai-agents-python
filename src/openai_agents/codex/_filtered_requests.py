@@ -8,13 +8,14 @@ import json
 import os
 import secrets
 from collections.abc import Awaitable, Callable
+from contextlib import aclosing
 from typing import Any
 from uuid import uuid4
 
 import h11
 import httpx2
 
-from openai_agents.codex._remote_history import RemoteHistory
+from openai_agents.codex._remote_history import _MAX_REQUEST_BYTES, RemoteHistory
 from openai_agents.codex.hooks import ModelRequest
 from openai_agents.codex.model_input import ModelInput, ModelInputFilter
 from openai_agents.codex.provider import ModelProvider
@@ -170,7 +171,7 @@ class _FilteredRequests:
                 writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 return
             length = int(headers.get(b"content-length", b"0"))
-            if length > 16 * 1024 * 1024:
+            if length > _MAX_REQUEST_BYTES:
                 _send_error(conn, writer, 413, "The model request exceeds 16 MiB.")
                 return
             if length <= 0:
@@ -254,27 +255,34 @@ class _FilteredRequests:
         }
         upstream.update(self.headers)
         try:
-            async with (
-                httpx2.AsyncClient(
-                    timeout=300, trust_env=self.url.lower().startswith("https:")
-                ) as client,
-                client.stream("POST", self.url, headers=upstream, json=body) as response,
-            ):
-                if response.is_redirect:
-                    raise ValueError("Redirects are disabled")
-                reply_headers = [
-                    (k, v)
-                    for k, v in response.headers.raw
-                    if k.lower() in {b"content-type", b"retry-after", b"openai-model"}
-                    or k.lower().startswith(b"x-")
-                ]
-                reply_headers.append((b"connection", b"close"))
-                writer.write(
-                    conn.send(h11.Response(status_code=response.status_code, headers=reply_headers))
-                )
-                async for chunk in response.aiter_bytes():
-                    writer.write(conn.send(h11.Data(data=chunk)))
-                    await writer.drain()
-                writer.write(conn.send(h11.EndOfMessage()))
+            async with httpx2.AsyncClient(
+                timeout=300, trust_env=self.url.lower().startswith("https:")
+            ) as client:
+                request = client.build_request("POST", self.url, headers=upstream, json=body)
+                # Check the exact serialized bytes that will be sent, including history and edits.
+                if len(request.content) > _MAX_REQUEST_BYTES:
+                    # A 413 makes the native client retry a projected turn, which
+                    # would mask this local validation error as an uncertain write.
+                    _send_error(conn, writer, 400, "The model request exceeds 16 MiB.")
+                    return
+                async with aclosing(await client.send(request, stream=True)) as response:
+                    if response.is_redirect:
+                        raise ValueError("Redirects are disabled")
+                    reply_headers = [
+                        (k, v)
+                        for k, v in response.headers.raw
+                        if k.lower() in {b"content-type", b"retry-after", b"openai-model"}
+                        or k.lower().startswith(b"x-")
+                    ]
+                    reply_headers.append((b"connection", b"close"))
+                    writer.write(
+                        conn.send(
+                            h11.Response(status_code=response.status_code, headers=reply_headers)
+                        )
+                    )
+                    async for chunk in response.aiter_bytes():
+                        writer.write(conn.send(h11.Data(data=chunk)))
+                        await writer.drain()
+                    writer.write(conn.send(h11.EndOfMessage()))
         except (httpx2.NetworkError, httpx2.TimeoutException, httpx2.RemoteProtocolError):
             _send_error(conn, writer, 502, "The connection to the model provider failed.")

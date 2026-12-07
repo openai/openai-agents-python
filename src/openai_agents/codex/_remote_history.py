@@ -7,6 +7,8 @@ from typing import Any
 
 from openai_agents.codex.errors import RunError
 
+_MAX_REQUEST_BYTES = 16 * 1024 * 1024
+
 
 class RemoteHistory:
     """A per-run cursor. Only a completed parent response can advance it."""
@@ -17,6 +19,8 @@ class RemoteHistory:
         if previous_response_id is not None and openai_conversation_id is not None:
             raise ValueError("Pass either previous_response_id or openai_conversation_id")
         value = previous_response_id if previous_response_id is not None else openai_conversation_id
+        if isinstance(value, str) and len(value) > _MAX_REQUEST_BYTES:
+            raise ValueError("The OpenAI history ID exceeds the 16 MiB model request limit.")
         if not isinstance(value, str) or not value.strip() or value != value.strip():
             raise ValueError("Expected a nonempty OpenAI response or conversation ID")
         self.previous = previous_response_id

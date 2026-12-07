@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+import httpx2
 import pytest
 
 from openai_agents.codex import Agent, InMemorySessionStorage, RunError, RunHooks, function_tool
@@ -239,3 +240,118 @@ def test_tool_result_without_completed_response_cannot_advance_history(mock_mode
     with pytest.raises(RunError, match="Check stored items"):
         asyncio.run(turn(agent, stream, "Go.", openai_conversation_id="conv_once"))
     assert len(mock_model.requests) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+@pytest.mark.parametrize("option", ["previous_response_id", "openai_conversation_id"])
+@pytest.mark.parametrize("escaped", [False, True], ids=["long", "escaped"])
+def test_remote_history_rejects_oversize_ids_without_provider_traffic(
+    mock_model, stream, option, escaped
+):
+    limit = 16 * 1024 * 1024
+    value = "id_" + ("\x00" * (limit // 6) if escaped else "x" * limit)
+    error = RunError if escaped else ValueError
+    with pytest.raises(error, match="16 MiB"):
+        asyncio.run(turn(Agent(model="test"), stream, "Small prompt.", **{option: value}))
+    assert mock_model.requests == []
+
+
+@pytest.mark.parametrize("option", ["previous_response_id", "openai_conversation_id"])
+def test_remote_history_checks_final_wire_size_after_inserting_small_id(mock_model, option):
+    from openai_agents.codex._filtered_requests import _FilteredRequests
+    from openai_agents.codex._remote_history import RemoteHistory
+
+    # Drive the relay wire directly to place the original body exactly at its limit.
+    limit = 16 * 1024 * 1024
+    body = {
+        "model": "test",
+        "store": False,
+        "input": [],
+        "tools": [],
+        "client_metadata": {"thread_id": "test", "agents_sdk_generation": "first"},
+        "padding": "",
+    }
+    raw = json.dumps(body, separators=(",", ":")).encode()
+    body["padding"] = "x" * (limit - len(raw))
+    raw = json.dumps(body, separators=(",", ":")).encode()
+    assert len(raw) == limit
+    identifier = "stored_" + "x" * 256
+
+    async def probe():
+        relay = await _FilteredRequests.open(None, None)
+        relay.thread_id = "test"
+        relay.history = RemoteHistory(
+            identifier if option == "previous_response_id" else None,
+            identifier if option == "openai_conversation_id" else None,
+        )
+        try:
+            async with httpx2.AsyncClient(trust_env=False) as client:
+                response = await client.post(
+                    relay.connection["base_url"] + "/responses",
+                    headers={"Authorization": f"Bearer {relay.token}"},
+                    content=raw,
+                )
+                assert response.status_code == 400
+                assert "16 MiB" in response.text
+        finally:
+            await relay.close()
+
+    asyncio.run(probe())
+    assert mock_model.requests == []
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+@pytest.mark.parametrize("conversation", [False, True], ids=["response", "conversation"])
+def test_remote_tool_loop_does_not_compact_provider_history(mock_model, stream, conversation):
+    effects = []
+
+    @function_tool
+    def book() -> str:
+        effects.append("Booked")
+        return "Confirmed"
+
+    # Exceed the model's default compaction threshold after a real tool call.
+    mock_model.events(
+        {"type": "response.created", "response": {"id": "resp_tool"}},
+        {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {"type": "function_call", "name": "book", "arguments": "{}", "call_id": "one"},
+        },
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_tool",
+                "usage": {"input_tokens": 1_999_999, "output_tokens": 1, "total_tokens": 2_000_000},
+            },
+        },
+    )
+    mock_model.reply("Done.")
+    agent = Agent(model="test", tools=[book], tool_mode="direct", subagents=False)
+    options = (
+        {"openai_conversation_id": "conv_stored"}
+        if conversation
+        else {"previous_response_id": "resp_stored"}
+    )
+    result = asyncio.run(turn(agent, stream, "Book.", **options))
+    assert result.final_output == "Done."
+    assert effects == ["Booked"]
+    first, second = mock_model.requests
+    assert first["store"] and second["store"]
+    assert second["conversation" if conversation else "previous_response_id"] == (
+        "conv_stored" if conversation else "resp_tool"
+    )
+    (output,) = second["input"]
+    assert (output["type"], output["call_id"], output["output"]) == (
+        "function_call_output",
+        "one",
+        "Confirmed",
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+def test_remote_history_rejects_explicit_local_compaction_before_dispatch(mock_model, stream):
+    agent = Agent(model="test", auto_compact_token_limit=1)
+    with pytest.raises(ValueError, match="auto_compact_token_limit"):
+        asyncio.run(turn(agent, stream, "Start.", openai_conversation_id="conv_stored"))
+    assert mock_model.requests == []

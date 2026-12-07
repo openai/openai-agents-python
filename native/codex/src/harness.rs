@@ -69,6 +69,8 @@ struct OpenParams {
     instructions: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
+    #[serde(default)]
+    remote_history: bool,
     auto_compact_token_limit: Option<i64>,
     tool_mode: Option<ToolMode>,
     dynamic_tools: Vec<DynamicToolSpec>,
@@ -324,7 +326,7 @@ struct RootRequests {
     other_usage: ThreadUsage,
     // Request-only observers need a generation tag but no reply payload.
     model_observer: OnceLock<Option<Output>>,
-    remote_history: OnceLock<CompletionReceipt>,
+    remote_history: Option<CompletionReceipt>,
 }
 
 // A paused Python stream can leave completion events queued while Core starts
@@ -409,7 +411,7 @@ impl ModelRequestContributor for RootRequests {
             let generation = ThreadId::new().to_string();
             let metadata = input.client_metadata.get_or_insert_default();
             metadata.insert("agents_sdk_generation".into(), generation.clone());
-            if let Some(receipt) = self.remote_history.get() {
+            if let Some(receipt) = &self.remote_history {
                 if let Some(previous) = receipt.lock().unwrap().take() {
                     metadata.insert("agents_sdk_completion".into(), previous);
                 }
@@ -906,6 +908,7 @@ async fn open_inner(
     }
     let requests = Arc::new(RootRequests {
         remaining: Mutex::new(remaining),
+        remote_history: params.remote_history.then(CompletionReceipt::default),
         ..Default::default()
     });
     let manager = thread_manager(
@@ -993,6 +996,13 @@ async fn open_inner(
         None => conversation_tools(&config, &params.dynamic_tools, !skills.discover()),
     });
     let mut options = StartThreadOptions::new(config);
+    if params.remote_history {
+        // The provider owns the transcript. Local compaction would replace items
+        // that the next generation needs to match to the provider's stored calls.
+        options
+            .thread_extension_init
+            .insert(codex_core::compact::AutoCompactionDisabled);
+    }
     if params.load_user_instructions {
         use codex_extension_api::UserInstructionsProvider;
         let source = CodexHomeUserInstructionsProvider::new(find_codex_home()?);
@@ -1233,12 +1243,6 @@ pub async fn run_turn(
     output: &Output,
 ) -> Result<Value> {
     let thread = &session.thread;
-    if params["remote_history"] == true {
-        session
-            .requests
-            .remote_history
-            .get_or_init(Default::default);
-    }
     if let Some(responses) = params["observe_model_responses"].as_bool() {
         session
             .requests

@@ -782,6 +782,8 @@ class Engine:
             input_guardrail,
             mcp_reviews,
         )
+        if self._filter is not None and self._filter.history is not None:
+            params["remote_history"] = True
         opened = await self._request("handoff" if handoff else "open", params)
         if not handoff:
             snapshot: dict[str, Any] = state or {}
@@ -873,8 +875,6 @@ class Engine:
                 self._filter.observe is not None or self._filter.history is not None
             ):
                 observe["observe_model_responses"] = on_model_response is not None
-                if self._filter.history is not None:
-                    observe["remote_history"] = True
             params: dict[str, Any] = {"text": text, "max_turns": max_turns, **observe}
             if output_schema is not None:
                 params["output_schema"] = output_schema

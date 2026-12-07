@@ -219,7 +219,7 @@ class Agent:
     Set a positive integer or leave it at `None` to use the model's limit.
     A larger value cannot raise the model's limit. The count measures the
     current context, so it can decrease after compaction. Experimental
-    model steps do not support this override.
+    model steps and provider-managed history do not support this override.
     """
 
     hooks: list[Hook] = field(default_factory=list)
@@ -516,7 +516,9 @@ class Agent:
         `result.usage.responses[-1].response_id`. The local state contains only
         this turn. Use direct function tools without an executor, subagents,
         handoffs, Guardian, output checks, input filters or local storage.
-        With `load_config=True`, set `subagents=False` explicitly.
+        The provider owns the history. Local automatic compaction is disabled,
+        so leave `auto_compact_token_limit` unset. With `load_config=True`,
+        set `subagents=False` explicitly.
         The same 16 MiB and loopback limits as model hooks apply. If the
         connection drops, check remote history before retrying.
 
@@ -655,6 +657,8 @@ class Agent:
                 or (output_type if output_type is not None else self.output_type) not in (None, str)
             ):
                 raise ValueError("OpenAI history cannot store temporary edits or unchecked answers")
+            if self.auto_compact_token_limit is not None:
+                raise ValueError("OpenAI history does not support auto_compact_token_limit")
             if self.load_config and self.subagents is None:
                 raise ValueError("OpenAI history with load_config=True requires subagents=False")
             if (
