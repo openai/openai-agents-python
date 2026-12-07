@@ -518,6 +518,36 @@ impl Session {
         ))
     }
 
+    pub async fn import_messages(&self, params: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {
+            messages: Vec<ResponseItem>,
+        }
+        let request: Request = serde_json::from_value(params)?;
+        ensure!(
+            !request.messages.is_empty()
+                && request
+                    .messages
+                    .iter()
+                    .all(crate::state::plain_import_message),
+            "import requires plain user and assistant text messages"
+        );
+        self.thread.flush_rollout().await?;
+        let history = self.thread.load_history(false).await?;
+        ensure!(
+            matches!(
+                history.items.as_slice(),
+                [codex_history::RolloutItem::SessionMeta(_)]
+            ),
+            "import requires a fresh session"
+        );
+        self.thread.inject_response_items(request.messages).await?;
+        Ok(json!(
+            ConversationState::capture(&self.thread, None, &self.manager, &self.graph).await?
+        ))
+    }
+
     pub async fn close(self) -> Result<()> {
         self.manager
             .request_agent_tree_shutdown(self.thread_id)

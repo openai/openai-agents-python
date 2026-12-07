@@ -1,6 +1,7 @@
 """File-backed storage for sessions shared by workers on one machine."""
 
 import hashlib
+import json
 import os
 import sqlite3
 import stat
@@ -9,6 +10,10 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager, closing
 from copy import deepcopy
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from openai_agents.codex.agent import Agent
 
 from openai_agents.codex._threads import run_sync
 from openai_agents.codex.errors import RunError
@@ -136,6 +141,67 @@ class SQLiteSessionStorage:
         finally:
             await run_sync(stack.close)
 
+    async def import_classic(self, session_id: str, *, agent: "Agent") -> None:
+        """Copy a v0 text conversation into v1 under the same database and ID.
+
+        Stop Classic writers first. This imports the default agent_sessions and
+        agent_messages tables without changing their rows. Only completed plain
+        user/assistant text messages are supported. Tool calls, tool results,
+        privileged roles and other content fail before creating a v1 snapshot.
+        The caller supplies the current agent; import disables the executor and
+        makes no model requests. Continue with agent.session(storage=self,
+        session_id=session_id, environment=None). An existing v1 ID is refused.
+        """
+        from openai_agents.codex.engine import Engine
+
+        _validate_id(session_id)
+        async with self.lock(session_id) as record:
+            if record.state is not None:
+                raise RunError("A v1 session already exists for this ID", code="session_exists")
+            messages = await run_sync(lambda: self._classic_messages(session_id))
+            async with Engine() as engine:
+                await engine._open_session(agent, None, None, save_settings=True)
+                state = ConversationState(
+                    await engine._request("import_messages", {"messages": messages})
+                )
+                engine._save_settings(state)
+                state["session_id"] = session_id
+                record.state = state
+
+    def _classic_messages(self, session_id: str) -> list[dict[str, Any]]:
+        with closing(sqlite3.connect(self._path)) as db:
+            tables = {
+                row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if not {"agent_sessions", "agent_messages"} <= tables:
+                raise RunError(
+                    "No default Classic session tables", code="classic_session_not_found"
+                )
+            db.execute("BEGIN")
+            if (
+                db.execute(
+                    "SELECT 1 FROM agent_sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                is None
+            ):
+                raise RunError("Classic session ID was not found", code="classic_session_not_found")
+            rows = db.execute(
+                "SELECT message_data FROM agent_messages WHERE session_id = ? ORDER BY id",
+                (session_id,),
+            ).fetchall()
+        if not rows:
+            raise RunError("Classic session has no messages", code="unsupported_classic_history")
+        try:
+            return [_classic_message(data) for (data,) in rows]
+        except (ValueError, TypeError, KeyError, RecursionError):
+            # Decoder errors retain the source message. Raise outside the handler.
+            pass
+        raise RunError(
+            "Classic import supports only completed plain user and assistant text "
+            "messages. Continue other sessions with openai_agents.classic.",
+            code="unsupported_classic_history",
+        )
+
     async def deny_approval(self, session_id: str, turn_id: str, call_id: str) -> None:
         """Deny one pending call without invoking a tool, approver, or model.
 
@@ -220,3 +286,38 @@ class _Checkpoint(StoredConversation):
             # returns. Cleanup must see that commit before saving another state.
             if committed:
                 self.state = saved
+
+
+def _classic_message(data: str) -> dict[str, Any]:
+    item = json.loads(data)
+    if (
+        not isinstance(item, dict)
+        or item.get("type", "message") != "message"
+        or item.get("role") not in ("user", "assistant")
+        or item.get("status", "completed") != "completed"
+        or set(item) - {"type", "role", "content", "id", "status"}
+    ):
+        raise ValueError
+    content = item["content"]
+    if isinstance(content, str):
+        content = [{"type": "input_text", "text": content}]
+    if not isinstance(content, list) or not content:
+        raise ValueError
+    parts = []
+    for part in content:
+        if (
+            not isinstance(part, dict)
+            or part.get("type") not in ("input_text", "output_text")
+            or not isinstance(part.get("text"), str)
+            or set(part) - {"type", "text", "annotations", "logprobs"}
+            or part.get("annotations")
+            or part.get("logprobs")
+        ):
+            raise ValueError
+        parts.append(
+            {
+                "type": "output_text" if item["role"] == "assistant" else "input_text",
+                "text": part["text"],
+            }
+        )
+    return {"type": "message", "role": item["role"], "content": parts}
