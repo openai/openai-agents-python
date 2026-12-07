@@ -1546,6 +1546,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.session.Session.stop_after_step" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        stop_after_step
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.session.Session.interrupt" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1956,6 +1967,17 @@
     <span class="md-ellipsis">
       
         stream
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.session.Session.stop_after_step" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        stop_after_step
       
     </span>
   </a>
@@ -2492,6 +2514,39 @@ No successor turn is started automatically.</p>
 
         <p>Yield one turn's events and final result. Closing the iterator stops that turn.</p>
 <p><code>text=</code> is deprecated. Pass the prompt positionally or use <code>input=</code>.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.session.Session.stop_after_step" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">stop_after_step</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">stop_after_step</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Request a stop before the next model request, letting current tools finish.</p>
+<p>Returns immediately; await the run or stream result for the saved checkpoint.
+A stopped result has <code>stopped=True</code> and no final output. If the turn finishes
+an answer first, normal output validation applies and <code>stopped</code> is false.
+Idle calls do nothing. Use <code>interrupt()</code> to cancel active tools immediately.</p>
 
 
     </div>

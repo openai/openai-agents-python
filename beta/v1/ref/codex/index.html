@@ -1885,6 +1885,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.RunResult.stopped" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        stopped
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.RunResult.output_text" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1994,6 +2005,17 @@
     <span class="md-ellipsis">
       
         stream
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.Session.stop_after_step" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        stop_after_step
       
     </span>
   </a>
@@ -4710,6 +4732,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.RunResult.stopped" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        stopped
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.RunResult.output_text" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4819,6 +4852,17 @@
     <span class="md-ellipsis">
       
         stream
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.Session.stop_after_step" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        stop_after_step
       
     </span>
   </a>
@@ -9303,6 +9347,36 @@ or a fragment. Endpoints and keys are not saved in conversation state.</p>
 
 
 
+<h3 id="openai_agents.codex.RunResult.stopped" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">stopped</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">stopped</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>True when a graceful stop saved tools before the next model request.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
 <h3 id="openai_agents.codex.RunResult.output_text" class="doc doc-heading">
             <span class="doc doc-object-name doc-attribute-name">output_text</span>
 
@@ -9701,6 +9775,39 @@ No successor turn is started automatically.</p>
 
         <p>Yield one turn's events and final result. Closing the iterator stops that turn.</p>
 <p><code>text=</code> is deprecated. Pass the prompt positionally or use <code>input=</code>.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.Session.stop_after_step" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">stop_after_step</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">stop_after_step</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Request a stop before the next model request, letting current tools finish.</p>
+<p>Returns immediately; await the run or stream result for the saved checkpoint.
+A stopped result has <code>stopped=True</code> and no final output. If the turn finishes
+an answer first, normal output validation applies and <code>stopped</code> is false.
+Idle calls do nothing. Use <code>interrupt()</code> to cancel active tools immediately.</p>
 
 
     </div>
