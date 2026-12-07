@@ -475,6 +475,53 @@ Set the hook per run via `run_config` to redact sensitive data, trim long histor
 
 ## Errors and recovery
 
+### Event loop errors in repeated runs
+
+If a run fails with `Event loop is closed` or `bound to a different event loop`, the HTTP client may have reused a connection from another loop. The server may already have processed the request. Check the outcome before you retry.
+
+When possible, call `asyncio.run()` once and use `await Runner.run(...)` for each prompt on that loop.
+
+If workers need separate loops, create and close an OpenAI client on each loop. This example uses HTTP and reads `OPENAI_API_KEY` from the environment.
+
+```python
+import asyncio
+
+from openai import AsyncOpenAI
+
+from agents import Agent, RunConfig, Runner
+from agents.models.openai_provider import OpenAIProvider
+
+
+async def run_batch(prompts):
+    async with AsyncOpenAI() as client:
+        config = RunConfig(
+            model_provider=OpenAIProvider(
+                openai_client=client, use_responses_websocket=False
+            )
+        )
+        agent = Agent(name="Assistant")
+        outputs = []
+        for prompt in prompts:
+            result = await Runner.run(agent, prompt, run_config=config)
+            outputs.append(result.final_output)
+        return outputs
+
+
+if __name__ == "__main__":
+    print(asyncio.run(run_batch(["Hello", "Goodbye"])))
+```
+
+Call the helper from a synchronous worker.
+
+```python
+def run_worker(prompt):
+    return asyncio.run(run_batch([prompt]))
+```
+
+In an async worker, use `await run_batch(prompts)`. For streaming, finish reading the stream before the client closes.
+
+`RunConfig.model_provider` resolves model names. If you pass an `OpenAIResponsesModel` instance, create it inside the `async with` block and pass it the same client. The provider cannot replace the client on an existing model.
+
 ### Error handlers
 
 All `Runner` entry points accept `error_handlers`, a dict keyed by error kind. The supported keys are `"max_turns"`, `"model_refusal"`, and `"invalid_final_output"`. Use them when you want to return a controlled final output instead of ending the run with the corresponding error.
