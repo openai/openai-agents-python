@@ -32,7 +32,7 @@ To select **Codex** in a workflow, import `Agent` from `openai_agents` and call 
 
 ## Upgrading from an earlier alpha
 
-For new workflows, check how you set the prompt. Custom instructions now replace the bundled prompt by default. To keep the append behavior from alpha.3, add `instructions_mode="codex"`. The bundled prompt uses a generic agent identity, so its wording can still change.
+For new workflows on alpha.5, custom instructions replace the bundled prompt by default. To append your instructions to the bundled prompt, set `instructions_mode="codex"`. The bundled prompt uses a generic agent identity, so its wording can still change.
 
 | Intended behavior | Codex agent arguments |
 | --- | --- |

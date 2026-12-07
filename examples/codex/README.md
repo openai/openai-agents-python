@@ -9,7 +9,7 @@ The release tag includes the scripts in `examples/codex/`. The wheel does not in
 Keep the quickstart's virtual environment active. Clone the release tag and enter the repository root.
 
 ```sh
-git clone --depth 1 --branch v1.0.0-alpha.4 https://github.com/openai/openai-agents-python.git
+git clone --depth 1 --branch v1.0.0-alpha.5 https://github.com/openai/openai-agents-python.git
 cd openai-agents-python
 ```
 
@@ -21,7 +21,7 @@ To check the import, run [`check_install.py`](check_install.py). It prints the l
 python examples/codex/check_install.py
 ```
 
-To also check the native runtime, run `python -I -m openai_agents.codex`. Expect `0.172.0`. Neither check needs an API key.
+Before you run the examples, [check the SDK and Codex versions](../../docs/v1/quickstart.md#3-check-the-installation). Expect SDK `1.0.0a5` and Codex `0.172.0`. These checks work offline.
 
 ## Run a sandbox example
 
