@@ -2,6 +2,7 @@ import abc
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .span_data import FunctionSpanData
     from .spans import Span
     from .traces import Trace
 
@@ -91,6 +92,20 @@ class TracingProcessor(abc.ABC):
             - Spans are automatically nested under current trace/span
         """
         pass
+
+    def on_function_tool_call_id(self, span: "Span[FunctionSpanData]", call_id: str) -> None:
+        """Receive a tool call ID after `on_span_start` for a runner function tool.
+
+        Override this method on a `TracingProcessor` subclass to opt in. The
+        default provider passes the ID even with `trace_include_sensitive_data=False`.
+        Treat it as untrusted and potentially sensitive. The SDK does not add
+        the ID to the shared span or its export.
+
+        Match by span. A guardrail or approval can stop the tool from running.
+        After approval, a new span can have the same call ID. This callback
+        excludes manual spans, other kinds of tools and runs with tracing disabled.
+        """
+        return None
 
     @abc.abstractmethod
     def on_span_end(self, span: "Span[Any]") -> None:
