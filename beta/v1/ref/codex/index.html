@@ -1013,6 +1013,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.resume_approval" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        resume_approval
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.run" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2167,6 +2178,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.SQLiteSessionStorage.deny_approval" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        deny_approval
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.SQLiteSessionStorage.resolve_tool" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2398,6 +2420,17 @@
     <span class="md-ellipsis">
       
         defer_loading
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.FunctionTool.approval_revision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        approval_revision
       
     </span>
   </a>
@@ -3926,6 +3959,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.resume_approval" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        resume_approval
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.run" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5080,6 +5124,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.SQLiteSessionStorage.deny_approval" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        deny_approval
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.SQLiteSessionStorage.resolve_tool" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5311,6 +5366,17 @@
     <span class="md-ellipsis">
       
         defer_loading
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.FunctionTool.approval_revision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        approval_revision
       
     </span>
   </a>
@@ -6556,6 +6622,58 @@ be async. Its edits stay out of conversation history. Supply the
 filter again when reopening. Filtered requests have a 16 MiB limit,
 including history and images. See <code>openai_agents.codex.model_input</code>
 for an example and the loopback HTTP requirements.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.Agent.resume_approval" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">resume_approval</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">resume_approval</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">session_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">storage</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="SessionStorage
+
+
+  
+      module-attribute
+   (openai_agents.codex.store.SessionStorage)" href="store/#openai_agents.codex.store.SessionStorage">SessionStorage</a></span><span class="p">,</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">turn_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">call_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="bool">bool</span></span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Ask the current app to decide one saved approval, without a model request.</p>
+<p>The tool must still declare needs_approval=True and the same non-secret
+approval_revision, schema and policies. The app must bump its revision
+when implementation, destination/account or policy semantics change.
+The saved transformed arguments pass through fresh approval and current
+guardrails; the input transform does not run again. Return False when
+approval or an input guardrail blocks dispatch, True after a checked
+result is saved. Failures raise. Continue with run() or stream() and a
+new prompt. A crash after dispatch requires tool-outcome reconciliation.
+To refuse a pending call even after a tool changes or is removed, use
+<code>await storage.deny_approval(session_id, turn_id, call_id)</code>.
+Protect the SQLite file from edits. Revision checks do not authenticate
+stored records.</p>
 
 
     </div>
@@ -10358,6 +10476,40 @@ correction submitted before cancellation. Inspect the settled checkpoint before 
 <div class="doc doc-object doc-function">
 
 
+<h3 id="openai_agents.codex.SQLiteSessionStorage.deny_approval" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">deny_approval</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">deny_approval</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">session_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n">turn_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n">call_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Deny one pending call without invoking a tool, approver, or model.</p>
+<p>Use the IDs from the <code>approval_pending</code> error, even if the tool was
+removed or its revision changed. The next turn sees the refusal.
+A call that may already have run must go through <code>resolve_tool</code>.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
 <h3 id="openai_agents.codex.SQLiteSessionStorage.resolve_tool" class="doc doc-heading">
             <span class="doc doc-object-name doc-function-name">resolve_tool</span>
 
@@ -11064,7 +11216,8 @@ To skip one call with feedback, use an input_guardrail.</p>
 approval when the tool has no other policies.
 Callbacks must not perform protected effects: timeouts discard late results
 but cannot stop synchronous threads or cancellation-resistant application code.
-Each process allows 32 concurrent evaluations and 32 synchronous workers.
+Tool and turn policies share 32 concurrent evaluations and 32 synchronous
+workers per process. See <code>approval_revision</code> for the separate approval limits.
 A timed-out task or thread keeps its slot until it exits. If a required
 slot is unavailable, the check fails before dispatch.
 This policy does not redact native call history or model events.</p>
@@ -11101,6 +11254,45 @@ This policy does not redact native call history or model events.</p>
 <p>In Code Mode, the model can still find the function in <code>ALL_TOOLS</code> and call it.
 Only defer a function if the model has a way to discover it. Codex does not
 automatically show the definition when discovery is unavailable.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.FunctionTool.approval_revision" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">approval_revision</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">approval_revision</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Non-secret version of an operation that can resume a pending approval.</p>
+<p>Set with needs_approval=True and SQLite turn checkpoints. Change it when
+the implementation, destination/account or policy semantics change. Resume
+requires the same declaration and revision plus a fresh app decision.
+Checkpointed approval handlers share a separate limit of 32 evaluations
+and 32 synchronous workers per process, including after a restart.
+When those slots are full, you can still deny a pending call.
+Return plain JSON values from the input transform if a later worker must
+be able to approve the call. If conversion changes a Python type, a later
+worker can only deny the call with <code>storage.deny_approval()</code>.</p>
 
     </div>
 
@@ -11209,7 +11401,8 @@ automatically show the definition when discovery is unavailable.</p>
    (openai_agents.codex.tool.OutputGuardrail)" href="tool/#openai_agents.codex.tool.OutputGuardrail">OutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">policy_timeout</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">defer_loading</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">approval_revision</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
 
 
   
@@ -11246,7 +11439,8 @@ automatically show the definition when discovery is unavailable.</p>
    (openai_agents.codex.tool.OutputGuardrail)" href="tool/#openai_agents.codex.tool.OutputGuardrail">OutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">policy_timeout</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">defer_loading</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.Callable">Callable</span></span><span class="p">[[</span><span class="n"><span title="openai_agents.codex.tool._Function">_Function</span></span><span class="p">],</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">approval_revision</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.Callable">Callable</span></span><span class="p">[[</span><span class="n"><span title="openai_agents.codex.tool._Function">_Function</span></span><span class="p">],</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
 
 
   
@@ -11285,7 +11479,8 @@ automatically show the definition when discovery is unavailable.</p>
    (openai_agents.codex.tool.OutputGuardrail)" href="tool/#openai_agents.codex.tool.OutputGuardrail">OutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">policy_timeout</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">defer_loading</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">approval_revision</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
 
 
   

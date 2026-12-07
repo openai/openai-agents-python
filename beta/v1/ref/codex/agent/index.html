@@ -1131,6 +1131,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.resume_approval" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        resume_approval
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.agent.Agent.run" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2491,6 +2502,17 @@
     <span class="md-ellipsis">
       
         session
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.resume_approval" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        resume_approval
       
     </span>
   </a>
@@ -3927,6 +3949,58 @@ be async. Its edits stay out of conversation history. Supply the
 filter again when reopening. Filtered requests have a 16 MiB limit,
 including history and images. See <code>openai_agents.codex.model_input</code>
 for an example and the loopback HTTP requirements.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.agent.Agent.resume_approval" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">resume_approval</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">resume_approval</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">session_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">storage</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="SessionStorage
+
+
+  
+      module-attribute
+   (openai_agents.codex.store.SessionStorage)" href="../store/#openai_agents.codex.store.SessionStorage">SessionStorage</a></span><span class="p">,</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">turn_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">call_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="bool">bool</span></span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Ask the current app to decide one saved approval, without a model request.</p>
+<p>The tool must still declare needs_approval=True and the same non-secret
+approval_revision, schema and policies. The app must bump its revision
+when implementation, destination/account or policy semantics change.
+The saved transformed arguments pass through fresh approval and current
+guardrails; the input transform does not run again. Return False when
+approval or an input guardrail blocks dispatch, True after a checked
+result is saved. Failures raise. Continue with run() or stream() and a
+new prompt. A crash after dispatch requires tool-outcome reconciliation.
+To refuse a pending call even after a tool changes or is removed, use
+<code>await storage.deny_approval(session_id, turn_id, call_id)</code>.
+Protect the SQLite file from edits. Revision checks do not authenticate
+stored records.</p>
 
 
     </div>

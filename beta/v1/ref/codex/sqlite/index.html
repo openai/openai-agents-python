@@ -1569,6 +1569,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.deny_approval" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        deny_approval
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.resolve_tool" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1875,6 +1886,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.deny_approval" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        deny_approval
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.resolve_tool" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2145,6 +2167,40 @@
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.sqlite.SQLiteSessionStorage.deny_approval" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">deny_approval</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">deny_approval</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">session_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n">turn_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n">call_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Deny one pending call without invoking a tool, approver, or model.</p>
+<p>Use the IDs from the <code>approval_pending</code> error, even if the tool was
+removed or its revision changed. The next turn sees the refusal.
+A call that may already have run must go through <code>resolve_tool</code>.</p>
 
 
     </div>
