@@ -135,6 +135,39 @@ def test_wav_size_limit_includes_bytes_after_the_audio_frames():
         WavInput(text="Listen.", data=data)
 
 
+def _with_metadata(chunks: bytes) -> bytes:
+    wav = recording()
+    size = len(wav) - 8 + len(chunks)
+    offset = wav.index(b"data")
+    return wav[:4] + size.to_bytes(4, "little") + wav[8:offset] + chunks + wav[offset:]
+
+
+def test_wav_limits_chunks_up_to_and_including_the_audio_header():
+    # The format and data chunks count toward the same limit as empty metadata.
+    empty = b"JUNK\0\0\0\0"
+    data = _with_metadata(empty * 126)
+    assert WavInput(text="Listen.", data=data).data == data
+    with pytest.raises(ValueError, match="128"):
+        WavInput(text="Listen.", data=_with_metadata(empty * 127))
+
+
+def test_wav_skips_large_metadata_and_its_odd_byte_padding():
+    payload = b"data" + b"x" * 100_001
+    data = _with_metadata(b"JUNK" + len(payload).to_bytes(4, "little") + payload + b"\0")
+    assert WavInput(text="Listen.", data=data).data == data
+
+
+@pytest.mark.parametrize("short_file", [True, False], ids=["file", "riff"])
+def test_wav_requires_audio_to_fit_inside_the_file_and_riff_container(short_file):
+    data = recording()
+    if short_file:
+        data = data[:-2]
+    else:
+        data = data[:4] + (len(data) - 10).to_bytes(4, "little") + data[8:]
+    with pytest.raises(ValueError, match="WAV"):
+        WavInput(text="Listen.", data=data)
+
+
 def test_resume_cannot_silently_replace_recording_with_text(mock_model):
     called = []
 
