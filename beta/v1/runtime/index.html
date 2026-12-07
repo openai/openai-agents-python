@@ -916,6 +916,118 @@
   
   
     <li class="md-nav__item">
+      <a href="../ref/codex/model_input/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model input
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/provider/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Provider
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/input_guardrail/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Input guardrails
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/output_guardrail/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Output guardrails
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../ref/codex/result/" class="md-nav__link">
         
   
@@ -1317,6 +1429,34 @@
     
   
     MCP
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/skills/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Skills
   
 
     
@@ -2032,8 +2172,8 @@
 <p><a href="https://openai.com/index/unrolling-the-codex-agent-loop/">Unrolling the Codex agent loop</a> explains how the <a href="https://github.com/openai/codex">Codex core</a> manages a turn. <a href="https://openai.com/index/unlocking-the-codex-harness/">Unlocking the Codex harness</a> describes access to that core through the App Server. The Python SDK calls the core in process.</p>
 <h2 id="set-agent-instructions">Set agent instructions</h2>
 <p>Set <code>instructions</code> on <code>Agent</code> for guidance across turns. Pass each task to <code>agent.run()</code>.</p>
-<p>By default, custom instructions replace the Codex base prompt. For example, <code>instructions="Use metric units."</code> makes that sentence the base prompt. Omit <code>instructions</code> or pass <code>None</code> to keep the default prompt. Set <code>instructions=""</code> to clear the base prompt.</p>
-<p>To append instructions to the default prompt as in alpha.3, set <code>instructions_mode="codex"</code>. In this mode, an empty string keeps the default prompt.</p>
+<p>In alpha.5, custom instructions replace the Codex base prompt by default. For example, <code>instructions="Use metric units."</code> makes that sentence the base prompt. Omit <code>instructions</code> or pass <code>None</code> to keep the default prompt. Set <code>instructions=""</code> to clear the base prompt.</p>
+<p>To append instructions to the default prompt, set <code>instructions_mode="codex"</code>. In this mode, an empty string keeps the default prompt.</p>
 <p>The SDK adapts the <a href="https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/models.json">bundled Codex prompts</a> to start with "You are an AI agent." Codex sends permission and skill instructions separately, even if you replace or clear the base prompt.</p>
 <h2 id="where-code-runs">Where code runs</h2>
 <p>The release wheel embeds the Rust Codex core in your Python worker. Choose where the agent can run commands and work with files.</p>

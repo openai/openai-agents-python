@@ -844,6 +844,118 @@
   
   
     <li class="md-nav__item">
+      <a href="../ref/codex/model_input/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model input
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/provider/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Provider
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/input_guardrail/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Input guardrails
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/output_guardrail/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Output guardrails
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../ref/codex/result/" class="md-nav__link">
         
   
@@ -1245,6 +1357,34 @@
     
   
     MCP
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/skills/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Skills
   
 
     
@@ -1928,7 +2068,7 @@
 <li>Run <code>python saved.py</code> again. Paste the ID and ask <strong>What century was that?</strong> Expect the same ID and an answer identifying the fifth century.</li>
 </ol>
 <p>An unknown ID raises <code>SessionNotFound</code>. Check the ID and the database path. In a shared application, check that the caller can access the session before opening it.</p>
-<p>When upgrading from alpha.3, stop and upgrade all workers that share a Codex SQLite database together. The storage implementation now reclaims unused lock files. Back up the database before upgrading, and keep Classic session databases separate.</p>
+<p>If you upgrade from alpha.3 to alpha.5, stop all workers that share a Codex SQLite database. Back up the database, then upgrade the workers together. The two versions handle SQLite lock files differently. Keep Classic session databases separate.</p>
 <h2 id="choose-how-to-continue-later">Choose how to continue later</h2>
 <ul>
 <li><strong>Reopen by SDK session ID.</strong> Use <code>storage=</code> as in the SQLite example. Save <code>session.id</code> before the first turn. After a graceful interruption, the SDK can save a checkpoint of the interrupted turn.</li>
