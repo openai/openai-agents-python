@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -36,12 +36,43 @@ __all__ = [
 class _InputGuardrailToolGate:
     should_cancel: Callable[[], bool] | None = None
     rejection: InputGuardrailResult | None = None
+    task: asyncio.Task[Any] | None = None
+    parent: _InputGuardrailToolGate | None = None
     cancel_tools: set[Callable[[], None]] = field(default_factory=set)
 
 
 _input_guardrail_tool_gate: ContextVar[_InputGuardrailToolGate | None] = ContextVar(
     "input_guardrail_tool_gate", default=None
 )
+_agent_tool_parent: ContextVar[_InputGuardrailToolGate | None] = ContextVar(
+    "agent_tool_parent", default=None
+)
+
+
+def track_input_guardrail_task(task: asyncio.Task[Any]) -> None:
+    gate = _input_guardrail_tool_gate.get()
+    if gate is not None:
+        gate.task = task
+
+
+@asynccontextmanager
+async def agent_tool_input_guardrails() -> AsyncIterator[None]:
+    """Pass the calling run's guardrail gate to the agent used as a tool."""
+    token = _agent_tool_parent.set(_input_guardrail_tool_gate.get())
+    try:
+        yield
+    finally:
+        _agent_tool_parent.reset(token)
+
+
+async def wait_for_parent_input_guardrails() -> None:
+    gate = _input_guardrail_tool_gate.get()
+    parent = gate.parent if gate is not None else None
+    if parent is not None and parent.task is not None:
+        # The parent owns cancellation of its check, even when the child stops first.
+        await asyncio.shield(parent.task)
+        if parent.rejection is not None:
+            raise InputGuardrailTripwireTriggered(parent.rejection)
 
 
 @contextmanager
@@ -49,11 +80,15 @@ def input_guardrail_tool_gate_scope(
     should_cancel: Callable[[], bool] | None = None,
 ) -> Iterator[None]:
     """Keep rejection and tool cancellation local to one Runner invocation."""
-    token = _input_guardrail_tool_gate.set(_InputGuardrailToolGate(should_cancel=should_cancel))
+    # Only the delegated run waits. Its input guardrails can run their own validator agents.
+    gate = _InputGuardrailToolGate(should_cancel=should_cancel, parent=_agent_tool_parent.get())
+    parent_token = _agent_tool_parent.set(None)
+    token = _input_guardrail_tool_gate.set(gate)
     try:
         yield
     finally:
         _input_guardrail_tool_gate.reset(token)
+        _agent_tool_parent.reset(parent_token)
 
 
 def _reject_input_guardrail_tools(result: InputGuardrailResult) -> None:

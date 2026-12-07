@@ -547,7 +547,12 @@ async def test_nested_input_rejection_cancels_pending_outer_guardrail():
     @input_guardrail(run_in_parallel=False)
     async def nested_reject(context, agent, input):
         await outer_started.wait()
-        return GuardrailFunctionOutput(output_info="nested rejection", tripwire_triggered=True)
+        # A validator agent must not wait on the parent verdict it can preempt.
+        validator = Agent(name="validator", model=ScriptedModel([[assistant_message("reject")]]))
+        verdict = await Runner.run(validator, input)
+        return GuardrailFunctionOutput(
+            output_info="nested rejection", tripwire_triggered=verdict.final_output == "reject"
+        )
 
     nested = Agent(
         name="nested",
@@ -575,3 +580,78 @@ async def test_nested_input_rejection_cancels_pending_outer_guardrail():
 
     assert rejection.value.guardrail_result.guardrail is nested_reject
     assert outer_finished.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("stream_child", [False, True])
+@pytest.mark.parametrize("reject", [False, True])
+async def test_agent_tool_waits_for_parent_input_verdict(
+    streaming: bool, stream_child: bool, reject: bool
+):
+    child_checked = asyncio.Event()
+    tool_started = asyncio.Event()
+    verdicts: list[str] = []
+
+    @input_guardrail
+    async def parent_check(context, agent, input):
+        await child_checked.wait()
+        # Give an unguarded child a chance to execute while the parent check is pending.
+        try:
+            await asyncio.wait_for(tool_started.wait(), timeout=0.05)
+        except asyncio.TimeoutError:
+            pass
+        verdicts.append("reject" if reject else "accept")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=reject)
+
+    @input_guardrail(run_in_parallel=False)
+    async def child_check(context, agent, input):
+        child_checked.set()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    @tool
+    async def record() -> str:
+        tool_started.set()
+        verdicts.append("tool")
+        return "ok"
+
+    child = Agent(
+        name="child",
+        input_guardrails=[child_check],
+        tools=[record],
+        model=ScriptedModel(
+            [[function_call("record", {}, call_id="record")], [assistant_message("done")]]
+        ),
+    )
+    parent = Agent(
+        name="parent",
+        input_guardrails=[parent_check],
+        tools=[
+            child.as_tool(
+                "delegate", "Run child", on_stream=(lambda _: None) if stream_child else None
+            )
+        ],
+        model=ScriptedModel(
+            [
+                [function_call("delegate", {"input": "go"}, call_id="child")],
+                [assistant_message("done")],
+            ]
+        ),
+    )
+
+    async def run():
+        if streaming:
+            result = Runner.run_streamed(parent, "go")
+            async for _ in result.stream_events():
+                pass
+            return result.final_output
+        return (await Runner.run(parent, "go")).final_output
+
+    if reject:
+        with pytest.raises(InputGuardrailTripwireTriggered) as exc:
+            await asyncio.wait_for(run(), 2)
+        assert exc.value.guardrail_result.guardrail is parent_check
+        assert verdicts == ["reject"]
+    else:
+        assert await asyncio.wait_for(run(), 2) == "done"
+        assert verdicts == ["accept", "tool"]

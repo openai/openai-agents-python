@@ -17,9 +17,11 @@ from agents import (
     RunContextWrapper,
     Runner,
 )
+from agents.decorators import tool
 from agents.exceptions import InputGuardrailTripwireTriggered
 from agents.items import TResponseInputItem
 from agents.retry import ModelRetrySettings, RetryDecision, RetryPolicyContext
+from agents.run_internal import run_loop
 from agents.testing import ModelCall, ModelStep, ScriptedModel
 from tests.test_responses import get_function_tool, get_function_tool_call, get_text_message
 from tests.testing_processor import fetch_events, fetch_ordered_spans
@@ -242,6 +244,64 @@ async def test_stream_retry_observes_parallel_guardrail_verdict(trip: bool):
         assert result.final_output == "ok"
         assert len(model.calls) == 2
     assert retry_errors == [timeout]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trip", [True, False], ids=["rejected", "allowed"])
+async def test_streamed_tool_turn_waits_for_parallel_input_guardrail(trip: bool, monkeypatch):
+    release_guardrail = asyncio.Event()
+    turn_completed = asyncio.Event()
+    tool_calls: list[str] = []
+    started_turns: list[int] = []
+
+    async def guardrail(ctx, agent, input):
+        await release_guardrail.wait()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=trip)
+
+    @tool
+    async def first_tool() -> str:
+        assert not release_guardrail.is_set()
+        tool_calls.append("first")
+        return "first result"
+
+    run_turn = run_loop.run_single_turn_streamed
+
+    async def record_turn(*args, **kwargs):
+        started_turns.append(len(started_turns) + 1)
+        turn_result = await run_turn(*args, **kwargs)
+        turn_completed.set()
+        return turn_result
+
+    # Signal inline so the runner reaches its next await before the test resumes.
+    monkeypatch.setattr(run_loop, "run_single_turn_streamed", record_turn)
+    model = ScriptedModel(
+        [[get_function_tool_call("first_tool", "{}")], [get_text_message("done")]]
+    )
+    agent = Agent(
+        name="test",
+        model=model,
+        tools=[first_tool],
+        input_guardrails=[InputGuardrail(guardrail_function=guardrail)],
+    )
+    result = Runner.run_streamed(agent, "Hello")
+    try:
+        await asyncio.wait_for(turn_completed.wait(), timeout=5)
+        assert tool_calls == ["first"]
+        assert started_turns == [1]
+        assert len(model.calls) == 1
+    finally:
+        release_guardrail.set()
+        if trip:
+            with pytest.raises(InputGuardrailTripwireTriggered):
+                async for _ in result.stream_events():
+                    pass
+        else:
+            async for _ in result.stream_events():
+                pass
+
+    assert len(model.calls) == (1 if trip else 2)
+    if not trip:
+        assert result.final_output == "done"
 
 
 @pytest.mark.asyncio
