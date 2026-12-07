@@ -20,6 +20,8 @@ Use this page to choose where sandbox work should run. In most cases, the `Sandb
 
     On macOS, this backend uses `sandbox-exec` to apply filesystem restrictions. Those restrictions do not provide network isolation or the same boundary as a container.
 
+    To set a 30-second timeout for a command, use `await session.exec(command, timeout=30)`. When that timeout expires, Unix-local tries to stop the command's process group and raises `ExecTimeoutError`. If your code or `asyncio.wait_for()` cancels the call first, the command can keep running and changing files.
+
     Use Unix-local for trusted local development or within an externally isolated environment. For untrusted commands, including commands influenced by untrusted inputs, choose an appropriately configured Docker or hosted sandbox, or provide external isolation. Review the selected environment's permissions, mounts, credentials, and network access for your workload.
 
 ## Local clients
