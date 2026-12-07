@@ -64,6 +64,7 @@ class _NativeEngine(Protocol):
     def send(self, message: str) -> None: ...
     def receive(self) -> Awaitable[str]: ...
     def close(self) -> Awaitable[None]: ...
+    def steer(self, text: str, turn_id: str) -> Awaitable[bool]: ...
 
 
 def _native() -> ModuleType:
@@ -146,6 +147,14 @@ class _TurnControl:
         assert self._engine is not None
         # The run reply acknowledges the stop. There is no second reader.
         _write(self._engine, {"method": "interrupt", "params": {"request_id": self._request_id}})
+
+    async def steer(self, text: str, turn_id: str) -> bool:
+        if self.stopping or self._engine is None:
+            return False
+        try:
+            return await self._engine.steer(text, turn_id)
+        except RuntimeError as error:
+            raise EngineError("Could not submit correction") from error
 
     def cancel(self, key: str) -> None:
         task = self._pending.pop(key, None)

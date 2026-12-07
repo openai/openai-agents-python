@@ -12,12 +12,14 @@ class EngineError(RuntimeError):
 class RunError(EngineError):
     """A failed run with the items and usage observed before the failure.
 
-    For ``input_rejected`` or ``input_guardrail_failed``, no turn started.
-    The live session remains open. ``state`` holds its last snapshot, if any.
+    On initial input, ``input_rejected`` or ``input_guardrail_failed`` means
+    no turn started. The open session keeps its last snapshot in ``state``.
+    On ``Session.steer()``, these errors reject only the correction. The
+    turn continues. Use ``session.snapshot()`` to read the last saved state.
 
     For ``output_rejected`` or ``output_guardrail_failed``, resume from ``state``
-    with a live output guardrail. The session closes after saving completed
-    tool calls and results without the turn's assistant messages.
+    with the agent and any required guardrails. The session closes after
+    saving completed tool calls and results without the turn's assistant messages.
 
     For a settled ``cyber_policy`` failure, pass ``state`` to a new turn or continue
     the open session. Usage covers completed responses. The failing response ID

@@ -22,7 +22,7 @@ from openai_agents.codex.errors import (
     _is_resumable_refusal,
     _validate_max_turns,
 )
-from openai_agents.codex.events import RunEvent, _drain, _turn_input
+from openai_agents.codex.events import RunEvent, TurnStarted, _drain, _turn_input
 from openai_agents.codex.hooks import ModelRequest, ModelResponse, RunHooks
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import _parse_item
@@ -66,6 +66,7 @@ async def _check_text_guardrail(
 
 class _Turn:
     def __init__(self, max_turns: int | None, hooks: RunHooks | None, context: Any) -> None:
+        self.id: str | None = None
         self.max_turns = max_turns
         self.control = _TurnControl(hooks, context)
         self.events: asyncio.Queue[RunEvent | BaseException] = asyncio.Queue()
@@ -712,6 +713,8 @@ class Session:
                         event._structured_text = event.final_output
                         event.final_output = turn.output.value
                     return event
+                if isinstance(event, TurnStarted):
+                    turn.id = event.turn_id
                 turn.advance.clear()
                 turn.events.put_nowait(event)
                 # Follow the consumer's pace until stop takes over draining events.
@@ -740,6 +743,38 @@ class Session:
                 self._turn.control.interrupt()
                 return
             await self._turn.stop()
+
+    @property
+    def active_turn_id(self) -> str | None:
+        """The running turn's ID after it starts, or None while idle or starting."""
+        return self._turn.id if self._turn is not None else None
+
+    async def steer(self, input: str, *, turn_id: str) -> None:
+        """Check and submit a correction to this exact active turn.
+
+        Return when Codex accepts the correction. To confirm it reached history,
+        wait for the turn to finish and inspect its state or ``snapshot()``.
+        The input guardrail checks this text separately. Stale or idle IDs raise a
+        ``RunError`` with code ``stale_turn`` without starting another turn.
+        Cancellation before submission prevents steering. Codex may accept a
+        correction submitted before cancellation. Inspect the settled checkpoint before retrying.
+        """
+        if not isinstance(input, str) or not input.strip():
+            raise RunError("Correction text is required", code="invalid_input")
+        if not isinstance(turn_id, str) or not turn_id.strip():
+            raise RunError("An active turn ID is required", code="invalid_input")
+        turn = self._turn
+        if turn is None or turn.id != turn_id or turn.control.stopping or self._closing is not None:
+            raise RunError("The target turn is no longer active", code="stale_turn")
+        if self._input_guardrail is not None:
+            decision = await _check_text_guardrail(self._input_guardrail, input)
+            if decision is not True:
+                code = "input_rejected" if decision is False else "input_guardrail_failed"
+                raise RunError("Correction input rejected", code=code)
+        if self._turn is not turn or turn.control.stopping or self._closing is not None:
+            raise RunError("The target turn is no longer active", code="stale_turn")
+        if not await turn.control.steer(input, turn_id):
+            raise RunError("The target turn is no longer active", code="stale_turn")
 
     @_deprecated("Use await session.interrupt().", category=None)
     async def cancel(self) -> None:
