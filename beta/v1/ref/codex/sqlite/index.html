@@ -1547,10 +1547,32 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.checkpoint_during_turn" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        checkpoint_during_turn
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.lock" class="md-nav__link">
     <span class="md-ellipsis">
       
         lock
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.resolve_tool" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        resolve_tool
       
     </span>
   </a>
@@ -1831,10 +1853,32 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.checkpoint_during_turn" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        checkpoint_during_turn
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.lock" class="md-nav__link">
     <span class="md-ellipsis">
       
         lock
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.resolve_tool" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        resolve_tool
       
     </span>
   </a>
@@ -2004,6 +2048,18 @@
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 <div class="doc doc-object doc-class">
 
 
@@ -2039,6 +2095,33 @@
 
 
 
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.sqlite.SQLiteSessionStorage.checkpoint_during_turn" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">checkpoint_during_turn</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">checkpoint_during_turn</span> <span class="o">=</span> <span class="n"><span title="openai_agents.codex.sqlite.SQLiteSessionStorage(checkpoint_during_turn)">checkpoint_during_turn</span></span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+
+
+
+
+
 <div class="doc doc-object doc-function">
 
 
@@ -2062,6 +2145,45 @@
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.sqlite.SQLiteSessionStorage.resolve_tool" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">resolve_tool</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">resolve_tool</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">session_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">turn_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">call_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="o">*</span><span class="p">,</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">output</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Record an app-verified outcome for an uncertain call without running it.</p>
+<p>Check the external system before supplying the model-visible result.
+Both IDs must match a still-unresolved call. This does not retry the
+handler, approve another call, or undo an effect. Use the current tool
+output policies when deciding what text is safe to persist and disclose.</p>
 
 
     </div>
