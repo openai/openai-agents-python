@@ -958,6 +958,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.subagent_roles" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        subagent_roles
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.tool_mode" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1078,6 +1089,34 @@
     <span class="md-ellipsis">
       
         run
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.SubagentRole" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SubagentRole
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="SubagentRole">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.SubagentRole.from_file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        from_file
       
     </span>
   </a>
@@ -3904,6 +3943,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.subagent_roles" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        subagent_roles
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.tool_mode" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4024,6 +4074,34 @@
     <span class="md-ellipsis">
       
         run
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.SubagentRole" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SubagentRole
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="SubagentRole">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.SubagentRole.from_file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        from_file
       
     </span>
   </a>
@@ -6363,6 +6441,45 @@ See <code>openai_agents.codex.skills</code> for examples and file access rules.<
 
 
 
+<h3 id="openai_agents.codex.Agent.subagent_roles" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">subagent_roles</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">subagent_roles</span><span class="p">:</span> <span class="n"><span title="dict">dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><a class="autorefs autorefs-internal" title="SubagentRole
+
+
+  
+      dataclass
+   (openai_agents.codex.agent.SubagentRole)" href="agent/#openai_agents.codex.agent.SubagentRole">SubagentRole</a></span><span class="p">]</span> <span class="o">=</span> <span class="n"><span title="dataclasses.field">field</span></span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n"><span title="dataclasses.field(default_factory)">default_factory</span></span><span class="o">=</span><span class="n"><span title="dict">dict</span></span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Register trusted native specialists selected by <code>agent_type</code> when spawning.</p>
+<p>Set <code>subagents=True</code> to enable collaboration. Reopen saved sessions with
+current role definitions. Stored settings cannot authorize a role.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
 <h3 id="openai_agents.codex.Agent.tool_mode" class="doc doc-heading">
             <span class="doc doc-object-name doc-attribute-name">tool_mode</span>
 
@@ -7051,6 +7168,95 @@ The <code>max_turns</code>, <code>hooks</code> and <code>context</code> argument
     <div class="doc doc-contents ">
 
         <p>Deprecated. Use <code>await agent.run(prompt)</code> and see <code>Agent.run</code> for keyword migrations.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="openai_agents.codex.SubagentRole" class="doc doc-heading">
+            <span class="doc doc-object-name doc-class-name">SubagentRole</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+</h2>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Trusted instructions and model settings for a named native specialist.</p>
+<p>Register with <code>Agent(subagent_roles={"forecast": role}, subagents=True, model="test")</code>.
+Specialists inherit the parent's tools, provider and permissions.
+Instructions can appear in model requests and saved conversation history.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.SubagentRole.from_file" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">from_file</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">from_file</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><span title="os.PathLike">PathLike</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="SubagentRole
+
+
+  
+      dataclass
+   (openai_agents.codex.agent.SubagentRole)" href="agent/#openai_agents.codex.agent.SubagentRole">SubagentRole</a></span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Load trusted role settings from a JSON file.</p>
+<p>The file accepts description, instructions, model and reasoning.
+Loading project settings never loads role files. Read only files controlled
+by your application. Their instructions become trusted developer guidance.
+Tool, executor, provider and credential settings are rejected.</p>
 
 
     </div>
