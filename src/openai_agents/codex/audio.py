@@ -1,0 +1,39 @@
+"""WAV recordings supplied as user input, retained in conversation history."""
+
+from __future__ import annotations
+
+import base64
+import io
+import wave
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True, kw_only=True)
+class WavInput:
+    """A text prompt and PCM WAV recording.
+
+    Pass this object as ``input`` to Agent or Session run/stream. Read a local
+    recording with ``WavInput(text="Transcribe this.", data=path.read_bytes())``.
+    Use a ChatCompletionsProvider.
+    Audio is saved in conversation state and sent again with replayed history.
+    Text-only input guardrails cannot inspect this input and are rejected.
+    Audio output and provider file references are outside this input API.
+    """
+
+    text: str
+    data: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise ValueError("WAV input requires a text prompt")
+        if not isinstance(self.data, bytes):
+            raise TypeError("WAV input requires bytes")
+        try:
+            with wave.open(io.BytesIO(self.data)) as recording:
+                if recording.getnframes() == 0:
+                    raise ValueError("WAV input requires audio frames")
+        except (wave.Error, EOFError):
+            raise ValueError("WAV input requires a PCM WAV recording") from None
+
+    def _audio_url(self) -> str:
+        return "data:audio/wav;base64," + base64.b64encode(self.data).decode("ascii")

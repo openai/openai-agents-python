@@ -15,6 +15,7 @@ from typing_extensions import deprecated as _deprecated
 from openai_agents.codex import model_input
 from openai_agents.codex._structured_output import OutputType
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
+from openai_agents.codex.audio import WavInput
 from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import (
     _DEFAULT_MAX_TURNS,
@@ -26,7 +27,7 @@ from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook, RunHooks
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.output_guardrail import FinalOutputGuardrail
-from openai_agents.codex.provider import ModelProvider
+from openai_agents.codex.provider import ModelProvider, PythonModelProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.session import Session
@@ -39,7 +40,7 @@ from openai_agents.codex.tool import FunctionTool, Tool, function_tool
 @dataclass(frozen=True)
 class _AgentToolHandler:
     default: Callable[[dict[str, Any]], str | Awaitable[str]]
-    bind: Callable[[ModelProvider], FunctionTool]
+    bind: Callable[[ModelProvider | PythonModelProvider | None], FunctionTool]
 
     def __call__(self, arguments: dict[str, Any]) -> str | Awaitable[str]:
         return self.default(arguments)
@@ -153,8 +154,9 @@ class Agent:
 
     Each named target adds a `transfer_to_<name>` tool. The target gets the
     history, uses its own model, instructions and tools, and stays active in
-    the live session. It shares the session's provider and environment. Supply
-    the active agent again to restore its tools or handoffs from storage.
+    the live session. It uses its provider override or the session default.
+    It shares the environment.
+    Supply the active agent again to restore its tools or handoffs from storage.
     The first valid handoff in a batch takes effect after the batch finishes.
     Only the main agent can transfer. Close native subagents first.
     Use `as_tool()` when a specialist should return control to the caller.
@@ -313,7 +315,21 @@ class Agent:
     the schema and fail before the first request.
     """
 
+    provider: ModelProvider | PythonModelProvider | None = field(default=None, repr=False)
+    """Override the session default provider for this agent.
+
+    `None` inherits the provider supplied to `run()` or `session()`. Handoffs
+    choose the target agent's override or that same session default. Native
+    children inherit the active agent's provider; model IDs do not select one.
+    Providers and credentials are not saved. Bind them again when resuming.
+    A provider-bound session with handoffs also requires an explicit session
+    default through `provider=` on resume, even when this agent has an override.
+    """
+
     def __post_init__(self) -> None:
+        from openai_agents.codex.provider import _provider
+
+        _provider(self.provider)
         if self.model is None and not self.load_config:
             raise TypeError("Agent requires model= unless load_config=True")
 
@@ -332,8 +348,8 @@ class Agent:
 
         Each invocation uses a fresh conversation and closes its session before returning.
 
-        The child uses the calling session's model provider, this agent's configuration,
-        and the environment supplied here.
+        The child uses its override or the calling agent's provider.
+        It uses this agent's configuration and the environment supplied here.
 
         Manager history, executors, and approvals are not inherited or granted by model arguments.
 
@@ -349,7 +365,7 @@ class Agent:
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
         """
 
-        def bind(provider: ModelProvider | None) -> FunctionTool:
+        def bind(provider: ModelProvider | PythonModelProvider | None) -> FunctionTool:
             @function_tool(
                 name_override=tool_name,
                 description_override=tool_description,
@@ -400,7 +416,7 @@ class Agent:
         session_id: str | None = None,
         hooks: RunHooks | None = None,
         context: Any = None,
-        provider: ModelProvider | None = None,
+        provider: ModelProvider | PythonModelProvider | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -476,7 +492,7 @@ class Agent:
 
     async def run(
         self,
-        input: str | None = None,
+        input: str | WavInput | None = None,
         *,
         max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
@@ -490,7 +506,7 @@ class Agent:
         context: Any = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: ModelProvider | PythonModelProvider | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -521,9 +537,11 @@ class Agent:
         `output_rejected`. Completed tools remain in the returned error state.
         See `Agent.session` for guardrails and `model_input_filter`.
         """
-        text = _turn_input(input, text)
+        prompt = _turn_input(input, text)
         run_steps = _model_steps.get()
         if run_steps is not None:
+            if isinstance(prompt, WavInput):
+                raise RunError("Model steps cannot accept WAV input", code="unsupported_step")
             if output_type is not None or self.output_type is not None:
                 raise RunError("Model steps cannot set an output type", code="unsupported_step")
             if input_guardrail is not None:
@@ -554,10 +572,10 @@ class Agent:
                     code="unsupported_step",
                 )
             _validate_max_turns(max_turns)
-            return await run_steps(self, text, max_turns)
+            return await run_steps(self, prompt, max_turns)
         return await _drain(
             self.stream(
-                text,
+                prompt,
                 max_turns=max_turns,
                 environment=environment,
                 workspace=workspace,
@@ -580,7 +598,7 @@ class Agent:
     @_turn_stream
     async def stream(
         self,
-        input: str | None = None,
+        input: str | WavInput | None = None,
         *,
         max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
@@ -594,7 +612,7 @@ class Agent:
         context: Any = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: ModelProvider | PythonModelProvider | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -617,7 +635,7 @@ class Agent:
 
         See `Agent.session` for `input_guardrail`, `output_guardrail` and `model_input_filter`.
         """
-        text = _turn_input(input, text)
+        prompt = _turn_input(input, text)
         _validate_max_turns(max_turns)
         if store is not None and storage is not None:
             raise ValueError("Pass either store or storage")
@@ -640,7 +658,7 @@ class Agent:
                     output_guardrail=output_guardrail,
                 ) as session,
                 aclosing(
-                    session.stream(text, max_turns=max_turns, output_type=output_type)
+                    session.stream(prompt, max_turns=max_turns, output_type=output_type)
                 ) as events,
             ):
                 while True:
@@ -673,7 +691,7 @@ class Runner:
     @staticmethod
     async def run(
         agent: Agent,
-        input: str | None = None,
+        input: str | WavInput | None = None,
         *,
         max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
@@ -685,7 +703,7 @@ class Runner:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: ModelProvider | PythonModelProvider | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         if not isinstance(agent, Agent):

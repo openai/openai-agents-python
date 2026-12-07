@@ -97,6 +97,12 @@ class SessionSettings:
             and value["agent"].get("subagent_roles")
         ):
             raise RunError("Stored settings cannot grant subagent roles", code="invalid_state")
+        if (
+            isinstance(value, dict)
+            and isinstance(value.get("agent"), dict)
+            and value["agent"].get("provider") is not None
+        ):
+            raise RunError("Stored settings cannot grant model providers", code="invalid_state")
         version = value.get("version") if isinstance(value, dict) else None
         if version == 8:
             names = value.get("required_subagent_roles")
@@ -240,6 +246,7 @@ def settings_for(
             handoffs=[],
             output_type=None,
             subagent_roles={},
+            provider=None,
         ),
         handoffs=[target.name for target in agent.handoffs if target.name],
         needs_approval_handler=agent.approval_handler is not None,
@@ -256,9 +263,11 @@ def settings_for(
         exclude.add("needs_output_guardrail")
     if settings.version < 7:
         exclude.add("needs_input_guardrail")
-    return cast(
+    result = cast(
         dict[str, Any], _settings.dump_python(settings, mode="json", by_alias=True, exclude=exclude)
     )
+    result["agent"].pop("provider", None)
+    return result
 
 
 _settings: TypeAdapter[SessionSettings] = TypeAdapter(SessionSettings)

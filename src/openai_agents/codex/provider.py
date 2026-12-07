@@ -1,7 +1,9 @@
 """Trusted model connection settings for one live session."""
 
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from ipaddress import ip_address
+from typing import Any
 from urllib.parse import urlsplit
 
 
@@ -57,7 +59,29 @@ class ModelProvider:
             raise ValueError("Provider api_key must be a nonempty single-line string")
 
 
-def _provider(value: ModelProvider | None) -> ModelProvider | None:
-    if value is None or isinstance(value, ModelProvider):
+@dataclass(frozen=True, kw_only=True)
+class PythonModelProvider:
+    """Generate Responses events in Python for one live session.
+
+    The adapter receives a complete, stateless Responses request dictionary and
+    returns an async iterator of Responses event dictionaries. It owns provider
+    conversion and credentials. The runner closes the iterator on completion or
+    cancellation. Do not include credentials in events or request fields.
+    This is a trusted model endpoint. Native children and private Guardian
+    reviews also use this adapter. Keep their data out of application logs.
+    Callbacks and credentials are never saved; supply a provider again on resume.
+    """
+
+    adapter: Callable[[dict[str, Any]], AsyncIterator[dict[str, Any]]] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if not callable(self.adapter):
+            raise TypeError("PythonModelProvider adapter must be callable")
+
+
+def _provider(
+    value: ModelProvider | PythonModelProvider | None,
+) -> ModelProvider | PythonModelProvider | None:
+    if value is None or isinstance(value, (ModelProvider, PythonModelProvider)):
         return value
-    raise TypeError("provider requires ModelProvider")
+    raise TypeError("provider requires ModelProvider or PythonModelProvider")

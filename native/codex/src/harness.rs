@@ -31,7 +31,7 @@ use codex_extension_api::{
     ModelResponseError, ModelResponseInterceptor, ModelResponseStream, ResponseEvent,
     StepPreparationInput, ToolContributor,
 };
-use codex_history::InitialHistory;
+use codex_history::{InitialHistory, RolloutItem};
 use codex_login::AuthRuntimeConfig;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::{
@@ -40,9 +40,10 @@ use codex_protocol::config_types::{
 };
 use codex_protocol::hooks::HookEventsToml;
 use codex_protocol::models::{
-    BaseInstructionsProvenance, PermissionProfile, PermissionProfileSnapshot, ResponseItem,
+    AudioReference, BaseInstructionsProvenance, ContentItem, PermissionProfile,
+    PermissionProfileSnapshot, ResponseItem,
 };
-use codex_protocol::openai_models::{ModelsResponse, ReasoningEffort, ToolMode};
+use codex_protocol::openai_models::{InputModality, ModelsResponse, ReasoningEffort, ToolMode};
 use codex_protocol::protocol::{
     CodexErrorInfo, EnvironmentConfig, EnvironmentConfigState, SkillScope, ThreadSource,
     TokenUsage, TurnAbortReason, TurnEnvironmentRequest,
@@ -71,6 +72,8 @@ struct OpenParams {
     reasoning_summary: Option<ReasoningSummary>,
     auto_compact_token_limit: Option<i64>,
     tool_mode: Option<ToolMode>,
+    #[serde(default)]
+    audio_input: bool,
     dynamic_tools: Vec<DynamicToolSpec>,
     #[serde(default)]
     handoff_tools: HashSet<String>,
@@ -944,9 +947,14 @@ async fn open_inner(
     }
     // The catalog takes precedence over feature flags. Override it only in
     // this thread's config, retaining the selected model's other settings.
-    if direct_step || params.tool_mode == Some(ToolMode::Direct) {
+    if direct_step || params.tool_mode == Some(ToolMode::Direct) || params.audio_input {
         let mut model = Arc::unwrap_or_clone(model_info.model);
-        model.tool_mode = Some(ToolMode::Direct);
+        if direct_step || params.tool_mode == Some(ToolMode::Direct) {
+            model.tool_mode = Some(ToolMode::Direct);
+        }
+        if params.audio_input && !model.input_modalities.contains(&InputModality::Audio) {
+            model.input_modalities.push(InputModality::Audio);
+        }
         config.model_catalog = Some(ModelsResponse {
             models: vec![model],
         });
@@ -997,7 +1005,24 @@ async fn open_inner(
         options.thread_extension_init.insert(policy);
     }
     let restored_items = match &options.initial_history {
-        InitialHistory::Resumed(history) => history.history.len(),
+        InitialHistory::Resumed(history) => {
+            // Core would silently replace unsupported recordings with an omission message.
+            if !params.audio_input {
+                for entry in history.history.iter() {
+                    if let RolloutItem::ResponseItem(row) = entry
+                        && let ResponseItem::Message { content, .. } = &row.item
+                    {
+                        ensure!(
+                            !content
+                                .iter()
+                                .any(|part| matches!(part, ContentItem::InputAudio { .. })),
+                            "WAV history requires a ChatCompletionsProvider"
+                        );
+                    }
+                }
+            }
+            history.history.len()
+        }
         _ => 0,
     };
     let session = manager
@@ -1239,10 +1264,23 @@ pub async fn run_turn(
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| RunFailure::new("invalid_input", "turn input is required"))?
             .to_owned();
-        let mut turn = TurnInputRequest::user_input(vec![UserInput::Text {
+        let mut input = vec![UserInput::Text {
             text,
             text_elements: Vec::new(),
-        }]);
+        }];
+        if let Some(audio_url) = params.get("audio_url") {
+            let audio_url = audio_url.as_str().context("audio_url must be text")?;
+            ensure!(
+                audio_url.starts_with("data:audio/wav;base64,"),
+                "audio input must be inline WAV"
+            );
+            input.push(UserInput::Audio {
+                audio: AudioReference::Inline {
+                    audio_url: audio_url.to_owned(),
+                },
+            });
+        }
+        let mut turn = TurnInputRequest::user_input(input);
         turn.start.final_output_json_schema = params.get("output_schema").cloned();
         thread.start_turn_if_idle(turn).await?
     };
