@@ -53,7 +53,7 @@ class SessionSettings:
         current = {tool.name: tool for tool in effective.tools if isinstance(tool, FunctionTool)}
         for name, policies in self.tool_policies.items():
             if name in current:
-                present = _policy_fields(current[name])
+                present = _policy_fields(current[name], effective.guardian)
                 missing.extend(f"{name}.{key}" for key in policies if key not in present)
         if self.needs_approval_handler and effective.approval_handler is None:
             missing.append("approval_handler")
@@ -151,8 +151,10 @@ class SessionSettings:
         return settings
 
 
-def _policy_fields(tool: FunctionTool) -> list[str]:
+def _policy_fields(tool: FunctionTool, guardian: bool) -> list[str]:
     fields = []
+    if tool._mcp_review(guardian) is not None:
+        fields.append("guardian")
     if tool.input_transform is not None:
         fields.append("input_transform")
     if tool.output_transform is not None:
@@ -179,7 +181,7 @@ def settings_for(
     policies = {
         tool.name: fields
         for tool in agent.tools
-        if isinstance(tool, FunctionTool) and (fields := _policy_fields(tool))
+        if isinstance(tool, FunctionTool) and (fields := _policy_fields(tool, agent.guardian))
     }
     tools = [
         replace(

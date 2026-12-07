@@ -301,13 +301,40 @@ agent = Agent(model=os.environ["OPENAI_MODEL"], tools=[read_report], approval_ha
 
 By default, the model can correct invalid arguments to a function decorated with `@function_tool` in the same turn. If you set `needs_approval=True`, `input_transform`, `output_transform`, or `policy_timeout`, argument validation failures stop the turn with `ToolError`.
 
-For MCP tools, pass `needs_approval=True` to `openai_agents.codex.extensions.mcp.mcp_tools(...)` and check the returned tool name in your handler.
+For MCP tools, pass `needs_approval=True` to [`mcp_tools()`](#review-local-mcp-calls) and check the qualified tool name in your handler.
 
 `input_transform` replaces arguments before review and execution. `output_transform` filters returned text before Codex receives it. The original model call remains in history and events.
 
 The input transform, approval, and dispatch to the function share one `policy_timeout` deadline. The output transform gets a separate deadline after the function returns. Both use the same duration, which defaults to 30 seconds with transforms enabled.
 
 With transforms or a timeout, policy failures stop the turn with `ToolError`. Otherwise, a handler exception or a non-boolean return still raises `RunError(code="approval_error")`. Keep protected actions out of these callbacks. A timeout cannot stop all callback code.
+
+### Review local MCP calls
+
+Set `Agent(guardian=True)` to give each call from `mcp_tools()` a fresh private Guardian review. This adds a model request per call. Guardian sees the conversation, the server and tool names, and the arguments after any input transform. Agent instructions guide the agent. Use your app's approval handler for rules that must always block a write.
+
+For example, suppose your connected MCP server offers `lookup` and `save`. If you trust `lookup` to be read-only, you can skip its review. Use the original names from the server.
+
+```python
+import os
+
+from openai_agents import Agent
+from openai_agents.codex.extensions.mcp import mcp_tools
+
+async def ledger_agent(server):
+    tools = await mcp_tools(
+        server,
+        server_name="ledger",
+        allowed_tools={"lookup", "save"},
+        max_output_chars=4096,
+        guardian={"lookup": False, "save": True},
+    )
+    return Agent(model=os.environ["OPENAI_MODEL"], tools=[*tools], guardian=True)
+```
+
+A `True` entry requires a Guardian-enabled agent. Omitted tools follow the agent setting, even if the server marks them read-only. The app can still require separate approval. If the app denies a call or a required handler is missing, the SDK skips Guardian and blocks the call.
+
+If Guardian denies a call or cannot reach a decision, the tool returns a rejection. The review stays out of model hooks, stream events and saved history. To resume, supply an agent with the required reviews and approval checks. After a reconnect, call `mcp_tools()` again on the new connection.
 
 ### Review native requests
 

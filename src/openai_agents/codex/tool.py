@@ -3,6 +3,7 @@ import math
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast, get_type_hints, overload
 
 import docstring_parser
@@ -22,6 +23,10 @@ _GuardrailDecision = TypeAliasType(
 )
 InputGuardrail: TypeAlias = Callable[[dict[str, Any]], _GuardrailDecision]
 OutputGuardrail: TypeAlias = Callable[[str], _GuardrailDecision]
+
+
+class _MCPReviewRevoked(Exception):
+    """A correction stopped an approved MCP call before the transport sent it."""
 
 
 class _InvalidToolArguments(Exception):
@@ -137,6 +142,14 @@ class FunctionTool:
             or self.policy_timeout is not None
         )
 
+    def _mcp_review(self, guardian: bool) -> "_MCPHandler | None":
+        binding = getattr(self.handler, "__self__", None)
+        if isinstance(binding, _MCPHandler) and (
+            binding.guardian is True or (guardian and binding.guardian is None)
+        ):
+            return binding
+        return None
+
     def _handler_for_call(
         self,
         check: Callable[[], None] | None,
@@ -154,6 +167,9 @@ class FunctionTool:
                 return await binding.invoke(arguments, check, recover_argument_errors, before_call)
 
             return decorated
+        if check is not None and (mcp := self._mcp_review(True)) is not None:
+            # A serialized MCP transport can wait again after the Python handler starts.
+            handler = partial(mcp.call, check=check)
         if before_call is not None:
 
             async def observed(arguments: dict[str, Any]) -> str:
@@ -215,6 +231,31 @@ def _with_numeric_tuple_items(schema: dict[str, Any]) -> dict[str, Any]:
                 schema["items"] = {"type": kind}
                 break
     return schema
+
+
+@dataclass(frozen=True, kw_only=True)
+class _MCPHandler:
+    """Keep discovery metadata and dispatch together, out of portable settings."""
+
+    server: str
+    tool: str
+    description: str
+    guardian: bool | None
+    check_connection: Callable[[], None]
+    validate: Callable[[dict[str, Any]], None]
+    invoke: Callable[[dict[str, Any], Callable[[], None]], Awaitable[str]]
+
+    async def call(
+        self, arguments: dict[str, Any], *, check: Callable[[], None] | None = None
+    ) -> str:
+        self.validate(arguments)
+
+        def dispatch_check() -> None:
+            self.check_connection()
+            if check is not None:
+                check()
+
+        return await self.invoke(arguments, dispatch_check)
 
 
 class _MCPResultTool(FunctionTool):

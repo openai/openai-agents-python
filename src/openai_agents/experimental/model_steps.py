@@ -450,6 +450,7 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
             not inspect.iscoroutinefunction(handler)
             or getattr(handler, "_invoke_with_check", None) is not None
             or tool.needs_approval
+            or tool._mcp_review(False) is not None
             or tool._has_policy
         ):
             raise ValueError("Expected a manual async function tool without policies")

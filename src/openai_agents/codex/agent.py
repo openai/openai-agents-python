@@ -251,7 +251,11 @@ class Agent:
     """When Codex asks for review. Defaults to on-request with a reviewer, never otherwise."""
 
     guardian: bool = False
-    """Use Codex Guardian for native actions eligible for automatic review."""
+    """Use Codex Guardian for eligible native actions and calls from ``mcp_tools``.
+
+    Each MCP call gets a fresh private review unless the app explicitly skips
+    that tool. Guardian cannot override an application denial.
+    """
 
     approval_handler: ApprovalHandler | None = None
     """Decide application approval requests. Return True to approve, False to reject."""

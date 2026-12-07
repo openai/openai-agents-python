@@ -7,7 +7,7 @@ import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
 from types import EllipsisType, ModuleType
@@ -50,7 +50,9 @@ from openai_agents.codex.tool import (
     WebSearchTool,
     _BeforeCall,
     _InvalidToolArguments,
+    _MCPHandler,
     _MCPResultTool,
+    _MCPReviewRevoked,
     _with_numeric_tuple_items,
 )
 from openai_agents.codex.usage import TokenUsage, Usage
@@ -65,6 +67,7 @@ class _NativeEngine(Protocol):
     def receive(self) -> Awaitable[str]: ...
     def close(self) -> Awaitable[None]: ...
     def steer(self, text: str, turn_id: str) -> Awaitable[bool]: ...
+    def review_mcp(self, request: str) -> Awaitable[bool]: ...
 
 
 def _native() -> ModuleType:
@@ -97,6 +100,7 @@ class _Callbacks:
     environment: Environment
     provider: ModelProvider | None
     input_guardrail: UserInputGuardrail | None
+    mcp_reviews: dict[str, _MCPHandler] = field(default_factory=dict)
 
 
 class _TurnControl:
@@ -111,6 +115,8 @@ class _TurnControl:
         self._request_id: int | None = None
         self.failure: BaseException | None = None
         self._pending: dict[str, asyncio.Task[Any]] = {}
+        self._steering = 0
+        self._stale_reviews: set[str] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._tool_slots: dict[str, asyncio.Semaphore] = {}
         self.pending_approval: (
@@ -154,10 +160,16 @@ class _TurnControl:
     async def steer(self, text: str, turn_id: str) -> bool:
         if self.stopping or self._engine is None:
             return False
+        # A correction can arrive during review, a tool hook or a transport wait.
+        # Revoke outstanding decisions before yielding, even if the caller cancels.
+        self._stale_reviews.update(self._pending)
+        self._steering += 1
         try:
             return await self._engine.steer(text, turn_id)
         except RuntimeError as error:
             raise EngineError("Could not submit correction") from error
+        finally:
+            self._steering -= 1
 
     def cancel(self, key: str) -> None:
         task = self._pending.pop(key, None)
@@ -193,6 +205,8 @@ class _TurnControl:
             and request.thread_id not in self._tool_slots
         ):
             self._tool_slots[request.thread_id] = asyncio.Semaphore(limit)
+        if self._steering:
+            self._stale_reviews.add(key)
         task = asyncio.create_task(self._respond(key, callbacks, request))
         self._pending[key] = task
         self._tasks.add(task)
@@ -245,6 +259,7 @@ class _TurnControl:
             self._fail(key, error)
         finally:
             self._pending.pop(key, None)
+            self._stale_reviews.discard(key)
 
     async def _invoke(
         self,
@@ -290,13 +305,23 @@ class _TurnControl:
                 raise asyncio.CancelledError
 
         before_call = start if hooks is not None or self.checkpoint is not None else None
+        review_mcp = callbacks.mcp_reviews.get(call["tool"])
+        if review_mcp is not None and key in self._stale_reviews:
+            return _rejected()
         if (
             tool._has_policy
+            or review_mcp is not None
             or approval_current is not None
             or (self.pending_approval is not None and tool.approval_revision is not None)
         ):
             output = await self._invoke_with_policy(
-                key, callbacks, request, tool, before_call, approval_current=approval_current
+                key,
+                callbacks,
+                request,
+                tool,
+                before_call,
+                approval_current=approval_current,
+                review_mcp=review_mcp,
             )
         else:
             if tool.needs_approval:
@@ -318,6 +343,35 @@ class _TurnControl:
             )
         return output
 
+    async def _review_mcp(
+        self, request: ApprovalRequest, binding: _MCPHandler, arguments: dict[str, Any]
+    ) -> bool:
+        # Only bound, valid calls that passed the app's checks may reach Guardian.
+        if self._engine is None:
+            return False
+        try:
+            binding.validate(arguments)
+            payload = json.dumps(
+                {
+                    "thread_id": request.thread_id,
+                    "turn_id": request.turn_id,
+                    "call_id": request.call_id,
+                    "server": binding.server,
+                    "tool": binding.tool,
+                    "description": binding.description,
+                    "arguments": arguments,
+                },
+                allow_nan=False,
+            )
+            if not await self._engine.review_mcp(payload):
+                return False
+            # A reconnect or policy change can revoke the approval while we wait.
+            binding.check_connection()
+            return True
+        except Exception:
+            # Keep provider errors and review details out of results and history.
+            return False
+
     async def _invoke_with_policy(
         self,
         key: str,
@@ -326,6 +380,7 @@ class _TurnControl:
         tool: FunctionTool,
         before_call: _BeforeCall | None,
         *,
+        review_mcp: _MCPHandler | None,
         approval_current: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         from openai_agents.codex._tool_policy import _apply_policy, _check_guardrail
@@ -358,7 +413,9 @@ class _TurnControl:
             review = deepcopy(request)
             review.details["arguments"] = deepcopy(arguments)
             approved = False
-            if callbacks.approve is not None:
+            if review_mcp is not None and not tool._has_policy:
+                approved = await _approve(callbacks.approve, review)
+            elif callbacks.approve is not None:
                 approved = await _apply_policy(
                     callbacks.approve,
                     review,
@@ -389,6 +446,8 @@ class _TurnControl:
                 return _rejected(feedback)
 
         def check() -> None:
+            if review_mcp is not None and key in self._stale_reviews:
+                raise _MCPReviewRevoked
             if key not in self._pending or self.stopping or loop.time() >= deadline:
                 raise ToolError(
                     "Function tool policy expired", tool_name=tool.name, call_id=request.call_id
@@ -400,6 +459,23 @@ class _TurnControl:
                 )
                 raise self.failure
 
+        if review_mcp is not None:
+            if key in self._stale_reviews or tool._mcp_review(True) is not review_mcp:
+                return _rejected()
+            check()
+            try:
+                approved = await asyncio.wait_for(
+                    self._review_mcp(request, review_mcp, arguments),
+                    timeout=deadline - loop.time() if tool._has_policy else None,
+                )
+            except asyncio.TimeoutError:
+                return _rejected()
+            if (
+                not approved
+                or key in self._stale_reviews
+                or tool._mcp_review(True) is not review_mcp
+            ):
+                return _rejected()
         check()
         output = None
         cancelled = False
@@ -407,6 +483,8 @@ class _TurnControl:
             output = await _call_function(
                 tool, arguments, request.call_id, check=check, before_call=before_call
             )
+        except _MCPReviewRevoked:
+            return _rejected()
         except asyncio.CancelledError:
             cancelled = True
         except Exception:
@@ -668,8 +746,14 @@ class Engine:
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
                 params["state"] = {**state, "version": 1}
+        mcp_reviews = {
+            name: binding
+            for name, tool in functions.items()
+            if (binding := tool._mcp_review(agent.guardian)) is not None
+        }
         if (
             save_settings
+            or mcp_reviews
             or input_guardrail is not None
             or output_guarded
             or bool(agent.subagent_roles)
@@ -696,6 +780,7 @@ class Engine:
             environment,
             provider,
             input_guardrail,
+            mcp_reviews,
         )
         opened = await self._request("handoff" if handoff else "open", params)
         if not handoff:
@@ -1051,6 +1136,8 @@ def _prepare_session(
                 raise ValueError(f"Duplicate function tool {tool.name!r}")
             if tool.handler is None:
                 raise ValueError(f"Function tool {tool.name!r} needs a handler")
+            if not agent.guardian and tool._mcp_review(False) is not None:
+                raise ValueError(f"MCP tool {tool.name!r} requires Agent(guardian=True)")
             functions[tool.name] = tool
         else:
             raise TypeError(f"Unsupported tool: {type(tool).__name__}")
@@ -1146,6 +1233,8 @@ async def _call_function(
             output = await output
         if not isinstance(output, str):
             raise TypeError("Handler must return text")
+    except _MCPReviewRevoked:
+        raise
     except _InvalidToolArguments:
         return {
             "success": False,

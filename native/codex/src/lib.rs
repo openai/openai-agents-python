@@ -3,17 +3,18 @@ mod callbacks;
 mod children;
 mod events;
 mod graph;
+mod guardian;
 mod harness;
 mod mcp;
 mod state;
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use anyhow::{Context, Result, bail};
 use codex_app_server_protocol::JSONRPCMessage;
 use codex_core_api::{
-    Arg0DispatchPaths, CodexThread, SteerSubmission, TurnInputRequest, UserInput,
+    Arg0DispatchPaths, CodexThread, SteerSubmission, ThreadManager, TurnInputRequest, UserInput,
 };
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -24,7 +25,13 @@ use tokio::task::JoinHandle;
 
 type Input = mpsc::UnboundedReceiver<String>;
 type Output = mpsc::Sender<String>;
-type Steering = Arc<std::sync::Mutex<std::sync::Weak<CodexThread>>>;
+// Callback work runs while serve() is busy driving the actor turn.
+#[derive(Default)]
+struct ActiveSession {
+    thread: Weak<CodexThread>,
+    manager: Weak<ThreadManager>,
+}
+type Active = Arc<std::sync::Mutex<ActiveSession>>;
 
 fn check_runtime() -> PyResult<()> {
     static PID: OnceLock<u32> = OnceLock::new();
@@ -49,7 +56,7 @@ fn check_runtime() -> PyResult<()> {
 #[pyclass(module = "openai_agents.codex._native")]
 struct Engine {
     input: mpsc::UnboundedSender<String>,
-    steering: Steering,
+    active: Active,
     output: Arc<Mutex<mpsc::Receiver<String>>>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<Result<()>>>,
@@ -68,17 +75,12 @@ impl Engine {
         let (input, requests) = mpsc::unbounded_channel();
         let (replies, output) = mpsc::channel(16);
         let (stop, stopped) = oneshot::channel();
-        let steering = Arc::new(std::sync::Mutex::new(std::sync::Weak::new()));
-        let worker = py_async::get_runtime().spawn(serve(
-            paths,
-            requests,
-            replies,
-            stopped,
-            steering.clone(),
-        ));
+        let active = Arc::new(std::sync::Mutex::new(ActiveSession::default()));
+        let worker =
+            py_async::get_runtime().spawn(serve(paths, requests, replies, stopped, active.clone()));
         Ok(Self {
             input,
-            steering,
+            active,
             output: Arc::new(Mutex::new(output)),
             stop: Some(stop),
             worker: Some(worker),
@@ -99,7 +101,7 @@ impl Engine {
         turn_id: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         check_runtime()?;
-        let thread = self.steering.lock().unwrap().upgrade();
+        let thread = self.active.lock().unwrap().thread.upgrade();
         py_async::future_into_py(py, async move {
             let Some(thread) = thread else {
                 return Ok(false);
@@ -120,6 +122,18 @@ impl Engine {
         })
     }
 
+    fn review_mcp<'py>(&self, py: Python<'py>, request: String) -> PyResult<Bound<'py, PyAny>> {
+        check_runtime()?;
+        let manager = self.active.lock().unwrap().manager.upgrade();
+        py_async::future_into_py(py, async move {
+            let Some(manager) = manager else {
+                return Ok(false);
+            };
+            // No reviewer errors, events or rationale cross the actor boundary.
+            Ok(guardian::review(&manager, &request).await.unwrap_or(false))
+        })
+    }
+
     fn receive<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         check_runtime()?;
         let output = Arc::clone(&self.output);
@@ -136,7 +150,7 @@ impl Engine {
     fn close<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         check_runtime()?;
         // Dropping the sender also signals shutdown if Python drops the engine without closing it.
-        *self.steering.lock().unwrap() = std::sync::Weak::new();
+        *self.active.lock().unwrap() = ActiveSession::default();
         self.stop.take();
         let worker = self.worker.take();
         py_async::future_into_py(py, async move {
@@ -206,7 +220,7 @@ async fn serve(
     mut input: Input,
     output: Output,
     mut stopped: oneshot::Receiver<()>,
-    steering: Steering,
+    active: Active,
 ) -> Result<()> {
     let mut session: Option<harness::Session> = None;
     let result = async {
@@ -234,7 +248,10 @@ async fn serve(
                     } else { None };
                     harness::open(params, &paths, &mut stopped, resume).await.map(|opened| {
                         let reply = json!({"thread_id": opened.thread_id});
-                        *steering.lock().unwrap() = Arc::downgrade(&opened.thread);
+                        *active.lock().unwrap() = ActiveSession {
+                            thread: Arc::downgrade(&opened.thread),
+                            manager: Arc::downgrade(&opened.manager),
+                        };
                         session = Some(opened);
                         reply
                     })
@@ -264,13 +281,13 @@ async fn serve(
                     };
                     subagent_usage = opened.take_subagent_usage().await?;
                     if result.is_err() {
-                        *steering.lock().unwrap() = std::sync::Weak::new();
+                        *active.lock().unwrap() = ActiveSession::default();
                         session.take().unwrap().close().await?;
                     }
                     result
                 }
                 ("close", _) => {
-                    *steering.lock().unwrap() = std::sync::Weak::new();
+                    *active.lock().unwrap() = ActiveSession::default();
                     if let Some(opened) = session.take() {
                         opened.close().await?;
                     }

@@ -25,7 +25,14 @@ from openai_agents.classic.mcp._compat import (
 from openai_agents.codex.extensions._mcp_stdio import _SandboxMCPServerStdio, sandbox_streams
 from openai_agents.codex.items import ToolCallOutputItem
 from openai_agents.codex.sandbox import Sandbox
-from openai_agents.codex.tool import FunctionTool, InputGuardrail, OutputGuardrail, _MCPResultTool
+from openai_agents.codex.tool import (
+    FunctionTool,
+    InputGuardrail,
+    OutputGuardrail,
+    _MCPHandler,
+    _MCPResultTool,
+    _MCPReviewRevoked,
+)
 
 _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
 _OutputTransform: TypeAlias = Callable[[dict[str, Any]], str | Awaitable[str]]
@@ -301,11 +308,19 @@ async def mcp_tools(
     output_guardrail: OutputGuardrail | None = None,
     needs_approval: bool = False,
     result_format: Literal["envelope", "mcp"] = "envelope",
+    guardian: Mapping[str, bool] | None = None,
 ) -> list[FunctionTool]:
     """Discover an explicit allowlist on an already connected MCP server.
 
     Pass the returned ``FunctionTool`` objects to ``Agent.tools``.
     Use a distinct ``server_name`` for each server in an agent.
+
+    With ``Agent(guardian=True)``, Guardian privately reviews each call before
+    dispatch, including tools that advertise a read-only hint. Use the server's
+    original tool names in ``guardian``. For example, ``{"lookup": False, "save": True}``
+    skips review for a trusted lookup and requires a Guardian-enabled agent for
+    save. Omitted names follow the agent setting. Application approval and input
+    guardrails still apply to every tool that requires them.
 
     Lifecycle:
         - Connect and clean up in the application's owning task.
@@ -374,6 +389,11 @@ async def mcp_tools(
     if session is None:
         raise RuntimeError("Connect the MCP server before discovery")
     allowed = frozenset(allowed_tools)
+    if guardian is not None and not isinstance(guardian, Mapping):
+        raise TypeError("guardian must map allowed tool names to booleans")
+    reviews = dict(guardian) if guardian is not None else {}
+    if not reviews.keys() <= allowed or not all(isinstance(v, bool) for v in reviews.values()):
+        raise ValueError("guardian must map allowed tool names to booleans")
     server.invalidate_tools_cache()  # type: ignore[no-untyped-call]
     discovery = _JsonBudget()
     discovered = await server.list_tools(_page_check=discovery.check)
@@ -424,8 +444,7 @@ async def mcp_tools(
         # An empty registry permits local references without retrieving remote resources.
         validator = Draft202012Validator(schema, registry=Registry())
 
-        async def handler(arguments: dict[str, Any]) -> str:
-            nonlocal valid
+        def validate(arguments: dict[str, Any]) -> None:
             check_connection()
             budget = _JsonBudget()
             budget.check(arguments)
@@ -433,8 +452,14 @@ async def mcp_tools(
                 raise ValueError("MCP arguments exceed the validation work limit")
             if not validator.is_valid(arguments):
                 raise ValueError("Invalid MCP tool arguments")
+
+        async def handler(arguments: dict[str, Any], dispatch_check: Callable[[], None]) -> str:
+            nonlocal valid
             try:
-                result = await server.call_tool(name, arguments, _dispatch_check=check_connection)
+                result = await server.call_tool(name, arguments, _dispatch_check=dispatch_check)
+            except _MCPReviewRevoked:
+                # Only this call lost approval. The connection is still usable.
+                raise
             except BaseException:
                 valid = False
                 raise
@@ -481,7 +506,15 @@ async def mcp_tools(
             name=qualified,
             description=tool.description or "",
             parameters=deepcopy(schema),
-            handler=handler,
+            handler=_MCPHandler(
+                server=server_name,
+                tool=name,
+                description=tool.description or "",
+                guardian=reviews.get(name),
+                check_connection=check_connection,
+                validate=validate,
+                invoke=handler,
+            ).call,
             needs_approval=approval,
             input_guardrail=input_guardrail,
             output_guardrail=output_guardrail,
