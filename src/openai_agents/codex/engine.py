@@ -52,6 +52,7 @@ from openai_agents.codex.tool import (
     _InvalidToolArguments,
     _MCPHandler,
     _MCPResultTool,
+    _MCPReviewRevoked,
     _with_numeric_tuple_items,
 )
 from openai_agents.codex.usage import TokenUsage, Usage
@@ -444,13 +445,9 @@ class _TurnControl:
             if feedback is not None:
                 return _rejected(feedback)
 
-        revoked = False
-
         def check() -> None:
-            nonlocal revoked
             if review_mcp is not None and key in self._stale_reviews:
-                revoked = True
-                raise ToolError("MCP review expired", tool_name=tool.name, call_id=request.call_id)
+                raise _MCPReviewRevoked
             if key not in self._pending or self.stopping or loop.time() >= deadline:
                 raise ToolError(
                     "Function tool policy expired", tool_name=tool.name, call_id=request.call_id
@@ -486,6 +483,8 @@ class _TurnControl:
             output = await _call_function(
                 tool, arguments, request.call_id, check=check, before_call=before_call
             )
+        except _MCPReviewRevoked:
+            return _rejected()
         except asyncio.CancelledError:
             cancelled = True
         except Exception:
@@ -494,9 +493,6 @@ class _TurnControl:
             # Preserve cancellation without leaking a handler's message or exception chain.
             raise asyncio.CancelledError
         if output is None:
-            # A correction after dispatch cannot turn an uncertain write into a rejection.
-            if revoked:
-                return _rejected()
             if approval_current is not None and self.failure is not None:
                 # Resume has no native turn reader to report a failed pre-dispatch check.
                 raise self.failure
@@ -1237,6 +1233,8 @@ async def _call_function(
             output = await output
         if not isinstance(output, str):
             raise TypeError("Handler must return text")
+    except _MCPReviewRevoked:
+        raise
     except _InvalidToolArguments:
         return {
             "success": False,

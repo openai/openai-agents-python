@@ -25,6 +25,10 @@ InputGuardrail: TypeAlias = Callable[[dict[str, Any]], _GuardrailDecision]
 OutputGuardrail: TypeAlias = Callable[[str], _GuardrailDecision]
 
 
+class _MCPReviewRevoked(Exception):
+    """A correction stopped an approved MCP call before the transport sent it."""
+
+
 class _InvalidToolArguments(Exception):
     """A decorated model invocation failed argument validation before dispatch."""
 

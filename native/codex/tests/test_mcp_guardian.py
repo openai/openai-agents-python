@@ -415,11 +415,14 @@ def test_correction_after_allow_revokes_pending_write(mock_model, stream, during
     verdict(child)
     mock_model.call("mcp_6_ledger_lookup", {"count": 2})
     mock_model.reply("Stopped.")
+    verdict(child)
+    mock_model.call("mcp_6_ledger_lookup", {"count": 3})
+    mock_model.reply("Saved.")
 
     async def run():
         class WaitingServer(ScriptedServer):
             async def call_tool(self, tool_name, arguments, meta=None, *, _dispatch_check=None):
-                if during == "transport":
+                if during == "transport" and arguments["count"] == 12:
                     turn_id = session.active_turn_id
                     assert turn_id is not None
                     await session.steer("Stop. Do not write.", turn_id=turn_id)
@@ -429,27 +432,34 @@ def test_correction_after_allow_revokes_pending_write(mock_model, stream, during
 
         class Correct(RunHooks):
             async def on_tool_start(self, _context, _agent, call):
-                if during == "hook":
+                if during == "hook" and call.arguments["count"] == 12:
                     await session.steer("Stop. Do not write.", turn_id=call.turn_id)
 
         server = WaitingServer()
         agent = Agent(
             model="fixture", guardian=True, tool_mode="direct", tools=[await ledger_tool(server)]
         )
+
+        async def turn(prompt):
+            if not stream:
+                return await session.run(prompt)
+            async with session.stream(prompt) as output:
+                async for _ in output:
+                    pass
+                return await output.get_final_result()
+
         async with agent.session(environment=None, hooks=Correct()) as session:
-            if stream:
-                async with session.stream(ORIGINAL) as output:
-                    async for _ in output:
-                        pass
-                    result = await output.get_final_result()
-            else:
-                result = await session.run(ORIGINAL)
-        assert server.calls == []
-        assert result.final_output == "Stopped."
-        assert "Stop. Do not write." in result.state.to_json()
+            result = await turn(ORIGINAL)
+            assert server.calls == []
+            assert result.final_output == "Stopped."
+            assert "Stop. Do not write." in result.state.to_json()
+            # A local revocation leaves the live connection available for a new decision.
+            await turn(CURRENT)
+            assert server.calls == [("lookup", {"count": 13})]
+            assert server.listings == 1
 
     asyncio.run(asyncio.wait_for(run(), 30))
-    assert len(child.requests) == 1
+    assert len(child.requests) == 2
 
 
 def test_model_steps_keep_plain_mcp_tools_but_reject_required_reviews(mock_model):

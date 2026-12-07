@@ -31,6 +31,7 @@ from openai_agents.codex.tool import (
     OutputGuardrail,
     _MCPHandler,
     _MCPResultTool,
+    _MCPReviewRevoked,
 )
 
 _Server: TypeAlias = MCPServerStdio | MCPServerSse | MCPServerStreamableHttp
@@ -456,6 +457,9 @@ async def mcp_tools(
             nonlocal valid
             try:
                 result = await server.call_tool(name, arguments, _dispatch_check=dispatch_check)
+            except _MCPReviewRevoked:
+                # Only this call lost approval. The connection is still usable.
+                raise
             except BaseException:
                 valid = False
                 raise
