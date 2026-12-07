@@ -139,7 +139,7 @@ def test_invalid_answer_is_private_and_resume_keeps_tool_receipt(mock_model, str
         assert failure.state is not None
         assert not checked and not observed
         assert "forecast saved" in failure.state.to_json()
-        assert "1.4" not in str([events, failure, failure.new_items, failure.state])
+        assert "probability" not in str([events, failure, failure.new_items, failure.state])
         options["session_id"] = failure.state.session_id
         options["output_guardrail"] = accept
         result = await turn(agent, streaming, "Correct it", events, output_type=Forecast, **options)
