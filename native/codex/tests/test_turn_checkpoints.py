@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -153,6 +154,47 @@ def test_process_death_preserves_effects_and_requires_reconciliation(
     assert len(outputs) == 1
     assert outputs[0]["call_id"] == "write-42"
     assert "receipt 42" in json.dumps(outputs[0])
+
+
+@pytest.mark.parametrize("mode", ["run", "stream"])
+def test_checkpoint_serializes_transformed_date_without_changing_the_call(
+    mock_model, tmp_path, mode
+):
+    seen = []
+    storage = SQLiteSessionStorage(tmp_path / "sessions.db", checkpoint_during_turn=True)
+    mock_model.call("reserve", {"day": "2030-07-01"}, call_id="reserve")
+    mock_model.reply("Reserved.")
+    mock_model.reply("Continued.")
+
+    async def run():
+        @function_tool(
+            input_transform=lambda args: {
+                "day": date.fromisoformat(args["day"]) + timedelta(days=1)
+            }
+        )
+        def reserve(day: date) -> str:
+            checkpoint = session.snapshot()
+            assert checkpoint is not None
+            seen.append((day, checkpoint["sdk_recovery"]["calls"]["reserve"]["arguments"]))
+            return "Saved reservation"
+
+        agent = Agent(model="test", tool_mode="direct", subagents=False, tools=[reserve])
+        async with agent.session(storage=storage) as session:
+            session_id = session.id
+            if mode == "run":
+                await session.run("Reserve.")
+            else:
+                await session.stream("Reserve.").get_final_result()
+        async with agent.session(storage=storage, session_id=session_id) as reopened:
+            if mode == "run":
+                return await reopened.run("Continue.")
+            return await reopened.stream("Continue.").get_final_result()
+
+    assert asyncio.run(run()).output_text == "Continued."
+    assert seen == [(date(2030, 7, 2), {"day": "2030-07-02"})]
+    outputs = [i for i in mock_model.requests[-1]["input"] if i["type"] == "function_call_output"]
+    assert len(outputs) == 1 and outputs[0]["call_id"] == "reserve"
+    assert "Saved reservation" in str(outputs[0]["output"])
 
 
 @pytest.mark.parametrize("option", ["code_mode", "children", "executor", "handoff", "guardian"])

@@ -32,6 +32,9 @@ class SQLiteSessionStorage:
         effect. Resume then requires explicit application reconciliation with
         `resolve_tool`, even when reopening without this option. Checked results
         resume under a new prompt without invoking the original handlers again.
+        Checkpoints store transformed arguments in JSON form. For example, a
+        Python date is stored as an ISO date string. The live tool still gets
+        the original Python value.
         Reopen the saved session after an interruption.
         """
         self.checkpoint_during_turn = checkpoint_during_turn

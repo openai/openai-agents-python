@@ -9,6 +9,7 @@ from types import EllipsisType
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
+from pydantic_core import to_jsonable_python
 from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
@@ -526,7 +527,7 @@ class Session:
                     raise RunError("Repeated tool call identity", code="invalid_state")
                 recovery["calls"][request.call_id] = {
                     "name": request.details["tool"],
-                    "arguments": deepcopy(arguments),
+                    "arguments": to_jsonable_python(arguments),
                 }
             elif request.call_id in recovery["calls"]:
                 recovery["calls"][request.call_id]["output"] = deepcopy(output)
