@@ -495,6 +495,8 @@ class Agent:
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
         output_type: OutputType | None = None,
+        previous_response_id: str | None = None,
+        openai_conversation_id: str | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
@@ -507,6 +509,16 @@ class Agent:
         Set `None` to remove the cap. Exceeding it raises `MaxTurnsExceeded`
         before the next request. Separate runs and native children have their
         own lifetimes. This cap does not bound their requests or undo tool effects.
+
+        Use `previous_response_id` or `openai_conversation_id` to continue
+        stored Responses history. This enables provider storage for this turn.
+        Continue with the same conversation ID or the final response ID from
+        `result.usage.responses[-1].response_id`. The local state contains only
+        this turn. Use direct function tools without an executor, subagents,
+        handoffs, Guardian, output checks, input filters or local storage.
+        With `load_config=True`, set `subagents=False` explicitly.
+        The same 16 MiB and loopback limits as model hooks apply. If the
+        connection drops, check remote history before retrying.
 
         The following arguments are deprecated.
 
@@ -544,6 +556,8 @@ class Agent:
                 session_id,
                 store,
                 conversation_id,
+                previous_response_id,
+                openai_conversation_id,
                 provider,
             )
             if (environment is not ... and environment is not None) or any(
@@ -574,6 +588,8 @@ class Agent:
                 output_type=output_type,
                 store=store,
                 conversation_id=conversation_id,
+                previous_response_id=previous_response_id,
+                openai_conversation_id=openai_conversation_id,
             )
         )
 
@@ -599,13 +615,16 @@ class Agent:
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
         output_type: OutputType | None = None,
+        previous_response_id: str | None = None,
+        openai_conversation_id: str | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
         With an output guardrail or a structured answer, read the accepted
         answer from the final result. `output_type` works as in `run()`.
         The stream omits assistant message events and text deltas.
-        The `max_turns`, `hooks` and `context` arguments work as in `run()`.
+        `max_turns`, `hooks`, `context`, `previous_response_id` and
+        `openai_conversation_id` work as in `run()`, including provider storage.
 
         The following arguments are deprecated.
 
@@ -621,6 +640,37 @@ class Agent:
         _validate_max_turns(max_turns)
         if store is not None and storage is not None:
             raise ValueError("Pass either store or storage")
+        history = None
+        if previous_response_id is not None or openai_conversation_id is not None:
+            from openai_agents.codex._remote_history import RemoteHistory
+
+            history = RemoteHistory(previous_response_id, openai_conversation_id)
+            if any(
+                value is not None for value in (state, storage, session_id, store, conversation_id)
+            ):
+                raise ValueError("OpenAI history cannot be combined with local history")
+            if (
+                model_input_filter is not None
+                or output_guardrail is not None
+                or (output_type if output_type is not None else self.output_type) not in (None, str)
+            ):
+                raise ValueError("OpenAI history cannot store temporary edits or unchecked answers")
+            if self.load_config and self.subagents is None:
+                raise ValueError("OpenAI history with load_config=True requires subagents=False")
+            if (
+                self.handoffs
+                or self.guardian
+                or self.subagents
+                or workspace is not None
+                or sandbox is not None
+                or (environment is not ... and environment is not None)
+                or any(not isinstance(tool, FunctionTool) for tool in self.tools)
+                or (self.tools and self.tool_mode != "direct")
+            ):
+                raise ValueError(
+                    "OpenAI history requires direct function tools without an executor, "
+                    "subagents, handoffs or Guardian"
+                )
         result = None
         try:
             async with (
@@ -638,7 +688,7 @@ class Agent:
                     model_input_filter=model_input_filter,
                     input_guardrail=input_guardrail,
                     output_guardrail=output_guardrail,
-                ) as session,
+                )._with_remote_history(history) as session,
                 aclosing(
                     session.stream(text, max_turns=max_turns, output_type=output_type)
                 ) as events,

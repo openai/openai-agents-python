@@ -14,6 +14,7 @@ from uuid import uuid4
 import h11
 import httpx2
 
+from openai_agents.codex._remote_history import RemoteHistory
 from openai_agents.codex.hooks import ModelRequest
 from openai_agents.codex.model_input import ModelInput, ModelInputFilter
 from openai_agents.codex.provider import ModelProvider
@@ -75,6 +76,7 @@ class _FilteredRequests:
 
     def __init__(self, callback: ModelInputFilter | None, provider: ModelProvider | None) -> None:
         self.callback = callback
+        self.history: RemoteHistory | None = None
         self.observe: Callable[[str, ModelRequest], Awaitable[None]] | None = None
         self.thread_id: str | None = None
         self.token = secrets.token_urlsafe(32)
@@ -216,9 +218,20 @@ class _FilteredRequests:
             # Register this task before entering application code, even under
             # an eager task factory.
             await asyncio.sleep(0)
-            data = await _edit(body, self.callback)
             metadata = body["client_metadata"]
             generation = metadata.pop("agents_sdk_generation", None)
+            if self.history is not None:
+                try:
+                    self.history.prepare(body, generation)
+                except ValueError:
+                    _send_error(
+                        conn,
+                        writer,
+                        400,
+                        "Cannot confirm OpenAI history. Check stored items before retrying.",
+                    )
+                    return
+            data = await _edit(body, self.callback)
             if self.observe is not None and generation is not None and not writer.is_closing():
                 await self.observe(
                     generation,
