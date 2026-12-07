@@ -33,7 +33,7 @@ def test_compact_saves_sqlite_and_resumes_without_repeating_tools(mock_model, tm
     mock_model.reply("Continued.")
     mock_model.reply("Reopened.")
     storage = SQLiteSessionStorage(tmp_path / "sessions.db")
-    agent = Agent(model="gpt-6-sol", tools=[reserve])
+    agent = Agent(model="test", tools=[reserve])
 
     async def chat():
         async with agent.session(environment=None, storage=storage) as session:
@@ -91,7 +91,7 @@ def test_failed_compaction_retains_committed_state_and_can_reopen(mock_model):
     )
     mock_model.reply("Recovered.")
     storage = InMemorySessionStorage()
-    agent = Agent(model="gpt-6-sol")
+    agent = Agent(model="test")
 
     async def chat():
         async with agent.session(environment=None, storage=storage) as session:
@@ -132,7 +132,7 @@ def test_compaction_owns_session_until_interruption_cleanup(mock_model, stop):
                     cleaned.set()
             return data
 
-        agent = Agent(model="gpt-6-sol")
+        agent = Agent(model="test")
         async with agent.session(
             environment=None, storage=storage, model_input_filter=filter_input
         ) as session:
@@ -195,7 +195,7 @@ def test_compaction_preserves_filter_and_does_not_publish_guarded_output(mock_mo
             observed.append(output)
 
     async def chat():
-        async with Agent(model="gpt-6-sol").session(
+        async with Agent(model="test").session(
             environment=None,
             storage=InMemorySessionStorage(),
             hooks=Watch(),
@@ -220,7 +220,7 @@ def test_compaction_preserves_filter_and_does_not_publish_guarded_output(mock_mo
 def test_compaction_rejects_unopened_closed_and_stale_sessions(mock_model):
     mock_model.reply("Another worker advanced.")
     storage = InMemorySessionStorage()
-    agent = Agent(model="gpt-6-sol")
+    agent = Agent(model="test")
 
     async def chat():
         unopened = agent.session(environment=None)
@@ -261,7 +261,7 @@ def test_compaction_commit_failure_retains_previous_snapshot(mock_model):
     storage = FailingStorage()
 
     async def chat():
-        async with Agent(model="gpt-6-sol").session(environment=None, storage=storage) as session:
+        async with Agent(model="test").session(environment=None, storage=storage) as session:
             await session.run("Remember.")
             prior = session.snapshot()
             storage.fail = True
@@ -282,7 +282,7 @@ def test_compact_before_first_prompt_commits_prepared_history(mock_model):
     mock_model.reply("First answer.")
 
     async def chat():
-        async with Agent(model="gpt-6-sol").session(environment=None) as session:
+        async with Agent(model="test").session(environment=None) as session:
             assert session.snapshot() is None
             await session.compact()
             assert "empty-summary" in json.dumps(session.snapshot())
@@ -311,7 +311,7 @@ def test_cancellation_waits_for_an_already_started_storage_commit(mock_model):
     saving, release = asyncio.Event(), asyncio.Event()
 
     async def chat():
-        async with Agent(model="gpt-6-sol").session(environment=None, storage=storage) as session:
+        async with Agent(model="test").session(environment=None, storage=storage) as session:
             await session.run("Remember.")
             prior = session.snapshot()
             storage.delay = True
