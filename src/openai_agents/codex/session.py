@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from typing_extensions import deprecated as _deprecated
 
+from openai_agents.codex._structured_output import OutputType, StructuredOutput
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
 from openai_agents.codex.environment import Environment, _resolve_environment
 from openai_agents.codex.errors import (
@@ -70,6 +71,8 @@ class _Turn:
         self.observer: asyncio.Task[Any] | None = None
         self.model_attempts: dict[str, tuple[Agent, str, str, str]] = {}
         self.guarded_observations: list[tuple[Agent, ModelRequest | ModelResponse]] = []
+        self.output: StructuredOutput | None = None
+        self.protect_output = False
 
     async def observe(self, callback: Coroutine[Any, Any, _T]) -> _T | None:
         if self.control.stopping:
@@ -311,8 +314,9 @@ class Session:
         *,
         text: str | None = None,
         max_turns: int | None = _DEFAULT_MAX_TURNS,
+        output_type: OutputType | None = None,
     ) -> RunResult:
-        """Run one turn on this conversation.
+        """Run one turn on this conversation. `output_type` works as in `Agent.run`.
 
         Use ``asyncio.wait_for(session.run(...), timeout=...)`` for a local deadline.
         Cancellation interrupts this turn and waits for callback and snapshot cleanup
@@ -325,7 +329,7 @@ class Session:
         `text=` is deprecated. Pass the prompt positionally or use `input=`.
         """
         text = _turn_input(input, text)
-        return await _drain(self.stream(text, max_turns=max_turns))
+        return await _drain(self.stream(text, max_turns=max_turns, output_type=output_type))
 
     @_turn_stream
     async def stream(
@@ -334,6 +338,7 @@ class Session:
         *,
         text: str | None = None,
         max_turns: int | None = _DEFAULT_MAX_TURNS,
+        output_type: OutputType | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield one turn's events and final result. Closing the iterator stops that turn.
 
@@ -347,7 +352,14 @@ class Session:
         if not isinstance(text, str) or not text.strip():
             raise RunError("Turn input is required", code="invalid_input")
         _validate_max_turns(max_turns)
-        turn = self._turn = _Turn(max_turns, self._hooks, self._context)
+        turn = _Turn(max_turns, self._hooks, self._context)
+        declaration = self._callbacks.agent.output_type if output_type is None else output_type
+        if declaration is not None and declaration is not str:
+            if self._callbacks.handoffs:
+                raise ValueError("Structured answers cannot cross handoffs. Use Agent.as_tool().")
+            turn.output = StructuredOutput(declaration)
+        turn.protect_output = self._output_guardrail is not None or turn.output is not None
+        self._turn = turn
         turn.reader = asyncio.create_task(self._read_turn(turn, text, self._callbacks))
         try:
             while True:
@@ -401,14 +413,14 @@ class Session:
                 else:
                     record.state = deepcopy(outcome.state)
             self._state = record.state
-            if self._output_guardrail is not None and isinstance(outcome, RunError):
+            if turn.protect_output and isinstance(outcome, RunError):
                 # The native thread can still contain messages omitted from the snapshot.
                 self._callbacks = None
                 await self._engine._close()
             if (
                 self._hooks is not None
                 and isinstance(outcome, RunResult)
-                and outcome.final_output is not None
+                and outcome.output_text is not None
             ):
                 assert self._callbacks is not None
                 for agent, observation in turn.guarded_observations:
@@ -422,7 +434,7 @@ class Session:
                         )
                 await turn.observe(
                     self._hooks.on_final_output(
-                        self._context, self._callbacks.agent, outcome.final_output
+                        self._context, self._callbacks.agent, outcome.output_text
                     )
                 )
             turn.events.put_nowait(outcome)
@@ -440,6 +452,7 @@ class Session:
             await self._engine._close()
             return failure
         finally:
+            turn.output = None
             turn.guarded_observations.clear()
             turn.model_attempts.clear()
             self._turn = None
@@ -461,7 +474,7 @@ class Session:
             )
         if self._observe_requests:
             request = deepcopy(request)
-            if self._output_guardrail is not None:
+            if turn.protect_output:
                 turn.guarded_observations.append((agent, request))
                 return
             try:
@@ -488,7 +501,7 @@ class Session:
             tokens=TokenUsage(**counts) if counts is not None else None,
             output=[_parse_item(item) for item in data["items"]],
         )
-        if self._output_guardrail is not None:
+        if turn.protect_output:
             turn.guarded_observations.append((agent, response))
         else:
             try:
@@ -510,7 +523,13 @@ class Session:
                 await turn.observe(self._hooks.on_agent_start(self._context, next_callbacks.agent))
 
         async def check_output(candidate: str) -> bool | None:
-            assert self._output_guardrail is not None
+            if turn.output is not None:
+                if not await turn.output.matches(candidate):
+                    return False
+                if not await turn.observe(_check_text_guardrail(turn.output.parse, candidate)):
+                    return False
+            if self._output_guardrail is None:
+                return True
             return await turn.observe(_check_text_guardrail(self._output_guardrail, candidate))
 
         await activate(callbacks)
@@ -528,11 +547,15 @@ class Session:
                 on_handoff=activate,
                 on_model_response=self._model_response if self._observe_responses else None,
                 max_turns=turn.max_turns,
-                check_output=check_output if self._output_guardrail is not None else None,
+                check_output=check_output if turn.protect_output else None,
+                output_schema=turn.output.schema if turn.output is not None else None,
             )
         ) as events:
             async for event in events:
                 if isinstance(event, RunResult):
+                    if turn.output is not None:
+                        event._structured_text = event.final_output
+                        event.final_output = turn.output.value
                     return event
                 turn.advance.clear()
                 turn.events.put_nowait(event)

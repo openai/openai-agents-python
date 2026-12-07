@@ -17,7 +17,7 @@ from openai_agents.codex.tool import FunctionTool
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2, 3, 4, 5, 6]
+    version: Literal[1, 2, 3, 4, 5, 6, 7]
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
@@ -28,6 +28,7 @@ class SessionSettings:
     tool_policies: dict[str, list[str]] = field(default_factory=dict)
     handoffs: list[str] = field(default_factory=list)
     needs_output_guardrail: bool = False
+    needs_input_guardrail: bool = False
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
@@ -36,6 +37,8 @@ class SessionSettings:
             t.name for t in effective.tools if isinstance(t, FunctionTool) and t.handler is not None
         }
         missing = sorted(required - bound)
+        if self.version == 7 and (effective.output_type is None or effective.output_type is str):
+            missing.append("output_type")
         if agent is None and (effective.load_user_instructions or effective.load_config):
             missing.append("current permission to read personal files")
         current = {tool.name: tool for tool in effective.tools if isinstance(tool, FunctionTool)}
@@ -89,8 +92,12 @@ class SessionSettings:
             "tool_policies",
         }.issubset(value):
             raise RunError("Incomplete session snapshot", code="invalid_state")
-        if settings.version == 6 and type(value.get("needs_output_guardrail")) is not bool:
+        if settings.version >= 6 and type(value.get("needs_output_guardrail")) is not bool:
             raise RunError("Incomplete guardrail snapshot", code="invalid_state")
+        if settings.version == 7 and type(value.get("needs_input_guardrail")) is not bool:
+            raise RunError("Incomplete guardrail snapshot", code="invalid_state")
+        if agent.output_type is not None:
+            raise RunError("Stored settings cannot bind an output type", code="invalid_state")
         if settings.version == 4 and not _has_skill_settings(agent):
             raise RunError("Incomplete skill snapshot", code="invalid_state")
         if (
@@ -173,7 +180,7 @@ def settings_for(
         )
     # Earlier readers must reject snapshots that need newer bindings. Version
     # 4 carries the provider requirement separately so both policies survive.
-    version: Literal[1, 2, 3, 4, 5, 6] = 3 if provider_required else 2 if policies else 1
+    version: Literal[1, 2, 3, 4, 5, 6, 7] = 3 if provider_required else 2 if policies else 1
     if _has_skill_settings(agent):
         version = 4
     if output_guarded:
@@ -182,11 +189,17 @@ def settings_for(
     if input_guarded:
         # Version 6 requires an input check and records whether output is also protected.
         version = 6
+    if agent.output_type is not None and agent.output_type is not str:
+        # Older readers cannot enforce a structured default. The caller supplies it again.
+        version = 7
     settings = SessionSettings(
         version=version,
         needs_output_guardrail=output_guarded,
+        needs_input_guardrail=input_guarded,
         tool_policies=policies,
-        agent=replace(agent, tools=tools, approval_handler=None, hooks=[], handoffs=[]),
+        agent=replace(
+            agent, tools=tools, approval_handler=None, hooks=[], handoffs=[], output_type=None
+        ),
         handoffs=[target.name for target in agent.handoffs if target.name],
         needs_approval_handler=agent.approval_handler is not None,
         needs_hooks=bool(agent.hooks),
@@ -198,6 +211,8 @@ def settings_for(
     exclude = {"needs_skills", "needs_provider"} if settings.version < 4 else set()
     if settings.version < 6:
         exclude.add("needs_output_guardrail")
+    if settings.version < 7:
+        exclude.add("needs_input_guardrail")
     return cast(
         dict[str, Any], _settings.dump_python(settings, mode="json", by_alias=True, exclude=exclude)
     )

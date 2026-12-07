@@ -1082,12 +1082,12 @@ pub async fn run_turn(
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| RunFailure::new("invalid_input", "turn input is required"))?
             .to_owned();
-        thread
-            .start_turn_if_idle(TurnInputRequest::user_input(vec![UserInput::Text {
-                text,
-                text_elements: Vec::new(),
-            }]))
-            .await?
+        let mut turn = TurnInputRequest::user_input(vec![UserInput::Text {
+            text,
+            text_elements: Vec::new(),
+        }]);
+        turn.start.final_output_json_schema = params.get("output_schema").cloned();
+        thread.start_turn_if_idle(turn).await?
     };
     let turn_id = match submission {
         StartIfIdleSubmission::Started { turn_id, .. } => turn_id,

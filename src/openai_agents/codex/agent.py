@@ -12,6 +12,7 @@ from pydantic import AliasChoices
 from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex import model_input
+from openai_agents.codex._structured_output import OutputType
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy
 from openai_agents.codex.environment import Environment
 from openai_agents.codex.errors import (
@@ -212,6 +213,20 @@ class Agent:
     Codex supplies separate permission and skill messages in either mode.
     """
 
+    output_type: OutputType | None = None
+    """Set a default answer type or supply a JSON Schema with an object root.
+
+    For example, with `output_type=Forecast` where `Forecast` is a Pydantic
+    model, `result.final_output` is a `Forecast`. A schema dictionary returns
+    a decoded object. `result.output_text` keeps the original text.
+
+    The SDK sends a strict schema and checks the answer before saving it.
+    Structured answers use the schema and size limits of `json_schema_check`.
+    Reopen stored sessions with the agent to bind its default again.
+    For a structured specialist, use `as_tool()`. Handoffs cannot preserve
+    the schema and fail before the first request.
+    """
+
     def __post_init__(self) -> None:
         if self.model is None and not self.load_config:
             raise TypeError("Agent requires model= unless load_config=True")
@@ -268,9 +283,9 @@ class Agent:
                     if inspect.isawaitable(output):
                         return await output
                     return output
-                if result.final_output is None:
+                if result.output_text is None:
                     raise EngineError("Agent tool completed without a final message")
-                return result.final_output
+                return result.output_text
 
             return run_agent
 
@@ -366,6 +381,7 @@ class Agent:
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
+        output_type: OutputType | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
@@ -387,11 +403,16 @@ class Agent:
         - `store=` and `conversation_id=` → start a session with `storage=`. To resume,
           pass `storage=`, the stored Codex `session_id=` and the current `environment=`.
 
-        See `Agent.session` for `input_guardrail`, `output_guardrail` and `model_input_filter`.
+        Pass `output_type` to override the agent default for this turn only.
+        Use `str` for plain text. An invalid answer raises `RunError` with code
+        `output_rejected`. Completed tools remain in the returned error state.
+        See `Agent.session` for guardrails and `model_input_filter`.
         """
         text = _turn_input(input, text)
         run_steps = _model_steps.get()
         if run_steps is not None:
+            if output_type is not None or self.output_type is not None:
+                raise RunError("Model steps cannot set an output type", code="unsupported_step")
             if input_guardrail is not None:
                 raise RunError("Model steps cannot check user input", code="unsupported_step")
             if output_guardrail is not None:
@@ -437,6 +458,7 @@ class Agent:
                 model_input_filter=model_input_filter,
                 input_guardrail=input_guardrail,
                 output_guardrail=output_guardrail,
+                output_type=output_type,
                 store=store,
                 conversation_id=conversation_id,
             )
@@ -463,10 +485,12 @@ class Agent:
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
+        output_type: OutputType | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
-        With `output_guardrail`, read the accepted answer from the final result.
+        With an output guardrail or a structured answer, read the accepted
+        answer from the final result. `output_type` works as in `run()`.
         The stream omits assistant message events and text deltas.
         The `max_turns`, `hooks` and `context` arguments work as in `run()`.
 
@@ -502,7 +526,9 @@ class Agent:
                     input_guardrail=input_guardrail,
                     output_guardrail=output_guardrail,
                 ) as session,
-                aclosing(session.stream(text, max_turns=max_turns)) as events,
+                aclosing(
+                    session.stream(text, max_turns=max_turns, output_type=output_type)
+                ) as events,
             ):
                 while True:
                     event = await _next_turn_event(events)

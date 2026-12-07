@@ -49,8 +49,10 @@ class RunResult:
     api_type: ClassVar[str] = "agent.session.turn.completed"
 
     turn_id: str
-    final_output: str | None
-    """The final assistant message, if the turn produced one."""
+    final_output: Any
+    """The validated Python value, plain text, or None when there is no final answer."""
+
+    _structured_text: str | None = field(default=None, repr=False, init=False)
 
     new_items: list[RunItem]
     """Completed items from this turn, in stream order."""
@@ -68,7 +70,10 @@ class RunResult:
 
     @property
     def output_text(self) -> str | None:
-        return self.final_output
+        """The accepted assistant text, including the original JSON for a typed answer."""
+        if self._structured_text is not None:
+            return self._structured_text
+        return cast(str | None, self.final_output)
 
     @property
     def items(self) -> list[RunItem]:
