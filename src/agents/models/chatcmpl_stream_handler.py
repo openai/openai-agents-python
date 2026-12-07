@@ -47,6 +47,7 @@ from openai.types.responses.response_reasoning_text_done_event import (
     ResponseReasoningTextDoneEvent,
 )
 from openai.types.responses.response_usage import OutputTokensDetails
+from pydantic_core import from_json
 
 from ..exceptions import AgentsException, ModelBehaviorError, UserError
 from ..items import TResponseStreamEvent
@@ -270,6 +271,27 @@ class _StreamOutputLayout:
 
 class ChatCmplStreamHandler:
     @staticmethod
+    def _whole_unindexed_call_id(call: ChoiceDeltaToolCall) -> str | None:
+        if (
+            call.index is not None
+            or call.type != "function"
+            or not isinstance(call.id, str)
+            or not call.id.strip()
+            # Gemini IDs with this suffix can collide after normalization.
+            or "__thought__" in call.id
+            or not call.function
+            or not isinstance(call.function.name, str)
+            or not call.function.name.strip()
+            or not isinstance(call.function.arguments, str)
+        ):
+            return None
+        try:
+            arguments = from_json(call.function.arguments, allow_inf_nan=False)
+        except ValueError:
+            return None
+        return call.id if isinstance(arguments, dict) else None
+
+    @staticmethod
     def _choice_finished_tool_calls(choice: Choice) -> bool:
         return choice.finish_reason == "tool_calls"
 
@@ -396,11 +418,15 @@ class ChatCmplStreamHandler:
     ) -> AsyncIterator[ChatCompletionChunk]:
         """Buffer streamed function tool-call deltas until they are complete."""
         buffered_calls: dict[int, _BufferedToolCall] = {}
+        whole_calls: dict[str, ChoiceDeltaToolCall] | None = {}
+        finished = False
         passthrough_tool_call_indexes: set[int] = set()
         saw_passthrough_tool_call = False
         last_chunk: ChatCompletionChunk | None = None
 
         async for chunk in stream:
+            if not finished and last_chunk is not None and chunk.id != last_chunk.id:
+                whole_calls = None
             last_chunk = chunk
 
             if not chunk.choices:
@@ -409,6 +435,15 @@ class ChatCmplStreamHandler:
 
             passthrough_choices: list[Choice] = []
             for choice in chunk.choices:
+                if (
+                    finished
+                    or len(chunk.choices) != 1
+                    or choice.index != 0
+                    or choice.finish_reason not in (None, "stop", "tool_calls")
+                    or getattr(choice.delta, "refusal", None)
+                ):
+                    whole_calls = None
+                finished = choice.finish_reason is not None
                 if choice.index != 0:
                     if choice.delta and choice.delta.tool_calls:
                         saw_passthrough_tool_call = True
@@ -420,6 +455,12 @@ class ChatCmplStreamHandler:
                 if tool_call_deltas := (delta.tool_calls if delta and delta.tool_calls else None):
                     remaining_tool_calls: list[ChoiceDeltaToolCall] = []
                     for tool_call_delta in tool_call_deltas:
+                        if whole_calls is not None:
+                            call_id = cls._whole_unindexed_call_id(tool_call_delta)
+                            if call_id is None or call_id in whole_calls:
+                                whole_calls = None
+                            else:
+                                whole_calls[call_id] = tool_call_delta
                         if tool_call_delta.index in passthrough_tool_call_indexes:
                             saw_passthrough_tool_call = True
                             remaining_tool_calls.append(tool_call_delta)
@@ -453,6 +494,15 @@ class ChatCmplStreamHandler:
 
             if passthrough_choices or chunk.usage is not None:
                 yield chunk.model_copy(update={"choices": passthrough_choices})
+
+        # Some providers send each call whole without an index. Assign positions only
+        # when every call is distinct and the provider finished the choice.
+        if finished and whole_calls:
+            buffered_calls = {}
+            for index, call in enumerate(whole_calls.values()):
+                cls._accumulate_tool_call_delta(
+                    buffered_calls, call.model_copy(update={"index": index})
+                )
 
         if buffered_calls:
             if last_chunk is None:

@@ -9,11 +9,13 @@ import httpx2
 import pytest
 from openai import AsyncOpenAI
 from openai.types.responses import ToolChoiceFunction
+from pydantic import ValidationError
 
 from agents import Agent, ModelRetrySettings, ModelSettings, RunConfig, Runner
 from agents.decorators import tool
 from agents.exceptions import AgentsException, ModelBehaviorError
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
+from agents.tool_context import ToolContext
 from tests.testing_processor import fetch_ordered_spans
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.allow_call_model_methods]
@@ -386,3 +388,108 @@ async def test_official_stream_executes_tool_after_terminal_choice(buffered: boo
     assert calls == ["lookup"]
     assert result.final_output == "result"
     assert result.context_wrapper.usage.total_tokens == 5
+
+
+def _city_call(call_id: str, city: str) -> dict[str, Any]:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "lookup", "arguments": json.dumps({"city": city})},
+    }
+
+
+async def _run_buffered_lookup(body: bytes, calls: list[tuple[str, str]]) -> list[dict[str, Any]]:
+    @tool
+    def lookup(ctx: ToolContext, city: str) -> str:
+        calls.append((ctx.tool_call_id, city))
+        return city
+
+    requests = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        reply = body if len(requests) == 1 else _sse_body({"content": "done"}, "stop")
+        return httpx2.Response(
+            200, content=reply + b"data: [DONE]\n\n", headers={"content-type": "text/event-stream"}
+        )
+
+    async with AsyncOpenAI(
+        api_key="synthetic",
+        base_url="https://provider.example/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
+    ) as client:
+        model = OpenAIChatCompletionsModel("gemini-test", client, buffer_streamed_tool_calls=True)
+        result = Runner.run_streamed(
+            Agent(name="Synthetic", tools=[lookup], model=model),
+            "Look up both cities",
+            run_config=RunConfig(tracing_disabled=True),
+        )
+        async for _ in result.stream_events():
+            pass
+
+    return requests
+
+
+@pytest.mark.parametrize("same_chunk", [False, True])
+async def test_buffered_whole_calls_without_indexes_keep_their_ids(same_chunk: bool) -> None:
+    first = _city_call("a", "Taipei")
+    first["extra_content"] = {"google": {"thought_signature": "signature-a"}}
+    second = _city_call("b", "Kaohsiung")
+    if same_chunk:
+        body = _sse_body({"tool_calls": [first, second]}, "tool_calls")
+    else:
+        body = _sse_body({"tool_calls": [first]}, None) + _sse_body(
+            {"tool_calls": [second]}, "stop"
+        )
+
+    calls: list[tuple[str, str]] = []
+    requests = await _run_buffered_lookup(body, calls)
+
+    expected = [("a", "Taipei"), ("b", "Kaohsiung")]
+    assert sorted(calls) == expected
+    messages = requests[1]["messages"]
+    assert [(m["tool_call_id"], m["content"]) for m in messages if m["role"] == "tool"] == expected
+    replayed = next(m["tool_calls"] for m in messages if m.get("tool_calls"))
+    assert replayed[0]["extra_content"] == first["extra_content"]
+    assert "extra_content" not in replayed[1]
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        _sse_body({"tool_calls": [_city_call("a", "Kaohsiung")]}, "stop"),
+        _sse_body({"tool_calls": [_city_call("a__thought__x", "Kaohsiung")]}, "stop"),
+        _sse_body({"tool_calls": [{"function": {"arguments": " "}}]}, "stop"),
+        _sse_body(
+            {
+                "tool_calls": [
+                    {
+                        "id": "b",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{"},
+                    }
+                ]
+            },
+            "stop",
+        ),
+        _sse_body({"tool_calls": [_city_call("b", "Kaohsiung")]}, "length"),
+        _sse_body(None, "stop") + _sse_body({"tool_calls": [_city_call("b", "Kaohsiung")]}, None),
+        b"",
+    ],
+    ids=[
+        "repeated_id",
+        "normalized_id",
+        "fragment",
+        "partial_json",
+        "truncated",
+        "late_call",
+        "missing_finish",
+    ],
+)
+async def test_buffered_unindexed_calls_need_an_unambiguous_finished_stream(tail: bytes) -> None:
+    body = _sse_body({"tool_calls": [_city_call("a", "Taipei")]}, None) + tail
+    calls: list[tuple[str, str]] = []
+
+    with pytest.raises(ValidationError):
+        await _run_buffered_lookup(body, calls)
+    assert calls == []
