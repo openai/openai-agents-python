@@ -479,6 +479,53 @@ Runner는 준비된 입력 목록의 복사본을 훅에 전달하므로 호출�
 
 ## 오류 및 복구 {#errors-and-recovery}
 
+### 반복 실행 시 이벤트 루프 오류 {#event-loop-errors-in-repeated-runs}
+
+실행 중 `Event loop is closed` 또는 `bound to a different event loop` 오류가 발생하면 HTTP 클라이언트가 다른 루프의 연결을 재사용했을 수 있습니다. 서버가 이미 요청을 처리했을 수도 있으므로 재시도하기 전에 처리 결과를 확인하세요.
+
+가능하면 `asyncio.run()`은 한 번만 호출하고, 각 프롬프트는 해당 루프에서 `await Runner.run(...)`으로 실행하세요.
+
+워커마다 별도의 루프가 필요하면 각 루프에서 OpenAI 클라이언트를 생성하고 닫으세요. 다음 예제는 HTTP를 사용하며 환경 변수에서 `OPENAI_API_KEY`를 읽습니다.
+
+```python
+import asyncio
+
+from openai import AsyncOpenAI
+
+from agents import Agent, RunConfig, Runner
+from agents.models.openai_provider import OpenAIProvider
+
+
+async def run_batch(prompts):
+    async with AsyncOpenAI() as client:
+        config = RunConfig(
+            model_provider=OpenAIProvider(
+                openai_client=client, use_responses_websocket=False
+            )
+        )
+        agent = Agent(name="Assistant")
+        outputs = []
+        for prompt in prompts:
+            result = await Runner.run(agent, prompt, run_config=config)
+            outputs.append(result.final_output)
+        return outputs
+
+
+if __name__ == "__main__":
+    print(asyncio.run(run_batch(["Hello", "Goodbye"])))
+```
+
+동기 워커에서는 이 헬퍼를 호출하세요.
+
+```python
+def run_worker(prompt):
+    return asyncio.run(run_batch([prompt]))
+```
+
+비동기 워커에서는 `await run_batch(prompts)`를 사용하세요. 스트리밍할 때는 클라이언트가 닫히기 전에 스트림을 끝까지 읽으세요.
+
+`RunConfig.model_provider`는 모델 이름에 해당하는 모델을 찾습니다. `OpenAIResponsesModel` 인스턴스를 직접 전달하는 경우에는 `async with` 블록 안에서 생성하고 동일한 클라이언트를 전달하세요. 공급자는 기존 모델의 클라이언트를 교체할 수 없습니다.
+
 ### 오류 처리기 {#error-handlers}
 
 모든 `Runner` 진입점은 오류 종류를 키로 사용하는 딕셔너리인 `error_handlers`를 받습니다. 지원되는 키는 `"max_turns"`, `"model_refusal"` 및 `"invalid_final_output"`입니다. 해당 오류로 실행을 종료하는 대신 제어된 최종 출력을 반환하려면 이를 사용하세요.

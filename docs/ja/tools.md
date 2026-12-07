@@ -108,7 +108,7 @@ crm_tools = tool_namespace(
 
 agent = Agent(
     name="Operations assistant",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     instructions="Load the crm namespace before using CRM tools.",
     tools=[*crm_tools, ToolSearchTool()],
 )
@@ -203,7 +203,7 @@ csv_skill: ShellToolSkillReference = {
 
 agent = Agent(
     name="Container shell agent",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     instructions="Use the mounted skill when helpful.",
     tools=[
         ShellTool(
@@ -269,16 +269,16 @@ print(result.final_output)
 
 `ComputerTool` は引き続きローカルハーネスです。利用者が [`Computer`][agents.computer.Computer] または [`AsyncComputer`][agents.computer.AsyncComputer] の実装を提供し、SDK がそのハーネスを OpenAI Responses API のコンピュータ機能にマッピングします。
 
-[`Agent`][agents.agent.Agent] に `model` が設定されていない場合、通常の SDK モデル選択の優先順位が適用されます。現在の組み込み SDK デフォルトである [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) は、コンピュータ操作をサポートします。`OPENAI_DEFAULT_MODEL` または `RunConfig.model` でこのデフォルトを上書きする場合は、コンピュータ操作をサポートするモデルを選択してください。コンピュータ操作ワークロードに対して異なる機能とコストのプロファイルを選択する場合は、エージェントに `model` を設定します。以下のコード例では、OpenAI が GPT-5.6 Sol にルーティングする [`gpt-5.6`](https://developers.openai.com/api/docs/models/gpt-5.6) エイリアスを使用しています。代わりに、[GPT-5.6 Terra](https://developers.openai.com/api/docs/models/gpt-5.6-terra) や [GPT-5.6 Luna](https://developers.openai.com/api/docs/models/gpt-5.6-luna) など、コンピュータ操作をサポートする別のモデルも選択できます。
+[`Agent`][agents.agent.Agent] に `model` が設定されていない場合、通常の SDK モデル選択の優先順位が適用されます。現在の組み込み SDK デフォルトである [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) は、コンピュータ操作をサポートします。`OPENAI_DEFAULT_MODEL` または `RunConfig.model` でこのデフォルトを上書きする場合は、コンピュータ操作をサポートするモデルを選択してください。コンピュータ操作ワークロードに対して異なる機能とコストのプロファイルを選択する場合は、エージェントに `model` を設定します。以下のコード例では、[`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol) を使用しています。代わりに、[GPT-5.6 Terra](https://developers.openai.com/api/docs/models/gpt-5.6-terra) や [GPT-5.6 Luna](https://developers.openai.com/api/docs/models/gpt-5.6-luna) など、コンピュータ操作をサポートする別のモデルも選択できます。
 
-`gpt-5.6` など、GA の組み込みコンピュータツールをサポートするモデルへの明示的なリクエストでは、SDK はペイロード `{"type": "computer"}` を送信します。以前の `computer-use-preview` モデルへのリクエストでは、SDK は引き続きプレビューペイロード `{"type": "computer_use_preview", "environment": ..., "display_width": ..., "display_height": ...}` を送信します。これは、プラットフォームの [`computer-use-preview` からの移行](https://developers.openai.com/api/docs/guides/tools-computer-use-integration#migration-from-computer-use-preview)に対応しています。
+`gpt-6.2-sol` など、GA の組み込みコンピュータツールをサポートするモデルへの明示的なリクエストでは、SDK はペイロード `{"type": "computer"}` を送信します。以前の `computer-use-preview` モデルへのリクエストでは、SDK は引き続きプレビューペイロード `{"type": "computer_use_preview", "environment": ..., "display_width": ..., "display_height": ...}` を送信します。これは、プラットフォームの [`computer-use-preview` からの移行](https://developers.openai.com/api/docs/guides/tools-computer-use-integration#migration-from-computer-use-preview)に対応しています。
 
--   モデル: `computer-use-preview` -> `gpt-5.6-sol`
+-   モデル: `computer-use-preview` -> `gpt-6.2-sol`
 -   ツールセレクター: `computer_use_preview` -> `computer`
 -   コンピュータ呼び出しの形式: `computer_call` ごとに 1 つの `action` -> `computer_call` 上のバッチ化された `actions[]`
 -   切り詰め: プレビューパスでは `ModelSettings(truncation="auto")` が必須 -> GA パスでは不要
 
-SDK は、実際の Responses リクエストにおける有効なモデルから、そのワイヤー形式を選択します。プロンプトテンプレートを使用し、プロンプト側でモデルを指定するためリクエストから `model` が省略される場合、SDK は、`model="gpt-5.6"` などの対応する GA モデルを明示するか、`ModelSettings(tool_choice="computer")` または `ModelSettings(tool_choice="computer_use")` で GA セレクターを強制しない限り、プレビュー互換のコンピュータペイロードを維持します。
+SDK は、実際の Responses リクエストにおける有効なモデルから、そのワイヤー形式を選択します。プロンプトテンプレートを使用し、プロンプト側でモデルを指定するためリクエストから `model` が省略される場合、SDK は、`model="gpt-6.2-sol"` などの対応する GA モデルを明示するか、`ModelSettings(tool_choice="computer")` または `ModelSettings(tool_choice="computer_use")` で GA セレクターを強制しない限り、プレビュー互換のコンピュータペイロードを維持します。
 
 [`ComputerTool`][agents.tool.ComputerTool] が存在する場合、`tool_choice="computer"`、`"computer_use"`、`"computer_use_preview"` はすべて受け入れられ、有効なリクエストモデルに対応する組み込みセレクターへ正規化されます。`ComputerTool` がない場合、これらの文字列は引き続き通常の関数名として動作します。
 
@@ -332,7 +332,7 @@ agent = Agent(
         ComputerTool(computer=NoopComputer()),
     ],
     # Optional: omit this argument to use the configured or built-in default model.
-    model="gpt-5.6",
+    model="gpt-6.2-sol",
 )
 ```
 
@@ -503,6 +503,38 @@ for tool in agent.tools:
     "type": "object"
     }
     ```
+
+### 非同期関数ツールにデコレーターを適用する {#decorating-an-async-function-tool}
+
+モデルがツールの実行結果として `<coroutine object ...>` のようなテキストを受け取る場合は、デコレーターを確認してください。`functools.wraps` は、SDK が入力スキーマに使用するシグネチャを保持します。通常の同期ラッパーがコルーチンを返した場合、SDK はそのコルーチンを await しません。ツール本体が実行されないまま、モデルがコルーチンの文字列表現を受け取ることがあります。
+
+`@tool`（または `@function_tool`）を一番外側に配置してください。ラッパーを `async def` で定義し、ツール関数を await してください。このデコレーターは、呼び出し元が空白以外の文字を含む都市名を指定したことを確認します。
+
+```python
+import functools
+
+from agents.decorators import tool
+
+
+def require_city(func):
+    @functools.wraps(func)
+    async def wrapper(city: str):
+        if not city.strip():
+            raise ValueError("A city is required.")
+        return await func(city)
+
+    return wrapper
+
+
+@tool
+@require_city
+async def weather_for_city(city: str) -> str:
+    return f"sunny in {city}"
+```
+
+`city="Tokyo"` の場合、モデルは `sunny in Tokyo` を受け取ります。ラッパーがトランザクションを開始する場合は、そのトランザクション内で関数を await し、ツールの実行中もトランザクションが開いたままになるようにしてください。
+
+非同期ラッパーはイベントループ上で実行されます。ブロッキング処理をワーカースレッドで安全に実行できる場合は、`asyncio.to_thread` を使用してイベントループの外で実行してください。
 
 ### 関数ツールからの画像またはファイルの返却 {#returning-images-or-files-from-function-tools}
 

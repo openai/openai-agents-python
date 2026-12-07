@@ -479,6 +479,53 @@ Runner 会将已准备输入列表的副本传给该钩子，因此你可以裁�
 
 ## 错误与恢复 {#errors-and-recovery}
 
+### 重复运行时的事件循环错误 {#event-loop-errors-in-repeated-runs}
+
+如果运行失败并报出 `Event loop is closed` 或 `bound to a different event loop`，HTTP 客户端可能复用了另一个事件循环中的连接。服务器可能已经处理了该请求。重试前请先检查请求的处理结果。
+
+如果条件允许，只调用一次 `asyncio.run()`，然后在同一个事件循环中，对每个提示词调用 `await Runner.run(...)`。
+
+如果各个 worker 需要独立的事件循环，请在每个事件循环中创建并关闭一个 OpenAI 客户端。此示例使用 HTTP，并从环境变量读取 `OPENAI_API_KEY`。
+
+```python
+import asyncio
+
+from openai import AsyncOpenAI
+
+from agents import Agent, RunConfig, Runner
+from agents.models.openai_provider import OpenAIProvider
+
+
+async def run_batch(prompts):
+    async with AsyncOpenAI() as client:
+        config = RunConfig(
+            model_provider=OpenAIProvider(
+                openai_client=client, use_responses_websocket=False
+            )
+        )
+        agent = Agent(name="Assistant")
+        outputs = []
+        for prompt in prompts:
+            result = await Runner.run(agent, prompt, run_config=config)
+            outputs.append(result.final_output)
+        return outputs
+
+
+if __name__ == "__main__":
+    print(asyncio.run(run_batch(["Hello", "Goodbye"])))
+```
+
+在同步 worker 中调用此辅助函数。
+
+```python
+def run_worker(prompt):
+    return asyncio.run(run_batch([prompt]))
+```
+
+在异步 worker 中，使用 `await run_batch(prompts)`。对于流式传输，请在客户端关闭前读取完流。
+
+`RunConfig.model_provider` 用于解析模型名称。如果传入 `OpenAIResponsesModel` 实例，请在 `async with` 代码块内创建该实例，并将同一个客户端传给它。提供商无法替换现有模型实例使用的客户端。
+
 ### 错误处理程序 {#error-handlers}
 
 所有 `Runner` 入口点都接受 `error_handlers`，它是一个以错误类型为键的字典。支持的键包括 `"max_turns"`、`"model_refusal"` 和 `"invalid_final_output"`。如果希望返回可控的最终输出，而不是以相应错误结束运行，请使用这些键。

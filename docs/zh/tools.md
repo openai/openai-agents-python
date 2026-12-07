@@ -108,7 +108,7 @@ crm_tools = tool_namespace(
 
 agent = Agent(
     name="Operations assistant",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     instructions="Load the crm namespace before using CRM tools.",
     tools=[*crm_tools, ToolSearchTool()],
 )
@@ -203,7 +203,7 @@ csv_skill: ShellToolSkillReference = {
 
 agent = Agent(
     name="Container shell agent",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     instructions="Use the mounted skill when helpful.",
     tools=[
         ShellTool(
@@ -269,16 +269,16 @@ Shell 操作超时使用正整数毫秒值表示有限超时。在调用本地 `
 
 `ComputerTool` 仍是本地执行框架：你提供 [`Computer`][agents.computer.Computer] 或 [`AsyncComputer`][agents.computer.AsyncComputer] 实现，SDK 则将该执行框架映射到 OpenAI Responses API 的计算机操作接口。
 
-当 [`Agent`][agents.agent.Agent] 未设置 `model` 时，会应用常规的 SDK 模型选择优先级。SDK 当前的内置默认模型 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) 支持计算机操作。如果 `OPENAI_DEFAULT_MODEL` 或 `RunConfig.model` 覆盖了该默认值，请选择支持计算机操作的模型。如果希望为计算机操作工作负载选择不同的能力和成本配置，请在智能体上设置 `model`。下面的示例使用 [`gpt-5.6`](https://developers.openai.com/api/docs/models/gpt-5.6) 别名，OpenAI 会将其路由到 GPT-5.6 Sol；你也可以选择其他支持计算机操作的模型，例如 [GPT-5.6 Terra](https://developers.openai.com/api/docs/models/gpt-5.6-terra) 或 [GPT-5.6 Luna](https://developers.openai.com/api/docs/models/gpt-5.6-luna)。
+当 [`Agent`][agents.agent.Agent] 未设置 `model` 时，会应用常规的 SDK 模型选择优先级。SDK 当前的内置默认模型 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) 支持计算机操作。如果 `OPENAI_DEFAULT_MODEL` 或 `RunConfig.model` 覆盖了该默认值，请选择支持计算机操作的模型。如果希望为计算机操作工作负载选择不同的能力和成本配置，请在智能体上设置 `model`。下面的示例使用 [`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol)。你也可以选择其他支持计算机操作的模型，例如 [GPT-5.6 Terra](https://developers.openai.com/api/docs/models/gpt-5.6-terra) 或 [GPT-5.6 Luna](https://developers.openai.com/api/docs/models/gpt-5.6-luna)。
 
-对于向支持正式发布版内置计算机工具的模型（例如 `gpt-5.6`）发出的显式请求，SDK 会发送载荷 `{"type": "computer"}`。对于向旧版 `computer-use-preview` 模型发出的请求，SDK 会继续发送预览版载荷 `{"type": "computer_use_preview", "environment": ..., "display_width": ..., "display_height": ...}`。这与平台的[从 `computer-use-preview` 迁移](https://developers.openai.com/api/docs/guides/tools-computer-use-integration#migration-from-computer-use-preview)保持一致：
+对于向支持正式发布版内置计算机工具的模型（例如 `gpt-6.2-sol`）发出的显式请求，SDK 会发送载荷 `{"type": "computer"}`。对于向旧版 `computer-use-preview` 模型发出的请求，SDK 会继续发送预览版载荷 `{"type": "computer_use_preview", "environment": ..., "display_width": ..., "display_height": ...}`。这与平台的[从 `computer-use-preview` 迁移](https://developers.openai.com/api/docs/guides/tools-computer-use-integration#migration-from-computer-use-preview)保持一致：
 
--   模型：`computer-use-preview` -> `gpt-5.6-sol`
+-   模型：`computer-use-preview` -> `gpt-6.2-sol`
 -   工具选择器：`computer_use_preview` -> `computer`
 -   计算机调用结构：每个 `computer_call` 对应一个 `action` -> `computer_call` 上的批量 `actions[]`
 -   截断：预览版路径要求 `ModelSettings(truncation="auto")` -> 正式发布版路径不要求
 
-SDK 根据实际 Responses 请求中的有效模型选择传输结构。如果你使用提示词模板，并且因为提示词拥有模型配置而使请求省略 `model`，SDK 会保留与预览版兼容的计算机载荷，除非你显式指定受支持的正式发布版模型（例如 `model="gpt-5.6"`），或使用 `ModelSettings(tool_choice="computer")` 或 `ModelSettings(tool_choice="computer_use")` 强制选择正式发布版。
+SDK 根据实际 Responses 请求中的有效模型选择传输结构。如果你使用提示词模板，并且因为提示词拥有模型配置而使请求省略 `model`，SDK 会保留与预览版兼容的计算机载荷，除非你显式指定受支持的正式发布版模型（例如 `model="gpt-6.2-sol"`），或使用 `ModelSettings(tool_choice="computer")` 或 `ModelSettings(tool_choice="computer_use")` 强制选择正式发布版。
 
 当存在 [`ComputerTool`][agents.tool.ComputerTool] 时，`tool_choice="computer"`、`"computer_use"` 和 `"computer_use_preview"` 都会被接受，并规范化为与有效请求模型匹配的内置选择器。如果没有 `ComputerTool`，这些字符串仍会被视为普通函数名称。
 
@@ -332,7 +332,7 @@ agent = Agent(
         ComputerTool(computer=NoopComputer()),
     ],
     # Optional: omit this argument to use the configured or built-in default model.
-    model="gpt-5.6",
+    model="gpt-6.2-sol",
 )
 ```
 
@@ -503,6 +503,38 @@ for tool in agent.tools:
     "type": "object"
     }
     ```
+
+### 为异步函数工具添加装饰器 {#decorating-an-async-function-tool}
+
+如果模型收到的工具结果是 `<coroutine object ...>` 这样的文本，请检查装饰器。`functools.wraps` 会保留 SDK 生成输入架构时使用的函数签名。当普通的同步包装函数返回协程时，SDK 不会用 await 等待这个协程。即使工具函数体没有运行，模型也可能收到该协程的字符串表示。
+
+将 `@tool`（或 `@function_tool`）放在最外层。使用 `async def` 定义包装函数，并在其中用 await 调用工具函数。下面的装饰器会检查调用方提供的城市名称是否包含非空白字符。
+
+```python
+import functools
+
+from agents.decorators import tool
+
+
+def require_city(func):
+    @functools.wraps(func)
+    async def wrapper(city: str):
+        if not city.strip():
+            raise ValueError("A city is required.")
+        return await func(city)
+
+    return wrapper
+
+
+@tool
+@require_city
+async def weather_for_city(city: str) -> str:
+    return f"sunny in {city}"
+```
+
+对于 `city="Tokyo"`，模型会收到 `sunny in Tokyo`。如果包装函数会开启事务，请在事务内用 await 等待函数执行完成，使事务在工具运行期间保持打开状态。
+
+异步包装函数在事件循环中运行。如果阻塞操作可以安全地在工作线程中执行，请使用 `asyncio.to_thread` 将这些操作转移到工作线程中。
 
 ### 从函数工具返回图像或文件 {#returning-images-or-files-from-function-tools}
 
