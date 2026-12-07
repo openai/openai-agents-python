@@ -1524,6 +1524,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.session.Session.compact" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        compact
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.session.Session.run" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1945,6 +1956,17 @@
     <span class="md-ellipsis">
       
         snapshot
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.session.Session.compact" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        compact
       
     </span>
   </a>
@@ -2426,6 +2448,44 @@
     <div class="doc doc-contents ">
 
         <p>Copy the latest committed snapshot, including a settled policy refusal.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.session.Session.compact" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">compact</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">compact</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Compact an open, idle session and save its replacement history.</p>
+<p>For a post-turn decision, inspect the result first. For example, an
+application can compact after a turn that used many tokens.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="s2">&quot;Summarize the reports.&quot;</span><span class="p">)</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">usage</span><span class="o">.</span><span class="n">turn</span> <span class="ow">and</span> <span class="n">result</span><span class="o">.</span><span class="n">usage</span><span class="o">.</span><span class="n">turn</span><span class="o">.</span><span class="n">total_tokens</span> <span class="o">&gt;</span> <span class="mi">32_000</span><span class="p">:</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">compact</span><span class="p">()</span>
+</span></code></pre></div>
+<p>Failure keeps the previous snapshot. Reopen the session to continue.
+Cancellation waits for cleanup. A save already in progress can complete.
+The input filter still runs. Turn hooks and output guardrails do not run.</p>
 
 
     </div>
