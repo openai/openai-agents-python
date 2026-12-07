@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from functools import wraps
 from typing import Any, ParamSpec
 
@@ -37,6 +37,7 @@ class TurnStream(AsyncGenerator[RunEvent, None]):
 
     def __init__(self, events: AsyncGenerator[RunEvent, None]) -> None:
         self._events = events
+        self._close_events: Callable[[], Awaitable[None]] = events.aclose
         self._result: RunResult | None = None
         self._background: asyncio.Task[RunResult] | None = None
         self._readers = 0
@@ -76,7 +77,7 @@ class TurnStream(AsyncGenerator[RunEvent, None]):
         if self._background is not None:
             self._background.cancel()
             await asyncio.gather(self._background, return_exceptions=True)
-        await self._events.aclose()
+        await self._close_events()
 
     async def detach(self) -> None:
         """Release the reader immediately and finish this turn in the background.
@@ -115,7 +116,7 @@ class TurnStream(AsyncGenerator[RunEvent, None]):
             async for event in self._events:
                 self._observe(event)
         finally:
-            await self._events.aclose()
+            await self._close_events()
         if self._result is None:
             raise EngineError("Stream ended before the result")
         return self._result
