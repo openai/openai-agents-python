@@ -67,6 +67,8 @@ The workflow forwards the same context object to every agent run that it starts,
 
 ### Configure OpenAI speech models
 
+OpenAI will shut down `gpt-4o-mini-tts`, the default text-to-speech model for `VoicePipeline`, on **January 6, 2027**. The [recommended replacement](https://developers.openai.com/api/docs/guides/text-to-speech), `gpt-realtime-2.1-mini`, requires the Realtime API. If you pass a model name as `tts_model`, the default OpenAI provider still uses the Speech API. To keep your workflow, implement [`TTSModel`][agents.voice.model.TTSModel] and pass an instance as `tts_model`.
+
 Pass [`STTModelSettings`][agents.voice.model.STTModelSettings] and [`TTSModelSettings`][agents.voice.model.TTSModelSettings] through `VoicePipelineConfig` to configure the default OpenAI speech models:
 
 ```python
