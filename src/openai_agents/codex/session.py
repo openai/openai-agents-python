@@ -656,6 +656,18 @@ class Session:
                     await turn.advance.wait()
         raise EngineError("Stream ended before the result")
 
+    async def stop_after_step(self) -> None:
+        """Request a stop before the next model request, letting current tools finish.
+
+        Returns immediately; await the run or stream result for the saved checkpoint.
+        A stopped result has ``stopped=True`` and no final output. If the turn finishes
+        an answer first, normal output validation applies and ``stopped`` is false.
+        Idle calls do nothing. Use ``interrupt()`` to cancel active tools immediately.
+        """
+        if self._turn is not None:
+            self._turn.control.stop_after_step()
+            self._turn.advance.set()
+
     async def interrupt(self) -> None:
         """Stop the active turn and wait until its snapshot is ready. Idle calls do nothing."""
         if self._turn is not None:

@@ -62,6 +62,9 @@ class RunResult:
     state: ConversationState = field(repr=False)
     """Snapshot through the end of this turn, ready to pass to another run."""
 
+    stopped: bool = False
+    """True when a graceful stop saved tools before the next model request."""
+
     type: Literal["result"] = field(default="result", init=False)
 
     @property
