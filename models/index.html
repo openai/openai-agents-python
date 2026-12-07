@@ -1412,6 +1412,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#missing-tool-results-on-later-turns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Missing tool results on later turns
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#structured-outputs-support" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5858,6 +5869,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#missing-tool-results-on-later-turns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Missing tool results on later turns
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#structured-outputs-support" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6750,6 +6772,9 @@ retention control. Do not combine a direct <code>ModelSettings</code> field with
 </span><span id="__span-20-6"><a id="__codelineno-20-6" name="__codelineno-20-6" href="#__codelineno-20-6"></a><span class="p">)</span>
 </span></code></pre></div>
 <p>For <a class="autorefs autorefs-internal" title="MultiProvider" href="../ref/models/multi_provider/#agents.models.multi_provider.MultiProvider"><code>MultiProvider</code></a>, use <code>openai_buffer_streamed_tool_calls=True</code>.</p>
+<h3 id="missing-tool-results-on-later-turns">Missing tool results on later turns</h3>
+<p>If a Chat Completions request omits a saved tool result, use <code>await session.get_items()</code> to compare the <code>call_id</code> values on the <code>function_call</code> items. When different calls share an ID across turns, the runner can omit earlier results and send the latest call under the wrong user message.</p>
+<p>The provider or gateway should assign a unique ID to each new call in the conversation and keep the original ID when replaying the same call. Updating the provider or gateway leaves existing session history unchanged.</p>
 <h3 id="structured-outputs-support">Structured outputs support</h3>
 <p>Some model providers don't have support for <a href="https://platform.openai.com/docs/guides/structured-outputs">structured outputs</a>. This sometimes results in an error that looks something like this:</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-21-1"><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>BadRequestError: Error code: 400 - {&#39;error&#39;: {&#39;message&#39;: &quot;&#39;response_format.type&#39; : value is not one of the allowed values [&#39;text&#39;,&#39;json_object&#39;]&quot;, &#39;type&#39;: &#39;invalid_request_error&#39;}}
