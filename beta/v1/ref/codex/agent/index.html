@@ -966,6 +966,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.auto_compact_token_limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        auto_compact_token_limit
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.agent.Agent.hooks" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2322,6 +2333,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.auto_compact_token_limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        auto_compact_token_limit
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.agent.Agent.hooks" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3297,6 +3319,40 @@ tools the model can request.</p>
     <div class="doc doc-contents ">
 
         <p>Overrides for the model's reasoning settings.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.agent.Agent.auto_compact_token_limit" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">auto_compact_token_limit</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">auto_compact_token_limit</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Compact history earlier when the active context reaches this many tokens.</p>
+<p>Set a positive integer or leave it at <code>None</code> to use the model's limit.
+A larger value cannot raise the model's limit. The count measures the
+current context, so it can decrease after compaction. Experimental
+model steps do not support this override.</p>
 
     </div>
 
