@@ -20,6 +20,7 @@ from agents import (
 )
 from agents.decorators import tool, tool_input_guardrail
 from agents.testing import ScriptedModel, assistant_message, function_call
+from agents.tool_context import ToolContext
 
 
 @pytest.mark.asyncio
@@ -582,6 +583,39 @@ async def test_nested_input_rejection_cancels_pending_outer_guardrail():
     assert outer_finished.is_set()
 
 
+async def _run_parent(parent: Agent, streaming: bool):
+    if streaming:
+        result = Runner.run_streamed(parent, "go")
+        async for _ in result.stream_events():
+            pass
+        return result.final_output
+    return (await Runner.run(parent, "go")).final_output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_parallel_input_guardrail_can_invoke_its_own_agent_tool(streaming: bool):
+    validator = Agent(
+        name="validator", model=ScriptedModel([[assistant_message("reject")]])
+    ).as_tool("validate", "Check the input", failure_error_function=None)
+
+    @input_guardrail
+    async def check(context, agent, input):
+        args = '{"input":"go"}'
+        ctx = ToolContext(context=None, tool_name="validate", tool_call_id="v", tool_arguments=args)
+        verdict = await validator.on_invoke_tool(ctx, args)
+        return GuardrailFunctionOutput(output_info=verdict, tripwire_triggered=verdict == "reject")
+
+    parent = Agent(
+        name="parent",
+        model=ScriptedModel([[assistant_message("done")]]),
+        input_guardrails=[check],
+    )
+    with pytest.raises(InputGuardrailTripwireTriggered) as exc:
+        await asyncio.wait_for(_run_parent(parent, streaming), 2)
+    assert exc.value.guardrail_result.output.output_info == "reject"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("stream_child", [False, True])
@@ -596,11 +630,10 @@ async def test_agent_tool_waits_for_parent_input_verdict(
     @input_guardrail
     async def parent_check(context, agent, input):
         await child_checked.wait()
-        # Give an unguarded child a chance to execute while the parent check is pending.
-        try:
+        # The child can validate its input, but its model and tools must still be waiting.
+        with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(tool_started.wait(), timeout=0.05)
-        except asyncio.TimeoutError:
-            pass
+        assert not child_model.calls
         verdicts.append("reject" if reject else "accept")
         return GuardrailFunctionOutput(output_info=None, tripwire_triggered=reject)
 
@@ -615,13 +648,14 @@ async def test_agent_tool_waits_for_parent_input_verdict(
         verdicts.append("tool")
         return "ok"
 
+    child_model = ScriptedModel(
+        [[function_call("record", {}, call_id="record")], [assistant_message("done")]]
+    )
     child = Agent(
         name="child",
         input_guardrails=[child_check],
         tools=[record],
-        model=ScriptedModel(
-            [[function_call("record", {}, call_id="record")], [assistant_message("done")]]
-        ),
+        model=child_model,
     )
     parent = Agent(
         name="parent",
@@ -639,19 +673,11 @@ async def test_agent_tool_waits_for_parent_input_verdict(
         ),
     )
 
-    async def run():
-        if streaming:
-            result = Runner.run_streamed(parent, "go")
-            async for _ in result.stream_events():
-                pass
-            return result.final_output
-        return (await Runner.run(parent, "go")).final_output
-
     if reject:
         with pytest.raises(InputGuardrailTripwireTriggered) as exc:
-            await asyncio.wait_for(run(), 2)
+            await asyncio.wait_for(_run_parent(parent, streaming), 2)
         assert exc.value.guardrail_result.guardrail is parent_check
         assert verdicts == ["reject"]
     else:
-        assert await asyncio.wait_for(run(), 2) == "done"
+        assert await asyncio.wait_for(_run_parent(parent, streaming), 2) == "done"
         assert verdicts == ["accept", "tool"]

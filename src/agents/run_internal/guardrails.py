@@ -126,7 +126,8 @@ async def run_single_input_guardrail(
     input: str | list[TResponseInputItem],
     context: RunContextWrapper[TContext],
 ) -> InputGuardrailResult:
-    with guardrail_span(guardrail.get_name()) as span_guardrail:
+    # A validator called as a tool by this check must not wait for its own verdict.
+    with input_guardrail_tool_gate_scope(), guardrail_span(guardrail.get_name()) as span_guardrail:
         result = await guardrail.run(agent, input, context)
         span_guardrail.span_data.triggered = result.output.tripwire_triggered
         return result
