@@ -235,7 +235,6 @@ async def main() -> None:
             "timeout": 10,
         },
         cache_tools_list=True,
-        max_retry_attempts=3,
     ) as server:
         agent = Agent(
             name="Assistant",
@@ -253,13 +252,20 @@ asyncio.run(main())
 
 构造函数还接受以下选项：
 
-- `client_session_timeout_seconds` 控制 MCP ClientSession 的读取超时。可由 `datetime.timedelta` 表示且至少为一微秒的有限正值会设置有限超时；`None` 和 `0` 会禁用超时。构造服务器时会拒绝其他值。
+- `client_session_timeout_seconds` 控制 MCP ClientSession 的读取超时，默认值为 `5` 秒，适用于 `MCPServerStdio`、`MCPServerSse` 和 `MCPServerStreamableHttp`。可由 `datetime.timedelta` 表示且至少为一微秒的有限正值会设置有限超时。`None` 和 `0` 会禁用超时。构造服务器时会拒绝其他值。
 - `use_structured_content` 控制是否优先使用 `tool_result.structured_content` 而非文本输出。
-- `max_retry_attempts` 和 `retry_backoff_seconds_base` 为 `list_tools()` 和 `call_tool()` 添加自动重试。
+- `max_retry_attempts` 限制 SDK 在此服务器上重试 `list_tools()` 和 `call_tool()` 的次数。默认值（`0`）禁用这些重试。`-1` 表示不限制重试次数。
+
+    如果工具已发起退款，但响应丢失，重试可能导致再次退款。只有当你在该服务器上调用的每个工具都可以安全地重复执行时，才应启用重试。例如，如果支付服务对每个幂等键只执行一次退款，退款工具就可以在每次尝试中复用相同的幂等键。否则，请保持重试关闭。再次尝试前，请先确认服务已处理完第一次请求，且未实际执行该操作。
+
+- `retry_backoff_seconds_base` 设置指数退避的基础延迟，单位为秒。
+- `retry_backoff_seconds_max` 限制重试之间的延迟，单位为秒。`None`（默认值）表示不设置指数退避的延迟上限。
+- `max_list_pages` 限制 `list_tools()` 或 `list_prompts()` 自动分页时，每次调用成功获取的页数。`None`（默认值）表示不限制页数。设置正整数上限后，如果在允许的最后一页完成分页，调用仍会成功。如果还需继续分页，则抛出 `UserError`，且不返回或缓存部分列表。
 - `tool_filter` 允许你仅公开工具的一个子集（请参阅[工具筛选](#tool-filtering)）。
 - `require_approval` 为本地 MCP 工具启用人在回路审批策略。
 - `failure_error_function` 用于自定义模型可见的 MCP 工具失败消息；将其设置为 `None` 可改为抛出错误。
 - `tool_meta_resolver` 会在 `call_tool()` 之前注入每次调用的 MCP `_meta` 载荷。
+- `custom_data_extractor` 接收 `MCPToolCustomDataContext`，并为发出的 MCP 工具输出项返回仅供 SDK 使用的自定义数据。
 
 ### 本地 MCP 服务器的审批策略 {#approval-policies-for-local-mcp-servers}
 
@@ -273,13 +279,18 @@ asyncio.run(main())
 - 分组对象：`{"always": {"tool_names": [...]}, "never": {"tool_names": [...]}}`。
 - 签名为 `(run_context, agent, tool) -> bool | Awaitable[bool]` 的同步或异步可调用对象。返回 `True` 表示要求审批，返回 `False` 表示无需审批即可允许调用。
 
+按工具指定的映射和分组对象都按 MCP 工具名称进行精确匹配。未列出的工具无需审批即可运行，包括服务器之后新增的工具。`"*"` 仅匹配名为 `*` 的工具。
+
+设置 `require_approval="always"` 可要求所有工具都经过审批。如果需要设置例外，请使用可调用对象。以下示例要求除 `list_files` 以外的每个工具都经过审批。
+
 ```python
-async with MCPServerStreamableHttp(
+from agents.mcp import MCPServerStreamableHttp
+
+server = MCPServerStreamableHttp(
     name="Filesystem MCP",
     params={"url": "http://localhost:8000/mcp"},
-    require_approval={"always": {"tool_names": ["delete_file"]}},
-) as server:
-    ...
+    require_approval=lambda run_context, agent, tool: tool.name not in {"list_files"},
+)
 ```
 
 该可调用对象会接收当前 `RunContextWrapper`、智能体和原始 MCP SDK `Tool`，其中包括 `tool.annotations`。可调用对象可以使用应用程序上下文或工具元数据来决定是否需要审批。服务器提供的注解仅作为参考提示；只有当应用程序信任服务器的分类时，才应使用这些注解绕过审批。
@@ -314,6 +325,14 @@ server = MCPServerStreamableHttp(
 ```
 
 如果运行上下文是 Pydantic 模型、数据类或自定义类，请改用属性访问来读取租户 ID。
+
+### 任务转移前后的凭据 {#credentials-across-handoffs}
+
+如果两个智能体共用同一个 `MCPServerStreamableHttp` 实例，且该实例的 `Authorization` 标头在 `params["headers"]` 中设为固定值，那么 MCP 服务器在任务转移前后收到的凭据都相同。
+
+如果服务器需要区分这两个智能体，请为每个智能体分别创建一个 `MCPServerStreamableHttp` 实例。两个实例可以使用相同的 URL。为每个实例设置凭据，让服务器能够验证该凭据是否属于对应的智能体。将各实例传入对应智能体的 `mcp_servers` 列表。
+
+每次工具调用时，MCP 服务器都必须验证凭据，并检查调用方是否有权使用该工具访问所请求的资源。客户端可以通过 `tool_meta_resolver` 在 `_meta` 中填入任意智能体名称。请将这个未经签名的标签用于日志记录，绝不要据此授予访问权限。
 
 ### MCP 工具输出：文本、图像及其他内容 {#mcp-tool-outputs-text-images-and-other-content}
 
@@ -369,6 +388,7 @@ async with MCPServerStdio(
         "command": "npx",
         "args": ["-y", "@modelcontextprotocol/server-filesystem", str(samples_dir)],
     },
+    client_session_timeout_seconds=30,
 ) as server:
     agent = Agent(
         name="Assistant",
@@ -378,6 +398,12 @@ async with MCPServerStdio(
     result = await Runner.run(agent, "List the files available to you.")
     print(result.final_output)
 ```
+
+!!! tip "包运行工具的冷启动"
+
+    `npx -y` 和 `uvx` 等包运行工具可能会在 MCP 服务器启动前下载包。请在连接前安装所需的包，避免在建立连接时花时间下载。
+
+    此示例增大了 `client_session_timeout_seconds`，为初始化和后续会话请求留出更多时间。使用 MCP Python SDK v1 时，该设置也可以为初始化期间的包下载留出时间。使用 MCP Python SDK v2 时，初始 `server/discover` 请求有单独的超时，该设置不会改变此超时。若 v2 的冷启动较慢，请预先安装所需的包。仅延长会话超时无法控制连接建立过程中的所有阶段。
 
 ## 5. MCP 服务器管理器 {#5-mcp-server-manager}
 
@@ -538,6 +564,8 @@ agent = Agent(
 ## 缓存 {#caching}
 
 每次智能体运行都会在每个 MCP 服务器上调用 `list_tools()`。远程服务器可能引入明显延迟，因此所有 MCP 服务器类都公开 `cache_tools_list` 选项。仅当你确信工具定义不会频繁变化时，才应将其设置为 `True`。若稍后需要强制获取最新列表，请在服务器实例上调用 `invalidate_tools_cache()`。
+
+设置 `cache_tools_list=False` 时，`call_tool()` 仍可能使用上一次获取的工具列表来检查必需参数。如果重新连接同一个服务器实例，请先运行 `await server.list_tools()`，再直接调用 `server.call_tool()`。如果使用动态工具筛选器，请将 `run_context` 和 `agent` 传给 `list_tools()`。
 
 启用缓存后，每个 `list_tools()` 结果都会包含缓存工具定义的独立副本，其中包括嵌套输入模式。动态工具筛选器回调也会检查独立副本。因此，修改返回的工具或筛选器收到的工具不会更改服务器的缓存模式，也不会影响后续 `list_tools()` 结果。
 

@@ -80,16 +80,16 @@ async def is_support_request(client: AsyncOpenAI, text: str) -> bool:
 
 OpenAI만 사용하는 대부분의 앱에는 기본 OpenAI 공급자와 함께 문자열 모델 이름을 사용하고 Responses 모델 경로를 유지하는 방식을 권장합니다.
 
-[`Agent`][agents.agent.Agent]에서 모델을 지정하지 않으면 Agents SDK는 비용에 민감한 대규모 에이전트 워크플로를 위해 기본적으로 `reasoning.effort="none"` 및 `verbosity="low"`과 함께 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)을 사용합니다. 최첨단 기능이 필요한 애플리케이션은 `model="gpt-5.6-sol"`을 명시적으로 설정하고 워크로드에 적합한 `model_settings`를 선택할 수 있습니다.
+[`Agent`][agents.agent.Agent]에서 모델을 지정하지 않으면 Agents SDK는 비용에 민감한 대규모 에이전트 워크플로를 위해 기본적으로 `reasoning.effort="none"` 및 `verbosity="low"`과 함께 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)을 사용합니다. 최첨단 기능이 필요한 애플리케이션은 `model="gpt-6.2-sol"`을 명시적으로 설정하고 워크로드에 적합한 `model_settings`를 선택할 수 있습니다.
 
-`gpt-5.6-sol` 같은 다른 모델로 전환하려면 두 가지 방법으로 에이전트를 구성할 수 있습니다.
+`gpt-6.2-sol` 같은 다른 모델로 전환하려면 두 가지 방법으로 에이전트를 구성할 수 있습니다.
 
 ### 기본 모델 {#default-model}
 
 먼저, 사용자 지정 모델을 설정하지 않은 모든 에이전트에 특정 모델을 일관되게 사용하려면 에이전트를 실행하기 전에 `OPENAI_DEFAULT_MODEL` 환경 변수를 설정합니다.
 
 ```bash
-export OPENAI_DEFAULT_MODEL=gpt-5.6-sol
+export OPENAI_DEFAULT_MODEL=gpt-6.2-sol
 python3 my_awesome_agent.py
 ```
 
@@ -106,7 +106,7 @@ agent = Agent(
 result = await Runner.run(
     agent,
     "Hello",
-    run_config=RunConfig(model="gpt-5.6-sol"),
+    run_config=RunConfig(model="gpt-6.2-sol"),
 )
 ```
 
@@ -155,9 +155,9 @@ agent = Agent(
 
 #### ComputerTool 모델 선택 {#computertool-model-selection}
 
-에이전트에 [`ComputerTool`][agents.tool.ComputerTool]이 포함된 경우 실제 Responses 요청의 최종 모델에 따라 SDK가 전송할 컴퓨터 도구 페이로드가 결정됩니다. 에이전트에서 `model`를 설정하지 않으면 일반적인 SDK 모델 선택 우선순위가 적용됩니다. 현재 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)인 SDK 기본 제공 모델은 정식 출시된 기본 제공 `computer` 도구를 지원합니다. `OPENAI_DEFAULT_MODEL` 또는 `RunConfig.model`이 이 기본값을 재정의하면 컴퓨터 사용을 지원하는 모델을 선택합니다. 컴퓨터 사용 워크로드에 다른 기능과 비용 프로필을 선택하려면 에이전트에 `model`을 설정합니다. 예를 들어 `model="gpt-5.6"`은 OpenAI가 GPT-5.6 Sol로 라우팅하는 별칭을 사용합니다. 명시적인 `computer-use-preview` 요청은 이전 `computer_use_preview` 페이로드를 유지합니다.
+에이전트에 [`ComputerTool`][agents.tool.ComputerTool]이 포함된 경우 실제 Responses 요청의 최종 모델에 따라 SDK가 전송할 컴퓨터 도구 페이로드가 결정됩니다. 에이전트에서 `model`을 설정하지 않으면 일반적인 SDK 모델 선택 우선순위가 적용됩니다. 현재 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)인 SDK 기본 제공 모델은 정식 출시된 기본 제공 `computer` 도구를 지원합니다. `OPENAI_DEFAULT_MODEL` 또는 `RunConfig.model`이 이 기본값을 재정의하면 컴퓨터 사용을 지원하는 모델을 선택합니다. 컴퓨터 사용 워크로드에 다른 기능과 비용 프로필을 선택하려면 에이전트에 `model`을 설정합니다. 예를 들어 `model="gpt-6.2-sol"`은 GPT-6.2 Sol을 선택합니다. 명시적인 `computer-use-preview` 요청은 이전 `computer_use_preview` 페이로드를 유지합니다.
 
-프롬프트로 관리되는 호출은 주요 예외입니다. 프롬프트 템플릿이 모델을 지정하고 SDK가 요청에서 `model`을 생략하면, 프롬프트가 어떤 모델을 고정하는지 SDK가 추측하지 않도록 미리보기 호환 컴퓨터 페이로드가 기본값으로 사용됩니다. 해당 흐름에서 정식 출시 경로를 유지하려면 `model="gpt-5.6"` 같은 지원되는 정식 출시 모델을 요청에 명시하거나 `ModelSettings(tool_choice="computer")` 또는 `ModelSettings(tool_choice="computer_use")`로 정식 출시 선택기를 강제합니다.
+프롬프트로 관리되는 호출은 주요 예외입니다. 프롬프트 템플릿이 모델을 지정하고 SDK가 요청에서 `model`을 생략하면, 프롬프트가 어떤 모델을 고정하는지 SDK가 추측하지 않도록 미리보기 호환 컴퓨터 페이로드가 기본값으로 사용됩니다. 해당 흐름에서 정식 출시 경로를 유지하려면 `model="gpt-6.2-sol"` 같은 지원되는 정식 출시 모델을 요청에 명시하거나 `ModelSettings(tool_choice="computer")` 또는 `ModelSettings(tool_choice="computer_use")`로 정식 출시 선택기를 강제합니다.
 
 등록된 [`ComputerTool`][agents.tool.ComputerTool]을 사용하면 `tool_choice="computer"`, `"computer_use"`, `"computer_use_preview"`이 최종 요청 모델과 일치하는 기본 제공 선택기로 정규화됩니다. 등록된 `ComputerTool`이 없으면 이러한 문자열은 계속 일반 함수 이름처럼 동작합니다.
 
@@ -165,7 +165,7 @@ agent = Agent(
 
 #### 비 GPT-5 모델 {#non-gpt-5-models}
 
-사용자 지정 `model_settings` 없이 비 GPT-5 모델 이름을 전달하면 SDK는 모든 모델과 호환되는 일반 `ModelSettings`로 되돌아갑니다.
+GPT-6.2 Sol의 경우 SDK는 기본적으로 텍스트를 간결하게 출력하도록 설정하고 추론 노력 수준은 API가 선택하도록 합니다. 추론 노력 수준을 명시적으로 설정하려면 `ModelSettings(reasoning=Reasoning(effort="low"))`를 전달하세요. SDK는 GPT-5 및 그 이후의 추론 모델 계열에 속하지 않는 모델에 일반 `ModelSettings`를 사용합니다.
 
 ### Responses 전용 도구 기능 {#responses-only-tool-features}
 
@@ -190,7 +190,7 @@ from agents import set_default_openai_responses_transport
 set_default_openai_responses_transport("websocket")
 ```
 
-이는 기본 OpenAI 공급자가 모델 이름을 해석하여 생성한 OpenAI Responses 모델에 적용됩니다. 여기에는 `"gpt-5.6-sol"` 같은 문자열 모델 이름도 포함됩니다.
+이는 기본 OpenAI 공급자가 모델 이름을 해석하여 생성한 OpenAI Responses 모델에 적용됩니다. 여기에는 `"gpt-6.2-sol"` 같은 문자열 모델 이름도 포함됩니다.
 
 전송 방식은 SDK가 모델 이름을 모델 인스턴스로 해석할 때 선택됩니다. 구체적인 [`Model`][agents.models.interface.Model] 객체를 전달하면 전송 방식이 이미 고정되어 있습니다. [`OpenAIResponsesWSModel`][agents.models.openai_responses.OpenAIResponsesWSModel]은 WebSocket을 사용하고, [`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel]은 HTTP를 사용하며, [`OpenAIChatCompletionsModel`][agents.models.openai_chatcompletions.OpenAIChatCompletionsModel]은 Chat Completions를 계속 사용합니다. `RunConfig(model_provider=...)`을 전달하면 전역 기본값 대신 해당 공급자가 전송 방식 선택을 제어합니다.
 
@@ -309,7 +309,7 @@ from agents.extensions.experimental.hosted_multi_agent import OpenAIHostedMultiA
 agent = Agent(
     name="Research coordinator",
     instructions="Delegate independent research tasks, then synthesize the findings.",
-    model=OpenAIHostedMultiAgentModel(model="gpt-5.6-sol", config={"max_concurrent_subagents": 3}),
+    model=OpenAIHostedMultiAgentModel(model="gpt-6.2-sol", config={"max_concurrent_subagents": 3}),
 )
 ```
 
@@ -417,7 +417,7 @@ from agents import Agent, Runner, AsyncOpenAI, OpenAIChatCompletionsModel
 spanish_agent = Agent(
     name="Spanish agent",
     instructions="You only speak Spanish.",
-    model="gpt-5-mini",  # (1)!
+    model="gpt-6.2-sol",  # (1)!
 )
 
 english_agent = Agent(
@@ -432,7 +432,7 @@ triage_agent = Agent(
     name="Triage agent",
     instructions="Handoff to the appropriate agent based on the language of the request.",
     handoffs=[spanish_agent, english_agent],
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
 )
 
 
@@ -578,7 +578,7 @@ from agents import Agent, ModelRetrySettings, ModelSettings, retry_policies
 
 agent = Agent(
     name="Assistant",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     model_settings=ModelSettings(
         retry=ModelRetrySettings(
             max_retries=4,
@@ -680,7 +680,11 @@ SDK는 기본적으로 Responses API를 사용하지만 다른 많은 LLM 공급
 
 ### Chat Completions 호환성 옵션 {#chat-completions-compatibility-options}
 
-Chat Completions를 통해 라우팅하면 SDK는 Chat Completions에서 전송할 수 없는 Responses 전용 필드를 자동으로 삭제하여 호환성을 유지합니다. 여기에는 `previous_response_id`, `conversation_id`, Responses API의 `prompt` 필드 또는 텍스트 전용이 아닌 도구 출력 등이 포함됩니다. 개발 중 이러한 불일치를 즉시 실패로 처리하려면 OpenAI 공급자에서 엄격한 기능 검증을 활성화합니다.
+Chat Completions 실행을 시작할 때는 `conversation_id`와 `previous_response_id`를 생략하고 `auto_previous_response_id=False`를 유지하세요. 그렇지 않으면 Runner가 대응하는 호출 없이 도구 결과만 보낼 수 있습니다. 실행을 재개할 때 이러한 기본값을 사용하면 `RunState`에 저장된 설정은 변경되지 않습니다.
+
+[여러 실행 사이에 대화 기록을 유지하려면](../running_agents.md#choose-a-memory-strategy) 세션을 사용하거나 다음 사용자 메시지와 함께 `result.to_input_list()`를 전달하세요. `call_model_input_filter`에서 데이터를 가린다면 Runner가 이전 항목을 입력에 포함할 때마다 해당 항목을 확인하세요.
+
+OpenAI Chat Completions 어댑터는 명시적인 대화 ID, 응답 ID 또는 재사용 가능한 프롬프트를 무시할 때 경고합니다. 텍스트가 없는 도구 결과를 다른 값으로 대체할 때도 경고합니다. 이러한 경우 오류를 발생시키려면 `strict_feature_validation=True`를 설정하세요. `auto_previous_response_id=True`만 설정한 새 실행에는 검증할 응답 ID가 없습니다.
 
 ```python
 from agents import Agent, OpenAIProvider, RunConfig, Runner
@@ -716,6 +720,12 @@ provider = OpenAIProvider(
 ```
 
 [`MultiProvider`][agents.MultiProvider]에는 `openai_buffer_streamed_tool_calls=True`를 사용합니다.
+
+### 이후 턴에서 도구 결과가 누락되는 경우 {#missing-tool-results-on-later-turns}
+
+Chat Completions 요청에서 저장된 도구 결과가 누락되면 `await session.get_items()`로 기록을 읽고 `call_id` 값을 `function_call` 항목 간에 비교하세요. 여러 턴에 걸쳐 서로 다른 호출이 같은 ID를 사용하면 Runner가 이전 결과를 생략하고 가장 최근 호출을 잘못된 사용자 메시지에 연결해 전송할 수 있습니다.
+
+공급자나 게이트웨이는 대화에서 새로 생성되는 각 호출에 고유한 ID를 부여하고, 같은 호출을 다시 전송할 때는 원래 ID를 유지해야 합니다. 공급자나 게이트웨이를 업데이트해도 기존 세션 기록은 변경되지 않습니다.
 
 ### structured outputs 지원 {#structured-outputs-support}
 

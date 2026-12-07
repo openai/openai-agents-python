@@ -80,16 +80,16 @@ async def is_support_request(client: AsyncOpenAI, text: str) -> bool:
 
 对于大多数仅使用OpenAI的应用，推荐使用默认OpenAI提供商中的字符串模型名称，并继续使用 Responses 模型路径。
 
-当 [`Agent`][agents.agent.Agent] 未指定模型时，Agents SDK 默认使用 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)，并采用 `reasoning.effort="none"` 和 `verbosity="low"`，适用于成本敏感、高吞吐量的智能体工作流。需要前沿能力的应用程序可以显式设置 `model="gpt-5.6-sol"`，并选择适合工作负载的 `model_settings`。
+当 [`Agent`][agents.agent.Agent] 未指定模型时，Agents SDK 默认使用 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna)，并采用 `reasoning.effort="none"` 和 `verbosity="low"`，适用于成本敏感、高吞吐量的智能体工作流。需要前沿能力的应用程序可以显式设置 `model="gpt-6.2-sol"`，并选择适合工作负载的 `model_settings`。
 
-如果要切换到 `gpt-5.6-sol` 等其他模型，有两种方式可以配置智能体。
+如果要切换到 `gpt-6.2-sol` 等其他模型，有两种方式可以配置智能体。
 
 ### 默认模型 {#default-model}
 
 首先，如果您希望所有未设置自定义模型的智能体始终使用特定模型，请在运行智能体之前设置 `OPENAI_DEFAULT_MODEL` 环境变量。
 
 ```bash
-export OPENAI_DEFAULT_MODEL=gpt-5.6-sol
+export OPENAI_DEFAULT_MODEL=gpt-6.2-sol
 python3 my_awesome_agent.py
 ```
 
@@ -106,7 +106,7 @@ agent = Agent(
 result = await Runner.run(
     agent,
     "Hello",
-    run_config=RunConfig(model="gpt-5.6-sol"),
+    run_config=RunConfig(model="gpt-6.2-sol"),
 )
 ```
 
@@ -155,9 +155,9 @@ agent = Agent(
 
 #### ComputerTool 模型选择 {#computertool-model-selection}
 
-如果智能体包含 [`ComputerTool`][agents.tool.ComputerTool]，则实际 Responses 请求上的有效模型决定 SDK 发送哪种计算机工具负载。当智能体未设置 `model` 时，将应用正常的 SDK 模型选择优先级。SDK 当前内置的默认模型 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) 支持正式发布的内置 `computer` 工具。如果 `OPENAI_DEFAULT_MODEL` 或 `RunConfig.model` 覆盖了该默认值，请选择支持计算机操作的模型。如果希望为计算机操作工作负载选择不同的能力和成本配置，请在智能体上设置 `model`；例如，`model="gpt-5.6"` 使用由OpenAI路由至 GPT-5.6 Sol 的别名。显式的 `computer-use-preview` 请求仍使用较旧的 `computer_use_preview` 负载。
+如果智能体包含 [`ComputerTool`][agents.tool.ComputerTool]，则实际 Responses 请求上的有效模型决定 SDK 发送哪种计算机工具负载。当智能体未设置 `model` 时，将应用正常的 SDK 模型选择优先级。SDK 当前内置的默认模型 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) 支持正式发布的内置 `computer` 工具。如果 `OPENAI_DEFAULT_MODEL` 或 `RunConfig.model` 覆盖了该默认值，请选择支持计算机操作的模型。如果希望为计算机操作工作负载选择不同的能力和成本配置，请在智能体上设置 `model`。例如，`model="gpt-6.2-sol"` 会选择 GPT-6.2 Sol。显式的 `computer-use-preview` 请求仍使用较旧的 `computer_use_preview` 负载。
 
-由提示词管理的调用是主要例外。如果提示词模板指定了模型，而 SDK 从请求中省略了 `model`，SDK 会默认使用与预览版兼容的计算机负载，以免猜测提示词固定了哪个模型。要在此流程中继续使用正式发布路径，可以在请求中显式指定受支持的正式发布模型（例如 `model="gpt-5.6"`），或者使用 `ModelSettings(tool_choice="computer")` 或 `ModelSettings(tool_choice="computer_use")` 强制选择正式发布版本。
+由提示词管理的调用是主要例外。如果提示词模板指定了模型，而 SDK 从请求中省略了 `model`，SDK 会默认使用与预览版兼容的计算机负载，以免猜测提示词固定了哪个模型。要在此流程中继续使用正式发布路径，可以在请求中显式指定受支持的正式发布模型（例如 `model="gpt-6.2-sol"`），或者使用 `ModelSettings(tool_choice="computer")` 或 `ModelSettings(tool_choice="computer_use")` 强制选择正式发布版本。
 
 注册 [`ComputerTool`][agents.tool.ComputerTool] 后，`tool_choice="computer"`、`"computer_use"` 和 `"computer_use_preview"` 会被规范化为与有效请求模型匹配的内置选择器。如果未注册 `ComputerTool`，这些字符串会继续像普通函数名称一样工作。
 
@@ -165,7 +165,7 @@ agent = Agent(
 
 #### 非 GPT-5 模型 {#non-gpt-5-models}
 
-如果传入非 GPT-5 模型名称且没有自定义 `model_settings`，SDK 会恢复为与任何模型兼容的通用 `ModelSettings`。
+对于 GPT-6.2 Sol，SDK 默认将文本详细程度设为较低，并让 API 选择推理强度。传入 `ModelSettings(reasoning=Reasoning(effort="low"))` 可显式设置推理强度。对于不属于 GPT-5 及更新版本推理模型系列的模型，SDK 使用通用的 `ModelSettings`。
 
 ### 仅限 Responses 的工具功能 {#responses-only-tool-features}
 
@@ -190,7 +190,7 @@ from agents import set_default_openai_responses_transport
 set_default_openai_responses_transport("websocket")
 ```
 
-这会影响默认OpenAI提供商解析模型名称时产生的 OpenAI Responses 模型，包括 `"gpt-5.6-sol"` 等字符串模型名称。
+这会影响默认OpenAI提供商解析模型名称时产生的 OpenAI Responses 模型，包括 `"gpt-6.2-sol"` 等字符串模型名称。
 
 SDK 将模型名称解析为模型实例时会选择传输方式。如果传入具体的 [`Model`][agents.models.interface.Model] 对象，其传输方式已固定：[`OpenAIResponsesWSModel`][agents.models.openai_responses.OpenAIResponsesWSModel] 使用 WebSocket，[`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel] 使用 HTTP，而 [`OpenAIChatCompletionsModel`][agents.models.openai_chatcompletions.OpenAIChatCompletionsModel] 继续使用 Chat Completions。如果传入 `RunConfig(model_provider=...)`，则由该提供商控制传输选择，而不是使用全局默认设置。
 
@@ -309,7 +309,7 @@ from agents.extensions.experimental.hosted_multi_agent import OpenAIHostedMultiA
 agent = Agent(
     name="Research coordinator",
     instructions="Delegate independent research tasks, then synthesize the findings.",
-    model=OpenAIHostedMultiAgentModel(model="gpt-5.6-sol", config={"max_concurrent_subagents": 3}),
+    model=OpenAIHostedMultiAgentModel(model="gpt-6.2-sol", config={"max_concurrent_subagents": 3}),
 )
 ```
 
@@ -417,7 +417,7 @@ from agents import Agent, Runner, AsyncOpenAI, OpenAIChatCompletionsModel
 spanish_agent = Agent(
     name="Spanish agent",
     instructions="You only speak Spanish.",
-    model="gpt-5-mini",  # (1)!
+    model="gpt-6.2-sol",  # (1)!
 )
 
 english_agent = Agent(
@@ -432,7 +432,7 @@ triage_agent = Agent(
     name="Triage agent",
     instructions="Handoff to the appropriate agent based on the language of the request.",
     handoffs=[spanish_agent, english_agent],
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
 )
 
 
@@ -578,7 +578,7 @@ from agents import Agent, ModelRetrySettings, ModelSettings, retry_policies
 
 agent = Agent(
     name="Assistant",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     model_settings=ModelSettings(
         retry=ModelRetrySettings(
             max_retries=4,
@@ -680,7 +680,11 @@ SDK 默认使用 Responses API，但许多其他 LLM 提供商仍不支持它。
 
 ### Chat Completions 兼容性选项 {#chat-completions-compatibility-options}
 
-通过 Chat Completions 路由时，SDK 会静默丢弃 Chat Completions 无法发送的仅限 Responses 字段，以保持兼容性，例如 `previous_response_id`、`conversation_id`、Responses API 的 `prompt` 字段，或并非纯文本的工具输出。如果希望在开发过程中让这些不匹配快速失败，请在OpenAI提供商上启用严格功能验证：
+开始 Chat Completions 运行时，请省略 `conversation_id` 和 `previous_response_id`，并保持 `auto_previous_response_id=False`。否则，Runner 可能会发送工具结果，却没有发送对应的调用。恢复运行时，这些默认值不会改变 `RunState` 中保存的设置。
+
+如需[跨运行保留历史记录](../running_agents.md#choose-a-memory-strategy)，请使用会话，或将 `result.to_input_list()` 与下一条用户消息一并传入。如果在 `call_model_input_filter` 中对数据进行脱敏，请在 Runner 每次包含较早的输入项时都检查这些项。
+
+当 OpenAI Chat Completions 适配器忽略显式设置的对话 ID、响应 ID 或可复用提示词时，会发出警告。如果适配器替换了不含文本的工具结果，也会发出警告。设置 `strict_feature_validation=True` 可在这些情况下抛出错误。如果仅设置 `auto_previous_response_id=True`，新运行中没有可供验证的响应 ID。
 
 ```python
 from agents import Agent, OpenAIProvider, RunConfig, Runner
@@ -716,6 +720,12 @@ provider = OpenAIProvider(
 ```
 
 对于 [`MultiProvider`][agents.MultiProvider]，请使用 `openai_buffer_streamed_tool_calls=True`。
+
+### 后续轮次缺少工具结果 {#missing-tool-results-on-later-turns}
+
+如果 Chat Completions 请求遗漏了已保存的工具结果，请使用 `await session.get_items()` 读取历史记录，再比较各个 `function_call` 项的 `call_id` 值。如果不同轮次中的不同调用共用同一个 ID，Runner 可能会遗漏较早的结果，并在发送最新调用时，将其关联到错误的用户消息。
+
+提供商或网关应为对话中的每个新调用分配唯一的 ID，并在重放同一个调用时保留原始 ID。更新提供商或网关不会改变已有的会话历史记录。
 
 ### structured outputs 支持 {#structured-outputs-support}
 

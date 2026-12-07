@@ -236,7 +236,6 @@ async def main() -> None:
             "timeout": 10,
         },
         cache_tools_list=True,
-        max_retry_attempts=3,
     ) as server:
         agent = Agent(
             name="Assistant",
@@ -254,13 +253,20 @@ asyncio.run(main())
 
 생성자는 다음과 같은 추가 옵션을 받습니다.
 
-- `client_session_timeout_seconds`은 MCP ClientSession 읽기 타임아웃을 제어합니다. `datetime.timedelta`으로 표현 가능하고 1마이크로초 이상인 양의 유한 값은 유한 타임아웃을 설정하며, `None`과 `0`은 이를 비활성화합니다. 그 밖의 값은 서버 생성 시 거부됩니다.
+- `client_session_timeout_seconds`는 MCP ClientSession 읽기 타임아웃을 제어하며, 기본값은 `5`초입니다. 이 기본값은 `MCPServerStdio`, `MCPServerSse`, `MCPServerStreamableHttp`에 적용됩니다. `datetime.timedelta`로 표현 가능하고 1마이크로초 이상인 양의 유한 값은 유한 타임아웃을 설정하며, `None`과 `0`은 이를 비활성화합니다. 그 밖의 값은 서버 생성 시 거부됩니다.
 - `use_structured_content`은 텍스트 출력보다 `tool_result.structured_content`을 우선할지 여부를 전환합니다.
-- `max_retry_attempts`과 `retry_backoff_seconds_base`은 `list_tools()` 및 `call_tool()`에 자동 재시도를 추가합니다.
+- `max_retry_attempts`는 이 서버에서 SDK가 `list_tools()` 및 `call_tool()`을 재시도하는 횟수를 제한합니다. 기본값(`0`)은 이러한 재시도를 비활성화합니다. `-1`은 횟수 제한을 없앱니다.
+
+    도구가 환불을 처리한 뒤 응답이 유실되면 재시도로 환불이 두 번 처리될 수 있습니다. 서버에서 호출하는 모든 도구를 반복 실행해도 안전한 경우에만 재시도를 활성화하세요. 예를 들어 결제 서비스가 같은 멱등성 키에 대해 환불을 한 번만 처리한다면 환불 도구는 시도할 때마다 동일한 키를 재사용할 수 있습니다. 그렇지 않으면 재시도를 비활성화한 상태로 두세요. 다시 시도하기 전에 서비스가 첫 번째 요청의 처리를 끝냈고 해당 변경 사항은 적용하지 않았음을 확인하세요.
+
+- `retry_backoff_seconds_base`는 지수 백오프의 기본 지연 시간을 초 단위로 설정합니다.
+- `retry_backoff_seconds_max`는 재시도 사이의 최대 지연 시간을 초 단위로 설정합니다. 기본값인 `None`은 지수 백오프의 상한을 두지 않습니다.
+- `max_list_pages`는 자동 `list_tools()` 또는 `list_prompts()` 호출 한 번당 성공적으로 가져올 수 있는 페이지 수를 제한합니다. 기본값인 `None`은 페이지 수를 제한하지 않습니다. 양의 정수로 제한하면 마지막 허용 페이지에서 목록을 모두 가져온 경우에는 성공합니다. 이후 페이지를 더 가져와야 한다면 부분 목록을 반환하거나 캐시하지 않고 `UserError`를 발생시킵니다.
 - `tool_filter`을 사용하면 일부 도구만 노출할 수 있습니다([도구 필터링](#tool-filtering) 참고).
 - `require_approval`은 로컬 MCP 도구에서 휴먼인더루프 승인 정책을 활성화합니다.
 - `failure_error_function`은 모델에 표시되는 MCP 도구 실패 메시지를 사용자 지정합니다. 대신 오류를 발생시키려면 `None`으로 설정하세요.
 - `tool_meta_resolver`은 `call_tool()` 전에 호출별 MCP `_meta` 페이로드를 삽입합니다.
+- `custom_data_extractor`는 `MCPToolCustomDataContext`를 받아 MCP 도구 출력 항목을 내보낼 때 사용할 SDK 전용 사용자 지정 데이터를 반환합니다.
 
 ### 로컬 MCP 서버의 승인 정책 {#approval-policies-for-local-mcp-servers}
 
@@ -274,13 +280,18 @@ asyncio.run(main())
 - 그룹화된 객체: `{"always": {"tool_names": [...]}, "never": {"tool_names": [...]}}`
 - `(run_context, agent, tool) -> bool | Awaitable[bool]` 시그니처를 사용하는 동기 또는 비동기 callable. 승인을 요구하려면 `True`을 반환하고, 승인 없이 호출을 허용하려면 `False`을 반환합니다.
 
+도구별 맵과 그룹화된 객체는 모두 정확히 일치하는 MCP 도구 이름에만 적용됩니다. 나열하지 않은 도구는 서버가 나중에 추가한 도구까지 포함하여 승인 없이 실행될 수 있습니다. `"*"`는 이름이 `*`인 도구 하나에만 일치합니다.
+
+`require_approval="always"`로 설정하면 모든 도구에 승인을 요구합니다. 예외를 두려면 호출 가능 함수를 사용하세요. 다음 예제는 `list_files`를 제외한 모든 도구에 승인을 요구합니다.
+
 ```python
-async with MCPServerStreamableHttp(
+from agents.mcp import MCPServerStreamableHttp
+
+server = MCPServerStreamableHttp(
     name="Filesystem MCP",
     params={"url": "http://localhost:8000/mcp"},
-    require_approval={"always": {"tool_names": ["delete_file"]}},
-) as server:
-    ...
+    require_approval=lambda run_context, agent, tool: tool.name not in {"list_files"},
+)
 ```
 
 callable은 현재 `RunContextWrapper`, 에이전트 및 `tool.annotations`을 포함하는 원래 MCP SDK `Tool`를 받습니다. callable은 애플리케이션 컨텍스트 또는 도구 메타데이터를 사용하여 승인 필요 여부를 결정할 수 있습니다. 서버가 제공하는 주석은 참고용 힌트입니다. 애플리케이션이 서버의 분류를 신뢰하는 경우에만 승인 생략에 사용하세요.
@@ -315,6 +326,14 @@ server = MCPServerStreamableHttp(
 ```
 
 실행 컨텍스트가 Pydantic 모델, 데이터 클래스 또는 사용자 지정 클래스인 경우 속성 접근을 사용하여 테넌트 ID를 읽으세요.
+
+### 핸드오프 전후의 자격 증명 {#credentials-across-handoffs}
+
+두 에이전트가 `MCPServerStreamableHttp` 인스턴스 하나를 공유하고 `Authorization` 헤더 값을 `params["headers"]`에 고정해 두면, MCP 서버는 핸드오프 전후에 동일한 자격 증명을 받습니다.
+
+서버가 두 에이전트를 구분해야 한다면 에이전트마다 별도의 `MCPServerStreamableHttp` 인스턴스를 생성하세요. 두 인스턴스는 같은 URL을 사용할 수 있습니다. 각 인스턴스에 자격 증명을 지정하되, 서버가 그 자격 증명이 해당 에이전트의 것인지 검증할 수 있어야 합니다. 각 에이전트의 `mcp_servers` 목록에 해당 인스턴스를 전달하세요.
+
+도구를 호출할 때마다 MCP 서버는 자격 증명을 검증하고 호출자가 요청한 리소스에서 해당 도구를 사용할 권한이 있는지 확인해야 합니다. 클라이언트는 `_meta`에 임의의 에이전트 이름을 넣을 수 있으며, 이때 `tool_meta_resolver`를 사용합니다. 이 서명되지 않은 레이블은 로깅에만 사용하고, 이를 근거로 접근 권한을 부여해서는 안 됩니다.
 
 ### MCP 도구 출력: 텍스트, 이미지 및 기타 콘텐츠 {#mcp-tool-outputs-text-images-and-other-content}
 
@@ -370,6 +389,7 @@ async with MCPServerStdio(
         "command": "npx",
         "args": ["-y", "@modelcontextprotocol/server-filesystem", str(samples_dir)],
     },
+    client_session_timeout_seconds=30,
 ) as server:
     agent = Agent(
         name="Assistant",
@@ -379,6 +399,12 @@ async with MCPServerStdio(
     result = await Runner.run(agent, "List the files available to you.")
     print(result.final_output)
 ```
+
+!!! tip "패키지 실행기의 콜드 스타트"
+
+    `npx -y`나 `uvx` 같은 패키지 실행기는 MCP 서버가 시작되기 전에 패키지를 다운로드할 수 있습니다. 연결을 설정하는 동안 다운로드에 시간을 쓰지 않도록 연결하기 전에 패키지를 설치하세요.
+
+    위 예제에서는 초기화와 이후 세션 요청에 더 많은 시간을 허용하도록 `client_session_timeout_seconds`를 늘립니다. MCP Python SDK v1에서는 이 설정으로 초기화 중 패키지를 다운로드할 시간도 확보할 수 있습니다. MCP Python SDK v2에서는 최초 `server/discover` 요청에 별도의 타임아웃이 있으며, 이 설정으로 변경할 수 없습니다. v2의 콜드 스타트가 느리다면 패키지를 미리 설치하세요. 세션 타임아웃만 늘려서는 연결 설정의 모든 단계를 제어할 수 없습니다.
 
 ## 5. MCP 서버 관리자 {#5-mcp-server-manager}
 
@@ -539,6 +565,8 @@ agent = Agent(
 ## 캐싱 {#caching}
 
 모든 에이전트 실행은 각 MCP 서버에서 `list_tools()`을 호출합니다. 원격 서버로 인해 지연 시간이 눈에 띄게 늘어날 수 있으므로 모든 MCP 서버 클래스는 `cache_tools_list` 옵션을 제공합니다. 도구 정의가 자주 변경되지 않는다고 확신하는 경우에만 `True`으로 설정하세요. 나중에 새 목록을 강제로 가져오려면 서버 인스턴스에서 `invalidate_tools_cache()`을 호출하세요.
+
+`cache_tools_list=False`인 경우에도 `call_tool()`은 마지막으로 가져온 도구 목록으로 필수 인수를 확인할 수 있습니다. 같은 서버 인스턴스를 다시 연결했다면 `await server.list_tools()`를 실행한 뒤 `server.call_tool()`을 직접 호출하세요. 동적 도구 필터를 사용하는 경우 `run_context`와 `agent`를 `list_tools()`에 전달하세요.
 
 캐싱이 활성화되면 각 `list_tools()` 결과에는 중첩된 입력 스키마를 포함하여 캐시된 도구 정의와 분리된 복사본이 들어 있습니다. 동적 도구 필터 콜백도 분리된 복사본을 검사합니다. 따라서 반환된 도구나 필터가 받은 도구를 변경해도 서버의 캐시된 스키마 또는 이후 `list_tools()` 결과는 변경되지 않습니다.
 

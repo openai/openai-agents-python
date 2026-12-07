@@ -80,16 +80,16 @@ Decisions の直接呼び出しは、Runner のモデルアダプターの対象
 
 OpenAI のみを使用するほとんどのアプリでは、デフォルトの OpenAI プロバイダーで文字列のモデル名を使用し、Responses モデル経路を維持する方法を推奨します。
 
-[`Agent`][agents.agent.Agent] でモデルを指定しない場合、Agents SDK はコスト重視で大量処理を行うエージェントワークフロー向けに、デフォルトで [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) を `reasoning.effort="none"` および `verbosity="low"` とともに使用します。最先端の能力が必要なアプリケーションでは、`model="gpt-5.6-sol"` を明示的に設定し、ワークロードに適した `model_settings` を選択できます。
+[`Agent`][agents.agent.Agent] でモデルを指定しない場合、Agents SDK はコスト重視で大量処理を行うエージェントワークフロー向けに、デフォルトで [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) を `reasoning.effort="none"` および `verbosity="low"` とともに使用します。最先端の能力が必要なアプリケーションでは、`model="gpt-6.2-sol"` を明示的に設定し、ワークロードに適した `model_settings` を選択できます。
 
-`gpt-5.6-sol` などの別のモデルへ切り替える場合、エージェントを設定する方法は 2 つあります。
+`gpt-6.2-sol` などの別のモデルへ切り替える場合、エージェントを設定する方法は 2 つあります。
 
 ### デフォルトモデル {#default-model}
 
 まず、カスタムモデルを設定していないすべてのエージェントで特定のモデルを一貫して使用する場合は、エージェントを実行する前に `OPENAI_DEFAULT_MODEL` 環境変数を設定します。
 
 ```bash
-export OPENAI_DEFAULT_MODEL=gpt-5.6-sol
+export OPENAI_DEFAULT_MODEL=gpt-6.2-sol
 python3 my_awesome_agent.py
 ```
 
@@ -106,7 +106,7 @@ agent = Agent(
 result = await Runner.run(
     agent,
     "Hello",
-    run_config=RunConfig(model="gpt-5.6-sol"),
+    run_config=RunConfig(model="gpt-6.2-sol"),
 )
 ```
 
@@ -155,9 +155,9 @@ agent = Agent(
 
 #### ComputerTool のモデル選択 {#computertool-model-selection}
 
-エージェントに [`ComputerTool`][agents.tool.ComputerTool] が含まれる場合、実際の Responses リクエストで有効なモデルにより、SDK が送信するコンピューターツールのペイロードが決まります。エージェントに `model` が設定されていない場合、通常の SDK モデル選択優先順位が適用されます。現在 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) である SDK 組み込みのデフォルトは、GA 版の組み込み `computer` ツールをサポートします。`OPENAI_DEFAULT_MODEL` または `RunConfig.model` でそのデフォルトを上書きする場合は、コンピュータ操作をサポートするモデルを選択してください。コンピュータ操作ワークロードに別の機能とコストの特性を選択する場合は、エージェントに `model` を設定します。たとえば、`model="gpt-5.6"` は OpenAI が GPT-5.6 Sol にルーティングするエイリアスを使用します。明示的な `computer-use-preview` リクエストでは、以前の `computer_use_preview` ペイロードが維持されます。
+エージェントに [`ComputerTool`][agents.tool.ComputerTool] が含まれる場合、実際の Responses リクエストで有効なモデルにより、SDK が送信するコンピューターツールのペイロードが決まります。エージェントに `model` が設定されていない場合、通常の SDK モデル選択優先順位が適用されます。現在 [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) である SDK 組み込みのデフォルトは、GA 版の組み込み `computer` ツールをサポートします。`OPENAI_DEFAULT_MODEL` または `RunConfig.model` でそのデフォルトを上書きする場合は、コンピュータ操作をサポートするモデルを選択してください。コンピュータ操作ワークロードに別の機能とコストの特性を選択する場合は、エージェントに `model` を設定します。たとえば、`model="gpt-6.2-sol"` は GPT-6.2 Sol を選択します。明示的な `computer-use-preview` リクエストでは、以前の `computer_use_preview` ペイロードが維持されます。
 
-主な例外は、プロンプト管理された呼び出しです。プロンプトテンプレートでモデルが指定され、SDK がリクエストから `model` を省略する場合、プロンプトが固定しているモデルを推測しないように、SDK はプレビュー互換のコンピューターペイロードをデフォルトで使用します。このフローで GA 経路を維持するには、`model="gpt-5.6"` などのサポート対象 GA モデルをリクエストで明示するか、`ModelSettings(tool_choice="computer")` または `ModelSettings(tool_choice="computer_use")` で GA セレクターを強制します。
+主な例外は、プロンプト管理された呼び出しです。プロンプトテンプレートでモデルが指定され、SDK がリクエストから `model` を省略する場合、プロンプトが固定しているモデルを推測しないように、SDK はプレビュー互換のコンピューターペイロードをデフォルトで使用します。このフローで GA 経路を維持するには、`model="gpt-6.2-sol"` などのサポート対象 GA モデルをリクエストで明示するか、`ModelSettings(tool_choice="computer")` または `ModelSettings(tool_choice="computer_use")` で GA セレクターを強制します。
 
 [`ComputerTool`][agents.tool.ComputerTool] が登録されている場合、`tool_choice="computer"`、`"computer_use"`、`"computer_use_preview"` は、有効なリクエストモデルに一致する組み込みセレクターへ正規化されます。`ComputerTool` が登録されていない場合、これらの文字列は通常の関数名として引き続き動作します。
 
@@ -165,7 +165,7 @@ agent = Agent(
 
 #### GPT-5 以外のモデル {#non-gpt-5-models}
 
-カスタムの `model_settings` を指定せずに GPT-5 以外のモデル名を渡すと、SDK はすべてのモデルと互換性のある汎用の `ModelSettings` に戻します。
+GPT-6.2 Sol では、SDK はデフォルトでテキストの詳細度を低く設定し、推論の労力レベルは API の選択に任せます。労力レベルを明示的に設定するには、`ModelSettings(reasoning=Reasoning(effort="low"))` を渡してください。GPT-5 以降の推論モデルファミリーに属さないモデルには、SDK は汎用の `ModelSettings` を使用します。
 
 ### Responses 専用のツール機能 {#responses-only-tool-features}
 
@@ -190,7 +190,7 @@ from agents import set_default_openai_responses_transport
 set_default_openai_responses_transport("websocket")
 ```
 
-これは、デフォルトの OpenAI プロバイダーがモデル名を解決した結果として得られる OpenAI Responses モデルに影響します。これには `"gpt-5.6-sol"` などの文字列のモデル名も含まれます。
+これは、デフォルトの OpenAI プロバイダーがモデル名を解決した結果として得られる OpenAI Responses モデルに影響します。これには `"gpt-6.2-sol"` などの文字列のモデル名も含まれます。
 
 転送方式の選択は、SDK がモデル名をモデルインスタンスへ解決するときに行われます。具体的な [`Model`][agents.models.interface.Model] オブジェクトを渡す場合、その転送方式はすでに固定されています。[`OpenAIResponsesWSModel`][agents.models.openai_responses.OpenAIResponsesWSModel] は WebSocket、[`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel] は HTTP を使用し、[`OpenAIChatCompletionsModel`][agents.models.openai_chatcompletions.OpenAIChatCompletionsModel] は Chat Completions を維持します。`RunConfig(model_provider=...)` を渡す場合、グローバルなデフォルトではなく、そのプロバイダーが転送方式の選択を制御します。
 
@@ -309,7 +309,7 @@ from agents.extensions.experimental.hosted_multi_agent import OpenAIHostedMultiA
 agent = Agent(
     name="Research coordinator",
     instructions="Delegate independent research tasks, then synthesize the findings.",
-    model=OpenAIHostedMultiAgentModel(model="gpt-5.6-sol", config={"max_concurrent_subagents": 3}),
+    model=OpenAIHostedMultiAgentModel(model="gpt-6.2-sol", config={"max_concurrent_subagents": 3}),
 )
 ```
 
@@ -417,7 +417,7 @@ from agents import Agent, Runner, AsyncOpenAI, OpenAIChatCompletionsModel
 spanish_agent = Agent(
     name="Spanish agent",
     instructions="You only speak Spanish.",
-    model="gpt-5-mini",  # (1)!
+    model="gpt-6.2-sol",  # (1)!
 )
 
 english_agent = Agent(
@@ -432,7 +432,7 @@ triage_agent = Agent(
     name="Triage agent",
     instructions="Handoff to the appropriate agent based on the language of the request.",
     handoffs=[spanish_agent, english_agent],
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
 )
 
 
@@ -575,7 +575,7 @@ from agents import Agent, ModelRetrySettings, ModelSettings, retry_policies
 
 agent = Agent(
     name="Assistant",
-    model="gpt-5.6-sol",
+    model="gpt-6.2-sol",
     model_settings=ModelSettings(
         retry=ModelRetrySettings(
             max_retries=4,
@@ -677,7 +677,11 @@ SDK はデフォルトで Responses API を使用しますが、他の多くの 
 
 ### Chat Completions の互換性オプション {#chat-completions-compatibility-options}
 
-Chat Completions を介してルーティングする場合、SDK は、Chat Completions では送信できない Responses 専用フィールドを暗黙的に削除することで互換性を維持します。これには `previous_response_id`、`conversation_id`、Responses API の `prompt` フィールド、テキストのみではないツール出力などが含まれます。開発中にこれらの不一致を即座に失敗させる場合は、OpenAI プロバイダーで厳格な機能検証を有効にします。
+Chat Completions の実行を開始する場合は、`conversation_id` と `previous_response_id` を指定せず、`auto_previous_response_id=False` を維持してください。そうしないと、Runner が対応する呼び出しを含めずにツールの実行結果を送信することがあります。再開時には、これらのデフォルト設定でも `RunState` に保存された設定はそのまま維持されます。
+
+実行間で[履歴を保持する](../running_agents.md#choose-a-memory-strategy)には、セッションを使用するか、次のユーザーメッセージとともに `result.to_input_list()` を渡してください。`call_model_input_filter` でデータを伏せる場合は、Runner が以前の項目を入力に含めるたびに、それらも確認してください。
+
+OpenAI Chat Completions アダプターは、明示的な会話 ID、レスポンス ID、または再利用可能なプロンプトを無視する場合に警告を出します。また、テキストを含まないツールの実行結果を置き換える場合にも警告を出します。これらの場合にエラーを発生させるには、`strict_feature_validation=True` を設定してください。`auto_previous_response_id=True` だけを指定した新しい実行では、検証対象のレスポンス ID がまだ存在しません。
 
 ```python
 from agents import Agent, OpenAIProvider, RunConfig, Runner
@@ -713,6 +717,12 @@ provider = OpenAIProvider(
 ```
 
 [`MultiProvider`][agents.MultiProvider] では、`openai_buffer_streamed_tool_calls=True` を使用します。
+
+### 後続のターンでツールの実行結果が欠落する場合 {#missing-tool-results-on-later-turns}
+
+Chat Completions リクエストで保存済みのツールの実行結果が省略される場合は、`await session.get_items()` を使用し、`call_id` の値を `function_call` 項目間で比較してください。異なるターンの別々の呼び出しが同じ ID を使用すると、Runner が以前の実行結果を省略し、最新の呼び出しを誤ったユーザーメッセージに対応付けて送信することがあります。
+
+プロバイダーまたはゲートウェイ側で、会話内の新しい呼び出しごとに一意の ID を割り当て、同じ呼び出しを再送するときは元の ID を維持してください。プロバイダーまたはゲートウェイを更新しても、既存のセッション履歴は変更されません。
 
 ### structured outputs のサポート {#structured-outputs-support}
 
