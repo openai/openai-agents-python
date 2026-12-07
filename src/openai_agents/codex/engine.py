@@ -656,6 +656,16 @@ class Engine:
             await self._close()
             raise
 
+    async def _compact(self, control: _TurnControl) -> ConversationState:
+        native = self._start_request("compact", {})
+        control.bind(native, self._request_id)
+        while True:
+            reply = await _receive(native)
+            # Compaction is not a user turn and does not publish model observations.
+            if reply.get("method") == "model/response":
+                continue
+            return ConversationState(self._result(reply))
+
     def _start_request(self, method: str, params: dict[str, Any]) -> _NativeEngine:
         native = self._native
         if native is None:

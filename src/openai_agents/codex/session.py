@@ -334,6 +334,69 @@ class Session:
         """Copy the latest committed snapshot, including a settled policy refusal."""
         return deepcopy(self._state)
 
+    async def compact(self) -> None:
+        """Compact an open, idle session and save its replacement history.
+
+        For a post-turn decision, inspect the result first. For example, an
+        application can compact after a turn that used many tokens.
+
+        ```python
+        result = await session.run("Summarize the reports.")
+        if result.usage.turn and result.usage.turn.total_tokens > 32_000:
+            await session.compact()
+        ```
+
+        Failure keeps the previous snapshot. Reopen the session to continue.
+        Cancellation waits for cleanup. A save already in progress can complete.
+        The input filter still runs. Turn hooks and output guardrails do not run.
+        """
+        if self._callbacks is None or self._closing is not None:
+            raise EngineError("Session is closed. Open it with 'async with agent.session()'.")
+        if self._turn is not None:
+            raise EngineError("Session already has an active turn")
+        turn = self._turn = _Turn(None, None, self._context)
+        turn.reader = asyncio.create_task(self._read_compaction(turn))
+        try:
+            await asyncio.shield(turn.reader)
+            if not turn.events.empty():
+                failure = turn.events.get_nowait()
+                assert isinstance(failure, BaseException)
+                raise failure
+        finally:
+            await turn.stop()
+
+    async def _read_compaction(self, turn: _Turn) -> BaseException | None:
+        relay = self._engine._filter
+        observe = relay.observe if relay is not None else None
+        if relay is not None:
+            relay.observe = None
+        try:
+            async with self._lock() as record:
+                if record.state != self._state:
+                    raise RunError(
+                        "Stored session changed. Reopen it by ID.", code="session_changed"
+                    )
+                if turn.control.stopping:
+                    raise RunError("Compaction interrupted", code="turn_aborted")
+                state = await self._engine._compact(turn.control)
+                if turn.control.stopping:
+                    raise RunError("Compaction interrupted", code="turn_aborted")
+                self._engine._save_settings(state)
+                if state["thread_id"] != self.id:
+                    state["session_id"] = self.id
+                record.state = state
+            self._state = record.state
+            return None
+        except (Exception, asyncio.CancelledError) as failure:
+            self._callbacks = None
+            await self._engine._close()
+            turn.events.put_nowait(failure)
+            return None
+        finally:
+            if relay is not None:
+                relay.observe = observe
+            self._turn = None
+
     async def run(
         self,
         input: str | None = None,
