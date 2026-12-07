@@ -323,6 +323,8 @@ class MCPServerManager(AbstractAsyncContextManager["MCPServerManager"]):
         self._failed_servers: list[MCPServer] = []
         self._failed_server_set: set[MCPServer] = set()
         self._connected_servers: set[MCPServer] = set()
+        # Attempt order since each server's last cleanup. False means its order is unknown.
+        self._sequential_cleanup_order: dict[MCPServer, bool] = {}
         self._errors: dict[MCPServer, BaseException] = {}
 
     @property
@@ -471,7 +473,7 @@ class MCPServerManager(AbstractAsyncContextManager["MCPServerManager"]):
         return self.active_servers
 
     async def cleanup_all(self) -> None:
-        """Cleanup all servers in reverse order."""
+        """Cleanup all servers, unwinding sequential connections in reverse order when known."""
         if not await self._acquire_lifecycle_lock():
             return
         try:
@@ -552,6 +554,9 @@ class MCPServerManager(AbstractAsyncContextManager["MCPServerManager"]):
             worker = await self._get_worker(server)
             await worker.connect(self.connect_timeout_seconds)
         else:
+            # Even a failed connect can open a scope. A retry without cleanup may
+            # reuse that scope or open a new one, so its order becomes uncertain.
+            self._sequential_cleanup_order[server] = server not in self._sequential_cleanup_order
             await self._run_with_timeout(server.connect, self.connect_timeout_seconds)
 
     async def _cleanup_server(self, server: MCPServer) -> None:
@@ -573,6 +578,11 @@ class MCPServerManager(AbstractAsyncContextManager["MCPServerManager"]):
             return
         try:
             await self._run_with_timeout(server.cleanup, self.cleanup_timeout_seconds)
+        except BaseException:
+            self._sequential_cleanup_order[server] = False
+            raise
+        else:
+            self._sequential_cleanup_order.pop(server, None)
         finally:
             self._connected_servers.discard(server)
 
@@ -580,8 +590,19 @@ class MCPServerManager(AbstractAsyncContextManager["MCPServerManager"]):
         self, servers: Iterable[MCPServer], *, track_failures: bool = False
     ) -> list[MCPServer]:
         servers_list = list(servers)
+        cleanup_order = servers_list
+        attempts = self._sequential_cleanup_order
+        if (
+            not self.connect_in_parallel
+            and attempts.keys() <= set(servers_list)
+            and all(attempts.values())
+        ):
+            # Unwind the whole stack. Servers skipped by a strict retry keep their
+            # positions, and servers_to_retry still follows the requested order.
+            ordered = iter(attempts)
+            cleanup_order = [next(ordered) if s in attempts else s for s in servers_list]
         cleaned_servers: set[MCPServer] = set()
-        for server in reversed(servers_list):
+        for server in reversed(cleanup_order):
             try:
                 await self._cleanup_server(server)
             except asyncio.CancelledError as exc:
