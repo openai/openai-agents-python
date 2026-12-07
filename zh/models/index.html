@@ -1390,6 +1390,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#missing-tool-results-on-later-turns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        后续轮次缺少工具结果
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#structured-outputs-support" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2549,6 +2560,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#missing-tool-results-on-later-turns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        后续轮次缺少工具结果
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#structured-outputs-support" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2802,11 +2824,11 @@
 
   
       dataclass
-  " href="../../ref/agent/#agents.agent.Agent"><code>Agent</code></a> 未指定模型时，Agents SDK 默认使用 <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a>，并采用 <code>reasoning.effort="none"</code> 和 <code>verbosity="low"</code>，适用于成本敏感、高吞吐量的智能体工作流。需要前沿能力的应用程序可以显式设置 <code>model="gpt-5.6-sol"</code>，并选择适合工作负载的 <code>model_settings</code>。</p>
-<p>如果要切换到 <code>gpt-5.6-sol</code> 等其他模型，有两种方式可以配置智能体。</p>
+  " href="../../ref/agent/#agents.agent.Agent"><code>Agent</code></a> 未指定模型时，Agents SDK 默认使用 <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a>，并采用 <code>reasoning.effort="none"</code> 和 <code>verbosity="low"</code>，适用于成本敏感、高吞吐量的智能体工作流。需要前沿能力的应用程序可以显式设置 <code>model="gpt-6.2-sol"</code>，并选择适合工作负载的 <code>model_settings</code>。</p>
+<p>如果要切换到 <code>gpt-6.2-sol</code> 等其他模型，有两种方式可以配置智能体。</p>
 <h3 id="default-model">默认模型</h3>
 <p>首先，如果您希望所有未设置自定义模型的智能体始终使用特定模型，请在运行智能体之前设置 <code>OPENAI_DEFAULT_MODEL</code> 环境变量。</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">OPENAI_DEFAULT_MODEL</span><span class="o">=</span>gpt-5.6-sol
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">OPENAI_DEFAULT_MODEL</span><span class="o">=</span>gpt-6.2-sol
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>python3<span class="w"> </span>my_awesome_agent.py
 </span></code></pre></div>
 <p>其次，您可以通过 <code>RunConfig</code> 为一次运行设置默认模型。如果没有为智能体设置模型，则会使用本次运行的模型。</p>
@@ -2820,7 +2842,7 @@
 </span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
 </span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>    <span class="n">agent</span><span class="p">,</span>
 </span><span id="__span-2-10"><a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>    <span class="s2">&quot;Hello&quot;</span><span class="p">,</span>
-</span><span id="__span-2-11"><a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>    <span class="n">run_config</span><span class="o">=</span><span class="n">RunConfig</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-5.6-sol&quot;</span><span class="p">),</span>
+</span><span id="__span-2-11"><a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>    <span class="n">run_config</span><span class="o">=</span><span class="n">RunConfig</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">),</span>
 </span><span id="__span-2-12"><a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="p">)</span>
 </span></code></pre></div>
 <h4 id="gpt-5-models">GPT-5 模型</h4>
@@ -2862,8 +2884,8 @@
 
   
       dataclass
-  " href="../../ref/tool/#agents.tool.ComputerTool"><code>ComputerTool</code></a>，则实际 Responses 请求上的有效模型决定 SDK 发送哪种计算机工具负载。当智能体未设置 <code>model</code> 时，将应用正常的 SDK 模型选择优先级。SDK 当前内置的默认模型 <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a> 支持正式发布的内置 <code>computer</code> 工具。如果 <code>OPENAI_DEFAULT_MODEL</code> 或 <code>RunConfig.model</code> 覆盖了该默认值，请选择支持计算机操作的模型。如果希望为计算机操作工作负载选择不同的能力和成本配置，请在智能体上设置 <code>model</code>；例如，<code>model="gpt-5.6"</code> 使用由OpenAI路由至 GPT-5.6 Sol 的别名。显式的 <code>computer-use-preview</code> 请求仍使用较旧的 <code>computer_use_preview</code> 负载。</p>
-<p>由提示词管理的调用是主要例外。如果提示词模板指定了模型，而 SDK 从请求中省略了 <code>model</code>，SDK 会默认使用与预览版兼容的计算机负载，以免猜测提示词固定了哪个模型。要在此流程中继续使用正式发布路径，可以在请求中显式指定受支持的正式发布模型（例如 <code>model="gpt-5.6"</code>），或者使用 <code>ModelSettings(tool_choice="computer")</code> 或 <code>ModelSettings(tool_choice="computer_use")</code> 强制选择正式发布版本。</p>
+  " href="../../ref/tool/#agents.tool.ComputerTool"><code>ComputerTool</code></a>，则实际 Responses 请求上的有效模型决定 SDK 发送哪种计算机工具负载。当智能体未设置 <code>model</code> 时，将应用正常的 SDK 模型选择优先级。SDK 当前内置的默认模型 <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a> 支持正式发布的内置 <code>computer</code> 工具。如果 <code>OPENAI_DEFAULT_MODEL</code> 或 <code>RunConfig.model</code> 覆盖了该默认值，请选择支持计算机操作的模型。如果希望为计算机操作工作负载选择不同的能力和成本配置，请在智能体上设置 <code>model</code>。例如，<code>model="gpt-6.2-sol"</code> 会选择 GPT-6.2 Sol。显式的 <code>computer-use-preview</code> 请求仍使用较旧的 <code>computer_use_preview</code> 负载。</p>
+<p>由提示词管理的调用是主要例外。如果提示词模板指定了模型，而 SDK 从请求中省略了 <code>model</code>，SDK 会默认使用与预览版兼容的计算机负载，以免猜测提示词固定了哪个模型。要在此流程中继续使用正式发布路径，可以在请求中显式指定受支持的正式发布模型（例如 <code>model="gpt-6.2-sol"</code>），或者使用 <code>ModelSettings(tool_choice="computer")</code> 或 <code>ModelSettings(tool_choice="computer_use")</code> 强制选择正式发布版本。</p>
 <p>注册 <a class="autorefs autorefs-internal" title="ComputerTool
 
 
@@ -2877,7 +2899,7 @@
       dataclass
   " href="../../ref/tool/#agents.tool.ComputerProvider"><code>ComputerProvider</code></a> 工厂的提示词管理流程应传入具体的 <code>Computer</code> 或 <code>AsyncComputer</code> 实例，或者在发送请求前强制使用正式发布选择器。有关完整迁移详情，请参阅<a href="../tools/#computertool-and-the-responses-computer-tool">工具</a>。</p>
 <h4 id="non-gpt-5-models">非 GPT-5 模型</h4>
-<p>如果传入非 GPT-5 模型名称且没有自定义 <code>model_settings</code>，SDK 会恢复为与任何模型兼容的通用 <code>ModelSettings</code>。</p>
+<p>对于 GPT-6.2 Sol，SDK 默认将文本详细程度设为较低，并让 API 选择推理强度。传入 <code>ModelSettings(reasoning=Reasoning(effort="low"))</code> 可显式设置推理强度。对于不属于 GPT-5 及更新版本推理模型系列的模型，SDK 使用通用的 <code>ModelSettings</code>。</p>
 <h3 id="responses-only-tool-features">仅限 Responses 的工具功能</h3>
 <p>以下工具功能仅受 OpenAI Responses 模型支持：</p>
 <ul>
@@ -2904,7 +2926,7 @@
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="n">set_default_openai_responses_transport</span><span class="p">(</span><span class="s2">&quot;websocket&quot;</span><span class="p">)</span>
 </span></code></pre></div>
-<p>这会影响默认OpenAI提供商解析模型名称时产生的 OpenAI Responses 模型，包括 <code>"gpt-5.6-sol"</code> 等字符串模型名称。</p>
+<p>这会影响默认OpenAI提供商解析模型名称时产生的 OpenAI Responses 模型，包括 <code>"gpt-6.2-sol"</code> 等字符串模型名称。</p>
 <p>SDK 将模型名称解析为模型实例时会选择传输方式。如果传入具体的 <a class="autorefs autorefs-internal" title="Model" href="../../ref/models/interface/#agents.models.interface.Model"><code>Model</code></a> 对象，其传输方式已固定：<a class="autorefs autorefs-internal" title="OpenAIResponsesWSModel" href="../../ref/models/openai_responses/#agents.models.openai_responses.OpenAIResponsesWSModel"><code>OpenAIResponsesWSModel</code></a> 使用 WebSocket，<a class="autorefs autorefs-internal" title="OpenAIResponsesModel" href="../../ref/models/openai_responses/#agents.models.openai_responses.OpenAIResponsesModel"><code>OpenAIResponsesModel</code></a> 使用 HTTP，而 <a class="autorefs autorefs-internal" title="OpenAIChatCompletionsModel" href="../../ref/models/openai_chatcompletions/#agents.models.openai_chatcompletions.OpenAIChatCompletionsModel"><code>OpenAIChatCompletionsModel</code></a> 继续使用 Chat Completions。如果传入 <code>RunConfig(model_provider=...)</code>，则由该提供商控制传输选择，而不是使用全局默认设置。</p>
 <h4 id="provider-or-run-level-setup">提供商级或运行级配置</h4>
 <p>您也可以按提供商或按运行配置 WebSocket 传输：</p>
@@ -3005,7 +3027,7 @@
 </span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
 </span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Research coordinator&quot;</span><span class="p">,</span>
 </span><span id="__span-9-6"><a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Delegate independent research tasks, then synthesize the findings.&quot;</span><span class="p">,</span>
-</span><span id="__span-9-7"><a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a>    <span class="n">model</span><span class="o">=</span><span class="n">OpenAIHostedMultiAgentModel</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-5.6-sol&quot;</span><span class="p">,</span> <span class="n">config</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;max_concurrent_subagents&quot;</span><span class="p">:</span> <span class="mi">3</span><span class="p">}),</span>
+</span><span id="__span-9-7"><a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a>    <span class="n">model</span><span class="o">=</span><span class="n">OpenAIHostedMultiAgentModel</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">,</span> <span class="n">config</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;max_concurrent_subagents&quot;</span><span class="p">:</span> <span class="mi">3</span><span class="p">}),</span>
 </span><span id="__span-9-8"><a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="p">)</span>
 </span></code></pre></div>
 <p>构造 <code>OpenAIHostedMultiAgentModel</code> 会启用 <code>multi_agent.enabled</code> 并发送 <code>OpenAI-Beta: responses_multi_agent=v1</code> WebSocket 标头。除非提供 <code>openai_client</code>，否则模型会使用默认OpenAI客户端。如果省略 <code>max_concurrent_subagents</code>，则使用服务默认值。</p>
@@ -3130,7 +3152,7 @@
 </span><span id="__span-12-5"><a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a><span class="n">spanish_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
 </span><span id="__span-12-6"><a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Spanish agent&quot;</span><span class="p">,</span>
 </span><span id="__span-12-7"><a id="__codelineno-12-7" name="__codelineno-12-7" href="#__codelineno-12-7"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;You only speak Spanish.&quot;</span><span class="p">,</span>
-</span><span id="__span-12-8"><a id="__codelineno-12-8" name="__codelineno-12-8" href="#__codelineno-12-8"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-5-mini&quot;</span><span class="p">,</span>  <span class="c1"># (1)!</span>
+</span><span id="__span-12-8"><a id="__codelineno-12-8" name="__codelineno-12-8" href="#__codelineno-12-8"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">,</span>  <span class="c1"># (1)!</span>
 </span><span id="__span-12-9"><a id="__codelineno-12-9" name="__codelineno-12-9" href="#__codelineno-12-9"></a><span class="p">)</span>
 </span><span id="__span-12-10"><a id="__codelineno-12-10" name="__codelineno-12-10" href="#__codelineno-12-10"></a>
 </span><span id="__span-12-11"><a id="__codelineno-12-11" name="__codelineno-12-11" href="#__codelineno-12-11"></a><span class="n">english_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
@@ -3145,7 +3167,7 @@
 </span><span id="__span-12-20"><a id="__codelineno-12-20" name="__codelineno-12-20" href="#__codelineno-12-20"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Triage agent&quot;</span><span class="p">,</span>
 </span><span id="__span-12-21"><a id="__codelineno-12-21" name="__codelineno-12-21" href="#__codelineno-12-21"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Handoff to the appropriate agent based on the language of the request.&quot;</span><span class="p">,</span>
 </span><span id="__span-12-22"><a id="__codelineno-12-22" name="__codelineno-12-22" href="#__codelineno-12-22"></a>    <span class="n">handoffs</span><span class="o">=</span><span class="p">[</span><span class="n">spanish_agent</span><span class="p">,</span> <span class="n">english_agent</span><span class="p">],</span>
-</span><span id="__span-12-23"><a id="__codelineno-12-23" name="__codelineno-12-23" href="#__codelineno-12-23"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-5.6-sol&quot;</span><span class="p">,</span>
+</span><span id="__span-12-23"><a id="__codelineno-12-23" name="__codelineno-12-23" href="#__codelineno-12-23"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">,</span>
 </span><span id="__span-12-24"><a id="__codelineno-12-24" name="__codelineno-12-24" href="#__codelineno-12-24"></a><span class="p">)</span>
 </span><span id="__span-12-25"><a id="__codelineno-12-25" name="__codelineno-12-25" href="#__codelineno-12-25"></a>
 </span><span id="__span-12-26"><a id="__codelineno-12-26" name="__codelineno-12-26" href="#__codelineno-12-26"></a>
@@ -3269,7 +3291,7 @@
 </span><span id="__span-18-2"><a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a>
 </span><span id="__span-18-3"><a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
 </span><span id="__span-18-4"><a id="__codelineno-18-4" name="__codelineno-18-4" href="#__codelineno-18-4"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">,</span>
-</span><span id="__span-18-5"><a id="__codelineno-18-5" name="__codelineno-18-5" href="#__codelineno-18-5"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-5.6-sol&quot;</span><span class="p">,</span>
+</span><span id="__span-18-5"><a id="__codelineno-18-5" name="__codelineno-18-5" href="#__codelineno-18-5"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">,</span>
 </span><span id="__span-18-6"><a id="__codelineno-18-6" name="__codelineno-18-6" href="#__codelineno-18-6"></a>    <span class="n">model_settings</span><span class="o">=</span><span class="n">ModelSettings</span><span class="p">(</span>
 </span><span id="__span-18-7"><a id="__codelineno-18-7" name="__codelineno-18-7" href="#__codelineno-18-7"></a>        <span class="n">retry</span><span class="o">=</span><span class="n">ModelRetrySettings</span><span class="p">(</span>
 </span><span id="__span-18-8"><a id="__codelineno-18-8" name="__codelineno-18-8" href="#__codelineno-18-8"></a>            <span class="n">max_retries</span><span class="o">=</span><span class="mi">4</span><span class="p">,</span>
@@ -3414,7 +3436,9 @@
 <li>使用 <a class="autorefs autorefs-internal" title="OpenAIChatCompletionsModel" href="../../ref/models/openai_chatcompletions/#agents.models.openai_chatcompletions.OpenAIChatCompletionsModel"><code>OpenAIChatCompletionsModel</code></a>。<a href="https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/">此处</a>提供了代码示例。</li>
 </ol>
 <h3 id="chat-completions-compatibility-options">Chat Completions 兼容性选项</h3>
-<p>通过 Chat Completions 路由时，SDK 会静默丢弃 Chat Completions 无法发送的仅限 Responses 字段，以保持兼容性，例如 <code>previous_response_id</code>、<code>conversation_id</code>、Responses API 的 <code>prompt</code> 字段，或并非纯文本的工具输出。如果希望在开发过程中让这些不匹配快速失败，请在OpenAI提供商上启用严格功能验证：</p>
+<p>开始 Chat Completions 运行时，请省略 <code>conversation_id</code> 和 <code>previous_response_id</code>，并保持 <code>auto_previous_response_id=False</code>。否则，Runner 可能会发送工具结果，却没有发送对应的调用。恢复运行时，这些默认值不会改变 <code>RunState</code> 中保存的设置。</p>
+<p>如需<a href="../running_agents/#choose-a-memory-strategy">跨运行保留历史记录</a>，请使用会话，或将 <code>result.to_input_list()</code> 与下一条用户消息一并传入。如果在 <code>call_model_input_filter</code> 中对数据进行脱敏，请在 Runner 每次包含较早的输入项时都检查这些项。</p>
+<p>当 OpenAI Chat Completions 适配器忽略显式设置的对话 ID、响应 ID 或可复用提示词时，会发出警告。如果适配器替换了不含文本的工具结果，也会发出警告。设置 <code>strict_feature_validation=True</code> 可在这些情况下抛出错误。如果仅设置 <code>auto_previous_response_id=True</code>，新运行中没有可供验证的响应 ID。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-19-1"><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">OpenAIProvider</span><span class="p">,</span> <span class="n">RunConfig</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-19-2"><a id="__codelineno-19-2" name="__codelineno-19-2" href="#__codelineno-19-2"></a>
 </span><span id="__span-19-3"><a id="__codelineno-19-3" name="__codelineno-19-3" href="#__codelineno-19-3"></a><span class="n">provider</span> <span class="o">=</span> <span class="n">OpenAIProvider</span><span class="p">(</span>
@@ -3441,6 +3465,9 @@
 </span><span id="__span-20-6"><a id="__codelineno-20-6" name="__codelineno-20-6" href="#__codelineno-20-6"></a><span class="p">)</span>
 </span></code></pre></div>
 <p>对于 <a class="autorefs autorefs-internal" title="MultiProvider" href="../ref/models/multi_provider/#agents.models.multi_provider.MultiProvider"><code>MultiProvider</code></a>，请使用 <code>openai_buffer_streamed_tool_calls=True</code>。</p>
+<h3 id="missing-tool-results-on-later-turns">后续轮次缺少工具结果</h3>
+<p>如果 Chat Completions 请求遗漏了已保存的工具结果，请使用 <code>await session.get_items()</code> 读取历史记录，再比较各个 <code>function_call</code> 项的 <code>call_id</code> 值。如果不同轮次中的不同调用共用同一个 ID，Runner 可能会遗漏较早的结果，并在发送最新调用时，将其关联到错误的用户消息。</p>
+<p>提供商或网关应为对话中的每个新调用分配唯一的 ID，并在重放同一个调用时保留原始 ID。更新提供商或网关不会改变已有的会话历史记录。</p>
 <h3 id="structured-outputs-support">structured outputs 支持</h3>
 <p>某些模型提供商不支持 <a href="https://platform.openai.com/docs/guides/structured-outputs">structured outputs</a>。这有时会导致类似以下内容的错误：</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-21-1"><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>BadRequestError: Error code: 400 - {&#39;error&#39;: {&#39;message&#39;: &quot;&#39;response_format.type&#39; : value is not one of the allowed values [&#39;text&#39;,&#39;json_object&#39;]&quot;, &#39;type&#39;: &#39;invalid_request_error&#39;}}

@@ -1388,6 +1388,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#missing-tool-results-on-later-turns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        이후 턴에서 도구 결과가 누락되는 경우
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#structured-outputs-support" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2547,6 +2558,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#missing-tool-results-on-later-turns" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        이후 턴에서 도구 결과가 누락되는 경우
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#structured-outputs-support" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2800,11 +2822,11 @@
 
   
       dataclass
-  " href="../../ref/agent/#agents.agent.Agent"><code>Agent</code></a>에서 모델을 지정하지 않으면 Agents SDK는 비용에 민감한 대규모 에이전트 워크플로를 위해 기본적으로 <code>reasoning.effort="none"</code> 및 <code>verbosity="low"</code>과 함께 <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a>을 사용합니다. 최첨단 기능이 필요한 애플리케이션은 <code>model="gpt-5.6-sol"</code>을 명시적으로 설정하고 워크로드에 적합한 <code>model_settings</code>를 선택할 수 있습니다.</p>
-<p><code>gpt-5.6-sol</code> 같은 다른 모델로 전환하려면 두 가지 방법으로 에이전트를 구성할 수 있습니다.</p>
+  " href="../../ref/agent/#agents.agent.Agent"><code>Agent</code></a>에서 모델을 지정하지 않으면 Agents SDK는 비용에 민감한 대규모 에이전트 워크플로를 위해 기본적으로 <code>reasoning.effort="none"</code> 및 <code>verbosity="low"</code>과 함께 <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a>을 사용합니다. 최첨단 기능이 필요한 애플리케이션은 <code>model="gpt-6.2-sol"</code>을 명시적으로 설정하고 워크로드에 적합한 <code>model_settings</code>를 선택할 수 있습니다.</p>
+<p><code>gpt-6.2-sol</code> 같은 다른 모델로 전환하려면 두 가지 방법으로 에이전트를 구성할 수 있습니다.</p>
 <h3 id="default-model">기본 모델</h3>
 <p>먼저, 사용자 지정 모델을 설정하지 않은 모든 에이전트에 특정 모델을 일관되게 사용하려면 에이전트를 실행하기 전에 <code>OPENAI_DEFAULT_MODEL</code> 환경 변수를 설정합니다.</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">OPENAI_DEFAULT_MODEL</span><span class="o">=</span>gpt-5.6-sol
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">OPENAI_DEFAULT_MODEL</span><span class="o">=</span>gpt-6.2-sol
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>python3<span class="w"> </span>my_awesome_agent.py
 </span></code></pre></div>
 <p>둘째, <code>RunConfig</code>를 통해 실행의 기본 모델을 설정할 수 있습니다. 에이전트에 모델을 설정하지 않으면 해당 실행의 모델이 사용됩니다.</p>
@@ -2818,7 +2840,7 @@
 </span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
 </span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>    <span class="n">agent</span><span class="p">,</span>
 </span><span id="__span-2-10"><a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>    <span class="s2">&quot;Hello&quot;</span><span class="p">,</span>
-</span><span id="__span-2-11"><a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>    <span class="n">run_config</span><span class="o">=</span><span class="n">RunConfig</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-5.6-sol&quot;</span><span class="p">),</span>
+</span><span id="__span-2-11"><a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>    <span class="n">run_config</span><span class="o">=</span><span class="n">RunConfig</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">),</span>
 </span><span id="__span-2-12"><a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="p">)</span>
 </span></code></pre></div>
 <h4 id="gpt-5-models">GPT-5 모델</h4>
@@ -2860,8 +2882,8 @@
 
   
       dataclass
-  " href="../../ref/tool/#agents.tool.ComputerTool"><code>ComputerTool</code></a>이 포함된 경우 실제 Responses 요청의 최종 모델에 따라 SDK가 전송할 컴퓨터 도구 페이로드가 결정됩니다. 에이전트에서 <code>model</code>를 설정하지 않으면 일반적인 SDK 모델 선택 우선순위가 적용됩니다. 현재 <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a>인 SDK 기본 제공 모델은 정식 출시된 기본 제공 <code>computer</code> 도구를 지원합니다. <code>OPENAI_DEFAULT_MODEL</code> 또는 <code>RunConfig.model</code>이 이 기본값을 재정의하면 컴퓨터 사용을 지원하는 모델을 선택합니다. 컴퓨터 사용 워크로드에 다른 기능과 비용 프로필을 선택하려면 에이전트에 <code>model</code>을 설정합니다. 예를 들어 <code>model="gpt-5.6"</code>은 OpenAI가 GPT-5.6 Sol로 라우팅하는 별칭을 사용합니다. 명시적인 <code>computer-use-preview</code> 요청은 이전 <code>computer_use_preview</code> 페이로드를 유지합니다.</p>
-<p>프롬프트로 관리되는 호출은 주요 예외입니다. 프롬프트 템플릿이 모델을 지정하고 SDK가 요청에서 <code>model</code>을 생략하면, 프롬프트가 어떤 모델을 고정하는지 SDK가 추측하지 않도록 미리보기 호환 컴퓨터 페이로드가 기본값으로 사용됩니다. 해당 흐름에서 정식 출시 경로를 유지하려면 <code>model="gpt-5.6"</code> 같은 지원되는 정식 출시 모델을 요청에 명시하거나 <code>ModelSettings(tool_choice="computer")</code> 또는 <code>ModelSettings(tool_choice="computer_use")</code>로 정식 출시 선택기를 강제합니다.</p>
+  " href="../../ref/tool/#agents.tool.ComputerTool"><code>ComputerTool</code></a>이 포함된 경우 실제 Responses 요청의 최종 모델에 따라 SDK가 전송할 컴퓨터 도구 페이로드가 결정됩니다. 에이전트에서 <code>model</code>을 설정하지 않으면 일반적인 SDK 모델 선택 우선순위가 적용됩니다. 현재 <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a>인 SDK 기본 제공 모델은 정식 출시된 기본 제공 <code>computer</code> 도구를 지원합니다. <code>OPENAI_DEFAULT_MODEL</code> 또는 <code>RunConfig.model</code>이 이 기본값을 재정의하면 컴퓨터 사용을 지원하는 모델을 선택합니다. 컴퓨터 사용 워크로드에 다른 기능과 비용 프로필을 선택하려면 에이전트에 <code>model</code>을 설정합니다. 예를 들어 <code>model="gpt-6.2-sol"</code>은 GPT-6.2 Sol을 선택합니다. 명시적인 <code>computer-use-preview</code> 요청은 이전 <code>computer_use_preview</code> 페이로드를 유지합니다.</p>
+<p>프롬프트로 관리되는 호출은 주요 예외입니다. 프롬프트 템플릿이 모델을 지정하고 SDK가 요청에서 <code>model</code>을 생략하면, 프롬프트가 어떤 모델을 고정하는지 SDK가 추측하지 않도록 미리보기 호환 컴퓨터 페이로드가 기본값으로 사용됩니다. 해당 흐름에서 정식 출시 경로를 유지하려면 <code>model="gpt-6.2-sol"</code> 같은 지원되는 정식 출시 모델을 요청에 명시하거나 <code>ModelSettings(tool_choice="computer")</code> 또는 <code>ModelSettings(tool_choice="computer_use")</code>로 정식 출시 선택기를 강제합니다.</p>
 <p>등록된 <a class="autorefs autorefs-internal" title="ComputerTool
 
 
@@ -2875,7 +2897,7 @@
       dataclass
   " href="../../ref/tool/#agents.tool.ComputerProvider"><code>ComputerProvider</code></a> 팩터리를 사용하는 프롬프트 관리 흐름은 구체적인 <code>Computer</code> 또는 <code>AsyncComputer</code> 인스턴스를 전달하거나 요청을 보내기 전에 정식 출시 선택기를 강제해야 합니다. 전체 마이그레이션 세부 정보는 <a href="../tools/#computertool-and-the-responses-computer-tool">도구</a>를 참조하세요.</p>
 <h4 id="non-gpt-5-models">비 GPT-5 모델</h4>
-<p>사용자 지정 <code>model_settings</code> 없이 비 GPT-5 모델 이름을 전달하면 SDK는 모든 모델과 호환되는 일반 <code>ModelSettings</code>로 되돌아갑니다.</p>
+<p>GPT-6.2 Sol의 경우 SDK는 기본적으로 텍스트를 간결하게 출력하도록 설정하고 추론 노력 수준은 API가 선택하도록 합니다. 추론 노력 수준을 명시적으로 설정하려면 <code>ModelSettings(reasoning=Reasoning(effort="low"))</code>를 전달하세요. SDK는 GPT-5 및 그 이후의 추론 모델 계열에 속하지 않는 모델에 일반 <code>ModelSettings</code>를 사용합니다.</p>
 <h3 id="responses-only-tool-features">Responses 전용 도구 기능</h3>
 <p>다음 도구 기능은 OpenAI Responses 모델에서만 지원됩니다.</p>
 <ul>
@@ -2902,7 +2924,7 @@
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="n">set_default_openai_responses_transport</span><span class="p">(</span><span class="s2">&quot;websocket&quot;</span><span class="p">)</span>
 </span></code></pre></div>
-<p>이는 기본 OpenAI 공급자가 모델 이름을 해석하여 생성한 OpenAI Responses 모델에 적용됩니다. 여기에는 <code>"gpt-5.6-sol"</code> 같은 문자열 모델 이름도 포함됩니다.</p>
+<p>이는 기본 OpenAI 공급자가 모델 이름을 해석하여 생성한 OpenAI Responses 모델에 적용됩니다. 여기에는 <code>"gpt-6.2-sol"</code> 같은 문자열 모델 이름도 포함됩니다.</p>
 <p>전송 방식은 SDK가 모델 이름을 모델 인스턴스로 해석할 때 선택됩니다. 구체적인 <a class="autorefs autorefs-internal" title="Model" href="../../ref/models/interface/#agents.models.interface.Model"><code>Model</code></a> 객체를 전달하면 전송 방식이 이미 고정되어 있습니다. <a class="autorefs autorefs-internal" title="OpenAIResponsesWSModel" href="../../ref/models/openai_responses/#agents.models.openai_responses.OpenAIResponsesWSModel"><code>OpenAIResponsesWSModel</code></a>은 WebSocket을 사용하고, <a class="autorefs autorefs-internal" title="OpenAIResponsesModel" href="../../ref/models/openai_responses/#agents.models.openai_responses.OpenAIResponsesModel"><code>OpenAIResponsesModel</code></a>은 HTTP를 사용하며, <a class="autorefs autorefs-internal" title="OpenAIChatCompletionsModel" href="../../ref/models/openai_chatcompletions/#agents.models.openai_chatcompletions.OpenAIChatCompletionsModel"><code>OpenAIChatCompletionsModel</code></a>은 Chat Completions를 계속 사용합니다. <code>RunConfig(model_provider=...)</code>을 전달하면 전역 기본값 대신 해당 공급자가 전송 방식 선택을 제어합니다.</p>
 <h4 id="provider-or-run-level-setup">공급자 또는 실행 수준 설정</h4>
 <p>공급자별 또는 실행별로 WebSocket 전송을 구성할 수도 있습니다.</p>
@@ -3003,7 +3025,7 @@
 </span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
 </span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Research coordinator&quot;</span><span class="p">,</span>
 </span><span id="__span-9-6"><a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Delegate independent research tasks, then synthesize the findings.&quot;</span><span class="p">,</span>
-</span><span id="__span-9-7"><a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a>    <span class="n">model</span><span class="o">=</span><span class="n">OpenAIHostedMultiAgentModel</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-5.6-sol&quot;</span><span class="p">,</span> <span class="n">config</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;max_concurrent_subagents&quot;</span><span class="p">:</span> <span class="mi">3</span><span class="p">}),</span>
+</span><span id="__span-9-7"><a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a>    <span class="n">model</span><span class="o">=</span><span class="n">OpenAIHostedMultiAgentModel</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">,</span> <span class="n">config</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;max_concurrent_subagents&quot;</span><span class="p">:</span> <span class="mi">3</span><span class="p">}),</span>
 </span><span id="__span-9-8"><a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="p">)</span>
 </span></code></pre></div>
 <p><code>OpenAIHostedMultiAgentModel</code>을 생성하면 <code>multi_agent.enabled</code>가 활성화되고 <code>OpenAI-Beta: responses_multi_agent=v1</code> WebSocket 헤더가 전송됩니다. <code>openai_client</code>이 제공되지 않으면 모델은 기본 OpenAI 클라이언트를 사용합니다. <code>max_concurrent_subagents</code>이 생략되면 서비스 기본값이 사용됩니다.</p>
@@ -3128,7 +3150,7 @@
 </span><span id="__span-12-5"><a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a><span class="n">spanish_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
 </span><span id="__span-12-6"><a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Spanish agent&quot;</span><span class="p">,</span>
 </span><span id="__span-12-7"><a id="__codelineno-12-7" name="__codelineno-12-7" href="#__codelineno-12-7"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;You only speak Spanish.&quot;</span><span class="p">,</span>
-</span><span id="__span-12-8"><a id="__codelineno-12-8" name="__codelineno-12-8" href="#__codelineno-12-8"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-5-mini&quot;</span><span class="p">,</span>  <span class="c1"># (1)!</span>
+</span><span id="__span-12-8"><a id="__codelineno-12-8" name="__codelineno-12-8" href="#__codelineno-12-8"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">,</span>  <span class="c1"># (1)!</span>
 </span><span id="__span-12-9"><a id="__codelineno-12-9" name="__codelineno-12-9" href="#__codelineno-12-9"></a><span class="p">)</span>
 </span><span id="__span-12-10"><a id="__codelineno-12-10" name="__codelineno-12-10" href="#__codelineno-12-10"></a>
 </span><span id="__span-12-11"><a id="__codelineno-12-11" name="__codelineno-12-11" href="#__codelineno-12-11"></a><span class="n">english_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
@@ -3143,7 +3165,7 @@
 </span><span id="__span-12-20"><a id="__codelineno-12-20" name="__codelineno-12-20" href="#__codelineno-12-20"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Triage agent&quot;</span><span class="p">,</span>
 </span><span id="__span-12-21"><a id="__codelineno-12-21" name="__codelineno-12-21" href="#__codelineno-12-21"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Handoff to the appropriate agent based on the language of the request.&quot;</span><span class="p">,</span>
 </span><span id="__span-12-22"><a id="__codelineno-12-22" name="__codelineno-12-22" href="#__codelineno-12-22"></a>    <span class="n">handoffs</span><span class="o">=</span><span class="p">[</span><span class="n">spanish_agent</span><span class="p">,</span> <span class="n">english_agent</span><span class="p">],</span>
-</span><span id="__span-12-23"><a id="__codelineno-12-23" name="__codelineno-12-23" href="#__codelineno-12-23"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-5.6-sol&quot;</span><span class="p">,</span>
+</span><span id="__span-12-23"><a id="__codelineno-12-23" name="__codelineno-12-23" href="#__codelineno-12-23"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">,</span>
 </span><span id="__span-12-24"><a id="__codelineno-12-24" name="__codelineno-12-24" href="#__codelineno-12-24"></a><span class="p">)</span>
 </span><span id="__span-12-25"><a id="__codelineno-12-25" name="__codelineno-12-25" href="#__codelineno-12-25"></a>
 </span><span id="__span-12-26"><a id="__codelineno-12-26" name="__codelineno-12-26" href="#__codelineno-12-26"></a>
@@ -3267,7 +3289,7 @@
 </span><span id="__span-18-2"><a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a>
 </span><span id="__span-18-3"><a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
 </span><span id="__span-18-4"><a id="__codelineno-18-4" name="__codelineno-18-4" href="#__codelineno-18-4"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">,</span>
-</span><span id="__span-18-5"><a id="__codelineno-18-5" name="__codelineno-18-5" href="#__codelineno-18-5"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-5.6-sol&quot;</span><span class="p">,</span>
+</span><span id="__span-18-5"><a id="__codelineno-18-5" name="__codelineno-18-5" href="#__codelineno-18-5"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">,</span>
 </span><span id="__span-18-6"><a id="__codelineno-18-6" name="__codelineno-18-6" href="#__codelineno-18-6"></a>    <span class="n">model_settings</span><span class="o">=</span><span class="n">ModelSettings</span><span class="p">(</span>
 </span><span id="__span-18-7"><a id="__codelineno-18-7" name="__codelineno-18-7" href="#__codelineno-18-7"></a>        <span class="n">retry</span><span class="o">=</span><span class="n">ModelRetrySettings</span><span class="p">(</span>
 </span><span id="__span-18-8"><a id="__codelineno-18-8" name="__codelineno-18-8" href="#__codelineno-18-8"></a>            <span class="n">max_retries</span><span class="o">=</span><span class="mi">4</span><span class="p">,</span>
@@ -3412,7 +3434,9 @@
 <li><a class="autorefs autorefs-internal" title="OpenAIChatCompletionsModel" href="../../ref/models/openai_chatcompletions/#agents.models.openai_chatcompletions.OpenAIChatCompletionsModel"><code>OpenAIChatCompletionsModel</code></a>을 사용합니다. 코드 예제는 <a href="https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/">여기</a>에 있습니다.</li>
 </ol>
 <h3 id="chat-completions-compatibility-options">Chat Completions 호환성 옵션</h3>
-<p>Chat Completions를 통해 라우팅하면 SDK는 Chat Completions에서 전송할 수 없는 Responses 전용 필드를 자동으로 삭제하여 호환성을 유지합니다. 여기에는 <code>previous_response_id</code>, <code>conversation_id</code>, Responses API의 <code>prompt</code> 필드 또는 텍스트 전용이 아닌 도구 출력 등이 포함됩니다. 개발 중 이러한 불일치를 즉시 실패로 처리하려면 OpenAI 공급자에서 엄격한 기능 검증을 활성화합니다.</p>
+<p>Chat Completions 실행을 시작할 때는 <code>conversation_id</code>와 <code>previous_response_id</code>를 생략하고 <code>auto_previous_response_id=False</code>를 유지하세요. 그렇지 않으면 Runner가 대응하는 호출 없이 도구 결과만 보낼 수 있습니다. 실행을 재개할 때 이러한 기본값을 사용하면 <code>RunState</code>에 저장된 설정은 변경되지 않습니다.</p>
+<p><a href="../running_agents/#choose-a-memory-strategy">여러 실행 사이에 대화 기록을 유지하려면</a> 세션을 사용하거나 다음 사용자 메시지와 함께 <code>result.to_input_list()</code>를 전달하세요. <code>call_model_input_filter</code>에서 데이터를 가린다면 Runner가 이전 항목을 입력에 포함할 때마다 해당 항목을 확인하세요.</p>
+<p>OpenAI Chat Completions 어댑터는 명시적인 대화 ID, 응답 ID 또는 재사용 가능한 프롬프트를 무시할 때 경고합니다. 텍스트가 없는 도구 결과를 다른 값으로 대체할 때도 경고합니다. 이러한 경우 오류를 발생시키려면 <code>strict_feature_validation=True</code>를 설정하세요. <code>auto_previous_response_id=True</code>만 설정한 새 실행에는 검증할 응답 ID가 없습니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-19-1"><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">OpenAIProvider</span><span class="p">,</span> <span class="n">RunConfig</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-19-2"><a id="__codelineno-19-2" name="__codelineno-19-2" href="#__codelineno-19-2"></a>
 </span><span id="__span-19-3"><a id="__codelineno-19-3" name="__codelineno-19-3" href="#__codelineno-19-3"></a><span class="n">provider</span> <span class="o">=</span> <span class="n">OpenAIProvider</span><span class="p">(</span>
@@ -3439,6 +3463,9 @@
 </span><span id="__span-20-6"><a id="__codelineno-20-6" name="__codelineno-20-6" href="#__codelineno-20-6"></a><span class="p">)</span>
 </span></code></pre></div>
 <p><a class="autorefs autorefs-internal" title="MultiProvider" href="../ref/models/multi_provider/#agents.models.multi_provider.MultiProvider"><code>MultiProvider</code></a>에는 <code>openai_buffer_streamed_tool_calls=True</code>를 사용합니다.</p>
+<h3 id="missing-tool-results-on-later-turns">이후 턴에서 도구 결과가 누락되는 경우</h3>
+<p>Chat Completions 요청에서 저장된 도구 결과가 누락되면 <code>await session.get_items()</code>로 기록을 읽고 <code>call_id</code> 값을 <code>function_call</code> 항목 간에 비교하세요. 여러 턴에 걸쳐 서로 다른 호출이 같은 ID를 사용하면 Runner가 이전 결과를 생략하고 가장 최근 호출을 잘못된 사용자 메시지에 연결해 전송할 수 있습니다.</p>
+<p>공급자나 게이트웨이는 대화에서 새로 생성되는 각 호출에 고유한 ID를 부여하고, 같은 호출을 다시 전송할 때는 원래 ID를 유지해야 합니다. 공급자나 게이트웨이를 업데이트해도 기존 세션 기록은 변경되지 않습니다.</p>
 <h3 id="structured-outputs-support">structured outputs 지원</h3>
 <p>일부 모델 공급자는 <a href="https://platform.openai.com/docs/guides/structured-outputs">structured outputs</a>를 지원하지 않습니다. 이 경우 다음과 유사한 오류가 발생하기도 합니다.</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-21-1"><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>BadRequestError: Error code: 400 - {&#39;error&#39;: {&#39;message&#39;: &quot;&#39;response_format.type&#39; : value is not one of the allowed values [&#39;text&#39;,&#39;json_object&#39;]&quot;, &#39;type&#39;: &#39;invalid_request_error&#39;}}

@@ -1572,6 +1572,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#credentials-across-handoffs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        任务转移前后的凭据
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#mcp-tool-outputs-text-images-and-other-content" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2051,6 +2062,17 @@
     <span class="md-ellipsis">
       
         使用 tool_meta_resolver 的每次调用元数据
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#credentials-across-handoffs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        任务转移前后的凭据
       
     </span>
   </a>
@@ -2541,30 +2563,38 @@
 </span><span id="__span-6-16"><a id="__codelineno-6-16" name="__codelineno-6-16" href="#__codelineno-6-16"></a>            <span class="s2">&quot;timeout&quot;</span><span class="p">:</span> <span class="mi">10</span><span class="p">,</span>
 </span><span id="__span-6-17"><a id="__codelineno-6-17" name="__codelineno-6-17" href="#__codelineno-6-17"></a>        <span class="p">},</span>
 </span><span id="__span-6-18"><a id="__codelineno-6-18" name="__codelineno-6-18" href="#__codelineno-6-18"></a>        <span class="n">cache_tools_list</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-</span><span id="__span-6-19"><a id="__codelineno-6-19" name="__codelineno-6-19" href="#__codelineno-6-19"></a>        <span class="n">max_retry_attempts</span><span class="o">=</span><span class="mi">3</span><span class="p">,</span>
-</span><span id="__span-6-20"><a id="__codelineno-6-20" name="__codelineno-6-20" href="#__codelineno-6-20"></a>    <span class="p">)</span> <span class="k">as</span> <span class="n">server</span><span class="p">:</span>
-</span><span id="__span-6-21"><a id="__codelineno-6-21" name="__codelineno-6-21" href="#__codelineno-6-21"></a>        <span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-6-22"><a id="__codelineno-6-22" name="__codelineno-6-22" href="#__codelineno-6-22"></a>            <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">,</span>
-</span><span id="__span-6-23"><a id="__codelineno-6-23" name="__codelineno-6-23" href="#__codelineno-6-23"></a>            <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use the MCP tools to answer the questions.&quot;</span><span class="p">,</span>
-</span><span id="__span-6-24"><a id="__codelineno-6-24" name="__codelineno-6-24" href="#__codelineno-6-24"></a>            <span class="n">mcp_servers</span><span class="o">=</span><span class="p">[</span><span class="n">server</span><span class="p">],</span>
-</span><span id="__span-6-25"><a id="__codelineno-6-25" name="__codelineno-6-25" href="#__codelineno-6-25"></a>            <span class="n">model_settings</span><span class="o">=</span><span class="n">ModelSettings</span><span class="p">(</span><span class="n">tool_choice</span><span class="o">=</span><span class="s2">&quot;required&quot;</span><span class="p">),</span>
-</span><span id="__span-6-26"><a id="__codelineno-6-26" name="__codelineno-6-26" href="#__codelineno-6-26"></a>        <span class="p">)</span>
-</span><span id="__span-6-27"><a id="__codelineno-6-27" name="__codelineno-6-27" href="#__codelineno-6-27"></a>
-</span><span id="__span-6-28"><a id="__codelineno-6-28" name="__codelineno-6-28" href="#__codelineno-6-28"></a>        <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Add 7 and 22.&quot;</span><span class="p">)</span>
-</span><span id="__span-6-29"><a id="__codelineno-6-29" name="__codelineno-6-29" href="#__codelineno-6-29"></a>        <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>
+</span><span id="__span-6-19"><a id="__codelineno-6-19" name="__codelineno-6-19" href="#__codelineno-6-19"></a>    <span class="p">)</span> <span class="k">as</span> <span class="n">server</span><span class="p">:</span>
+</span><span id="__span-6-20"><a id="__codelineno-6-20" name="__codelineno-6-20" href="#__codelineno-6-20"></a>        <span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-6-21"><a id="__codelineno-6-21" name="__codelineno-6-21" href="#__codelineno-6-21"></a>            <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">,</span>
+</span><span id="__span-6-22"><a id="__codelineno-6-22" name="__codelineno-6-22" href="#__codelineno-6-22"></a>            <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use the MCP tools to answer the questions.&quot;</span><span class="p">,</span>
+</span><span id="__span-6-23"><a id="__codelineno-6-23" name="__codelineno-6-23" href="#__codelineno-6-23"></a>            <span class="n">mcp_servers</span><span class="o">=</span><span class="p">[</span><span class="n">server</span><span class="p">],</span>
+</span><span id="__span-6-24"><a id="__codelineno-6-24" name="__codelineno-6-24" href="#__codelineno-6-24"></a>            <span class="n">model_settings</span><span class="o">=</span><span class="n">ModelSettings</span><span class="p">(</span><span class="n">tool_choice</span><span class="o">=</span><span class="s2">&quot;required&quot;</span><span class="p">),</span>
+</span><span id="__span-6-25"><a id="__codelineno-6-25" name="__codelineno-6-25" href="#__codelineno-6-25"></a>        <span class="p">)</span>
+</span><span id="__span-6-26"><a id="__codelineno-6-26" name="__codelineno-6-26" href="#__codelineno-6-26"></a>
+</span><span id="__span-6-27"><a id="__codelineno-6-27" name="__codelineno-6-27" href="#__codelineno-6-27"></a>        <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Add 7 and 22.&quot;</span><span class="p">)</span>
+</span><span id="__span-6-28"><a id="__codelineno-6-28" name="__codelineno-6-28" href="#__codelineno-6-28"></a>        <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>
+</span><span id="__span-6-29"><a id="__codelineno-6-29" name="__codelineno-6-29" href="#__codelineno-6-29"></a>
 </span><span id="__span-6-30"><a id="__codelineno-6-30" name="__codelineno-6-30" href="#__codelineno-6-30"></a>
-</span><span id="__span-6-31"><a id="__codelineno-6-31" name="__codelineno-6-31" href="#__codelineno-6-31"></a>
-</span><span id="__span-6-32"><a id="__codelineno-6-32" name="__codelineno-6-32" href="#__codelineno-6-32"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
+</span><span id="__span-6-31"><a id="__codelineno-6-31" name="__codelineno-6-31" href="#__codelineno-6-31"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 <p>构造函数还接受以下选项：</p>
 <ul>
-<li><code>client_session_timeout_seconds</code> 控制 MCP ClientSession 的读取超时。可由 <code>datetime.timedelta</code> 表示且至少为一微秒的有限正值会设置有限超时；<code>None</code> 和 <code>0</code> 会禁用超时。构造服务器时会拒绝其他值。</li>
+<li><code>client_session_timeout_seconds</code> 控制 MCP ClientSession 的读取超时，默认值为 <code>5</code> 秒，适用于 <code>MCPServerStdio</code>、<code>MCPServerSse</code> 和 <code>MCPServerStreamableHttp</code>。可由 <code>datetime.timedelta</code> 表示且至少为一微秒的有限正值会设置有限超时。<code>None</code> 和 <code>0</code> 会禁用超时。构造服务器时会拒绝其他值。</li>
 <li><code>use_structured_content</code> 控制是否优先使用 <code>tool_result.structured_content</code> 而非文本输出。</li>
-<li><code>max_retry_attempts</code> 和 <code>retry_backoff_seconds_base</code> 为 <code>list_tools()</code> 和 <code>call_tool()</code> 添加自动重试。</li>
+<li>
+<p><code>max_retry_attempts</code> 限制 SDK 在此服务器上重试 <code>list_tools()</code> 和 <code>call_tool()</code> 的次数。默认值（<code>0</code>）禁用这些重试。<code>-1</code> 表示不限制重试次数。</p>
+<p>如果工具已发起退款，但响应丢失，重试可能导致再次退款。只有当你在该服务器上调用的每个工具都可以安全地重复执行时，才应启用重试。例如，如果支付服务对每个幂等键只执行一次退款，退款工具就可以在每次尝试中复用相同的幂等键。否则，请保持重试关闭。再次尝试前，请先确认服务已处理完第一次请求，且未实际执行该操作。</p>
+</li>
+<li>
+<p><code>retry_backoff_seconds_base</code> 设置指数退避的基础延迟，单位为秒。</p>
+</li>
+<li><code>retry_backoff_seconds_max</code> 限制重试之间的延迟，单位为秒。<code>None</code>（默认值）表示不设置指数退避的延迟上限。</li>
+<li><code>max_list_pages</code> 限制 <code>list_tools()</code> 或 <code>list_prompts()</code> 自动分页时，每次调用成功获取的页数。<code>None</code>（默认值）表示不限制页数。设置正整数上限后，如果在允许的最后一页完成分页，调用仍会成功。如果还需继续分页，则抛出 <code>UserError</code>，且不返回或缓存部分列表。</li>
 <li><code>tool_filter</code> 允许你仅公开工具的一个子集（请参阅<a href="#tool-filtering">工具筛选</a>）。</li>
 <li><code>require_approval</code> 为本地 MCP 工具启用人在回路审批策略。</li>
 <li><code>failure_error_function</code> 用于自定义模型可见的 MCP 工具失败消息；将其设置为 <code>None</code> 可改为抛出错误。</li>
 <li><code>tool_meta_resolver</code> 会在 <code>call_tool()</code> 之前注入每次调用的 MCP <code>_meta</code> 载荷。</li>
+<li><code>custom_data_extractor</code> 接收 <code>MCPToolCustomDataContext</code>，并为发出的 MCP 工具输出项返回仅供 SDK 使用的自定义数据。</li>
 </ul>
 <h3 id="approval-policies-for-local-mcp-servers">本地 MCP 服务器的审批策略</h3>
 <p><code>MCPServerStdio</code>、<code>MCPServerSse</code> 和 <code>MCPServerStreamableHttp</code> 均接受 <code>require_approval</code>。</p>
@@ -2576,12 +2606,15 @@
 <li>分组对象：<code>{"always": {"tool_names": [...]}, "never": {"tool_names": [...]}}</code>。</li>
 <li>签名为 <code>(run_context, agent, tool) -&gt; bool | Awaitable[bool]</code> 的同步或异步可调用对象。返回 <code>True</code> 表示要求审批，返回 <code>False</code> 表示无需审批即可允许调用。</li>
 </ul>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">async</span> <span class="k">with</span> <span class="n">MCPServerStreamableHttp</span><span class="p">(</span>
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Filesystem MCP&quot;</span><span class="p">,</span>
-</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;url&quot;</span><span class="p">:</span> <span class="s2">&quot;http://localhost:8000/mcp&quot;</span><span class="p">},</span>
-</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>    <span class="n">require_approval</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;always&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;tool_names&quot;</span><span class="p">:</span> <span class="p">[</span><span class="s2">&quot;delete_file&quot;</span><span class="p">]}},</span>
-</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a><span class="p">)</span> <span class="k">as</span> <span class="n">server</span><span class="p">:</span>
-</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>    <span class="o">...</span>
+<p>按工具指定的映射和分组对象都按 MCP 工具名称进行精确匹配。未列出的工具无需审批即可运行，包括服务器之后新增的工具。<code>"*"</code> 仅匹配名为 <code>*</code> 的工具。</p>
+<p>设置 <code>require_approval="always"</code> 可要求所有工具都经过审批。如果需要设置例外，请使用可调用对象。以下示例要求除 <code>list_files</code> 以外的每个工具都经过审批。</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.mcp</span><span class="w"> </span><span class="kn">import</span> <span class="n">MCPServerStreamableHttp</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="n">server</span> <span class="o">=</span> <span class="n">MCPServerStreamableHttp</span><span class="p">(</span>
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Filesystem MCP&quot;</span><span class="p">,</span>
+</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>    <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;url&quot;</span><span class="p">:</span> <span class="s2">&quot;http://localhost:8000/mcp&quot;</span><span class="p">},</span>
+</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>    <span class="n">require_approval</span><span class="o">=</span><span class="k">lambda</span> <span class="n">run_context</span><span class="p">,</span> <span class="n">agent</span><span class="p">,</span> <span class="n">tool</span><span class="p">:</span> <span class="n">tool</span><span class="o">.</span><span class="n">name</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">{</span><span class="s2">&quot;list_files&quot;</span><span class="p">},</span>
+</span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="p">)</span>
 </span></code></pre></div>
 <p>该可调用对象会接收当前 <code>RunContextWrapper</code>、智能体和原始 MCP SDK <code>Tool</code>，其中包括 <code>tool.annotations</code>。可调用对象可以使用应用程序上下文或工具元数据来决定是否需要审批。服务器提供的注解仅作为参考提示；只有当应用程序信任服务器的分类时，才应使用这些注解绕过审批。</p>
 <p>与 <code>FunctionTool.needs_approval</code> 可调用对象不同，本地 MCP <code>require_approval</code> 可调用对象不会接收特定调用的参数或调用 ID。</p>
@@ -2607,6 +2640,10 @@
 </span><span id="__span-8-16"><a id="__codelineno-8-16" name="__codelineno-8-16" href="#__codelineno-8-16"></a><span class="p">)</span>
 </span></code></pre></div>
 <p>如果运行上下文是 Pydantic 模型、数据类或自定义类，请改用属性访问来读取租户 ID。</p>
+<h3 id="credentials-across-handoffs">任务转移前后的凭据</h3>
+<p>如果两个智能体共用同一个 <code>MCPServerStreamableHttp</code> 实例，且该实例的 <code>Authorization</code> 标头在 <code>params["headers"]</code> 中设为固定值，那么 MCP 服务器在任务转移前后收到的凭据都相同。</p>
+<p>如果服务器需要区分这两个智能体，请为每个智能体分别创建一个 <code>MCPServerStreamableHttp</code> 实例。两个实例可以使用相同的 URL。为每个实例设置凭据，让服务器能够验证该凭据是否属于对应的智能体。将各实例传入对应智能体的 <code>mcp_servers</code> 列表。</p>
+<p>每次工具调用时，MCP 服务器都必须验证凭据，并检查调用方是否有权使用该工具访问所请求的资源。客户端可以通过 <code>tool_meta_resolver</code> 在 <code>_meta</code> 中填入任意智能体名称。请将这个未经签名的标签用于日志记录，绝不要据此授予访问权限。</p>
 <h3 id="mcp-tool-outputs-text-images-and-other-content">MCP 工具输出：文本、图像及其他内容</h3>
 <p>当 MCP 结果使用其内容块时，SDK 会将文本内容作为文本输出转发，并将图像内容映射为工具输出中的图像类型条目。对于其他 MCP 内容块类型（包括音频和资源块），SDK 会转发文本输出，其值为该块的有效 JSON 序列化结果。包含多个内容块的响应会作为输出项列表转发。如果 <code>use_structured_content=True</code> 选择了非空且无错误的 <code>structuredContent</code> 载荷，则该结构化载荷优先于这些内容块。结构化内容缺失或为空时，会回退到内容块。</p>
 <h2 id="3-http-with-sse-mcp-servers">3. 采用 SSE 的 HTTP MCP 服务器</h2>
@@ -2652,15 +2689,21 @@
 </span><span id="__span-10-11"><a id="__codelineno-10-11" name="__codelineno-10-11" href="#__codelineno-10-11"></a>        <span class="s2">&quot;command&quot;</span><span class="p">:</span> <span class="s2">&quot;npx&quot;</span><span class="p">,</span>
 </span><span id="__span-10-12"><a id="__codelineno-10-12" name="__codelineno-10-12" href="#__codelineno-10-12"></a>        <span class="s2">&quot;args&quot;</span><span class="p">:</span> <span class="p">[</span><span class="s2">&quot;-y&quot;</span><span class="p">,</span> <span class="s2">&quot;@modelcontextprotocol/server-filesystem&quot;</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">samples_dir</span><span class="p">)],</span>
 </span><span id="__span-10-13"><a id="__codelineno-10-13" name="__codelineno-10-13" href="#__codelineno-10-13"></a>    <span class="p">},</span>
-</span><span id="__span-10-14"><a id="__codelineno-10-14" name="__codelineno-10-14" href="#__codelineno-10-14"></a><span class="p">)</span> <span class="k">as</span> <span class="n">server</span><span class="p">:</span>
-</span><span id="__span-10-15"><a id="__codelineno-10-15" name="__codelineno-10-15" href="#__codelineno-10-15"></a>    <span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-10-16"><a id="__codelineno-10-16" name="__codelineno-10-16" href="#__codelineno-10-16"></a>        <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">,</span>
-</span><span id="__span-10-17"><a id="__codelineno-10-17" name="__codelineno-10-17" href="#__codelineno-10-17"></a>        <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use the files in the sample directory to answer questions.&quot;</span><span class="p">,</span>
-</span><span id="__span-10-18"><a id="__codelineno-10-18" name="__codelineno-10-18" href="#__codelineno-10-18"></a>        <span class="n">mcp_servers</span><span class="o">=</span><span class="p">[</span><span class="n">server</span><span class="p">],</span>
-</span><span id="__span-10-19"><a id="__codelineno-10-19" name="__codelineno-10-19" href="#__codelineno-10-19"></a>    <span class="p">)</span>
-</span><span id="__span-10-20"><a id="__codelineno-10-20" name="__codelineno-10-20" href="#__codelineno-10-20"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;List the files available to you.&quot;</span><span class="p">)</span>
-</span><span id="__span-10-21"><a id="__codelineno-10-21" name="__codelineno-10-21" href="#__codelineno-10-21"></a>    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>
+</span><span id="__span-10-14"><a id="__codelineno-10-14" name="__codelineno-10-14" href="#__codelineno-10-14"></a>    <span class="n">client_session_timeout_seconds</span><span class="o">=</span><span class="mi">30</span><span class="p">,</span>
+</span><span id="__span-10-15"><a id="__codelineno-10-15" name="__codelineno-10-15" href="#__codelineno-10-15"></a><span class="p">)</span> <span class="k">as</span> <span class="n">server</span><span class="p">:</span>
+</span><span id="__span-10-16"><a id="__codelineno-10-16" name="__codelineno-10-16" href="#__codelineno-10-16"></a>    <span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-10-17"><a id="__codelineno-10-17" name="__codelineno-10-17" href="#__codelineno-10-17"></a>        <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">,</span>
+</span><span id="__span-10-18"><a id="__codelineno-10-18" name="__codelineno-10-18" href="#__codelineno-10-18"></a>        <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use the files in the sample directory to answer questions.&quot;</span><span class="p">,</span>
+</span><span id="__span-10-19"><a id="__codelineno-10-19" name="__codelineno-10-19" href="#__codelineno-10-19"></a>        <span class="n">mcp_servers</span><span class="o">=</span><span class="p">[</span><span class="n">server</span><span class="p">],</span>
+</span><span id="__span-10-20"><a id="__codelineno-10-20" name="__codelineno-10-20" href="#__codelineno-10-20"></a>    <span class="p">)</span>
+</span><span id="__span-10-21"><a id="__codelineno-10-21" name="__codelineno-10-21" href="#__codelineno-10-21"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;List the files available to you.&quot;</span><span class="p">)</span>
+</span><span id="__span-10-22"><a id="__codelineno-10-22" name="__codelineno-10-22" href="#__codelineno-10-22"></a>    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>
 </span></code></pre></div>
+<div class="admonition tip">
+<p class="admonition-title">包运行工具的冷启动</p>
+<p><code>npx -y</code> 和 <code>uvx</code> 等包运行工具可能会在 MCP 服务器启动前下载包。请在连接前安装所需的包，避免在建立连接时花时间下载。</p>
+<p>此示例增大了 <code>client_session_timeout_seconds</code>，为初始化和后续会话请求留出更多时间。使用 MCP Python SDK v1 时，该设置也可以为初始化期间的包下载留出时间。使用 MCP Python SDK v2 时，初始 <code>server/discover</code> 请求有单独的超时，该设置不会改变此超时。若 v2 的冷启动较慢，请预先安装所需的包。仅延长会话超时无法控制连接建立过程中的所有阶段。</p>
+</div>
 <h2 id="5-mcp-server-manager">5. MCP 服务器管理器</h2>
 <p>如果有多个 MCP 服务器，请使用 <code>MCPServerManager</code> 预先连接这些服务器，并向智能体公开其中成功连接的服务器子集。有关构造函数选项和重新连接行为，请参阅 <a href="../ref/mcp/manager/">MCPServerManager API 参考</a>。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
@@ -2800,6 +2843,7 @@
 <p>资源仍需显式分页。将 <code>list_resources()</code> 或 <code>list_resource_templates()</code> 返回的 <code>nextCursor</code> 作为 <code>cursor</code> 参数传回，即可获取下一页。</p>
 <h2 id="caching">缓存</h2>
 <p>每次智能体运行都会在每个 MCP 服务器上调用 <code>list_tools()</code>。远程服务器可能引入明显延迟，因此所有 MCP 服务器类都公开 <code>cache_tools_list</code> 选项。仅当你确信工具定义不会频繁变化时，才应将其设置为 <code>True</code>。若稍后需要强制获取最新列表，请在服务器实例上调用 <code>invalidate_tools_cache()</code>。</p>
+<p>设置 <code>cache_tools_list=False</code> 时，<code>call_tool()</code> 仍可能使用上一次获取的工具列表来检查必需参数。如果重新连接同一个服务器实例，请先运行 <code>await server.list_tools()</code>，再直接调用 <code>server.call_tool()</code>。如果使用动态工具筛选器，请将 <code>run_context</code> 和 <code>agent</code> 传给 <code>list_tools()</code>。</p>
 <p>启用缓存后，每个 <code>list_tools()</code> 结果都会包含缓存工具定义的独立副本，其中包括嵌套输入模式。动态工具筛选器回调也会检查独立副本。因此，修改返回的工具或筛选器收到的工具不会更改服务器的缓存模式，也不会影响后续 <code>list_tools()</code> 结果。</p>
 <h2 id="tracing">追踪</h2>
 <p><a href="../tracing/">追踪</a>会自动捕获 MCP 活动，包括：</p>
