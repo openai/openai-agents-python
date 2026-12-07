@@ -163,7 +163,7 @@ async fn serve(
             let request = match serde_json::from_str(&message)? {
                 JSONRPCMessage::Request(request) => request,
                 // An interrupt or callback may arrive after the terminal event.
-                JSONRPCMessage::Notification(n) if n.method == "interrupt" => continue,
+                JSONRPCMessage::Notification(n) if n.method == "interrupt" || n.method == "stop_after_step" => continue,
                 JSONRPCMessage::Response(_) => continue,
                 _ => bail!("expected a request"),
             };

@@ -250,6 +250,7 @@ struct RootRequests {
     failed: Arc<Mutex<Option<String>>>,
     remaining: Mutex<Option<u64>>,
     transfer: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    stop_after_step: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     other_usage: ThreadUsage,
     // Request-only observers need a generation tag but no reply payload.
     model_observer: OnceLock<Option<Output>>,
@@ -290,6 +291,13 @@ impl ModelRequestContributor for RootRequests {
         Box::pin(async move {
             if self.root.get().map(String::as_str) != Some(thread_id) {
                 return false;
+            }
+            let stop = self.stop_after_step.lock().unwrap().take();
+            if let Some(ready) = stop
+                && ready.send(()).is_ok()
+            {
+                // All current tools have settled; interrupt only the pending generation.
+                std::future::pending::<()>().await;
             }
             if *self.remaining.lock().unwrap() == Some(0) {
                 return true;
@@ -1063,6 +1071,10 @@ pub async fn run_turn(
     if let Ok(mut failed) = session.requests.failed.lock() {
         *failed = None;
     }
+    *session.requests.stop_after_step.lock().unwrap() = None;
+    let (stop_ready, mut stop_requested) = tokio::sync::oneshot::channel();
+    let mut stop_ready = Some(stop_ready);
+    let mut gracefully_stopped = false;
     let continuing = session.resume_turn.is_some();
     let submission = if let Some(turn_id) = session.resume_turn.take() {
         thread
@@ -1105,6 +1117,13 @@ pub async fn run_turn(
     let mut stopping = false;
     loop {
         let (id, source, msg) = tokio::select! {
+            Ok(()) = &mut stop_requested, if !stopping && completed.is_none() => {
+                gracefully_stopped = true;
+                stopping = true;
+                thread.submit(Op::Interrupt).await?;
+                children.refresh(true).await?;
+                continue;
+            }
             _ = created.recv() => {
                 children.refresh(stopping).await?;
                 continue;
@@ -1134,6 +1153,13 @@ pub async fn run_turn(
             line = input.recv() => {
                 let line = line.context("client disconnected during turn")?;
                 match serde_json::from_str(&line)? {
+                    JSONRPCMessage::Notification(n) if n.method == "stop_after_step" => {
+                        if !stopping && completed.is_none() && n.params.unwrap_or_default()["request_id"] == json!(request_id) {
+                            if let Some(ready) = stop_ready.take() {
+                                *session.requests.stop_after_step.lock().unwrap() = Some(ready);
+                            }
+                        }
+                    }
                     JSONRPCMessage::Notification(n) if n.method == "interrupt" => {
                         if !stopping && n.params.unwrap_or_default()["request_id"] == json!(request_id) {
                             stopping = true;
@@ -1214,7 +1240,11 @@ pub async fn run_turn(
                         event.turn_id.as_ref() == Some(&turn_id),
                         "unexpected interrupted turn"
                     );
-                    completed = Some(json!({"interrupted": true}));
+                    completed = Some(if gracefully_stopped {
+                        json!({"stopped": true})
+                    } else {
+                        json!({"interrupted": true})
+                    });
                     children.refresh(true).await?;
                     continue;
                 }

@@ -105,6 +105,7 @@ class _TurnControl:
         self._hooks = hooks
         self._context = context
         self.stopping = False
+        self._stop_after_step = False
         self._engine: _NativeEngine | None = None
         self._request_id: int | None = None
         self.failure: BaseException | None = None
@@ -117,6 +118,16 @@ class _TurnControl:
         self._request_id = request_id
         if self.stopping:
             self._send_interrupt()
+        elif self._stop_after_step:
+            self.stop_after_step()
+
+    def stop_after_step(self) -> None:
+        self._stop_after_step = True
+        if self._engine is not None and not self.stopping:
+            _write(
+                self._engine,
+                {"method": "stop_after_step", "params": {"request_id": self._request_id}},
+            )
 
     def interrupt(self) -> None:
         if self.stopping:
@@ -830,7 +841,8 @@ def _turn_result(
         raise error
     return RunResult(
         turn_id=data["turn_id"],
-        final_output=data["final_output"],
+        final_output=None if data.get("stopped") else data["final_output"],
+        stopped=data.get("stopped", False),
         new_items=items,
         usage=usage,
         state=state,
