@@ -7,7 +7,7 @@ use codex_core::config::Config;
 use codex_core_api::{AbsolutePathBuf, CodexThread, DynamicToolSpec, EventMsg, ThreadManager};
 use codex_history::{InitialHistory, ResponseItemEnvelope, ResumedHistory, RolloutItem};
 use codex_protocol::AgentPath;
-use codex_protocol::dynamic_tools::DynamicToolResponse;
+use codex_protocol::dynamic_tools::{DynamicToolCallRequest, DynamicToolResponse};
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::{ContentItem, ContentItemMetadata, ResponseItem};
 use codex_protocol::protocol::{
@@ -54,10 +54,114 @@ struct ToolRecovery {
 #[derive(Serialize, Deserialize)]
 struct RecoveredTool {
     name: String,
+    arguments: serde_json::Value,
     output: Option<DynamicToolResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval: Option<PendingApproval>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingApproval {
+    request: DynamicToolCallRequest,
+    original_arguments: serde_json::Value,
+    declaration: serde_json::Value,
 }
 
 impl ConversationState {
+    pub fn pending_tool_call(&self, turn_id: &str, call_id: &str) -> Result<serde_json::Value> {
+        use codex_protocol::dynamic_tools::DynamicToolSpec;
+        use serde_json::{Value, json};
+
+        ensure!(
+            self.version == 10 && self.children.is_empty(),
+            "invalid approval snapshot"
+        );
+        let recovery = self.recovery.as_ref().context("missing recovery")?;
+        ensure!(
+            recovery.version == 1 && recovery.turn_id == turn_id,
+            "wrong approval turn"
+        );
+        let call = recovery
+            .calls
+            .get(call_id)
+            .context("missing pending call")?;
+        let pending = call.approval.as_ref().context("call is not pending")?;
+        let request = &pending.request;
+        ensure!(
+            call.output.is_none()
+                && request.call_id == call_id
+                && request.turn_id == turn_id
+                && request.namespace.is_none()
+                && request.tool == call.name
+                && request.arguments == call.arguments,
+            "invalid pending request"
+        );
+        ensure!(
+            matches!(self.history.items.last(), Some(RolloutItem::EventMsg(EventMsg::TurnAborted(e)))
+            if e.turn_id.as_deref() == Some(turn_id) && e.reason == TurnAbortReason::Interrupted
+                && e.error.is_none()),
+            "invalid pending interruption"
+        );
+        let mut in_turn = false;
+        let mut found = false;
+        for item in &self.history.items {
+            if let RolloutItem::EventMsg(EventMsg::TurnStarted(event)) = item {
+                in_turn = event.turn_id == turn_id;
+            }
+            if !in_turn {
+                continue;
+            }
+            if let RolloutItem::ResponseItem(row) = item {
+                match &row.item {
+                    ResponseItem::FunctionCall {
+                        call_id: id,
+                        name,
+                        namespace,
+                        arguments,
+                        ..
+                    } if id == call_id => {
+                        ensure!(
+                            !found
+                                && name == &request.tool
+                                && namespace.is_none()
+                                && serde_json::from_str::<Value>(arguments)?
+                                    == pending.original_arguments,
+                            "pending request does not match native history"
+                        );
+                        found = true;
+                    }
+                    ResponseItem::FunctionCallOutput {
+                        call_id: Some(id), ..
+                    } if id == call_id => {
+                        bail!("pending call already has a result");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ensure!(found, "missing original call");
+        let catalog = codex_history::latest_dynamic_tools(&self.history.items)
+            .context("missing original tools")?;
+        let declared = catalog
+            .iter()
+            .find_map(|tool| match tool {
+                DynamicToolSpec::Function(tool) if tool.name == request.tool => Some(tool),
+                _ => None,
+            })
+            .context("missing original tool")?;
+        ensure!(
+            pending.declaration["name"] == declared.name
+                && pending.declaration["parameters"] == declared.input_schema
+                && pending.declaration["description"] == declared.description
+                && pending.declaration["defer_loading"] == declared.defer_loading,
+            "pending declaration does not match native history"
+        );
+        Ok(
+            json!({"kind": "function_tool", "thread_id": self.history.thread_id,
+            "turn_id": turn_id, "call_id": call_id, "details": request}),
+        )
+    }
+
     pub fn thread_usage(&self) -> Option<&TokenUsage> {
         self.history.items.iter().rev().find_map(|item| match item {
             RolloutItem::TokenUsageRecord(record) => Some(&record.thread_token_usage),

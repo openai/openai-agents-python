@@ -44,6 +44,7 @@ from openai_agents.codex.usage import TokenUsage
 if TYPE_CHECKING:
     from openai_agents.codex.agent import Agent
     from openai_agents.codex.approvals import ApprovalRequest
+    from openai_agents.codex.tool import FunctionTool
 
 
 _T = TypeVar("_T")
@@ -497,6 +498,7 @@ class Session:
                 if isinstance(record, _Checkpoint):
                     turn.record = record
                     turn.control.checkpoint = self._checkpoint_tool
+                    turn.control.pending_approval = self._checkpoint_approval
                 try:
                     outcome = await self._forward(turn, text, callbacks)
                 except RunError as stopped:
@@ -587,10 +589,39 @@ class Session:
                 turn.progress = state
                 self._state = deepcopy(state)
 
+    async def _checkpoint_approval(
+        self, request: ApprovalRequest, tool: FunctionTool, arguments: dict[str, Any]
+    ) -> None:
+        from openai_agents.codex._pending_approval import declaration
+        from openai_agents.codex._recovery import version_for
+
+        turn = self._turn
+        assert turn is not None and turn.record is not None
+        async with turn.progress_lock:
+            assert turn.progress is not None
+            state = ConversationState(deepcopy(turn.progress))
+            calls = state["sdk_recovery"]["calls"]
+            if request.call_id in calls:
+                raise RunError("Repeated tool call identity", code="invalid_state")
+            reviewed = deepcopy(request.details)
+            original_arguments = reviewed["arguments"]
+            reviewed["arguments"] = to_jsonable_python(arguments)
+            calls[request.call_id] = {
+                "name": tool.name,
+                "arguments": reviewed["arguments"],
+                "approval": {
+                    "declaration": declaration(tool, arguments),
+                    "request": reviewed,
+                    "original_arguments": original_arguments,
+                },
+            }
+            state["version"] = version_for(calls)
+            await self._save_progress(turn, state)
+
     async def _checkpoint_tool(
         self, request: ApprovalRequest, arguments: dict[str, Any], output: dict[str, Any] | None
     ) -> None:
-        from openai_agents.codex._recovery import _read
+        from openai_agents.codex._recovery import _read, version_for
 
         turn = self._turn
         assert turn is not None and turn.record is not None
@@ -600,16 +631,32 @@ class Session:
             recovery = _read(state)
             assert recovery is not None and recovery["turn_id"] == request.turn_id
             if output is None:
-                if request.call_id in recovery["calls"]:
-                    raise RunError("Repeated tool call identity", code="invalid_state")
-                recovery["calls"][request.call_id] = {
-                    "name": request.details["tool"],
-                    "arguments": to_jsonable_python(arguments),
-                }
+                pending = recovery["calls"].get(request.call_id)
+                if pending is not None:
+                    from openai_agents.codex._pending_approval import declaration
+
+                    assert self._callbacks is not None
+                    tool = self._callbacks.functions[request.details["tool"]]
+                    if (
+                        "approval" not in pending
+                        or declaration(tool, arguments) != pending["approval"]["declaration"]
+                        or to_jsonable_python(arguments) != pending["arguments"]
+                    ):
+                        raise RunError(
+                            "Pending approval bindings changed", code="approval_bindings_changed"
+                        )
+                    del pending["approval"]
+                else:
+                    recovery["calls"][request.call_id] = {
+                        "name": request.details["tool"],
+                        "arguments": to_jsonable_python(arguments),
+                    }
             elif request.call_id in recovery["calls"]:
+                recovery["calls"][request.call_id].pop("approval", None)
                 recovery["calls"][request.call_id]["output"] = deepcopy(output)
             else:
                 return  # Approval or validation rejected the call before dispatch.
+            state["version"] = version_for(recovery["calls"])
             await self._save_progress(turn, state)
 
     async def _model_request(self, generation: str, request: ModelRequest) -> None:

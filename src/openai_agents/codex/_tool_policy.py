@@ -11,11 +11,23 @@ from openai_agents.codex.errors import ToolError
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
-_policy_tasks: set[asyncio.Task[tuple[bool, Any]]] = set()
-# A cancelled task can outlive its caller. A synchronous worker can in turn
-# outlive that task. Bound both lifetimes across all sessions and event loops.
-_evaluations = BoundedSemaphore(32)
-_sync_workers = BoundedSemaphore(32)
+
+
+class _CallbackCapacity:
+    # A cancelled task can outlive its caller. A synchronous worker can in
+    # turn outlive that task. Bound both lifetimes across sessions and loops.
+    def __init__(self) -> None:
+        self.evaluations = BoundedSemaphore(32)
+        self.workers = BoundedSemaphore(32)
+        self.tasks: set[asyncio.Task[tuple[bool, Any]]] = set()
+
+    def finished(self, task: asyncio.Task[tuple[bool, Any]]) -> None:
+        self.tasks.discard(task)
+        self.evaluations.release()
+
+
+_policies = _CallbackCapacity()
+_pending_approvals = _CallbackCapacity()
 
 
 async def _check_guardrail(
@@ -51,12 +63,9 @@ async def _check_guardrail(
     )
 
 
-def _finished(task: asyncio.Task[tuple[bool, Any]]) -> None:
-    _policy_tasks.discard(task)
-    _evaluations.release()
-
-
-async def _evaluate(callback: Callable[[_T], _R | Awaitable[_R]], value: _T) -> tuple[bool, Any]:
+async def _evaluate(
+    callback: Callable[[_T], _R | Awaitable[_R]], value: _T, workers: BoundedSemaphore
+) -> tuple[bool, Any]:
     try:
         if inspect.iscoroutinefunction(callback):
             result = callback(value)
@@ -76,7 +85,7 @@ async def _evaluate(callback: Callable[[_T], _R | Awaitable[_R]], value: _T) -> 
                 except BaseException:
                     outcome = (False, None)
                 finally:
-                    _sync_workers.release()
+                    workers.release()
                 try:
                     loop.call_soon_threadsafe(deliver, outcome)
                 except RuntimeError:
@@ -85,12 +94,12 @@ async def _evaluate(callback: Callable[[_T], _R | Awaitable[_R]], value: _T) -> 
 
             # A stalled synchronous policy must not hold up loop shutdown. Its
             # thread cannot be stopped and must never perform the protected effect.
-            if not _sync_workers.acquire(blocking=False):
+            if not workers.acquire(blocking=False):
                 return False, None
             try:
                 Thread(target=copy_context().run, args=(invoke,), daemon=True).start()
             except BaseException:
-                _sync_workers.release()
+                workers.release()
                 raise
             try:
                 ok, result = await future
@@ -112,23 +121,23 @@ async def _evaluate(callback: Callable[[_T], _R | Awaitable[_R]], value: _T) -> 
 
 
 def _start_policy(
-    callback: Callable[[_T], object], value: _T
+    callback: Callable[[_T], object], value: _T, capacity: _CallbackCapacity = _policies
 ) -> asyncio.Task[tuple[bool, Any]] | None:
-    if not _evaluations.acquire(blocking=False):
+    if not capacity.evaluations.acquire(blocking=False):
         return None
-    evaluation = _evaluate(callback, value)
+    evaluation = _evaluate(callback, value, capacity.workers)
     # Exception monitors can capture frame locals, including completed task results.
     del value
     try:
         task = asyncio.create_task(evaluation)
     except BaseException:
         evaluation.close()
-        _evaluations.release()
+        capacity.evaluations.release()
         raise
     finally:
         del evaluation
-    _policy_tasks.add(task)
-    task.add_done_callback(_finished)
+    capacity.tasks.add(task)
+    task.add_done_callback(capacity.finished)
     return task
 
 
@@ -139,16 +148,18 @@ async def _apply_policy(
     deadline: float,
     tool_name: str,
     call_id: str,
+    pending_approval: bool = False,
 ) -> _R:
     loop = asyncio.get_running_loop()
     if loop.time() >= deadline:
         del value
         raise ToolError("Function tool policy expired", tool_name=tool_name, call_id=call_id)
-    task = _start_policy(callback, value)
+    task = _start_policy(callback, value, _pending_approvals if pending_approval else _policies)
     del value
     if task is None:
+        kind = "approval" if pending_approval else "policy"
         raise ToolError(
-            "Function tool policy capacity exhausted", tool_name=tool_name, call_id=call_id
+            f"Function tool {kind} capacity exhausted", tool_name=tool_name, call_id=call_id
         )
     try:
         await asyncio.wait({task}, timeout=max(0, deadline - loop.time()))

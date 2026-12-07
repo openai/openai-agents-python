@@ -86,7 +86,8 @@ class FunctionTool:
     approval when the tool has no other policies.
     Callbacks must not perform protected effects: timeouts discard late results
     but cannot stop synchronous threads or cancellation-resistant application code.
-    Each process allows 32 concurrent evaluations and 32 synchronous workers.
+    Tool and turn policies share 32 concurrent evaluations and 32 synchronous
+    workers per process. See `approval_revision` for the separate approval limits.
     A timed-out task or thread keeps its slot until it exits. If a required
     slot is unavailable, the check fails before dispatch.
     This policy does not redact native call history or model events.
@@ -100,7 +101,27 @@ class FunctionTool:
     automatically show the definition when discovery is unavailable.
     """
 
+    approval_revision: str | None = None
+    """Non-secret version of an operation that can resume a pending approval.
+
+    Set with needs_approval=True and SQLite turn checkpoints. Change it when
+    the implementation, destination/account or policy semantics change. Resume
+    requires the same declaration and revision plus a fresh app decision.
+    Checkpointed approval handlers share a separate limit of 32 evaluations
+    and 32 synchronous workers per process, including after a restart.
+    When those slots are full, you can still deny a pending call.
+    Return plain JSON values from the input transform if a later worker must
+    be able to approve the call. If conversion changes a Python type, a later
+    worker can only deny the call with `storage.deny_approval()`.
+    """
+
     def __post_init__(self) -> None:
+        if self.approval_revision is not None and (
+            not isinstance(self.approval_revision, str)
+            or not self.approval_revision.strip()
+            or not self.needs_approval
+        ):
+            raise ValueError("approval_revision requires nonblank text and needs_approval=True")
         if self.policy_timeout is not None and (
             not math.isfinite(self.policy_timeout) or self.policy_timeout <= 0
         ):
@@ -226,6 +247,7 @@ def function_tool(
     output_guardrail: OutputGuardrail | None = None,
     policy_timeout: float | None = None,
     defer_loading: bool = False,
+    approval_revision: str | None = None,
 ) -> FunctionTool: ...
 
 
@@ -241,6 +263,7 @@ def function_tool(
     output_guardrail: OutputGuardrail | None = None,
     policy_timeout: float | None = None,
     defer_loading: bool = False,
+    approval_revision: str | None = None,
 ) -> Callable[[_Function], FunctionTool]: ...
 
 
@@ -256,6 +279,7 @@ def function_tool(
     output_guardrail: OutputGuardrail | None = None,
     policy_timeout: float | None = None,
     defer_loading: bool = False,
+    approval_revision: str | None = None,
 ) -> FunctionTool | Callable[[_Function], FunctionTool]:
     """Turn a sync or async function into a tool using its signature and docstring.
 
@@ -348,6 +372,7 @@ def function_tool(
             output_guardrail=output_guardrail,
             policy_timeout=policy_timeout,
             defer_loading=defer_loading,
+            approval_revision=approval_revision,
         )
 
     return decorate if func is None else decorate(func)

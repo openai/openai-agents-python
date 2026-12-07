@@ -110,9 +110,12 @@ class _TurnControl:
         self._engine: _NativeEngine | None = None
         self._request_id: int | None = None
         self.failure: BaseException | None = None
-        self._pending: dict[str, asyncio.Task[None]] = {}
+        self._pending: dict[str, asyncio.Task[Any]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._tool_slots: dict[str, asyncio.Semaphore] = {}
+        self.pending_approval: (
+            Callable[[ApprovalRequest, FunctionTool, dict[str, Any]], Awaitable[None]] | None
+        ) = None
         self.checkpoint: (
             Callable[[ApprovalRequest, dict[str, Any], dict[str, Any] | None], Awaitable[None]]
             | None
@@ -195,6 +198,35 @@ class _TurnControl:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    async def resume_approval(
+        self, callbacks: _Callbacks, request: ApprovalRequest, approval_current: Callable[[], bool]
+    ) -> dict[str, Any]:
+        async def invoke() -> dict[str, Any]:
+            # Register before invoking callbacks, including under eager task factories.
+            await asyncio.sleep(0)
+            return await self._invoke(
+                "resume", callbacks, request, approval_current=approval_current
+            )
+
+        task = asyncio.create_task(invoke())
+        self._pending["resume"] = task
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Revoke dispatch authority before cancelling application code, which
+            # can catch cancellation and return a late approval or result.
+            self.interrupt()
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except (Exception, asyncio.CancelledError):
+                    pass
+            if not task.cancelled():
+                task.exception()
+            raise
+        finally:
+            self._pending.pop("resume", None)
+
     async def _respond(self, key: str, callbacks: _Callbacks, request: ApprovalRequest) -> None:
         # Even with an eager task factory, dispatch must register the task before it runs.
         await asyncio.sleep(0)
@@ -215,7 +247,12 @@ class _TurnControl:
             self._pending.pop(key, None)
 
     async def _invoke(
-        self, key: str, callbacks: _Callbacks, request: ApprovalRequest
+        self,
+        key: str,
+        callbacks: _Callbacks,
+        request: ApprovalRequest,
+        *,
+        approval_current: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         call = request.details
         tool = callbacks.functions.get(call["tool"])
@@ -253,13 +290,19 @@ class _TurnControl:
                 raise asyncio.CancelledError
 
         before_call = start if hooks is not None or self.checkpoint is not None else None
-        if tool._has_policy:
-            output = await self._invoke_with_policy(key, callbacks, request, tool, before_call)
+        if (
+            tool._has_policy
+            or approval_current is not None
+            or (self.pending_approval is not None and tool.approval_revision is not None)
+        ):
+            output = await self._invoke_with_policy(
+                key, callbacks, request, tool, before_call, approval_current=approval_current
+            )
         else:
             if tool.needs_approval:
                 approved = await _approve(callbacks.approve, deepcopy(request))
                 if not approved or key not in self._pending:
-                    return _rejected("Rejected by application")
+                    return _rejected()
             output = await _call_function(
                 tool,
                 call["arguments"],
@@ -282,14 +325,16 @@ class _TurnControl:
         request: ApprovalRequest,
         tool: FunctionTool,
         before_call: _BeforeCall | None,
+        *,
+        approval_current: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         from openai_agents.codex._tool_policy import _apply_policy, _check_guardrail
 
         timeout = tool.policy_timeout if tool.policy_timeout is not None else 30.0
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
+        deadline = loop.time() + timeout if tool._has_policy else float("inf")
         arguments = deepcopy(request.details["arguments"])
-        if tool.input_transform is not None:
+        if tool.input_transform is not None and approval_current is None:
             arguments = await _apply_policy(
                 tool.input_transform,
                 arguments,
@@ -307,6 +352,9 @@ class _TurnControl:
             # change the arguments after their approval.
             arguments = deepcopy(arguments)
         if tool.needs_approval:
+            save_approval = self.pending_approval if tool.approval_revision is not None else None
+            if save_approval is not None and approval_current is None:
+                await save_approval(request, tool, arguments)
             review = deepcopy(request)
             review.details["arguments"] = deepcopy(arguments)
             approved = False
@@ -317,6 +365,7 @@ class _TurnControl:
                     deadline=deadline,
                     tool_name=tool.name,
                     call_id=request.call_id,
+                    pending_approval=save_approval is not None or approval_current is not None,
                 )
                 if not isinstance(approved, bool):
                     raise ToolError(
@@ -325,7 +374,7 @@ class _TurnControl:
                         call_id=request.call_id,
                     )
             if not approved:
-                return _rejected("Rejected by application")
+                return _rejected()
 
         if tool.input_guardrail is not None:
             feedback = await _check_guardrail(
@@ -344,6 +393,12 @@ class _TurnControl:
                 raise ToolError(
                     "Function tool policy expired", tool_name=tool.name, call_id=request.call_id
                 )
+            # Also runs at invocation, after the SQLite save and any wait for a worker.
+            if approval_current is not None and not approval_current():
+                self.failure = RunError(
+                    "Pending approval bindings changed", code="approval_bindings_changed"
+                )
+                raise self.failure
 
         check()
         output = None
@@ -360,6 +415,9 @@ class _TurnControl:
             # Preserve cancellation without leaking a handler's message or exception chain.
             raise asyncio.CancelledError
         if output is None:
+            if approval_current is not None and self.failure is not None:
+                # Resume has no native turn reader to report a failed pre-dispatch check.
+                raise self.failure
             # Handler failures can include data that an output policy would have
             # removed. Raise outside the handler's exception context.
             raise ToolError("Function tool failed", tool_name=tool.name, call_id=request.call_id)
@@ -398,7 +456,7 @@ class _TurnControl:
         return output
 
 
-def _rejected(message: str) -> dict[str, Any]:
+def _rejected(message: str = "Rejected by application") -> dict[str, Any]:
     return {"success": False, "contentItems": [{"type": "inputText", "text": message}]}
 
 
@@ -648,7 +706,11 @@ class Engine:
             # must reject snapshots requiring newer bindings or restrictions.
             if "sdk_recovery" in state:
                 state["sdk_recovery"]["state_version"] = self._settings["version"]
-                state["version"] = 9
+                state["version"] = (
+                    10
+                    if any("approval" in c for c in state["sdk_recovery"]["calls"].values())
+                    else 9
+                )
             else:
                 state["version"] = self._settings["version"]
 

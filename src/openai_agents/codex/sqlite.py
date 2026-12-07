@@ -136,6 +136,27 @@ class SQLiteSessionStorage:
         finally:
             await run_sync(stack.close)
 
+    async def deny_approval(self, session_id: str, turn_id: str, call_id: str) -> None:
+        """Deny one pending call without invoking a tool, approver, or model.
+
+        Use the IDs from the `approval_pending` error, even if the tool was
+        removed or its revision changed. The next turn sees the refusal.
+        A call that may already have run must go through `resolve_tool`.
+        """
+        from openai_agents.codex._pending_approval import _pending_call
+        from openai_agents.codex._recovery import version_for
+        from openai_agents.codex.engine import _rejected
+
+        _validate_id(turn_id)
+        _validate_id(call_id)
+        async with self.lock(session_id) as record:
+            state = record.state
+            call, _ = _pending_call(state, session_id, turn_id, call_id, dispatch=False)
+            assert state is not None
+            del call["approval"]
+            call["output"] = _rejected()
+            state["version"] = version_for(state["sdk_recovery"]["calls"])
+
     async def resolve_tool(
         self,
         session_id: str,
@@ -165,6 +186,7 @@ class SQLiteSessionStorage:
                 or recovery["turn_id"] != turn_id
                 or call is None
                 or "output" in call
+                or "approval" in call
             ):
                 raise RunError("No matching unresolved tool call", code="tool_reconciliation_stale")
             call["output"] = {
