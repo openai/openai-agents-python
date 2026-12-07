@@ -2234,6 +2234,28 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.TurnStream.aclose" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        aclose
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.TurnStream.detach" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        detach
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.TurnStream.get_final_result" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5101,6 +5123,28 @@
   
     <nav class="md-nav" aria-label="TurnStream">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.TurnStream.aclose" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        aclose
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.TurnStream.detach" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        detach
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#openai_agents.codex.TurnStream.get_final_result" class="md-nav__link">
@@ -10497,6 +10541,80 @@ that loses the lock must be unable to commit its snapshot.</p>
 <div class="doc doc-object doc-function">
 
 
+<h3 id="openai_agents.codex.TurnStream.aclose" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">aclose</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">aclose</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Close the stream and stop its turn, including after detachment.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.TurnStream.detach" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">detach</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">detach</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Release the reader immediately and finish this turn in the background.</p>
+<p>Intermediate events are discarded. Use <code>get_final_result()</code> to await
+the saved result or raise the turn's error. Cancelling that wait does
+not cancel the turn. Leaving the stream's <code>async with</code> block after
+detaching also leaves the turn running. Explicit <code>aclose()</code> still stops it.</p>
+<p>An <code>Agent.stream()</code> call keeps its private session alive until it
+finishes. With <code>Session.stream()</code>, keep the session open; session exit
+or <code>session.interrupt()</code> stops detached work. The event loop must remain
+running. Detachment does not survive process exit.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="k">async</span> <span class="k">with</span> <span class="n">agent</span><span class="o">.</span><span class="n">stream</span><span class="p">(</span><span class="s2">&quot;Look up the forecast.&quot;</span><span class="p">)</span> <span class="k">as</span> <span class="n">stream</span><span class="p">:</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="k">await</span> <span class="n">anext</span><span class="p">(</span><span class="n">stream</span><span class="p">)</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="k">await</span> <span class="n">stream</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="c1"># The application can do other work before collecting the answer.</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">stream</span><span class="o">.</span><span class="n">get_final_result</span><span class="p">()</span>
+</span></code></pre></div>
+<p>Call between reads, rather than while another task awaits an event.
+Repeated calls have no effect.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
 <h3 id="openai_agents.codex.TurnStream.get_final_result" class="doc doc-heading">
             <span class="doc doc-object-name doc-function-name">get_final_result</span>
 
@@ -10516,7 +10634,7 @@ that loses the lock must be unable to commit its snapshot.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Consume any remaining events and return the completed turn.</p>
+        <p>Consume remaining events, or await detached work, and return the completed turn.</p>
 
 
     </div>

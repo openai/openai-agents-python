@@ -2088,7 +2088,9 @@
 
     <div class="doc doc-contents ">
 
-        <p>Observe one public stream with application-owned tracing, disabled without a tracer.</p>
+        <p>Observe a public stream with an application-supplied tracer.</p>
+<p>With no tracer, yield the original stream. A detached turn keeps its spans
+open until it finishes or the app explicitly closes the stream.</p>
 
 
     </div>
