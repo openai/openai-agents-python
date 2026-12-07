@@ -408,7 +408,7 @@ pub struct Session {
     handoff_tools: HashSet<String>,
     pub suspended: Option<handoff::Resume>,
     resume_turn: Option<String>,
-    thread: Arc<CodexThread>,
+    pub(crate) thread: Arc<CodexThread>,
     pub thread_id: ThreadId,
     manager: Arc<ThreadManager>,
     graph: Arc<AgentGraph>,

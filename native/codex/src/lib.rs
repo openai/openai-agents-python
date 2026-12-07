@@ -12,7 +12,9 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use codex_app_server_protocol::JSONRPCMessage;
-use codex_core_api::Arg0DispatchPaths;
+use codex_core_api::{
+    Arg0DispatchPaths, CodexThread, SteerSubmission, TurnInputRequest, UserInput,
+};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio as py_async;
@@ -22,6 +24,7 @@ use tokio::task::JoinHandle;
 
 type Input = mpsc::UnboundedReceiver<String>;
 type Output = mpsc::Sender<String>;
+type Steering = Arc<std::sync::Mutex<std::sync::Weak<CodexThread>>>;
 
 fn check_runtime() -> PyResult<()> {
     static PID: OnceLock<u32> = OnceLock::new();
@@ -46,6 +49,7 @@ fn check_runtime() -> PyResult<()> {
 #[pyclass(module = "openai_agents.codex._native")]
 struct Engine {
     input: mpsc::UnboundedSender<String>,
+    steering: Steering,
     output: Arc<Mutex<mpsc::Receiver<String>>>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<Result<()>>>,
@@ -64,9 +68,17 @@ impl Engine {
         let (input, requests) = mpsc::unbounded_channel();
         let (replies, output) = mpsc::channel(16);
         let (stop, stopped) = oneshot::channel();
-        let worker = py_async::get_runtime().spawn(serve(paths, requests, replies, stopped));
+        let steering = Arc::new(std::sync::Mutex::new(std::sync::Weak::new()));
+        let worker = py_async::get_runtime().spawn(serve(
+            paths,
+            requests,
+            replies,
+            stopped,
+            steering.clone(),
+        ));
         Ok(Self {
             input,
+            steering,
             output: Arc::new(Mutex::new(output)),
             stop: Some(stop),
             worker: Some(worker),
@@ -78,6 +90,34 @@ impl Engine {
         self.input
             .send(message)
             .map_err(|_| PyRuntimeError::new_err("Codex engine is closed"))
+    }
+
+    fn steer<'py>(
+        &self,
+        py: Python<'py>,
+        text: String,
+        turn_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        check_runtime()?;
+        let thread = self.steering.lock().unwrap().upgrade();
+        py_async::future_into_py(py, async move {
+            let Some(thread) = thread else {
+                return Ok(false);
+            };
+            let submission = thread
+                .steer_turn(
+                    TurnInputRequest::user_input(vec![UserInput::Text {
+                        text,
+                        text_elements: Vec::new(),
+                    }]),
+                    turn_id.clone(),
+                )
+                .await
+                .map_err(|_| PyRuntimeError::new_err("Could not submit correction"))?;
+            Ok(
+                matches!(submission, SteerSubmission::Steered { turn_id: accepted } if accepted == turn_id),
+            )
+        })
     }
 
     fn receive<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -96,6 +136,7 @@ impl Engine {
     fn close<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         check_runtime()?;
         // Dropping the sender also signals shutdown if Python drops the engine without closing it.
+        *self.steering.lock().unwrap() = std::sync::Weak::new();
         self.stop.take();
         let worker = self.worker.take();
         py_async::future_into_py(py, async move {
@@ -151,6 +192,7 @@ async fn serve(
     mut input: Input,
     output: Output,
     mut stopped: oneshot::Receiver<()>,
+    steering: Steering,
 ) -> Result<()> {
     let mut session: Option<harness::Session> = None;
     let result = async {
@@ -178,6 +220,7 @@ async fn serve(
                     } else { None };
                     harness::open(params, &paths, &mut stopped, resume).await.map(|opened| {
                         let reply = json!({"thread_id": opened.thread_id});
+                        *steering.lock().unwrap() = Arc::downgrade(&opened.thread);
                         session = Some(opened);
                         reply
                     })
@@ -197,11 +240,13 @@ async fn serve(
                     };
                     subagent_usage = opened.take_subagent_usage().await?;
                     if result.is_err() {
+                        *steering.lock().unwrap() = std::sync::Weak::new();
                         session.take().unwrap().close().await?;
                     }
                     result
                 }
                 ("close", _) => {
+                    *steering.lock().unwrap() = std::sync::Weak::new();
                     if let Some(opened) = session.take() {
                         opened.close().await?;
                     }
