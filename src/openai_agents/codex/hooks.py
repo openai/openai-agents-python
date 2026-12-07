@@ -200,10 +200,11 @@ class Hook:
 
         Pass an absolute application-owned path and the SHA-256 hex digest of
         bytes you have reviewed. ``None`` skips the file without reading it.
-        Missing or changed files yield no hooks at load time. Once loaded,
-        the file must still match when a session opens or resumes. Otherwise
-        the SDK raises ``RunError`` before opening the executor. Review the file
-        again and supply the current hooks. Saved state cannot grant trust.
+        If you supply a digest, the file must match before the SDK loads it.
+        The SDK rechecks the source of each loaded hook when a session opens
+        or resumes. A missing or changed file raises ``RunError`` before the
+        executor opens. Review the file and supply the current hooks again.
+        Saved state cannot grant trust.
 
         The file uses Codex's ``{"hooks": {"PreToolUse": [{"matcher": "Bash",
         "hooks": [{"type": "command", "command": "exit 2"}]}]}}`` format.
@@ -223,9 +224,7 @@ class Hook:
         source = Path(path)
         if not source.is_absolute():
             raise ValueError("Hook file path must be absolute")
-        contents = _read_hook_file(source)
-        if contents is None or hashlib.sha256(contents).hexdigest() != trusted_sha256:
-            return []
+        contents = _verified_hook_file(source, trusted_sha256)
         try:
             document = json.loads(contents, object_pairs_hook=_hook_object)
         except (ValueError, RecursionError):
@@ -302,6 +301,17 @@ def _read_hook_file(path: Path) -> bytes | None:
     return contents if len(contents) <= 1024 * 1024 else None
 
 
+def _verified_hook_file(path: Path, trusted_sha256: str) -> bytes:
+    contents = _read_hook_file(path)
+    if contents is None or hashlib.sha256(contents).hexdigest() != trusted_sha256:
+        raise RunError(
+            "An approved hook file changed or is unavailable. "
+            "Review the file and supply hooks again.",
+            code="session_bindings_required",
+        )
+    return contents
+
+
 def _hook_config(hooks: list[Hook]) -> dict[str, list[dict[str, Any]]]:
     config: dict[str, list[dict[str, Any]]] = {}
     verified: set[tuple[Path, str]] = set()
@@ -309,13 +319,7 @@ def _hook_config(hooks: list[Hook]) -> dict[str, list[dict[str, Any]]]:
         if isinstance(hook, _FileHook):
             key = (hook.source, hook.trusted_sha256)
             if key not in verified:
-                contents = _read_hook_file(hook.source)
-                if contents is None or hashlib.sha256(contents).hexdigest() != hook.trusted_sha256:
-                    raise RunError(
-                        "A loaded hook file changed or is unavailable. "
-                        "Review the file and supply hooks again.",
-                        code="session_bindings_required",
-                    )
+                _verified_hook_file(hook.source, hook.trusted_sha256)
                 verified.add(key)
         config.setdefault(hook.event, []).append(
             {

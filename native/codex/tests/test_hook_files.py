@@ -81,19 +81,35 @@ def test_executor_changed_file_requires_new_approval_on_resume(mock_model, works
     asyncio.run(run())
 
 
-def test_untrusted_changed_missing_and_unsupported_files(tmp_path):
+@pytest.mark.parametrize("deleted", [False, True], ids=["changed", "deleted"])
+def test_approved_file_must_match_before_initial_load(tmp_path, deleted):
+    path = tmp_path / "hooks.json"
+    digest = write_hooks(path, "exit 2", event="PreToolUse")
+    if deleted:
+        path.unlink()
+    else:
+        write_hooks(path, "echo replaced", event="PreToolUse")
+
+    with pytest.raises(RunError, match="hook file") as exc:
+        Hook.from_file(path, trusted_sha256=digest)
+    assert exc.value.code == "session_bindings_required"
+    assert Hook.from_file(path, trusted_sha256=None) == []
+
+
+def test_unapproved_contents_are_rejected_before_parsing(tmp_path):
     path = tmp_path / "hooks.json"
     digest = write_hooks(path, "exit 2")
-    assert Hook.from_file(path, trusted_sha256=None) == []
-    assert Hook.from_file(path, trusted_sha256="0" * 64) == []
     path.write_text("not JSON")
-    assert Hook.from_file(path, trusted_sha256=digest) == []
+    with pytest.raises(RunError, match="hook file"):
+        Hook.from_file(path, trusted_sha256=digest)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     with pytest.raises(ValueError, match="Invalid trusted") as error:
         Hook.from_file(path, trusted_sha256=digest)
     assert error.value.__context__ is None
-    path.unlink()
-    assert Hook.from_file(path, trusted_sha256=digest) == []
+
+
+def test_unsupported_command_options_are_rejected(tmp_path):
+    path = tmp_path / "hooks.json"
     path.write_text(
         json.dumps(
             {
@@ -117,12 +133,14 @@ def test_replaced_file_does_not_block_or_follow_symlink(tmp_path):
     digest = write_hooks(path, "exit 2")
     path.unlink()
     os.mkfifo(path)
-    assert Hook.from_file(path, trusted_sha256=digest) == []
+    with pytest.raises(RunError, match="hook file"):
+        Hook.from_file(path, trusted_sha256=digest)
     path.unlink()
     other = tmp_path / "other.json"
     write_hooks(other, "exit 2")
     path.symlink_to(other)
-    assert Hook.from_file(path, trusted_sha256=digest) == []
+    with pytest.raises(RunError, match="hook file"):
+        Hook.from_file(path, trusted_sha256=digest)
 
 
 @pytest.mark.parametrize("deleted", [False, True], ids=["changed", "deleted"])
