@@ -20,13 +20,13 @@ from openai_agents.codex import (
 from .test_chat_completions import chat_server, completion
 
 
-def recording():
+def recording(frames=160):
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as audio:
         audio.setnchannels(1)
         audio.setsampwidth(2)
         audio.setframerate(16000)
-        audio.writeframes(b"\0\0" * 160)
+        audio.writeframes(b"\0\0" * frames)
     return buffer.getvalue()
 
 
@@ -120,6 +120,18 @@ def test_wav_requires_explicit_supported_provider(mock_model):
 @pytest.mark.parametrize("data", [b"not audio", b"", b"RIFFxxxxWAVE"])
 def test_wav_requires_pcm_recording(data):
     with pytest.raises(ValueError, match="WAV"):
+        WavInput(text="Listen.", data=data)
+
+
+def test_wav_rejects_oversized_pcm_recording_at_construction():
+    data = recording(frames=6 * 1024 * 1024)
+    with pytest.raises(ValueError, match="12 MiB"):
+        WavInput(text="Listen.", data=data)
+
+
+def test_wav_size_limit_includes_bytes_after_the_audio_frames():
+    data = recording().ljust(12 * 1024 * 1024, b"\0")
+    with pytest.raises(ValueError, match="12 MiB"):
         WavInput(text="Listen.", data=data)
 
 

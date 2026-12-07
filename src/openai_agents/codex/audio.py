@@ -14,7 +14,9 @@ class WavInput:
 
     Pass this object as ``input`` to Agent or Session run/stream. Read a local
     recording with ``WavInput(text="Transcribe this.", data=path.read_bytes())``.
-    Use a ChatCompletionsProvider.
+    Use a ChatCompletionsProvider. The whole WAV file must be smaller than
+    12 MiB. The encoded audio, prompt, history and other request fields must
+    fit within the 16 MiB request limit.
     Audio is saved in conversation state and sent again with replayed history.
     Text-only input guardrails cannot inspect this input and are rejected.
     Audio output and provider file references are outside this input API.
@@ -28,6 +30,9 @@ class WavInput:
             raise ValueError("WAV input requires a text prompt")
         if not isinstance(self.data, bytes):
             raise TypeError("WAV input requires bytes")
+        # Base64 expands 12 MiB to 16 MiB before any other request fields.
+        if len(self.data) >= 12 * 1024 * 1024:
+            raise ValueError("WAV input must be smaller than 12 MiB")
         try:
             with wave.open(io.BytesIO(self.data)) as recording:
                 if recording.getnframes() == 0:
