@@ -704,7 +704,7 @@ The OpenAI Chat Completions API can return audio output, but [`OpenAIChatComplet
 
 If a streaming or non-streaming Chat Completions response ends with `finish_reason="length"` before producing assistant text, a tool call, or a refusal, the adapter raises [`ModelBehaviorError`][agents.exceptions.ModelBehaviorError]. The SDK treats this empty result as token- or reasoning-budget exhaustion, not as a content-policy refusal, so model-refusal handlers do not run for it.
 
-Some OpenAI-compatible Chat Completions providers stream tool-call deltas in chunks that are not reliable enough for incremental SDK processing. In that case, enable streamed tool-call buffering so the SDK emits tool calls only after the provider stream finishes:
+To wait for the full arguments before the SDK emits any function calls, set `buffer_streamed_tool_calls=True`. The SDK then emits the calls when the Chat Completions stream ends.
 
 ```python
 from agents import OpenAIProvider
@@ -716,6 +716,8 @@ provider = OpenAIProvider(
 ```
 
 For [`MultiProvider`][agents.MultiProvider], use `openai_buffer_streamed_tool_calls=True`.
+
+The SDK uses each tool call's `index` to match argument fragments to the right call. If the provider omits the index, the SDK can combine arguments from different calls. With buffering enabled, it can reject the response instead. If your provider returns complete calls without streaming, use `await Runner.run(agent, prompt)` with the same model.
 
 ### Missing tool results on later turns
 
