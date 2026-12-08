@@ -732,11 +732,14 @@ class Engine:
             saved = state.get("sdk_settings")
             _reject_stored_provider(saved)
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected = saved_version in (2, 3, 4, 5, 6, 7, 8)
-            role_snapshot = isinstance(saved, dict) and (
-                "required_subagent_roles" in saved or "needs_output_type" in saved
+            protected_versions = (2, 3, 4, 5, 6, 7, 8, 11)
+            protected = saved_version in protected_versions
+            binding_snapshot = isinstance(saved, dict) and (
+                "required_subagent_roles" in saved
+                or "needs_output_type" in saved
+                or "required_blocking_hooks" in saved
             )
-            if protected or role_snapshot or state.get("version") in (2, 3, 4, 5, 6, 7, 8):
+            if protected or binding_snapshot or state.get("version") in protected_versions:
                 from openai_agents.codex._settings import SessionSettings
 
                 if not protected or state.get("version") != saved_version:
@@ -784,6 +787,7 @@ class Engine:
             or input_guardrail is not None
             or output_guarded
             or bool(agent.subagent_roles)
+            or any(hook.on_failure == "block" for hook in agent.hooks)
             or agent.output_type is not None
             or _has_skill_settings(agent)
             or provider is not None

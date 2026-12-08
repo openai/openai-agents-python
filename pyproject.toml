@@ -13,7 +13,7 @@ license-files = ["LICENSE", "native/codex/licenses/*"]
 authors = [{ name = "OpenAI", email = "support@openai.com" }]
 dependencies = [
     "docstring-parser>=0.16,<1",
-    "openai-codex-cli-bin==0.172.0",
+    "openai-codex-cli-bin==0.173.0",
     "openai>=3.0.0,<4",
     "pydantic>=2.12.2, <3",
     "griffelib>=2, <3",

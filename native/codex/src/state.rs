@@ -894,6 +894,7 @@ fn creation_params(meta: &SessionMeta, config: &Config) -> Result<CreateThreadPa
         multi_agent_version: meta.multi_agent_version,
         history_mode: meta.history_mode,
         history_base: meta.history_base,
+        inherited_history_visibility: Default::default(),
         subagent_history_start_ordinal: meta.subagent_history_start_ordinal,
         initial_window_id: meta
             .context_window
