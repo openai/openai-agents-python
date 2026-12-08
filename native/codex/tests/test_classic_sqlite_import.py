@@ -13,6 +13,7 @@ import pytest
 
 import openai_agents
 from openai_agents.classic import Agent as ClassicAgent, RunConfig, Runner, SQLiteSession
+from openai_agents.classic.extensions.memory import AdvancedSQLiteSession
 from openai_agents.classic.testing import ScriptedModel, assistant_message
 from openai_agents.codex import Agent, RunError, SessionNotFound, SQLiteSessionStorage
 
@@ -170,6 +171,91 @@ def test_unsupported_import_is_atomic_and_never_runs_tools(mock_model, tmp_path,
     asyncio.run(run())
     assert mock_model.requests == []
     assert classic_rows(path) == original
+
+
+async def write_trip(path, *, branch_message, **tables):
+    session = AdvancedSQLiteSession(session_id="trip", db_path=path, create_tables=True, **tables)
+    try:
+        for text in ("Visit Paris.", "Book a hotel."):
+            await session.add_items([{"role": "user", "content": text}])
+        await session.create_branch_from_turn(2, "budget")
+        if branch_message:
+            await session.add_items([{"role": "user", "content": "Book a hostel."}])
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_import_refuses_messages_outside_the_main_branch(mock_model, tmp_path, deleted):
+    path = tmp_path / "v0.db"
+    seed(path)
+
+    async def run():
+        await write_trip(path, branch_message=True)
+        if deleted:
+            # Older versions deleted the branch metadata but left the messages behind.
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("DELETE FROM message_structure WHERE branch_id = 'budget'")
+        original = classic_rows(path)
+        storage = SQLiteSessionStorage(path)
+        agent = Agent(model="test")
+        with pytest.raises(RunError) as error:
+            await storage.import_classic("trip", agent=agent)
+        assert error.value.code == "unsupported_classic_history"
+        async with storage.lock("trip") as record:
+            assert record.state is None
+        await storage.import_classic("seattle", agent=agent)
+        assert classic_rows(path) == original
+
+    asyncio.run(run())
+    assert mock_model.requests == []
+
+
+def test_import_keeps_main_when_a_branch_added_nothing(mock_model, tmp_path):
+    path = tmp_path / "v0.db"
+    agent = Agent(model="test", subagents=False)
+
+    async def run():
+        await write_trip(path, branch_message=False)
+        storage = SQLiteSessionStorage(path)
+        await storage.import_classic("trip", agent=agent)
+        assert mock_model.requests == []
+        mock_model.reply("Paris.")
+        async with agent.session(storage=storage, session_id="trip", environment=None) as session:
+            await session.run("Which city?")
+
+    asyncio.run(run())
+    sent = [
+        part["text"]
+        for item in mock_model.requests[0]["input"]
+        if item.get("role") == "user"
+        for part in item["content"]
+    ]
+    assert sent[-3:] == ["Visit Paris.", "Book a hotel.", "Which city?"]
+
+
+def test_import_ignores_branches_in_other_message_tables(mock_model, tmp_path):
+    path = tmp_path / "v0.db"
+    seed(path)
+
+    async def run():
+        await write_trip(
+            path, branch_message=True, sessions_table="other_sessions", messages_table="other_items"
+        )
+        plain = SQLiteSession("trip", path)
+        try:
+            await plain.add_items([{"role": "user", "content": "Visit Oslo."}])
+        finally:
+            plain.close()
+        storage = SQLiteSessionStorage(path)
+        await storage.import_classic("trip", agent=Agent(model="test"))
+        async with storage.lock("trip") as record:
+            assert record.state is not None
+            assert "Oslo" in record.state.to_json()
+            assert "hostel" not in record.state.to_json()
+
+    asyncio.run(run())
+    assert mock_model.requests == []
 
 
 @pytest.mark.parametrize("tamper", ["privileged", "tool", "active_turn"])
