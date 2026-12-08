@@ -1044,6 +1044,45 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.extensions.output.StreamText" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        StreamText
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="StreamText">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.extensions.output.StreamText.text" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        text
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.extensions.output.StreamText.update" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        update
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -2074,6 +2113,45 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.extensions.output.StreamText" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        StreamText
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="StreamText">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.extensions.output.StreamText.text" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        text
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.extensions.output.StreamText.update" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        update
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -2161,7 +2239,7 @@
 <a id="openai_agents.codex.extensions.output"></a>
     <div class="doc doc-contents first">
 
-        <p>Application acceptance of settled text, without forwarding provisional output.</p>
+        <p>Application acceptance and replaceable display text.</p>
 
 
 
@@ -2173,6 +2251,22 @@
 
 
 <div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -2427,6 +2521,112 @@ agent instead. This display check runs after saving and cannot undo tool effects
 <p>The check receives candidate text and must keep it private until acceptance.</p>
 <p>Raw source events, results, and exceptions remain trusted application data, without redaction.</p>
 
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="openai_agents.codex.extensions.output.StreamText" class="doc doc-heading">
+            <span class="doc doc-object-name doc-class-name">StreamText</span>
+
+
+</h2>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Build replaceable display text from one turn's provisional events.</p>
+<p>Pass every event to <code>update</code> and replace the displayed text with each returned snapshot.
+Do not append snapshots.</p>
+<p>Deltas appear immediately; a retry removes unfinished messages, including divergent drafts.
+Completed messages remain, separated by a blank line.</p>
+<p>This display helper leaves source events unchanged and does not validate or accept text.
+Use <code>accept_output</code> when text needs application approval. Create a new instance for each turn.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.extensions.output.StreamText.text" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">text</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">text</span><span class="p">:</span> <span class="n"><span title="str">str</span></span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.extensions.output.StreamText.update" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">update</span>
+
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">update</span><span class="p">(</span><span class="n">event</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
+
+  
+      module-attribute
+   (openai_agents.codex.events.RunEvent)" href="../../events/#openai_agents.codex.events.RunEvent">RunEvent</a></span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Return a replacement snapshot when text changes, otherwise None.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+  </div>
 
     </div>
 
