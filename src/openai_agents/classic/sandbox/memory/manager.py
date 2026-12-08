@@ -33,7 +33,6 @@ from .storage import SandboxMemoryStorage
 logger = logging.getLogger(__name__)
 
 _ROLLOUT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_STOP = object()
 _MemoryLayoutKey = tuple[str, str]
 _MEMORY_GENERATION_MANAGERS: weakref.WeakKeyDictionary[
     BaseSandboxSession, dict[_MemoryLayoutKey, SandboxMemoryGenerationManager]
@@ -55,8 +54,6 @@ class SandboxMemoryGenerationManager:
         self._memory = memory
         self._generate_config: MemoryGenerateConfig = memory.generate
         self._storage = SandboxMemoryStorage(session=session, layout=memory.layout)
-        self._queue: asyncio.Queue[str | object] = asyncio.Queue()
-        self._worker_task: asyncio.Task[None] | None = None
         self._flush_lock = asyncio.Lock()
         self._rollout_files_by_rollout_id: dict[str, str] = {}
         self._pending_phase_two_rollout_ids: list[str] = []
@@ -128,37 +125,19 @@ class SandboxMemoryGenerationManager:
                 if not rollout_files:
                     return
                 await self._storage.ensure_layout()
-                self._ensure_worker()
-                for rollout_file in rollout_files:
-                    self._queue.put_nowait(rollout_file)
-                if self._worker_task is not None:
-                    self._queue.put_nowait(_STOP)
-                    worker_task = self._worker_task
-                    try:
-                        # The stop marker follows every rollout, so worker completion implies
-                        # that all preceding rollout files were processed.
-                        await worker_task
-                    finally:
-                        self._worker_task = None
+                # Phase-one runs retain their own task context. Awaiting the finite task also
+                # propagates cancellation and waits for processing cleanup before returning.
+                await asyncio.create_task(self._process_rollouts(rollout_files))
                 await self._run_phase_two()
             finally:
                 _unregister_memory_generation_manager(session=self._session, manager=self)
 
-    def _ensure_worker(self) -> None:
-        if self._worker_task is None or self._worker_task.done():
-            self._worker_task = asyncio.create_task(self._worker())
-
-    async def _worker(self) -> None:
-        while True:
-            queue_item = await self._queue.get()
+    async def _process_rollouts(self, rollout_files: list[str]) -> None:
+        for rollout_file in rollout_files:
             try:
-                if queue_item is _STOP:
-                    return
-                await self._process_rollout_file(str(queue_item))
+                await self._process_rollout_file(rollout_file)
             except Exception as exc:
                 log_model_and_tool_action_error(logger, "Sandbox memory worker failed", exc)
-            finally:
-                self._queue.task_done()
 
     async def _process_rollout_file(self, rollout_file_name: str) -> None:
         rollout_contents = await self._storage.read_text(

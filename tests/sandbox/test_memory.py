@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import logging
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -1793,8 +1794,6 @@ async def test_sandbox_memory_consolidation_turn_budget_on_session_close(
         else:
             assert len(json.loads(selection_path.read_text())["selected"]) == 1
             assert manager._pending_phase_two_rollout_ids == []
-        assert manager._worker_task is None
-        assert manager._queue.empty()
         assert memory_manager_module._MEMORY_GENERATION_MANAGERS.get(session) is None
     finally:
         await client.delete(session)
@@ -1856,8 +1855,6 @@ async def test_sandbox_memory_runs_phase_one_and_phase_two_on_session_close() ->
     root = Path(session.state.manifest.root)
     try:
         await Runner.run(agent, "hello", run_config=_run_config_for_session(session))
-        manager = get_or_create_memory_generation_manager(session=session, memory=memory)
-        await manager._queue.join()
         assert (root / "memories" / "MEMORY.md").read_text() == ""
 
         await session.aclose()
@@ -1890,6 +1887,56 @@ async def test_sandbox_memory_unregisters_manager_on_session_close() -> None:
 
 class _FatalMemoryWorkerError(BaseException):
     pass
+
+
+@pytest.mark.asyncio
+async def test_sandbox_memory_flush_processes_sorted_unique_rollouts_in_an_isolated_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FilesystemTestSandboxClient()
+    session = await client.create(manifest=Manifest())
+    memory = _memory_config()
+    manager = get_or_create_memory_generation_manager(session=session, memory=memory)
+    task_context = ContextVar("memory_flush_test_context", default="caller")
+    events: list[tuple[str, str]] = []
+    processing_tasks: list[asyncio.Task[object] | None] = []
+    phase_two_task: asyncio.Task[object] | None = None
+
+    async def process(rollout_file_name: str) -> None:
+        events.append((rollout_file_name, task_context.get()))
+        processing_tasks.append(asyncio.current_task())
+        task_context.set(rollout_file_name)
+        if rollout_file_name == "a.jsonl":
+            raise ValueError("one rollout failed")
+
+    async def phase_two() -> None:
+        nonlocal phase_two_task
+        phase_two_task = asyncio.current_task()
+        events.append(("phase_two", task_context.get()))
+
+    monkeypatch.setattr(manager, "_process_rollout_file", process)
+    monkeypatch.setattr(manager, "_run_phase_two", phase_two)
+
+    try:
+        for rollout_id in ("z", "a", "z"):
+            await manager.enqueue_rollout_payload({"input": []}, rollout_id=rollout_id)
+
+        await manager.flush()
+        await manager.flush()
+
+        assert events == [
+            ("a.jsonl", "caller"),
+            ("z.jsonl", "a.jsonl"),
+            ("phase_two", "caller"),
+        ]
+        assert task_context.get() == "caller"
+        assert phase_two_task is asyncio.current_task()
+        assert processing_tasks[0] is processing_tasks[1]
+        assert processing_tasks[0] is not phase_two_task
+        assert processing_tasks[0] is not None and processing_tasks[0].done()
+        assert memory_manager_module._MEMORY_GENERATION_MANAGERS.get(session) is None
+    finally:
+        await client.delete(session)
 
 
 @pytest.mark.parametrize(
@@ -1929,7 +1976,6 @@ async def test_sandbox_memory_flush_propagates_worker_base_exception_without_han
         with pytest.raises(type(worker_error)):
             await asyncio.wait_for(manager.flush(), timeout=1.0)
 
-        assert manager._worker_task is None
         assert memory_manager_module._MEMORY_GENERATION_MANAGERS.get(session) is None
     finally:
         await client.delete(session)
@@ -1946,8 +1992,11 @@ async def test_sandbox_memory_flush_parent_cancellation_stops_worker(
     worker_started = asyncio.Event()
     worker_cancelled = asyncio.Event()
     phase_two_called = False
+    processing_task: asyncio.Task[object] | None = None
 
     async def block_processing(_rollout_file_name: str) -> None:
+        nonlocal processing_task
+        processing_task = asyncio.current_task()
         worker_started.set()
         try:
             await asyncio.Event().wait()
@@ -1987,7 +2036,8 @@ async def test_sandbox_memory_flush_parent_cancellation_stops_worker(
             await asyncio.gather(flush_task, return_exceptions=True)
 
         assert worker_cancelled.is_set()
-        assert manager._worker_task is None
+        assert processing_task is not None and processing_task.done()
+        assert processing_task is not flush_task
         assert memory_manager_module._MEMORY_GENERATION_MANAGERS.get(session) is None
         assert not phase_two_called
     finally:
