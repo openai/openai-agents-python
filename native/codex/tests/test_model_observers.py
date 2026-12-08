@@ -11,6 +11,7 @@ from openai_agents.codex import (
     MessageItem,
     ModelRequest,
     ModelResponse,
+    Reasoning,
     RunError,
     RunHooks,
     ToolCallItem,
@@ -73,6 +74,11 @@ def test_model_observations_match_attempts_across_retry_handoff_and_resume(
     assert len({r.request_id for _, r in requests}) == len(mock_model.requests) == 4
     for (_, request), sent in zip(requests, mock_model.requests, strict=True):
         assert request.model == sent["model"]
+        assert request.tools == sent.get("tools", [])
+        assert request.request_options["prompt_cache_key"] == sent["prompt_cache_key"]
+        for key, value in request.request_options.items():
+            assert value == sent[key]
+        assert "client_metadata" not in request.request_options
         assert request.instructions == "One request only."
         assert (
             request.input[-1] == sent["input"][-1] == {"role": "user", "content": "Filtered note."}
@@ -110,6 +116,11 @@ def test_model_observers_cannot_edit_the_run(mock_model, stream):
             user = next(item for item in request.input if item.get("role") == "user")
             user["content"][0]["text"] = "observation-only"
             request.input.clear()
+            if request.tools:
+                request.tools[0].setdefault("parameters", {})["observation-only"] = True
+            request.tools.clear()
+            request.request_options["reasoning"]["effort"] = "observation-only"
+            request.request_options.clear()
             return False
 
         async def on_model_response(self, _context, _agent, response):
@@ -121,11 +132,12 @@ def test_model_observers_cannot_edit_the_run(mock_model, stream):
             response.output.clear()
             return "observation-only"
 
-    agent = Agent(model="test", tools=[record])
+    agent = Agent(model="test", tools=[record], reasoning=Reasoning(effort="low"))
     mock_model.call("record", {"values": [42]})
     mock_model.reply("Done.")
     result = asyncio.run(turn(agent, stream, "Record.", hooks=Edit()))
     assert seen == [[42]]
+    assert all(request["reasoning"]["effort"] == "low" for request in mock_model.requests)
     assert result.final_output == "Done."
     assert "observation-only" not in str(mock_model.requests) + result.state.to_json()
     assert all(item.raw for item in result.new_items)
@@ -298,3 +310,89 @@ def test_response_only_observer_and_failed_guardrail(mock_model):
 
     asyncio.run(run())
     assert len(seen) == 1 and seen[0].output[0].text == "Visible."
+
+
+@pytest.mark.parametrize("with_options", [False, True], ids=["omitted", "configured"])
+def test_request_observation_exposes_only_selected_wire_controls(monkeypatch, caplog, with_options):
+    import httpx2
+
+    from openai_agents.codex import CallbackProvider
+    from openai_agents.codex._filtered_requests import _FilteredRequests
+
+    # Supply optional fields and unrelated metadata at the relay boundary.
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    seen, forwarded = [], []
+    options = (
+        {
+            "prompt_cache_key": "private-cache-identity",
+            "prompt_cache_options": {"mode": "explicit", "ttl": "12h"},
+            "reasoning": {"effort": "low"},
+            "text": {"format": {"type": "text"}},
+            "tool_choice": "auto",
+            "parallel_tool_calls": False,
+            "include": ["reasoning.encrypted_content"],
+            "service_tier": "auto",
+            "max_output_tokens": 128,
+        }
+        if with_options
+        else {}
+    )
+    tools = [{"type": "function", "name": "private_tool", "parameters": {"type": "object"}}]
+    body = {
+        "model": "test",
+        "input": [{"role": "user", "content": "Original input."}],
+        "instructions": "Original instructions.",
+        "tools": tools,
+        "store": False,
+        "stream": True,
+        "client_metadata": {
+            "thread_id": "main",
+            "turn_id": "turn",
+            "agents_sdk_generation": "generation",
+            "private": "private-metadata",
+        },
+        "unknown_extension": "private-extension",
+        **options,
+    }
+
+    def edit(data):
+        return replace(data, instructions="Filtered instructions.")
+
+    async def observe(generation, request):
+        assert generation == "generation"
+        seen.append(request)
+
+    async def adapter(request):
+        forwarded.append(request)
+        yield {"type": "response.completed", "response": {"id": "reply"}}
+
+    async def run():
+        relay = await _FilteredRequests.open(edit, CallbackProvider(adapter=adapter))
+        relay.thread_id = "main"
+        relay.observe = observe
+        try:
+            connection = relay.connection
+            async with httpx2.AsyncClient(trust_env=False) as client:
+                response = await client.post(
+                    connection["base_url"] + "/responses",
+                    headers={"authorization": "Bearer " + connection["api_key"]},
+                    json=body,
+                )
+                assert response.status_code == 200
+                assert connection["api_key"] not in str(vars(seen[0])) + caplog.text
+        finally:
+            await relay.close()
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+    (request,) = seen
+    (sent,) = forwarded
+    assert request.instructions == sent["instructions"] == "Filtered instructions."
+    assert request.input == sent["input"]
+    assert request.tools == sent["tools"] == tools
+    assert request.request_options == {"store": False, "stream": True, **options}
+    assert "private-metadata" not in str(vars(request))
+    assert "private-extension" not in str(vars(request))
+    assert "private" not in repr(request)
+    assert "Filtered instructions." not in repr(request)
+    assert "private" not in caplog.text
