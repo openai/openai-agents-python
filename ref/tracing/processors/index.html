@@ -3700,6 +3700,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#agents.tracing.processors.BatchTraceProcessor.on_function_tool_call_id" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_function_tool_call_id
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5180,6 +5191,17 @@
     <span class="md-ellipsis">
       
         force_flush
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#agents.tracing.processors.BatchTraceProcessor.on_function_tool_call_id" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_function_tool_call_id
       
     </span>
   </a>
@@ -7816,6 +7838,64 @@ start dropping spans.</p>
 </span><span id="__span-0-819"><a id="__codelineno-0-819" name="__codelineno-0-819"></a><span class="sd">    Forces an immediate flush of all queued spans.</span>
 </span><span id="__span-0-820"><a id="__codelineno-0-820" name="__codelineno-0-820"></a><span class="sd">    &quot;&quot;&quot;</span>
 </span><span id="__span-0-821"><a id="__codelineno-0-821" name="__codelineno-0-821"></a>    <span class="bp">self</span><span class="o">.</span><span class="n">_export_batches</span><span class="p">()</span>
+</span></code></pre></div></td></tr></table></div>
+            </details>
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="agents.tracing.processors.BatchTraceProcessor.on_function_tool_call_id" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">on_function_tool_call_id</span>
+
+
+</h4>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">on_function_tool_call_id</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">span</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="Span (agents.tracing.spans.Span)" href="../spans/#agents.tracing.spans.Span">Span</a></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="FunctionSpanData (agents.tracing.span_data.FunctionSpanData)" href="../span_data/#agents.tracing.span_data.FunctionSpanData">FunctionSpanData</a></span><span class="p">],</span> <span class="n">call_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Receive a tool call ID after <code>on_span_start</code> for a runner function tool.</p>
+<p>Override this method on a <code>TracingProcessor</code> subclass to opt in. The
+default provider passes the ID even with <code>trace_include_sensitive_data=False</code>.
+Treat it as untrusted and potentially sensitive. The SDK does not add
+the ID to the shared span or its export.</p>
+<p>Match by span. A guardrail or approval can stop the tool from running.
+After approval, a new span can have the same call ID. This callback
+excludes manual spans, other kinds of tools and runs with tracing disabled.</p>
+
+
+            <details class="mkdocstrings-source">
+              <summary>Source code in <code>src/agents/tracing/processor_interface.py</code></summary>
+              <div class="language-python highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"><a href="#__codelineno-0-96"> 96</a></span>
+<span class="normal"><a href="#__codelineno-0-97"> 97</a></span>
+<span class="normal"><a href="#__codelineno-0-98"> 98</a></span>
+<span class="normal"><a href="#__codelineno-0-99"> 99</a></span>
+<span class="normal"><a href="#__codelineno-0-100">100</a></span>
+<span class="normal"><a href="#__codelineno-0-101">101</a></span>
+<span class="normal"><a href="#__codelineno-0-102">102</a></span>
+<span class="normal"><a href="#__codelineno-0-103">103</a></span>
+<span class="normal"><a href="#__codelineno-0-104">104</a></span>
+<span class="normal"><a href="#__codelineno-0-105">105</a></span>
+<span class="normal"><a href="#__codelineno-0-106">106</a></span>
+<span class="normal"><a href="#__codelineno-0-107">107</a></span>
+<span class="normal"><a href="#__codelineno-0-108">108</a></span></pre></div></td><td class="code"><div><pre><span></span><code><span id="__span-0-96"><a id="__codelineno-0-96" name="__codelineno-0-96"></a><span class="k">def</span><span class="w"> </span><span class="nf">on_function_tool_call_id</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">span</span><span class="p">:</span> <span class="s2">&quot;Span[FunctionSpanData]&quot;</span><span class="p">,</span> <span class="n">call_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="__span-0-97"><a id="__codelineno-0-97" name="__codelineno-0-97"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Receive a tool call ID after `on_span_start` for a runner function tool.</span>
+</span><span id="__span-0-98"><a id="__codelineno-0-98" name="__codelineno-0-98"></a>
+</span><span id="__span-0-99"><a id="__codelineno-0-99" name="__codelineno-0-99"></a><span class="sd">    Override this method on a `TracingProcessor` subclass to opt in. The</span>
+</span><span id="__span-0-100"><a id="__codelineno-0-100" name="__codelineno-0-100"></a><span class="sd">    default provider passes the ID even with `trace_include_sensitive_data=False`.</span>
+</span><span id="__span-0-101"><a id="__codelineno-0-101" name="__codelineno-0-101"></a><span class="sd">    Treat it as untrusted and potentially sensitive. The SDK does not add</span>
+</span><span id="__span-0-102"><a id="__codelineno-0-102" name="__codelineno-0-102"></a><span class="sd">    the ID to the shared span or its export.</span>
+</span><span id="__span-0-103"><a id="__codelineno-0-103" name="__codelineno-0-103"></a>
+</span><span id="__span-0-104"><a id="__codelineno-0-104" name="__codelineno-0-104"></a><span class="sd">    Match by span. A guardrail or approval can stop the tool from running.</span>
+</span><span id="__span-0-105"><a id="__codelineno-0-105" name="__codelineno-0-105"></a><span class="sd">    After approval, a new span can have the same call ID. This callback</span>
+</span><span id="__span-0-106"><a id="__codelineno-0-106" name="__codelineno-0-106"></a><span class="sd">    excludes manual spans, other kinds of tools and runs with tracing disabled.</span>
+</span><span id="__span-0-107"><a id="__codelineno-0-107" name="__codelineno-0-107"></a><span class="sd">    &quot;&quot;&quot;</span>
+</span><span id="__span-0-108"><a id="__codelineno-0-108" name="__codelineno-0-108"></a>    <span class="k">return</span> <span class="kc">None</span>
 </span></code></pre></div></td></tr></table></div>
             </details>
     </div>
