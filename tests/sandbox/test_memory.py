@@ -30,6 +30,7 @@ from agents import (
     ShellTool,
     SQLiteSession,
     TResponseInputItem,
+    function_tool,
 )
 from agents.exceptions import MaxTurnsExceeded, UserError
 from agents.items import (
@@ -78,7 +79,7 @@ from agents.sandbox.runtime import _stream_memory_input_override
 from agents.sandbox.workspace_paths import SandboxWorkspaceScope
 from agents.testing import ScriptedModel, scripted_sandbox_session
 from tests.sandbox._filesystem_test_session import FilesystemTestSandboxClient
-from tests.test_responses import get_final_output_message, get_text_message
+from tests.test_responses import get_final_output_message, get_function_tool_call, get_text_message
 from tests.utils.hitl import make_shell_call
 
 
@@ -2064,6 +2065,34 @@ async def test_sandbox_memory_enqueue_failure_follows_both_data_policies(
 
 
 @pytest.mark.asyncio
+async def test_sandbox_memory_records_success_inside_a_callers_exception_handler() -> None:
+    client = FilesystemTestSandboxClient()
+    session = await client.create(manifest=Manifest())
+    phase_one = ScriptedModel(steps=[[_phase_one_message()]])
+    agent = SandboxAgent(
+        name="worker",
+        model=ScriptedModel(steps=[[get_final_output_message("done")]]),
+        instructions="Worker.",
+        capabilities=[_memory_config(phase_one_model=phase_one)],
+    )
+
+    try:
+        try:
+            raise LookupError("caller fallback")
+        except LookupError:
+            result = await Runner.run(agent, "hello", run_config=_run_config_for_session(session))
+
+        assert result.final_output == "done"
+        await session.aclose()
+        prompt = _extract_user_text(phase_one)
+        assert '"terminal_state":"completed"' in prompt
+        assert "hello" in prompt
+        assert "caller fallback" not in prompt
+    finally:
+        await client.delete(session)
+
+
+@pytest.mark.asyncio
 async def test_sandbox_memory_marks_interrupted_runs_in_phase_one_prompt() -> None:
     client = FilesystemTestSandboxClient()
     session = await client.create(manifest=Manifest())
@@ -2106,3 +2135,35 @@ async def test_sandbox_memory_marks_interrupted_runs_in_phase_one_prompt() -> No
         assert '"terminal_state":"interrupted"' in _extract_user_text(phase_one_model)
     finally:
         await _cleanup_session(client, session, close=not closed)
+
+
+@pytest.mark.asyncio
+async def test_sandbox_memory_retains_approval_when_resumed_tool_fails() -> None:
+    @function_tool(needs_approval=True, failure_error_function=None)
+    async def action() -> str:
+        raise ValueError("tool failed")
+
+    client = FilesystemTestSandboxClient()
+    session = await client.create(manifest=Manifest())
+    agent = SandboxAgent(
+        name="worker",
+        model=ScriptedModel([[get_function_tool_call("action", "{}", call_id="pending")]]),
+        instructions="Worker.",
+        tools=[action],
+        capabilities=[_memory_config()],
+    )
+    config = RunConfig(group_id="retry", sandbox=SandboxRunConfig(session=session))
+    try:
+        paused = await Runner.run(agent, "do it", run_config=config)
+        state = paused.to_state()
+        state.approve(paused.interruptions[0])
+        with pytest.raises(UserError, match="tool failed"):
+            await Runner.run(agent, state, run_config=config)
+
+        rollout = Path(session.state.manifest.root) / "sessions" / "retry.jsonl"
+        interrupted, failed = (json.loads(line) for line in rollout.read_text().splitlines())
+        assert failed["terminal_metadata"]["terminal_state"] == "failed"
+        assert failed["interruptions"] == interrupted["interruptions"]
+        assert failed["interruptions"][0]["call_id"] == "pending"
+    finally:
+        await _cleanup_session(client, session)

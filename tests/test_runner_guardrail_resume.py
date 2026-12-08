@@ -4,7 +4,6 @@ from typing import Any, Literal, cast
 import pytest
 from openai.types.responses import ResponseFunctionToolCall
 
-import agents.run as run_module
 from agents import (
     Agent,
     Runner,
@@ -19,6 +18,7 @@ from agents.lifecycle import RunHooks
 from agents.memory import Session
 from agents.run import RunConfig
 from agents.run_context import RunContextWrapper
+from agents.run_internal import run_loop
 from agents.run_internal.run_steps import (
     NextStepFinalOutput,
     NextStepInterruption,
@@ -416,8 +416,8 @@ async def test_runner_resume_preserves_guardrail_results(monkeypatch: pytest.Mon
     async def fake_run_output_guardrails(*_: object, **__: object) -> list[object]:
         return []
 
-    monkeypatch.setattr(run_module, "run_single_turn", fake_run_single_turn)
-    monkeypatch.setattr(run_module, "run_output_guardrails", fake_run_output_guardrails)
+    monkeypatch.setattr(run_loop, "run_single_turn", fake_run_single_turn)
+    monkeypatch.setattr(run_loop, "run_output_guardrails", fake_run_output_guardrails)
 
     result = await Runner.run(agent, run_state)
 
@@ -539,7 +539,7 @@ async def test_runner_resume_preserves_guardrail_results_on_reinterruption(
             tool_output_guardrail_results=[new_tool_output_result],
         )
 
-    monkeypatch.setattr(run_module, "resolve_interrupted_turn", fake_resolve_interrupted_turn)
+    monkeypatch.setattr(run_loop, "resolve_interrupted_turn", fake_resolve_interrupted_turn)
 
     result = await Runner.run(agent, run_state)
 

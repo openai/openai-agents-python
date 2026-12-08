@@ -261,7 +261,6 @@ class _BlockedOutputOwnerPlan:
 class _BlockedOutputOwnerStarts:
     """Owner-specific current-response starts captured at trusted lifecycle boundaries."""
 
-    nonstreamed_session_items: int | None = None
     run_state_generated_items: int | None = None
     run_state_session_items: int | None = None
     run_state_model_responses: int | None = None
@@ -544,18 +543,6 @@ def _blocked_output_owner_prefix(items: list[_OwnerItemT], start: int | None) ->
     if start is None or start < 0 or start > len(items):
         return []
     return list.__getitem__(items, slice(0, start))
-
-
-def _blocked_output_failure_items(
-    items: list[RunItem],
-    retained_items: Sequence[RunItem],
-    owner_starts: _BlockedOutputOwnerStarts,
-) -> list[RunItem]:
-    """Build the non-streamed accepted prefix plus the data-free current response."""
-    return [
-        *_blocked_output_owner_prefix(items, owner_starts.nonstreamed_session_items),
-        *retained_items,
-    ]
 
 
 def _prepare_blocked_output_owner_prefixes(

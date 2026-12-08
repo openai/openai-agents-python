@@ -1826,7 +1826,7 @@ async def test_resumed_session_persistence_uses_saved_count(monkeypatch) -> None
     async def fake_run_single_turn(**_kwargs):
         return step
 
-    monkeypatch.setattr(run_module, "run_single_turn", fake_run_single_turn)
+    monkeypatch.setattr(run_loop, "run_single_turn", fake_run_single_turn)
 
     runner = run_module.AgentRunner()
     await runner.run(agent, state, session=session, run_config=RunConfig())
@@ -1909,8 +1909,8 @@ async def test_resumed_run_again_resets_persisted_count(monkeypatch) -> None:
             tool_output_guardrail_results=[],
         )
 
-    monkeypatch.setattr(run_module, "resolve_interrupted_turn", fake_resolve_interrupted_turn)
-    monkeypatch.setattr(run_module, "run_single_turn", fake_run_single_turn)
+    monkeypatch.setattr(run_loop, "resolve_interrupted_turn", fake_resolve_interrupted_turn)
+    monkeypatch.setattr(run_loop, "run_single_turn", fake_run_single_turn)
 
     runner = run_module.AgentRunner()
     result = await runner.run(agent, state, session=session, run_config=RunConfig())
@@ -2096,7 +2096,7 @@ async def test_resumed_interruption_passes_server_managed_conversation_flag(
             tool_output_guardrail_results=[],
         )
 
-    monkeypatch.setattr(run_module, "resolve_interrupted_turn", fake_resolve_interrupted_turn)
+    monkeypatch.setattr(run_loop, "resolve_interrupted_turn", fake_resolve_interrupted_turn)
 
     runner = run_module.AgentRunner()
     result = await runner.run(agent, state, run_config=RunConfig())

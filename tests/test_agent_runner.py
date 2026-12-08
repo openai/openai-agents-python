@@ -5363,16 +5363,14 @@ async def test_session_persists_only_new_step_items(monkeypatch: pytest.MonkeyPa
     ) -> list[Any]:
         return tools
 
-    monkeypatch.setattr("agents.run.save_result_to_session", save_wrapper)
+    monkeypatch.setattr("agents.run_internal.run_loop.save_result_to_session", save_wrapper)
     monkeypatch.setattr(
         "agents.run_internal.session_persistence.save_result_to_session", save_wrapper
     )
     monkeypatch.setattr(
         "agents.run_internal.agent_runner_helpers.save_result_to_session", save_wrapper
     )
-    monkeypatch.setattr("agents.run.run_single_turn", fake_run_single_turn)
     monkeypatch.setattr("agents.run_internal.run_loop.run_single_turn", fake_run_single_turn)
-    monkeypatch.setattr("agents.run.run_output_guardrails", fake_run_output_guardrails)
     monkeypatch.setattr(
         "agents.run_internal.run_loop.run_output_guardrails", fake_run_output_guardrails
     )

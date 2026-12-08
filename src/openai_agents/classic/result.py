@@ -1343,3 +1343,65 @@ class RunResultStreaming(RunResultBase):
                 )
         _copy_pending_nested_agent_tool_states(state, self)
         return state
+
+
+class _NonstreamRunResult(RunResultStreaming):
+    """Run the shared loop inline and finish sandbox work in the caller's context."""
+
+    _memory_input: str | list[TResponseInputItem] | None = None
+
+    def _as_run_result(self, starting_agent: Agent[Any]) -> RunResult:
+        """Expose the accepted run and its resumable checkpoint without stream machinery."""
+        state = self._state
+        assert state is not None
+        result = RunResult(
+            input=self.input,
+            new_items=self.new_items,
+            raw_responses=self.raw_responses,
+            final_output=self.final_output,
+            input_guardrail_results=self.input_guardrail_results,
+            output_guardrail_results=self.output_guardrail_results,
+            tool_input_guardrail_results=self.tool_input_guardrail_results,
+            tool_output_guardrail_results=self.tool_output_guardrail_results,
+            context_wrapper=self.context_wrapper,
+            _last_agent=self.last_agent,
+            _current_turn=self.current_turn,
+            _last_processed_response=self._last_processed_response,
+            _tool_use_tracker_snapshot=self._tool_use_tracker_snapshot,
+            _current_turn_persisted_item_count=self._current_turn_persisted_item_count,
+            _model_input_items=list(self._model_input_items),
+            _original_input=self._original_input,
+            _conversation_id=self._conversation_id,
+            _previous_response_id=self._previous_response_id,
+            _auto_previous_response_id=self._auto_previous_response_id,
+            max_turns=self.max_turns,
+            interruptions=self.interruptions,
+        )
+        result._reasoning_item_id_policy = self._reasoning_item_id_policy
+        result._replay_from_model_input_items = self._replay_from_model_input_items
+        result._nested_history_owned_session_item_refs = (
+            self._nested_history_owned_session_item_refs
+        )
+        result._trace_state = self._trace_state
+        result._sandbox_resume_state = self._sandbox_resume_state
+        result._sandbox_session = self._sandbox_session
+        result._starting_agent_for_state = (
+            state._starting_agent if state._starting_agent is not None else starting_agent
+        )
+        result._requires_handoff_input_guardrails = state._requires_handoff_input_guardrails
+        result._handoff_guardrails_pending = state._handoff_guardrails_pending
+        result._pending_session_write = copy.deepcopy(state._pending_session_write)
+        result._pending_input_for_state = state.pending_input
+        result._current_step_for_state = state._current_step
+        result._generated_prompt_cache_key = state._generated_prompt_cache_key
+        return result
+
+    async def _run_sandbox_cleanup(self) -> None:
+        cleanup = self._sandbox_cleanup
+        if cleanup is None:
+            return
+        self._sandbox_cleanup = None
+        try:
+            await cleanup()
+        except Exception as error:
+            log_tool_action_warning(logger, "Failed to clean up sandbox resources after run", error)

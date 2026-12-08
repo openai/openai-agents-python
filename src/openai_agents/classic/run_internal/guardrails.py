@@ -56,10 +56,16 @@ def input_guardrail_tool_gate_scope(
         _input_guardrail_tool_gate.reset(token)
 
 
+def _cancel_on_input_rejection() -> bool:
+    """Apply the run's replay policy to both the parallel model task and its tools."""
+    gate = _input_guardrail_tool_gate.get()
+    return gate is None or gate.should_cancel is None or gate.should_cancel()
+
+
 def _reject_input_guardrail_tools(result: InputGuardrailResult) -> None:
     gate = _input_guardrail_tool_gate.get()
     if gate is not None and gate.rejection is None:
-        if gate.should_cancel is not None and not gate.should_cancel():
+        if not _cancel_on_input_rejection():
             return
         gate.rejection = result
         for cancel in tuple(gate.cancel_tools):

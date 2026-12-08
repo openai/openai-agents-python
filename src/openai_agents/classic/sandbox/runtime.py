@@ -12,7 +12,7 @@ from ..exceptions import UserError
 from ..items import TResponseInputItem
 from ..logger import log_model_and_tool_action_warning
 from ..model_settings import ModelSettings
-from ..result import RunResult, RunResultStreaming
+from ..result import RunResult, RunResultStreaming, _NonstreamRunResult
 from ..run_config import RunConfig
 from ..run_context import RunContextWrapper, TContext
 from ..run_internal.agent_bindings import (
@@ -20,6 +20,7 @@ from ..run_internal.agent_bindings import (
     bind_execution_agent,
     bind_public_agent,
 )
+from ..run_internal.approvals import approvals_from_step as _approvals_from_step
 from ..run_state import RunState
 from ..tracing import custom_span, get_current_trace
 from ..tracing.context import TraceCtxManager
@@ -29,6 +30,7 @@ from .memory.manager import SandboxMemoryGenerationManager, get_or_create_memory
 from .memory.rollouts import (
     RolloutTerminalMetadata,
     build_rollout_payload,
+    terminal_metadata_for_exception as _terminal_metadata_for_exception,
 )
 from .runtime_agent_preparation import (
     clone_capabilities,
@@ -64,7 +66,9 @@ def _supports_trace_spans() -> bool:
 
 def _stream_memory_input_override(
     result: RunResultStreaming,
-) -> list[TResponseInputItem] | None:
+) -> str | list[TResponseInputItem] | None:
+    if isinstance(result, _NonstreamRunResult) and result._memory_input is not None:
+        return result._memory_input
     if (
         result._conversation_id is not None
         or result._previous_response_id is not None
@@ -129,14 +133,34 @@ class SandboxRuntime(Generic[TContext]):
                 ):
                     try:
                         try:
-                            await self.enqueue_memory_result(
-                                result,
-                                input_override=_stream_memory_input_override(result),
-                            )
+                            memory_input = _stream_memory_input_override(result)
+                            if (
+                                isinstance(result, _NonstreamRunResult)
+                                and result._stored_exception is not None
+                            ):
+                                # Failed resumes can retain an approval before publishing a result.
+                                assert result._state is not None
+                                await self.enqueue_memory_payload(
+                                    input=result.input if memory_input is None else memory_input,
+                                    new_items=result.new_items,
+                                    final_output=None,
+                                    interruptions=_approvals_from_step(result._state._current_step),
+                                    terminal_metadata=_terminal_metadata_for_exception(
+                                        result._stored_exception
+                                    ),
+                                )
+                            else:
+                                await self.enqueue_memory_result(
+                                    result, input_override=memory_input
+                                )
                         except Exception as error:
                             log_model_and_tool_action_warning(
                                 logger,
-                                "Failed to enqueue sandbox memory after streamed run",
+                                (
+                                    "Failed to enqueue sandbox memory after run"
+                                    if isinstance(result, _NonstreamRunResult)
+                                    else "Failed to enqueue sandbox memory after streamed run"
+                                ),
                                 error,
                             )
                         payload = await self.cleanup()
