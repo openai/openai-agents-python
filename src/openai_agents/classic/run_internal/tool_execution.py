@@ -11,7 +11,6 @@ import dataclasses
 import functools
 import inspect
 import json
-from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
@@ -218,6 +217,9 @@ class _FunctionToolTaskState:
     order: int
     invoke_task: asyncio.Task[Any] | None = None
     in_post_invoke_phase: bool = False
+    result: Any = None
+    output_item: ToolCallOutputItem | None = None
+    bypass_schema: bool = False
 
 
 def _background_cleanup_task_exception_message(exc: BaseException) -> str | None:
@@ -338,7 +340,6 @@ def _record_completed_function_tool_tasks(
     *,
     completed_tasks: Sequence[asyncio.Task[Any]],
     task_states: Mapping[asyncio.Task[Any], _FunctionToolTaskState],
-    results_by_tool_run: dict[int, Any],
     failure_sources_by_task: Mapping[asyncio.Task[Any], _FunctionToolFailureSource] | None = None,
     ignore_cancelled_tasks: set[asyncio.Task[Any]] | None = None,
 ) -> _FunctionToolFailure | None:
@@ -349,9 +350,8 @@ def _record_completed_function_tool_tasks(
     failure_sources = failure_sources_by_task or {}
     for task in ordered_done_tasks:
         task_state = task_states[task]
-        tool_run = task_state.tool_run
         try:
-            results_by_tool_run[id(tool_run)] = task.result()
+            task_state.result = task.result()
         except BaseException as exc:
             if task in ignored_tasks and isinstance(exc, asyncio.CancelledError):
                 continue
@@ -370,7 +370,6 @@ def _collect_settled_function_tool_tasks(
     *,
     remaining_tasks: set[asyncio.Task[Any]],
     task_states: Mapping[asyncio.Task[Any], _FunctionToolTaskState],
-    results_by_tool_run: dict[int, Any],
     failure_sources_by_task: Mapping[asyncio.Task[Any], _FunctionToolFailureSource] | None = None,
     ignore_cancelled_tasks: set[asyncio.Task[Any]] | None = None,
 ) -> tuple[_FunctionToolFailure | None, set[asyncio.Task[Any]]]:
@@ -382,7 +381,6 @@ def _collect_settled_function_tool_tasks(
     new_failure = _record_completed_function_tool_tasks(
         completed_tasks=list(settled_tasks),
         task_states=task_states,
-        results_by_tool_run=results_by_tool_run,
         failure_sources_by_task=failure_sources_by_task,
         ignore_cancelled_tasks=ignore_cancelled_tasks,
     )
@@ -449,7 +447,6 @@ async def _settle_pending_function_tool_tasks(
     *,
     pending_tasks: set[asyncio.Task[Any]],
     task_states: Mapping[asyncio.Task[Any], _FunctionToolTaskState],
-    results_by_tool_run: dict[int, Any],
     timeout_seconds: float,
     wait_for_pending_tasks: _FunctionToolSettlementWaiter,
     failure_sources_by_task: Mapping[asyncio.Task[Any], _FunctionToolFailureSource] | None = None,
@@ -468,7 +465,6 @@ async def _settle_pending_function_tool_tasks(
         new_failure, remaining_tasks = _collect_settled_function_tool_tasks(
             remaining_tasks=remaining_tasks,
             task_states=task_states,
-            results_by_tool_run=results_by_tool_run,
             failure_sources_by_task=failure_sources_by_task,
             ignore_cancelled_tasks=ignore_cancelled_tasks,
         )
@@ -487,7 +483,6 @@ async def _settle_pending_function_tool_tasks(
     new_failure, remaining_tasks = _collect_settled_function_tool_tasks(
         remaining_tasks=remaining_tasks,
         task_states=task_states,
-        results_by_tool_run=results_by_tool_run,
         failure_sources_by_task=failure_sources_by_task,
         ignore_cancelled_tasks=ignore_cancelled_tasks,
     )
@@ -499,7 +494,6 @@ async def _drain_cancelled_function_tool_tasks(
     *,
     pending_tasks: set[asyncio.Task[Any]],
     task_states: Mapping[asyncio.Task[Any], _FunctionToolTaskState],
-    results_by_tool_run: dict[int, Any],
     failure_sources_by_task: Mapping[asyncio.Task[Any], _FunctionToolFailureSource] | None = None,
     ignore_cancelled_tasks: set[asyncio.Task[Any]] | None = None,
 ) -> tuple[_FunctionToolFailure | None, set[asyncio.Task[Any]]]:
@@ -531,7 +525,6 @@ async def _drain_cancelled_function_tool_tasks(
     return await _settle_pending_function_tool_tasks(
         pending_tasks=pending_tasks,
         task_states=task_states,
-        results_by_tool_run=results_by_tool_run,
         timeout_seconds=_FUNCTION_TOOL_CANCELLED_DRAIN_SECONDS,
         wait_for_pending_tasks=_wait_for_progress,
         failure_sources_by_task=failure_sources_by_task,
@@ -543,7 +536,6 @@ async def _wait_pending_function_tool_tasks_for_timeout(
     *,
     pending_tasks: set[asyncio.Task[Any]],
     task_states: Mapping[asyncio.Task[Any], _FunctionToolTaskState],
-    results_by_tool_run: dict[int, Any],
     failure_sources_by_task: Mapping[asyncio.Task[Any], _FunctionToolFailureSource] | None = None,
     timeout_seconds: float,
 ) -> tuple[_FunctionToolFailure | None, set[asyncio.Task[Any]]]:
@@ -551,7 +543,6 @@ async def _wait_pending_function_tool_tasks_for_timeout(
     return await _settle_pending_function_tool_tasks(
         pending_tasks=pending_tasks,
         task_states=task_states,
-        results_by_tool_run=results_by_tool_run,
         timeout_seconds=timeout_seconds,
         wait_for_pending_tasks=_wait_for_function_tool_task_completion,
         failure_sources_by_task=failure_sources_by_task,
@@ -1647,6 +1638,32 @@ def _uses_programmatic_output_schema(
     return function_tool.output_json_schema is not None and _is_programmatic_tool_call(tool_call)
 
 
+def _function_tool_output_item(
+    agent: Agent[Any],
+    tool: FunctionTool,
+    call: ResponseFunctionToolCall,
+    output: Any,
+    *,
+    bypass_schema: bool,
+) -> ToolCallOutputItem:
+    provider_output = (
+        function_tool_error_output(call, output, output_json_schema=tool.output_json_schema)
+        if bypass_schema
+        else output
+    )
+    return ToolCallOutputItem(
+        output=output,
+        raw_item=ItemHelpers.tool_call_output_item(
+            call,
+            provider_output,
+            output_json_schema=None if bypass_schema else tool.output_json_schema,
+            output_type_adapter=None if bypass_schema else tool._output_type_adapter,
+        ),
+        agent=agent,
+        tool_origin=get_function_tool_origin(tool),
+    )
+
+
 class _FunctionToolBatchExecutor:
     """Own the mutable state needed to execute and arbitrate a function-tool batch."""
 
@@ -1684,12 +1701,10 @@ class _FunctionToolBatchExecutor:
             tool_output_guardrail_results if tool_output_guardrail_results is not None else []
         )
         self.tool_state_scope_id = get_agent_tool_state_scope(context_wrapper)
+        self.invocations: list[_FunctionToolTaskState] = []
+        self.next_invocation = 0
         self.task_states: dict[asyncio.Task[Any], _FunctionToolTaskState] = {}
         self.teardown_cancelled_tasks: set[asyncio.Task[Any]] = set()
-        self.results_by_tool_run: dict[int, Any] = {}
-        self.schema_bypassed_tool_runs: set[int] = set()
-        self.custom_data_by_tool_run: dict[int, dict[str, Any]] = {}
-        self.output_items_by_tool_run: dict[int, ToolCallOutputItem] = {}
         self.pending_tasks: set[asyncio.Task[Any]] = set()
         self.propagating_failure: BaseException | None = None
         self.available_function_tools: list[FunctionTool] = []
@@ -1745,11 +1760,14 @@ class _FunctionToolBatchExecutor:
             if function_tool_id not in enabled_function_tool_ids:
                 self.available_function_tools.append(tool_run.function_tool)
                 enabled_function_tool_ids.add(function_tool_id)
-        pending_tool_runs = deque(enumerate(self.tool_runs))
-        self._fill_tool_task_slots(pending_tool_runs)
+        self.invocations = [
+            _FunctionToolTaskState(tool_run=run, order=order)
+            for order, run in enumerate(self.tool_runs)
+        ]
+        self._fill_tool_task_slots()
 
         try:
-            await self._drain_pending_tasks(pending_tool_runs)
+            await self._drain_pending_tasks()
         except (InputGuardrailTripwireTriggered, asyncio.CancelledError) as exc:
             if isinstance(exc, asyncio.CancelledError) and self.propagating_failure is exc:
                 _mark_tool_local_cancellation(exc)
@@ -1761,26 +1779,27 @@ class _FunctionToolBatchExecutor:
             raise
 
         return (
-            self._build_function_tool_results(),
+            self._settle_function_tool_results(),
             self.tool_input_guardrail_results,
             self.tool_output_guardrail_results,
         )
 
-    def _fill_tool_task_slots(self, pending_tool_runs: deque[tuple[int, ToolRunFunction]]) -> None:
+    def _fill_tool_task_slots(self) -> None:
         raise_if_input_guardrail_rejected()
         max_concurrency = self.max_function_tool_concurrency
         available_slots = (
-            len(pending_tool_runs)
+            len(self.invocations) - self.next_invocation
             if max_concurrency is None
             else max_concurrency - len(self.pending_tasks)
         )
-        while available_slots > 0 and pending_tool_runs:
-            order, tool_run = pending_tool_runs.popleft()
-            self._create_tool_task(tool_run, order)
-            available_slots -= 1
+        stop = min(len(self.invocations), self.next_invocation + available_slots)
+        while self.next_invocation < stop:
+            invocation = self.invocations[self.next_invocation]
+            self.next_invocation += 1
+            self._create_tool_task(invocation)
 
-    def _create_tool_task(self, tool_run: ToolRunFunction, order: int) -> None:
-        task_state = _FunctionToolTaskState(tool_run=tool_run, order=order)
+    def _create_tool_task(self, task_state: _FunctionToolTaskState) -> None:
+        tool_run = task_state.tool_run
         task = asyncio.create_task(
             self._run_single_tool(
                 task_state=task_state,
@@ -1791,10 +1810,7 @@ class _FunctionToolBatchExecutor:
         self.task_states[task] = task_state
         self.pending_tasks.add(task)
 
-    async def _drain_pending_tasks(
-        self,
-        pending_tool_runs: deque[tuple[int, ToolRunFunction]],
-    ) -> None:
+    async def _drain_pending_tasks(self) -> None:
         while self.pending_tasks:
             done_tasks, self.pending_tasks = await asyncio.wait(
                 self.pending_tasks,
@@ -1811,12 +1827,11 @@ class _FunctionToolBatchExecutor:
             failure = _record_completed_function_tool_tasks(
                 completed_tasks=completed_tasks,
                 task_states=self.task_states,
-                results_by_tool_run=self.results_by_tool_run,
             )
             if failure is not None:
                 await self._raise_failure_after_draining_siblings(failure)
             raise_if_input_guardrail_rejected()
-            self._fill_tool_task_slots(pending_tool_runs)
+            self._fill_tool_task_slots()
 
     async def _raise_failure_after_draining_siblings(
         self,
@@ -1867,7 +1882,6 @@ class _FunctionToolBatchExecutor:
         return await _drain_cancelled_function_tool_tasks(
             pending_tasks=tasks,
             task_states=self.task_states,
-            results_by_tool_run=self.results_by_tool_run,
             failure_sources_by_task=late_failure_sources,
             ignore_cancelled_tasks=tasks,
         )
@@ -1882,7 +1896,6 @@ class _FunctionToolBatchExecutor:
         return await _wait_pending_function_tool_tasks_for_timeout(
             pending_tasks=tasks,
             task_states=self.task_states,
-            results_by_tool_run=self.results_by_tool_run,
             failure_sources_by_task=post_invoke_failure_sources,
             timeout_seconds=_FUNCTION_TOOL_POST_INVOKE_WAIT_SECONDS,
         )
@@ -1992,13 +2005,11 @@ class _FunctionToolBatchExecutor:
                 task_state.tool_run._approval_evaluation = None
 
             if self.config.trace_include_sensitive_data:
-                # Approval short-circuits return the FunctionToolResult wrapper rather than the
-                # tool's own output, so read the output off it the way every other consumer of
-                # this value does (see `_build_function_tool_results`).
+                # Approval short-circuits already carry the canonical result wrapper.
                 span_fn.span_data.output = (
                     result.output if isinstance(result, FunctionToolResult) else result
                 )
-            return result
+        return result
 
     async def _maybe_execute_tool_approval(
         self,
@@ -2173,7 +2184,7 @@ class _FunctionToolBatchExecutor:
                 tool_input_guardrail_results=self.tool_input_guardrail_results,
             )
             if rejected_message is not None:
-                self.schema_bypassed_tool_runs.add(id(task_state.tool_run))
+                task_state.bypass_schema = True
                 return rejected_message
 
             await _notify_tool_start(
@@ -2271,34 +2282,17 @@ class _FunctionToolBatchExecutor:
         )
         final_result = output_guardrail_result.output
         bypass_output_schema = bypass_output_schema or (output_guardrail_result.is_rejection)
-        if bypass_output_schema:
-            self.schema_bypassed_tool_runs.add(id(task_state.tool_run))
-        provider_result = (
-            function_tool_error_output(
-                tool_call,
-                final_result,
-                output_json_schema=func_tool.output_json_schema,
-            )
-            if bypass_output_schema
-            else final_result
-        )
-        raw_output_item = ItemHelpers.tool_call_output_item(
+        output_item = _function_tool_output_item(
+            self.public_agent,
+            func_tool,
             tool_call,
-            provider_result,
-            output_json_schema=None if bypass_output_schema else func_tool.output_json_schema,
-            output_type_adapter=None if bypass_output_schema else func_tool._output_type_adapter,
+            final_result,
+            bypass_schema=bypass_output_schema,
         )
-        output_item: ToolCallOutputItem | None = None
-        if not nested_interruptions:
-            output_item = ToolCallOutputItem(
-                output=final_result,
-                raw_item=raw_output_item,
-                agent=self.public_agent,
-                tool_origin=get_function_tool_origin(func_tool),
-            )
-            self.output_items_by_tool_run[id(task_state.tool_run)] = output_item
-            if self.tool_output_committer is not None:
-                self.tool_output_committer(output_item)
+        raw_output_item = cast(Mapping[str, Any], output_item.raw_item)
+        task_state.output_item = output_item
+        if self.tool_output_committer is not None:
+            self.tool_output_committer(output_item)
         extractor = func_tool.custom_data_extractor
         extracted_custom_data = None
         if extractor is not None:
@@ -2313,9 +2307,7 @@ class _FunctionToolBatchExecutor:
             )
         custom_data = merge_custom_data(tool_context._custom_data, extracted_custom_data)
         if custom_data:
-            self.custom_data_by_tool_run[id(task_state.tool_run)] = custom_data
-            if output_item is not None:
-                output_item.custom_data = custom_data
+            output_item.custom_data = custom_data
         await _notify_tool_end(
             self.hooks, agent_hooks, tool_context, self.public_agent, func_tool, final_result
         )
@@ -2392,73 +2384,44 @@ class _FunctionToolBatchExecutor:
             nested_run_result, nested_interruptions = self._consume_nested_tool_run_result(tool_run)
         return nested_run_result, nested_interruptions
 
-    def _build_function_tool_results(self) -> list[FunctionToolResult]:
-        function_tool_results: list[FunctionToolResult] = []
-        for tool_run in self.tool_runs:
-            result = self.results_by_tool_run[id(tool_run)]
-            if isinstance(result, FunctionToolResult):
-                nested_run_result, nested_interruptions = self._consume_nested_tool_run_result(
-                    tool_run
-                )
-                if nested_run_result:
-                    result.agent_run_result = nested_run_result
-                    if nested_interruptions:
-                        result.interruptions = nested_interruptions
-
-                function_tool_results.append(result)
+    def _settle_function_tool_results(self) -> list[FunctionToolResult]:
+        """Resolve nested approvals only after all siblings have finished."""
+        results: list[FunctionToolResult] = []
+        for invocation in self.invocations:
+            run, output = invocation.tool_run, invocation.result
+            if isinstance(output, FunctionToolResult):
+                nested, interruptions = self._consume_nested_tool_run_result(run)
+                if nested:
+                    output.agent_run_result = nested
+                    if interruptions:
+                        output.interruptions = interruptions
+                results.append(output)
                 continue
 
-            nested_run_result, nested_interruptions = self._resolve_nested_tool_run_result(tool_run)
-            bypass_output_schema = id(tool_run) in self.schema_bypassed_tool_runs
-
-            run_item: RunItem | None
-            if not nested_interruptions:
-                run_item = self.output_items_by_tool_run.get(id(tool_run))
-                if run_item is None:
-                    provider_result = (
-                        function_tool_error_output(
-                            tool_run.tool_call,
-                            result,
-                            output_json_schema=tool_run.function_tool.output_json_schema,
-                        )
-                        if bypass_output_schema
-                        else result
+            nested, interruptions = self._resolve_nested_tool_run_result(run)
+            item = None
+            if not interruptions:
+                item = invocation.output_item
+                if item is None:
+                    # An input rejection produces no invocation event. Format it here, after
+                    # callback-driven changes to the configured tool and nested approvals.
+                    item = _function_tool_output_item(
+                        self.public_agent,
+                        run.function_tool,
+                        run.tool_call,
+                        output,
+                        bypass_schema=invocation.bypass_schema,
                     )
-                    run_item = ToolCallOutputItem(
-                        output=result,
-                        raw_item=ItemHelpers.tool_call_output_item(
-                            tool_run.tool_call,
-                            provider_result,
-                            output_json_schema=(
-                                None
-                                if bypass_output_schema
-                                else tool_run.function_tool.output_json_schema
-                            ),
-                            output_type_adapter=(
-                                None
-                                if bypass_output_schema
-                                else tool_run.function_tool._output_type_adapter
-                            ),
-                        ),
-                        agent=self.public_agent,
-                        tool_origin=get_function_tool_origin(tool_run.function_tool),
-                        custom_data=self.custom_data_by_tool_run.get(id(tool_run)),
-                    )
-            else:
-                # Skip tool output until nested interruptions are resolved.
-                run_item = None
-
-            function_tool_results.append(
+            results.append(
                 FunctionToolResult(
-                    tool=tool_run.function_tool,
-                    output=result,
-                    run_item=run_item,
-                    interruptions=nested_interruptions,
-                    agent_run_result=nested_run_result,
+                    tool=run.function_tool,
+                    output=output,
+                    run_item=item,
+                    interruptions=interruptions,
+                    agent_run_result=nested,
                 )
             )
-
-        return function_tool_results
+        return results
 
 
 async def execute_function_tool_calls(
