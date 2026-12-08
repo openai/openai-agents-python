@@ -148,6 +148,8 @@ class SQLiteSessionStorage:
         agent_messages tables without changing their rows. Only completed plain
         user/assistant text messages are supported. Tool calls, tool results,
         privileged roles and other content fail before creating a v1 snapshot.
+        If the session has AdvancedSQLiteSession branch metadata, the stored
+        messages must match the main branch in order. Branches are not imported.
         The caller supplies the current agent; import disables the executor and
         makes no model requests. Continue with agent.session(storage=self,
         session_id=session_id, environment=None). An existing v1 ID is refused.
@@ -186,13 +188,15 @@ class SQLiteSessionStorage:
             ):
                 raise RunError("Classic session ID was not found", code="classic_session_not_found")
             rows = db.execute(
-                "SELECT message_data FROM agent_messages WHERE session_id = ? ORDER BY id",
+                "SELECT id, message_data FROM agent_messages WHERE session_id = ? ORDER BY id",
                 (session_id,),
             ).fetchall()
+            if rows and "message_structure" in tables:
+                _check_classic_branch(db, session_id, rows)
         if not rows:
             raise RunError("Classic session has no messages", code="unsupported_classic_history")
         try:
-            return [_classic_message(data) for (data,) in rows]
+            return [_classic_message(data) for _, data in rows]
         except (ValueError, TypeError, KeyError, RecursionError):
             # Decoder errors retain the source message. Raise outside the handler.
             pass
@@ -286,6 +290,33 @@ class _Checkpoint(StoredConversation):
             # returns. Cleanup must see that commit before saving another state.
             if committed:
                 self.state = saved
+
+
+def _check_classic_branch(
+    db: sqlite3.Connection, session_id: str, rows: list[tuple[int, str]]
+) -> None:
+    # Advanced sessions can use a separate message table in the same database.
+    keys = db.execute("PRAGMA foreign_key_list(message_structure)")
+    if not any(key[3] == "message_id" and key[2].lower() == "agent_messages" for key in keys):
+        return
+    if (
+        db.execute("SELECT 1 FROM message_structure WHERE session_id = ?", (session_id,)).fetchone()
+        is None
+    ):
+        return
+
+    # Older versions of Classic could leave message rows behind after deleting a branch.
+    main = db.execute(
+        "SELECT message_id FROM message_structure"
+        " WHERE session_id = ? AND branch_id = 'main' ORDER BY sequence_number",
+        (session_id,),
+    )
+    if [message_id for (message_id,) in main] != [message_id for message_id, _ in rows]:
+        raise RunError(
+            "Stored messages do not match the main branch. "
+            "Continue this session with openai_agents.classic.",
+            code="unsupported_classic_history",
+        )
 
 
 def _classic_message(data: str) -> dict[str, Any]:
