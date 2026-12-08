@@ -79,6 +79,21 @@ Expect the name of a neighborhood, such as Alfama. Use [`agent.stream()`](../../
 
 In alpha.5, custom `instructions` replace the default Codex prompt. Omit `instructions` or pass `None` to keep the default. To append your instructions to the default prompt, set `instructions_mode="codex"`.
 
+### Limit model calls
+
+In a build from this branch, Codex defaults to `max_turns=None`. A run can
+make more than 10 model calls. The published alpha.5 wheel and the Classic
+runner default to 10. Pass `max_turns=None` on alpha.5 to remove the limit.
+
+To keep a 10-call limit, use `await agent.run(prompt, max_turns=10)`. You
+can also pass `max_turns` to `agent.stream()`, `session.run()`, or
+`session.stream()`. Set it on each run you want to limit.
+
+One model response can request several tools and still count as one call.
+Handoffs share the limit. If the model needs another call after it reaches
+the limit, the SDK raises `MaxTurnsExceeded` before sending the request.
+Check what the tools already did before you retry.
+
 ## Run and resume a conversation
 
 Save this as `resume.py` and run `python resume.py` with the same environment variables. The example sends two billable requests and writes conversation data to SQLite. Keep `sessions.db` and its adjacent `sessions.db.locks/` directory private on a local filesystem.

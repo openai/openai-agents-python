@@ -426,7 +426,7 @@ class Session:
         after a successful interruption. Cleanup can exceed the deadline.
         No successor turn is started automatically.
 
-        The main agent has a fresh `max_turns` budget per call, as in `Agent.run`.
+        Each run starts with no model call limit unless you set `max_turns`, as in `Agent.run`.
         `text=` is deprecated. Pass the prompt positionally or use `input=`.
         """
         prompt = _turn_input(input, text)
