@@ -67,6 +67,14 @@ use crate::events::{RunFailure, TurnEvents};
 use crate::graph::AgentGraph;
 use crate::{Input, Output, state::ConversationState};
 
+// Only the SDK adapter is registered in Core. The policy servers stay behind it.
+#[derive(Deserialize)]
+struct McpHookServers {
+    python: PathBuf,
+    adapter: PathBuf,
+    policies: HashMap<String, String>,
+}
+
 #[derive(Deserialize)]
 struct OpenParams {
     model: Option<String>,
@@ -90,6 +98,7 @@ struct OpenParams {
     web_search: bool,
     hooks: HookEventsToml,
     hook_python: Option<String>,
+    mcp_hook_servers: Option<McpHookServers>,
     approval_policy: AskForApproval,
     guardian: bool,
     subagents: Option<bool>,
@@ -758,6 +767,25 @@ async fn open_inner(
         ("features.guardian_approval".into(), params.guardian.into()),
     ];
     overrides.extend(defaults);
+    if let Some(hooks) = params.mcp_hook_servers {
+        ensure!(local_workspace, "MCP hooks require a local environment");
+        let mut servers = serde_json::Map::new();
+        for (name, policy) in hooks.policies {
+            servers.insert(
+                name,
+                json!({
+                    "command": hooks.python,
+                    "args": ["-I", "-B", hooks.adapter],
+                    "env": {"AGENTS_MCP_HOOK": policy},
+                    "required": true,
+                }),
+            );
+        }
+        overrides.push((
+            "mcp_servers".into(),
+            serde_json::from_value(Value::Object(servers))?,
+        ));
+    }
     if params.skip_project_instructions {
         overrides.push(("project_doc_max_bytes".into(), 0.into()));
     }

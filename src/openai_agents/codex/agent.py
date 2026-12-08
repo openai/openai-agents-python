@@ -227,7 +227,7 @@ class Agent:
     """
 
     hooks: list[Hook] = field(default_factory=list)
-    """Codex command hooks to run on the selected executor."""
+    """Native command hooks or private `Hook.mcp_tool()` checks for local calls."""
 
     skills: Sequence[Skill | Path | str] | None = None
     """Use only the supplied skills, SKILL.md files or directories. An empty list turns
