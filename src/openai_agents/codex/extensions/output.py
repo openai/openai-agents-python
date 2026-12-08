@@ -1,9 +1,10 @@
-"""Application acceptance of settled text, without forwarding provisional output."""
+"""Application acceptance and replaceable display text."""
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from openai_agents.codex.events import ItemCompleted, RunEvent, RunRetrying, TextDelta
 from openai_agents.codex.items import MessageItem
 from openai_agents.codex.result import RunResult
 from openai_agents.codex.stream import TurnStream
@@ -73,3 +74,64 @@ async def accept_output(
     if await check(text) is not True:
         raise OutputRejected("Output rejected by the application check")
     return AcceptedOutput(text=text, turn_id=result.turn_id)
+
+
+@dataclass
+class _DisplayMessage:
+    item_id: str | None
+    text: str
+    completed: bool = False
+
+
+class StreamText:
+    """Build replaceable display text from one turn's provisional events.
+
+    Pass every event to ``update`` and replace the displayed text with each returned snapshot.
+    Do not append snapshots.
+
+    Deltas appear immediately; a retry removes unfinished messages, including divergent drafts.
+    Completed messages remain, separated by a blank line.
+
+    This display helper leaves source events unchanged and does not validate or accept text.
+    Use ``accept_output`` when text needs application approval. Create a new instance for each turn.
+    """
+
+    def __init__(self) -> None:
+        self._messages: list[_DisplayMessage] = []
+
+    @property
+    def text(self) -> str:
+        return "\n\n".join(message.text for message in self._messages)
+
+    def update(self, event: RunEvent) -> str | None:
+        """Return a replacement snapshot when text changes, otherwise None."""
+        before = self.text
+        if isinstance(event, TextDelta):
+            message = next(
+                (message for message in self._messages if message.item_id == event.item_id),
+                None,
+            )
+            if message is None:
+                message = _DisplayMessage(item_id=event.item_id, text="")
+                self._messages.append(message)
+            message.text += event.delta
+        elif isinstance(event, ItemCompleted) and isinstance(event.item, MessageItem):
+            if event.item.role != "assistant":
+                return None
+            message = next(
+                (
+                    message
+                    for message in self._messages
+                    if event.item.id is not None and message.item_id == event.item.id
+                ),
+                None,
+            )
+            if message is None:
+                message = _DisplayMessage(item_id=event.item.id, text="")
+                self._messages.append(message)
+            message.text = event.item.text
+            message.completed = True
+        elif isinstance(event, RunRetrying):
+            self._messages = [message for message in self._messages if message.completed]
+        after = self.text
+        return after if after != before else None
