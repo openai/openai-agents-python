@@ -20,7 +20,10 @@ from ..patterns import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     from ....session.base_sandbox_session import BaseSandboxSession
+    from ..base import DockerVolumeMountStrategy
 
 
 class _ConfiguredMount(Mount, abc.ABC):
@@ -55,6 +58,20 @@ class _ConfiguredMount(Mount, abc.ABC):
 
         return DockerVolumeMountAdapter(self)
 
+    def _docker_volume_config(
+        self,
+        strategy: DockerVolumeMountStrategy,
+        options: Mapping[str, str | None],
+    ) -> tuple[str, dict[str, str], bool]:
+        """Omit absent provider options, then apply explicit driver overrides."""
+
+        return (
+            strategy.driver,
+            {key: value for key, value in options.items() if value is not None}
+            | strategy.driver_options,
+            self.read_only,
+        )
+
     @staticmethod
     def _require_session_id_hex(session: BaseSandboxSession, mount_type: str) -> str:
         """Return the current session id as hex for per-session temp config names."""
@@ -82,7 +99,7 @@ class _ConfiguredMount(Mount, abc.ABC):
         pattern: RcloneMountPattern,
         remote_kind: str,
         remote_path: str,
-        required_lines: list[str],
+        required_lines: Callable[[str], list[str]],
         include_config_text: bool,
     ) -> RcloneMountConfig:
         """Build isolated rclone runtime config for a single live mount operation.
@@ -96,6 +113,7 @@ class _ConfiguredMount(Mount, abc.ABC):
             remote_kind=remote_kind,
             mount_type=self.type,
         )
+        lines = required_lines(remote_name)
         config_text: str | None = None
         if include_config_text:
             if pattern.config_file_path is not None:
@@ -107,11 +125,11 @@ class _ConfiguredMount(Mount, abc.ABC):
                 config_text = _supplement_rclone_config_text(
                     config_text=config_text,
                     remote_name=remote_name,
-                    required_lines=required_lines,
+                    required_lines=lines,
                     mount_type=self.type,
                 )
             else:
-                config_text = "\n".join(required_lines) + "\n"
+                config_text = "\n".join(lines) + "\n"
         return RcloneMountConfig(
             remote_name=remote_name,
             remote_path=remote_path,

@@ -43,28 +43,21 @@ class BoxMount(_ConfiguredMount):
         self,
         strategy: DockerVolumeMountStrategy,
     ) -> tuple[str, dict[str, str], bool]:
-        options: dict[str, str] = {"type": "box", "path": self._remote_path()}
-        if self.client_id is not None:
-            options["box-client-id"] = self.client_id
-        if self.client_secret is not None:
-            options["box-client-secret"] = self.client_secret
-        if self.access_token is not None:
-            options["box-access-token"] = self.access_token
-        if self.token is not None:
-            options["box-token"] = self.token
-        if self.box_config_file is not None:
-            options["box-box-config-file"] = self.box_config_file
-        if self.config_credentials is not None:
-            options["box-config-credentials"] = self.config_credentials
-        if self.box_sub_type != "user":
-            options["box-box-sub-type"] = self.box_sub_type
-        if self.root_folder_id is not None:
-            options["box-root-folder-id"] = self.root_folder_id
-        if self.impersonate is not None:
-            options["box-impersonate"] = self.impersonate
-        if self.owned_by is not None:
-            options["box-owned-by"] = self.owned_by
-        return strategy.driver, options | strategy.driver_options, self.read_only
+        options: dict[str, str | None] = {
+            "type": "box",
+            "path": self._remote_path(),
+            "box-client-id": self.client_id,
+            "box-client-secret": self.client_secret,
+            "box-access-token": self.access_token,
+            "box-token": self.token,
+            "box-box-config-file": self.box_config_file,
+            "box-config-credentials": self.config_credentials,
+            "box-box-sub-type": self.box_sub_type if self.box_sub_type != "user" else None,
+            "box-root-folder-id": self.root_folder_id,
+            "box-impersonate": self.impersonate,
+            "box-owned-by": self.owned_by,
+        }
+        return self._docker_volume_config(strategy, options)
 
     async def build_in_container_mount_config(
         self,
@@ -79,13 +72,7 @@ class BoxMount(_ConfiguredMount):
                 pattern=pattern,
                 remote_kind="box",
                 remote_path=self._remote_path(),
-                required_lines=self._rclone_required_lines(
-                    pattern.resolve_remote_name(
-                        session_id=self._require_session_id_hex(session, self.type),
-                        remote_kind="box",
-                        mount_type=self.type,
-                    )
-                ),
+                required_lines=self._rclone_required_lines,
                 include_config_text=include_config_text,
             )
         raise MountConfigError(

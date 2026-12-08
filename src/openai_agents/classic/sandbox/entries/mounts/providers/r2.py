@@ -38,19 +38,16 @@ class R2Mount(_ConfiguredMount):
         strategy: DockerVolumeMountStrategy,
     ) -> tuple[str, dict[str, str], bool]:
         self._validate_credential_pair()
-        options: dict[str, str] = {
+        options: dict[str, str | None] = {
             "type": "s3",
             "path": self.bucket,
             "s3-provider": "Cloudflare",
-            "s3-endpoint": (
-                self.custom_domain or f"https://{self.account_id}.r2.cloudflarestorage.com"
-            ),
+            "s3-endpoint": self.custom_domain
+            or f"https://{self.account_id}.r2.cloudflarestorage.com",
+            "s3-access-key-id": self.access_key_id,
+            "s3-secret-access-key": self.secret_access_key,
         }
-        if self.access_key_id is not None:
-            options["s3-access-key-id"] = self.access_key_id
-        if self.secret_access_key is not None:
-            options["s3-secret-access-key"] = self.secret_access_key
-        return strategy.driver, options | strategy.driver_options, self.read_only
+        return self._docker_volume_config(strategy, options)
 
     async def build_in_container_mount_config(
         self,
@@ -66,13 +63,7 @@ class R2Mount(_ConfiguredMount):
                 pattern=pattern,
                 remote_kind="r2",
                 remote_path=self.bucket,
-                required_lines=self._rclone_required_lines(
-                    pattern.resolve_remote_name(
-                        session_id=self._require_session_id_hex(session, self.type),
-                        remote_kind="r2",
-                        mount_type=self.type,
-                    )
-                ),
+                required_lines=self._rclone_required_lines,
                 include_config_text=include_config_text,
             )
         raise MountConfigError(
@@ -91,10 +82,8 @@ class R2Mount(_ConfiguredMount):
             ),
             "acl = private",
         ]
+        lines.append("env_auth = false")
         if self.access_key_id and self.secret_access_key:
-            lines.append("env_auth = false")
             lines.append(f"access_key_id = {self.access_key_id}")
             lines.append(f"secret_access_key = {self.secret_access_key}")
-        else:
-            lines.append("env_auth = false")
         return lines

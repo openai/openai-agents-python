@@ -40,37 +40,28 @@ class S3Mount(_ConfiguredMount):
         strategy: DockerVolumeMountStrategy,
     ) -> tuple[str, dict[str, str], bool]:
         if strategy.driver == "rclone":
-            options: dict[str, str] = {
+            options: dict[str, str | None] = {
                 "type": "s3",
                 "s3-provider": self.s3_provider,
                 "path": self._join_remote_path(self.bucket, self.prefix),
+                "s3-access-key-id": self.access_key_id,
+                "s3-secret-access-key": self.secret_access_key,
+                "s3-session-token": self.session_token,
+                "s3-endpoint": self.endpoint_url,
+                "s3-region": self.region,
             }
-            if self.access_key_id is not None:
-                options["s3-access-key-id"] = self.access_key_id
-            if self.secret_access_key is not None:
-                options["s3-secret-access-key"] = self.secret_access_key
-            if self.session_token is not None:
-                options["s3-session-token"] = self.session_token
-            if self.endpoint_url is not None:
-                options["s3-endpoint"] = self.endpoint_url
-            if self.region is not None:
-                options["s3-region"] = self.region
-            return strategy.driver, options | strategy.driver_options, self.read_only
+            return self._docker_volume_config(strategy, options)
 
-        options = {"bucket": self.bucket}
-        if self.access_key_id is not None:
-            options["access_key_id"] = self.access_key_id
-        if self.secret_access_key is not None:
-            options["secret_access_key"] = self.secret_access_key
-        if self.session_token is not None:
-            options["session_token"] = self.session_token
-        if self.endpoint_url is not None:
-            options["endpoint_url"] = self.endpoint_url
-        if self.region is not None:
-            options["region"] = self.region
-        if self.prefix is not None:
-            options["prefix"] = self.prefix
-        return strategy.driver, options | strategy.driver_options, self.read_only
+        options = {
+            "bucket": self.bucket,
+            "access_key_id": self.access_key_id,
+            "secret_access_key": self.secret_access_key,
+            "session_token": self.session_token,
+            "endpoint_url": self.endpoint_url,
+            "region": self.region,
+            "prefix": self.prefix,
+        }
+        return self._docker_volume_config(strategy, options)
 
     async def build_in_container_mount_config(
         self,
@@ -85,13 +76,7 @@ class S3Mount(_ConfiguredMount):
                 pattern=pattern,
                 remote_kind="s3",
                 remote_path=self._join_remote_path(self.bucket, self.prefix),
-                required_lines=self._rclone_required_lines(
-                    pattern.resolve_remote_name(
-                        session_id=self._require_session_id_hex(session, self.type),
-                        remote_kind="s3",
-                        mount_type=self.type,
-                    )
-                ),
+                required_lines=self._rclone_required_lines,
                 include_config_text=include_config_text,
             )
         if isinstance(pattern, MountpointMountPattern):
@@ -122,12 +107,10 @@ class S3Mount(_ConfiguredMount):
             lines.append(f"endpoint = {self.endpoint_url}")
         if self.region is not None:
             lines.append(f"region = {self.region}")
+        lines.append("env_auth = false")
         if self.access_key_id and self.secret_access_key:
-            lines.append("env_auth = false")
             lines.append(f"access_key_id = {self.access_key_id}")
             lines.append(f"secret_access_key = {self.secret_access_key}")
             if self.session_token:
                 lines.append(f"session_token = {self.session_token}")
-        else:
-            lines.append("env_auth = false")
         return lines

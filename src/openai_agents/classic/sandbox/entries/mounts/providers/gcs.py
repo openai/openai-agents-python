@@ -57,43 +57,35 @@ class GCSMount(_ConfiguredMount):
             if self._use_s3_compatible_rclone():
                 assert self.access_id is not None
                 assert self.secret_access_key is not None
-                hmac_options: dict[str, str] = {
+                hmac_options: dict[str, str | None] = {
                     "type": "s3",
                     "path": self._join_remote_path(self.bucket, self.prefix),
                     "s3-provider": "GCS",
                     "s3-access-key-id": self.access_id,
                     "s3-secret-access-key": self.secret_access_key,
                     "s3-endpoint": self.endpoint_url or "https://storage.googleapis.com",
+                    "s3-region": self.region,
                 }
-                if self.region is not None:
-                    hmac_options["s3-region"] = self.region
-                return strategy.driver, hmac_options | strategy.driver_options, self.read_only
+                return self._docker_volume_config(strategy, hmac_options)
 
-            native_options: dict[str, str] = {
+            native_options: dict[str, str | None] = {
                 "type": "google cloud storage",
                 "path": self._join_remote_path(self.bucket, self.prefix),
+                "gcs-service-account-file": self.service_account_file,
+                "gcs-service-account-credentials": self.service_account_credentials,
+                "gcs-access-token": self.access_token,
             }
-            if self.service_account_file is not None:
-                native_options["gcs-service-account-file"] = self.service_account_file
-            if self.service_account_credentials is not None:
-                native_options["gcs-service-account-credentials"] = self.service_account_credentials
-            if self.access_token is not None:
-                native_options["gcs-access-token"] = self.access_token
-            return strategy.driver, native_options | strategy.driver_options, self.read_only
+            return self._docker_volume_config(strategy, native_options)
 
-        mountpoint_options: dict[str, str] = {
+        mountpoint_options: dict[str, str | None] = {
             "bucket": self.bucket,
             "endpoint_url": self.endpoint_url or "https://storage.googleapis.com",
+            "access_key_id": self.access_id,
+            "secret_access_key": self.secret_access_key,
+            "region": self.region,
+            "prefix": self.prefix,
         }
-        if self.access_id is not None:
-            mountpoint_options["access_key_id"] = self.access_id
-        if self.secret_access_key is not None:
-            mountpoint_options["secret_access_key"] = self.secret_access_key
-        if self.region is not None:
-            mountpoint_options["region"] = self.region
-        if self.prefix is not None:
-            mountpoint_options["prefix"] = self.prefix
-        return strategy.driver, mountpoint_options | strategy.driver_options, self.read_only
+        return self._docker_volume_config(strategy, mountpoint_options)
 
     async def build_in_container_mount_config(
         self,
@@ -103,36 +95,18 @@ class GCSMount(_ConfiguredMount):
         include_config_text: bool,
     ) -> MountPatternConfig:
         if isinstance(pattern, RcloneMountPattern):
-            if self._use_s3_compatible_rclone():
-                remote_kind = self._rclone_remote_kind()
-                return await self._build_rclone_config(
-                    session=session,
-                    pattern=pattern,
-                    remote_kind=remote_kind,
-                    remote_path=self._join_remote_path(self.bucket, self.prefix),
-                    required_lines=self._s3_compatible_rclone_required_lines(
-                        pattern.resolve_remote_name(
-                            session_id=self._require_session_id_hex(session, self.type),
-                            remote_kind=remote_kind,
-                            mount_type=self.type,
-                        )
-                    ),
-                    include_config_text=include_config_text,
-                )
-
+            required_lines = (
+                self._s3_compatible_rclone_required_lines
+                if self._use_s3_compatible_rclone()
+                else self._rclone_required_lines
+            )
             remote_kind = self._rclone_remote_kind()
             return await self._build_rclone_config(
                 session=session,
                 pattern=pattern,
                 remote_kind=remote_kind,
                 remote_path=self._join_remote_path(self.bucket, self.prefix),
-                required_lines=self._rclone_required_lines(
-                    pattern.resolve_remote_name(
-                        session_id=self._require_session_id_hex(session, self.type),
-                        remote_kind=remote_kind,
-                        mount_type=self.type,
-                    )
-                ),
+                required_lines=required_lines,
                 include_config_text=include_config_text,
             )
         if isinstance(pattern, MountpointMountPattern):

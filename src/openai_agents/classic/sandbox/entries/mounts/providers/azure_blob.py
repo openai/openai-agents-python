@@ -36,18 +36,15 @@ class AzureBlobMount(_ConfiguredMount):
         self,
         strategy: DockerVolumeMountStrategy,
     ) -> tuple[str, dict[str, str], bool]:
-        options = {
+        options: dict[str, str | None] = {
             "type": "azureblob",
             "path": self.container,
             "azureblob-account": self.account,
+            "azureblob-endpoint": self.endpoint,
+            "azureblob-msi-client-id": self.identity_client_id,
+            "azureblob-key": self.account_key,
         }
-        if self.endpoint is not None:
-            options["azureblob-endpoint"] = self.endpoint
-        if self.identity_client_id is not None:
-            options["azureblob-msi-client-id"] = self.identity_client_id
-        if self.account_key is not None:
-            options["azureblob-key"] = self.account_key
-        return strategy.driver, options | strategy.driver_options, self.read_only
+        return self._docker_volume_config(strategy, options)
 
     async def build_in_container_mount_config(
         self,
@@ -62,13 +59,7 @@ class AzureBlobMount(_ConfiguredMount):
                 pattern=pattern,
                 remote_kind="azureblob",
                 remote_path=self.container,
-                required_lines=self._rclone_required_lines(
-                    pattern.resolve_remote_name(
-                        session_id=self._require_session_id_hex(session, self.type),
-                        remote_kind="azureblob",
-                        mount_type=self.type,
-                    )
-                ),
+                required_lines=self._rclone_required_lines,
                 include_config_text=include_config_text,
             )
         if isinstance(pattern, FuseMountPattern):
