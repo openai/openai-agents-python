@@ -1528,6 +1528,28 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ModelRequest.tools" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        tools
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ModelRequest.request_options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        request_options
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -4763,6 +4785,28 @@
     <span class="md-ellipsis">
       
         input
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ModelRequest.tools" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        tools
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.ModelRequest.request_options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        request_options
       
     </span>
   </a>
@@ -9207,6 +9251,77 @@ already open session. Review and authorize dependencies separately.</p>
 
 
 
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.ModelRequest.tools" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">tools</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">tools</span><span class="p">:</span> <span class="n"><span title="list">list</span></span><span class="p">[</span><span class="n"><span title="dict">dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">]]</span> <span class="o">=</span> <span class="n"><span title="dataclasses.field">field</span></span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n"><span title="dataclasses.field(default_factory)">default_factory</span></span><span class="o">=</span><span class="n"><span title="list">list</span></span><span class="p">,</span> <span class="n"><span title="dataclasses.field(repr)">repr</span></span><span class="o">=</span><span class="kc">False</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Final top-level Responses tool declarations. Incremental catalogs remain in <code>input</code>.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.ModelRequest.request_options" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">request_options</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">request_options</span><span class="p">:</span> <span class="n"><span title="dict">dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">]</span> <span class="o">=</span> <span class="n"><span title="dataclasses.field">field</span></span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n"><span title="dataclasses.field(default_factory)">default_factory</span></span><span class="o">=</span><span class="n"><span title="dict">dict</span></span><span class="p">,</span> <span class="n"><span title="dataclasses.field(repr)">repr</span></span><span class="o">=</span><span class="kc">False</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Selected provider-facing request controls, preserving omitted fields.</p>
+<p>Includes <code>prompt_cache_key</code>, <code>prompt_cache_retention</code>, <code>prompt_cache_options</code>,
+<code>reasoning</code>, <code>text</code>,
+<code>max_output_tokens</code>, <code>temperature</code>, <code>top_p</code>, <code>tool_choice</code>,
+<code>parallel_tool_calls</code>, <code>include</code>, <code>service_tier</code>, <code>store</code>, <code>stream</code>,
+<code>stream_options</code>, and <code>truncation</code> when present. Excludes arbitrary
+metadata, transport headers, endpoint URLs, and credentials. Values may
+contain sensitive data; the SDK does not log them automatically.</p>
+
+    </div>
+
+</div>
+
+
+
+
   </div>
 
     </div>
@@ -9539,7 +9654,7 @@ conversation data.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Observe the filtered input before sending it, or after a guarded turn.</p>
+        <p>Observe input, tools and options before sending, or after a guarded turn.</p>
 
 
     </div>
