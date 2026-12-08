@@ -19,6 +19,7 @@ _FAKE_CODEX = """
 import json, os, socket
 with socket.create_connection(("127.0.0.1", {port}), timeout=60) as connection:
     print(json.dumps(dict(type="thread.started", thread_id=str(os.getpid()))), flush=True)
+    connection.sendall(str(os.getpid()).encode() + b"\\n")
     connection.recv(1)
 """
 
@@ -32,7 +33,9 @@ sys.exit(subprocess.call(sys.argv[2:]))
 """
 
 
-@pytest.mark.parametrize("stop", ["signal", "idle-timeout", "cancellation", "aclose", "responsive"])
+@pytest.mark.parametrize(
+    "stop", ["prompt", "signal", "idle-timeout", "cancellation", "aclose", "responsive"]
+)
 def test_stopping_run_stops_codex_started_by_batch_launcher(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
 ) -> None:
@@ -50,8 +53,14 @@ async def _assert_stop_ends_codex(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
 ) -> None:
     connections: list[asyncio.StreamWriter] = []
+    connected: asyncio.Future[asyncio.StreamReader] = asyncio.get_running_loop().create_future()
     loop_answered = asyncio.Event()
     helper_started = asyncio.Event()
+
+    def connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connections.append(writer)
+        if not connected.done():
+            connected.set_result(reader)
 
     async def answer(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -64,9 +73,7 @@ async def _assert_stop_ends_codex(
 
     async with contextlib.AsyncExitStack() as stack:
         server = await stack.enter_async_context(
-            await asyncio.start_server(
-                lambda _reader, writer: connections.append(writer), "127.0.0.1", 0
-            )
+            await asyncio.start_server(connect, "127.0.0.1", 0)
         )
         port = server.sockets[0].getsockname()[1]
         (tmp_path / "fake_codex.py").write_text(_FAKE_CODEX.format(port=port), encoding="utf-8")
@@ -100,7 +107,7 @@ async def _assert_stop_ends_codex(
 
             monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
 
-        task = asyncio.create_task(_stop_turn(stop))
+        task = asyncio.create_task(_stop_turn(stop, connected))
         try:
             done, _ = await asyncio.wait({task}, timeout=20)
             assert task in done, "Stopping the turn waited for the child to exit on its own."
@@ -119,7 +126,7 @@ async def _assert_stop_ends_codex(
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def _stop_turn(stop: str) -> None:
+async def _stop_turn(stop: str, connected: asyncio.Future[asyncio.StreamReader]) -> None:
     import _winapi
 
     signal = asyncio.Event()
@@ -127,11 +134,20 @@ async def _stop_turn(stop: str) -> None:
         signal=signal if stop == "signal" else None,
         idle_timeout_seconds=5 if stop == "idle-timeout" else None,
     )
-    turn = await Codex().start_thread().run_streamed("hello", options)
+    prompt = "x" * (4 * 1024 * 1024) if stop == "prompt" else "hello"
+    turn = await Codex().start_thread().run_streamed(prompt, options)
     async with contextlib.aclosing(turn.events) as stream:
-        first = await anext(stream)
-        assert isinstance(first, ThreadStartedEvent)
-        child = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, int(first.thread_id))
+        if stop == "prompt":
+            # The child never reads stdin. Get its PID without waiting for a stream event.
+            read = asyncio.ensure_future(anext(stream))
+            reader = await connected
+            child_pid = int(await reader.readline())
+            assert not read.done()
+        else:
+            first = await anext(stream)
+            assert isinstance(first, ThreadStartedEvent)
+            child_pid = int(first.thread_id)
+        child = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, child_pid)
         try:
             assert _winapi.WaitForSingleObject(child, 0) == _winapi.WAIT_TIMEOUT
             if stop == "signal":
@@ -141,8 +157,9 @@ async def _stop_turn(stop: str) -> None:
             elif stop == "idle-timeout":
                 with pytest.raises(RuntimeError, match="Codex stream idle"):
                     await anext(stream)
-            elif stop == "cancellation":
-                read = asyncio.ensure_future(anext(stream))
+            elif stop in ("cancellation", "prompt"):
+                if stop == "cancellation":
+                    read = asyncio.ensure_future(anext(stream))
                 # Run the pending read up to its first suspension before cancelling it.
                 asyncio.get_running_loop().call_soon(read.cancel)
                 with pytest.raises(asyncio.CancelledError):

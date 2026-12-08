@@ -144,21 +144,6 @@ class CodexExec:
                     break
                 stderr_chunks.append(chunk)
 
-        stderr_task = asyncio.create_task(_drain_stderr())
-
-        if process.stdin is None:
-            process.kill()
-            raise RuntimeError("Codex subprocess has no stdin")
-
-        process.stdin.write(args.input.encode("utf-8"))
-        await process.stdin.drain()
-        process.stdin.close()
-
-        if process.stdout is None:
-            process.kill()
-            raise RuntimeError("Codex subprocess has no stdout")
-        stdout = process.stdout
-
         windows_batch = sys.platform == "win32" and Path(self._executable_path).suffix.lower() in (
             ".cmd",
             ".bat",
@@ -181,6 +166,22 @@ class CodexExec:
         async def _watch_signal(signal: asyncio.Event) -> None:
             await signal.wait()
             _stop()
+
+        stderr_task = asyncio.create_task(_drain_stderr())
+        try:
+            if process.stdin is None:
+                raise RuntimeError("Codex subprocess has no stdin")
+            if process.stdout is None:
+                raise RuntimeError("Codex subprocess has no stdout")
+            stdout = process.stdout
+            process.stdin.write(args.input.encode("utf-8"))
+            await process.stdin.drain()
+            process.stdin.close()
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                _stop(kill=True)
+            await asyncio.shield(_discard_prompt(process, stderr_task, tree_stop))
+            raise
 
         cancel_task: asyncio.Task[None] | None = None
         if args.signal is not None:
@@ -264,6 +265,33 @@ class CodexExec:
             env["CODEX_API_KEY"] = args.api_key
 
         return env
+
+
+async def _discard_prompt(
+    process: asyncio.subprocess.Process,
+    stderr_task: asyncio.Task[None],
+    tree_stop: asyncio.Task[None] | None,
+) -> None:
+    try:
+        # Let taskkill find the Windows launcher's children before we disconnect its pipes.
+        if tree_stop is not None:
+            await tree_stop
+    finally:
+        # A descendant can keep the pipes open after the CLI exits. Discard
+        # unsent bytes and close our readers so cleanup doesn't depend on EOF.
+        # asyncio's Process exposes no public method to close its read pipes.
+        transport: asyncio.SubprocessTransport | None = getattr(process, "_transport", None)
+        if transport is not None:
+            if process.stdin is not None and not process.stdin.is_closing():
+                process.stdin.transport.abort()
+            for fd in (1, 2):
+                if pipe := transport.get_pipe_transport(fd):
+                    pipe.close()
+        elif process.stdin is not None:
+            process.stdin.close()
+        stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
+        await process.wait()
 
 
 async def _stop_windows_batch(process: asyncio.subprocess.Process) -> None:
