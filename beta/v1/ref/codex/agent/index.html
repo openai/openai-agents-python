@@ -3893,7 +3893,7 @@ tools the model can request.</p>
 <p>Set a positive integer or leave it at <code>None</code> to use the model's limit.
 A larger value cannot raise the model's limit. The count measures the
 current context, so it can decrease after compaction. Experimental
-model steps do not support this override.</p>
+model steps and provider-managed history do not support this override.</p>
 
     </div>
 
@@ -4639,7 +4639,9 @@ stored records.</p>
       module-attribute
    (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="../output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">output_type</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex._structured_output.OutputType">OutputType</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
+</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a>    <span class="n">previous_response_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-22"><a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a>    <span class="n">server_conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-23"><a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
 
 
   
@@ -4658,6 +4660,18 @@ handoffs. Each call counts once regardless of how many tools it requests.
 Set <code>None</code> to remove the cap. Exceeding it raises <code>MaxTurnsExceeded</code>
 before the next request. Separate runs and native children have their
 own lifetimes. This cap does not bound their requests or undo tool effects.</p>
+<p>Use <code>previous_response_id</code> or <code>server_conversation_id</code> to continue
+stored Responses history. Either option enables storage on the server
+for this turn. The deprecated <code>conversation_id</code> is a key for <code>store</code> only.
+Continue with the same conversation ID or the final response ID from
+<code>result.usage.responses[-1].response_id</code>. The local state contains only
+this turn. Use direct function tools without an executor, subagents,
+handoffs, Guardian, output checks, input filters or local storage.
+The provider owns the history. Local automatic compaction is disabled,
+so leave <code>auto_compact_token_limit</code> unset. With <code>load_config=True</code>,
+set <code>subagents=False</code> explicitly.
+The same 16 MiB and loopback limits as model hooks apply. If the
+connection drops, check remote history before retrying.</p>
 <p>The following arguments are deprecated.</p>
 <ul>
 <li><code>text=</code> → pass the prompt positionally or use <code>input=</code>.</li>
@@ -4748,7 +4762,9 @@ See <code>Agent.session</code> for guardrails and <code>model_input_filter</code
       module-attribute
    (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="../output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">output_type</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex._structured_output.OutputType">OutputType</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
+</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a>    <span class="n">previous_response_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-22"><a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a>    <span class="n">server_conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-23"><a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
 
   
       module-attribute
@@ -4761,7 +4777,8 @@ See <code>Agent.session</code> for guardrails and <code>model_input_filter</code
 <p>With an output guardrail or a structured answer, read the accepted
 answer from the final result. <code>output_type</code> works as in <code>run()</code>.
 The stream omits assistant message events and text deltas.
-The <code>max_turns</code>, <code>hooks</code> and <code>context</code> arguments work as in <code>run()</code>.</p>
+<code>max_turns</code>, <code>hooks</code>, <code>context</code>, <code>previous_response_id</code> and
+<code>server_conversation_id</code> work as in <code>run()</code>, including provider storage.</p>
 <p>The following arguments are deprecated.</p>
 <ul>
 <li><code>text=</code> → pass the prompt positionally or use <code>input=</code>.</li>
