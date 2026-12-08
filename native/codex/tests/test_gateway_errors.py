@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -9,6 +10,7 @@ import pytest
 from openai_agents.codex import (
     Agent,
     EngineError,
+    ModelProvider,
     RunError,
     RunResult,
     RunRetrying,
@@ -188,6 +190,11 @@ def test_managed_session_gateway_status(tmp_path: Path, status: int | None) -> N
             if status is None:
                 assert error.code == "other"
                 assert error.details == {}
+            elif status == 401:
+                # Revoked gateway access and bad keys are both authentication failures.
+                assert error.code == "unauthorized"
+                assert error.details == {"http_status_code": 401}
+                assert len(model.requests) == 1
             else:
                 assert error.code in ("http_connection_failed", "response_too_many_failed_attempts")
                 assert error.details == {"http_status_code": status}
@@ -213,6 +220,45 @@ def test_managed_session_gateway_status(tmp_path: Path, status: int | None) -> N
             with pytest.raises(EngineError, match="closed"):
                 await session.run("Do not retry")
         assert model.requests
+
+    with patch.object(harness, "_handler", handler), harness.mock_responses(tmp_path) as model:
+        asyncio.run(run(model))
+
+
+@pytest.mark.parametrize(("stream", "limit"), [(True, 1), (False, 10), (False, None)])
+def test_rejected_api_key_is_terminal(tmp_path: Path, stream: bool, limit: int | None) -> None:
+    # A real HTTP 401 exercises auth recovery before a stream exists.
+    base_handler = harness._handler
+
+    def handler(model: MockModel) -> Any:
+        class Handler(base_handler(model)):  # type: ignore[misc]
+            def do_POST(self) -> None:
+                model.requests.append(
+                    json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                )
+                self.respond(
+                    401,
+                    "application/json",
+                    b'{"error":{"code":"invalid_api_key","message":"Rejected synthetic-secret"}}',
+                )
+
+        return Handler
+
+    async def run(model: MockModel) -> None:
+        provider = ModelProvider(base_url=os.environ["OPENAI_BASE_URL"], api_key="synthetic-secret")
+        async with Agent(model="offline-test").session(provider=provider) as session:
+            with pytest.raises(RunError) as raised:
+                if stream:
+                    async for event in session.stream("Hello", max_turns=limit):
+                        assert not isinstance(event, RunRetrying)
+                else:
+                    await session.run("Hello", max_turns=limit)
+            error = raised.value
+            assert error.code == "unauthorized"
+            assert error.http_status_code == 401
+            assert error.retryable is False
+            assert "synthetic-secret" not in str(error) + repr(error.details)
+            assert len(model.requests) == 1
 
     with patch.object(harness, "_handler", handler), harness.mock_responses(tmp_path) as model:
         asyncio.run(run(model))

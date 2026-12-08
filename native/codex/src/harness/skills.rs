@@ -267,7 +267,10 @@ impl Source {
     }
 }
 
-pub(super) fn legacy_roots(config: &Config) -> Vec<AbsolutePathBuf> {
+pub(super) fn legacy_roots(
+    config: &Config,
+    codex_home: Option<&AbsolutePathBuf>,
+) -> Vec<AbsolutePathBuf> {
     // Core scans extra roots through the host. A restricted local executor
     // must not gain read access through automatic project discovery.
     if !config
@@ -280,7 +283,7 @@ pub(super) fn legacy_roots(config: &Config) -> Vec<AbsolutePathBuf> {
     }
     let cwd = &config.cwd;
     let mut roots = Vec::new();
-    if let Ok(home) = find_codex_home() {
+    if let Some(home) = codex_home.cloned().or_else(|| find_codex_home().ok()) {
         roots.push(home.join("skills"));
     }
     let root = cwd

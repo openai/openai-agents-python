@@ -13,7 +13,11 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from openai_agents.codex import Agent, local_sandbox
-from openai_agents.codex.extensions.mcp import mcp_tools, sandbox_stdio_server
+from openai_agents.codex.extensions.mcp import (
+    SandboxMCPStartupError,
+    mcp_tools,
+    sandbox_stdio_server,
+)
 from openai_agents.codex.sandbox._tunnel import until_first
 
 # A real executor launches this peer to preserve wire, cancellation, and process boundaries.
@@ -27,6 +31,10 @@ print("diagnostic only", file=sys.stderr, flush=True)
 if sys.argv[1] == "early_exit":
     print("private-startup-detail", file=sys.stderr, flush=True)
     sys.exit(23)
+if sys.argv[1] == "large_stderr":
+    sys.stderr.buffer.write(b"x" * 20000 + b"\xfffinal-diagnostic\n")
+    sys.stderr.buffer.flush()
+    sys.exit(24)
 if sys.argv[1] == "malformed_startup":
     print("private-startup-detail", flush=True)
 for line in sys.stdin:
@@ -80,13 +88,14 @@ for line in sys.stdin:
 """
 
 
-def server_for(box, argument="two words"):
+def server_for(box, argument="two words", *, startup_stderr=False):
     return sandbox_stdio_server(
         box,
         command=sys.executable,
         args=["-I", "peer.py", argument],
         env={"EXPLICIT": "on worker"},
         max_list_pages=2,
+        startup_stderr=startup_stderr,
     )
 
 
@@ -219,6 +228,8 @@ def test_sandbox_stdio_reports_safe_startup_reasons(workspace, argument, reason)
                 async with server:
                     pytest.fail("unexpected connection")
             assert server.session is None
+            assert isinstance(exc.value, SandboxMCPStartupError)
+            assert exc.value.stderr_tail == b""
             assert "private-startup-detail" not in str(exc.value)
             assert box.token not in str(exc.value)
             assert box.url not in str(exc.value)
@@ -230,12 +241,13 @@ def test_sandbox_stdio_reports_safe_startup_reasons(workspace, argument, reason)
     asyncio.run(run())
 
 
-def test_cancelled_sandbox_stdio_handshake_stops_process(workspace):
+@pytest.mark.parametrize("startup_stderr", [False, True])
+def test_cancelled_sandbox_stdio_handshake_stops_process(workspace, startup_stderr):
     (workspace / "peer.py").write_text(_PEER)
 
     async def run():
         async with local_sandbox(workspace) as box:
-            server = server_for(box, "stall")
+            server = server_for(box, "stall", startup_stderr=startup_stderr)
             task = asyncio.create_task(server.connect())
             try:
                 for _ in range(100):
@@ -328,3 +340,61 @@ def test_sandbox_stdio_delivers_reply_after_launcher_exit(workspace):
                 await wait_for_exit(int((workspace / "child_pid").read_text()))
 
     asyncio.run(asyncio.wait_for(run(), 15))
+
+
+@pytest.mark.parametrize(
+    "argument", ["early_exit", "bad_initialize", "reject_initialize", "stall", "large_stderr"]
+)
+def test_sandbox_stdio_opt_in_startup_stderr(workspace, caplog, capsys, argument):
+    (workspace / "peer.py").write_text(_PEER)
+
+    async def run():
+        async with local_sandbox(workspace) as box:
+            server = sandbox_stdio_server(
+                box,
+                command=sys.executable,
+                args=["-I", "peer.py", argument],
+                max_list_pages=1,
+                startup_stderr=True,
+                client_session_timeout_seconds=0.2 if argument == "stall" else 5,
+            )
+            with pytest.raises(SandboxMCPStartupError) as exc:
+                async with server:
+                    pytest.fail("unexpected connection")
+            if argument == "large_stderr":
+                assert exc.value.stderr_tail == (b"x" * 20000 + b"\xfffinal-diagnostic\n")[-8192:]
+            elif argument == "early_exit":
+                assert exc.value.stderr_tail == b"diagnostic only\nprivate-startup-detail\n"
+            else:
+                assert exc.value.stderr_tail == b"diagnostic only\n"
+            assert "private-startup-detail" not in str(exc.value)
+            assert exc.value.__context__ is None
+            assert exc.value.__cause__ is None
+            assert "private-startup-detail" not in caplog.text
+            captured = capsys.readouterr()
+            assert "private-startup-detail" not in captured.out + captured.err
+            await wait_for_exit(int((workspace / "pid").read_text()))
+
+    asyncio.run(run())
+
+
+def test_sandbox_stdio_does_not_reuse_diagnostics_on_reconnect(workspace):
+    peer = workspace / "peer.py"
+    peer.write_text(_PEER)
+
+    async def run():
+        async with local_sandbox(workspace) as box:
+            with pytest.raises(TypeError, match="startup_stderr"):
+                server_for(box, startup_stderr="false")  # type: ignore[arg-type]
+            server = server_for(box, "malformed", startup_stderr=True)
+            async with server:
+                with pytest.raises(Exception) as exc:
+                    await asyncio.wait_for(server.call_tool("lookup", {}), 2)
+                assert not isinstance(exc.value, (asyncio.TimeoutError, SandboxMCPStartupError))
+            peer.write_text("raise SystemExit(25)")
+            with pytest.raises(SandboxMCPStartupError) as failure:
+                async with server:
+                    pytest.fail("unexpected connection")
+            assert failure.value.stderr_tail == b""
+
+    asyncio.run(run())

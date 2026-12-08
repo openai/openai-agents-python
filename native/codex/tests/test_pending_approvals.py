@@ -19,6 +19,7 @@ import openai_agents
 from openai_agents.codex import (
     Agent,
     FunctionTool,
+    ModelProvider,
     RunError,
     SQLiteSessionStorage,
     ToolError,
@@ -51,7 +52,14 @@ def write(value: int) -> str:
     if phase == 'dispatch':
         os._exit(82)
     return 'Private raw result.'
-if sys.argv[4] in ('manual', 'large'):
+bindings = {}
+if sys.argv[4] == 'child':
+    from test_pending_approvals import child_tool
+    from openai_agents.codex import ModelProvider
+    write = child_tool()
+    bindings = dict(codex_home=root / 'home',
+                    provider=ModelProvider(base_url=os.environ['OPENAI_BASE_URL'], api_key='test'))
+elif sys.argv[4] in ('manual', 'large'):
     from test_pending_approvals import coordinate_tool
     write = coordinate_tool(sys.argv[4])
 elif sys.argv[4] == 'date':
@@ -72,7 +80,9 @@ async def run():
             turn_id = record.state['sdk_recovery']['turn_id']
         await agent.resume_approval(session_id, storage=storage, turn_id=turn_id, call_id='write')
     else:
-        async with agent.session(storage=storage, output_guardrail=lambda _: True) as session:
+        async with agent.session(
+            storage=storage, output_guardrail=lambda _: True, **bindings
+        ) as session:
             (root / 'session_id').write_text(session.id)
             if mode == 'run':
                 await session.run('Reserve one.')
@@ -145,6 +155,59 @@ async def pending(root):
         assert "Unchecked answer." not in record.state.to_json()
         turn_id = record.state["sdk_recovery"]["turn_id"]
     return storage, session_id, turn_id
+
+
+def child_tool():
+    child = Agent(model="test", load_user_instructions=True)
+    tool = child.as_tool("write", "Ask the specialist.", needs_approval=True)
+    tool.approval_revision = "specialist-v1"
+    return tool
+
+
+def test_recovered_agent_tool_requires_current_home_and_provider(mock_model, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "AGENTS.md").write_text("Selected specialist guidance.")
+    (Path(os.environ["CODEX_HOME"]) / "AGENTS.md").write_text("Ambient specialist guidance.")
+    mock_model.call("write", {"input": "Read guidance."}, call_id="write")
+    worker(tmp_path, "run", "pending", variant="child")
+    mock_model.reply("Checked.")
+    approvals = []
+    agent = Agent(
+        model="test",
+        tools=[child_tool()],
+        tool_mode="direct",
+        subagents=False,
+        approval_handler=lambda request: approvals.append(request) or True,
+    )
+
+    async def run():
+        storage, sid, tid = await pending(tmp_path)
+        provider = ModelProvider(base_url=os.environ["OPENAI_BASE_URL"], api_key="current")
+        for kwargs in ({}, {"provider": provider}, {"codex_home": home}):
+            with pytest.raises(RunError) as error:
+                await agent.resume_approval(
+                    sid, storage=storage, turn_id=tid, call_id="write", **kwargs
+                )
+            assert error.value.code == "session_bindings_required"
+        assert not approvals
+        with monkeypatch.context() as env:
+            env.setenv("OPENAI_BASE_URL", provider.base_url + "/wrong")
+            assert await agent.resume_approval(
+                sid,
+                storage=storage,
+                turn_id=tid,
+                call_id="write",
+                provider=provider,
+                codex_home=home,
+            )
+
+    asyncio.run(run())
+    assert len(approvals) == 1
+    assert len(mock_model.requests) == 2
+    child_input = json.dumps(mock_model.requests[1]["input"])
+    assert "Selected specialist guidance." in child_input
+    assert "Ambient specialist guidance." not in child_input
 
 
 def coordinate_tool(variant):

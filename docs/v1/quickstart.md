@@ -81,6 +81,8 @@ python -I -m openai_agents.codex
 
 Expect `1.0.0a5` for the SDK and `0.172.0` for Codex. Different SDK releases can include the same Codex version.
 
+Upgrading from alpha.4? Codex runs now stop before the 11th model call by default. [Set the model call limit](runtime.md#set-the-model-call-limit) for longer tasks.
+
 If either check fails, run `python -m pip show openai-agents` to see the installed version and location. If the SDK version differs, [install the wheel for your platform](#2-install-v1) in the active environment and check again.
 
 <a id="4-run-the-tutor"></a>

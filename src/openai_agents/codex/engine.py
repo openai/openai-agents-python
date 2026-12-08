@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import os
+import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing, nullcontext
 from copy import deepcopy
@@ -104,6 +105,7 @@ class _Callbacks:
     input_guardrail: UserInputGuardrail | None
     mcp_reviews: dict[str, _MCPHandler] = field(default_factory=dict)
     audio_input: bool = False
+    codex_home: str | None = None
 
 
 class _TurnControl:
@@ -537,6 +539,13 @@ class _TurnControl:
         return output
 
 
+def _resolve_codex_home(home: str | os.PathLike[str]) -> str:
+    directory = Path(home).resolve()
+    if not os.fspath(home) or not directory.is_dir():
+        raise ValueError("codex_home must be an existing directory")
+    return str(directory)
+
+
 def _rejected(message: str = "Rejected by application") -> dict[str, Any]:
     return {"success": False, "contentItems": [{"type": "inputText", "text": message}]}
 
@@ -597,6 +606,7 @@ class Engine:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ResponsesProvider | CallbackProvider | None = None,
+        codex_home: str | os.PathLike[str] | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         prompt = _turn_input(input, text)
@@ -612,6 +622,7 @@ class Engine:
                 store=store,
                 conversation_id=conversation_id,
                 provider=provider,
+                codex_home=codex_home,
             )
         )
 
@@ -630,6 +641,7 @@ class Engine:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ResponsesProvider | CallbackProvider | None = None,
+        codex_home: str | os.PathLike[str] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Deprecated. Use `agent.stream(prompt)` and see `Agent.stream` for keyword migrations.
 
@@ -647,7 +659,11 @@ class Engine:
             async with _lock_conversation(store, conversation_id, state) as conversation:
                 target = _resolve_environment(environment, workspace, sandbox)
                 callbacks, _ = await self._open_session(
-                    agent, target, conversation.state, provider=_provider(provider)
+                    agent,
+                    target,
+                    conversation.state,
+                    provider=_provider(provider),
+                    codex_home=codex_home,
                 )
                 async with aclosing(
                     self._stream_turn(prompt, callbacks, max_turns=max_turns)
@@ -685,6 +701,7 @@ class Engine:
         input_guardrail: UserInputGuardrail | None = None,
         output_guarded: bool = False,
         provider: ResponsesProvider | CallbackProvider | None = None,
+        codex_home: str | os.PathLike[str] | None = None,
         handoff: bool = False,
     ) -> tuple[_Callbacks, ConversationState | None]:
         recovery_state = state if state is not None and "sdk_recovery" in state else None
@@ -708,15 +725,18 @@ class Engine:
             from openai_agents.codex._filtered_requests import _FilteredRequests
 
             self._filter = await _FilteredRequests.open(None, provider)
-        if provider is not None:
+        if codex_home is not None:
+            codex_home = await asyncio.to_thread(_resolve_codex_home, codex_home)
+            params["codex_home"] = codex_home
+        if isinstance(provider, ResponsesProvider):
+            params["provider"] = {"base_url": provider.base_url, "api_key": provider.api_key}
+        if provider is not None or codex_home is not None:
             from openai_agents.codex.agent import _AgentToolHandler
 
-            if isinstance(provider, ResponsesProvider):
-                params["provider"] = {"base_url": provider.base_url, "api_key": provider.api_key}
             for name, tool in functions.items():
                 if isinstance(tool.handler, _AgentToolHandler):
                     # Keep the reusable tool and its policies independent of any one session.
-                    bound = tool.handler.bind(provider)
+                    bound = tool.handler.bind(provider, codex_home)
                     functions[name] = replace(tool, handler=bound._handler_for_call(None))
         if self._filter is not None:
             params["provider"] = self._filter.connection_for(provider)
@@ -732,7 +752,7 @@ class Engine:
             saved = state.get("sdk_settings")
             _reject_stored_provider(saved)
             saved_version = saved.get("version") if isinstance(saved, dict) else None
-            protected_versions = (2, 3, 4, 5, 6, 7, 8, 11)
+            protected_versions = (2, 3, 4, 5, 6, 7, 8, 11, 12, 13)
             protected = saved_version in protected_versions
             binding_snapshot = isinstance(saved, dict) and (
                 "required_subagent_roles" in saved
@@ -761,17 +781,16 @@ class Engine:
                     )
                 if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
-                if settings.version == 3 or settings.needs_provider:
-                    if default_provider is None and (settings.handoffs or agent.handoffs):
-                        raise RunError(
-                            "Supply provider= to resume a provider-bound session with handoffs",
-                            code="session_bindings_required",
-                        )
-                    if provider is None:
-                        raise RunError(
-                            "Supply provider= or Agent.provider to resume this session",
-                            code="session_bindings_required",
-                        )
+                if (
+                    (settings.version == 3 or settings.needs_provider)
+                    and default_provider is None
+                    and (settings.handoffs or agent.handoffs)
+                ):
+                    raise RunError(
+                        "Supply provider= to resume a provider-bound session with handoffs",
+                        code="session_bindings_required",
+                    )
+                settings.require_model_bindings(provider, codex_home)
                 settings.bind(agent)
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
@@ -792,6 +811,7 @@ class Engine:
             or _has_skill_settings(agent)
             or provider is not None
             or has_agent_providers
+            or codex_home is not None
             or (state is not None and "sdk_settings" in state)
             or any(t._has_policy for t in functions.values())
         ):
@@ -801,6 +821,7 @@ class Engine:
                 agent,
                 environment,
                 provider_required=provider is not None or has_agent_providers,
+                codex_home_required=codex_home is not None,
                 input_guarded=input_guardrail is not None,
                 output_guarded=output_guarded,
             )
@@ -814,6 +835,7 @@ class Engine:
             input_guardrail,
             mcp_reviews,
             audio_input=audio_input,
+            codex_home=codex_home,
         )
         if self._filter is not None and self._filter.history is not None:
             params["remote_history"] = True
@@ -969,6 +991,7 @@ class Engine:
                         input_guardrail=callbacks.input_guardrail,
                         output_guarded=check_output is not None,
                         provider=callbacks.default_provider,
+                        codex_home=callbacks.codex_home,
                     )
                     if on_handoff is not None:
                         await on_handoff(callbacks)
@@ -1237,6 +1260,8 @@ def _prepare_session(
         params["mcp_result_tools"] = mcp_results
     if isinstance(environment, LocalEnvironment):
         params["workspace"] = str(Path(environment.workspace_directory).resolve())
+        if "PostToolUse" in params["hooks"]:
+            params["hook_python"] = sys.executable
     elif isinstance(environment, Sandbox):
         params["sandbox"] = environment._params()
     elif environment is not None:

@@ -1,4 +1,5 @@
 mod handoff;
+mod hook_status;
 mod mcp_results;
 mod skills;
 pub(crate) mod step;
@@ -32,8 +33,12 @@ use codex_extension_api::{
     StepPreparationInput, ToolContributor,
 };
 use codex_history::{InitialHistory, RolloutItem};
-use codex_login::AuthRuntimeConfig;
+use codex_login::{
+    AuthRuntimeConfig, CodexAuth, ExternalAuth, ExternalAuthFuture, ExternalAuthRefreshContext,
+    RefreshTokenError,
+};
 use codex_protocol::ThreadId;
+use codex_protocol::auth::{RefreshTokenFailedError, RefreshTokenFailedReason};
 use codex_protocol::config_types::{
     ApprovalsReviewer, EnvironmentVariablePattern, ReasoningSummary, ShellEnvironmentPolicyInherit,
     WindowsSandboxLevel,
@@ -66,6 +71,7 @@ use crate::{Input, Output, state::ConversationState};
 struct OpenParams {
     model: Option<String>,
     provider: Option<ModelProvider>,
+    codex_home: Option<AbsolutePathBuf>,
     base_instructions: Option<String>,
     instructions: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
@@ -83,6 +89,7 @@ struct OpenParams {
     mcp_result_tools: HashSet<String>,
     web_search: bool,
     hooks: HookEventsToml,
+    hook_python: Option<String>,
     approval_policy: AskForApproval,
     guardian: bool,
     subagents: Option<bool>,
@@ -212,16 +219,22 @@ impl Sandbox {
             },
             Default::default(),
         )?;
-        let environment = manager
-            .get_environment(&self.id)
-            .context("missing sandbox")?;
+        Self::selection(manager, self.id, self.cwd).await
+    }
+
+    async fn selection(
+        manager: &EnvironmentManager,
+        id: String,
+        requested: PathUri,
+    ) -> Result<TurnEnvironmentRequest> {
+        let environment = manager.get_environment(&id).context("missing sandbox")?;
         environment
             .wait_until_ready()
             .await
             .context("connect to sandbox")?;
         let fs = environment.get_filesystem();
         let cwd = fs
-            .canonicalize(&self.cwd, None)
+            .canonicalize(&requested, None)
             .await
             .context(SandboxCwdError("resolve sandbox cwd"))?;
         ensure!(
@@ -232,7 +245,7 @@ impl Sandbox {
             SandboxCwdError("sandbox cwd must be a directory")
         );
         let selection = TurnEnvironmentRequest {
-            environment_id: self.id,
+            environment_id: id,
             workspace_roots: vec![cwd.clone()],
             cwd,
             config: EnvironmentConfigState::FromThread,
@@ -241,23 +254,32 @@ impl Sandbox {
     }
 }
 
-// Core canonicalizes skill roots before rendering their paths in the prompt. Give only
-// the embedded files a stable location, keeping every session's Codex home private.
-fn link_bundled_skills(home: &Path) -> Result<()> {
-    let cache = dirs::cache_dir()
+fn sdk_cache_path() -> Result<PathBuf> {
+    Ok(dirs::cache_dir()
         .context("missing user cache directory")?
-        .join("openai-agents");
+        .join("openai-agents"))
+}
+
+fn prepare_sdk_cache(cache: &Path, home: &Path) -> Result<()> {
     let mut directory = fs::DirBuilder::new();
     #[cfg(unix)]
     directory.mode(0o700);
-    directory.recursive(true).create(&cache)?;
-    let metadata = fs::symlink_metadata(&cache)?;
-    ensure!(metadata.is_dir(), "invalid bundle cache");
+    directory.recursive(true).create(cache)?;
+    let metadata = fs::symlink_metadata(cache)?;
+    ensure!(metadata.is_dir(), "invalid SDK cache");
     #[cfg(unix)]
     ensure!(
         metadata.uid() == fs::metadata(home)?.uid() && metadata.mode() & 0o022 == 0,
-        "unsafe bundle cache permissions"
+        "unsafe SDK cache permissions"
     );
+    Ok(())
+}
+
+// Core canonicalizes skill roots before rendering their paths in the prompt. Give only
+// the embedded files a stable location, keeping every session's Codex home private.
+fn link_bundled_skills(home: &Path) -> Result<()> {
+    let cache = sdk_cache_path()?;
+    prepare_sdk_cache(&cache, home)?;
 
     // Core checks its embedded fingerprint and repairs an incomplete installation.
     // Serialize that check across processes before linking the resulting directory.
@@ -524,6 +546,7 @@ pub struct Session {
     pub thread_id: ThreadId,
     pub(crate) manager: Arc<ThreadManager>,
     graph: Arc<AgentGraph>,
+    _hook_status: Option<hook_status::HookStatus>,
     _scratch: tempfile::TempDir,
     restored_items: usize,
 }
@@ -632,6 +655,13 @@ async fn open_inner(
     };
     // Let Core resolve project trust and file precedence. Copy only defaults
     // that do not grant an executor, run commands, or route credentials.
+    let personal_home = || {
+        params
+            .codex_home
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(find_codex_home)
+    };
     let mut defaults = Vec::new();
     if params.load_config {
         let cwd = AbsolutePathBuf::from_absolute_path(&workspace)?;
@@ -640,7 +670,7 @@ async fn open_inner(
             local_workspace.then_some(&cwd),
             Vec::new(),
             LoaderOverrides {
-                user_config_path: Some(find_codex_home()?.join("config.toml")),
+                user_config_path: Some(personal_home()?.join("config.toml")),
                 ignore_user_and_project_exec_policy_rules: true,
                 ..Default::default()
             },
@@ -690,6 +720,17 @@ async fn open_inner(
         .model
         .filter(|m| !m.trim().is_empty())
         .ok_or_else(|| RunFailure::new("invalid_input", "model is required"))?;
+    let mut profile = PermissionProfile::workspace_write();
+    let hook_root = if local_workspace {
+        hook_status::local_status_root(
+            scratch.path(),
+            &workspace,
+            &mut profile,
+            params.hook_python.is_some(),
+        )?
+    } else {
+        None
+    };
     // The alpha.4 digest covers skills rendered under the temporary Codex home.
     // Use Core's original layout for that prefix, without linking the shared cache.
     let legacy_context = step.as_ref().is_some_and(|s| s.legacy_context);
@@ -748,7 +789,7 @@ async fn open_inner(
             } else {
                 ApprovalsReviewer::User
             }),
-            permission_profile: Some(PermissionProfile::workspace_write()),
+            permission_profile: Some(profile),
             codex_self_exe: paths.codex_self_exe.clone(),
             codex_linux_sandbox_exe: paths.codex_linux_sandbox_exe.clone(),
             ..Default::default()
@@ -856,19 +897,39 @@ async fn open_inner(
         .sandbox
         .as_ref()
         .and_then(|s| s.inherit_env_except.clone());
+    let mut hook_status = hook_status::HookStatus::install(
+        &mut params.hooks,
+        params.hook_python.as_deref(),
+        hook_root.as_deref(),
+    )?;
     let (environments, mut selection) = match params.sandbox {
         Some(sandbox) => {
-            let environments =
-                EnvironmentManager::without_environments(config.http_client_factory());
-            let selection = tokio::select! {
-                _ = stopped => bail!("engine closed while connecting"),
-                result = sandbox.connect(&environments) => result.map_err(|err|
-                    RunFailure::new("sandbox_unavailable", format!("{err:#}")))?,
+            let connect = async {
+                let (manager, selection) = if let Some(status) = &mut hook_status {
+                    let (id, cwd) = (sandbox.id.clone(), sandbox.cwd.clone());
+                    let manager = status.connect(sandbox, &config).await?;
+                    let selection = Sandbox::selection(&manager, id, cwd).await?;
+                    (manager, selection)
+                } else {
+                    let manager = Arc::new(EnvironmentManager::without_environments(
+                        config.http_client_factory(),
+                    ));
+                    let selection = sandbox.connect(&manager).await?;
+                    (manager, selection)
+                };
+                Ok::<_, anyhow::Error>((manager, Some(selection)))
             };
-            (environments, Some(selection))
+            tokio::select! {
+                _ = stopped => bail!("engine closed while connecting"),
+                result = connect => result.map_err(|err| {
+                    RunFailure::new("sandbox_unavailable", format!("{err:#}"))
+                })?,
+            }
         }
         None if !local_workspace => (
-            EnvironmentManager::without_environments(config.http_client_factory()),
+            Arc::new(EnvironmentManager::without_environments(
+                config.http_client_factory(),
+            )),
             None,
         ),
         None => {
@@ -884,7 +945,7 @@ async fn open_inner(
             .await?;
             let cwd = PathUri::from_abs_path(&config.cwd);
             (
-                environments,
+                Arc::new(environments),
                 Some(TurnEnvironmentRequest {
                     environment_id: "local".into(),
                     workspace_roots: vec![cwd.clone()],
@@ -948,11 +1009,13 @@ async fn open_inner(
         &config,
         params.provider,
         skills,
+        params.codex_home.as_ref(),
         store.clone(),
         graph.clone(),
         environments,
         requests.clone(),
         params.mcp_result_tools,
+        hook_status.as_ref(),
         step.as_ref(),
     )
     .await?;
@@ -1043,7 +1106,7 @@ async fn open_inner(
     }
     if params.load_user_instructions {
         use codex_extension_api::UserInstructionsProvider;
-        let source = CodexHomeUserInstructionsProvider::new(find_codex_home()?);
+        let source = CodexHomeUserInstructionsProvider::new(personal_home()?);
         options.user_instructions = Some(source.load_user_instructions().await);
     }
     options.environments = Some(selection.into_iter().collect());
@@ -1108,6 +1171,7 @@ async fn open_inner(
         thread_id: session.thread_id,
         manager,
         graph,
+        _hook_status: hook_status,
         _scratch: scratch,
         restored_items,
     })
@@ -1151,15 +1215,42 @@ fn conversation_tools(
     }
 }
 
+// A session has one fixed key. Returning it again on a 401 makes Codex spend
+// the model-call budget retrying the same rejected credential.
+struct SessionKey(CodexAuth);
+
+impl ExternalAuth for SessionKey {
+    fn resolve(&self) -> ExternalAuthFuture<'_, CodexAuth> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+
+    fn refresh(&self, _: ExternalAuthRefreshContext) -> ExternalAuthFuture<'_, CodexAuth> {
+        Box::pin(async {
+            Err(std::io::Error::other(
+                "The model provider rejected authentication.",
+            ))
+        })
+    }
+
+    fn classify_error(&self, error: std::io::Error) -> RefreshTokenError {
+        RefreshTokenError::Permanent(RefreshTokenFailedError::new(
+            RefreshTokenFailedReason::Other,
+            error.to_string(),
+        ))
+    }
+}
+
 async fn thread_manager(
     config: &Config,
     provider: Option<ModelProvider>,
     skills: &skills::Options,
+    codex_home: Option<&AbsolutePathBuf>,
     store: Arc<InMemoryThreadStore>,
     graph: Arc<AgentGraph>,
-    environments: EnvironmentManager,
+    environments: Arc<EnvironmentManager>,
     requests: Arc<RootRequests>,
     mcp_result_tools: HashSet<String>,
+    hook_status: Option<&hook_status::HookStatus>,
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
     let key = match provider {
@@ -1174,6 +1265,8 @@ async fn thread_manager(
             auth_route_config: config.auth_route_config(),
         },
     );
+    auth.set_external_auth(Arc::new(SessionKey(CodexAuth::from_api_key(&key))))
+        .await?;
     let startup = build_startup_models(
         config,
         auth,
@@ -1183,6 +1276,9 @@ async fn thread_manager(
 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     extensions.model_request_contributor(requests);
+    if let Some(status) = hook_status {
+        status.register(&mut extensions);
+    }
     extensions.prompt_contributor(Arc::new(crate::callbacks::ToolFeedback));
     if let Some(step) = step {
         extensions.model_request_contributor(Arc::new(step::OneGeneration::default()));
@@ -1211,7 +1307,7 @@ async fn thread_manager(
             startup,
             CodexAppsToolsCache::default(),
             SessionSource::Exec,
-            Arc::new(environments),
+            environments,
             Arc::new(extensions.build()),
             Arc::new(CodexHomeUserInstructionsProvider::new(
                 config.codex_home.clone(),
@@ -1228,7 +1324,7 @@ async fn thread_manager(
     if local && step.is_none() && skills.discover() {
         manager
             .skills_service()
-            .set_extra_roots(skills::legacy_roots(config));
+            .set_extra_roots(skills::legacy_roots(config, codex_home));
     }
     Ok(manager)
 }

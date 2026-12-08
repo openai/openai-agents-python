@@ -16,6 +16,14 @@ Use `await agent.run(prompt)` for a completed turn or [stream events](streaming.
 
 [Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) explains how the [Codex core](https://github.com/openai/codex) manages a turn. [Unlocking the Codex harness](https://openai.com/index/unlocking-the-codex-harness/) describes access to that core through the App Server. The Python SDK calls the core in process.
 
+## Set the model call limit
+
+Starting in alpha.5, each Codex run allows up to 10 model calls by default. The meeting example above takes two calls even though the model asks for two tools at once. Handoffs share the remaining calls. Each new `run()` or `stream()` starts with a fresh limit.
+
+If a task needs more calls, pass a larger `max_turns` to the agent or session method. For example, use `await session.run(prompt, max_turns=50)`. To keep alpha.4's behavior with no model call limit, pass `max_turns=None` on each call.
+
+If the next model call would exceed the limit, the SDK raises `openai_agents.codex.MaxTurnsExceeded` with error code `max_turns_exceeded`. Completed tools may already have changed files or external systems. Check what they did before repeating the task.
+
 ## Set agent instructions
 
 Set `instructions` on `Agent` for guidance across turns. Pass each task to `agent.run()`.
@@ -78,9 +86,13 @@ For commands and patches, `approval_policy` defaults to `on-request` with an `ap
 
 ### Configure workers and sessions
 
-Sessions in a worker share a Tokio async runtime, with separate history and callbacks per session. Each open session gets a temporary Codex home. The embedded runtime ignores inherited `CODEX_HOME` and project configuration files, so configure agents through SDK arguments.
+Sessions in a worker share a Tokio async runtime. Each session has its own history, callbacks and temporary directory for runtime files. To read personal guidance or configuration from `CODEX_HOME` (default `~/.codex`), set `load_user_instructions=True` or `load_config=True` on the agent. With `load_config=True`, Codex also reads settings from trusted local projects.
 
-Set `OPENAI_API_KEY` and any `OPENAI_BASE_URL` override before opening sessions. Keep these process-wide values unchanged while sessions run. Use separate workers for different credentials or endpoints. Start forked workers before opening Codex sessions, or use Python's `spawn` multiprocessing context.
+To select a different personal directory for one session, pass `codex_home=path` to `agent.session()`. Use an existing directory you trust. The same load options apply. Supply the directory again when you resume the session. Saved history can include instructions and skill paths.
+
+Set `OPENAI_API_KEY` and any `OPENAI_BASE_URL` override before opening sessions. Keep the process environment unchanged while sessions run. To set a default endpoint and key for one session, import `ResponsesProvider` from `openai_agents.codex` and pass `provider=ResponsesProvider(base_url=url, api_key=key)` to `agent.session()`. An agent can override that default with its own `provider`. Supply these providers again when reopening the session.
+
+Start forked workers before opening Codex sessions, or use Python's `spawn` multiprocessing context.
 
 ## What survives the turn
 
