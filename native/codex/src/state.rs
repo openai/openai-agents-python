@@ -188,7 +188,10 @@ impl ConversationState {
                 resumable_turn(&history.items) == Some(id),
                 "missing resumable turn {id} in history"
             ),
-            None => ensure!(prepared(&history.items), "expected a prepared thread"),
+            None => ensure!(
+                prepared(&history.items) || imported_prepared(&history.items),
+                "expected a prepared thread"
+            ),
         }
         // A suspended child still owns a stored history. Closed branches are
         // no longer addressable and must not reappear on resume.
@@ -394,7 +397,9 @@ impl ConversationState {
             self.restore_tool_results(recovery)?;
         }
         ensure!(
-            prepared(&self.history.items) || resumable_turn(&self.history.items).is_some(),
+            prepared(&self.history.items)
+                || imported_prepared(&self.history.items)
+                || resumable_turn(&self.history.items).is_some(),
             "state must end at a completed or interrupted turn"
         );
         let (root, items) = bind_history(&mut self.history, config, tools)?;
@@ -796,6 +801,48 @@ async fn seed(
 
 fn prepared(items: &[RolloutItem]) -> bool {
     matches!(items, [RolloutItem::SessionMeta(_)])
+}
+
+// Core's injection API records initial context before the imported messages.
+// This is a prepared conversation, never a partially executed historical turn.
+fn imported_prepared(items: &[RolloutItem]) -> bool {
+    let Some((RolloutItem::SessionMeta(_), tail)) = items.split_first() else {
+        return false;
+    };
+    let Some(boundary) = tail
+        .iter()
+        .position(|r| matches!(r, RolloutItem::TurnContext(_)))
+    else {
+        return false;
+    };
+    if boundary == 0 || !matches!(tail[boundary - 1], RolloutItem::WorldState(_)) {
+        return false;
+    }
+    if !tail[..boundary - 1].iter().all(|r| {
+        matches!(r,
+        RolloutItem::ResponseItem(row) if matches!(&row.item,
+            ResponseItem::Message { role, .. } if role == "developer" || role == "user"))
+    }) {
+        return false;
+    }
+    let Some((RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(_)), messages)) =
+        tail[boundary + 1..].split_first()
+    else {
+        return false;
+    };
+    !messages.is_empty()
+        && messages.iter().all(|r| {
+            matches!(r,
+        RolloutItem::ResponseItem(row) if plain_import_message(&row.item))
+        })
+}
+
+pub(crate) fn plain_import_message(item: &ResponseItem) -> bool {
+    matches!(item, ResponseItem::Message {
+        role, content, encrypted_content: None, ..
+    } if (role == "user" || role == "assistant") && !content.is_empty()
+        && content.iter().all(|c| matches!(c,
+            ContentItem::InputText { .. } | ContentItem::OutputText { .. })))
 }
 
 fn resumable_turn(items: &[RolloutItem]) -> Option<&str> {

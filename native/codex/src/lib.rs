@@ -258,6 +258,7 @@ async fn serve(
                 }
                 ("model_step", None) => harness::step::run(params, &paths, &mut stopped, &output).await,
                 ("prepare", Some(opened)) => opened.prepare().await,
+                ("import_messages", Some(opened)) => opened.import_messages(params).await,
                 ("compact", Some(opened)) => {
                     let result = tokio::select! {
                         _ = &mut stopped => break,
