@@ -5,6 +5,7 @@ from typing import Any, ClassVar, Literal, TypeAlias
 
 from typing_extensions import deprecated as _deprecated
 
+from openai_agents.codex.audio import WavInput
 from openai_agents.codex.errors import EngineError, _error_info, _retryable
 from openai_agents.codex.items import RunItem, _parse_item
 from openai_agents.codex.result import RunResult
@@ -201,7 +202,7 @@ def _parse_event(method: str, params: dict[str, Any]) -> RunEvent:
             raise EngineError(f"Unexpected engine event {method!r}")
 
 
-def _turn_input(input: str | None, text: str | None) -> str:
+def _turn_input(input: str | WavInput | None, text: str | None) -> str | WavInput:
     if input is not None and text is not None:
         raise TypeError("Pass either input or text")
     if input is not None:

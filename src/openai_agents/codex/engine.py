@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalRequest, _approve
+from openai_agents.codex.audio import WavInput
+from openai_agents.codex.chat_completions import ChatCompletionsProvider
 from openai_agents.codex.environment import Environment, LocalEnvironment, _resolve_environment
 from openai_agents.codex.errors import (
     _DEFAULT_MAX_TURNS,
@@ -39,7 +41,7 @@ from openai_agents.codex.events import (
 from openai_agents.codex.hooks import RunHooks, ToolInvocation, _hook_config
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import MessageItem, RunItem
-from openai_agents.codex.provider import ModelProvider, _provider
+from openai_agents.codex.provider import CallbackProvider, ResponsesProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.skills import _has_skill_settings, _skill_options
@@ -98,9 +100,10 @@ class _Callbacks:
     agent: Agent
     handoffs: dict[str, Agent]
     environment: Environment
-    provider: ModelProvider | None
+    default_provider: ResponsesProvider | CallbackProvider | None
     input_guardrail: UserInputGuardrail | None
     mcp_reviews: dict[str, _MCPHandler] = field(default_factory=dict)
+    audio_input: bool = False
 
 
 class _TurnControl:
@@ -583,7 +586,7 @@ class Engine:
     async def run(
         self,
         agent: Agent,
-        input: str | None = None,
+        input: str | WavInput | None = None,
         *,
         max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
@@ -593,14 +596,14 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
-        text = _turn_input(input, text)
+        prompt = _turn_input(input, text)
         return await _drain(
             self.stream(
                 agent,
-                text,
+                prompt,
                 max_turns=max_turns,
                 environment=environment,
                 workspace=workspace,
@@ -616,7 +619,7 @@ class Engine:
     async def stream(
         self,
         agent: Agent,
-        input: str | None = None,
+        input: str | WavInput | None = None,
         *,
         max_turns: int | None = _DEFAULT_MAX_TURNS,
         text: str | None = None,
@@ -626,13 +629,13 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Deprecated. Use `agent.stream(prompt)` and see `Agent.stream` for keyword migrations.
 
         Closing this stream early shuts down the engine.
         """
-        text = _turn_input(input, text)
+        prompt = _turn_input(input, text)
         if self._busy:
             raise EngineError("Engine is already busy")
         if agent.output_type is not None and agent.output_type is not str:
@@ -647,7 +650,7 @@ class Engine:
                     agent, target, conversation.state, provider=_provider(provider)
                 )
                 async with aclosing(
-                    self._stream_turn(text, callbacks, max_turns=max_turns)
+                    self._stream_turn(prompt, callbacks, max_turns=max_turns)
                 ) as events:
                     while True:
                         event = await _next_turn_event(events)
@@ -664,6 +667,9 @@ class Engine:
                 raise error from result
             raise
         finally:
+            if self._filter is not None:
+                await self._filter.close()
+                self._filter = None
             self._busy = False
         if isinstance(result, RunError):
             raise result
@@ -678,7 +684,7 @@ class Engine:
         save_settings: bool = False,
         input_guardrail: UserInputGuardrail | None = None,
         output_guarded: bool = False,
-        provider: ModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
         handoff: bool = False,
     ) -> tuple[_Callbacks, ConversationState | None]:
         recovery_state = state if state is not None and "sdk_recovery" in state else None
@@ -690,19 +696,30 @@ class Engine:
         if environment is ...:
             environment = None
         self._function_limit = agent._function_limit(default=1)
+        default_provider = provider
+        provider = _provider(agent.provider) if agent.provider is not None else provider
         params, functions = _prepare_session(agent, environment, state)
+        audio_input = isinstance(provider, ChatCompletionsProvider)
+        if audio_input:
+            params["audio_input"] = True
         targets = _add_handoffs(agent, params)
+        has_agent_providers = _has_agent_provider(agent)
+        if self._filter is None and (isinstance(provider, CallbackProvider) or has_agent_providers):
+            from openai_agents.codex._filtered_requests import _FilteredRequests
+
+            self._filter = await _FilteredRequests.open(None, provider)
         if provider is not None:
             from openai_agents.codex.agent import _AgentToolHandler
 
-            params["provider"] = {"base_url": provider.base_url, "api_key": provider.api_key}
+            if isinstance(provider, ResponsesProvider):
+                params["provider"] = {"base_url": provider.base_url, "api_key": provider.api_key}
             for name, tool in functions.items():
                 if isinstance(tool.handler, _AgentToolHandler):
                     # Keep the reusable tool and its policies independent of any one session.
                     bound = tool.handler.bind(provider)
                     functions[name] = replace(tool, handler=bound._handler_for_call(None))
         if self._filter is not None:
-            params["provider"] = self._filter.connection
+            params["provider"] = self._filter.connection_for(provider)
         self._settings = None
         if state is not None:
             if "_step_context" in state:
@@ -710,7 +727,10 @@ class Engine:
 
                 state = ConversationState(await expand_context(self, params))
                 params["state"] = state
+            from openai_agents.codex._settings import _reject_stored_provider
+
             saved = state.get("sdk_settings")
+            _reject_stored_provider(saved)
             saved_version = saved.get("version") if isinstance(saved, dict) else None
             protected = saved_version in (2, 3, 4, 5, 6, 7, 8)
             role_snapshot = isinstance(saved, dict) and (
@@ -738,10 +758,17 @@ class Engine:
                     )
                 if settings.version == 2 and not settings.tool_policies:
                     raise RunError("Missing tool policy requirements", code="invalid_state")
-                if (settings.version == 3 or settings.needs_provider) and provider is None:
-                    raise RunError(
-                        "Supply provider= to resume this session", code="session_bindings_required"
-                    )
+                if settings.version == 3 or settings.needs_provider:
+                    if default_provider is None and (settings.handoffs or agent.handoffs):
+                        raise RunError(
+                            "Supply provider= to resume a provider-bound session with handoffs",
+                            code="session_bindings_required",
+                        )
+                    if provider is None:
+                        raise RunError(
+                            "Supply provider= or Agent.provider to resume this session",
+                            code="session_bindings_required",
+                        )
                 settings.bind(agent)
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
@@ -760,6 +787,7 @@ class Engine:
             or agent.output_type is not None
             or _has_skill_settings(agent)
             or provider is not None
+            or has_agent_providers
             or (state is not None and "sdk_settings" in state)
             or any(t._has_policy for t in functions.values())
         ):
@@ -768,7 +796,7 @@ class Engine:
             self._settings = settings_for(
                 agent,
                 environment,
-                provider_required=provider is not None,
+                provider_required=provider is not None or has_agent_providers,
                 input_guarded=input_guardrail is not None,
                 output_guarded=output_guarded,
             )
@@ -778,9 +806,10 @@ class Engine:
             agent,
             targets,
             environment,
-            provider,
+            default_provider,
             input_guardrail,
             mcp_reviews,
+            audio_input=audio_input,
         )
         if self._filter is not None and self._filter.history is not None:
             params["remote_history"] = True
@@ -851,7 +880,7 @@ class Engine:
 
     async def _stream_turn(
         self,
-        text: str,
+        text: str | WavInput,
         callbacks: _Callbacks,
         control: _TurnControl | None = None,
         *,
@@ -862,6 +891,12 @@ class Engine:
         check_output: Callable[[str], Awaitable[bool | None]] | None = None,
         output_schema: dict[str, Any] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
+        audio_url = None
+        if isinstance(text, WavInput):
+            if not callbacks.audio_input:
+                raise ValueError("WAV input requires a ChatCompletionsProvider")
+            audio_url = text._audio_url()
+            text = text.text
         items: list[RunItem] = []
         turn_id = None
         usage = Usage(responses=[])
@@ -876,6 +911,8 @@ class Engine:
             ):
                 observe["observe_model_responses"] = on_model_response is not None
             params: dict[str, Any] = {"text": text, "max_turns": max_turns, **observe}
+            if audio_url is not None:
+                params["audio_url"] = audio_url
             if output_schema is not None:
                 params["output_schema"] = output_schema
             native = self._start_request(method, params)
@@ -927,7 +964,7 @@ class Engine:
                         save_settings=self._settings is not None,
                         input_guardrail=callbacks.input_guardrail,
                         output_guarded=check_output is not None,
-                        provider=callbacks.provider,
+                        provider=callbacks.default_provider,
                     )
                     if on_handoff is not None:
                         await on_handoff(callbacks)
@@ -1260,3 +1297,17 @@ async def _call_function(
             f"Function tool {tool.name!r} failed: {error}", tool_name=tool.name, call_id=call_id
         ) from error
     return {"success": True, "contentItems": [{"type": "inputText", "text": output}]}
+
+
+def _has_agent_provider(agent: Agent) -> bool:
+    pending = [agent]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if current.provider is not None:
+            return True
+        pending.extend(current.handoffs)
+    return False

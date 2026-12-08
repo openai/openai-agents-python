@@ -13,6 +13,7 @@ from pydantic_core import to_jsonable_python
 from typing_extensions import deprecated as _deprecated
 
 from openai_agents.codex._structured_output import OutputType, StructuredOutput
+from openai_agents.codex.audio import WavInput
 from openai_agents.codex.engine import Engine, _Callbacks, _Interrupted, _TurnControl
 from openai_agents.codex.environment import Environment, _resolve_environment
 from openai_agents.codex.errors import (
@@ -28,7 +29,7 @@ from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import _parse_item
 from openai_agents.codex.model_input import ModelInputFilter
 from openai_agents.codex.output_guardrail import FinalOutputGuardrail
-from openai_agents.codex.provider import ModelProvider, _provider
+from openai_agents.codex.provider import CallbackProvider, ResponsesProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.sqlite import _Checkpoint
@@ -148,7 +149,7 @@ class Session:
         session_id: str | None = None,
         hooks: RunHooks | None = None,
         context: Any = None,
-        provider: ModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
         model_input_filter: ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -200,7 +201,7 @@ class Session:
         *,
         storage: SessionStorage,
         environment: Environment | EllipsisType = ...,
-        provider: ModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
         model_input_filter: ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -285,7 +286,8 @@ class Session:
                         from openai_agents.codex._filtered_requests import _FilteredRequests
 
                         self._engine._filter = await _FilteredRequests.open(
-                            self._input_filter, self._provider
+                            self._input_filter,
+                            agent.provider if agent.provider is not None else self._provider,
                         )
                         self._engine._filter.history = self._remote_history
                         if self._observe_requests or self._observe_responses:
@@ -409,7 +411,7 @@ class Session:
 
     async def run(
         self,
-        input: str | None = None,
+        input: str | WavInput | None = None,
         *,
         text: str | None = None,
         max_turns: int | None = _DEFAULT_MAX_TURNS,
@@ -427,13 +429,13 @@ class Session:
         The main agent has a fresh `max_turns` budget per call, as in `Agent.run`.
         `text=` is deprecated. Pass the prompt positionally or use `input=`.
         """
-        text = _turn_input(input, text)
-        return await _drain(self.stream(text, max_turns=max_turns, output_type=output_type))
+        prompt = _turn_input(input, text)
+        return await _drain(self.stream(prompt, max_turns=max_turns, output_type=output_type))
 
     @_turn_stream
     async def stream(
         self,
-        input: str | None = None,
+        input: str | WavInput | None = None,
         *,
         text: str | None = None,
         max_turns: int | None = _DEFAULT_MAX_TURNS,
@@ -443,12 +445,17 @@ class Session:
 
         `text=` is deprecated. Pass the prompt positionally or use `input=`.
         """
-        text = _turn_input(input, text)
+        prompt = _turn_input(input, text)
         if self._callbacks is None or self._closing is not None:
             raise EngineError("Session is closed. Open it with 'async with agent.session()'.")
         if self._turn is not None:
             raise EngineError("Session already has an active turn")
-        if not isinstance(text, str) or not text.strip():
+        if isinstance(prompt, WavInput):
+            if self._input_guardrail is not None:
+                raise ValueError("Text input guardrails cannot inspect WAV recordings")
+            if not self._callbacks.audio_input:
+                raise ValueError("WAV input requires a ChatCompletionsProvider")
+        elif not isinstance(prompt, str) or not prompt.strip():
             raise RunError("Turn input is required", code="invalid_input")
         _validate_max_turns(max_turns)
         turn = _Turn(max_turns, self._hooks, self._context)
@@ -459,7 +466,7 @@ class Session:
             turn.output = StructuredOutput(declaration)
         turn.protect_output = self._output_guardrail is not None or turn.output is not None
         self._turn = turn
-        turn.reader = asyncio.create_task(self._read_turn(turn, text, self._callbacks))
+        turn.reader = asyncio.create_task(self._read_turn(turn, prompt, self._callbacks))
         try:
             while True:
                 event = await turn.events.get()
@@ -473,11 +480,12 @@ class Session:
             await turn.stop()
 
     async def _read_turn(
-        self, turn: _Turn, text: str, callbacks: _Callbacks
+        self, turn: _Turn, text: str | WavInput, callbacks: _Callbacks
     ) -> BaseException | None:
         outcome: RunResult | RunError | None = None
         try:
             if callbacks.input_guardrail is not None:
+                assert isinstance(text, str)
                 # Reserve the session while checking, but don't submit a turn or
                 # write a checkpoint. An accepted prompt still needs the lock below.
                 decision = await turn.observe(
@@ -721,7 +729,7 @@ class Session:
                 turn.control.interrupt()
                 raise
 
-    async def _forward(self, turn: _Turn, text: str, callbacks: _Callbacks) -> RunResult:
+    async def _forward(self, turn: _Turn, text: str | WavInput, callbacks: _Callbacks) -> RunResult:
         async def activate(next_callbacks: _Callbacks) -> None:
             previous = self._callbacks
             self._callbacks = next_callbacks

@@ -18,7 +18,7 @@ import httpx2
 from openai_agents.codex._remote_history import _MAX_REQUEST_BYTES, RemoteHistory
 from openai_agents.codex.hooks import ModelRequest
 from openai_agents.codex.model_input import ModelInput, ModelInputFilter
-from openai_agents.codex.provider import ModelProvider
+from openai_agents.codex.provider import CallbackProvider, ResponsesProvider
 
 
 def _send_error(
@@ -75,7 +75,11 @@ async def _edit(body: dict[str, Any], callback: ModelInputFilter | None) -> Mode
 class _FilteredRequests:
     """A session-private HTTP endpoint. Only the provider receives its real key."""
 
-    def __init__(self, callback: ModelInputFilter | None, provider: ModelProvider | None) -> None:
+    def __init__(
+        self,
+        callback: ModelInputFilter | None,
+        provider: ResponsesProvider | CallbackProvider | None,
+    ) -> None:
         self.callback = callback
         self.history: RemoteHistory | None = None
         self.observe: Callable[[str, ModelRequest], Awaitable[None]] | None = None
@@ -84,24 +88,14 @@ class _FilteredRequests:
         self.tasks: dict[asyncio.StreamWriter, asyncio.Task[None]] = {}
         self.root: dict[asyncio.StreamWriter, asyncio.Task[None]] = {}
         self.server: asyncio.Server
-        self.headers: dict[str, str] = {}
-        if provider is None:
-            provider = ModelProvider(
-                base_url=os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1",
-                api_key=os.getenv("OPENAI_API_KEY", ""),
-            )
-            for key, header in (
-                ("OPENAI_ORGANIZATION", "openai-organization"),
-                ("OPENAI_PROJECT", "openai-project"),
-            ):
-                if value := os.getenv(key):
-                    self.headers[header] = value
-        self.url = provider.base_url.rstrip("/") + "/responses"
-        self.headers["authorization"] = "Bearer " + provider.api_key
+        self.routes: dict[bytes, _ProviderRoute] = {}
+        self._register(provider)
 
     @classmethod
     async def open(
-        cls, callback: ModelInputFilter | None, provider: ModelProvider | None
+        cls,
+        callback: ModelInputFilter | None,
+        provider: ResponsesProvider | CallbackProvider | None,
     ) -> _FilteredRequests:
         # Never route a private loopback request through an ambient HTTP proxy.
         if any(os.getenv(key) for key in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")):
@@ -116,14 +110,33 @@ class _FilteredRequests:
         relay.server = await asyncio.start_server(relay._accept, "127.0.0.1", 0)
         return relay
 
-    @property
-    def connection(self) -> dict[str, Any]:
+    def _register(self, provider: ResponsesProvider | CallbackProvider | None) -> bytes:
+        for path, route in self.routes.items():
+            if route.provider is provider:
+                return path
+        path = (
+            b"/v1/responses"
+            if not self.routes
+            else b"/v1/" + secrets.token_urlsafe(24).encode() + b"/responses"
+        )
+        route = _ProviderRoute(provider)
+        self.routes[path] = route
+        return path
+
+    def connection_for(
+        self, provider: ResponsesProvider | CallbackProvider | None
+    ) -> dict[str, Any]:
+        path = self._register(provider)
         port = self.server.sockets[0].getsockname()[1]
         return {
-            "base_url": f"http://127.0.0.1:{port}/v1",
+            "base_url": f"http://127.0.0.1:{port}" + path.removesuffix(b"/responses").decode(),
             "api_key": self.token,
             "input_filter": True,
         }
+
+    @property
+    def connection(self) -> dict[str, Any]:
+        return self.connection_for(next(iter(self.routes.values())).provider)
 
     async def close(self) -> None:
         self.server.close()
@@ -153,6 +166,7 @@ class _FilteredRequests:
 
     async def _respond(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         conn = h11.Connection(h11.SERVER)
+        route = None
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
             conn.receive_data(head)
@@ -160,9 +174,10 @@ class _FilteredRequests:
             if not isinstance(request, h11.Request):
                 return
             headers = dict(request.headers)
+            route = self.routes.get(request.target)
             if (
                 request.method != b"POST"
-                or request.target != b"/v1/responses"
+                or route is None
                 or b"transfer-encoding" in headers
                 or not secrets.compare_digest(
                     headers.get(b"authorization", b""), b"Bearer " + self.token.encode()
@@ -182,7 +197,9 @@ class _FilteredRequests:
             if not main_thread and not metadata.get("x-openai-subagent"):
                 raise ValueError("Unrecognized model request")
             # If Codex drops the request, cancel the filter and the provider stream.
-            send = asyncio.create_task(self._forward(conn, writer, headers, body, main_thread))
+            send = asyncio.create_task(
+                self._forward(conn, writer, headers, body, main_thread, route)
+            )
             if main_thread:
                 self.root[writer] = send
             closed = asyncio.create_task(reader.read(1))
@@ -199,7 +216,12 @@ class _FilteredRequests:
         except (Exception, asyncio.CancelledError):
             # Callback exceptions may contain private data. Never forward the original
             # input on failure or copy the error into the transcript or access logs.
-            _send_error(conn, writer, 400, "The model input filter could not send this request.")
+            message = (
+                "The model provider could not send this request."
+                if route is not None and route.adapter is not None
+                else "The model input filter could not send this request."
+            )
+            _send_error(conn, writer, 400, message)
         finally:
             writer.close()
             self.root.pop(writer, None)
@@ -212,6 +234,7 @@ class _FilteredRequests:
         headers: dict[bytes, bytes],
         body: dict[str, Any],
         main_thread: bool,
+        route: _ProviderRoute,
     ) -> None:
         if body.get("previous_response_id") or body.get("store") is not False:
             raise ValueError("Expected a complete stateless request")
@@ -247,6 +270,83 @@ class _FilteredRequests:
                 )
             if writer.is_closing():
                 return
+        await route.forward(conn, writer, headers, body)
+
+
+class _ProviderRoute:
+    """Capture a trusted provider without exposing its credentials to native code."""
+
+    def __init__(self, provider: ResponsesProvider | CallbackProvider | None) -> None:
+        self.provider = provider
+        self.headers: dict[str, str] = {}
+        self.adapter = provider.adapter if isinstance(provider, CallbackProvider) else None
+        if isinstance(provider, CallbackProvider):
+            return
+        if provider is None:
+            provider = ResponsesProvider(
+                base_url=os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1",
+                api_key=os.getenv("OPENAI_API_KEY", ""),
+            )
+            for key, header in (
+                ("OPENAI_ORGANIZATION", "openai-organization"),
+                ("OPENAI_PROJECT", "openai-project"),
+            ):
+                if value := os.getenv(key):
+                    self.headers[header] = value
+        self.url = provider.base_url.rstrip("/") + "/responses"
+        self.headers["authorization"] = "Bearer " + provider.api_key
+
+    async def forward(
+        self,
+        conn: h11.Connection,
+        writer: asyncio.StreamWriter,
+        headers: dict[bytes, bytes],
+        body: dict[str, Any],
+    ) -> None:
+        if self.adapter is not None:
+            if (
+                body.get("store") is not False
+                or body.get("previous_response_id")
+                or body.get("conversation")
+            ):
+                _send_error(
+                    conn,
+                    writer,
+                    400,
+                    "Callback and Chat Completions providers require client-managed history. "
+                    "Omit the remote history ID or use a Responses endpoint.",
+                )
+                return
+            events = self.adapter(body)
+            try:
+                async for event in events:
+                    # Encode before sending headers so invalid first events fail closed.
+                    payload = json.dumps(event, allow_nan=False).encode()
+                    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                        raise TypeError("Expected a Responses event dictionary")
+                    if conn.our_state is h11.SEND_RESPONSE:
+                        writer.write(
+                            conn.send(
+                                h11.Response(
+                                    status_code=200,
+                                    headers=[
+                                        ("content-type", "text/event-stream"),
+                                        ("connection", "close"),
+                                    ],
+                                )
+                            )
+                        )
+                    writer.write(conn.send(h11.Data(data=b"data: " + payload + b"\n\n")))
+                    await writer.drain()
+                if conn.our_state is h11.SEND_BODY:
+                    writer.write(conn.send(h11.EndOfMessage()))
+                else:
+                    raise ValueError("The model adapter returned no events")
+            finally:
+                close = getattr(events, "aclose", None)
+                if close is not None:
+                    await close()
+            return
         upstream = {
             k.decode("ascii"): v.decode("ascii")
             for k, v in headers.items()

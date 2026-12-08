@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Any
 
 from openai_agents.codex.agent import Agent, Reasoning, Runner, SubagentRole
 from openai_agents.codex.approvals import ApprovalHandler, ApprovalPolicy, ApprovalRequest
+from openai_agents.codex.audio import WavInput
+from openai_agents.codex.chat_completions import ChatCompletionsProvider
 from openai_agents.codex.engine import Engine, codex_version
 from openai_agents.codex.environment import Environment, LocalEnvironment
 from openai_agents.codex.errors import EngineError, MaxTurnsExceeded, RunError, ToolError
@@ -49,7 +51,7 @@ from openai_agents.codex.items import (
 )
 from openai_agents.codex.model_input import ModelInput, ModelInputFilter
 from openai_agents.codex.output_guardrail import FinalOutputGuardrail
-from openai_agents.codex.provider import ModelProvider
+from openai_agents.codex.provider import CallbackProvider, ModelProvider, ResponsesProvider
 from openai_agents.codex.result import ConversationState, RunResult, TurnResult
 from openai_agents.codex.sandbox import Sandbox, local_sandbox
 from openai_agents.codex.session import Session
@@ -113,6 +115,10 @@ __all__ = [
     "MessageItem",
     "MaxTurnsExceeded",
     "ModelProvider",
+    "ResponsesProvider",
+    "ChatCompletionsProvider",
+    "CallbackProvider",
+    "WavInput",
     "ModelInput",
     "ModelInputFilter",
     "ModelRequest",

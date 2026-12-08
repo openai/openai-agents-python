@@ -507,6 +507,8 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
 
 
 def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
+    if agent.provider is not None:
+        raise ValueError("Model steps do not support agent provider overrides")
     if agent.output_type is not None:
         raise ValueError("Model steps cannot set an output type")
     if agent.load_user_instructions or agent.load_config:
