@@ -1412,6 +1412,12 @@ async fn thread_manager(
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
     let auth = if chatgpt_login {
+        let login_required = || {
+            RunFailure::new(
+                "unauthorized",
+                "ChatGPTProvider requires a local ChatGPT login. Run `codex login` first; API keys are not used.",
+            )
+        };
         let home = codex_home
             .cloned()
             .map(Ok)
@@ -1453,13 +1459,13 @@ async fn thread_manager(
             vec![AuthMode::Chatgpt],
         )
         .await
-        .map_err(|_| anyhow::anyhow!("Could not initialize the local Codex ChatGPT login"))?;
-        ensure!(
-            auth.auth()
-                .await
-                .is_some_and(|login| login.auth_mode() == AuthMode::Chatgpt),
-            "ChatGPTProvider requires a local ChatGPT login. Run `codex login` first; API keys are not used."
-        );
+        .map_err(|_| login_required())?;
+        // The store can retain the sign-in mode even when its tokens are missing.
+        if !matches!(auth.auth().await, Some(login @ CodexAuth::Chatgpt(_))
+            if login.get_token().is_ok_and(|token| !token.trim().is_empty()))
+        {
+            return Err(login_required().into());
+        }
         auth
     } else {
         let key = match provider {

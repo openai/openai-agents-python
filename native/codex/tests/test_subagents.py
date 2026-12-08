@@ -305,11 +305,22 @@ def test_resume_child_by_name_with_its_history(mock_model, fork):
             await agent.run("Invalid history.", environment=None, state=duplicate)
         assert error.value.code == "invalid_state"
 
+        # Older snapshots recorded the login identity on both session headers.
+        for history in [state, *state["children"]]:
+            header = history["items"][0]["payload"]
+            header["creator_account_id"] = "old-account"
+            header["creator_user_id"] = "old-user"
+        # Imported history can include more than one metadata entry.
+        state["items"].insert(1, state["items"][0])
+
         # Keep the suspended child through a parent-only turn and a second handoff.
         storage = InMemorySessionStorage()
         mock_model.reply("Still here.")
         saved = await agent.run("Check in.", environment=None, state=state, storage=storage)
         assert len(child.requests) == 1
+        snapshot = saved.state.to_json()
+        assert "old-account" not in snapshot
+        assert "old-user" not in snapshot
         collaborate(
             mock_model, "followup_task", {"target": "guide", "message": "Suggest a walk there."}
         )
