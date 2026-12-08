@@ -672,7 +672,7 @@ def _retained_items_for_blocked_response(
 ) -> list[RunItem]:
     """Return a complete data-free response or discard the entire unsupported suffix."""
     boundary = _current_response_boundary(items, processed_response, run_state)
-    starts = owner_starts or _TurnBoundary()
+    starts = _TurnBoundary() if owner_starts is None else owner_starts
     checkpoint = _AcceptedHistory.before(run_state, starts.checkpoint)
     published = _AcceptedHistory.before(streamed_result, starts.result)
 
