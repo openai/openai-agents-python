@@ -771,6 +771,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.handoff_history" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        handoff_history
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.instructions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4078,6 +4089,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.handoff_history" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        handoff_history
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.instructions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6352,6 +6374,44 @@ Supply the active agent again to restore its tools or handoffs from storage.
 The first valid handoff in a batch takes effect after the batch finishes.
 Only the main agent can transfer. Close native subagents first.
 Use <code>as_tool()</code> when a specialist should return control to the caller.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.Agent.handoff_history" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">handoff_history</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">handoff_history</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">&#39;all&#39;</span><span class="p">,</span> <span class="s1">&#39;messages&#39;</span><span class="p">]</span> <span class="o">=</span> <span class="s1">&#39;all&#39;</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Choose the context received when another agent hands off to this agent.</p>
+<p>The default, <code>"all"</code>, preserves reasoning and tool exchanges. <code>"messages"</code>
+starts the receiver from the current user and assistant messages, plus
+trusted runtime guidance. It excludes reasoning, tool calls and results,
+and opaque compaction items together. Tool-derived facts survive only
+when a visible message contains them. The receiver uses its own instructions
+and tools. This applies at each incoming handoff, including a return handoff;
+it does not affect ordinary turns or redact saved audit history. Messages-only
+handoffs cannot enter or leave an agent that uses Guardian.</p>
 
     </div>
 
