@@ -101,6 +101,8 @@ def _detect(
     ("path", "code", "docs", "docs_only"),
     [
         ("src/agents/run.py", True, False, False),
+        ("build_support/classic.sha256", True, False, False),
+        (".ignore", True, False, False),
         ("src/openai_agents/codex/agent.py", True, True, False),
         ("tests/test_release_provenance.py", True, False, False),
         ("integration_tests/test_contract.py", True, False, False),

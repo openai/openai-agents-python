@@ -1,6 +1,6 @@
 .PHONY: sync format format-check lint typecheck tests check
 
-SOURCES = src/openai_agents native/codex/tests
+SOURCES = src/openai_agents native/codex/tests build_support
 
 sync:
 	uv sync --locked --all-extras --no-extra codex-modal --group dev --config-setting 'build-args=--profile dev'
@@ -10,6 +10,7 @@ format:
 	uv run --no-sync ruff check --fix $(SOURCES)
 
 format-check:
+	uv run --no-sync python build_support/classic.py --check
 	uv run --no-sync ruff format --check $(SOURCES)
 	cargo fmt --manifest-path native/codex/Cargo.toml --check
 

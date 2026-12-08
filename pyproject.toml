@@ -1,6 +1,7 @@
 [build-system]
 requires = ["maturin==1.11.5"]
-build-backend = "maturin"
+build-backend = "backend"
+backend-path = ["build_support"]
 
 [project]
 name = "openai-agents"
@@ -117,6 +118,9 @@ python-source = "src"
 module-name = "openai_agents.codex._native"
 locked = true
 include = [
+    { path = "build_support/*.py", format = "sdist" },
+    { path = "build_support/classic.sha256", format = "sdist" },
+    { path = "build_support/classic.txt", format = "sdist" },
     { path = "MIGRATION.md", format = "sdist" },
     { path = "tests/fixtures/released_api_contract.json", format = "sdist" },
 ]
@@ -170,6 +174,8 @@ disallow_untyped_defs = false
 disallow_untyped_calls = false
 
 [tool.uv]
+# Rebuild an editable install when the release pin, module list, or build hooks change.
+cache-keys = [{ file = "pyproject.toml" }, { file = "build_support/*" }]
 conflicts = [[{ extra = "modal" }, { extra = "codex-modal" }]]
 exclude-newer = "7 days"
 exclude-newer-package = { openai = false, openai-codex-cli-bin = false }

@@ -1,0 +1,1 @@
+openai-agents==0.26.2 --hash=sha256:4475fdbb8851dd0767eb12fc3d8060147cd1ef0faed6c3749d273d9952c617cd

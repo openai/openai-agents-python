@@ -1,0 +1,2 @@
+# Include the Classic files ignored by Git when Maturin packages the Python sources.
+!src/openai_agents/classic/**/*.py

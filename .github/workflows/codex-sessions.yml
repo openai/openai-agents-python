@@ -7,6 +7,10 @@ on:
       - 'examples/codex/temporal_replay.py'
       - 'native/codex/**'
       - 'src/openai_agents/**'
+      - 'src/.gitignore'
+      - '.ignore'
+      - '.github/scripts/prepare-classic.sh'
+      - 'build_support/**'
       - 'Makefile'
       - 'pyrightconfig.json'
       - 'uv.lock'
@@ -26,6 +30,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Prepare Classic for source checks
+        run: bash .github/scripts/prepare-classic.sh
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           version: '0.11.14'
