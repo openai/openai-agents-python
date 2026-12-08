@@ -15,10 +15,24 @@ from ._error_tracing import attach_error_to_current_span
 
 T = TypeVar("T")
 
-_JSON_ESCAPE_CHARACTER = r"[\x7f-\x9f\u061c\u200e-\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]"
+_JSON_ESCAPE_RANGES = (
+    (0x7F, 0x9F),
+    (0x061C, 0x061C),
+    (0x200E, 0x200F),
+    (0x2028, 0x202E),
+    (0x2066, 0x2069),
+    (0xD800, 0xDFFF),
+)
+_JSON_ESCAPE_CHARACTER = (
+    "[" + "".join(f"{chr(first)}-{chr(last)}" for first, last in _JSON_ESCAPE_RANGES) + "]"
+)
+_JSON_ESCAPES = {
+    code: f"\\u{code:04x}" for first, last in _JSON_ESCAPE_RANGES for code in range(first, last + 1)
+}
 # Keep a mandatory first character so searches can skip ordinary text efficiently.
 _JSON_ESCAPED_CHARACTERS = re.compile(_JSON_ESCAPE_CHARACTER + _JSON_ESCAPE_CHARACTER + "*")
-_MAX_JSON_ESCAPE_RUNS = 32
+# Sparse text is faster with grouped encoding. Cap its temporary strings on dense input.
+_MAX_JSON_ESCAPE_RUNS = 512
 
 
 def json_dumps(value: Any, *, indent: int | None = None) -> str:
@@ -26,24 +40,14 @@ def json_dumps(value: Any, *, indent: int | None = None) -> str:
     rendered = json.dumps(value, ensure_ascii=False, indent=indent)
     if rendered.isascii() and "\x7f" not in rendered:
         return rendered
-    # Keep grouped encoding for a few long runs, but bound the number of calls and fragments.
     rendered, runs = _JSON_ESCAPED_CHARACTERS.subn(
         lambda match: json.dumps(match.group())[1:-1], rendered, count=_MAX_JSON_ESCAPE_RUNS
     )
-    if runs < _MAX_JSON_ESCAPE_RUNS:
+    if runs < _MAX_JSON_ESCAPE_RUNS or _JSON_ESCAPED_CHARACTERS.search(rendered) is None:
         return rendered
 
-    # Each pass removes a distinct character. The ASCII escapes cannot introduce new matches.
-    start = 0
-    while match := _JSON_ESCAPED_CHARACTERS.search(rendered, start):
-        start = match.start()
-        char = rendered[start]
-        if "\ud800" <= char <= "\udfff":
-            # UTF-8 accepts everything except surrogates. Escape them all in one pass.
-            rendered = rendered.encode("utf-8", errors="backslashreplace").decode("utf-8")
-        else:
-            rendered = rendered.replace(char, f"\\u{ord(char):04x}")
-    return rendered
+    # Escape the rest in one pass. Existing ASCII escape sequences stay untouched.
+    return rendered.translate(_JSON_ESCAPES)
 
 
 def validate_json(
