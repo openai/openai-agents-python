@@ -3,6 +3,9 @@
 import asyncio
 import base64
 import json
+import os
+import subprocess
+import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -15,6 +18,7 @@ from openai_agents.codex import (
     RunError,
     RunHooks,
     Session,
+    codex_version,
 )
 
 
@@ -117,6 +121,93 @@ def _chatgpt_login():
     }
 
 
+def test_packaged_login_status_and_version(tmp_path, mock_model):
+    home = tmp_path / "login"
+    home.mkdir()
+    (home / "config.toml").write_text(
+        'cli_auth_credentials_store = "file"\n[features]\nsecret_auth_storage = false\n'
+    )
+    env = {**os.environ, "CODEX_HOME": str(home), "PATH": ""}
+
+    def cli(*args):
+        return subprocess.run(
+            [sys.executable, "-I", "-m", "openai_agents.codex", *args],
+            cwd=tmp_path,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    version = cli()
+    assert version.returncode == 0
+    assert version.stdout.strip() == codex_version()
+    help_text = cli("login", "--help")
+    assert help_text.returncode == 0
+    assert "--device-auth" in help_text.stdout
+    assert "status" in help_text.stdout
+
+    before = cli("login", "status")
+    assert before.returncode == 1
+    assert "Not logged in" in before.stderr
+
+    (home / "auth.json").write_text('{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-key"}')
+    api_key = cli("login", "status")
+    assert api_key.returncode == 0
+    assert "API key configured" in api_key.stderr
+    assert "synthetic-key" not in api_key.stderr
+
+    login = _chatgpt_login()
+    (home / "auth.json").write_text(json.dumps(login))
+    after = cli("login", "status")
+    assert after.returncode == 0
+    assert "Logged in using ChatGPT" in after.stderr
+    for value in [*login["tokens"].values(), "fixture-user"]:
+        assert value not in after.stdout + after.stderr
+    assert not mock_model.requests
+
+
+@pytest.mark.parametrize("args", [[], ["--device-auth"]], ids=["browser", "device"])
+def test_packaged_login_uses_bundled_cli(monkeypatch, tmp_path, args):
+    from openai_agents.codex import __main__
+
+    # Let a stand-in CLI record the arguments without starting a real sign-in.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("codex_cli_bin.bundled_codex_path", lambda: sys.executable)
+    monkeypatch.setattr(sys, "argv", ["openai_agents.codex", "login", *args])
+    (tmp_path / "login").write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "Path('args.json').write_text(json.dumps(sys.argv[1:]))\n"
+        "sys.exit(7)\n"
+    )
+    assert __main__.main() == 7
+    assert json.loads((tmp_path / "args.json").read_text()) == args
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["exec"],
+        ["login", "--with-api-key"],
+        ["login", "--with-access-token"],
+        ["login", "--config", "model_provider=custom"],
+        ["login", "status", "--device-auth"],
+    ],
+)
+def test_packaged_login_rejects_other_commands_and_auth_modes(monkeypatch, args):
+    from openai_agents.codex import __main__
+
+    monkeypatch.setattr(
+        "codex_cli_bin.bundled_codex_path", lambda: pytest.fail("Unexpected launch")
+    )
+    monkeypatch.setattr(sys, "argv", ["openai_agents.codex", *args])
+    with pytest.raises(SystemExit) as exc:
+        __main__.main()
+    assert exc.value.code == 2
+
+
 @pytest.mark.parametrize("secret_storage", [True, False])
 def test_local_subscription_session_opens_without_an_api_key(
     mock_model, monkeypatch, tmp_path, secret_storage
@@ -194,6 +285,7 @@ def test_chatgpt_requires_credentials_before_dispatch(
             else:
                 await agent.run("Hello", **options)
         assert exc.value.code == "unauthorized"
+        assert "python -m openai_agents.codex login" in str(exc.value)
         if resume:
             async with storage.lock(session_id) as saved:
                 assert saved.state == previous
