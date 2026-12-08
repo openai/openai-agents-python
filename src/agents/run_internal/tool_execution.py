@@ -1149,11 +1149,25 @@ async def with_tool_function_span(
         return cast(TToolSpanResult, direct_result)
 
     with function_span(tool_name) as span:
-        result = fn(span)
-        if inspect.isawaitable(result):
-            return await result
+        try:
+            result = fn(span)
+            if inspect.isawaitable(result):
+                return await result
+        except asyncio.CancelledError:
+            _mark_function_span_cancelled(span)
+            raise
         span_result: object = result
         return cast(TToolSpanResult, span_result)
+
+
+def _mark_function_span_cancelled(span: Span[Any]) -> None:
+    """Record that a function span ended by cancellation, keeping any earlier error."""
+    try:
+        if span.error is None:
+            span.set_error(SpanError(message="Function span cancelled", data=None))
+    except Exception:
+        # Tracing must not replace the cancellation being propagated.
+        pass
 
 
 def build_litellm_json_tool_call(output: ResponseFunctionToolCall) -> FunctionTool:
@@ -1887,12 +1901,7 @@ class _FunctionToolBatchExecutor:
                         agent_hooks=agent_hooks,
                     )
             except asyncio.CancelledError:
-                try:
-                    if span_fn.error is None:
-                        span_fn.set_error(SpanError(message="Function span cancelled", data=None))
-                except Exception:
-                    # Tracing must not replace the cancellation being propagated.
-                    pass
+                _mark_function_span_cancelled(span_fn)
                 raise
             except Exception as e:
                 trace_error = get_trace_tool_error(
