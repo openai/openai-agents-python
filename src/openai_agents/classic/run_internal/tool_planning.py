@@ -411,11 +411,12 @@ def _dedupe_processed_response_invocations(
         )
 
     completed_historical_invocations: dict[str, tuple[str, str, str] | None] = {}
-    for call_id, entries in historical_entries.items():
-        if len(entries) < 2:
-            continue
+
+    def get_historical_identity(call_id: str) -> tuple[str, str, str] | None:
+        if call_id in completed_historical_invocations:
+            return completed_historical_invocations[call_id]
         resolved_identity: tuple[str, str, str] | None = None
-        for entry in entries:
+        for entry in historical_entries.get(call_id, ()):
             identity = historical_entry_identity(entry)
             if identity is None:
                 continue
@@ -426,14 +427,12 @@ def _dedupe_processed_response_invocations(
                 )
             resolved_identity = identity
         completed_historical_invocations[call_id] = resolved_identity
+        return resolved_identity
 
-    def get_historical_identity(call_id: str) -> tuple[str, str, str] | None:
-        if call_id not in completed_historical_invocations:
-            entries = historical_entries.get(call_id)
-            completed_historical_invocations[call_id] = (
-                historical_entry_identity(entries[0]) if entries else None
-            )
-        return completed_historical_invocations[call_id]
+    # Check ambiguous history eagerly, but fingerprint unique completed calls only on reuse.
+    for call_id, entries in historical_entries.items():
+        if len(entries) > 1:
+            get_historical_identity(call_id)
 
     current_response_invocations: dict[str, tuple[str, str, str]] = {}
     (
@@ -531,67 +530,47 @@ def _dedupe_processed_response_invocations(
                 )
         return True
 
-    processed_response.functions = [
-        run
-        for run in processed_response.functions
-        if should_keep(
-            run.tool_call,
-            get_function_tool_lookup_key_for_tool(run.function_tool),
-        )
-    ]
-    processed_response.handoffs = [
-        run
-        for run in processed_response.handoffs
-        if should_keep(run.tool_call, invocation_role="handoff")
-    ]
-    processed_response.function_tools_not_found = [
-        run for run in processed_response.function_tools_not_found if should_keep(run.tool_call)
-    ]
-    processed_response.computer_actions = [
-        run
-        for run in processed_response.computer_actions
-        if should_keep(run.tool_call, tool_name=run.computer_tool.name)
-    ]
-    processed_response.custom_tool_calls = [
-        run
-        for run in processed_response.custom_tool_calls
-        if should_keep(run.tool_call, tool_name=run.custom_tool.name)
-    ]
-    processed_response.local_shell_calls = [
-        run
-        for run in processed_response.local_shell_calls
-        if should_keep(run.tool_call, tool_name=run.local_shell_tool.name)
-    ]
-    processed_response.shell_calls = [
-        run
-        for run in processed_response.shell_calls
-        if should_keep(run.tool_call, tool_name=run.shell_tool.name)
-    ]
-    processed_response.apply_patch_calls = [
-        run
-        for run in processed_response.apply_patch_calls
-        if should_keep(run.tool_call, tool_name=run.apply_patch_tool.name)
-    ]
-    processed_response.mcp_approval_requests = [
-        run for run in processed_response.mcp_approval_requests if should_keep(run.request_item)
-    ]
+    # Keep the category order: it selects the first invocation when provider IDs overlap.
+    for field, tool_field in (
+        ("functions", "function_tool"),
+        ("handoffs", None),
+        ("function_tools_not_found", None),
+        ("computer_actions", "computer_tool"),
+        ("custom_tool_calls", "custom_tool"),
+        ("local_shell_calls", "local_shell_tool"),
+        ("shell_calls", "shell_tool"),
+        ("apply_patch_calls", "apply_patch_tool"),
+        ("mcp_approval_requests", None),
+    ):
+        kept = []
+        for run in getattr(processed_response, field):
+            raw_item = run.request_item if field == "mcp_approval_requests" else run.tool_call
+            tool = getattr(run, tool_field) if tool_field is not None else None
+            if should_keep(
+                raw_item,
+                tool_lookup_key=(
+                    get_function_tool_lookup_key_for_tool(tool) if field == "functions" else None
+                ),
+                tool_name=(tool.name if tool is not None and field != "functions" else None),
+                invocation_role=("handoff" if field == "handoffs" else None),
+            ):
+                kept.append(run)
+        setattr(processed_response, field, kept)
     dropped_item_indexes = {
         index
         for index, item in enumerate(processed_response.new_items)
         if isinstance(item, ToolCallItem | HandoffCallItem | MCPApprovalRequestItem)
         and id(item.raw_item) in skipped_raw_item_ids
     }
-    dropped_reasoning_indexes: set[int] = set()
+    # Each reasoning block belongs to the next non-reasoning item.
+    excluded_item_indexes = set(dropped_item_indexes)
+    next_item_dropped = False
     for index in range(len(processed_response.new_items) - 1, -1, -1):
-        if not isinstance(processed_response.new_items[index], ReasoningItem):
-            continue
-        for next_index in range(index + 1, len(processed_response.new_items)):
-            if isinstance(processed_response.new_items[next_index], ReasoningItem):
-                continue
-            if next_index in dropped_item_indexes:
-                dropped_reasoning_indexes.add(index)
-            break
-    excluded_item_indexes = dropped_item_indexes | dropped_reasoning_indexes
+        if isinstance(processed_response.new_items[index], ReasoningItem):
+            if next_item_dropped:
+                excluded_item_indexes.add(index)
+        else:
+            next_item_dropped = index in dropped_item_indexes
     processed_response.new_items = [
         item
         for index, item in enumerate(processed_response.new_items)
@@ -748,15 +727,8 @@ def _collect_tool_interruptions(
             nested_interruptions = result.agent_run_result.interruptions
             if nested_interruptions:
                 interruptions.extend(nested_interruptions)
-    for custom_tool_result in custom_tool_results:
-        if isinstance(custom_tool_result, ToolApprovalItem):
-            interruptions.append(custom_tool_result)
-    for shell_result in shell_results:
-        if isinstance(shell_result, ToolApprovalItem):
-            interruptions.append(shell_result)
-    for apply_patch_result in apply_patch_results:
-        if isinstance(apply_patch_result, ToolApprovalItem):
-            interruptions.append(apply_patch_result)
+    for results in (custom_tool_results, shell_results, apply_patch_results):
+        interruptions.extend(item for item in results if isinstance(item, ToolApprovalItem))
     return interruptions
 
 
@@ -788,16 +760,15 @@ def _make_unique_item_appender(
     existing_items: Sequence[RunItem],
 ) -> tuple[list[RunItem], Callable[[RunItem], None]]:
     """Return (items, append_fn) that skips duplicates by object identity."""
-    existing_ids = {id(item) for item in existing_items}
+    seen_ids = {id(item) for item in existing_items}
     new_items: list[RunItem] = []
-    new_item_ids: set[int] = set()
 
     def append_if_new(item: RunItem) -> None:
         item_id = id(item)
-        if item_id in existing_ids or item_id in new_item_ids:
+        if item_id in seen_ids:
             return
         new_items.append(item)
-        new_item_ids.add(item_id)
+        seen_ids.add(item_id)
 
     return new_items, append_if_new
 
@@ -872,11 +843,7 @@ async def _collect_runs_by_approval(
             rejection_items.append(rejection_item)
             continue
 
-        if approval_status is True:
-            approved_runs.append(run)
-            continue
-
-        if not needs_approval:
+        if approval_status is True or not needs_approval:
             approved_runs.append(run)
             continue
 
@@ -978,11 +945,7 @@ async def _select_function_tool_runs_for_resume(
             await record_rejection(call_id, run.tool_call, run.function_tool)
             continue
 
-        if approval_status is True:
-            selected.append(run)
-            continue
-
-        if not requires_approval:
+        if approval_status is True or not requires_approval:
             selected.append(run)
             continue
 
@@ -1028,13 +991,28 @@ async def _execute_tool_plan(
     public_agent = bindings.public_agent
     isolate_function_tool_failures = len(plan.function_runs) > 1 or (
         parallel
-        and (
-            bool(plan.computer_actions)
-            or bool(plan.custom_tool_calls)
-            or bool(plan.shell_calls)
-            or bool(plan.apply_patch_calls)
-            or bool(plan.local_shell_calls)
+        and any(
+            (
+                plan.computer_actions,
+                plan.custom_tool_calls,
+                plan.shell_calls,
+                plan.apply_patch_calls,
+                plan.local_shell_calls,
+            )
         )
+    )
+
+    execute_functions = partial(
+        execute_function_tool_calls,
+        bindings=bindings,
+        tool_runs=plan.function_runs,
+        hooks=hooks,
+        context_wrapper=context_wrapper,
+        config=run_config,
+        isolate_parallel_failures=isolate_function_tool_failures,
+        tool_output_committer=tool_output_committer,
+        tool_input_guardrail_results=tool_input_guardrail_results,
+        tool_output_guardrail_results=tool_output_guardrail_results,
     )
 
     def native_categories(
@@ -1114,25 +1092,16 @@ async def _execute_tool_plan(
             native_category_failure
         )
         (
-            (function_results, tool_input_guardrail_results, tool_output_guardrail_results),
+            function_batch,
             computer_results,
             custom_tool_results,
             shell_results,
             apply_patch_results,
             local_shell_results,
         ) = await gather_with_cancel(
-            execute_function_tool_calls(
-                bindings=bindings,
-                tool_runs=plan.function_runs,
-                hooks=hooks,
-                context_wrapper=context_wrapper,
-                config=run_config,
-                isolate_parallel_failures=isolate_function_tool_failures,
+            execute_functions(
                 on_tool_error_selected=on_function_error_selected,
                 sibling_category_failure=sibling_category_failure,
-                tool_output_committer=tool_output_committer,
-                tool_input_guardrail_results=tool_input_guardrail_results,
-                tool_output_guardrail_results=tool_output_guardrail_results,
             ),
             run_native_category(computer),
             run_native_category(custom),
@@ -1145,35 +1114,19 @@ async def _execute_tool_plan(
             cancelled_children_timeout=2 * tool_execution._FUNCTION_TOOL_POST_INVOKE_WAIT_SECONDS,
         )
     else:
-        (
-            function_results,
-            tool_input_guardrail_results,
-            tool_output_guardrail_results,
-        ) = await execute_function_tool_calls(
-            bindings=bindings,
-            tool_runs=plan.function_runs,
-            hooks=hooks,
-            context_wrapper=context_wrapper,
-            config=run_config,
-            isolate_parallel_failures=isolate_function_tool_failures,
+        function_batch = await execute_functions(
             on_tool_error_selected=on_tool_error_selected,
-            tool_output_committer=tool_output_committer,
-            tool_input_guardrail_results=tool_input_guardrail_results,
-            tool_output_guardrail_results=tool_output_guardrail_results,
         )
-        native_results = [await execute() for execute in native_categories()]
         (
             computer_results,
             custom_tool_results,
             shell_results,
             apply_patch_results,
             local_shell_results,
-        ) = native_results
+        ) = [await execute() for execute in native_categories()]
 
     return (
-        function_results,
-        tool_input_guardrail_results,
-        tool_output_guardrail_results,
+        *function_batch,
         computer_results,
         custom_tool_results,
         shell_results,
