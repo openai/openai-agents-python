@@ -11,8 +11,9 @@ from urllib.parse import urlsplit
 class ChatGPTProvider:
     """Explicitly use the local Codex ChatGPT login and its plan entitlements.
 
-    Sign in with the installed Codex CLI (``codex login``) first. Codex owns
-    credential storage and refresh; the SDK never exposes those credentials.
+    Run ``python -I -m openai_agents.codex login`` or reuse a local Codex login.
+    Add ``--device-auth`` to sign in with a device code. Use the same Codex
+    home for sign-in and agent runs. Codex stores and refreshes credentials.
     Only local runs using the built-in OpenAI endpoint are supported. Model
     input filters, model request/response hooks, remote history, and mixed
     providers are unavailable. Supply this opt-in again when resuming.

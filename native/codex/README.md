@@ -79,6 +79,40 @@ Expect the name of a neighborhood, such as Alfama. Use [`agent.stream()`](../../
 
 In alpha.5, custom `instructions` replace the default Codex prompt. Omit `instructions` or pass `None` to keep the default. To append your instructions to the default prompt, set `instructions_mode="codex"`.
 
+### Use your ChatGPT plan
+
+Install a build from this branch in a virtual environment. ChatGPT sign-in is unavailable in alpha.5.
+
+If you already signed in to Codex with ChatGPT, reuse that login. Otherwise, sign in through a browser with the CLI included in the SDK. Use Python's isolated mode (`-I`) so Python ignores the current directory and `PYTHONPATH` when it loads the SDK and CLI.
+
+```sh
+python -I -m openai_agents.codex login
+```
+
+On a machine without a browser, run `python -I -m openai_agents.codex login --device-auth` and follow the instructions on another device.
+
+Run `python -I -m openai_agents.codex login status` to check the sign-in method. Look for `Logged in using ChatGPT`. A saved API key can also produce a successful status, but it cannot authorize `ChatGPTProvider()`.
+
+Set `OPENAI_MODEL` to a model your plan supports. Pass `ChatGPTProvider()` to use your plan's Codex allowance for a local run. Signing in leaves the default API-key behavior unchanged.
+
+```python
+import asyncio
+import os
+
+from openai_agents.codex import Agent, ChatGPTProvider
+
+
+async def main():
+    agent = Agent(model=os.environ["OPENAI_MODEL"])
+    result = await agent.run("Pick a neighborhood in Lisbon.", provider=ChatGPTProvider())
+    print(result.output_text)
+
+
+asyncio.run(main())
+```
+
+You can also pass `provider=ChatGPTProvider()` to `stream()`. Pass it again when you resume a saved session. Codex stores and refreshes your login. If you set `codex_home` in Python, set `CODEX_HOME` to the same directory before signing in or checking status.
+
 ### Limit model calls
 
 Codex defaults to 10 model calls per run only in alpha.5. Builds from this
