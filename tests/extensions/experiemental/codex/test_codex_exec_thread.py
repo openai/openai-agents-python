@@ -5,6 +5,8 @@ import importlib
 import inspect
 import json
 import os
+import socket
+import sys
 from dataclasses import fields
 from pathlib import Path
 from types import SimpleNamespace
@@ -645,8 +647,100 @@ async def test_codex_thread_preserves_exit_error_with_non_utf8_stderr(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure_point", ["write", "drain"])
+async def test_codex_thread_reaps_process_after_prompt_error(
+    monkeypatch: pytest.MonkeyPatch, failure_point: str
+) -> None:
+    error = BrokenPipeError("prompt delivery failed")
+    process = FakeProcess(stdout_lines=[], returncode=None)
+    assert process.stdin is not None
+
+    def fail_write(_data: bytes) -> None:
+        raise error
+
+    async def fail_drain() -> None:
+        raise error
+
+    monkeypatch.setattr(
+        process.stdin, failure_point, fail_write if failure_point == "write" else fail_drain
+    )
+
+    async def create_process(*_args: Any, **_kwargs: Any) -> FakeProcess:
+        return process
+
+    monkeypatch.setattr(exec_module.asyncio, "create_subprocess_exec", create_process)
+    with pytest.raises(BrokenPipeError) as caught:
+        await Codex(codex_path_override="codex").start_thread().run("hello")
+    assert caught.value is error
+    assert process.killed
+    assert process.returncode is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(socket, "recv_fds"), reason="Requires Unix descriptor passing")
+async def test_cancel_during_prompt_write_with_inherited_pipes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Keep copies of the child's pipe ends here, as a descendant could after the CLI exits.
+    helper = """
+import socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as channel:
+    socket.send_fds(channel, [b"x"], [0, 1, 2])
+    channel.recv(1)
+"""
+    parent, child = socket.socketpair()
+    parent.settimeout(10)
+    inherited: list[int] = []
+    real_exec = asyncio.create_subprocess_exec
+    launched = asyncio.Event()
+    process: asyncio.subprocess.Process | None = None
+
+    async def launch(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        nonlocal process
+        process = await real_exec(
+            sys.executable,
+            "-I",
+            "-c",
+            helper,
+            str(child.fileno()),
+            pass_fds=(child.fileno(),),
+            **kwargs,
+        )
+        launched.set()
+        return process
+
+    monkeypatch.setattr(exec_module.asyncio, "create_subprocess_exec", launch)
+    thread = Codex(codex_path_override=sys.executable).start_thread()
+    turn = asyncio.create_task(thread.run("x" * (4 * 1024 * 1024)))
+    try:
+        await asyncio.wait_for(launched.wait(), timeout=10)
+        _, inherited, _, _ = await asyncio.to_thread(socket.recv_fds, parent, 1, 3)
+        assert len(inherited) == 3
+        assert process is not None and process.stdin is not None
+        assert process.stdin.transport.get_write_buffer_size() > 0
+        turn.cancel()
+        done, _ = await asyncio.wait({turn}, timeout=5)
+        assert turn in done, "Cancellation waited for inherited pipes to close"
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+        assert process.returncode is not None
+        assert process.stdin.is_closing()
+        assert process.stderr is not None and process.stderr.at_eof()
+    finally:
+        for fd in inherited:
+            os.close(fd)
+        parent.close()
+        child.close()
+        if not turn.done():
+            turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
+        if process is not None:
+            await process.wait()
+
+
+@pytest.mark.asyncio
 async def test_codex_exec_run_raises_without_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
-    process = FakeProcess(stdout_lines=[], stdin_present=False)
+    process = FakeProcess(stdout_lines=[], stdin_present=False, returncode=None)
 
     async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> FakeProcess:
         return process
@@ -660,11 +754,12 @@ async def test_codex_exec_run_raises_without_stdin(monkeypatch: pytest.MonkeyPat
         async for _ in exec_client.run(args):
             pass
     assert process.killed is True
+    assert process.returncode is not None
 
 
 @pytest.mark.asyncio
 async def test_codex_exec_run_raises_without_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
-    process = FakeProcess(stdout_lines=[], stdout_present=False)
+    process = FakeProcess(stdout_lines=[], stdout_present=False, returncode=None)
 
     async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> FakeProcess:
         return process
@@ -678,6 +773,7 @@ async def test_codex_exec_run_raises_without_stdout(monkeypatch: pytest.MonkeyPa
         async for _ in exec_client.run(args):
             pass
     assert process.killed is True
+    assert process.returncode is not None
 
 
 @pytest.mark.asyncio
