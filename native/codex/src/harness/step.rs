@@ -386,12 +386,12 @@ async fn sample(
             }));
         }
         Step::Start { text } => {
-            thread
-                .start_turn_if_idle(TurnInputRequest::user_input(vec![UserInput::Text {
-                    text,
-                    text_elements: vec![],
-                }]))
-                .await?
+            let mut turn = TurnInputRequest::user_input(vec![UserInput::Text {
+                text,
+                text_elements: vec![],
+            }]);
+            turn.start.prompt_cache_ttl = session.prompt_cache_ttl;
+            thread.start_turn_if_idle(turn).await?
         }
         Step::Resume { turn_id, outputs } => {
             let items = outputs
@@ -414,7 +414,7 @@ async fn sample(
                     turn_id,
                     thread_settings: Default::default(),
                     trace: None,
-                    prompt_cache_ttl: None,
+                    prompt_cache_ttl: session.prompt_cache_ttl,
                     cyber_access_program: None,
                 })
                 .await?

@@ -19,6 +19,7 @@ use codex_core::config::{
     load_config_toml_with_layer_stack,
 };
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
+use codex_core::{PromptCacheKey, PromptCacheTtl};
 use codex_core_api::{
     AbsolutePathBuf, Arg0DispatchPaths, AskForApproval, AuthManager, CodexAppsToolsCache,
     CodexHomeUserInstructionsProvider, CodexThread, Config, DynamicToolSpec, EnvironmentManager,
@@ -122,6 +123,8 @@ struct OpenParams {
     instructions: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
+    prompt_cache_key: Option<String>,
+    prompt_cache_ttl: Option<CacheTtl>,
     #[serde(default)]
     remote_history: bool,
     #[serde(default)]
@@ -155,6 +158,23 @@ struct OpenParams {
     #[serde(default)]
     skill_options: skills::Options,
     state: Option<ConversationState>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+enum CacheTtl {
+    #[serde(rename = "30m")]
+    ThirtyMinutes,
+    #[serde(rename = "12h")]
+    TwelveHours,
+}
+
+impl From<CacheTtl> for PromptCacheTtl {
+    fn from(ttl: CacheTtl) -> Self {
+        match ttl {
+            CacheTtl::ThirtyMinutes => Self::ThirtyMinutes,
+            CacheTtl::TwelveHours => Self::TwelveHours,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -591,6 +611,7 @@ pub struct Session {
     handoff_tools: HashSet<String>,
     pub suspended: Option<handoff::Resume>,
     resume_turn: Option<String>,
+    prompt_cache_ttl: Option<PromptCacheTtl>,
     pub(crate) thread: Arc<CodexThread>,
     pub thread_id: ThreadId,
     pub(crate) manager: Arc<ThreadManager>,
@@ -1214,6 +1235,9 @@ async fn open_inner(
         None => conversation_tools(&config, &params.dynamic_tools, !skills.discover()),
     });
     let mut options = StartThreadOptions::new(config);
+    if let Some(key) = params.prompt_cache_key {
+        options.prompt_cache_key = PromptCacheKey::Custom(key);
+    }
     if params.remote_history {
         // The provider owns the transcript. Local compaction would replace items
         // that the next generation needs to match to the provider's stored calls.
@@ -1284,6 +1308,7 @@ async fn open_inner(
         handoff_tools: params.handoff_tools,
         suspended: None,
         resume_turn,
+        prompt_cache_ttl: params.prompt_cache_ttl.map(Into::into),
         thread: session.thread,
         thread_id: session.thread_id,
         manager,
@@ -1588,7 +1613,7 @@ pub async fn run_turn(
                 turn_id,
                 thread_settings: Default::default(),
                 trace: None,
-                prompt_cache_ttl: None,
+                prompt_cache_ttl: session.prompt_cache_ttl,
                 cyber_access_program: None,
             })
             .await?
@@ -1617,6 +1642,7 @@ pub async fn run_turn(
             });
         }
         let mut turn = TurnInputRequest::user_input(input);
+        turn.start.prompt_cache_ttl = session.prompt_cache_ttl;
         turn.start.final_output_json_schema = params.get("output_schema").cloned();
         thread.start_turn_if_idle(turn).await?
     };

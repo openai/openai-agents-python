@@ -538,19 +538,25 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
             raise ValueError("Empty or duplicate workflow tool name")
         invokers[name] = invoke
         tools.append(spec)
-    return {
+    settings: _Payload = {
         "model": agent.model,
         "instructions": agent.instructions,
         "instructions_mode": agent.instructions_mode,
         "effort": agent.reasoning.effort if agent.reasoning else None,
         "summary": agent.reasoning.summary if agent.reasoning else None,
         "tools": tools,
-    }, invokers
+    }
+    # Keep replay payloads unchanged when no cache policy was requested.
+    if agent.prompt_cache_key is not None:
+        settings["prompt_cache_key"] = agent.prompt_cache_key
+    if agent.prompt_cache_ttl is not None:
+        settings["prompt_cache_ttl"] = agent.prompt_cache_ttl
+    return settings, invokers
 
 
 def _params(settings: _Payload) -> _Payload:
     # Reconstruct only the permitted settings on the activity worker.
-    if set(settings) != {
+    if set(settings) - {"prompt_cache_key", "prompt_cache_ttl"} != {
         "model",
         "instructions",
         "instructions_mode",
@@ -568,6 +574,8 @@ def _params(settings: _Payload) -> _Payload:
         model=settings["model"],
         instructions=settings["instructions"],
         instructions_mode=settings["instructions_mode"],
+        prompt_cache_key=settings.get("prompt_cache_key"),
+        prompt_cache_ttl=settings.get("prompt_cache_ttl"),
         reasoning=Reasoning(effort=settings["effort"], summary=settings["summary"]),
         subagents=False,
     )
