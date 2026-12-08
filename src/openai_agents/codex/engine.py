@@ -734,7 +734,12 @@ class Engine:
             params["audio_input"] = True
         targets = _add_handoffs(agent, params)
         has_agent_providers = _has_agent_provider(agent)
-        if self._filter is None and (isinstance(provider, CallbackProvider) or has_agent_providers):
+        controls = isinstance(provider, ResponsesProvider) and provider._has_request_controls
+        if isinstance(provider, ResponsesProvider) and (provider.standard_responses or controls):
+            params["standard_responses"] = True
+        if self._filter is None and (
+            isinstance(provider, CallbackProvider) or has_agent_providers or controls
+        ):
             from openai_agents.codex._filtered_requests import _FilteredRequests
 
             assert not isinstance(provider, ChatGPTProvider)

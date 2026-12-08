@@ -21,7 +21,9 @@ class RemoteHistory:
         value = previous_response_id if previous_response_id is not None else server_conversation_id
         if isinstance(value, str) and len(value) > _MAX_REQUEST_BYTES:
             raise ValueError("The OpenAI history ID exceeds the 16 MiB model request limit.")
-        if not isinstance(value, str) or not value.strip() or value != value.strip():
+        if value is not None and (
+            not isinstance(value, str) or not value.strip() or value != value.strip()
+        ):
             raise ValueError("Expected a nonempty OpenAI response or conversation ID")
         self.previous = previous_response_id
         self.conversation = server_conversation_id
@@ -88,5 +90,5 @@ class RemoteHistory:
         body["store"] = True
         if self.conversation is not None:
             body["conversation"] = self.conversation
-        else:
+        elif self.previous is not None:
             body["previous_response_id"] = self.previous

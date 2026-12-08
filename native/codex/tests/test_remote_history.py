@@ -10,6 +10,8 @@ import pytest
 
 from openai_agents.codex import Agent, InMemorySessionStorage, RunError, RunHooks, function_tool
 
+from .test_function_tool import greeting_agent as greeting_agent
+
 
 async def turn(agent, stream, prompt, **options):
     if stream:
@@ -377,3 +379,50 @@ def test_remote_history_rejects_explicit_local_compaction_before_dispatch(mock_m
     with pytest.raises(ValueError, match="auto_compact_token_limit"):
         asyncio.run(turn(agent, stream, "Start.", server_conversation_id="conv_stored"))
     assert mock_model.requests == []
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+def test_start_and_continue_stored_responses_on_a_lite_model(greeting_agent, mock_model, stream):
+    @function_tool
+    def check(code: str) -> str:
+        return f"Checked {code}"
+
+    agent = Agent(model=greeting_agent.model, tools=[check], tool_mode="direct", subagents=False)
+    mock_model.call("check", {"code": "A"}, call_id="check_a")
+    mock_model.reply("Checked.")
+    mock_model.reply("Next.")
+
+    async def run():
+        first = await turn(agent, stream, "Check A.", store_response=True)
+        return await turn(
+            agent, stream, "Next.", previous_response_id=first.usage.responses[-1].response_id
+        )
+
+    assert asyncio.run(run()).output_text == "Next."
+    first, tool, continued = mock_model.requests
+    assert [body["store"] for body in mock_model.requests] == [True, True, True]
+    assert "previous_response_id" not in first and "conversation" not in first
+    assert [spec["name"] for spec in first["tools"]] == ["check"]
+    assert all(item["type"] != "additional_tools" for item in first["input"])
+    assert [body["previous_response_id"] for body in (tool, continued)] == ["resp_1", "resp_2"]
+    (output,) = tool["input"]
+    assert output["call_id"] == "check_a" and output["output"] == "Checked A"
+    assert "Check A." not in str(continued["input"])
+
+
+def test_first_stored_response_requires_explicit_consent_and_safe_history(mock_model):
+    agent = Agent(model="test")
+    with pytest.raises(TypeError, match="store_response"):
+        asyncio.run(agent.run("Private.", store_response="false"))
+    with pytest.raises(ValueError, match="temporary edits"):
+        asyncio.run(agent.run("Private.", store_response=True, model_input_filter=lambda v: v))
+    with pytest.raises(ValueError, match="local history"):
+        asyncio.run(agent.run("Private.", store_response=True, storage=InMemorySessionStorage()))
+    assert not mock_model.requests
+
+
+def test_starting_stored_history_does_not_replay_an_uncertain_write(mock_model):
+    mock_model.events({"type": "response.created", "response": {"id": "unconfirmed"}})
+    with pytest.raises(RunError, match="Check stored items"):
+        asyncio.run(Agent(model="test").run("Once.", store_response=True))
+    assert len(mock_model.requests) == 1
