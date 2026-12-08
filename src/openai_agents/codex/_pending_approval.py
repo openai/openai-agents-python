@@ -134,7 +134,7 @@ async def resume(
         if settings.version != state["sdk_recovery"]["state_version"]:
             raise RunError("Invalid policy snapshot", code="invalid_state")
         settings.require_no_executor()
-        settings.bind(agent)
+        settings.bind(agent, interrupted=True)
         _, functions = _prepare_session(agent, None, None)
         tool = functions.get(call["name"])
         if (

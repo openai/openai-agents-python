@@ -791,7 +791,7 @@ class Engine:
                         code="session_bindings_required",
                     )
                 settings.require_model_bindings(provider, codex_home)
-                settings.bind(agent)
+                settings.bind(agent, interrupted=recovery_state is not None)
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
                 params["state"] = {**state, "version": 1}

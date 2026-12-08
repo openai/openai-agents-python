@@ -40,9 +40,19 @@ class SessionSettings:
     needs_output_type: bool = False
     required_blocking_hooks: list[str] = field(default_factory=list)
 
-    def bind(self, agent: Agent | None) -> Agent:
+    def bind(self, agent: Agent | None, *, interrupted: bool = False) -> Agent:
         effective = agent if agent is not None else self.agent
-        required = {t.name for t in self.agent.tools if isinstance(t, FunctionTool)}
+        current = {tool.name: tool for tool in effective.tools if isinstance(tool, FunctionTool)}
+        retired = set()
+        if agent is not None and not interrupted:
+            if not isinstance(agent.retired_tools, list):
+                raise TypeError("retired_tools must be a list of function names")
+            retired = set(agent.retired_tools) - current.keys() - self.tool_policies.keys()
+        required = {
+            t.name
+            for t in self.agent.tools
+            if isinstance(t, FunctionTool) and (t.needs_approval or t.name not in retired)
+        }
         bound = {
             t.name for t in effective.tools if isinstance(t, FunctionTool) and t.handler is not None
         }
@@ -58,7 +68,6 @@ class SessionSettings:
             missing.append("output_type")
         if agent is None and (effective.load_user_instructions or effective.load_config):
             missing.append("current permission to read personal files")
-        current = {tool.name: tool for tool in effective.tools if isinstance(tool, FunctionTool)}
         for name, policies in self.tool_policies.items():
             if name in current:
                 present = _policy_fields(current[name], effective.guardian)
@@ -317,6 +326,7 @@ def settings_for(
         dict[str, Any], _settings.dump_python(settings, mode="json", by_alias=True, exclude=exclude)
     )
     result["agent"].pop("provider", None)
+    result["agent"].pop("retired_tools", None)
     return result
 
 
