@@ -10,7 +10,12 @@ from typing import TYPE_CHECKING, Any
 
 from openai_agents.codex.approvals import ApprovalRequest
 from openai_agents.codex.errors import RunError
-from openai_agents.codex.provider import CallbackProvider, ResponsesProvider, _provider
+from openai_agents.codex.provider import (
+    CallbackProvider,
+    ChatGPTProvider,
+    ResponsesProvider,
+    _provider,
+)
 from openai_agents.codex.result import ConversationState
 from openai_agents.codex.tool import FunctionTool
 
@@ -85,7 +90,7 @@ async def resume(
     storage: SessionStorage,
     turn_id: str,
     call_id: str,
-    provider: ResponsesProvider | CallbackProvider | None,
+    provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None,
     codex_home: str | PathLike[str] | None,
 ) -> bool:
     from openai_agents.codex._recovery import version_for

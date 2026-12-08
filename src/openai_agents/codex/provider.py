@@ -8,6 +8,30 @@ from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True, kw_only=True)
+class ChatGPTProvider:
+    """Explicitly use the local Codex ChatGPT login and its plan entitlements.
+
+    Sign in with the installed Codex CLI (``codex login``) first. Codex owns
+    credential storage and refresh; the SDK never exposes those credentials.
+    Only local runs using the built-in OpenAI endpoint are supported. Model
+    input filters, model request/response hooks, remote history, and mixed
+    providers are unavailable. Supply this opt-in again when resuming.
+    API-key defaults remain unchanged. Account and workspace eligibility,
+    model access, and usage limits are enforced by the Codex service.
+
+    Example::
+
+        agent = Agent(model="your-codex-model", provider=ChatGPTProvider())
+        result = await agent.run("Summarize this repository")
+
+    This uses Codex authentication. Third-party applications that register
+    their own clients must use the separate Sign in with ChatGPT flow:
+    https://developers.openai.com/siwc/token-sharing-open-source/sign-in
+    Do not distribute a shared login or expose this runner as a public service.
+    """
+
+
+@dataclass(frozen=True, kw_only=True)
 class ResponsesProvider:
     """A Responses-compatible endpoint and credential for one live session.
 
@@ -85,10 +109,11 @@ class CallbackProvider:
 
 
 def _provider(
-    value: ResponsesProvider | CallbackProvider | None,
-) -> ResponsesProvider | CallbackProvider | None:
-    if value is None or isinstance(value, (ResponsesProvider, CallbackProvider)):
+    value: ResponsesProvider | CallbackProvider | ChatGPTProvider | None,
+) -> ResponsesProvider | CallbackProvider | ChatGPTProvider | None:
+    if value is None or isinstance(value, (ResponsesProvider, CallbackProvider, ChatGPTProvider)):
         return value
     raise TypeError(
-        "provider must be a ResponsesProvider, ChatCompletionsProvider, or CallbackProvider"
+        "provider must be a ResponsesProvider, ChatCompletionsProvider, "
+        "CallbackProvider, or ChatGPTProvider"
     )

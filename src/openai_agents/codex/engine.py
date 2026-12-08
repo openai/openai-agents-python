@@ -42,7 +42,12 @@ from openai_agents.codex.events import (
 from openai_agents.codex.hooks import RunHooks, ToolInvocation, _hook_config
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import MessageItem, RunItem
-from openai_agents.codex.provider import CallbackProvider, ResponsesProvider, _provider
+from openai_agents.codex.provider import (
+    CallbackProvider,
+    ChatGPTProvider,
+    ResponsesProvider,
+    _provider,
+)
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.skills import _has_skill_settings, _skill_options
@@ -101,7 +106,7 @@ class _Callbacks:
     agent: Agent
     handoffs: dict[str, Agent]
     environment: Environment
-    default_provider: ResponsesProvider | CallbackProvider | None
+    default_provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None
     input_guardrail: UserInputGuardrail | None
     mcp_reviews: dict[str, _MCPHandler] = field(default_factory=dict)
     audio_input: bool = False
@@ -605,7 +610,7 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ResponsesProvider | CallbackProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None = None,
         codex_home: str | os.PathLike[str] | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
@@ -640,7 +645,7 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ResponsesProvider | CallbackProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None = None,
         codex_home: str | os.PathLike[str] | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Deprecated. Use `agent.stream(prompt)` and see `Agent.stream` for keyword migrations.
@@ -700,7 +705,7 @@ class Engine:
         save_settings: bool = False,
         input_guardrail: UserInputGuardrail | None = None,
         output_guarded: bool = False,
-        provider: ResponsesProvider | CallbackProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None = None,
         codex_home: str | os.PathLike[str] | None = None,
         handoff: bool = False,
     ) -> tuple[_Callbacks, ConversationState | None]:
@@ -715,7 +720,13 @@ class Engine:
         self._function_limit = agent._function_limit(default=1)
         default_provider = provider
         provider = _provider(agent.provider) if agent.provider is not None else provider
+        chatgpt = isinstance(provider, ChatGPTProvider)
+        _check_chatgpt_provider(
+            agent, environment, self._filter is not None, provider, default_provider
+        )
         params, functions = _prepare_session(agent, environment, state)
+        if chatgpt:
+            params["chatgpt_login"] = True
         audio_input = isinstance(provider, ChatCompletionsProvider)
         if audio_input:
             params["audio_input"] = True
@@ -724,6 +735,7 @@ class Engine:
         if self._filter is None and (isinstance(provider, CallbackProvider) or has_agent_providers):
             from openai_agents.codex._filtered_requests import _FilteredRequests
 
+            assert not isinstance(provider, ChatGPTProvider)
             self._filter = await _FilteredRequests.open(None, provider)
         if codex_home is not None:
             codex_home = await asyncio.to_thread(_resolve_codex_home, codex_home)
@@ -739,6 +751,7 @@ class Engine:
                     bound = tool.handler.bind(provider, codex_home)
                     functions[name] = replace(tool, handler=bound._handler_for_call(None))
         if self._filter is not None:
+            assert not isinstance(provider, ChatGPTProvider)
             params["provider"] = self._filter.connection_for(provider)
         self._settings = None
         if state is not None:
@@ -1336,7 +1349,41 @@ def _has_agent_provider(agent: Agent) -> bool:
         if id(current) in seen:
             continue
         seen.add(id(current))
-        if current.provider is not None:
+        if isinstance(current.provider, (ResponsesProvider, CallbackProvider)):
             return True
         pending.extend(current.handoffs)
     return False
+
+
+def _check_chatgpt_provider(
+    agent: Agent,
+    environment: Environment,
+    filtered: bool,
+    provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None,
+    default_provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None,
+) -> None:
+    # An unbound handoff target inherits the session default. Without an
+    # explicit default that would silently switch to API-key billing.
+    providers = [provider]
+    pending = [agent]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        providers.append(current.provider if current.provider is not None else default_provider)
+        pending.extend(current.handoffs)
+    if not isinstance(default_provider, ChatGPTProvider) and not any(
+        isinstance(p, ChatGPTProvider) for p in providers
+    ):
+        return
+    if (default_provider is not None and not isinstance(default_provider, ChatGPTProvider)) or any(
+        not isinstance(p, ChatGPTProvider) for p in providers
+    ):
+        raise ValueError("ChatGPTProvider cannot be combined with other providers")
+    if filtered or (environment is not None and not isinstance(environment, LocalEnvironment)):
+        raise ValueError(
+            "ChatGPTProvider requires local execution without model input filters, "
+            "model request/response hooks, or remote history"
+        )
