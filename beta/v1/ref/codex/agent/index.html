@@ -1214,6 +1214,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.prompt_cache_key" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prompt_cache_key
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.prompt_cache_ttl" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prompt_cache_ttl
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.agent.Agent.as_tool" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2830,6 +2852,28 @@
     <span class="md-ellipsis">
       
         provider
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.prompt_cache_key" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prompt_cache_key
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.agent.Agent.prompt_cache_ttl" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prompt_cache_ttl
       
     </span>
   </a>
@@ -4505,6 +4549,72 @@ children inherit the active agent's provider. Model IDs do not select one.
 Providers and credentials are not saved. Bind them again when resuming.
 A provider-bound session with handoffs also requires an explicit session
 default through <code>provider=</code> on resume, even when this agent has an override.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.agent.Agent.prompt_cache_key" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">prompt_cache_key</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">prompt_cache_key</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Reuse an application-owned cache key across sessions and handoffs.</p>
+<p>None preserves the session-derived key. Scope shared keys to the customer
+or workspace whose cache accounting should be shared. This does not change
+session identity or guarantee a cache hit. Saved sessions retain this value.
+Set the same key on each agent participating in a handoff.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.agent.Agent.prompt_cache_ttl" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">prompt_cache_ttl</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">prompt_cache_ttl</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">&#39;30m&#39;</span><span class="p">,</span> <span class="s1">&#39;12h&#39;</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Minimum lifetime for new prompt cache entries on supported Responses models.</p>
+<p>None preserves the provider default. Longer lifetimes can have higher cache
+write prices. This is separate from older models' prompt_cache_retention.</p>
 
     </div>
 

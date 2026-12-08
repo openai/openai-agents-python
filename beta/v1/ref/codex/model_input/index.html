@@ -866,6 +866,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.model_input.ModelInput.prompt_cache_options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prompt_cache_options
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2014,6 +2025,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.model_input.ModelInput.prompt_cache_options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prompt_cache_options
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -2286,6 +2308,40 @@ exception in the filter stops the request.</p>
     <div class="doc doc-contents ">
 
         <p>The base prompt. Set it to None to omit it from this request.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.model_input.ModelInput.prompt_cache_options" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">prompt_cache_options</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">prompt_cache_options</span><span class="p">:</span> <span class="n"><span title="dict">dict</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Responses cache options for this request, including mode and ttl.</p>
+<p>For explicit caching, set {"mode": "explicit", "ttl": "30m"} and add
+prompt_cache_breakpoint={"mode": "explicit"} to supported input content
+blocks. None preserves the native request's options. Filters run only on
+main-agent requests and must be supplied again when restoring a session.</p>
 
     </div>
 
