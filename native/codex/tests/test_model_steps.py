@@ -783,3 +783,22 @@ def test_step_results_reuse_outputs_by_id_and_keep_every_unmatched_field(mock_mo
     _pack_records(packed, pending)
     assert tools[0] in packed["tail"] and tools[1] in packed["tail"] and usage in packed["tail"]
     assert json.dumps(_read_records(json.loads(json.dumps(packed)), pending)) == expected
+
+
+@pytest.mark.parametrize("attributed", [False, True])
+def test_read_tool_output_with_legacy_step_metadata(attributed):
+    # The old worker stored a boolean alongside the reference to its input.
+    packed = [["call_output", ["call", None, "item"], None], 7, 3, None, 3000]
+    reply = {"turn_id": "turn", "events": [], "tail": [[packed, attributed]]}
+    (row,) = _read_records(reply, [{"call_id": "call", "output": "receipt"}])["tail"]
+    assert row["payload"]["output"] == "receipt"
+    expected = {
+        "client_authored": False,
+        "history_sequence": 7,
+        "sampled_through_sequence": 3,
+        "fallback_token_limit_override": 3000,
+        "model_search_state": "unused",
+    }
+    if attributed:
+        expected["mcp_attribution"] = {"status": "none"}
+    assert row["metadata"] == expected

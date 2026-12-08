@@ -1,5 +1,7 @@
 """Portable settings saved alongside the Codex thread history."""
 
+import re
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from os import fspath
 from pathlib import Path
@@ -10,14 +12,18 @@ from pydantic import TypeAdapter
 from openai_agents.codex.agent import Agent
 from openai_agents.codex.environment import Environment, LocalEnvironment
 from openai_agents.codex.errors import RunError
+from openai_agents.codex.hooks import _blocking_hook_ids
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.skills import _has_skill_settings, _selector
 from openai_agents.codex.tool import FunctionTool
 
+# Versions 9 and 10 wrap checkpoints for interrupted tools.
+_SettingsVersion = Literal[1, 2, 3, 4, 5, 6, 7, 8, 11]
+
 
 @dataclass
 class SessionSettings:
-    version: Literal[1, 2, 3, 4, 5, 6, 7, 8]
+    version: _SettingsVersion
     agent: Agent
     needs_approval_handler: bool
     needs_hooks: bool
@@ -31,6 +37,7 @@ class SessionSettings:
     needs_input_guardrail: bool = False
     required_subagent_roles: list[str] = field(default_factory=list)
     needs_output_type: bool = False
+    required_blocking_hooks: list[str] = field(default_factory=list)
 
     def bind(self, agent: Agent | None) -> Agent:
         effective = agent if agent is not None else self.agent
@@ -61,6 +68,10 @@ class SessionSettings:
             missing.append("skills (pass the current selection or skills=[])")
         if self.needs_hooks and not effective.hooks:
             missing.append("hooks")
+        elif self.required_blocking_hooks and not Counter(self.required_blocking_hooks) <= Counter(
+            _blocking_hook_ids(effective.hooks)
+        ):
+            missing.append("the original blocking PreToolUse hooks")
         for name in self.handoffs:
             if not any(target.name == name for target in effective.handoffs):
                 missing.append(f"handoff to {name}")
@@ -98,11 +109,25 @@ class SessionSettings:
         ):
             raise RunError("Stored settings cannot grant subagent roles", code="invalid_state")
         version = value.get("version") if isinstance(value, dict) else None
-        if version == 8:
+        if version == 11:
+            hooks = value.get("required_blocking_hooks")
+            if (
+                value.get("needs_hooks") is not True
+                or not isinstance(hooks, list)
+                or not hooks
+                or any(
+                    not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key)
+                    for key in hooks
+                )
+            ):
+                raise RunError("Invalid blocking hook requirements", code="invalid_state")
+        elif isinstance(value, dict) and "required_blocking_hooks" in value:
+            raise RunError("Invalid blocking hook snapshot version", code="invalid_state")
+        if version in (8, 11):
             names = value.get("required_subagent_roles")
             if (
                 not isinstance(names, list)
-                or not names
+                or (version == 8 and not names)
                 or any(type(name) is not str or not name for name in names)
                 or type(value.get("needs_output_type")) is not bool
             ):
@@ -211,7 +236,7 @@ def settings_for(
         )
     # Earlier readers must reject snapshots that need newer bindings. Version
     # 4 carries the provider requirement separately so both policies survive.
-    version: Literal[1, 2, 3, 4, 5, 6, 7, 8] = 3 if provider_required else 2 if policies else 1
+    version: _SettingsVersion = 3 if provider_required else 2 if policies else 1
     if _has_skill_settings(agent):
         version = 4
     if output_guarded:
@@ -225,8 +250,12 @@ def settings_for(
         version = 7
     if agent.subagent_roles:
         version = 8
+    blocking_hooks = _blocking_hook_ids(agent.hooks)
+    if blocking_hooks:
+        version = 11
     settings = SessionSettings(
         version=version,
+        required_blocking_hooks=blocking_hooks,
         needs_output_guardrail=output_guarded,
         needs_input_guardrail=input_guarded,
         required_subagent_roles=sorted(agent.subagent_roles),
@@ -250,6 +279,8 @@ def settings_for(
         needs_provider=provider_required,
     )
     exclude = {"needs_skills", "needs_provider"} if settings.version < 4 else set()
+    if not blocking_hooks:
+        exclude.add("required_blocking_hooks")
     if settings.version < 8:
         exclude.update({"required_subagent_roles", "needs_output_type"})
     if settings.version < 6:

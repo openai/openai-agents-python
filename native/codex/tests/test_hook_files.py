@@ -248,3 +248,28 @@ def test_duplicate_fields_are_rejected_and_metadata_is_supported(tmp_path):
         Hook.from_file(path, trusted_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     path.write_text('{"description": "Reviewed hooks", "hooks": {}}')
     assert Hook.from_file(path, trusted_sha256=hashlib.sha256(path.read_bytes()).hexdigest()) == []
+
+
+def test_trusted_command_failure_policy(tmp_path):
+    from openai_agents.codex.hooks import _hook_config
+
+    path = tmp_path / "hooks.json"
+    handler = {"type": "command", "command": "check", "timeout": 2}
+
+    def load():
+        path.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [handler]}]}}))
+        return Hook.from_file(path, trusted_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    default = _hook_config(load())
+    assert "onFailure" not in default["PreToolUse"][0]["hooks"][0]
+    handler["onFailure"] = "continue"
+    assert _hook_config(load()) == default
+    handler["onFailure"] = "block"
+    hooks = load()
+    assert hooks[0].on_failure == "block"
+    assert _hook_config(hooks)["PreToolUse"][0]["hooks"] == [handler]
+    handler["onFailure"] = "ignore"
+    with pytest.raises(ValueError, match="on_failure"):
+        load()
+    with pytest.raises(RunError, match="hook file"):
+        _hook_config(hooks)

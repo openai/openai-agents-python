@@ -185,6 +185,18 @@ class Hook:
     command: str
     matcher: str | None = None
     timeout: int | None = None
+    on_failure: Literal["continue", "block"] = "continue"
+    """How to handle a command failure, including a timeout.
+
+    Set ``on_failure="block"`` on a synchronous ``PreToolUse`` hook to deny the
+    matching call if the check fails. By default the tool can still run.
+    An explicit denial blocks the call under either policy.
+
+    To resume, supply each blocking hook again with the same command, matcher
+    and timeout. You can reorder hooks and add new ones. A handoff activates
+    the receiving agent's hooks. The SDK checks declarations, not the contents
+    of scripts they run.
+    """
 
     def __post_init__(self) -> None:
         if self.event not in get_args(HookEvent):
@@ -193,6 +205,10 @@ class Hook:
             raise ValueError("Hook command is required")
         if self.timeout is not None and (type(self.timeout) is not int or self.timeout <= 0):
             raise ValueError("Hook timeout must be a positive integer")
+        if self.on_failure not in ("continue", "block"):
+            raise ValueError("on_failure must be 'continue' or 'block'")
+        if self.on_failure == "block" and self.event != "PreToolUse":
+            raise ValueError("Only PreToolUse hooks can block on failure")
 
     @staticmethod
     def from_file(path: str | os.PathLike[str], *, trusted_sha256: str | None) -> list[Hook]:
@@ -208,8 +224,9 @@ class Hook:
 
         The file uses Codex's ``{"hooks": {"PreToolUse": [{"matcher": "Bash",
         "hooks": [{"type": "command", "command": "exit 2"}]}]}}`` format.
-        Only event, matcher, command and timeout are supported. Other fields
-        raise ``ValueError`` after digest verification. Reads are limited to 1 MiB.
+        Use ``"onFailure": "block"`` on a ``PreToolUse`` command to deny a call
+        on failure. Unsupported fields raise ``ValueError`` after digest verification.
+        Reads are limited to 1 MiB.
 
         Commands run on the selected executor, as with ordinary ``Hook`` values.
         Paths in a command refer to that executor's filesystem. This method
@@ -254,7 +271,7 @@ class Hook:
                 for handler in group["hooks"]:
                     if (
                         not isinstance(handler, dict)
-                        or set(handler) - {"type", "command", "timeout"}
+                        or set(handler) - {"type", "command", "timeout", "onFailure"}
                         or handler.get("type") != "command"
                         or not isinstance(handler.get("command"), str)
                     ):
@@ -265,6 +282,7 @@ class Hook:
                             matcher=group.get("matcher"),
                             command=handler["command"],
                             timeout=handler.get("timeout"),
+                            on_failure=handler.get("onFailure", "continue"),
                             source=source,
                             trusted_sha256=trusted_sha256,
                         )
@@ -312,6 +330,17 @@ def _verified_hook_file(path: Path, trusted_sha256: str) -> bytes:
     return contents
 
 
+def _blocking_hook_ids(hooks: list[Hook]) -> list[str]:
+    # A saved session can require a declaration, but must never supply executable commands.
+    return [
+        hashlib.sha256(
+            json.dumps([hook.event, hook.matcher, hook.command, hook.timeout]).encode()
+        ).hexdigest()
+        for hook in hooks
+        if hook.on_failure == "block"
+    ]
+
+
 def _hook_config(hooks: list[Hook]) -> dict[str, list[dict[str, Any]]]:
     config: dict[str, list[dict[str, Any]]] = {}
     verified: set[tuple[Path, str]] = set()
@@ -321,10 +350,8 @@ def _hook_config(hooks: list[Hook]) -> dict[str, list[dict[str, Any]]]:
             if key not in verified:
                 _verified_hook_file(hook.source, hook.trusted_sha256)
                 verified.add(key)
-        config.setdefault(hook.event, []).append(
-            {
-                "matcher": hook.matcher,
-                "hooks": [{"type": "command", "command": hook.command, "timeout": hook.timeout}],
-            }
-        )
+        command = {"type": "command", "command": hook.command, "timeout": hook.timeout}
+        if hook.on_failure == "block":
+            command["onFailure"] = "block"
+        config.setdefault(hook.event, []).append({"matcher": hook.matcher, "hooks": [command]})
     return config

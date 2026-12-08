@@ -338,9 +338,11 @@ def _read_record(row: Any, reply: _Payload, outputs: dict[str, str]) -> _Payload
     item, meta = restored["payload"], restored["metadata"]
     if item["type"] == "function_call_output":
         item["output"] = outputs[item["call_id"]]
-    meta["model_search_state"] = "unused"
-    if attributed:
-        meta["mcp_attribution"] = {"status": "none"}
+    # Older workers used a boolean for two metadata fields that Codex 0.173 removed.
+    if attributed is not None:
+        meta["model_search_state"] = "unused"
+        if attributed:
+            meta["mcp_attribution"] = {"status": "none"}
     return {
         "metadata": dict(sorted(meta.items())),
         "payload": dict(sorted(item.items())),
@@ -375,7 +377,7 @@ def _pack_records(reply: _Payload, pending: list[_Payload]) -> None:
                 if item["call_id"] not in outputs or outputs[item["call_id"]] != item["output"]:
                     continue
                 packed[0][1][1] = None
-            candidate = [packed, "mcp_attribution" in row.get("metadata", {})]
+            candidate = [packed, None]
         else:
             continue
         # Require the complete row, including scalar types, optional metadata
