@@ -227,8 +227,11 @@ class Hook:
         runs the server without a shell. It uses the app's working directory
         from the time you declare the hook. Keep the server and its dependencies
         outside the agent's control. Never register this tool in `Agent.tools`.
-        The private connection isolates MCP calls. It cannot protect a server
-        from arbitrary code running with the same host privileges.
+        Sandboxed commands get read-only access to the SDK and its Python
+        environment. The SDK rejects a launcher that those commands could
+        replace. Keep app tools and other processes from changing that
+        environment or the policy server. They can have the same privileges
+        as your app.
 
         The MCP tool receives `tool_name`, `tool_input` and `tool_use_id`.
         Request metadata includes the calling thread ID in `threadId`. Return
@@ -443,7 +446,7 @@ def _mcp_hook_servers(hooks: list[Hook]) -> dict[str, Any] | None:
         return None
     return {
         "python": sys.executable,
-        "adapter": str(Path(__file__).with_name("_mcp_hook.py")),
+        "runtime_roots": [sys.prefix, sys.base_prefix, str(Path(__file__).parent.parent)],
         "policies": policies,
     }
 

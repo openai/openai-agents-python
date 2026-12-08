@@ -1,4 +1,4 @@
-"""Private stdio adapter launched by the native harness, outside the agent's catalog."""
+"""Private stdio adapter embedded in the native SDK at build time."""
 
 from __future__ import annotations
 
@@ -26,34 +26,55 @@ class _Check:
     def remaining(self) -> float:
         return self.deadline - asyncio.get_running_loop().time()
 
+    async def decide(self, client: ClientSession, tool: str) -> None:
+        if self.reply.done():
+            return
+        result = await asyncio.wait_for(
+            client.call_tool(tool, self.arguments, meta={"threadId": self.thread_id}),
+            self.remaining(),
+        )
+        if not self.reply.done():
+            self.reply.set_result(_allowed(result))
+
 
 async def _serve_policy(
     queue: asyncio.Queue[_Check], server: StdioServerParameters, tool: str, errors: TextIO
 ) -> None:
-    # Only this task enters and exits the MCP transport's cancel scopes. Drop a
-    # broken connection without retrying a decision that may already have run.
-    while True:
-        check = await queue.get()
-        if check.reply.done():
-            continue
+    # One transport handles decisions. An expired transport can finish closing
+    # in its own task without using up the next request's deadline.
+    slots = asyncio.Semaphore(2)
+
+    async def serve(check: _Check, retired: asyncio.Event) -> None:
         try:
-            async with (
-                stdio_client(server, errlog=errors) as streams,
-                ClientSession(*streams) as client,
-            ):
-                await asyncio.wait_for(client.initialize(), check.remaining())
-                while True:
-                    if not check.reply.done():
-                        meta = {"threadId": check.thread_id}
-                        result = await asyncio.wait_for(
-                            client.call_tool(tool, check.arguments, meta=meta), check.remaining()
-                        )
-                        if not check.reply.done():
-                            check.reply.set_result(_allowed(result))
-                    check = await queue.get()
+            async with slots:
+                if check.reply.done():
+                    return
+                async with (
+                    stdio_client(server, errlog=errors) as streams,
+                    ClientSession(*streams) as client,
+                ):
+                    try:
+                        await asyncio.wait_for(client.initialize(), check.remaining())
+                        while True:
+                            await check.decide(client, tool)
+                            check = await queue.get()
+                    finally:
+                        # Stop consuming requests before MCP starts its shutdown grace period.
+                        retired.set()
         except Exception:
             if not check.reply.done():
                 check.reply.set_result(False)
+        finally:
+            # Also release the queue if opening the connection failed.
+            retired.set()
+
+    async with anyio.create_task_group() as tasks:
+        while True:
+            check = await queue.get()
+            if not check.reply.done():
+                retired = asyncio.Event()
+                tasks.start_soon(serve, check, retired)
+                await retired.wait()
 
 
 def _allowed(result: CallToolResult) -> bool:

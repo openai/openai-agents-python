@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import openai_agents.codex.hooks as hook_module
 from openai_agents.codex import Agent, Hook, RunError, SQLiteSessionStorage, function_tool
 
 
@@ -143,7 +144,9 @@ def test_mcp_policy_reconnect(mock_model, workspace, mcp_policy, stream):
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
-def test_mcp_policy_required_again_on_resume(mock_model, mcp_policy, stream, workspace, tmp_path):
+def test_mcp_policy_required_again_on_resume(
+    mock_model, mcp_policy, stream, workspace, tmp_path, monkeypatch
+):
     writes = []
 
     @function_tool
@@ -194,6 +197,11 @@ def test_mcp_policy_required_again_on_resume(mock_model, mcp_policy, stream, wor
             assert exc.value.code == "session_bindings_required"
             assert str(mcp_policy.path) not in str(exc.value)
         assert mcp_policy.events() == before and len(mock_model.requests) == 2
+        # Simulate an editable install whose on-disk adapter changed between launches.
+        package = workspace / "openai_agents" / "codex"
+        package.mkdir(parents=True)
+        monkeypatch.setattr(hook_module, "__file__", str(package / "hooks.py"))
+        (package / "_mcp_hook.py").write_text("raise SystemExit(1)")
         guess(mock_model, "resumed")
         mock_model.call("append_entry", {"value": "deny"}, call_id="resumed_write")
         mock_model.reply("Denied.")
@@ -232,7 +240,7 @@ def test_mcp_policy_timeout_and_app_veto(mock_model, workspace, mcp_policy, stre
     agent = Agent(
         model="test",
         tools=[append_entry],
-        hooks=[mcp_policy.hook(matcher="^(Bash|append_entry)$", timeout=4)],
+        hooks=[mcp_policy.hook(matcher="^(Bash|append_entry)$", timeout=1)],
         approval_handler=reject,
     )
     mock_model.call("exec_command", {"cmd": "touch blocked"}, call_id="shell")
@@ -246,6 +254,9 @@ def test_mcp_policy_timeout_and_app_veto(mock_model, workspace, mcp_policy, stre
     assert reviews == ["allow"]
     calls = mcp_policy.calls()
     assert [c["tool_use_id"] for c in calls] == ["shell", "slow", "veto"]
+    # The next check must reach a new server even while the timed-out one shuts down.
+    shell, slow, veto = [row["pid"] for row in mcp_policy.events() if "call" in row]
+    assert shell == slow != veto
     assert calls[0]["tool_name"] == "Bash"
     assert calls[0]["tool_input"]["command"] == "touch blocked"
     assert "MCP policy denied" in str(mock_model.requests[-1]["input"])
@@ -343,4 +354,18 @@ def test_mcp_hook_requires_local_environment(mock_model, mcp_policy):
     with pytest.raises(RunError, match="LocalEnvironment") as exc:
         asyncio.run(agent.run("Check.", environment=None))
     assert exc.value.code == "invalid_input"
+    assert not mock_model.requests and not mcp_policy.events()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires unprivileged symlinks")
+@pytest.mark.parametrize("attribute", ["prefix", "executable"])
+def test_mcp_hook_rejects_replaceable_runtime_link(
+    mock_model, workspace, mcp_policy, monkeypatch, attribute
+):
+    agent = Agent(model="test", hooks=[mcp_policy.hook()])
+    link = workspace / attribute
+    link.symlink_to(getattr(sys, attribute), target_is_directory=attribute == "prefix")
+    monkeypatch.setattr(sys, attribute, str(link))
+    with pytest.raises(RunError, match="replaceable symlink"):
+        asyncio.run(agent.run("Check.", workspace=workspace))
     assert not mock_model.requests and not mcp_policy.events()
