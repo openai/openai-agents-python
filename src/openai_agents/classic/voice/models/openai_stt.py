@@ -457,41 +457,17 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
             raise
 
     def _check_errors(self) -> None:
-        if (
-            self._connection_task
-            and self._connection_task.done()
-            and not self._connection_task.cancelled()
+        # Keep the existing precedence when several tasks have failed.
+        for task in (
+            self._connection_task,
+            self._process_events_task,
+            self._stream_audio_task,
+            self._listener_task,
         ):
-            exc = self._connection_task.exception()
-            if isinstance(exc, Exception):
-                self._stored_exception = exc
-
-        if (
-            self._process_events_task
-            and self._process_events_task.done()
-            and not self._process_events_task.cancelled()
-        ):
-            exc = self._process_events_task.exception()
-            if isinstance(exc, Exception):
-                self._stored_exception = exc
-
-        if (
-            self._stream_audio_task
-            and self._stream_audio_task.done()
-            and not self._stream_audio_task.cancelled()
-        ):
-            exc = self._stream_audio_task.exception()
-            if isinstance(exc, Exception):
-                self._stored_exception = exc
-
-        if (
-            self._listener_task
-            and self._listener_task.done()
-            and not self._listener_task.cancelled()
-        ):
-            exc = self._listener_task.exception()
-            if isinstance(exc, Exception):
-                self._stored_exception = exc
+            if task is not None and task.done() and not task.cancelled():
+                exc = task.exception()
+                if isinstance(exc, Exception):
+                    self._stored_exception = exc
 
     async def _cleanup_tasks(self) -> None:
         owned_tasks = [

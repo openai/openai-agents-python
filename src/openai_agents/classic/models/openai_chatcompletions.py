@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-import inspect
 import json
 import time
 from collections.abc import AsyncIterator
@@ -25,7 +23,7 @@ from ..agent_output import AgentOutputSchemaBase
 from ..exceptions import ModelBehaviorError, UserError
 from ..handoffs import Handoff
 from ..items import ModelResponse, TResponseInputItem, TResponseStreamEvent
-from ..logger import log_model_action_debug, logger
+from ..logger import log_model_action_debug as log_model_action_debug, logger
 from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest
 from ..tool import Tool
 from ..tracing import generation_span
@@ -39,6 +37,7 @@ from ..util._error_tracing import model_span_errors
 from ..util._json import _to_dump_compatible
 from ._openai_retry import get_openai_retry_advice
 from ._retry_runtime import should_disable_provider_managed_retries
+from ._stream_cleanup import _StreamCleanup
 from ._trace import model_config_for_trace, populate_generation_span, record_generation_tools
 from .chatcmpl_converter import Converter
 from .chatcmpl_helpers import HEADERS, HEADERS_OVERRIDE, ChatCmplHelpers
@@ -164,55 +163,6 @@ class OpenAIChatCompletionsModel(Model):
 
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
         return get_openai_retry_advice(request)
-
-    async def _maybe_aclose_async_iterator(self, iterator: Any) -> None:
-        aclose = getattr(iterator, "aclose", None)
-        if callable(aclose):
-            await aclose()
-            return
-
-        close = getattr(iterator, "close", None)
-        if callable(close):
-            close_result = close()
-            if inspect.isawaitable(close_result):
-                await close_result
-
-    def _schedule_async_iterator_close(self, iterator: Any) -> None:
-        self._detach_stream_close(
-            asyncio.ensure_future(self._maybe_aclose_async_iterator(iterator))
-        )
-
-    async def _close_stream_allowing_background_completion(self, iterator: Any) -> None:
-        """Close the provider stream, letting an in-flight close finish in the background.
-
-        Cancellation can arrive while `aclose()` is already awaiting the provider. Shielding the
-        close and detaching that exact task keeps it running instead of abandoning it half-done,
-        and avoids starting a second close: re-closing a provider stream is not guaranteed to be
-        safe or idempotent.
-        """
-        close_task = asyncio.ensure_future(self._maybe_aclose_async_iterator(iterator))
-        try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError:
-            self._detach_stream_close(close_task)
-            raise
-
-    def _detach_stream_close(self, close_task: asyncio.Future[None]) -> None:
-        if close_task.done():
-            self._consume_background_cleanup_task_result(close_task)
-            return
-        close_task.add_done_callback(self._consume_background_cleanup_task_result)
-
-    @staticmethod
-    def _consume_background_cleanup_task_result(task: asyncio.Future[Any]) -> None:
-        try:
-            task.result()
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            log_model_action_debug(
-                logger, "Background stream cleanup failed after cancellation", exc
-            )
 
     def _validate_official_openai_input_content_types(
         self, request_input: str | list[TResponseInputItem]
@@ -530,61 +480,33 @@ class OpenAIChatCompletionsModel(Model):
             raw_usage_options: dict[str, Any] = (
                 {"preserve_raw_usage": True} if model_settings.preserve_raw_usage is True else {}
             )
-            close_stream_in_background = False
-            yielded_terminal_event = False
-            try:
-                async for chunk in ChatCmplStreamHandler.handle_stream(
-                    response,
-                    cast(AsyncStream[ChatCompletionChunk], stream_for_handler),
-                    model=self.model,
-                    strict_feature_validation=self._strict_feature_validation,
-                    raise_on_length_truncation=True,
-                    recognize_extended_content_filter=self._recognize_extended_content_filter,
-                    require_finish_reason=ChatCmplHelpers.is_openai(self._client),
-                    **raw_usage_options,
-                ):
-                    if chunk.type == "response.completed":
-                        final_response = chunk.response
-                        yielded_terminal_event = True
-                        # Populate the span before yielding, because a caller that stops
-                        # consuming at the terminal event closes this generator and never
-                        # resumes it, which would leave the span without usage.
-                        self._populate_stream_generation_span(
-                            span_generation, final_response, tracing
-                        )
+            async with _StreamCleanup(stream) as cleanup:
+                try:
+                    async for chunk in ChatCmplStreamHandler.handle_stream(
+                        response,
+                        cast(AsyncStream[ChatCompletionChunk], stream_for_handler),
+                        model=self.model,
+                        strict_feature_validation=self._strict_feature_validation,
+                        raise_on_length_truncation=True,
+                        recognize_extended_content_filter=self._recognize_extended_content_filter,
+                        require_finish_reason=ChatCmplHelpers.is_openai(self._client),
+                        **raw_usage_options,
+                    ):
+                        if chunk.type == "response.completed":
+                            final_response = chunk.response
+                            cleanup.terminal_event_seen = True
+                            # Populate the span before yielding, because a caller that stops
+                            # consuming at the terminal event closes this generator and never
+                            # resumes it, which would leave the span without usage.
+                            populate_generation_span(span_generation, final_response, tracing)
 
-                    yield chunk
-            except ModelBehaviorError:
-                # The handler preserves the request and any reported token usage on the
-                # base response before raising (e.g. a token-budget-exhausted empty
-                # completion). Attach it to the span before the error surfaces.
-                self._populate_stream_generation_span(span_generation, response, tracing)
-                raise
-            except asyncio.CancelledError:
-                close_stream_in_background = True
-                self._schedule_async_iterator_close(stream)
-                raise
-            finally:
-                if not close_stream_in_background:
-                    try:
-                        await self._close_stream_allowing_background_completion(stream)
-                    except Exception as exc:
-                        if yielded_terminal_event:
-                            log_model_action_debug(
-                                logger,
-                                "Ignoring stream cleanup error after terminal event",
-                                exc,
-                            )
-                        else:
-                            raise
-
-    @staticmethod
-    def _populate_stream_generation_span(
-        span_generation: Span[GenerationSpanData],
-        final_response: Response,
-        tracing: ModelTracing,
-    ) -> None:
-        populate_generation_span(span_generation, final_response, tracing)
+                        yield chunk
+                except ModelBehaviorError:
+                    # The handler preserves the request and any reported token usage on the
+                    # base response before raising (e.g. a token-budget-exhausted empty
+                    # completion). Attach it to the span before the error surfaces.
+                    populate_generation_span(span_generation, response, tracing)
+                    raise
 
     def _handle_unsupported_server_managed_conversation_state(
         self,

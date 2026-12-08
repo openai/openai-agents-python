@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import importlib
-import inspect
 import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping
@@ -28,7 +26,7 @@ from ...agent_output import AgentOutputSchemaBase
 from ...exceptions import ModelBehaviorError, UserError
 from ...handoffs import Handoff
 from ...items import ItemHelpers, ModelResponse, TResponseInputItem, TResponseStreamEvent
-from ...logger import log_model_action_debug, logger
+from ...logger import log_model_action_debug as log_model_action_debug, logger
 from ...model_settings import ModelSettings
 from ...models._openai_retry import get_openai_retry_advice
 from ...models._response_terminal import (
@@ -36,6 +34,7 @@ from ...models._response_terminal import (
     response_terminal_failure_error,
 )
 from ...models._retry_runtime import should_disable_provider_managed_retries
+from ...models._stream_cleanup import _close_if_supported, _StreamCleanup
 from ...models._trace import (
     model_config_for_trace,
     populate_generation_span,
@@ -306,7 +305,7 @@ class AnyLLMModel(Model):
             if client is None or id(client) in seen_clients:
                 continue
             seen_clients.add(id(client))
-            await self._maybe_aclose(client)
+            await _close_if_supported(client)
 
     async def get_response(
         self,
@@ -518,9 +517,7 @@ class AnyLLMModel(Model):
 
             final_response: Response | None = None
             terminal_failure_error: ModelBehaviorError | None = None
-            yielded_terminal_event = False
-            close_stream_in_background = False
-            try:
+            async with _StreamCleanup(stream) as cleanup:
                 async for chunk in stream:
                     chunk_type = getattr(chunk, "type", None)
                     if isinstance(chunk, ResponseCompletedEvent):
@@ -550,7 +547,7 @@ class AnyLLMModel(Model):
                         "error",
                         "response.error",
                     }:
-                        yielded_terminal_event = True
+                        cleanup.terminal_event_seen = True
                         # Populate the span before yielding the terminal event so a consumer
                         # that stops there still leaves a fully recorded span.
                         if final_response is not None:
@@ -576,23 +573,6 @@ class AnyLLMModel(Model):
                                 trace_include_sensitive_data=tracing.include_data(),
                             )
                     yield chunk
-            except asyncio.CancelledError:
-                close_stream_in_background = True
-                self._schedule_async_iterator_close(stream)
-                raise
-            finally:
-                if not close_stream_in_background:
-                    try:
-                        await self._close_stream_allowing_background_completion(stream)
-                    except Exception as exc:
-                        if yielded_terminal_event:
-                            log_model_action_debug(
-                                logger,
-                                "Ignoring stream cleanup error after terminal event",
-                                exc,
-                            )
-                        else:
-                            raise
 
             if terminal_failure_error is not None:
                 raise terminal_failure_error
@@ -777,12 +757,10 @@ class AnyLLMModel(Model):
             )
 
             final_response: Response | None = None
-            yielded_terminal_event = False
-            close_stream_in_background = False
             raw_usage_options: dict[str, Any] = (
                 {"preserve_raw_usage": True} if model_settings.preserve_raw_usage is True else {}
             )
-            try:
+            async with _StreamCleanup(stream) as cleanup:
                 async for chunk in ChatCmplStreamHandler.handle_stream(
                     response,
                     cast(
@@ -799,37 +777,10 @@ class AnyLLMModel(Model):
                     # that stops at the completed event still leaves a fully recorded span.
                     if chunk.type == "response.completed":
                         final_response = chunk.response
-                        yielded_terminal_event = True
-                        self._populate_chat_generation_span(
-                            span_generation, final_response, tracing
-                        )
+                        cleanup.terminal_event_seen = True
+                        populate_generation_span(span_generation, final_response, tracing)
 
                     yield chunk
-            except asyncio.CancelledError:
-                close_stream_in_background = True
-                self._schedule_async_iterator_close(stream)
-                raise
-            finally:
-                if not close_stream_in_background:
-                    try:
-                        await self._close_stream_allowing_background_completion(stream)
-                    except Exception as exc:
-                        if yielded_terminal_event:
-                            log_model_action_debug(
-                                logger,
-                                "Ignoring stream cleanup error after terminal event",
-                                exc,
-                            )
-                        else:
-                            raise
-
-    @staticmethod
-    def _populate_chat_generation_span(
-        span_generation: Span[GenerationSpanData],
-        final_response: Response,
-        tracing: ModelTracing,
-    ) -> None:
-        populate_generation_span(span_generation, final_response, tracing)
 
     @overload
     async def _fetch_chat_response(
@@ -1311,54 +1262,6 @@ class AnyLLMModel(Model):
         choices[0]["delta"] = delta_payload
         payload["choices"] = choices
         return ChatCompletionChunk.model_validate(payload)
-
-    @staticmethod
-    async def _maybe_aclose(value: Any) -> None:
-        aclose = getattr(value, "aclose", None)
-        if callable(aclose):
-            await aclose()
-            return
-
-        close = getattr(value, "close", None)
-        if callable(close):
-            result = close()
-            if inspect.isawaitable(result):
-                await result
-
-    def _schedule_async_iterator_close(self, iterator: Any) -> None:
-        self._detach_stream_close(asyncio.ensure_future(self._maybe_aclose(iterator)))
-
-    async def _close_stream_allowing_background_completion(self, iterator: Any) -> None:
-        """Close the provider iterator, letting an in-flight close finish in the background.
-
-        Cancellation can arrive while `aclose()` is already awaiting the provider. Shielding the
-        close and detaching that exact task keeps it running instead of abandoning it half-done,
-        and avoids starting a second close: re-closing a provider iterator is not guaranteed to
-        be safe or idempotent.
-        """
-        close_task = asyncio.ensure_future(self._maybe_aclose(iterator))
-        try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError:
-            self._detach_stream_close(close_task)
-            raise
-
-    def _detach_stream_close(self, close_task: asyncio.Future[None]) -> None:
-        if close_task.done():
-            self._consume_background_cleanup_task_result(close_task)
-            return
-        close_task.add_done_callback(self._consume_background_cleanup_task_result)
-
-    @staticmethod
-    def _consume_background_cleanup_task_result(task: asyncio.Future[Any]) -> None:
-        try:
-            task.result()
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            log_model_action_debug(
-                logger, "Background stream cleanup failed after cancellation", exc
-            )
 
     def _build_chat_extra_kwargs(self, model_settings: ModelSettings) -> dict[str, Any]:
         extra_kwargs: dict[str, Any] = {}

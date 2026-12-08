@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import json
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -102,6 +101,7 @@ from ._retry_runtime import (
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
 )
+from ._stream_cleanup import _close_if_supported, _StreamCleanup
 from .default_models import _omit_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
@@ -372,34 +372,18 @@ class _ResponseStreamWithRequestId:
         # are the same object.
         resolved = self._stream
         if self._source is resolved:
-            await self._close_object(resolved)
+            await _close_if_supported(resolved)
             return
 
         try:
-            await self._close_object(resolved)
+            await _close_if_supported(resolved)
         except BaseException:
             # The source may own transport cleanup independently of its iterator. Preserve the
             # iterator's original error while still making a best effort to release the source.
             with contextlib.suppress(BaseException):
-                await self._close_object(self._source)
+                await _close_if_supported(self._source)
             raise
-        await self._close_object(self._source)
-
-    @staticmethod
-    async def _close_object(target: object | None) -> None:
-        if target is None:
-            return
-
-        aclose = getattr(target, "aclose", None)
-        if callable(aclose):
-            await aclose()
-            return
-
-        close = getattr(target, "close", None)
-        if callable(close):
-            close_result = close()
-            if inspect.isawaitable(close_result):
-                await close_result
+        await _close_if_supported(self._source)
 
 
 class ResponsesWebSocketError(RuntimeError):
@@ -559,55 +543,6 @@ class OpenAIResponsesModel(Model):
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
         return get_openai_retry_advice(request)
 
-    async def _maybe_aclose_async_iterator(self, iterator: Any) -> None:
-        aclose = getattr(iterator, "aclose", None)
-        if callable(aclose):
-            await aclose()
-            return
-
-        close = getattr(iterator, "close", None)
-        if callable(close):
-            close_result = close()
-            if inspect.isawaitable(close_result):
-                await close_result
-
-    def _schedule_async_iterator_close(self, iterator: Any) -> None:
-        self._detach_stream_close(
-            asyncio.ensure_future(self._maybe_aclose_async_iterator(iterator))
-        )
-
-    async def _close_stream_allowing_background_completion(self, iterator: Any) -> None:
-        """Close the provider stream, letting an in-flight close finish in the background.
-
-        Cancellation can arrive while `aclose()` is already awaiting the provider. Shielding the
-        close and detaching that exact task keeps it running instead of abandoning it half-done,
-        and avoids starting a second close: re-closing a provider stream is not guaranteed to be
-        safe or idempotent.
-        """
-        close_task = asyncio.ensure_future(self._maybe_aclose_async_iterator(iterator))
-        try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError:
-            self._detach_stream_close(close_task)
-            raise
-
-    def _detach_stream_close(self, close_task: asyncio.Future[None]) -> None:
-        if close_task.done():
-            self._consume_background_cleanup_task_result(close_task)
-            return
-        close_task.add_done_callback(self._consume_background_cleanup_task_result)
-
-    @staticmethod
-    def _consume_background_cleanup_task_result(task: asyncio.Future[Any]) -> None:
-        try:
-            task.result()
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            log_model_action_debug(
-                logger, "Background stream cleanup failed after cancellation", exc
-            )
-
     async def get_response(
         self,
         system_instructions: str | None,
@@ -741,9 +676,7 @@ class OpenAIResponsesModel(Model):
 
                 final_response: Response | None = None
                 terminal_failure_error: ModelBehaviorError | None = None
-                yielded_terminal_event = False
-                close_stream_in_background = False
-                try:
+                async with _StreamCleanup(stream) as cleanup:
                     async for chunk in stream:
                         chunk_type = getattr(chunk, "type", None)
                         if isinstance(chunk, ResponseCompletedEvent):
@@ -793,7 +726,7 @@ class OpenAIResponsesModel(Model):
                             "error",
                             "response.error",
                         }:
-                            yielded_terminal_event = True
+                            cleanup.terminal_event_seen = True
                             if terminal_failure_error is not None:
                                 # A consumer that stops at this event closes the
                                 # generator, which raises GeneratorExit at the yield
@@ -810,23 +743,6 @@ class OpenAIResponsesModel(Model):
                             # Close explicitly rather than advancing a failed stream: transport
                             # teardown during iteration must not replace the provider's error.
                             break
-                except asyncio.CancelledError:
-                    close_stream_in_background = True
-                    self._schedule_async_iterator_close(stream)
-                    raise
-                finally:
-                    if not close_stream_in_background:
-                        try:
-                            await self._close_stream_allowing_background_completion(stream)
-                        except Exception as exc:
-                            if yielded_terminal_event:
-                                log_model_action_debug(
-                                    logger,
-                                    "Ignoring stream cleanup error after terminal event",
-                                    exc,
-                                )
-                            else:
-                                raise
                 if terminal_failure_error is not None:
                     raise terminal_failure_error
 

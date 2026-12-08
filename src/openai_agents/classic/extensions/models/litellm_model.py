@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-import inspect
 import json
 import os
 import time
@@ -42,10 +40,11 @@ from ... import _debug
 from ...agent_output import AgentOutputSchemaBase
 from ...handoffs import Handoff
 from ...items import ModelResponse, TResponseInputItem, TResponseStreamEvent
-from ...logger import log_model_action_debug, logger
+from ...logger import log_model_action_debug as log_model_action_debug, logger
 from ...model_settings import ModelSettings
 from ...models._openai_retry import get_openai_retry_advice
 from ...models._retry_runtime import should_disable_provider_managed_retries
+from ...models._stream_cleanup import _StreamCleanup
 from ...models._trace import (
     model_config_for_trace,
     populate_generation_span,
@@ -451,48 +450,19 @@ class LitellmModel(Model):
             )
 
             final_response: Response | None = None
-            close_stream_in_background = False
-            yielded_terminal_event = False
-            try:
+            async with _StreamCleanup(stream) as cleanup:
                 async for chunk in ChatCmplStreamHandler.handle_stream(
                     response, stream, model=self.model
                 ):
                     if chunk.type == "response.completed":
                         final_response = chunk.response
-                        yielded_terminal_event = True
+                        cleanup.terminal_event_seen = True
                         # Populate the span before yielding, because a caller that stops
                         # consuming at the terminal event closes this generator and never
                         # resumes it, which would leave the span without usage.
-                        self._populate_stream_generation_span(
-                            span_generation, final_response, tracing
-                        )
+                        populate_generation_span(span_generation, final_response, tracing)
 
                     yield chunk
-            except asyncio.CancelledError:
-                close_stream_in_background = True
-                self._schedule_async_iterator_close(stream)
-                raise
-            finally:
-                if not close_stream_in_background:
-                    try:
-                        await self._close_stream_allowing_background_completion(stream)
-                    except Exception as exc:
-                        if yielded_terminal_event:
-                            log_model_action_debug(
-                                logger,
-                                "Ignoring stream cleanup error after terminal event",
-                                exc,
-                            )
-                        else:
-                            raise
-
-    @staticmethod
-    def _populate_stream_generation_span(
-        span_generation: Span[GenerationSpanData],
-        final_response: Response,
-        tracing: ModelTracing,
-    ) -> None:
-        populate_generation_span(span_generation, final_response, tracing)
 
     @overload
     async def _fetch_response(
@@ -888,54 +858,6 @@ class LitellmModel(Model):
 
     def _merge_headers(self, model_settings: ModelSettings):
         return {**HEADERS, **(model_settings.extra_headers or {}), **(HEADERS_OVERRIDE.get() or {})}
-
-    @staticmethod
-    async def _maybe_aclose(value: Any) -> None:
-        aclose = getattr(value, "aclose", None)
-        if callable(aclose):
-            await aclose()
-            return
-
-        close = getattr(value, "close", None)
-        if callable(close):
-            result = close()
-            if inspect.isawaitable(result):
-                await result
-
-    def _schedule_async_iterator_close(self, iterator: Any) -> None:
-        self._detach_stream_close(asyncio.ensure_future(self._maybe_aclose(iterator)))
-
-    async def _close_stream_allowing_background_completion(self, iterator: Any) -> None:
-        """Close the provider stream, letting an in-flight close finish in the background.
-
-        Cancellation can arrive while `aclose()` is already awaiting the provider. Shielding the
-        close and detaching that exact task keeps it running instead of abandoning it half-done,
-        and avoids starting a second close: re-closing a provider stream is not guaranteed to be
-        safe or idempotent.
-        """
-        close_task = asyncio.ensure_future(self._maybe_aclose(iterator))
-        try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError:
-            self._detach_stream_close(close_task)
-            raise
-
-    def _detach_stream_close(self, close_task: asyncio.Future[None]) -> None:
-        if close_task.done():
-            self._consume_background_cleanup_task_result(close_task)
-            return
-        close_task.add_done_callback(self._consume_background_cleanup_task_result)
-
-    @staticmethod
-    def _consume_background_cleanup_task_result(task: asyncio.Future[Any]) -> None:
-        try:
-            task.result()
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            log_model_action_debug(
-                logger, "Background stream cleanup failed after cancellation", exc
-            )
 
 
 class LitellmConverter:

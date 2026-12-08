@@ -23,6 +23,7 @@ from ..models._retry_runtime import (
     provider_managed_retries_disabled,
     websocket_pre_event_retries_disabled,
 )
+from ..models._stream_cleanup import _close_if_supported
 from ..retry import (
     ModelRetryAdvice,
     ModelRetryAdviceRequest,
@@ -373,25 +374,12 @@ def record_failed_attempt_usage_on_error(run_usage: Usage) -> Iterator[dict[int,
         raise
 
 
-async def _close_async_iterator(iterator: Any) -> None:
-    aclose = getattr(iterator, "aclose", None)
-    if callable(aclose):
-        await aclose()
-        return
-
-    close = getattr(iterator, "close", None)
-    if callable(close):
-        close_result = close()
-        if isawaitable(close_result):
-            await close_result
-
-
 async def _close_async_iterator_quietly(iterator: Any | None) -> None:
     if iterator is None:
         return
 
     try:
-        await _close_async_iterator(iterator)
+        await _close_if_supported(iterator)
     except Exception as exc:
         log_model_action_debug(logger, "Ignoring retry stream cleanup error", exc)
 
