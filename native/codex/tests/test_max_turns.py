@@ -12,22 +12,51 @@ def lookup() -> str:
     return "one result"
 
 
-@pytest.mark.parametrize("limit", [0, 3, 10, None])
+@pytest.mark.parametrize("options", [{}, {"max_turns": None}], ids=["default", "explicit-none"])
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "session-stream"])
+def test_codex_can_finish_after_ten_model_calls(mock_model, options, stream):
+    agent = Agent(model="fixture", tools=[lookup])
+    for _ in range(10):
+        mock_model.call("lookup", {})
+    mock_model.reply("Answer")
+
+    async def run():
+        if stream:
+            async with agent.session() as session:
+                return await session.stream("Question", **options).get_final_result()
+        return await agent.run("Question", **options)
+
+    assert asyncio.run(run()).final_output == "Answer"
+    assert len(mock_model.requests) == 11
+
+
+def test_classic_still_defaults_to_ten_model_calls():
+    from openai_agents import classic
+    from openai_agents.classic.testing import ScriptedModel, function_call
+
+    @classic.function_tool
+    def next_step() -> str:
+        return "Continue"
+
+    model = ScriptedModel([[function_call("next_step", {}, call_id=str(i))] for i in range(10)])
+    agent = classic.Agent(name="Classic", model=model, tools=[next_step])
+    with pytest.raises(classic.MaxTurnsExceeded):
+        asyncio.run(
+            classic.Runner.run(
+                agent, "Question", run_config=classic.RunConfig(tracing_disabled=True)
+            )
+        )
+    model.assert_complete()
+
+
+@pytest.mark.parametrize("limit", [0, 3, 10])
 def test_max_turns_stops_before_another_request(mock_model, limit):
     agent = Agent(model="fixture", tools=[lookup])
-    count = 10 if limit is None else limit
-    for _ in range(count):
+    for _ in range(limit):
         mock_model.call("lookup", {})
-    if limit is None:
-        mock_model.reply("Answer")
-        result = asyncio.run(agent.run("Question", max_turns=None))
-        assert result.final_output == "Answer"
-        assert len(mock_model.requests) == 11
-        return
-    kwargs = {} if limit == 10 else {"max_turns": limit}
     with pytest.raises(MaxTurnsExceeded) as error:
-        asyncio.run(agent.run("Question", **kwargs))
-    assert len(mock_model.requests) == len(error.value.usage.responses) == count
+        asyncio.run(agent.run("Question", max_turns=limit))
+    assert len(mock_model.requests) == len(error.value.usage.responses) == limit
     assert error.value.code == "max_turns_exceeded"
 
 
@@ -60,9 +89,8 @@ def test_cyclic_handoffs_share_the_callers_limit(mock_model, calls):
     for i in range(calls):
         name = "first" if i % 2 else "second"
         mock_model.call("transfer_to_" + name, {})
-    kwargs = {} if calls == 10 else {"max_turns": calls}
     with pytest.raises(MaxTurnsExceeded) as error:
-        asyncio.run(first.stream("Transfer", **kwargs).get_final_result())
+        asyncio.run(first.stream("Transfer", max_turns=calls).get_final_result())
     assert len(mock_model.requests) == calls
     assert error.value.usage.turn.total_tokens == calls * 2
 

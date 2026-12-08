@@ -26,6 +26,8 @@ asyncio.run(main())
 
 Run `python followup.py`. The second answer should identify the fifth century using the first turn's history.
 
+The [model call limit](runtime.md#set-the-model-call-limit) applies to one turn. To use the same 10-call limit as alpha.5, pass `max_turns=10` each time you call `session.run()` or `session.stream()`. To remove the limit on alpha.5, pass `max_turns=None`.
+
 ## Reopen a session with SQLite
 
 SQLite lets you return to a conversation after the Python process exits. Save this script as `saved.py` in a private directory. It writes history to `tutor.db` in the directory where you run it.
