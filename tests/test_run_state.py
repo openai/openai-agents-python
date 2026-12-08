@@ -1550,6 +1550,25 @@ class TestRunState:
         assert state._context is not None
         assert state._context.is_tool_approved("toolA", "cid-decision") is approve
 
+    def test_get_interruptions_rejects_a_caller_kind_supplied_only_by_a_subclass_default(self):
+        from openai.types.responses.response_function_tool_call import CallerDirect
+
+        class DirectCaller(CallerDirect):
+            type: Literal["direct"] = "direct"
+
+        agent = Agent(name="RequiresApproval")
+        call = ResponseFunctionToolCall(
+            type="function_call",
+            call_id="call-1",
+            name="lookup",
+            arguments="{}",
+            caller=DirectCaller(),
+        )
+        state = make_state_with_interruptions(agent, [ToolApprovalItem(agent=agent, raw_item=call)])
+
+        with pytest.raises(UserError, match="Cannot safely copy pending tool approvals"):
+            state.get_interruptions()
+
     def test_get_interruptions_fails_before_returning_an_unsafe_snapshot(self):
         """Uncopyable payloads must fail at the snapshot boundary."""
 

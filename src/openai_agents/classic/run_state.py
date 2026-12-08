@@ -400,61 +400,6 @@ def _declared_model_type_from_annotation(
     return None
 
 
-def _copy_json_compatible_value(value: Any, active_container_ids: set[int]) -> Any:
-    """Copy bounded JSON-shaped data without invoking container or model hooks."""
-    if value is None or type(value) is bool:
-        return value
-    value_mro = _static_type_mro(value)
-    if str in value_mro:
-        return str.__str__(value)
-    if int in value_mro:
-        return int.__int__(value)
-    if float in value_mro:
-        copied_float = float.__float__(value)
-        if not math.isfinite(copied_float):
-            raise TypeError("Non-finite number in tool approval payload")
-        return copied_float
-    value_id = id(value)
-    if value_id in active_container_ids:
-        raise TypeError("Cyclic tool approval payload")
-    if dict in value_mro:
-        active_container_ids.add(value_id)
-        try:
-            copied_dict: dict[str, Any] = {}
-            for key, item in dict.items(value):
-                if str not in _static_type_mro(key):
-                    raise TypeError("Non-string key in tool approval payload")
-                normalized_key = str.__str__(key)
-                if normalized_key in copied_dict:
-                    raise TypeError("Colliding key in tool approval payload")
-                copied_dict[normalized_key] = _copy_json_compatible_value(
-                    item,
-                    active_container_ids,
-                )
-            return copied_dict
-        finally:
-            active_container_ids.remove(value_id)
-    if list in value_mro:
-        active_container_ids.add(value_id)
-        try:
-            return [
-                _copy_json_compatible_value(item, active_container_ids)
-                for item in list.__iter__(value)
-            ]
-        finally:
-            active_container_ids.remove(value_id)
-    if tuple in value_mro:
-        active_container_ids.add(value_id)
-        try:
-            return [
-                _copy_json_compatible_value(item, active_container_ids)
-                for item in tuple.__iter__(value)
-            ]
-        finally:
-            active_container_ids.remove(value_id)
-    raise TypeError("Unsupported value in tool approval payload")
-
-
 def _copy_pydantic_value(
     value: Any,
     active_container_ids: set[int],
@@ -785,6 +730,25 @@ def _restore_pydantic_fields_set(value: Any, source: Any) -> None:
                 _restore_pydantic_fields_set(item, source_item)
 
 
+def _approval_payload(
+    adapter: TypeAdapter[Any], model: Any, *, exclude_unset: bool
+) -> dict[str, Any]:
+    """Detach a declared approval payload and reject non-JSON values in its metadata."""
+    data = adapter.dump_python(
+        model,
+        mode="json",
+        round_trip=True,
+        exclude_unset=exclude_unset,
+        warnings="error",
+        serialize_as_any=False,
+        by_alias=False,
+    )
+    payload = _copy_pydantic_value(data, set(), allow_models=False)
+    if type(payload) is not dict:
+        raise TypeError("Unsupported serialized tool approval payload")
+    return payload
+
+
 def _copy_tool_approval_raw_item(raw_item: Any) -> Any:
     """Copy a supported approval raw item through public Pydantic APIs."""
     active_container_ids: set[int] = set()
@@ -798,55 +762,19 @@ def _copy_tool_approval_raw_item(raw_item: Any) -> Any:
             allow_models=True,
             declared_model_type=model_type,
         )
-        explicit = model_adapter.dump_python(
-            copied_raw_item,
-            mode="json",
-            round_trip=True,
-            exclude_unset=True,
-            warnings="error",
-            serialize_as_any=False,
-            by_alias=False,
-        )
-        copied_explicit = _copy_json_compatible_value(explicit, active_container_ids)
-        if type(copied_explicit) is not dict:
-            raise TypeError("Unsupported serialized tool approval payload")
-        realized = model_adapter.dump_python(
-            copied_raw_item,
-            mode="json",
-            round_trip=True,
-            exclude_unset=False,
-            warnings="error",
-            serialize_as_any=False,
-            by_alias=False,
-        )
-        copied_realized = _copy_json_compatible_value(realized, active_container_ids)
-        if type(copied_realized) is not dict:
-            raise TypeError("Unsupported serialized tool approval payload")
-        baseline_model = _validate_declared_payload(
-            model_adapter,
-            copied_explicit,
-            copied_realized,
-        )
-        baseline = model_adapter.dump_python(
-            baseline_model,
-            mode="json",
-            round_trip=True,
-            exclude_unset=False,
-            warnings="error",
-            serialize_as_any=False,
-            by_alias=False,
-        )
-        copied_baseline = _copy_json_compatible_value(baseline, active_container_ids)
+        # Validate the fields the caller supplied before considering default values.
+        # A subclass default must not supply a missing union discriminator.
+        explicit = _approval_payload(model_adapter, copied_raw_item, exclude_unset=True)
+        realized = _approval_payload(model_adapter, copied_raw_item, exclude_unset=False)
+        baseline = _validate_declared_payload(model_adapter, explicit, realized)
         merged = _merge_realized_declared_values(
-            copied_explicit,
-            copied_realized,
-            copied_baseline,
+            explicit, realized, _approval_payload(model_adapter, baseline, exclude_unset=False)
         )
         validated_model = model_adapter.validate_python(merged, by_name=True)
         _restore_pydantic_fields_set(validated_model, copied_raw_item)
         return validated_model
     if dict in raw_item_mro:
-        return _copy_json_compatible_value(raw_item, active_container_ids)
+        return _copy_pydantic_value(raw_item, active_container_ids, allow_models=False)
     raise TypeError("Unsupported tool approval raw item")
 
 

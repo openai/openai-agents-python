@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses as _dc
 import inspect
 from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
 from copy import copy, deepcopy
@@ -90,6 +91,7 @@ from ..items import (
     ModelResponse,
     ReasoningItem,
     RunItem,
+    RunItemBase as _RunItemBase,
     ToolApprovalItem,
     ToolCallItem,
     ToolCallOutputItem,
@@ -187,11 +189,11 @@ from .tool_execution import (
     should_keep_hosted_mcp_item,
 )
 from .tool_planning import (
+    ToolExecutionPlan as _ToolExecutionPlan,
     _append_mcp_callback_results,
     _build_plan_for_fresh_turn,
     _build_plan_for_resume_turn,
     _build_tool_output_index,
-    _build_tool_result_items,
     _collect_runs_by_approval,
     _collect_tool_interruptions,
     _dedupe_processed_response_invocations,
@@ -230,46 +232,134 @@ def is_handoff_tool_call(output: Any, handoff_tool_names: Container[str]) -> boo
     return get_tool_call_qualified_name(output) == output.name and output.name in handoff_tool_names
 
 
-async def _maybe_finalize_from_tool_results(
-    *,
-    public_agent: Agent[TContext],
-    original_input: str | list[TResponseInputItem],
-    new_response: ModelResponse,
-    pre_step_items: list[RunItem],
-    new_step_items: list[RunItem],
-    function_results: list[FunctionToolResult],
-    hooks: RunHooks[TContext],
-    context_wrapper: RunContextWrapper[TContext],
-    tool_input_guardrail_results: list[ToolInputGuardrailResult],
-    tool_output_guardrail_results: list[ToolOutputGuardrailResult],
-) -> SingleStepResult | None:
-    check_tool_use = await check_for_final_output_from_tools(
-        public_agent, function_results, context_wrapper
-    )
-    if not check_tool_use.is_final_output:
-        return None
+@_dc.dataclass
+class _ToolTurnOutcome:
+    """Resolve the next step from accepted tool work for fresh and resumed turns."""
 
-    if public_agent.output_type is None or public_agent.output_type is str:
-        check_tool_use.final_output = str(check_tool_use.final_output)
+    step: SingleStepResult
+    public_agent: Agent[Any]
+    hooks: RunHooks[Any]
+    context_wrapper: RunContextWrapper[Any]
+    run_config: RunConfig
+    run_state: RunState[Any] | None
+    server_manages_conversation: bool
 
-    if check_tool_use.final_output is None:
-        logger.error(
-            "Model returned a final output of None. Not raising an error because we assume"
-            "you know what you're doing."
+    function_results: list[FunctionToolResult] = _dc.field(default_factory=list)
+    function_items: list[RunItem] = _dc.field(default_factory=list)
+    native_items: list[RunItem] = _dc.field(default_factory=list)
+
+    async def execute(
+        self,
+        plan: _ToolExecutionPlan,
+        bindings: AgentBindings[Any],
+        commit_output: Callable[[RunItem], None],
+        on_tool_error_selected: Callable[[], None] | None = None,
+    ) -> None:
+        (
+            self.function_results,
+            self.step.tool_input_guardrail_results,
+            self.step.tool_output_guardrail_results,
+            computer_results,
+            custom_results,
+            shell_results,
+            apply_patch_results,
+            local_shell_results,
+        ) = await _execute_tool_plan(
+            plan=plan,
+            bindings=bindings,
+            hooks=self.hooks,
+            context_wrapper=self.context_wrapper,
+            run_config=self.run_config,
+            tool_output_committer=commit_output,
+            on_tool_error_selected=on_tool_error_selected,
+            tool_input_guardrail_results=self.step.tool_input_guardrail_results,
+            tool_output_guardrail_results=self.step.tool_output_guardrail_results,
+        )
+        self.function_items = [
+            result.run_item
+            for result in self.function_results
+            if isinstance(result.run_item, _RunItemBase)
+        ]
+        self.native_items = [
+            *computer_results,
+            *custom_results,
+            *shell_results,
+            *apply_patch_results,
+            *local_shell_results,
+        ]
+
+    def interruptions(self) -> list[ToolApprovalItem]:
+        # Computer and local shell execution never produce approval items.
+        return _collect_tool_interruptions(
+            function_results=self.function_results,
+            custom_tool_results=self.native_items,
+            shell_results=(),
+            apply_patch_results=(),
         )
 
-    return await execute_final_output(
-        public_agent=public_agent,
-        original_input=original_input,
-        new_response=new_response,
-        pre_step_items=pre_step_items,
-        new_step_items=new_step_items,
-        final_output=check_tool_use.final_output,
-        hooks=hooks,
-        context_wrapper=context_wrapper,
-        tool_input_guardrail_results=tool_input_guardrail_results,
-        tool_output_guardrail_results=tool_output_guardrail_results,
-    )
+    def interrupt(
+        self, interruptions: list[ToolApprovalItem], processed_response: ProcessedResponse
+    ) -> SingleStepResult:
+        processed_response.interruptions = interruptions
+        return replace(
+            self.step,
+            next_step=NextStepInterruption(interruptions=interruptions),
+            processed_response=processed_response,
+        )
+
+    async def final_output(self, output: Any) -> SingleStepResult:
+        return await execute_final_output(
+            public_agent=self.public_agent,
+            original_input=self.step.original_input,
+            new_response=self.step.model_response,
+            pre_step_items=self.step.pre_step_items,
+            new_step_items=self.step.new_step_items,
+            final_output=output,
+            hooks=self.hooks,
+            context_wrapper=self.context_wrapper,
+            tool_input_guardrail_results=self.step.tool_input_guardrail_results,
+            tool_output_guardrail_results=self.step.tool_output_guardrail_results,
+        )
+
+    async def finish_tools(
+        self,
+        function_results: list[FunctionToolResult],
+        handoffs: list[ToolRunHandoff],
+        *,
+        nest_handoff_history_fn: Callable[..., HandoffInputData] | None = None,
+        handoff_output_committer: Callable[[HandoffOutputItem, Agent[Any]], None] | None = None,
+    ) -> SingleStepResult | None:
+        if handoffs:
+            return await execute_handoffs(
+                public_agent=self.public_agent,
+                original_input=self.step.original_input,
+                pre_step_items=self.step.pre_step_items,
+                new_step_items=self.step.new_step_items,
+                new_response=self.step.model_response,
+                run_handoffs=handoffs,
+                run_state=self.run_state,
+                hooks=self.hooks,
+                context_wrapper=self.context_wrapper,
+                run_config=self.run_config,
+                server_manages_conversation=self.server_manages_conversation,
+                tool_input_guardrail_results=self.step.tool_input_guardrail_results,
+                tool_output_guardrail_results=self.step.tool_output_guardrail_results,
+                nest_handoff_history_fn=nest_handoff_history_fn,
+                handoff_output_committer=handoff_output_committer,
+            )
+        check_tool_use = await check_for_final_output_from_tools(
+            self.public_agent, function_results, self.context_wrapper
+        )
+        if not check_tool_use.is_final_output:
+            return None
+        if self.public_agent.output_type is None or self.public_agent.output_type is str:
+            check_tool_use.final_output = str(check_tool_use.final_output)
+        if check_tool_use.final_output is None:
+            logger.error(
+                "Model returned a final output of None. Not raising an error because we assume"
+                "you know what you're doing."
+            )
+        return await self.final_output(check_tool_use.final_output)
 
 
 def _default_tool_not_found_message(tool_name: str) -> str:
@@ -993,9 +1083,6 @@ async def execute_tools_and_side_effects(
     """Run one turn of the loop, coordinating tools, approvals, guardrails, and handoffs."""
     public_agent = bindings.public_agent
 
-    execute_final_output_call = execute_final_output
-    execute_handoffs_call = execute_handoffs
-
     pre_step_items = list(pre_step_items)
     _register_tool_call_items(
         context_wrapper,
@@ -1096,42 +1183,34 @@ async def execute_tools_and_side_effects(
                     )
                 )
 
-    try:
-        (
-            function_results,
-            tool_input_guardrail_results,
-            tool_output_guardrail_results,
-            computer_results,
-            custom_tool_results,
-            shell_results,
-            apply_patch_results,
-            local_shell_results,
-        ) = await _execute_tool_plan(
-            plan=plan,
-            bindings=bindings,
-            hooks=hooks,
-            context_wrapper=context_wrapper,
-            run_config=run_config,
-            tool_output_committer=_commit_accepted_response_tool_output,
-            on_tool_error_selected=on_tool_error_selected,
+    outcome = _ToolTurnOutcome(
+        SingleStepResult(
+            original_input=original_input,
+            model_response=new_response,
+            pre_step_items=pre_step_items,
+            new_step_items=new_step_items,
+            next_step=NextStepRunAgain(),
             tool_input_guardrail_results=tool_input_guardrail_results,
             tool_output_guardrail_results=tool_output_guardrail_results,
+        ),
+        public_agent,
+        hooks,
+        context_wrapper,
+        run_config,
+        run_state,
+        server_manages_conversation,
+    )
+    try:
+        await outcome.execute(
+            plan, bindings, _commit_accepted_response_tool_output, on_tool_error_selected
         )
     except (Exception, asyncio.CancelledError) as error:
         if not isinstance(error, asyncio.CancelledError) or _is_tool_local_cancellation(error):
             _publish_completed_tools()
         raise
 
-    new_step_items.extend(
-        _build_tool_result_items(
-            function_results=function_results,
-            computer_results=computer_results,
-            custom_tool_results=custom_tool_results,
-            shell_results=shell_results,
-            apply_patch_results=apply_patch_results,
-            local_shell_results=local_shell_results,
-        )
-    )
+    new_step_items.extend(outcome.function_items)
+    new_step_items.extend(outcome.native_items)
     new_step_items.extend(
         await _build_tool_not_found_output_items(
             agent=public_agent,
@@ -1141,12 +1220,7 @@ async def execute_tools_and_side_effects(
         )
     )
 
-    interruptions = _collect_tool_interruptions(
-        function_results=function_results,
-        custom_tool_results=custom_tool_results,
-        shell_results=shell_results,
-        apply_patch_results=apply_patch_results,
-    )
+    interruptions = outcome.interruptions()
     if plan.approved_mcp_responses:
         new_step_items.extend(plan.approved_mcp_responses)
     if plan.pending_interruptions:
@@ -1156,18 +1230,8 @@ async def execute_tools_and_side_effects(
     _register_tool_call_items(context_wrapper, new_step_items)
 
     processed_response.interruptions = interruptions
-
     if interruptions:
-        return SingleStepResult(
-            original_input=original_input,
-            model_response=new_response,
-            pre_step_items=pre_step_items,
-            new_step_items=new_step_items,
-            next_step=NextStepInterruption(interruptions=interruptions),
-            tool_input_guardrail_results=tool_input_guardrail_results,
-            tool_output_guardrail_results=tool_output_guardrail_results,
-            processed_response=processed_response,
-        )
+        return outcome.interrupt(interruptions, processed_response)
 
     try:
         await _append_mcp_callback_results(
@@ -1178,33 +1242,8 @@ async def execute_tools_and_side_effects(
         )
         _register_tool_call_items(context_wrapper, new_step_items)
 
-        if run_handoffs := processed_response.handoffs:
-            return await execute_handoffs_call(
-                public_agent=public_agent,
-                original_input=original_input,
-                pre_step_items=pre_step_items,
-                new_step_items=new_step_items,
-                new_response=new_response,
-                run_handoffs=run_handoffs,
-                run_state=run_state,
-                hooks=hooks,
-                context_wrapper=context_wrapper,
-                run_config=run_config,
-                server_manages_conversation=server_manages_conversation,
-                tool_input_guardrail_results=tool_input_guardrail_results,
-                tool_output_guardrail_results=tool_output_guardrail_results,
-            )
-        tool_final_output = await _maybe_finalize_from_tool_results(
-            public_agent=public_agent,
-            original_input=original_input,
-            new_response=new_response,
-            pre_step_items=pre_step_items,
-            new_step_items=new_step_items,
-            function_results=function_results,
-            hooks=hooks,
-            context_wrapper=context_wrapper,
-            tool_input_guardrail_results=tool_input_guardrail_results,
-            tool_output_guardrail_results=tool_output_guardrail_results,
+        tool_final_output = await outcome.finish_tools(
+            outcome.function_results, processed_response.handoffs
         )
         if tool_final_output is not None:
             return tool_final_output
@@ -1295,15 +1334,7 @@ async def execute_tools_and_side_effects(
                             context_wrapper=context_wrapper,
                         )
                         if resolved_handler_output is None:
-                            return SingleStepResult(
-                                original_input=original_input,
-                                model_response=new_response,
-                                pre_step_items=pre_step_items,
-                                new_step_items=new_step_items,
-                                next_step=NextStepRunAgain(),
-                                tool_input_guardrail_results=tool_input_guardrail_results,
-                                tool_output_guardrail_results=tool_output_guardrail_results,
-                            )
+                            return outcome.step
                         final_output, message_item = resolved_handler_output
                         if message_item is not None:
                             new_step_items.append(message_item)
@@ -1311,42 +1342,15 @@ async def execute_tools_and_side_effects(
                 elif output_schema is None or output_schema.is_plain_text():
                     final_output = potential_final_output_text or ""
                 else:
-                    return SingleStepResult(
-                        original_input=original_input,
-                        model_response=new_response,
-                        pre_step_items=pre_step_items,
-                        new_step_items=new_step_items,
-                        next_step=NextStepRunAgain(),
-                        tool_input_guardrail_results=tool_input_guardrail_results,
-                        tool_output_guardrail_results=tool_output_guardrail_results,
-                    )
+                    return outcome.step
 
-                return await execute_final_output_call(
-                    public_agent=public_agent,
-                    original_input=original_input,
-                    new_response=new_response,
-                    pre_step_items=pre_step_items,
-                    new_step_items=new_step_items,
-                    final_output=final_output,
-                    hooks=hooks,
-                    context_wrapper=context_wrapper,
-                    tool_input_guardrail_results=tool_input_guardrail_results,
-                    tool_output_guardrail_results=tool_output_guardrail_results,
-                )
+                return await outcome.final_output(final_output)
 
     except Exception:
         _publish_completed_tools()
         raise
 
-    return SingleStepResult(
-        original_input=original_input,
-        model_response=new_response,
-        pre_step_items=pre_step_items,
-        new_step_items=new_step_items,
-        next_step=NextStepRunAgain(),
-        tool_input_guardrail_results=tool_input_guardrail_results,
-        tool_output_guardrail_results=tool_output_guardrail_results,
-    )
+    return outcome.step
 
 
 def _collect_program_parent_state(
@@ -1475,8 +1479,6 @@ async def resolve_interrupted_turn(
             run_state=run_state,
         )
 
-    execute_handoffs_call = execute_handoffs
-
     _register_tool_call_items(
         context_wrapper,
         original_pre_step_items,
@@ -1499,7 +1501,7 @@ async def resolve_interrupted_turn(
     async def _record_function_rejection(
         call_id: str | None,
         tool_call: ResponseFunctionToolCall,
-        function_tool: FunctionTool,
+        function_tool: FunctionTool | None = None,
     ) -> None:
         if isinstance(call_id, str) and call_id in rejected_function_call_ids:
             return
@@ -1507,6 +1509,13 @@ async def resolve_interrupted_turn(
             function_approval_items_by_call_id.get(call_id)
             or approval_items_by_call_id.get(call_id)
             if call_id
+            else None
+        )
+        lookup_key = (
+            get_function_tool_lookup_key_for_tool(function_tool)
+            if function_tool is not None
+            else approval_record.tool_lookup_key
+            if approval_record is not None
             else None
         )
         rejection_message = REJECTION_MESSAGE
@@ -1517,17 +1526,18 @@ async def resolve_interrupted_turn(
                 run_config=run_config,
                 tool_call=tool_call,
                 tool_type="function",
-                tool_name=get_tool_call_trace_name(tool_call) or function_tool.name,
+                tool_name=get_tool_call_trace_name(tool_call)
+                or (function_tool.name if function_tool is not None else tool_call.name),
                 call_id=call_id,
                 tool_namespace=tool_namespace,
-                tool_lookup_key=get_function_tool_lookup_key_for_tool(function_tool),
+                tool_lookup_key=lookup_key,
                 existing_pending=approval_record
                 or ToolApprovalItem(
                     agent=public_agent,
                     raw_item=tool_call,
-                    tool_name=function_tool.name,
+                    tool_name=function_tool.name if function_tool is not None else tool_call.name,
                     tool_namespace=tool_namespace,
-                    tool_lookup_key=get_function_tool_lookup_key_for_tool(function_tool),
+                    tool_lookup_key=lookup_key,
                 ),
             )
         rejected_function_outputs.append(
@@ -1535,12 +1545,14 @@ async def resolve_interrupted_turn(
                 public_agent,
                 tool_call,
                 rejection_message=rejection_message,
-                output_json_schema=function_tool.output_json_schema,
+                output_json_schema=(function_tool.output_json_schema if function_tool else None),
                 scope_id=tool_state_scope_id,
                 tool_origin=(
                     approval_record.tool_origin
                     if approval_record is not None
                     else get_function_tool_origin(function_tool)
+                    if function_tool is not None
+                    else None
                 ),
             )
         )
@@ -1615,153 +1627,115 @@ async def resolve_interrupted_turn(
     def _has_output_item(call_id: str, expected_type: str) -> bool:
         return (expected_type, call_id) in output_index
 
-    def _shell_call_id_from_run(run: ToolRunShellCall) -> str:
-        return extract_shell_call_id(run.tool_call)
-
-    def _apply_patch_call_id_from_run(run: ToolRunApplyPatchCall) -> str:
-        return extract_apply_patch_call_id(run.tool_call)
-
-    def _custom_call_id_from_run(run: ToolRunCustom) -> str:
+    def _native_call_id(run: Any) -> str:
+        if isinstance(run, ToolRunShellCall):
+            return extract_shell_call_id(run.tool_call)
+        if isinstance(run, ToolRunApplyPatchCall):
+            return extract_apply_patch_call_id(run.tool_call)
         call_id = extract_tool_call_id(run.tool_call)
         if not call_id:
-            raise ModelBehaviorError("Custom tool call is missing call_id.")
-        return call_id
-
-    def _computer_call_id_from_run(run: ToolRunComputerAction) -> str:
-        call_id = extract_tool_call_id(run.tool_call)
-        if not call_id:
-            raise ModelBehaviorError("Computer action is missing call_id.")
-        return call_id
-
-    def _shell_tool_name(run: ToolRunShellCall) -> str:
-        return run.shell_tool.name
-
-    def _apply_patch_tool_name(run: ToolRunApplyPatchCall) -> str:
-        return run.apply_patch_tool.name
-
-    def _custom_tool_name(run: ToolRunCustom) -> str:
-        return run.custom_tool.name
-
-    async def _build_shell_rejection(run: ToolRunShellCall, call_id: str) -> RunItem:
-        rejection_message = await resolve_approval_rejection_message(
-            context_wrapper=context_wrapper,
-            run_config=run_config,
-            tool_call=run.tool_call,
-            tool_type="shell",
-            tool_name=run.shell_tool.name,
-            call_id=call_id,
-            existing_pending=ToolApprovalItem(
-                agent=public_agent, raw_item=run.tool_call, tool_name=run.shell_tool.name
-            ),
-        )
-        return cast(
-            RunItem,
-            shell_rejection_item(
-                public_agent,
-                call_id,
-                tool_call=run.tool_call,
-                rejection_message=rejection_message,
-            ),
-        )
-
-    async def _build_apply_patch_rejection(run: ToolRunApplyPatchCall, call_id: str) -> RunItem:
-        rejection_message = await resolve_approval_rejection_message(
-            context_wrapper=context_wrapper,
-            run_config=run_config,
-            tool_call=run.tool_call,
-            tool_type="apply_patch",
-            tool_name=run.apply_patch_tool.name,
-            call_id=call_id,
-            existing_pending=ToolApprovalItem(
-                agent=public_agent, raw_item=run.tool_call, tool_name=run.apply_patch_tool.name
-            ),
-        )
-        return cast(
-            RunItem,
-            apply_patch_rejection_item(
-                public_agent,
-                call_id,
-                tool_call=run.tool_call,
-                output_type="apply_patch_call_output",
-                rejection_message=rejection_message,
-            ),
-        )
-
-    async def _build_custom_rejection(run: ToolRunCustom, call_id: str) -> RunItem:
-        rejection_message = await resolve_approval_rejection_message(
-            context_wrapper=context_wrapper,
-            run_config=run_config,
-            tool_call=run.tool_call,
-            tool_type="custom",
-            tool_name=run.custom_tool.name,
-            call_id=call_id,
-            existing_pending=ToolApprovalItem(
-                agent=public_agent, raw_item=run.tool_call, tool_name=run.custom_tool.name
-            ),
-        )
-        raw_item = {
-            "type": "custom_tool_call_output",
-            "call_id": call_id,
-            "output": rejection_message,
-        }
-        ItemHelpers.copy_tool_call_caller(run.tool_call, raw_item)
-        return ToolCallOutputItem(
-            agent=public_agent,
-            output=rejection_message,
-            raw_item=cast(Any, raw_item),
-        )
-
-    async def _shell_needs_approval(run: ToolRunShellCall) -> bool:
-        shell_call = coerce_shell_call(run.tool_call)
-        return await evaluate_needs_approval_setting(
-            run.shell_tool.needs_approval,
-            context_wrapper,
-            shell_call.action,
-            shell_call.call_id,
-        )
-
-    async def _apply_patch_needs_approval(run: ToolRunApplyPatchCall) -> bool:
-        operations = coerce_apply_patch_operations(
-            run.tool_call,
-            context_wrapper=context_wrapper,
-        )
-        call_id = extract_apply_patch_call_id(run.tool_call)
-        for operation in operations:
-            needs_approval = await evaluate_needs_approval_setting(
-                run.apply_patch_tool.needs_approval, context_wrapper, operation, call_id
+            kind = (
+                "Computer action" if isinstance(run, ToolRunComputerAction) else "Custom tool call"
             )
-            approval_status = context_wrapper.get_approval_status(
-                run.apply_patch_tool.name,
-                call_id,
-                existing_pending=approval_items_by_call_id.get(call_id),
-            )
-            if approval_status is not None or needs_approval:
-                return needs_approval
-        return False
-
-    async def _custom_tool_needs_approval(run: ToolRunCustom) -> bool:
-        tool_input = get_mapping_or_attr(run.tool_call, "input")
-        call_id = _custom_call_id_from_run(run)
-        if not isinstance(tool_input, str):
-            raise ModelBehaviorError("Custom tool call is missing input.")
-        return await evaluate_needs_approval_setting(
-            run.custom_tool.runtime_needs_approval(),
-            context_wrapper,
-            tool_input,
-            call_id,
-        )
-
-    def _shell_output_exists(call_id: str) -> bool:
-        return _has_output_item(call_id, "shell_call_output")
-
-    def _apply_patch_output_exists(call_id: str) -> bool:
-        return _has_output_item(call_id, "apply_patch_call_output")
+            raise ModelBehaviorError(f"{kind} is missing call_id.")
+        return call_id
 
     def _custom_tool_output_exists(call_id: str) -> bool:
         return _has_output_item(call_id, "custom_tool_call_output")
 
-    def _computer_output_exists(call_id: str) -> bool:
-        return _has_output_item(call_id, "computer_call_output")
+    async def _collect_native_runs(
+        runs: Sequence[Any], kind: Literal["shell", "apply_patch", "custom"]
+    ) -> tuple[list[Any], list[RunItem]]:
+        """Apply one approval transition to each native call, in source order."""
+
+        def tool(run: Any) -> Any:
+            if isinstance(run, ToolRunShellCall):
+                return run.shell_tool
+            if isinstance(run, ToolRunApplyPatchCall):
+                return run.apply_patch_tool
+            return run.custom_tool
+
+        async def needs_approval(run: Any) -> bool:
+            if kind == "shell":
+                call = coerce_shell_call(run.tool_call)
+                return await evaluate_needs_approval_setting(
+                    tool(run).needs_approval, context_wrapper, call.action, call.call_id
+                )
+            if kind == "apply_patch":
+                operations = coerce_apply_patch_operations(
+                    run.tool_call, context_wrapper=context_wrapper
+                )
+                call_id = extract_apply_patch_call_id(run.tool_call)
+                for operation in operations:
+                    required = await evaluate_needs_approval_setting(
+                        tool(run).needs_approval, context_wrapper, operation, call_id
+                    )
+                    status = context_wrapper.get_approval_status(
+                        tool(run).name,
+                        call_id,
+                        existing_pending=approval_items_by_call_id.get(call_id),
+                    )
+                    if status is not None or required:
+                        return required
+                return False
+            tool_input = get_mapping_or_attr(run.tool_call, "input")
+            call_id = _native_call_id(run)
+            if not isinstance(tool_input, str):
+                raise ModelBehaviorError("Custom tool call is missing input.")
+            return await evaluate_needs_approval_setting(
+                tool(run).runtime_needs_approval(), context_wrapper, tool_input, call_id
+            )
+
+        async def rejection(run: Any, call_id: str) -> RunItem:
+            name = tool(run).name
+            message = await resolve_approval_rejection_message(
+                context_wrapper=context_wrapper,
+                run_config=run_config,
+                tool_call=run.tool_call,
+                tool_type=kind,
+                tool_name=name,
+                call_id=call_id,
+                existing_pending=ToolApprovalItem(
+                    agent=public_agent, raw_item=run.tool_call, tool_name=name
+                ),
+            )
+            if kind == "shell":
+                return cast(
+                    RunItem,
+                    shell_rejection_item(
+                        public_agent, call_id, tool_call=run.tool_call, rejection_message=message
+                    ),
+                )
+            if kind == "apply_patch":
+                return cast(
+                    RunItem,
+                    apply_patch_rejection_item(
+                        public_agent,
+                        call_id,
+                        tool_call=run.tool_call,
+                        output_type="apply_patch_call_output",
+                        rejection_message=message,
+                    ),
+                )
+            raw_item = {"type": "custom_tool_call_output", "call_id": call_id, "output": message}
+            ItemHelpers.copy_tool_call_caller(run.tool_call, raw_item)
+            return ToolCallOutputItem(
+                agent=public_agent, output=message, raw_item=cast(Any, raw_item)
+            )
+
+        output_type = "custom_tool_call_output" if kind == "custom" else f"{kind}_call_output"
+        return await _collect_runs_by_approval(
+            runs,
+            call_id_extractor=_native_call_id,
+            tool_name_resolver=lambda run: tool(run).name,
+            rejection_builder=rejection,
+            context_wrapper=context_wrapper,
+            approval_items_by_call_id=approval_items_by_call_id,
+            agent=public_agent,
+            pending_interruption_adder=_add_pending_interruption,
+            needs_approval_checker=needs_approval,
+            output_exists_checker=lambda call_id: _has_output_item(call_id, output_type),
+        )
 
     def _nested_interruptions_status(
         nested_run_result: Any,
@@ -1919,25 +1893,6 @@ async def resolve_interrupted_turn(
         filter_completed=False,
     )
 
-    queued_call_id_counts: dict[str, int] = {}
-    queued_call_items = [
-        *(run.tool_call for run in processed_response.functions),
-        *(run.tool_call for run in processed_response.handoffs),
-        *(run.tool_call for run in processed_response.computer_actions),
-        *(run.tool_call for run in processed_response.custom_tool_calls),
-        *(run.tool_call for run in processed_response.local_shell_calls),
-        *(run.tool_call for run in processed_response.shell_calls),
-        *(run.tool_call for run in processed_response.apply_patch_calls),
-        *(run.request_item for run in processed_response.mcp_approval_requests),
-        *(run.tool_call for run in processed_response.function_tools_not_found),
-    ]
-    for queued_call_item in queued_call_items:
-        queued_call_id = extract_tool_call_id(queued_call_item)
-        if queued_call_id is not None:
-            queued_call_id_counts[queued_call_id] = queued_call_id_counts.get(queued_call_id, 0) + 1
-    duplicate_queued_call_ids = {
-        call_id for call_id, count in queued_call_id_counts.items() if count > 1
-    }
     non_function_owned_call_ids = {
         call_id
         for call_item in [
@@ -1955,8 +1910,6 @@ async def resolve_interrupted_turn(
     stable_function_nested_results: dict[int, Any] = {}
 
     def _snapshot_function_run(run: ToolRunFunction) -> ToolRunFunction:
-        if run.tool_call.call_id in duplicate_queued_call_ids:
-            return run
         stable_call = run.tool_call.model_copy(deep=True)
         stable_function_call_sources[id(stable_call)] = run.tool_call
         nested_result = peek_agent_tool_run_result(
@@ -1972,9 +1925,7 @@ async def resolve_interrupted_turn(
 
     stable_function_runs = [_snapshot_function_run(run) for run in processed_response.functions]
     stable_handoff_runs = [
-        run
-        if run.tool_call.call_id in duplicate_queued_call_ids
-        else ToolRunHandoff(
+        ToolRunHandoff(
             handoff=run.handoff,
             tool_call=run.tool_call.model_copy(deep=True),
         )
@@ -2013,11 +1964,9 @@ async def resolve_interrupted_turn(
             set(),
         ).add(lookup_key)
     for function_run in stable_function_runs:
-        if function_run.tool_call.call_id not in duplicate_queued_call_ids:
-            canonical_queued_function_calls[function_run.tool_call.call_id] = function_run.tool_call
+        canonical_queued_function_calls[function_run.tool_call.call_id] = function_run.tool_call
     for response_call in authoritative_response_function_calls:
-        if response_call.call_id not in duplicate_queued_call_ids:
-            canonical_queued_function_calls.setdefault(response_call.call_id, response_call)
+        canonical_queued_function_calls.setdefault(response_call.call_id, response_call)
     queued_function_call_ids = {
         call_id
         for call_ids in queued_function_call_ids_by_lookup_key.values()
@@ -2302,11 +2251,7 @@ async def resolve_interrupted_turn(
         tool for tool in resolved_function_tools if id(tool) in local_function_tool_ids
     ]
 
-    stale_functions = {
-        run.tool_call.call_id: run
-        for run in stable_function_runs
-        if run.tool_call.call_id not in duplicate_queued_call_ids
-    }
+    stale_functions = {run.tool_call.call_id: run for run in stable_function_runs}
     executed_handoff_call_ids = {
         executed_handoff_call_id
         for item in original_pre_step_items
@@ -2319,11 +2264,7 @@ async def resolve_interrupted_turn(
 
     def _append_reconciliation_call(call: ResponseFunctionToolCall) -> None:
         call_id = call.call_id
-        if (
-            call_id in duplicate_queued_call_ids
-            or call_id in reconciled_call_ids
-            or call_id in executed_handoff_call_ids
-        ):
+        if call_id in reconciled_call_ids or call_id in executed_handoff_call_ids:
             return
         stale_run = stale_functions.get(call_id)
         nested_result = (
@@ -2386,7 +2327,7 @@ async def resolve_interrupted_turn(
     processed_response.custom_tool_calls = [
         run
         for run in processed_response.custom_tool_calls
-        if _custom_tool_output_exists(_custom_call_id_from_run(run))
+        if _custom_tool_output_exists(_native_call_id(run))
     ]
     processed_response.custom_tool_calls.extend(classified.custom_tool_calls)
     rejected_custom_approval_outputs: list[RunItem] = []
@@ -2593,37 +2534,14 @@ async def resolve_interrupted_turn(
             if approval_status is None:
                 _add_pending_interruption(approval_record)
             elif approval_status is False:
-                rejection_call = cast(
-                    ResponseFunctionToolCall,
-                    approval_record.raw_item,
+                await _record_function_rejection(
+                    call_id, cast(ResponseFunctionToolCall, approval_record.raw_item)
                 )
-                rejection_message = await resolve_approval_rejection_message(
-                    context_wrapper=context_wrapper,
-                    run_config=run_config,
-                    tool_call=rejection_call,
-                    tool_type="function",
-                    tool_name=get_tool_call_trace_name(rejection_call) or rejection_call.name,
-                    call_id=call_id,
-                    tool_namespace=get_tool_call_namespace(rejection_call),
-                    tool_lookup_key=approval_record.tool_lookup_key,
-                    existing_pending=approval_record,
-                )
-                rejected_function_outputs.append(
-                    function_rejection_item(
-                        public_agent,
-                        rejection_call,
-                        rejection_message=rejection_message,
-                        output_json_schema=None,
-                        scope_id=tool_state_scope_id,
-                        tool_origin=approval_record.tool_origin,
-                    )
-                )
-                rejected_function_call_ids.add(call_id)
 
     collector_owned_call_ids = {
-        *(_shell_call_id_from_run(run) for run in processed_response.shell_calls),
-        *(_apply_patch_call_id_from_run(run) for run in processed_response.apply_patch_calls),
-        *(_custom_call_id_from_run(run) for run in processed_response.custom_tool_calls),
+        *(_native_call_id(run) for run in processed_response.shell_calls),
+        *(_native_call_id(run) for run in processed_response.apply_patch_calls),
+        *(_native_call_id(run) for run in processed_response.custom_tool_calls),
         *(extract_mcp_request_id_from_run(run) for run in processed_response.mcp_approval_requests),
     }
     for original_approval in pending_approval_items:
@@ -2738,48 +2656,19 @@ async def resolve_interrupted_turn(
 
     pending_computer_actions: list[ToolRunComputerAction] = []
     for action in processed_response.computer_actions:
-        call_id = _computer_call_id_from_run(action)
-        if _computer_output_exists(call_id):
+        call_id = _native_call_id(action)
+        if _has_output_item(call_id, "computer_call_output"):
             continue
         pending_computer_actions.append(action)
 
-    approved_shell_calls, rejected_shell_results = await _collect_runs_by_approval(
-        processed_response.shell_calls,
-        call_id_extractor=_shell_call_id_from_run,
-        tool_name_resolver=_shell_tool_name,
-        rejection_builder=_build_shell_rejection,
-        context_wrapper=context_wrapper,
-        approval_items_by_call_id=approval_items_by_call_id,
-        agent=public_agent,
-        pending_interruption_adder=_add_pending_interruption,
-        needs_approval_checker=_shell_needs_approval,
-        output_exists_checker=_shell_output_exists,
+    approved_shell_calls, rejected_shell_results = await _collect_native_runs(
+        processed_response.shell_calls, "shell"
     )
-
-    approved_apply_patch_calls, rejected_apply_patch_results = await _collect_runs_by_approval(
-        processed_response.apply_patch_calls,
-        call_id_extractor=_apply_patch_call_id_from_run,
-        tool_name_resolver=_apply_patch_tool_name,
-        rejection_builder=_build_apply_patch_rejection,
-        context_wrapper=context_wrapper,
-        approval_items_by_call_id=approval_items_by_call_id,
-        agent=public_agent,
-        pending_interruption_adder=_add_pending_interruption,
-        needs_approval_checker=_apply_patch_needs_approval,
-        output_exists_checker=_apply_patch_output_exists,
+    approved_apply_patch_calls, rejected_apply_patch_results = await _collect_native_runs(
+        processed_response.apply_patch_calls, "apply_patch"
     )
-
-    approved_custom_tool_calls, rejected_custom_tool_results = await _collect_runs_by_approval(
-        processed_response.custom_tool_calls,
-        call_id_extractor=_custom_call_id_from_run,
-        tool_name_resolver=_custom_tool_name,
-        rejection_builder=_build_custom_rejection,
-        context_wrapper=context_wrapper,
-        approval_items_by_call_id=approval_items_by_call_id,
-        agent=public_agent,
-        pending_interruption_adder=_add_pending_interruption,
-        needs_approval_checker=_custom_tool_needs_approval,
-        output_exists_checker=_custom_tool_output_exists,
+    approved_custom_tool_calls, rejected_custom_tool_results = await _collect_native_runs(
+        processed_response.custom_tool_calls, "custom"
     )
 
     plan = _build_plan_for_resume_turn(
@@ -2833,10 +2722,41 @@ async def resolve_interrupted_turn(
 
     accepting_outputs = True
 
+    def _checkpoint_items(items: list[RunItem], accepted_item: RunItem | None = None) -> None:
+        """Publish accepted work before a later callback can fail."""
+        if run_state is not None:
+            run_state._generated_items = order_current_turn_tool_outputs(
+                [*original_pre_step_items, *items],
+                start=generated_output_start,
+                call_positions=call_positions,
+                published_items=(
+                    run_state._session_items[session_output_start:]
+                    if session_output_start is not None
+                    else ()
+                ),
+            )
+            if accepted_item is not None:
+                run_state._tool_input_guardrail_results = [
+                    *prior_input_results,
+                    *tool_input_guardrail_results,
+                ]
+                run_state._tool_output_guardrail_results = [
+                    *prior_output_results,
+                    *tool_output_guardrail_results,
+                ]
+            # Completed outputs and hosted approval responses must reach the held
+            # batch now: retry skips them, including after post-output hook failure.
+            extend_held_session_write(
+                run_state,
+                run_items=items,
+                reasoning_item_id_policy=run_state._reasoning_item_id_policy,
+            )
+        _register_tool_call_items(
+            context_wrapper, [accepted_item] if accepted_item is not None else items
+        )
+
     def _commit_tool_output(item: RunItem) -> None:
-        if not accepting_outputs:
-            return
-        if any(existing is item for existing in committed_tool_outputs):
+        if not accepting_outputs or any(existing is item for existing in committed_tool_outputs):
             return
         committed_tool_outputs.append(item)
         if run_state is not None:
@@ -2848,57 +2768,27 @@ async def resolve_interrupted_turn(
                 and processed_response.tool_output_guardrail_result_start is None
             ):
                 processed_response.tool_output_guardrail_result_start = len(prior_output_results)
-            run_state._generated_items = order_current_turn_tool_outputs(
-                [*original_pre_step_items, *committed_tool_outputs],
-                start=generated_output_start,
-                call_positions=call_positions,
-                published_items=(
-                    run_state._session_items[session_output_start:]
-                    if session_output_start is not None
-                    else ()
-                ),
-            )
-            run_state._tool_input_guardrail_results = [
-                *prior_input_results,
-                *tool_input_guardrail_results,
-            ]
-            run_state._tool_output_guardrail_results = [
-                *prior_output_results,
-                *tool_output_guardrail_results,
-            ]
-            # The approved tool's side effect is done and its output is committed, so
-            # the withheld batch takes it at this boundary rather than at the turn
-            # exit. A post-output callback that raises (``custom_data_extractor``,
-            # ``on_tool_end``) leaves a retry that skips the completed invocation and
-            # produces no new session items, and the batch would otherwise settle, or
-            # be discarded as an emptied turn, without the output the tool produced.
-            extend_held_session_write(
-                run_state,
-                run_items=committed_tool_outputs,
-                reasoning_item_id_policy=run_state._reasoning_item_id_policy,
-            )
-        _register_tool_call_items(context_wrapper, [item])
+        _checkpoint_items(committed_tool_outputs, accepted_item=item)
 
-    try:
-        (
-            function_results,
-            tool_input_guardrail_results,
-            tool_output_guardrail_results,
-            computer_results,
-            custom_tool_results,
-            shell_results,
-            apply_patch_results,
-            _local_shell_results,
-        ) = await _execute_tool_plan(
-            plan=plan,
-            bindings=bindings,
-            hooks=hooks,
-            context_wrapper=context_wrapper,
-            run_config=run_config,
-            tool_output_committer=_commit_tool_output,
+    outcome = _ToolTurnOutcome(
+        SingleStepResult(
+            original_input=original_input,
+            model_response=new_response,
+            pre_step_items=original_pre_step_items,
+            new_step_items=[],
+            next_step=NextStepRunAgain(),
             tool_input_guardrail_results=tool_input_guardrail_results,
             tool_output_guardrail_results=tool_output_guardrail_results,
-        )
+        ),
+        public_agent,
+        hooks,
+        context_wrapper,
+        run_config,
+        run_state,
+        server_manages_conversation,
+    )
+    try:
+        await outcome.execute(plan, bindings, _commit_tool_output)
     except BaseException:
         accepting_outputs = False
         if run_state is not None and not server_manages_conversation:
@@ -2913,12 +2803,7 @@ async def resolve_interrupted_turn(
             ]
         raise
 
-    for interruption in _collect_tool_interruptions(
-        function_results=function_results,
-        custom_tool_results=custom_tool_results,
-        shell_results=shell_results,
-        apply_patch_results=apply_patch_results,
-    ):
+    for interruption in outcome.interruptions():
         _add_pending_interruption(interruption)
 
     # Planning used the complete checkpoint to skip completed calls. Move recovered
@@ -2931,16 +2816,8 @@ async def resolve_interrupted_turn(
     for item in recovered_outputs:
         append_if_new(item)
 
-    function_result_items = _build_tool_result_items(
-        function_results=function_results,
-        computer_results=[],
-        custom_tool_results=[],
-        shell_results=[],
-        apply_patch_results=[],
-        local_shell_results=[],
-    )
     function_outcomes = [
-        *function_result_items,
+        *outcome.function_items,
         *missing_output_items,
         *rejected_function_outputs,
     ]
@@ -2952,14 +2829,7 @@ async def resolve_interrupted_turn(
     )
     for item in function_outcomes:
         append_if_new(item)
-    for item in _build_tool_result_items(
-        function_results=[],
-        computer_results=computer_results,
-        custom_tool_results=custom_tool_results,
-        shell_results=shell_results,
-        apply_patch_results=apply_patch_results,
-        local_shell_results=[],
-    ):
+    for item in outcome.native_items:
         append_if_new(item)
     for pending_item in pending_interruptions:
         append_if_new(pending_item)
@@ -2974,32 +2844,11 @@ async def resolve_interrupted_turn(
     for approved_response in plan.approved_mcp_responses:
         append_if_new(approved_response)
 
-    def _checkpoint_new_items() -> None:
-        if run_state is not None:
-            run_state._generated_items = order_current_turn_tool_outputs(
-                [*original_pre_step_items, *new_items],
-                start=generated_output_start,
-                call_positions=call_positions,
-                published_items=(
-                    run_state._session_items[session_output_start:]
-                    if session_output_start is not None
-                    else ()
-                ),
-            )
-            # A retry skips checkpointed results, including hosted approval responses.
-            # Retain them in the withheld batch before later callbacks can fail.
-            extend_held_session_write(
-                run_state,
-                run_items=new_items,
-                reasoning_item_id_policy=run_state._reasoning_item_id_policy,
-            )
-        _register_tool_call_items(context_wrapper, new_items)
-
-    _checkpoint_new_items()
+    _checkpoint_items(new_items)
 
     def _commit_missing_state(result: SingleStepResult) -> SingleStepResult:
         result.has_recovered_tool_outputs = bool(recovered_outputs)
-        _checkpoint_new_items()
+        _checkpoint_items(new_items)
         if missing_function_call_ids:
             processed_response.functions = [
                 run
@@ -3012,19 +2861,12 @@ async def resolve_interrupted_turn(
             run_state._terminal_unrecoverable = False
         return result
 
+    outcome.step.pre_step_items = original_pre_step_items
+    outcome.step.new_step_items = new_items
     processed_response.interruptions = pending_interruptions
     if pending_interruptions:
         return _commit_missing_state(
-            SingleStepResult(
-                original_input=original_input,
-                model_response=new_response,
-                pre_step_items=original_pre_step_items,
-                new_step_items=new_items,
-                next_step=NextStepInterruption(interruptions=list(pending_interruptions)),
-                tool_input_guardrail_results=tool_input_guardrail_results,
-                tool_output_guardrail_results=tool_output_guardrail_results,
-                processed_response=processed_response,
-            )
+            outcome.interrupt(list(pending_interruptions), processed_response)
         )
 
     await _append_mcp_callback_results(
@@ -3033,7 +2875,7 @@ async def resolve_interrupted_turn(
         context_wrapper=context_wrapper,
         append_item=append_if_new,
     )
-    _checkpoint_new_items()
+    _checkpoint_items(new_items)
     (
         pending_hosted_mcp_approvals,
         pending_hosted_mcp_approval_ids,
@@ -3076,41 +2918,27 @@ async def resolve_interrupted_turn(
         or handoff.tool_call.call_id not in executed_handoff_call_ids
     ]
 
+    def _commit_handoff_output(_handoff_output: HandoffOutputItem, new_agent: Agent[Any]) -> None:
+        _checkpoint_items(new_items)
+        if run_state is not None:
+            run_state._current_agent = new_agent
+
+    outcome.step.pre_step_items = pre_step_items
     if pending_handoffs:
-
-        def _commit_handoff_output(
-            _handoff_output: HandoffOutputItem,
-            new_agent: Agent[Any],
-        ) -> None:
-            _checkpoint_new_items()
-            if run_state is not None:
-                run_state._current_agent = new_agent
-
-        return _commit_missing_state(
-            await execute_handoffs_call(
-                public_agent=public_agent,
-                original_input=original_input,
-                pre_step_items=pre_step_items,
-                new_step_items=new_items,
-                new_response=new_response,
-                run_handoffs=pending_handoffs,
-                hooks=hooks,
-                context_wrapper=context_wrapper,
-                run_config=run_config,
-                server_manages_conversation=server_manages_conversation,
-                nest_handoff_history_fn=nest_handoff_history_fn,
-                tool_input_guardrail_results=tool_input_guardrail_results,
-                tool_output_guardrail_results=tool_output_guardrail_results,
-                handoff_output_committer=_commit_handoff_output,
-                run_state=run_state,
-            )
+        handoff_result = await outcome.finish_tools(
+            [],
+            pending_handoffs,
+            nest_handoff_history_fn=nest_handoff_history_fn,
+            handoff_output_committer=_commit_handoff_output,
         )
+        assert handoff_result is not None
+        return _commit_missing_state(handoff_result)
 
     # Completed siblings are deliberately skipped during resumed execution, but their
     # results still participate in the interrupted turn's final-output decision.
     results_by_call_id = {
         extract_tool_call_id(result.run_item.raw_item): result
-        for result in function_results
+        for result in outcome.function_results
         if result.run_item is not None
     }
     completed_outputs = {
@@ -3135,32 +2963,59 @@ async def resolve_interrupted_turn(
                 )
             )
 
-    tool_final_output = await _maybe_finalize_from_tool_results(
-        public_agent=public_agent,
-        original_input=original_input,
-        new_response=new_response,
-        pre_step_items=pre_step_items,
-        new_step_items=new_items,
-        function_results=turn_function_results,
-        hooks=hooks,
-        context_wrapper=context_wrapper,
-        tool_input_guardrail_results=tool_input_guardrail_results,
-        tool_output_guardrail_results=tool_output_guardrail_results,
-    )
-    if tool_final_output is not None:
-        return _commit_missing_state(tool_final_output)
-
+    tool_final_output = await outcome.finish_tools(turn_function_results, [])
     return _commit_missing_state(
-        SingleStepResult(
-            original_input=original_input,
-            model_response=new_response,
-            pre_step_items=pre_step_items,
-            new_step_items=new_items,
-            next_step=NextStepRunAgain(),
-            tool_input_guardrail_results=tool_input_guardrail_results,
-            tool_output_guardrail_results=tool_output_guardrail_results,
-        )
+        tool_final_output if tool_final_output is not None else outcome.step
     )
+
+
+class _ResponseToolIndex:
+    """Keep response routing and failure preflight on the same tool bindings."""
+
+    def __init__(self, all_tools: Sequence[Tool], handoffs: Sequence[Handoff]) -> None:
+        self.handoffs = {handoff.tool_name: handoff for handoff in handoffs}
+        self.functions = build_function_tool_lookup_map(
+            [tool for tool in all_tools if isinstance(tool, FunctionTool)]
+        )
+        self.custom = {tool.name: tool for tool in all_tools if isinstance(tool, CustomTool)}
+        self.computer = next((tool for tool in all_tools if isinstance(tool, ComputerTool)), None)
+        self.local_shell = next(
+            (tool for tool in all_tools if isinstance(tool, LocalShellTool)), None
+        )
+        self.shell = next((tool for tool in all_tools if isinstance(tool, ShellTool)), None)
+        self.apply_patch = next(
+            (tool for tool in all_tools if isinstance(tool, ApplyPatchTool)), None
+        )
+        self.code_interpreter = next(
+            (tool for tool in all_tools if isinstance(tool, CodeInterpreterTool)),
+            None,
+        )
+        self.programmatic = next(
+            (tool for tool in all_tools if isinstance(tool, ProgrammaticToolCallingTool)), None
+        )
+        self.mcp = {
+            tool.tool_config["server_label"]: tool
+            for tool in all_tools
+            if isinstance(tool, HostedMCPTool)
+        }
+
+    def apply_patch_fallback(
+        self, output: Any, *, allow_function: bool = True
+    ) -> dict[str, Any] | None:
+        if isinstance(output, ResponseCustomToolCall):
+            if output.name in self.custom:
+                return None
+        elif isinstance(output, ResponseFunctionToolCall):
+            if (
+                not allow_function
+                or get_function_tool_lookup_key_for_call(output) in self.functions
+            ):
+                return None
+        else:
+            return None
+        if not is_apply_patch_name(output.name, self.apply_patch):
+            return None
+        return normalize_apply_patch_fallback_call(output)
 
 
 def process_model_response(
@@ -3176,39 +3031,70 @@ def process_model_response(
     server_managed_input_items: Sequence[Any] | None = None,
     allow_apply_patch_function_fallback: bool = True,
 ) -> ProcessedResponse:
-    items: list[RunItem] = []
+    from typing import NoReturn
 
-    run_handoffs = []
-    functions = []
-    computer_actions = []
-    custom_tool_calls = []
-    local_shell_calls = []
-    shell_calls = []
-    apply_patch_calls = []
-    mcp_approval_requests = []
-    function_tools_not_found = []
-    tools_used: list[str] = []
-    handoff_map = {handoff.tool_name: handoff for handoff in handoffs}
-    function_map = build_function_tool_lookup_map(
-        [tool for tool in all_tools if isinstance(tool, FunctionTool)]
+    def fail(message: str, error_message: str, data: dict[str, Any] | None = None) -> NoReturn:
+        _error_tracing.attach_error_to_current_span(
+            SpanError(message=message, data=data if data is not None else {})
+        )
+        raise ModelBehaviorError(error_message)
+
+    processed = ProcessedResponse(
+        new_items=[],
+        handoffs=[],
+        functions=[],
+        computer_actions=[],
+        local_shell_calls=[],
+        shell_calls=[],
+        apply_patch_calls=[],
+        tools_used=[],
+        mcp_approval_requests=[],
+        interruptions=[],
     )
-    custom_tool_map = {tool.name: tool for tool in all_tools if isinstance(tool, CustomTool)}
-    computer_tool = next((tool for tool in all_tools if isinstance(tool, ComputerTool)), None)
-    local_shell_tool = next((tool for tool in all_tools if isinstance(tool, LocalShellTool)), None)
-    shell_tool = next((tool for tool in all_tools if isinstance(tool, ShellTool)), None)
-    apply_patch_tool = next((tool for tool in all_tools if isinstance(tool, ApplyPatchTool)), None)
-    code_interpreter_tool = next(
-        (tool for tool in all_tools if isinstance(tool, CodeInterpreterTool)),
-        None,
-    )
-    programmatic_tool = next(
-        (tool for tool in all_tools if isinstance(tool, ProgrammaticToolCallingTool)), None
-    )
-    hosted_mcp_server_map = {
-        tool.tool_config["server_label"]: tool
-        for tool in all_tools
-        if isinstance(tool, HostedMCPTool)
-    }
+    tools = _ResponseToolIndex(all_tools, handoffs)
+
+    def check_caller(
+        output: Any,
+        tool_name: str,
+        allowed_callers: Sequence[Literal["direct", "programmatic"]] | None = None,
+    ) -> None:
+        ensure_tool_caller_allowed(
+            tool_call=output,
+            allowed_callers=allowed_callers,
+            tool_name=tool_name,
+            agent_name=agent.name,
+        )
+
+    def add_call(
+        output: Any,
+        tool_name: str,
+        allowed_callers: Sequence[Literal["direct", "programmatic"]] | None = None,
+        *,
+        resolved_tool_name: str | None = None,
+    ) -> None:
+        check_caller(output, tool_name, allowed_callers)
+        processed.new_items.append(
+            ToolCallItem(raw_item=output, agent=agent, _resolved_tool_name=resolved_tool_name)
+        )
+        processed.tools_used.append(tool_name)
+
+    def queue_apply_patch(output: Any) -> None:
+        if tools.apply_patch is None:
+            processed.tools_used.append("apply_patch")
+            fail(
+                "Apply patch tool not found",
+                "Model produced apply_patch call without an apply_patch tool.",
+            )
+        add_call(
+            output,
+            tools.apply_patch.name,
+            tools.apply_patch.allowed_callers,
+            resolved_tool_name=tools.apply_patch.name,
+        )
+        processed.apply_patch_calls.append(
+            ToolRunApplyPatchCall(tool_call=output, apply_patch_tool=tools.apply_patch)
+        )
+
     hosted_mcp_tool_metadata = collect_mcp_list_tools_metadata(existing_items or ())
     hosted_mcp_tool_metadata.update(collect_mcp_list_tools_metadata(response.output))
 
@@ -3229,21 +3115,16 @@ def process_model_response(
         is_program_owned = get_mapping_or_attr(caller, "type") == "program"
         if (
             output_type in ("program", "program_output") or is_program_owned
-        ) and programmatic_tool is None:
-            tools_used.append("programmatic_tool_calling")
-            _error_tracing.attach_error_to_current_span(
-                SpanError(
-                    message="Programmatic tool not found",
-                    data={},
-                )
-            )
-            raise ModelBehaviorError(
-                f"Model produced {output_type} item without a programmatic_tool_calling tool."
+        ) and tools.programmatic is None:
+            processed.tools_used.append("programmatic_tool_calling")
+            fail(
+                "Programmatic tool not found",
+                f"Model produced {output_type} item without a programmatic_tool_calling tool.",
             )
         if is_program_owned:
             ensure_programmatic_tool_call_parent(
                 tool_call=output,
-                programmatic_tool_present=programmatic_tool is not None,
+                programmatic_tool_present=tools.programmatic is not None,
                 program_call_ids=program_call_ids,
                 completed_program_call_ids=(
                     completed_program_call_ids | response_completed_program_call_ids
@@ -3253,74 +3134,56 @@ def process_model_response(
         if output_type == "program":
             call_id = get_mapping_or_attr(output, "call_id")
             if not isinstance(call_id, str) or not call_id:
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Program call ID missing",
-                        data={"call_id": call_id},
-                    )
+                fail(
+                    "Program call ID missing",
+                    "Model produced program item without a valid call_id.",
+                    {"call_id": call_id},
                 )
-                raise ModelBehaviorError("Model produced program item without a valid call_id.")
             program_call_ids.add(call_id)
-            items.append(ToolCallItem(raw_item=cast(Program, output), agent=agent))
-            tools_used.append("programmatic_tool_calling")
+            processed.new_items.append(ToolCallItem(raw_item=cast(Program, output), agent=agent))
+            processed.tools_used.append("programmatic_tool_calling")
             continue
         if output_type == "program_output":
             call_id = get_mapping_or_attr(output, "call_id")
             if not isinstance(call_id, str) or call_id not in program_call_ids:
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Program parent not found",
-                        data={
-                            "output_type": output_type,
-                            "call_id": call_id,
-                        },
-                    )
-                )
-                raise ModelBehaviorError(
-                    "Model produced program_output item that does not match a parent program item."
+                fail(
+                    "Program parent not found",
+                    "Model produced program_output item that does not match a parent program item.",
+                    {
+                        "output_type": output_type,
+                        "call_id": call_id,
+                    },
                 )
             if call_id in completed_program_call_ids:
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Program parent already completed",
-                        data={
-                            "output_type": output_type,
-                            "call_id": call_id,
-                        },
-                    )
-                )
-                raise ModelBehaviorError(
-                    "Model produced program_output item whose parent program is already completed."
+                fail(
+                    "Program parent already completed",
+                    "Model produced program_output item whose parent program is already completed.",
+                    {
+                        "output_type": output_type,
+                        "call_id": call_id,
+                    },
                 )
             status = get_mapping_or_attr(output, "status")
             if status not in ("completed", "incomplete"):
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Program output status invalid",
-                        data={
-                            "call_id": call_id,
-                            "status": status,
-                        },
-                    )
-                )
-                raise ModelBehaviorError(
-                    "Model produced program_output item without a valid status."
+                fail(
+                    "Program output status invalid",
+                    "Model produced program_output item without a valid status.",
+                    {
+                        "call_id": call_id,
+                        "status": status,
+                    },
                 )
             result = get_mapping_or_attr(output, "result")
             if not isinstance(result, str):
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Program output result invalid",
-                        data={
-                            "call_id": call_id,
-                            "result_type": type(result).__name__,
-                        },
-                    )
+                fail(
+                    "Program output result invalid",
+                    "Model produced program_output item without a string result.",
+                    {
+                        "call_id": call_id,
+                        "result_type": type(result).__name__,
+                    },
                 )
-                raise ModelBehaviorError(
-                    "Model produced program_output item without a string result."
-                )
-            items.append(
+            processed.new_items.append(
                 ToolCallOutputItem(
                     raw_item=cast(ProgramOutput, output),
                     output=result,
@@ -3329,7 +3192,13 @@ def process_model_response(
             )
             if status == "completed":
                 completed_program_call_ids.add(call_id)
-            tools_used.append("programmatic_tool_calling")
+            processed.tools_used.append("programmatic_tool_calling")
+            continue
+        fallback_call = tools.apply_patch_fallback(
+            output, allow_function=allow_apply_patch_function_fallback
+        )
+        if fallback_call is not None:
+            queue_apply_patch(fallback_call)
             continue
         if output_type == "shell_call":
             if isinstance(output, dict):
@@ -3347,59 +3216,42 @@ def process_model_response(
                     "created_by": get_mapping_or_attr(output, "created_by"),
                 }
             shell_call_raw.pop("created_by", None)
-            if shell_tool is None:
-                tools_used.append("shell")
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Shell tool not found",
-                        data={},
-                    )
-                )
-                raise ModelBehaviorError("Model produced shell call without a shell tool.")
-            items.append(
+            if tools.shell is None:
+                processed.tools_used.append("shell")
+                fail("Shell tool not found", "Model produced shell call without a shell tool.")
+            processed.new_items.append(
                 ToolCallItem(
                     raw_item=cast(Any, shell_call_raw),
                     agent=agent,
-                    _resolved_tool_name=shell_tool.name,
+                    _resolved_tool_name=tools.shell.name,
                 )
             )
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=shell_tool.allowed_callers,
-                tool_name=shell_tool.name,
-                agent_name=agent.name,
-            )
-            tools_used.append(shell_tool.name)
-            shell_environment = shell_tool.environment
+            check_caller(output, tools.shell.name, tools.shell.allowed_callers)
+            processed.tools_used.append(tools.shell.name)
+            shell_environment = tools.shell.environment
             if shell_environment is None or shell_environment["type"] != "local":
                 logger.debug(
-                    "Skipping local shell execution for hosted shell tool %s", shell_tool.name
+                    "Skipping local shell execution for hosted shell tool %s", tools.shell.name
                 )
                 continue
-            if shell_tool.executor is None:
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Local shell executor not found",
-                        data={},
-                    )
-                )
-                raise ModelBehaviorError(
-                    "Model produced local shell call without a local shell executor."
+            if tools.shell.executor is None:
+                fail(
+                    "Local shell executor not found",
+                    "Model produced local shell call without a local shell executor.",
                 )
             call_identifier = get_mapping_or_attr(output, "call_id")
             logger.debug("Queuing shell_call %s", call_identifier)
-            shell_calls.append(ToolRunShellCall(tool_call=output, shell_tool=shell_tool))
+            processed.shell_calls.append(ToolRunShellCall(tool_call=output, shell_tool=tools.shell))
             continue
         if output_type == "shell_call_output" and isinstance(
             output, dict | ResponseFunctionShellToolCallOutput
         ):
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=shell_tool.allowed_callers if shell_tool is not None else None,
-                tool_name=shell_tool.name if shell_tool is not None else "shell",
-                agent_name=agent.name,
+            check_caller(
+                output,
+                tools.shell.name if tools.shell is not None else "shell",
+                tools.shell.allowed_callers if tools.shell is not None else None,
             )
-            tools_used.append(shell_tool.name if shell_tool is not None else "shell")
+            processed.tools_used.append(tools.shell.name if tools.shell is not None else "shell")
             if isinstance(output, dict):
                 shell_output_raw = dict(output)
             else:
@@ -3410,7 +3262,7 @@ def process_model_response(
                 for shell_output in shell_outputs:
                     if isinstance(shell_output, dict):
                         shell_output.pop("created_by", None)
-            items.append(
+            processed.new_items.append(
                 ToolCallOutputItem(
                     raw_item=cast(Any, shell_output_raw),
                     output=shell_output_raw.get("output"),
@@ -3433,40 +3285,9 @@ def process_model_response(
                     "created_by": get_mapping_or_attr(output, "created_by"),
                 }
             apply_patch_call_raw.pop("created_by", None)
-            if apply_patch_tool is not None:
-                ensure_tool_caller_allowed(
-                    tool_call=apply_patch_call_raw,
-                    allowed_callers=apply_patch_tool.allowed_callers,
-                    tool_name=apply_patch_tool.name,
-                    agent_name=agent.name,
-                )
-                items.append(
-                    ToolCallItem(
-                        raw_item=cast(Any, apply_patch_call_raw),
-                        agent=agent,
-                        _resolved_tool_name=apply_patch_tool.name,
-                    )
-                )
-                tools_used.append(apply_patch_tool.name)
-                call_identifier = get_mapping_or_attr(apply_patch_call_raw, "call_id")
-                logger.debug("Queuing apply_patch_call %s", call_identifier)
-                apply_patch_calls.append(
-                    ToolRunApplyPatchCall(
-                        tool_call=apply_patch_call_raw,
-                        apply_patch_tool=apply_patch_tool,
-                    )
-                )
-            else:
-                tools_used.append("apply_patch")
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Apply patch tool not found",
-                        data={},
-                    )
-                )
-                raise ModelBehaviorError(
-                    "Model produced apply_patch call without an apply_patch tool."
-                )
+            queue_apply_patch(apply_patch_call_raw)
+            call_identifier = get_mapping_or_attr(apply_patch_call_raw, "call_id")
+            logger.debug("Queuing apply_patch_call %s", call_identifier)
             continue
         if output_type == "compaction":
             if isinstance(output, dict):
@@ -3477,17 +3298,12 @@ def process_model_response(
                 logger.warning("Unexpected compaction output type, ignoring: %s", type(output))
                 continue
             compaction_raw.pop("created_by", None)
-            items.append(
+            processed.new_items.append(
                 CompactionItem(agent=agent, raw_item=cast(TResponseInputItem, compaction_raw))
             )
             continue
         if output_type == "tool_search_call":
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=None,
-                tool_name="tool_search",
-                agent_name=agent.name,
-            )
+            check_caller(output, "tool_search")
             tool_search_call_raw = coerce_tool_search_call_raw_item(output)
             if get_mapping_or_attr(tool_search_call_raw, "execution") == "client":
                 raise ModelBehaviorError(
@@ -3495,91 +3311,51 @@ def process_model_response(
                     "agent runner. Handle the tool_search_call yourself and return a matching "
                     "tool_search_output item with the same call_id."
                 )
-            items.append(ToolSearchCallItem(raw_item=tool_search_call_raw, agent=agent))
-            tools_used.append("tool_search")
+            processed.new_items.append(
+                ToolSearchCallItem(raw_item=tool_search_call_raw, agent=agent)
+            )
+            processed.tools_used.append("tool_search")
             continue
         if output_type == "tool_search_output":
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=None,
-                tool_name="tool_search",
-                agent_name=agent.name,
-            )
-            items.append(
+            check_caller(output, "tool_search")
+            processed.new_items.append(
                 ToolSearchOutputItem(
                     raw_item=coerce_tool_search_output_raw_item(output),
                     agent=agent,
                 )
             )
-            tools_used.append("tool_search")
+            processed.tools_used.append("tool_search")
             continue
         if isinstance(output, ResponseOutputMessage):
-            items.append(MessageOutputItem(raw_item=output, agent=agent))
+            processed.new_items.append(MessageOutputItem(raw_item=output, agent=agent))
         elif isinstance(output, ResponseFileSearchToolCall):
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=None,
-                tool_name="file_search",
-                agent_name=agent.name,
-            )
-            items.append(ToolCallItem(raw_item=output, agent=agent))
-            tools_used.append("file_search")
+            add_call(output, "file_search")
         elif isinstance(output, ResponseFunctionWebSearch):
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=None,
-                tool_name="web_search",
-                agent_name=agent.name,
-            )
-            items.append(ToolCallItem(raw_item=output, agent=agent))
-            tools_used.append("web_search")
+            add_call(output, "web_search")
         elif isinstance(output, ResponseReasoningItem):
-            items.append(ReasoningItem(raw_item=output, agent=agent))
+            processed.new_items.append(ReasoningItem(raw_item=output, agent=agent))
         elif isinstance(output, ResponseComputerToolCall):
-            if computer_tool is None:
-                tools_used.append("computer")
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Computer tool not found",
-                        data={},
-                    )
+            if tools.computer is None:
+                processed.tools_used.append("computer")
+                fail(
+                    "Computer tool not found",
+                    "Model produced computer action without a computer tool.",
                 )
-                raise ModelBehaviorError("Model produced computer action without a computer tool.")
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=None,
-                tool_name=computer_tool.name,
-                agent_name=agent.name,
-            )
-            items.append(
-                ToolCallItem(
-                    raw_item=output,
-                    agent=agent,
-                    _resolved_tool_name=computer_tool.name,
-                )
-            )
-            tools_used.append(computer_tool.name)
-            computer_actions.append(
-                ToolRunComputerAction(tool_call=output, computer_tool=computer_tool)
+            add_call(output, tools.computer.name, resolved_tool_name=tools.computer.name)
+            processed.computer_actions.append(
+                ToolRunComputerAction(tool_call=output, computer_tool=tools.computer)
             )
         elif isinstance(output, McpApprovalRequest):
-            if output.server_label not in hosted_mcp_server_map:
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="MCP server label not found",
-                        data={"server_label": output.server_label},
-                    )
+            if output.server_label not in tools.mcp:
+                fail(
+                    "MCP server label not found",
+                    f"MCP server label {output.server_label} not found",
+                    {"server_label": output.server_label},
                 )
-                raise ModelBehaviorError(f"MCP server label {output.server_label} not found")
-            server = hosted_mcp_server_map[output.server_label]
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=server.tool_config.get("allowed_callers"),
-                tool_name=server.name,
-                agent_name=agent.name,
-            )
-            items.append(MCPApprovalRequestItem(raw_item=output, agent=agent))
-            mcp_approval_requests.append(
+            server = tools.mcp[output.server_label]
+            check_caller(output, server.name, server.tool_config.get("allowed_callers"))
+            processed.new_items.append(MCPApprovalRequestItem(raw_item=output, agent=agent))
+            processed.mcp_approval_requests.append(
                 ToolRunMCPApprovalRequest(
                     request_item=output,
                     mcp_tool=server,
@@ -3592,32 +3368,22 @@ def process_model_response(
                     output.server_label,
                 )
         elif isinstance(output, McpListTools):
-            mcp_server = hosted_mcp_server_map.get(output.server_label)
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=(
-                    mcp_server.tool_config.get("allowed_callers")
-                    if mcp_server is not None
-                    else None
-                ),
-                tool_name=mcp_server.name if mcp_server is not None else "hosted_mcp",
-                agent_name=agent.name,
+            mcp_server = tools.mcp.get(output.server_label)
+            check_caller(
+                output,
+                mcp_server.name if mcp_server is not None else "hosted_mcp",
+                mcp_server.tool_config.get("allowed_callers") if mcp_server is not None else None,
             )
-            items.append(MCPListToolsItem(raw_item=output, agent=agent))
+            processed.new_items.append(MCPListToolsItem(raw_item=output, agent=agent))
         elif isinstance(output, McpCall):
-            mcp_server = hosted_mcp_server_map.get(output.server_label)
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=(
-                    mcp_server.tool_config.get("allowed_callers")
-                    if mcp_server is not None
-                    else None
-                ),
-                tool_name=mcp_server.name if mcp_server is not None else "hosted_mcp",
-                agent_name=agent.name,
+            mcp_server = tools.mcp.get(output.server_label)
+            check_caller(
+                output,
+                mcp_server.name if mcp_server is not None else "hosted_mcp",
+                mcp_server.tool_config.get("allowed_callers") if mcp_server is not None else None,
             )
             metadata = hosted_mcp_tool_metadata.get((output.server_label, output.name))
-            items.append(
+            processed.new_items.append(
                 ToolCallItem(
                     raw_item=output,
                     agent=agent,
@@ -3629,174 +3395,65 @@ def process_model_response(
                     ),
                 )
             )
-            tools_used.append("mcp")
+            processed.tools_used.append("mcp")
         elif isinstance(output, ImageGenerationCall):
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=None,
-                tool_name="image_generation",
-                agent_name=agent.name,
-            )
-            items.append(ToolCallItem(raw_item=output, agent=agent))
-            tools_used.append("image_generation")
+            add_call(output, "image_generation")
         elif isinstance(output, ResponseCodeInterpreterToolCall):
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=(
-                    code_interpreter_tool.tool_config.get("allowed_callers")
-                    if code_interpreter_tool is not None
-                    else None
-                ),
-                tool_name=(
-                    code_interpreter_tool.name
-                    if code_interpreter_tool is not None
-                    else "code_interpreter"
-                ),
-                agent_name=agent.name,
+            check_caller(
+                output,
+                tools.code_interpreter.name
+                if tools.code_interpreter is not None
+                else "code_interpreter",
+                tools.code_interpreter.tool_config.get("allowed_callers")
+                if tools.code_interpreter is not None
+                else None,
             )
-            items.append(ToolCallItem(raw_item=output, agent=agent))
-            tools_used.append("code_interpreter")
+            processed.new_items.append(ToolCallItem(raw_item=output, agent=agent))
+            processed.tools_used.append("code_interpreter")
         elif isinstance(output, LocalShellCall):
-            if local_shell_tool is not None:
-                ensure_tool_caller_allowed(
-                    tool_call=output,
-                    allowed_callers=None,
-                    tool_name=local_shell_tool.name,
-                    agent_name=agent.name,
-                )
-                items.append(
+            if tools.local_shell is not None:
+                check_caller(output, tools.local_shell.name)
+                processed.new_items.append(
                     ToolCallItem(
                         raw_item=output,
                         agent=agent,
-                        _resolved_tool_name=local_shell_tool.name,
+                        _resolved_tool_name=tools.local_shell.name,
                     )
                 )
-                tools_used.append("local_shell")
-                local_shell_calls.append(
-                    ToolRunLocalShellCall(tool_call=output, local_shell_tool=local_shell_tool)
+                processed.tools_used.append("local_shell")
+                processed.local_shell_calls.append(
+                    ToolRunLocalShellCall(tool_call=output, local_shell_tool=tools.local_shell)
                 )
-            elif shell_tool is not None:
-                ensure_tool_caller_allowed(
-                    tool_call=output,
-                    allowed_callers=shell_tool.allowed_callers,
-                    tool_name=shell_tool.name,
-                    agent_name=agent.name,
+            elif tools.shell is not None:
+                add_call(
+                    output,
+                    tools.shell.name,
+                    tools.shell.allowed_callers,
+                    resolved_tool_name=tools.shell.name,
                 )
-                items.append(
-                    ToolCallItem(
-                        raw_item=output,
-                        agent=agent,
-                        _resolved_tool_name=shell_tool.name,
-                    )
+                processed.shell_calls.append(
+                    ToolRunShellCall(tool_call=output, shell_tool=tools.shell)
                 )
-                tools_used.append(shell_tool.name)
-                shell_calls.append(ToolRunShellCall(tool_call=output, shell_tool=shell_tool))
             else:
-                tools_used.append("local_shell")
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Local shell tool not found",
-                        data={},
-                    )
-                )
-                raise ModelBehaviorError(
-                    "Model produced local shell call without a local shell tool."
+                processed.tools_used.append("local_shell")
+                fail(
+                    "Local shell tool not found",
+                    "Model produced local shell call without a local shell tool.",
                 )
         elif isinstance(output, ResponseCustomToolCall):
-            custom_tool = custom_tool_map.get(output.name)
+            custom_tool = tools.custom.get(output.name)
             if custom_tool is not None:
-                ensure_tool_caller_allowed(
-                    tool_call=output,
-                    allowed_callers=custom_tool.allowed_callers,
-                    tool_name=custom_tool.name,
-                    agent_name=agent.name,
-                )
-                items.append(ToolCallItem(raw_item=cast(Any, output), agent=agent))
-                tools_used.append(custom_tool.name)
-                custom_tool_calls.append(ToolRunCustom(tool_call=output, custom_tool=custom_tool))
-            elif is_apply_patch_name(output.name, apply_patch_tool):
-                pseudo_call = normalize_apply_patch_fallback_call(output)
-                assert pseudo_call is not None
-                if apply_patch_tool is not None:
-                    ensure_tool_caller_allowed(
-                        tool_call=pseudo_call,
-                        allowed_callers=apply_patch_tool.allowed_callers,
-                        tool_name=apply_patch_tool.name,
-                        agent_name=agent.name,
-                    )
-                    items.append(
-                        ToolCallItem(
-                            raw_item=cast(Any, pseudo_call),
-                            agent=agent,
-                            _resolved_tool_name=apply_patch_tool.name,
-                        )
-                    )
-                    tools_used.append(apply_patch_tool.name)
-                    apply_patch_calls.append(
-                        ToolRunApplyPatchCall(
-                            tool_call=pseudo_call,
-                            apply_patch_tool=apply_patch_tool,
-                        )
-                    )
-                else:
-                    tools_used.append("apply_patch")
-                    _error_tracing.attach_error_to_current_span(
-                        SpanError(
-                            message="Apply patch tool not found",
-                            data={},
-                        )
-                    )
-                    raise ModelBehaviorError(
-                        "Model produced apply_patch call without an apply_patch tool."
-                    )
-            else:
-                items.append(ToolCallItem(raw_item=cast(Any, output), agent=agent))
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Custom tool not found",
-                        data={"tool_name": output.name},
-                    )
-                )
-                raise ModelBehaviorError(f"Tool {output.name} not found in agent {agent.name}")
-        elif (
-            isinstance(output, ResponseFunctionToolCall)
-            and allow_apply_patch_function_fallback
-            and is_apply_patch_name(output.name, apply_patch_tool)
-            and get_function_tool_lookup_key_for_call(output) not in function_map
-        ):
-            pseudo_call = normalize_apply_patch_fallback_call(output)
-            assert pseudo_call is not None
-            if apply_patch_tool is not None:
-                ensure_tool_caller_allowed(
-                    tool_call=pseudo_call,
-                    allowed_callers=apply_patch_tool.allowed_callers,
-                    tool_name=apply_patch_tool.name,
-                    agent_name=agent.name,
-                )
-                items.append(
-                    ToolCallItem(
-                        raw_item=cast(Any, pseudo_call),
-                        agent=agent,
-                        _resolved_tool_name=apply_patch_tool.name,
-                    )
-                )
-                tools_used.append(apply_patch_tool.name)
-                apply_patch_calls.append(
-                    ToolRunApplyPatchCall(tool_call=pseudo_call, apply_patch_tool=apply_patch_tool)
+                add_call(output, custom_tool.name, custom_tool.allowed_callers)
+                processed.custom_tool_calls.append(
+                    ToolRunCustom(tool_call=output, custom_tool=custom_tool)
                 )
             else:
-                tools_used.append("apply_patch")
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Apply patch tool not found",
-                        data={},
-                    )
+                processed.new_items.append(ToolCallItem(raw_item=cast(Any, output), agent=agent))
+                fail(
+                    "Custom tool not found",
+                    f"Tool {output.name} not found in agent {agent.name}",
+                    {"tool_name": output.name},
                 )
-                raise ModelBehaviorError(
-                    "Model produced apply_patch call without an apply_patch tool."
-                )
-            continue
-
         elif not isinstance(output, ResponseFunctionToolCall):
             logger.warning("Unexpected output type, ignoring: %s", type(output))
             continue
@@ -3804,49 +3461,27 @@ def process_model_response(
         if not isinstance(output, ResponseFunctionToolCall):
             continue
 
-        tools_used.append(get_tool_call_trace_name(output) or output.name)
+        processed.tools_used.append(get_tool_call_trace_name(output) or output.name)
         qualified_output_name = get_tool_call_qualified_name(output)
 
-        if is_handoff_tool_call(output, handoff_map):
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=None,
-                tool_name=output.name,
-                agent_name=agent.name,
-            )
-            items.append(HandoffCallItem(raw_item=output, agent=agent))
+        if is_handoff_tool_call(output, tools.handoffs):
+            check_caller(output, output.name)
+            processed.new_items.append(HandoffCallItem(raw_item=output, agent=agent))
             handoff = ToolRunHandoff(
                 tool_call=output,
-                handoff=handoff_map[output.name],
+                handoff=tools.handoffs[output.name],
             )
-            run_handoffs.append(handoff)
+            processed.handoffs.append(handoff)
         else:
             lookup_key = get_function_tool_lookup_key_for_call(output)
-            func_tool = function_map.get(lookup_key) if lookup_key is not None else None
+            func_tool = tools.functions.get(lookup_key) if lookup_key is not None else None
+            caller_tool_name = qualified_output_name or (
+                func_tool.name if func_tool else output.name
+            )
+            if func_tool is None and output_schema is not None and output.name == "json_tool_call":
+                func_tool = build_litellm_json_tool_call(output)
+                caller_tool_name = func_tool.name
             if func_tool is None:
-                if output_schema is not None and output.name == "json_tool_call":
-                    synthetic_tool = build_litellm_json_tool_call(output)
-                    ensure_tool_caller_allowed(
-                        tool_call=output,
-                        allowed_callers=None,
-                        tool_name=synthetic_tool.name,
-                        agent_name=agent.name,
-                    )
-                    items.append(
-                        ToolCallItem(
-                            raw_item=output,
-                            agent=agent,
-                            description=synthetic_tool.description,
-                            tool_origin=get_function_tool_origin(synthetic_tool),
-                        )
-                    )
-                    functions.append(
-                        ToolRunFunction(
-                            tool_call=output,
-                            function_tool=synthetic_tool,
-                        )
-                    )
-                    continue
                 _error_tracing.attach_error_to_current_span(
                     SpanError(
                         message="Tool not found",
@@ -3857,8 +3492,8 @@ def process_model_response(
                     run_config.tool_not_found_behavior == "return_error_to_model"
                 ):
                     tool_name = qualified_output_name or output.name
-                    items.append(ToolCallItem(raw_item=output, agent=agent))
-                    function_tools_not_found.append(
+                    processed.new_items.append(ToolCallItem(raw_item=output, agent=agent))
+                    processed.function_tools_not_found.append(
                         ToolRunFunctionNotFound(tool_call=output, tool_name=tool_name)
                     )
                     continue
@@ -3867,13 +3502,8 @@ def process_model_response(
                 )
                 raise ModelBehaviorError(error)
 
-            ensure_tool_caller_allowed(
-                tool_call=output,
-                allowed_callers=func_tool.allowed_callers,
-                tool_name=qualified_output_name or func_tool.name,
-                agent_name=agent.name,
-            )
-            items.append(
+            check_caller(output, caller_tool_name, func_tool.allowed_callers)
+            processed.new_items.append(
                 ToolCallItem(
                     raw_item=output,
                     agent=agent,
@@ -3882,32 +3512,19 @@ def process_model_response(
                     tool_origin=get_function_tool_origin(func_tool),
                 )
             )
-            functions.append(
+            processed.functions.append(
                 ToolRunFunction(
                     tool_call=output,
                     function_tool=func_tool,
                 )
             )
 
-    return ProcessedResponse(
-        new_items=items,
-        handoffs=run_handoffs,
-        functions=functions,
-        computer_actions=computer_actions,
-        custom_tool_calls=custom_tool_calls,
-        local_shell_calls=local_shell_calls,
-        shell_calls=shell_calls,
-        apply_patch_calls=apply_patch_calls,
-        tools_used=tools_used,
-        mcp_approval_requests=mcp_approval_requests,
-        interruptions=[],
-        function_tools_not_found=function_tools_not_found,
-        mcp_tool_bindings={
-            run.tool_call.call_id: binding
-            for run in functions
-            if (binding := run.function_tool._mcp_tool_binding) is not None
-        },
-    )
+    processed.mcp_tool_bindings = {
+        run.tool_call.call_id: binding
+        for run in processed.functions
+        if (binding := run.function_tool._mcp_tool_binding) is not None
+    }
+    return processed
 
 
 def _preflight_response_invocations_after_processing_error(
@@ -3918,15 +3535,7 @@ def _preflight_response_invocations_after_processing_error(
     context_wrapper: RunContextWrapper[Any],
 ) -> None:
     """Reject call-ID reuse before reporting an unrelated response-processing error."""
-    handoff_map = {handoff.tool_name: handoff for handoff in handoffs}
-    function_map = build_function_tool_lookup_map(
-        [tool for tool in all_tools if isinstance(tool, FunctionTool)]
-    )
-    custom_tool_map = {tool.name: tool for tool in all_tools if isinstance(tool, CustomTool)}
-    computer_tool = next((tool for tool in all_tools if isinstance(tool, ComputerTool)), None)
-    local_shell_tool = next((tool for tool in all_tools if isinstance(tool, LocalShellTool)), None)
-    shell_tool = next((tool for tool in all_tools if isinstance(tool, ShellTool)), None)
-    apply_patch_tool = next((tool for tool in all_tools if isinstance(tool, ApplyPatchTool)), None)
+    tools = _ResponseToolIndex(all_tools, handoffs)
     response_identities: dict[str, tuple[str, str, str, str] | None] = {}
 
     for output in response.output:
@@ -3938,30 +3547,33 @@ def _preflight_response_invocations_after_processing_error(
 
         if isinstance(output, ResponseFunctionToolCall):
             tool_lookup_key = get_function_tool_lookup_key_for_call(output)
-            if is_handoff_tool_call(output, handoff_map):
+            if is_handoff_tool_call(output, tools.handoffs):
                 invocation_role = "handoff"
-            elif (
-                is_apply_patch_name(output.name, apply_patch_tool)
-                and tool_lookup_key not in function_map
-            ):
-                raw_item = normalize_apply_patch_fallback_call(output) or output
-                tool_name = apply_patch_tool.name if apply_patch_tool is not None else None
+            else:
+                fallback_call = tools.apply_patch_fallback(output)
+                if fallback_call is not None:
+                    raw_item = fallback_call
+                    tool_name = tools.apply_patch.name if tools.apply_patch is not None else None
         elif isinstance(output, ResponseCustomToolCall):
-            custom_tool = custom_tool_map.get(output.name)
+            custom_tool = tools.custom.get(output.name)
             if custom_tool is not None:
                 tool_name = custom_tool.name
-            elif is_apply_patch_name(output.name, apply_patch_tool):
-                raw_item = normalize_apply_patch_fallback_call(output) or output
-                tool_name = apply_patch_tool.name if apply_patch_tool is not None else None
+            else:
+                fallback_call = tools.apply_patch_fallback(output)
+                if fallback_call is not None:
+                    raw_item = fallback_call
+                    tool_name = tools.apply_patch.name if tools.apply_patch is not None else None
         elif output_type == "shell_call":
-            tool_name = shell_tool.name if shell_tool is not None else None
+            tool_name = tools.shell.name if tools.shell is not None else None
         elif isinstance(output, LocalShellCall):
-            selected_shell_tool = local_shell_tool if local_shell_tool is not None else shell_tool
+            selected_shell_tool = (
+                tools.local_shell if tools.local_shell is not None else tools.shell
+            )
             tool_name = selected_shell_tool.name if selected_shell_tool is not None else None
         elif output_type == "apply_patch_call":
-            tool_name = apply_patch_tool.name if apply_patch_tool is not None else None
+            tool_name = tools.apply_patch.name if tools.apply_patch is not None else None
         elif isinstance(output, ResponseComputerToolCall):
-            tool_name = computer_tool.name if computer_tool is not None else None
+            tool_name = tools.computer.name if tools.computer is not None else None
 
         call_identity = tool_invocation_call_id(raw_item)
         if call_identity is None:
