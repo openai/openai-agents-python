@@ -12297,6 +12297,8 @@ correction submitted before cancellation. Inspect the settled checkpoint before 
 agent_messages tables without changing their rows. Only completed plain
 user/assistant text messages are supported. Tool calls, tool results,
 privileged roles and other content fail before creating a v1 snapshot.
+If the session has AdvancedSQLiteSession branch metadata, the stored
+messages must match the main branch in order. Branches are not imported.
 The caller supplies the current agent; import disables the executor and
 makes no model requests. Continue with agent.session(storage=self,
 session_id=session_id, environment=None). An existing v1 ID is refused.</p>
