@@ -40,7 +40,7 @@ def test_remote_history_only_appends_new_items(mock_model, stream, conversation)
 
     async def run():
         options = (
-            {"openai_conversation_id": "conv_stored"}
+            {"server_conversation_id": "conv_stored"}
             if conversation
             else {"previous_response_id": "resp_stored"}
         )
@@ -79,10 +79,32 @@ def test_remote_history_only_appends_new_items(mock_model, stream, conversation)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+def test_conversation_id_keeps_history_in_the_app_store(mock_model, stream):
+    agent = Agent(model="test")
+    store = InMemorySessionStorage()
+    mock_model.reply("First answer.")
+    mock_model.reply("Second answer.")
+
+    async def run():
+        options = {"store": store, "conversation_id": "conv_local"}
+        await turn(agent, stream, "First prompt.", **options)
+        return await turn(agent, stream, "Continue.", **options)
+
+    result = asyncio.run(run())
+    assert result.session_id == "conv_local"
+    first, second = mock_model.requests
+    assert "First answer." in str(second["input"])
+    for body in (first, second):
+        assert not body.get("store")
+        assert "conversation" not in body
+        assert "previous_response_id" not in body
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
 def test_lost_response_cannot_replay_remote_conversation(mock_model, stream):
     mock_model.events({"type": "response.created", "response": {"id": "unconfirmed"}})
     with pytest.raises(RunError, match="Check stored items"):
-        asyncio.run(turn(Agent(model="test"), stream, "Once.", openai_conversation_id="conv_once"))
+        asyncio.run(turn(Agent(model="test"), stream, "Once.", server_conversation_id="conv_once"))
     assert len(mock_model.requests) == 1
 
 
@@ -114,8 +136,8 @@ def test_remote_history_keeps_input_guardrail_before_provider(mock_model, stream
     ],
 )
 def test_remote_history_rejects_other_history_owners_before_dispatch(mock_model, options):
-    with pytest.raises(ValueError, match="OpenAI|previous_response_id"):
-        asyncio.run(Agent(model="test").run("No.", openai_conversation_id="conv_no", **options))
+    with pytest.raises(ValueError, match="OpenAI|previous_response_id or server_conversation_id"):
+        asyncio.run(Agent(model="test").run("No.", server_conversation_id="conv_no", **options))
     assert mock_model.requests == []
 
 
@@ -141,7 +163,7 @@ def test_remote_history_matches_parallel_tool_results_by_call_id(mock_model, str
         )
     )
     mock_model.reply("Complete.")
-    result = asyncio.run(turn(agent, stream, "Reserve.", openai_conversation_id="conv_parallel"))
+    result = asyncio.run(turn(agent, stream, "Reserve.", server_conversation_id="conv_parallel"))
     assert result.final_output == "Complete."
     assert calls == ["same", "same"]
     assert sorted((item["type"], item["call_id"]) for item in mock_model.requests[1]["input"]) == [
@@ -178,7 +200,7 @@ def test_remote_history_rejects_reused_call_before_dispatch(mock_model, stream):
     mock_model.call("book", {"slot": "11"}, call_id="reused")
 
     with pytest.raises(RunError) as exc:
-        asyncio.run(turn(agent, stream, "Reserve.", openai_conversation_id="conv_duplicate"))
+        asyncio.run(turn(agent, stream, "Reserve.", server_conversation_id="conv_duplicate"))
     assert exc.value.code == "duplicate_tool_call"
     assert effects == ["10"]
     assert len(mock_model.requests) == 2
@@ -238,12 +260,12 @@ def test_tool_result_without_completed_response_cannot_advance_history(mock_mode
     )
     agent = Agent(model="test", tool_mode="direct", subagents=False)
     with pytest.raises(RunError, match="Check stored items"):
-        asyncio.run(turn(agent, stream, "Go.", openai_conversation_id="conv_once"))
+        asyncio.run(turn(agent, stream, "Go.", server_conversation_id="conv_once"))
     assert len(mock_model.requests) == 1
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
-@pytest.mark.parametrize("option", ["previous_response_id", "openai_conversation_id"])
+@pytest.mark.parametrize("option", ["previous_response_id", "server_conversation_id"])
 @pytest.mark.parametrize("escaped", [False, True], ids=["long", "escaped"])
 def test_remote_history_rejects_oversize_ids_without_provider_traffic(
     mock_model, stream, option, escaped
@@ -256,7 +278,7 @@ def test_remote_history_rejects_oversize_ids_without_provider_traffic(
     assert mock_model.requests == []
 
 
-@pytest.mark.parametrize("option", ["previous_response_id", "openai_conversation_id"])
+@pytest.mark.parametrize("option", ["previous_response_id", "server_conversation_id"])
 def test_remote_history_checks_final_wire_size_after_inserting_small_id(mock_model, option):
     from openai_agents.codex._filtered_requests import _FilteredRequests
     from openai_agents.codex._remote_history import RemoteHistory
@@ -282,7 +304,7 @@ def test_remote_history_checks_final_wire_size_after_inserting_small_id(mock_mod
         relay.thread_id = "test"
         relay.history = RemoteHistory(
             identifier if option == "previous_response_id" else None,
-            identifier if option == "openai_conversation_id" else None,
+            identifier if option == "server_conversation_id" else None,
         )
         try:
             async with httpx2.AsyncClient(trust_env=False) as client:
@@ -329,7 +351,7 @@ def test_remote_tool_loop_does_not_compact_provider_history(mock_model, stream, 
     mock_model.reply("Done.")
     agent = Agent(model="test", tools=[book], tool_mode="direct", subagents=False)
     options = (
-        {"openai_conversation_id": "conv_stored"}
+        {"server_conversation_id": "conv_stored"}
         if conversation
         else {"previous_response_id": "resp_stored"}
     )
@@ -353,5 +375,5 @@ def test_remote_tool_loop_does_not_compact_provider_history(mock_model, stream, 
 def test_remote_history_rejects_explicit_local_compaction_before_dispatch(mock_model, stream):
     agent = Agent(model="test", auto_compact_token_limit=1)
     with pytest.raises(ValueError, match="auto_compact_token_limit"):
-        asyncio.run(turn(agent, stream, "Start.", openai_conversation_id="conv_stored"))
+        asyncio.run(turn(agent, stream, "Start.", server_conversation_id="conv_stored"))
     assert mock_model.requests == []

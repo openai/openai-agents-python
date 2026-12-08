@@ -14,17 +14,17 @@ class RemoteHistory:
     """A per-run cursor. Only a completed parent response can advance it."""
 
     def __init__(
-        self, previous_response_id: str | None, openai_conversation_id: str | None
+        self, previous_response_id: str | None, server_conversation_id: str | None
     ) -> None:
-        if previous_response_id is not None and openai_conversation_id is not None:
-            raise ValueError("Pass either previous_response_id or openai_conversation_id")
-        value = previous_response_id if previous_response_id is not None else openai_conversation_id
+        if previous_response_id is not None and server_conversation_id is not None:
+            raise ValueError("Pass either previous_response_id or server_conversation_id")
+        value = previous_response_id if previous_response_id is not None else server_conversation_id
         if isinstance(value, str) and len(value) > _MAX_REQUEST_BYTES:
             raise ValueError("The OpenAI history ID exceeds the 16 MiB model request limit.")
         if not isinstance(value, str) or not value.strip() or value != value.strip():
             raise ValueError("Expected a nonempty OpenAI response or conversation ID")
         self.previous = previous_response_id
-        self.conversation = openai_conversation_id
+        self.conversation = server_conversation_id
         self._pending: str | None = None
         self._sent: list[str] = []
         self._dispatched: set[str] = set()

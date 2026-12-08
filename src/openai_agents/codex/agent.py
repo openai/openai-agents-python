@@ -496,7 +496,7 @@ class Agent:
         output_guardrail: FinalOutputGuardrail | None = None,
         output_type: OutputType | None = None,
         previous_response_id: str | None = None,
-        openai_conversation_id: str | None = None,
+        server_conversation_id: str | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
@@ -510,8 +510,9 @@ class Agent:
         before the next request. Separate runs and native children have their
         own lifetimes. This cap does not bound their requests or undo tool effects.
 
-        Use `previous_response_id` or `openai_conversation_id` to continue
-        stored Responses history. This enables provider storage for this turn.
+        Use `previous_response_id` or `server_conversation_id` to continue
+        stored Responses history. Either option enables storage on the server
+        for this turn. The deprecated `conversation_id` is a key for `store` only.
         Continue with the same conversation ID or the final response ID from
         `result.usage.responses[-1].response_id`. The local state contains only
         this turn. Use direct function tools without an executor, subagents,
@@ -559,7 +560,7 @@ class Agent:
                 store,
                 conversation_id,
                 previous_response_id,
-                openai_conversation_id,
+                server_conversation_id,
                 provider,
             )
             if (environment is not ... and environment is not None) or any(
@@ -591,7 +592,7 @@ class Agent:
                 store=store,
                 conversation_id=conversation_id,
                 previous_response_id=previous_response_id,
-                openai_conversation_id=openai_conversation_id,
+                server_conversation_id=server_conversation_id,
             )
         )
 
@@ -618,7 +619,7 @@ class Agent:
         output_guardrail: FinalOutputGuardrail | None = None,
         output_type: OutputType | None = None,
         previous_response_id: str | None = None,
-        openai_conversation_id: str | None = None,
+        server_conversation_id: str | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
@@ -626,7 +627,7 @@ class Agent:
         answer from the final result. `output_type` works as in `run()`.
         The stream omits assistant message events and text deltas.
         `max_turns`, `hooks`, `context`, `previous_response_id` and
-        `openai_conversation_id` work as in `run()`, including provider storage.
+        `server_conversation_id` work as in `run()`, including provider storage.
 
         The following arguments are deprecated.
 
@@ -643,10 +644,10 @@ class Agent:
         if store is not None and storage is not None:
             raise ValueError("Pass either store or storage")
         history = None
-        if previous_response_id is not None or openai_conversation_id is not None:
+        if previous_response_id is not None or server_conversation_id is not None:
             from openai_agents.codex._remote_history import RemoteHistory
 
-            history = RemoteHistory(previous_response_id, openai_conversation_id)
+            history = RemoteHistory(previous_response_id, server_conversation_id)
             if any(
                 value is not None for value in (state, storage, session_id, store, conversation_id)
             ):
