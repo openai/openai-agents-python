@@ -4856,7 +4856,8 @@ stored records.</p>
 </span><span id="__span-0-24"><a id="__codelineno-0-24" name="__codelineno-0-24" href="#__codelineno-0-24"></a>    <span class="n">output_type</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex._structured_output.OutputType">OutputType</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-25"><a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a>    <span class="n">previous_response_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-26"><a id="__codelineno-0-26" name="__codelineno-0-26" href="#__codelineno-0-26"></a>    <span class="n">server_conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-27"><a id="__codelineno-0-27" name="__codelineno-0-27" href="#__codelineno-0-27"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
+</span><span id="__span-0-27"><a id="__codelineno-0-27" name="__codelineno-0-27" href="#__codelineno-0-27"></a>    <span class="n">store_response</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-28"><a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
 
 
   
@@ -4876,9 +4877,11 @@ share the limit. Each call counts once regardless of how many tools it
 requests. If another call would exceed the limit, the SDK raises
 <code>MaxTurnsExceeded</code>. Completed tool effects remain. The limit applies
 only to this run and excludes native child agents.</p>
-<p>Use <code>previous_response_id</code> or <code>server_conversation_id</code> to continue
-stored Responses history. Either option enables storage on the server
-for this turn. The deprecated <code>conversation_id</code> is a key for <code>store</code> only.
+<p>Use <code>store_response=True</code> to start a new chain of stored Responses.
+Pass <code>previous_response_id</code> or <code>server_conversation_id</code> to continue
+existing server history. Each option enables server storage for this turn
+and uses standard Responses. The deprecated <code>conversation_id</code> is a key
+for the local <code>store</code> only.
 Continue with the same conversation ID or the final response ID from
 <code>result.usage.responses[-1].response_id</code>. The local state contains only
 this turn. Use direct function tools without an executor, subagents,
@@ -4999,7 +5002,8 @@ See <code>Agent.session</code> for guardrails and <code>model_input_filter</code
 </span><span id="__span-0-24"><a id="__codelineno-0-24" name="__codelineno-0-24" href="#__codelineno-0-24"></a>    <span class="n">output_type</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex._structured_output.OutputType">OutputType</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-25"><a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a>    <span class="n">previous_response_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-26"><a id="__codelineno-0-26" name="__codelineno-0-26" href="#__codelineno-0-26"></a>    <span class="n">server_conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-27"><a id="__codelineno-0-27" name="__codelineno-0-27" href="#__codelineno-0-27"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
+</span><span id="__span-0-27"><a id="__codelineno-0-27" name="__codelineno-0-27" href="#__codelineno-0-27"></a>    <span class="n">store_response</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-28"><a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
 
   
       module-attribute
@@ -5013,7 +5017,8 @@ See <code>Agent.session</code> for guardrails and <code>model_input_filter</code
 answer from the final result. <code>output_type</code> works as in <code>run()</code>.
 The stream omits assistant message events and text deltas.
 <code>max_turns</code>, <code>hooks</code>, <code>context</code>, <code>previous_response_id</code> and
-<code>server_conversation_id</code> work as in <code>run()</code>, including provider storage.</p>
+<code>server_conversation_id</code> work as in <code>run()</code>. Use <code>store_response=True</code> to start
+a new chain of stored Responses.</p>
 <p>The following arguments are deprecated.</p>
 <ul>
 <li><code>text=</code> → pass the prompt positionally or use <code>input=</code>.</li>
