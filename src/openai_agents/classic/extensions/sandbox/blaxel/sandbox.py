@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 
 from ....logger import log_tool_action_debug, log_tool_action_warning
 from ....sandbox._mount_security import redact_mount_error_data
-from ....sandbox.entries import Mount
+from ....sandbox.entries import Mount as Mount
 from ....sandbox.errors import (
     ExecTimeoutError,
     ExecTransportError,
@@ -72,6 +72,7 @@ from ....sandbox.util.retry import (
 )
 from ....sandbox.util.tar_utils import UnsafeTarMemberError, validate_tar_bytes
 from ....sandbox.workspace_paths import coerce_posix_path, posix_path_as_path, sandbox_path_str
+from .._checkpoint import with_checkpoint_mounts_removed as _with_checkpoint_mounts_removed
 
 DEFAULT_BLAXEL_WORKSPACE_ROOT = "/workspace"
 logger = logging.getLogger(__name__)
@@ -675,21 +676,9 @@ class BlaxelSandboxSession(BaseSandboxSession):
             f"tar {excludes} -C {shlex.quote(root.as_posix())} -cf {shlex.quote(tar_path)} ."
         ).strip()
 
-        unmounted_mounts: list[tuple[Mount, Path]] = []
-        unmount_error: WorkspaceArchiveReadError | None = None
-        for mount_entry, mount_path in self.state.manifest.ephemeral_mount_targets():
-            try:
-                await mount_entry.mount_strategy.teardown_for_snapshot(
-                    mount_entry, self, mount_path
-                )
-            except Exception as e:
-                unmount_error = WorkspaceArchiveReadError(path=root, cause=e)
-                break
-            unmounted_mounts.append((mount_entry, mount_path))
-
-        snapshot_error: WorkspaceArchiveReadError | None = None
-        raw: bytes | None = None
-        if unmount_error is None:
+        async def archive() -> bytes:
+            snapshot_error: WorkspaceArchiveReadError | None = None
+            raw: bytes | None = None
             try:
                 result = await self._exec_internal(
                     "sh", "-c", tar_cmd, timeout=self.state.timeouts.workspace_tar_s
@@ -719,24 +708,18 @@ class BlaxelSandboxSession(BaseSandboxSession):
                 except Exception as e:
                     log_tool_action_debug(logger, "Persist cleanup failed (non-fatal)", e)
 
-        remount_error: WorkspaceArchiveReadError | None = None
-        for mount_entry, mount_path in reversed(unmounted_mounts):
-            try:
-                await mount_entry.mount_strategy.restore_after_snapshot(
-                    mount_entry, self, mount_path
-                )
-            except Exception as e:
-                if remount_error is None:
-                    remount_error = WorkspaceArchiveReadError(path=root, cause=e)
+            if snapshot_error is not None:
+                raise snapshot_error
+            assert raw is not None
+            return raw
 
-        if remount_error is not None:
-            raise remount_error
-        if unmount_error is not None:
-            raise unmount_error
-        if snapshot_error is not None:
-            raise snapshot_error
-
-        assert raw is not None
+        raw = await _with_checkpoint_mounts_removed(
+            self,
+            archive,
+            mount_targets=self.state.manifest.ephemeral_mount_targets(),
+            error_path=root,
+            error_detail="first_only",
+        )
         return io.BytesIO(raw)
 
     async def hydrate_workspace(self, data: io.IOBase) -> None:

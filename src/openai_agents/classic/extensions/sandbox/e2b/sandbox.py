@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field
 
 from ....logger import log_tool_action_warning
 from ....sandbox._mount_security import redact_mount_error_data
-from ....sandbox.entries import Mount
+from ....sandbox.entries import Mount as Mount
 from ....sandbox.errors import (
     ExecNonZeroError,
     ExecTimeoutError,
@@ -78,6 +78,7 @@ from ....sandbox.util.retry import (
 )
 from ....sandbox.util.tar_utils import UnsafeTarMemberError, validate_tar_bytes
 from ....sandbox.workspace_paths import posix_path_for_error, sandbox_path_str
+from .._checkpoint import with_checkpoint_mounts_removed as _with_checkpoint_mounts_removed
 
 WorkspacePersistenceMode = Literal["tar", "snapshot"]
 E2BTimeoutAction = Literal["kill", "pause"]
@@ -1411,21 +1412,9 @@ class E2BSandboxSession(BaseSandboxSession):
         if skip - mount_skip_rel_paths:
             return await self._persist_workspace_via_tar()
 
-        unmounted_mounts: list[tuple[Mount, Path]] = []
-        unmount_error: WorkspaceArchiveReadError | None = None
-        for mount_entry, mount_path in mount_targets:
-            try:
-                await mount_entry.mount_strategy.teardown_for_snapshot(
-                    mount_entry, self, mount_path
-                )
-            except Exception as e:
-                unmount_error = WorkspaceArchiveReadError(path=error_root, cause=e)
-                break
-            unmounted_mounts.append((mount_entry, mount_path))
-
-        snapshot_error: WorkspaceArchiveReadError | None = None
-        snapshot_id: str | None = None
-        if unmount_error is None:
+        async def snapshot() -> str:
+            snapshot_error: WorkspaceArchiveReadError | None = None
+            snapshot_id: str | None = None
             try:
                 snap = await asyncio.wait_for(
                     _sandbox_create_snapshot(self._sandbox),
@@ -1446,116 +1435,43 @@ class E2BSandboxSession(BaseSandboxSession):
                 snapshot_error = WorkspaceArchiveReadError(
                     path=error_root, context={"reason": "native_snapshot_failed"}, cause=e
                 )
-
-        remount_error: WorkspaceArchiveReadError | None = None
-        for mount_entry, mount_path in reversed(unmounted_mounts):
-            try:
-                await mount_entry.mount_strategy.restore_after_snapshot(
-                    mount_entry, self, mount_path
-                )
-            except Exception as e:
-                current_error = WorkspaceArchiveReadError(path=error_root, cause=e)
-                if remount_error is None:
-                    remount_error = current_error
-                else:
-                    additional_remount_errors = remount_error.context.setdefault(
-                        "additional_remount_errors", []
-                    )
-                    assert isinstance(additional_remount_errors, list)
-                    additional_remount_errors.append(
-                        {
-                            "message": current_error.message,
-                            "cause_type": type(e).__name__,
-                            "cause": str(e),
-                        }
-                    )
-
-        if remount_error is not None:
             if snapshot_error is not None:
-                remount_error.context["snapshot_error_before_remount_corruption"] = {
-                    "message": snapshot_error.message
-                }
-            raise remount_error
-        if unmount_error is not None:
-            raise unmount_error
-        if snapshot_error is not None:
-            raise snapshot_error
+                raise snapshot_error
+            assert snapshot_id is not None
+            return snapshot_id
 
-        assert snapshot_id is not None
+        snapshot_id = await _with_checkpoint_mounts_removed(
+            self,
+            snapshot,
+            mount_targets=mount_targets,
+            error_path=error_root,
+            error_detail="native_snapshot",
+        )
         return io.BytesIO(_encode_e2b_snapshot_ref(snapshot_id=snapshot_id))
 
     async def _persist_workspace_via_tar(self) -> io.IOBase:
-        def _error_context_summary(error: WorkspaceArchiveReadError) -> dict[str, str]:
-            summary = {"message": error.message}
-            if error.cause is not None:
-                summary["cause_type"] = type(error.cause).__name__
-                summary["cause"] = str(error.cause)
-            return summary
-
         root = self._workspace_root_path()
         error_root = posix_path_for_error(root)
         excludes = " ".join(self._tar_exclude_args())
         tar_cmd = f"tar {excludes} -C {shlex.quote(root.as_posix())} -cf - . | base64 -w0"
-        unmounted_mounts: list[tuple[Mount, Path]] = []
-        unmount_error: WorkspaceArchiveReadError | None = None
-        for mount_entry, mount_path in self.state.manifest.ephemeral_mount_targets():
+
+        async def archive() -> bytes:
+            encoded = await self._run_persist_workspace_command(tar_cmd)
             try:
-                await mount_entry.mount_strategy.teardown_for_snapshot(
-                    mount_entry, self, mount_path
-                )
-            except Exception as e:
-                unmount_error = WorkspaceArchiveReadError(path=error_root, cause=e)
-                break
-            unmounted_mounts.append((mount_entry, mount_path))
+                return base64.b64decode(encoded.encode("utf-8"), validate=True)
+            except (binascii.Error, ValueError) as e:
+                raise WorkspaceArchiveReadError(
+                    path=error_root,
+                    context={"reason": "snapshot_invalid_base64"},
+                    cause=e,
+                ) from e
 
-        snapshot_error: WorkspaceArchiveReadError | None = None
-        raw: bytes | None = None
-        if unmount_error is None:
-            try:
-                encoded = await self._run_persist_workspace_command(tar_cmd)
-                try:
-                    raw = base64.b64decode(encoded.encode("utf-8"), validate=True)
-                except (binascii.Error, ValueError) as e:
-                    raise WorkspaceArchiveReadError(
-                        path=error_root,
-                        context={"reason": "snapshot_invalid_base64"},
-                        cause=e,
-                    ) from e
-            except WorkspaceArchiveReadError as e:
-                snapshot_error = e
-
-        remount_error: WorkspaceArchiveReadError | None = None
-        for mount_entry, mount_path in reversed(unmounted_mounts):
-            try:
-                await mount_entry.mount_strategy.restore_after_snapshot(
-                    mount_entry, self, mount_path
-                )
-            except Exception as e:
-                current_error = WorkspaceArchiveReadError(path=error_root, cause=e)
-                if remount_error is None:
-                    remount_error = current_error
-                    if unmount_error is not None:
-                        remount_error.context["earlier_unmount_error"] = _error_context_summary(
-                            unmount_error
-                        )
-                else:
-                    additional_remount_errors = remount_error.context.setdefault(
-                        "additional_remount_errors", []
-                    )
-                    assert isinstance(additional_remount_errors, list)
-                    additional_remount_errors.append(_error_context_summary(current_error))
-
-        if remount_error is not None:
-            if snapshot_error is not None:
-                remount_error.context["snapshot_error_before_remount_corruption"] = (
-                    _error_context_summary(snapshot_error)
-                )
-            raise remount_error
-        if unmount_error is not None:
-            raise unmount_error
-        if snapshot_error is not None:
-            raise snapshot_error
-
+        raw = await _with_checkpoint_mounts_removed(
+            self,
+            archive,
+            mount_targets=self.state.manifest.ephemeral_mount_targets(),
+            error_path=error_root,
+        )
         assert raw is not None
         return io.BytesIO(raw)
 
