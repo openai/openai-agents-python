@@ -39,6 +39,8 @@ Input guardrails support two execution modes:
 
 - **Blocking execution** (`run_in_parallel=False`): The guardrail runs and completes *before* the agent starts. If the guardrail tripwire is triggered, the agent never executes, preventing token consumption and tool execution. This is ideal for cost optimization and when you want to avoid potential side effects from tool calls.
 
+If you pass a [session](sessions/index.md) to the runner, it saves the user input by default even if an input guardrail rejects it. This applies in both modes, with or without streaming. A later run with the same session can send the rejected input to the model. To keep that input out of session history, check it in your app and call the runner only if the check passes.
+
 ## Output guardrails
 
 Output guardrails run in 3 steps:
