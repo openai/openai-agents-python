@@ -9,11 +9,12 @@ import shutil
 import signal
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Literal, cast
 
 import pytest
 
@@ -39,7 +40,8 @@ from agents.sandbox.sandboxes.unix_local import (
     UnixLocalSandboxSessionState,
     _UnixPtyProcessEntry,
 )
-from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot
+from agents.sandbox.session import BaseSandboxSession, CallbackSink, Instrumentation
+from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot, SnapshotBase, SnapshotSpec
 from agents.sandbox.types import ExecResult, User
 from agents.testing import ScriptedModel, assistant_message, function_call
 from tests.sandbox._filesystem_test_session import FilesystemTestSandboxSession
@@ -570,6 +572,68 @@ def test_unix_local_rejects_invalid_host_environment_allowlist_configuration() -
             inherit_host_environment=False,
             host_environment_allowlist="PATH",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_root", [False, True])
+async def test_failed_snapshot_removes_only_the_generated_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom_root: bool
+) -> None:
+    error = RuntimeError("snapshot unavailable")
+
+    class FailingSnapshot(SnapshotSpec):
+        type: Literal["failing"] = "failing"
+
+        def build(self, snapshot_id: str) -> SnapshotBase:
+            raise error
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    caller_root = tmp_path / "sandbox-local-mine"
+    caller_root.mkdir()
+    manifest = Manifest(root=str(caller_root)) if custom_root else Manifest()
+
+    with pytest.raises(RuntimeError) as caught:
+        await UnixLocalSandboxClient().create(manifest=manifest, snapshot=FailingSnapshot())
+
+    assert caught.value is error
+    assert list(tmp_path.iterdir()) == [caller_root]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "write_file", "replace_root"])
+async def test_cancelled_workspace_setup_preserves_files_and_replacements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    root: Path | None = None
+    error = asyncio.CancelledError("cancelled during setup")
+
+    class FailingSink(CallbackSink):
+        def bind(self, session: BaseSandboxSession) -> None:
+            nonlocal root
+            root = Path(session.state.manifest.root)
+            if change == "write_file":
+                (root / "log").write_text("keep")
+            elif change == "replace_root":
+                root.rename(tmp_path / "original")
+                root.mkdir()
+            raise error
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    client = UnixLocalSandboxClient(
+        instrumentation=Instrumentation(sinks=[FailingSink(lambda event, session: None)])
+    )
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await client.create()
+
+    assert caught.value is error
+    assert root is not None
+    if change == "write_file":
+        assert (root / "log").read_text() == "keep"
+    elif change == "replace_root":
+        assert root.is_dir()
+        assert (tmp_path / "original").is_dir()
+    else:
+        assert not root.exists()
 
 
 @pytest.mark.asyncio

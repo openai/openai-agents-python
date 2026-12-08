@@ -1595,27 +1595,40 @@ class UnixLocalSandboxClient(BaseSandboxClient[UnixLocalSandboxClientOptions | N
         self._validate_manifest_for_create(manifest)
         # For local execution, runner-created sessions should always get a dedicated temp root
         # unless the caller explicitly chose a custom host path.
-        workspace_root_owned = False
-        if manifest.root == _DEFAULT_MANIFEST_ROOT:
-            workspace_dir = tempfile.mkdtemp(prefix=_DEFAULT_WORKSPACE_PREFIX)
-            workspace_root_owned = True
-            manifest = manifest.model_copy(update={"root": workspace_dir}, deep=True)
+        workspace_dir = None
+        workspace_stat = None
+        try:
+            if manifest.root == _DEFAULT_MANIFEST_ROOT:
+                workspace_dir = tempfile.mkdtemp(prefix=_DEFAULT_WORKSPACE_PREFIX)
+                with suppress(OSError):
+                    workspace_stat = os.lstat(workspace_dir)
+                manifest = manifest.model_copy(update={"root": workspace_dir}, deep=True)
 
-        session_id = uuid.uuid4()
-        snapshot_id = str(session_id)
-        snapshot_instance = resolve_snapshot(snapshot, snapshot_id)
-        state = UnixLocalSandboxSessionState(
-            session_id=session_id,
-            manifest=manifest,
-            snapshot=snapshot_instance,
-            workspace_root_owned=workspace_root_owned,
-            exposed_ports=resolved_options.exposed_ports,
-        )
-        inner = UnixLocalSandboxSession.from_state(state)
-        # Keep host inheritance policy under trusted runtime control. Session state and manifests
-        # must not be able to change it when a session is resumed by another client.
-        inner._host_environment_allowlist = self._host_environment_allowlist
-        return self._wrap_session(inner, instrumentation=self._instrumentation)
+            session_id = uuid.uuid4()
+            snapshot_id = str(session_id)
+            snapshot_instance = resolve_snapshot(snapshot, snapshot_id)
+            state = UnixLocalSandboxSessionState(
+                session_id=session_id,
+                manifest=manifest,
+                snapshot=snapshot_instance,
+                workspace_root_owned=workspace_dir is not None,
+                exposed_ports=resolved_options.exposed_ports,
+            )
+            inner = UnixLocalSandboxSession.from_state(state)
+            # Only the client controls host environment inheritance, even on resume.
+            inner._host_environment_allowlist = self._host_environment_allowlist
+            return self._wrap_session(inner, instrumentation=self._instrumentation)
+        except BaseException:
+            # An application callback can replace or populate the workspace during setup.
+            if workspace_dir is not None and workspace_stat is not None:
+                with suppress(OSError):
+                    current = os.lstat(workspace_dir)
+                    if (
+                        os.path.samestat(workspace_stat, current)
+                        and workspace_stat.st_ctime_ns == current.st_ctime_ns
+                    ):
+                        os.rmdir(workspace_dir)
+            raise
 
     async def delete(self, session: SandboxSession) -> SandboxSession:
         """Best-effort cleanup of the on-disk workspace directory."""
