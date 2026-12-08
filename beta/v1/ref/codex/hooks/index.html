@@ -1860,6 +1860,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.Hook.mcp_tool" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        mcp_tool
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.hooks.Hook.from_file" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2767,6 +2778,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.Hook.mcp_tool" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        mcp_tool
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.hooks.Hook.from_file" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2879,6 +2901,14 @@
 
 
 <div class="doc doc-children">
+
+
+
+
+
+
+
+
 
 
 
@@ -4024,7 +4054,7 @@ end callback. Effects of a completed handler remain if an observer raises.</p>
 
 
 
-        <p>A native Codex command hook on the agent's executor. Timeout is in seconds.</p>
+        <p>A native hook. Supply an executor command or use <code>Hook.mcp_tool()</code> for a private check.</p>
 
 
 
@@ -4186,6 +4216,79 @@ An explicit denial blocks the call under either policy.</p>
 and timeout. You can reorder hooks and add new ones. A handoff activates
 the receiving agent's hooks. The SDK checks declarations, not the contents
 of scripts they run.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.hooks.Hook.mcp_tool" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">mcp_tool</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-staticmethod"><code>staticmethod</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">mcp_tool</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="o">*</span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">command</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><span title="os.PathLike">PathLike</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">],</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">tool</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">args</span><span class="p">:</span> <span class="n"><span title="collections.abc.Sequence">Sequence</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]</span> <span class="o">=</span> <span class="p">(),</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">matcher</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">timeout</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">=</span> <span class="mi">30</span><span class="p">,</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Hook
+
+
+  
+      dataclass
+   (openai_agents.codex.hooks.Hook)" href="#openai_agents.codex.hooks.Hook">Hook</a></span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Ask one private stdio MCP tool before a matching call in a local environment.</p>
+<p>Pass a trusted absolute executable path and separate arguments. The SDK
+runs the server without a shell. It uses the app's working directory
+from the time you declare the hook. Keep the server and its dependencies
+outside the agent's control. Never register this tool in <code>Agent.tools</code>.
+Sandboxed commands get read-only access to the SDK and its Python
+environment. The SDK rejects a launcher that those commands could
+replace. Keep app tools and other processes from changing that
+environment or the policy server. They can have the same privileges
+as your app.</p>
+<p>The MCP tool receives <code>tool_name</code>, <code>tool_input</code> and <code>tool_use_id</code>.
+Request metadata includes the calling thread ID in <code>threadId</code>. Return
+one text item containing <code>allow</code> or <code>deny</code>. Allow continues normal checks,
+including app approval. Denial, failure, timeout (seconds) and any other
+reply block the call. The SDK never retries a submitted decision.</p>
+<p>To resume, supply the same hook or recreate it in the same working
+directory. The SDK checks the declaration. Your app controls the
+executable and its contents.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents.codex</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Hook</span><span class="p">,</span> <span class="n">LocalEnvironment</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="n">policy</span> <span class="o">=</span> <span class="n">Hook</span><span class="o">.</span><span class="n">mcp_tool</span><span class="p">(</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">command</span><span class="o">=</span><span class="n">sys</span><span class="o">.</span><span class="n">executable</span><span class="p">,</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">args</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;/opt/myapp/policy.py&quot;</span><span class="p">],</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">tool</span><span class="o">=</span><span class="s2">&quot;check_write&quot;</span><span class="p">,</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">matcher</span><span class="o">=</span><span class="s2">&quot;^Bash$&quot;</span><span class="p">,</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">timeout</span><span class="o">=</span><span class="mi">5</span><span class="p">,</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">[</span><span class="s2">&quot;OPENAI_MODEL&quot;</span><span class="p">],</span> <span class="n">hooks</span><span class="o">=</span><span class="p">[</span><span class="n">policy</span><span class="p">])</span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">agent</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="s2">&quot;Run the tests.&quot;</span><span class="p">,</span> <span class="n">environment</span><span class="o">=</span><span class="n">LocalEnvironment</span><span class="p">())</span>
+</span></code></pre></div>
+
 
     </div>
 
