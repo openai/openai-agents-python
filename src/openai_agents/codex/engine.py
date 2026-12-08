@@ -1154,6 +1154,8 @@ def _add_handoffs(agent: Agent, params: dict[str, Any]) -> dict[str, Agent]:
             or not target.name.strip()
         ):
             raise ValueError("Each handoff target must be an Agent with a name")
+        if target.handoff_history == "messages" and (agent.guardian or target.guardian):
+            raise ValueError("Messages-only handoffs cannot enter or leave a Guardian agent")
         if target.output_type is not None and target.output_type is not str:
             raise ValueError("Structured answers cannot cross handoffs. Use Agent.as_tool().")
         name = transform_string_function_style(
@@ -1221,6 +1223,8 @@ def _prepare_session(
         raise ValueError("instructions_mode must be 'custom' or 'codex'")
     if agent.tool_mode not in (None, "direct"):
         raise ValueError("tool_mode must be 'direct' or None")
+    if agent.handoff_history not in ("all", "messages"):
+        raise ValueError("handoff_history must be 'all' or 'messages'")
     limit = agent.auto_compact_token_limit
     if limit is not None and (type(limit) is not int or not 0 < limit < 2**63):
         raise ValueError("auto_compact_token_limit must be a positive 64-bit integer")
@@ -1228,6 +1232,7 @@ def _prepare_session(
     params: dict[str, Any] = {
         "approval_policy": policy,
         "hooks": _hook_config(agent.hooks),
+        "handoff_messages_only": agent.handoff_history == "messages",
         "guardian": agent.guardian,
         "subagents": agent.subagents,
         "subagent_roles": _subagent_roles(agent),

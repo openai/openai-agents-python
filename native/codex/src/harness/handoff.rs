@@ -1,7 +1,7 @@
 //! Transfer a root turn only after Core has recorded the entire tool batch.
 use super::*;
 use codex_agent_graph_store::{AgentGraphStore, ThreadSpawnEdgeStatus};
-use codex_history::{ResponseItemEnvelope, RolloutItem};
+use codex_history::{CompactedItem, ResponseItemEnvelope, RetainedContext, RolloutItem};
 use codex_protocol::dynamic_tools::{DynamicToolCallOutputContentItem, DynamicToolResponse};
 use codex_protocol::models::ResponseItem;
 use codex_protocol::turn_input::SuspendTurnOutcome;
@@ -17,6 +17,33 @@ pub struct Resume {
     pub turn_id: String,
     pub history: StoredThreadHistory,
     pub remaining: Option<u64>,
+    messages: Vec<ResponseItemEnvelope>,
+    retained_context: Option<RetainedContext>,
+}
+
+impl Resume {
+    pub fn into_history(mut self, messages_only: bool) -> StoredThreadHistory {
+        if messages_only {
+            // Use Core's replay checkpoint: preserve originals for audit without replaying their protocol.
+            self.history
+                .items
+                .push(RolloutItem::Compacted(Box::new(CompactedItem {
+                    message: String::new(),
+                    replacement_history: Some(self.messages),
+                    guardian_history: None,
+                    retained_context: self.retained_context,
+                    mcp_resource_origins: None,
+                    window_number: None,
+                    first_window_id: None,
+                    previous_window_id: None,
+                    window_id: None,
+                    compaction_response_id: None,
+                    latest_token_usage_record: None,
+                    resume_metadata: None,
+                })));
+        }
+        self.history
+    }
 }
 
 impl Session {
@@ -87,6 +114,31 @@ impl Session {
         );
         self.thread.flush_rollout().await?;
         let mut history = self.thread.load_history(false).await?;
+        let snapshot = self.thread.conversation_history_snapshot().await;
+        let messages = snapshot
+            .items()
+            .filter_map(|item| {
+                if !matches!(item, ResponseItem::Message { .. }) {
+                    return None;
+                }
+                let mut row = ResponseItemEnvelope::new(item.clone());
+                if !keep_message(&row) {
+                    return None;
+                }
+                if let ResponseItem::Message {
+                    role,
+                    encrypted_content,
+                    ..
+                } = &mut row.item
+                    && role == "assistant"
+                {
+                    // Only the visible assistant content belongs in the projected conversation.
+                    *encrypted_content = None;
+                }
+                Some(row)
+            })
+            .collect();
+        let retained_context = snapshot.retained_context().cloned();
         let outcome = self.thread.suspend_turn_and_shutdown().await?;
         ensure!(
             matches!(outcome, SuspendTurnOutcome::Suspended { turn_id: id } if id == turn_id),
@@ -113,6 +165,8 @@ impl Session {
             turn_id,
             history,
             remaining: *self.requests.remaining.lock().unwrap(),
+            messages,
+            retained_context,
         })
     }
 }

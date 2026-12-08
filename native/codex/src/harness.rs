@@ -86,6 +86,8 @@ struct OpenParams {
     #[serde(default)]
     handoff_tools: HashSet<String>,
     #[serde(default)]
+    handoff_messages_only: bool,
+    #[serde(default)]
     mcp_result_tools: HashSet<String>,
     web_search: bool,
     hooks: HookEventsToml,
@@ -833,7 +835,13 @@ async fn open_inner(
     let remaining = resume.as_ref().and_then(|r| r.remaining);
     let initial_history = if let Some(resume) = resume {
         ensure!(params.state.is_none(), "Handoffs use only the live history");
-        crate::state::restore_step(resume.history, &store, &config, &params.dynamic_tools).await?
+        crate::state::restore_step(
+            resume.into_history(params.handoff_messages_only),
+            &store,
+            &config,
+            &params.dynamic_tools,
+        )
+        .await?
     } else {
         match params.state {
             Some(state) => state

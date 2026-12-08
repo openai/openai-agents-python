@@ -162,6 +162,19 @@ class Agent:
     Use `as_tool()` when a specialist should return control to the caller.
     """
 
+    handoff_history: Literal["all", "messages"] = "all"
+    """Choose the context received when another agent hands off to this agent.
+
+    The default, `"all"`, preserves reasoning and tool exchanges. `"messages"`
+    starts the receiver from the current user and assistant messages, plus
+    trusted runtime guidance. It excludes reasoning, tool calls and results,
+    and opaque compaction items together. Tool-derived facts survive only
+    when a visible message contains them. The receiver uses its own instructions
+    and tools. This applies at each incoming handoff, including a return handoff;
+    it does not affect ordinary turns or redact saved audit history. Messages-only
+    handoffs cannot enter or leave an agent that uses Guardian.
+    """
+
     instructions: str | None = None
     """Replace the model's Codex base prompt. Use `None` for the default or `""` to clear it."""
 
