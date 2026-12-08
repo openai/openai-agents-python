@@ -615,6 +615,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#set-the-model-call-limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Set the model call limit
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#set-agent-instructions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2029,6 +2040,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#set-the-model-call-limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Set the model call limit
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#set-agent-instructions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2170,6 +2192,10 @@
 </ol>
 <p>Use <code>await agent.run(prompt)</code> for a completed turn or <a href="../streaming/">stream events</a> during the turn. <a href="../../v1/ref/codex/result/#openai_agents.codex.result.RunResult"><code>RunResult</code></a> includes the last assistant message's text, if available. It also includes items from the turn, token usage, and a conversation checkpoint.</p>
 <p><a href="https://openai.com/index/unrolling-the-codex-agent-loop/">Unrolling the Codex agent loop</a> explains how the <a href="https://github.com/openai/codex">Codex core</a> manages a turn. <a href="https://openai.com/index/unlocking-the-codex-harness/">Unlocking the Codex harness</a> describes access to that core through the App Server. The Python SDK calls the core in process.</p>
+<h2 id="set-the-model-call-limit">Set the model call limit</h2>
+<p>Starting in alpha.5, each Codex run allows up to 10 model calls by default. The meeting example above takes two calls even though the model asks for two tools at once. Handoffs share the remaining calls. Each new <code>run()</code> or <code>stream()</code> starts with a fresh limit.</p>
+<p>If a task needs more calls, pass a larger <code>max_turns</code> to the agent or session method. For example, use <code>await session.run(prompt, max_turns=50)</code>. To keep alpha.4's behavior with no model call limit, pass <code>max_turns=None</code> on each call.</p>
+<p>If the next model call would exceed the limit, the SDK raises <code>openai_agents.codex.MaxTurnsExceeded</code> with error code <code>max_turns_exceeded</code>. Completed tools may already have changed files or external systems. Check what they did before repeating the task.</p>
 <h2 id="set-agent-instructions">Set agent instructions</h2>
 <p>Set <code>instructions</code> on <code>Agent</code> for guidance across turns. Pass each task to <code>agent.run()</code>.</p>
 <p>In alpha.5, custom instructions replace the Codex base prompt by default. For example, <code>instructions="Use metric units."</code> makes that sentence the base prompt. Omit <code>instructions</code> or pass <code>None</code> to keep the default prompt. Set <code>instructions=""</code> to clear the base prompt.</p>
@@ -2212,8 +2238,10 @@
 <p>For commands and patches, <code>approval_policy</code> defaults to <code>on-request</code> with an <code>approval_handler</code> or <code>guardian=True</code>. Otherwise, it defaults to <code>never</code>. With <code>never</code>, Codex skips approval requests and can still run commands allowed by the execution environment. <a href="../tools/#approve-or-deny-a-call">Python tools</a> marked <code>needs_approval=True</code> require a separate handler decision.</p>
 <p><a id="configure-concurrent-sessions"></a></p>
 <h3 id="configure-workers-and-sessions">Configure workers and sessions</h3>
-<p>Sessions in a worker share a Tokio async runtime, with separate history and callbacks per session. Each open session gets a temporary Codex home. The embedded runtime ignores inherited <code>CODEX_HOME</code> and project configuration files, so configure agents through SDK arguments.</p>
-<p>Set <code>OPENAI_API_KEY</code> and any <code>OPENAI_BASE_URL</code> override before opening sessions. Keep these process-wide values unchanged while sessions run. Use separate workers for different credentials or endpoints. Start forked workers before opening Codex sessions, or use Python's <code>spawn</code> multiprocessing context.</p>
+<p>Sessions in a worker share a Tokio async runtime. Each session has its own history, callbacks and temporary directory for runtime files. To read personal guidance or configuration from <code>CODEX_HOME</code> (default <code>~/.codex</code>), set <code>load_user_instructions=True</code> or <code>load_config=True</code> on the agent. With <code>load_config=True</code>, Codex also reads settings from trusted local projects.</p>
+<p>To select a different personal directory for one session, pass <code>codex_home=path</code> to <code>agent.session()</code>. Use an existing directory you trust. The same load options apply. Supply the directory again when you resume the session. Saved history can include instructions and skill paths.</p>
+<p>Set <code>OPENAI_API_KEY</code> and any <code>OPENAI_BASE_URL</code> override before opening sessions. Keep the process environment unchanged while sessions run. To set a default endpoint and key for one session, import <code>ResponsesProvider</code> from <code>openai_agents.codex</code> and pass <code>provider=ResponsesProvider(base_url=url, api_key=key)</code> to <code>agent.session()</code>. An agent can override that default with its own <code>provider</code>. Supply these providers again when reopening the session.</p>
+<p>Start forked workers before opening Codex sessions, or use Python's <code>spawn</code> multiprocessing context.</p>
 <h2 id="what-survives-the-turn">What survives the turn</h2>
 <p>Use a <a href="../sessions/">session</a> for follow-up turns. History stays in memory by default. Save <code>result.state</code> for a checkpoint, or use session storage to resume by ID.</p>
 <p>A checkpoint includes the conversation and the histories of open child agents. It doesn't copy workspace files. Keep checkpoints private. Supply the current agent's tools, approval policy, and environment when resuming by ID.</p>

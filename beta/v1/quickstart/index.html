@@ -2225,6 +2225,7 @@
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>python<span class="w"> </span>-I<span class="w"> </span>-m<span class="w"> </span>openai_agents.codex
 </span></code></pre></div>
 <p>Expect <code>1.0.0a5</code> for the SDK and <code>0.172.0</code> for Codex. Different SDK releases can include the same Codex version.</p>
+<p>Upgrading from alpha.4? Codex runs now stop before the 11th model call by default. <a href="../runtime/#set-the-model-call-limit">Set the model call limit</a> for longer tasks.</p>
 <p>If either check fails, run <code>python -m pip show openai-agents</code> to see the installed version and location. If the SDK version differs, <a href="#2-install-v1">install the wheel for your platform</a> in the active environment and check again.</p>
 <p><a id="4-run-the-tutor"></a></p>
 <h2 id="4-set-your-api-key-and-model">4. Set your API key and model</h2>

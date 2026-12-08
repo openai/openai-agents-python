@@ -2326,6 +2326,10 @@
 
 
 
+
+
+
+
 <div class="doc doc-object doc-class">
 
 
@@ -2523,7 +2527,8 @@ and exit_code.</p>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">env</span><span class="p">:</span> <span class="n"><span title="collections.abc.Mapping">Mapping</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="n"><span title="str">str</span></span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">max_list_pages</span><span class="p">:</span> <span class="n"><span title="int">int</span></span><span class="p">,</span>
 </span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">client_session_timeout_seconds</span><span class="p">:</span> <span class="n"><span title="float">float</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="mi">5</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="openai_agents.classic.mcp.MCPServerStdio">MCPServerStdio</span></span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">startup_stderr</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="openai_agents.classic.mcp.MCPServerStdio">MCPServerStdio</span></span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
@@ -2538,6 +2543,11 @@ for untrusted workloads. Tool approvals apply to calls after startup. Pass the
 same sandbox to the agent to run its built-in commands there too.</p>
 <p>Each incoming UTF-8 JSON line can contain up to 8 MiB. Invalid or oversized
 messages close the transport. Discover tools again after reconnecting.</p>
+<p>Set <code>startup_stderr=True</code> only in trusted application code to retain the
+final 8 KiB of executor stderr during initialization. On initialization failure,
+<code>SandboxMCPStartupError.stderr_tail</code> provides those raw bytes separately from
+the sanitized error message. They can contain secrets. Successful initialization
+and cancellation discard the tail, and later stderr is never retained.</p>
 
 
     </div>
