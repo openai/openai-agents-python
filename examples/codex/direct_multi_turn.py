@@ -14,7 +14,8 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from openai_agents.codex import Agent, ItemCompleted, MessageItem, Sandbox, TextDelta
+from openai_agents.codex import Agent, Sandbox
+from openai_agents.codex.extensions.output import StreamText
 
 ORDERS = """order_id,item
 A12,tea
@@ -35,14 +36,15 @@ async def clean_orders(box: Sandbox) -> None:
         if not all(order in (review.final_output or "") for order in ("A12", "B07")):
             raise ValueError("Expected the review to identify A12 and B07")
 
+        display = StreamText()
         async for event in session.stream(
             "Remove the duplicates you found, keeping the first of each in its original order. "
             "Write the result to cleaned.csv."
         ):
-            if isinstance(event, TextDelta):
-                print(event.delta, end="", flush=True)
-            elif isinstance(event, ItemCompleted) and isinstance(event.item, MessageItem):
-                print()
+            display.update(event)
+            # A UI can replace its text with each non-None snapshot from update().
+        # An append-only console cannot retract a draft when the runtime retries.
+        print(display.text)
 
 
 @asynccontextmanager
