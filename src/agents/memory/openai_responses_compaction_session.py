@@ -258,8 +258,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 or expected_generation != self._mutation_generation
             ):
                 logger.warning(
-                    "Skipped compaction because Session history changed after this "
-                    "run appended its items."
+                    "Skipped compaction because the runner could not verify session history. "
+                    "This can happen after restoring a saved RunState or if another run "
+                    "changed the session."
                 )
                 return
             await self._run_compaction_locked(
