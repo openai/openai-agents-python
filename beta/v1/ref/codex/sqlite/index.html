@@ -1709,6 +1709,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.import_classic" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        import_classic
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.deny_approval" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2026,6 +2037,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.import_classic" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        import_classic
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.sqlite.SQLiteSessionStorage.deny_approval" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2222,6 +2244,22 @@
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 <div class="doc doc-object doc-class">
 
 
@@ -2307,6 +2345,47 @@
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="openai_agents.codex.sqlite.SQLiteSessionStorage.import_classic" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">import_classic</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">import_classic</span><span class="p">(</span><span class="n">session_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">agent</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="Agent
+
+
+  
+      dataclass
+   (openai_agents.codex.agent.Agent)" href="../agent/#openai_agents.codex.agent.Agent">Agent</a></span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Copy a v0 text conversation into v1 under the same database and ID.</p>
+<p>Stop Classic writers first. This imports the default agent_sessions and
+agent_messages tables without changing their rows. Only completed plain
+user/assistant text messages are supported. Tool calls, tool results,
+privileged roles and other content fail before creating a v1 snapshot.
+The caller supplies the current agent; import disables the executor and
+makes no model requests. Continue with agent.session(storage=self,
+session_id=session_id, environment=None). An existing v1 ID is refused.</p>
 
 
     </div>
