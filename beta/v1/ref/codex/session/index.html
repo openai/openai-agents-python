@@ -2749,7 +2749,7 @@ before propagating. If the turn started and you use an output guardrail,
 reopen the saved session. Otherwise you can continue in the same session
 after a successful interruption. Cleanup can exceed the deadline.
 No successor turn is started automatically.</p>
-<p>The main agent has a fresh <code>max_turns</code> budget per call, as in <code>Agent.run</code>.
+<p>Each run starts with no model call limit unless you set <code>max_turns</code>, as in <code>Agent.run</code>.
 <code>text=</code> is deprecated. Pass the prompt positionally or use <code>input=</code>.</p>
 
 

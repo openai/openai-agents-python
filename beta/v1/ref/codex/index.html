@@ -7310,11 +7310,12 @@ stored records.</p>
 <p>Pass a <code>RunHooks</code> instance and optional <code>context</code> to observe agent
 activation, handoffs, model requests and responses, local tool calls
 and the final answer. Set command hooks on the agent.</p>
-<p><code>max_turns</code> limits the main agent to 10 model calls by default, including
-handoffs. Each call counts once regardless of how many tools it requests.
-Set <code>None</code> to remove the cap. Exceeding it raises <code>MaxTurnsExceeded</code>
-before the next request. Separate runs and native children have their
-own lifetimes. This cap does not bound their requests or undo tool effects.</p>
+<p>By default, <code>max_turns=None</code> lets the main agent make as many model calls
+as it needs. Pass <code>max_turns=10</code> to stop before the 11th call. Handoffs
+share the limit. Each call counts once regardless of how many tools it
+requests. If another call would exceed the limit, the SDK raises
+<code>MaxTurnsExceeded</code>. Completed tool effects remain. The limit applies
+only to this run and excludes native child agents.</p>
 <p>Use <code>previous_response_id</code> or <code>server_conversation_id</code> to continue
 stored Responses history. Either option enables storage on the server
 for this turn. The deprecated <code>conversation_id</code> is a key for <code>store</code> only.
@@ -11086,7 +11087,7 @@ before propagating. If the turn started and you use an output guardrail,
 reopen the saved session. Otherwise you can continue in the same session
 after a successful interruption. Cleanup can exceed the deadline.
 No successor turn is started automatically.</p>
-<p>The main agent has a fresh <code>max_turns</code> budget per call, as in <code>Agent.run</code>.
+<p>Each run starts with no model call limit unless you set <code>max_turns</code>, as in <code>Agent.run</code>.
 <code>text=</code> is deprecated. Pass the prompt positionally or use <code>input=</code>.</p>
 
 

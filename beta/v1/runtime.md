@@ -18,9 +18,13 @@ Use `await agent.run(prompt)` for a completed turn or [stream events](streaming.
 
 ## Set the model call limit
 
-Starting in alpha.5, each Codex run allows up to 10 model calls by default. The meeting example above takes two calls even though the model asks for two tools at once. Handoffs share the remaining calls. Each new `run()` or `stream()` starts with a fresh limit.
+Codex defaults to 10 model calls per run only in alpha.5. [Builds from the `v1-alpha` branch](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#limit-model-calls) restore the alpha.4 behavior. With `max_turns=None` as the default, Codex can make as many model calls as the task needs. The Classic runner still defaults to 10.
 
-If a task needs more calls, pass a larger `max_turns` to the agent or session method. For example, use `await session.run(prompt, max_turns=50)`. To keep alpha.4's behavior with no model call limit, pass `max_turns=None` on each call.
+The meeting example above uses two model calls, even though the first asks for two tools. Handoffs share the limit. Each new `run()` or `stream()` starts with a fresh count.
+
+Set `max_turns` on the agent or session method. For example, `await session.run(prompt, max_turns=10)` stops before the 11th model call. On alpha.5, pass `max_turns=None` to remove the limit.
+
+If your app accepts untrusted prompts, set a finite limit. A tool or handoff loop can keep incurring charges.
 
 If the next model call would exceed the limit, the SDK raises `openai_agents.codex.MaxTurnsExceeded` with error code `max_turns_exceeded`. Completed tools may already have changed files or external systems. Check what they did before repeating the task.
 

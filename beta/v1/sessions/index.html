@@ -2035,6 +2035,7 @@
 </span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 <p>Run <code>python followup.py</code>. The second answer should identify the fifth century using the first turn's history.</p>
+<p>The <a href="../runtime/#set-the-model-call-limit">model call limit</a> applies to one turn. To use the same 10-call limit as alpha.5, pass <code>max_turns=10</code> each time you call <code>session.run()</code> or <code>session.stream()</code>. To remove the limit on alpha.5, pass <code>max_turns=None</code>.</p>
 <h2 id="reopen-a-session-with-sqlite">Reopen a session with SQLite</h2>
 <p>SQLite lets you return to a conversation after the Python process exits. Save this script as <code>saved.py</code> in a private directory. It writes history to <code>tutor.db</code> in the directory where you run it.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
