@@ -1243,19 +1243,7 @@ async def execute_tools_and_side_effects(
                     if handler_result.include_in_history:
                         output_text = format_final_output_text(public_agent, final_output)
                         new_step_items.append(create_message_output_item(public_agent, output_text))
-                    return await execute_final_output_call(
-                        public_agent=public_agent,
-                        original_input=original_input,
-                        new_response=new_response,
-                        pre_step_items=pre_step_items,
-                        new_step_items=new_step_items,
-                        final_output=final_output,
-                        hooks=hooks,
-                        context_wrapper=context_wrapper,
-                        tool_input_guardrail_results=tool_input_guardrail_results,
-                        tool_output_guardrail_results=tool_output_guardrail_results,
-                    )
-                if output_schema is not None and not output_schema.is_plain_text():
+                elif output_schema is not None and not output_schema.is_plain_text():
                     if potential_final_output_text:
                         validation_error: ModelBehaviorError | None = None
                         try:
@@ -1320,31 +1308,31 @@ async def execute_tools_and_side_effects(
                         if message_item is not None:
                             new_step_items.append(message_item)
 
-                    return await execute_final_output_call(
-                        public_agent=public_agent,
+                elif output_schema is None or output_schema.is_plain_text():
+                    final_output = potential_final_output_text or ""
+                else:
+                    return SingleStepResult(
                         original_input=original_input,
-                        new_response=new_response,
+                        model_response=new_response,
                         pre_step_items=pre_step_items,
                         new_step_items=new_step_items,
-                        final_output=final_output,
-                        hooks=hooks,
-                        context_wrapper=context_wrapper,
+                        next_step=NextStepRunAgain(),
                         tool_input_guardrail_results=tool_input_guardrail_results,
                         tool_output_guardrail_results=tool_output_guardrail_results,
                     )
-                if output_schema is None or output_schema.is_plain_text():
-                    return await execute_final_output_call(
-                        public_agent=public_agent,
-                        original_input=original_input,
-                        new_response=new_response,
-                        pre_step_items=pre_step_items,
-                        new_step_items=new_step_items,
-                        final_output=potential_final_output_text or "",
-                        hooks=hooks,
-                        context_wrapper=context_wrapper,
-                        tool_input_guardrail_results=tool_input_guardrail_results,
-                        tool_output_guardrail_results=tool_output_guardrail_results,
-                    )
+
+                return await execute_final_output_call(
+                    public_agent=public_agent,
+                    original_input=original_input,
+                    new_response=new_response,
+                    pre_step_items=pre_step_items,
+                    new_step_items=new_step_items,
+                    final_output=final_output,
+                    hooks=hooks,
+                    context_wrapper=context_wrapper,
+                    tool_input_guardrail_results=tool_input_guardrail_results,
+                    tool_output_guardrail_results=tool_output_guardrail_results,
+                )
 
     except Exception:
         _publish_completed_tools()
@@ -3067,7 +3055,8 @@ async def resolve_interrupted_turn(
         )
     ]
 
-    if rejected_function_call_ids:
+    replaced_function_call_ids = rejected_function_call_ids | rerun_function_call_ids
+    if replaced_function_call_ids:
         pre_step_items = [
             item
             for item in pre_step_items
@@ -3075,19 +3064,7 @@ async def resolve_interrupted_turn(
                 item.type == "tool_call_output_item"
                 and (
                     extract_tool_call_id(getattr(item, "raw_item", None))
-                    in rejected_function_call_ids
-                )
-            )
-        ]
-
-    if rerun_function_call_ids:
-        pre_step_items = [
-            item
-            for item in pre_step_items
-            if not (
-                item.type == "tool_call_output_item"
-                and (
-                    extract_tool_call_id(getattr(item, "raw_item", None)) in rerun_function_call_ids
+                    in replaced_function_call_ids
                 )
             )
         ]
@@ -3240,19 +3217,6 @@ def process_model_response(
         server_manages_conversation=server_manages_conversation,
     )
     _, response_completed_program_call_ids = _collect_program_parent_state(response.output)
-
-    def _dump_output_item(raw_item: Any) -> dict[str, Any]:
-        if isinstance(raw_item, dict):
-            return dict(raw_item)
-        if hasattr(raw_item, "model_dump"):
-            dumped = cast(Any, raw_item).model_dump(exclude_unset=True)
-            if isinstance(dumped, Mapping):
-                return dict(dumped)
-            return {"type": get_mapping_or_attr(raw_item, "type")}
-        return {
-            "type": get_mapping_or_attr(raw_item, "type"),
-            "id": get_mapping_or_attr(raw_item, "id"),
-        }
 
     for output in response.output:
         output_type = get_mapping_or_attr(output, "type")

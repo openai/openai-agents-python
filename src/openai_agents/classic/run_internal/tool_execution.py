@@ -73,6 +73,7 @@ from ..tool import (
     ApplyPatchTool,
     ComputerTool,
     ComputerToolSafetyCheckData,
+    CustomTool as _CustomTool,
     FunctionTool,
     FunctionToolCustomDataContext,
     FunctionToolResult,
@@ -101,7 +102,10 @@ from ..tool_guardrails import (
 )
 from ..tracing import Span, SpanError, function_span, get_current_trace
 from ..util import _coro, _error_tracing
-from ..util._approvals import evaluate_function_tool_approval
+from ..util._approvals import (
+    evaluate_function_tool_approval,
+    evaluate_needs_approval_setting as _evaluate_needs_approval_setting,
+)
 from ..util._asyncio_tasks import _consume_future_exception, gather_with_cancel
 from ..util._custom_data import maybe_extract_custom_data, merge_custom_data
 from ..util._tool_errors import get_trace_tool_error
@@ -124,7 +128,8 @@ from .run_steps import ToolRunFunction
 from .tool_use_tracker import AgentToolUseTracker
 
 if TYPE_CHECKING:
-    from ..lifecycle import RunHooks
+    from ..lifecycle import AgentHooks, RunHooks
+    from ..tool import ShellTool
     from .run_steps import (
         ToolRunApplyPatchCall,
         ToolRunComputerAction,
@@ -1229,6 +1234,93 @@ async def resolve_approval_status(
     return approval_status, approval_item
 
 
+async def _resolve_native_approval(
+    *,
+    tool: ShellTool | _CustomTool | ApplyPatchTool,
+    inputs: Sequence[str | ShellActionRequest | ApplyPatchOperation],
+    call_id: str,
+    current_item: ToolApprovalItem,
+    context_wrapper: RunContextWrapper[Any],
+) -> tuple[bool | None, ToolApprovalItem | None]:
+    """Evaluate native approvals while retaining decisions made by policy callbacks."""
+    status = context_wrapper.get_approval_status(
+        tool.name, call_id, current_invocation=current_item
+    )
+    needs_approval = False
+    if status is None:
+        for value in inputs:
+            setting = (
+                tool.runtime_needs_approval()
+                if isinstance(tool, _CustomTool)
+                else tool.needs_approval
+            )
+            needs_approval = await _evaluate_needs_approval_setting(
+                setting, context_wrapper, value, call_id
+            )
+            status = context_wrapper.get_approval_status(
+                tool.name, call_id, current_invocation=current_item
+            )
+            if status is not None or needs_approval:
+                break
+    if status is None and needs_approval:
+        callback = tool.runtime_on_approval() if isinstance(tool, _CustomTool) else tool.on_approval
+        status, approval = await resolve_approval_status(
+            tool_name=tool.name,
+            call_id=call_id,
+            raw_item=current_item.raw_item,
+            agent=current_item.agent,
+            context_wrapper=context_wrapper,
+            on_approval=callback,
+        )
+        if status is None:
+            return status, approval
+    return status, None
+
+
+async def _notify_tool_start(
+    hooks: RunHooks[Any],
+    agent_hooks: AgentHooks[Any] | None,
+    context: RunContextWrapper[Any],
+    agent: Agent[Any],
+    tool: Tool,
+) -> None:
+    await gather_with_cancel(
+        hooks.on_tool_start(context, agent, tool),
+        agent_hooks.on_tool_start(context, agent, tool)
+        if agent_hooks is not None
+        else _coro.noop_coroutine(),
+    )
+
+
+async def _notify_tool_end(
+    hooks: RunHooks[Any],
+    agent_hooks: AgentHooks[Any] | None,
+    context: RunContextWrapper[Any],
+    agent: Agent[Any],
+    tool: Tool,
+    output: Any,
+) -> None:
+    await gather_with_cancel(
+        hooks.on_tool_end(context, agent, tool, output),
+        agent_hooks.on_tool_end(context, agent, tool, output)
+        if agent_hooks is not None
+        else _coro.noop_coroutine(),
+    )
+
+
+def _record_native_error(
+    span: Span[Any] | None, config: RunConfig, tool_name: str, message: str
+) -> None:
+    error = get_trace_tool_error(
+        trace_include_sensitive_data=config.trace_include_sensitive_data,
+        error_message=message,
+    )
+    if span is not None:
+        span.set_error(
+            SpanError(message="Error running tool", data={"tool_name": tool_name, "error": error})
+        )
+
+
 def resolve_approval_interruption(
     approval_status: bool | None,
     approval_item: ToolApprovalItem,
@@ -2084,13 +2176,8 @@ class _FunctionToolBatchExecutor:
                 self.schema_bypassed_tool_runs.add(id(task_state.tool_run))
                 return rejected_message
 
-            await gather_with_cancel(
-                self.hooks.on_tool_start(tool_context, self.public_agent, func_tool),
-                (
-                    agent_hooks.on_tool_start(tool_context, self.public_agent, func_tool)
-                    if agent_hooks is not None
-                    else _coro.noop_coroutine()
-                ),
+            await _notify_tool_start(
+                self.hooks, agent_hooks, tool_context, self.public_agent, func_tool
             )
 
         raise_if_input_guardrail_rejected()
@@ -2229,13 +2316,8 @@ class _FunctionToolBatchExecutor:
             self.custom_data_by_tool_run[id(task_state.tool_run)] = custom_data
             if output_item is not None:
                 output_item.custom_data = custom_data
-        await gather_with_cancel(
-            self.hooks.on_tool_end(tool_context, self.public_agent, func_tool, final_result),
-            (
-                agent_hooks.on_tool_end(tool_context, self.public_agent, func_tool, final_result)
-                if agent_hooks is not None
-                else _coro.noop_coroutine()
-            ),
+        await _notify_tool_end(
+            self.hooks, agent_hooks, tool_context, self.public_agent, func_tool, final_result
         )
         return final_result
 

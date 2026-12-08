@@ -2810,32 +2810,6 @@ def _serialize_tool_metadata(
     return metadata
 
 
-def _serialize_tool_actions(
-    actions: Sequence[Any],
-    *,
-    tool_attr: str,
-    wrapper_key: str,
-    include_description: bool = False,
-    include_params_schema: bool = False,
-) -> list[dict[str, Any]]:
-    """Serialize tool action runs that share the same structure."""
-    serialized_actions = []
-    for action in actions:
-        tool = getattr(action, tool_attr)
-        tool_dict = _serialize_tool_metadata(
-            tool,
-            include_description=include_description,
-            include_params_schema=include_params_schema,
-        )
-        serialized_actions.append(
-            {
-                "tool_call": _serialize_tool_call_data(action.tool_call),
-                wrapper_key: tool_dict,
-            }
-        )
-    return serialized_actions
-
-
 def _serialize_handoffs(handoffs: Sequence[Any]) -> list[dict[str, Any]]:
     """Serialize handoff tool calls."""
     serialized_handoffs = []
@@ -2931,82 +2905,41 @@ def _serialize_tool_approval_interruption(
 def _serialize_tool_action_groups(
     processed_response: ProcessedResponse,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Serialize tool-related action groups using a shared spec."""
-    action_specs: list[
-        tuple[str, list[Any], str, str, bool, bool]
-    ] = [  # Key, actions, tool_attr, wrapper_key, include_description, include_params_schema.
-        (
-            "functions",
-            processed_response.functions,
-            "function_tool",
-            "tool",
-            True,
-            True,
-        ),
-        (
-            "computer_actions",
-            processed_response.computer_actions,
-            "computer_tool",
-            "computer",
-            True,
-            False,
-        ),
-        (
-            "custom_tool_actions",
-            processed_response.custom_tool_calls,
-            "custom_tool",
-            "custom_tool",
-            True,
-            False,
-        ),
-        (
-            "local_shell_actions",
-            processed_response.local_shell_calls,
-            "local_shell_tool",
-            "local_shell",
-            True,
-            False,
-        ),
-        (
-            "shell_actions",
-            processed_response.shell_calls,
-            "shell_tool",
-            "shell",
-            True,
-            False,
-        ),
-        (
-            "apply_patch_actions",
-            processed_response.apply_patch_calls,
-            "apply_patch_tool",
-            "apply_patch",
-            True,
-            False,
-        ),
-    ]
+    """Keep the wire keys separate from the corresponding action and tool attributes."""
 
-    serialized: dict[str, list[dict[str, Any]]] = {
-        key: _serialize_tool_actions(
-            actions,
-            tool_attr=tool_attr,
-            wrapper_key=wrapper_key,
-            include_description=include_description,
-            include_params_schema=include_params_schema,
-        )
-        for (
-            key,
-            actions,
-            tool_attr,
-            wrapper_key,
-            include_description,
-            include_params_schema,
-        ) in action_specs
+    def serialize(
+        actions: Sequence[Any], tool_attr: str, wrapper_key: str, *, params: bool = False
+    ) -> list[dict[str, Any]]:
+        entries = []
+        for action in actions:
+            metadata = _serialize_tool_metadata(
+                getattr(action, tool_attr), include_description=True, include_params_schema=params
+            )
+            entries.append(
+                {"tool_call": _serialize_tool_call_data(action.tool_call), wrapper_key: metadata}
+            )
+        return entries
+
+    return {
+        "functions": serialize(processed_response.functions, "function_tool", "tool", params=True),
+        "computer_actions": serialize(
+            processed_response.computer_actions, "computer_tool", "computer"
+        ),
+        "custom_tool_actions": serialize(
+            processed_response.custom_tool_calls, "custom_tool", "custom_tool"
+        ),
+        "local_shell_actions": serialize(
+            processed_response.local_shell_calls, "local_shell_tool", "local_shell"
+        ),
+        "shell_actions": serialize(processed_response.shell_calls, "shell_tool", "shell"),
+        "apply_patch_actions": serialize(
+            processed_response.apply_patch_calls, "apply_patch_tool", "apply_patch"
+        ),
+        "handoffs": _serialize_handoffs(processed_response.handoffs),
+        "mcp_approval_requests": _serialize_mcp_approval_requests(
+            processed_response.mcp_approval_requests
+        ),
     }
-    serialized["handoffs"] = _serialize_handoffs(processed_response.handoffs)
-    serialized["mcp_approval_requests"] = _serialize_mcp_approval_requests(
-        processed_response.mcp_approval_requests
-    )
-    return serialized
 
 
 def _validate_nested_checkpoint(functions: Sequence[ToolRunFunction], scope_id: str | None) -> None:
@@ -3229,9 +3162,11 @@ def _build_hosted_mcp_tool_map(tools: Sequence[Any]) -> dict[str, HostedMCPTool]
     return tool_map
 
 
-def _build_handoffs_map(current_agent: Agent[Any]) -> dict[str, Handoff[Any, Agent[Any]]]:
+def _build_handoffs_map(
+    current_agent: Agent[Any],
+) -> dict[NamedToolLookupKey, Handoff[Any, Agent[Any]]]:
     """Map handoff tool names to their definitions for quick lookup."""
-    handoffs_map: dict[str, Handoff[Any, Agent[Any]]] = {}
+    handoffs_map: dict[NamedToolLookupKey, Handoff[Any, Agent[Any]]] = {}
     if not hasattr(current_agent, "handoffs"):
         return handoffs_map
 
@@ -3387,8 +3322,7 @@ async def _deserialize_processed_response(
         )
 
     def _deserialize_actions(
-        entries: list[dict[str, Any]],
-        *,
+        group: str,
         tool_key: str,
         tool_map: Mapping[NamedToolLookupKey, Any],
         call_parser: Callable[[dict[str, Any]], Any],
@@ -3397,7 +3331,7 @@ async def _deserialize_processed_response(
     ) -> list[TAction]:
         """Deserialize tool actions with shared structure."""
         deserialized: list[TAction] = []
-        for entry in entries or []:
+        for entry in processed_response_data.get(group, []) or []:
             tool_container = entry.get(tool_key, {}) if isinstance(entry, Mapping) else {}
             if name_resolver is not None:
                 tool_name = name_resolver(entry)
@@ -3441,9 +3375,9 @@ async def _deserialize_processed_response(
             deserialized.append(action_factory(tool_call, tool))
         return deserialized
 
-    def _parse_with_adapter(adapter: TypeAdapter[Any], data: dict[str, Any]) -> Any:
+    def _parse_shell_call(data: dict[str, Any]) -> Any:
         try:
-            return adapter.validate_python(data)
+            return _LOCAL_SHELL_CALL_ADAPTER.validate_python(data)
         except ValidationError:
             return data
 
@@ -3453,194 +3387,126 @@ async def _deserialize_processed_response(
         except Exception:
             return data
 
-    def _deserialize_action_groups() -> tuple[
-        dict[str, list[Any]], list[_DeserializedFunctionAction]
-    ]:
-        def _resolve_handoff_tool_name(data: Mapping[str, Any]) -> NamedToolLookupKey | None:
-            handoff_data = data.get("handoff", {})
-            if not isinstance(handoff_data, Mapping):
-                return None
-            tool_name = handoff_data.get("tool_name")
-            return cast(
-                NamedToolLookupKey | None, tool_name if isinstance(tool_name, str) else None
+    def _resolve_handoff_tool_name(data: Mapping[str, Any]) -> NamedToolLookupKey | None:
+        handoff_data = data.get("handoff", {})
+        if not isinstance(handoff_data, Mapping):
+            return None
+        tool_name = handoff_data.get("tool_name")
+        return cast(NamedToolLookupKey | None, tool_name if isinstance(tool_name, str) else None)
+
+    def _resolve_function_tool_name(data: Mapping[str, Any]) -> FunctionToolLookupKey | None:
+        tool_data = data.get("tool", {})
+        if isinstance(tool_data, Mapping):
+            lookup_key = deserialize_function_tool_lookup_key(tool_data.get("lookupKey"))
+            if lookup_key is not None:
+                return lookup_key
+
+        tool_call_data = data.get("tool_call", {})
+        if isinstance(tool_call_data, Mapping):
+            lookup_key = get_function_tool_lookup_key(
+                cast(str | None, tool_call_data.get("name")),
+                cast(str | None, tool_call_data.get("namespace")),
             )
+            if lookup_key is not None:
+                return lookup_key
 
-        def _resolve_function_tool_name(data: Mapping[str, Any]) -> FunctionToolLookupKey | None:
-            tool_data = data.get("tool", {})
-            if isinstance(tool_data, Mapping):
-                lookup_key = deserialize_function_tool_lookup_key(tool_data.get("lookupKey"))
-                if lookup_key is not None:
-                    return lookup_key
+        if not isinstance(tool_data, Mapping):
+            return None
+        return get_function_tool_lookup_key(
+            cast(str | None, tool_data.get("name")),
+            cast(str | None, tool_data.get("namespace")),
+        )
 
-            tool_call_data = data.get("tool_call", {})
-            if isinstance(tool_call_data, Mapping):
-                lookup_key = get_function_tool_lookup_key(
-                    cast(str | None, tool_call_data.get("name")),
-                    cast(str | None, tool_call_data.get("namespace")),
-                )
-                if lookup_key is not None:
-                    return lookup_key
-
-            if not isinstance(tool_data, Mapping):
-                return None
-            return get_function_tool_lookup_key(
-                cast(str | None, tool_data.get("name")),
-                cast(str | None, tool_data.get("namespace")),
-            )
-
-        def _deserialize_function_actions() -> list[_DeserializedFunctionAction]:
-            """Deserialize function actions and normalize their optional nested run state."""
-            deserialized: list[_DeserializedFunctionAction] = []
-            for entry in processed_response_data.get("functions", []):
-                if not isinstance(entry, Mapping):
-                    continue
-                tool_name = _resolve_function_tool_name(entry)
-                function_tool = tools_map.get(tool_name) if tool_name else None
-                if function_tool is None:
-                    if any(_marked_handoff_states(entry.get("agent_run_state"))):
-                        raise validation_error_factory(
-                            "Cannot restore a protected nested agent tool. Provide the matching "
-                            "tool on the parent when loading the state, or retry the original "
-                            "in-memory state.",
-                            UserError,
-                        )
-                    continue
-
-                tool_call_data_raw = entry.get("tool_call", {})
-                tool_call_data = (
-                    dict(tool_call_data_raw) if isinstance(tool_call_data_raw, Mapping) else {}
-                )
-                try:
-                    # RunState stores Python field names, including alias-only provider fields.
-                    tool_call = ResponseFunctionToolCall.model_validate(
-                        tool_call_data, by_name=True
+    def _deserialize_function_actions() -> list[_DeserializedFunctionAction]:
+        """Deserialize function actions and normalize their optional nested run state."""
+        deserialized: list[_DeserializedFunctionAction] = []
+        for entry in processed_response_data.get("functions", []):
+            if not isinstance(entry, Mapping):
+                continue
+            tool_name = _resolve_function_tool_name(entry)
+            function_tool = tools_map.get(tool_name) if tool_name else None
+            if function_tool is None:
+                if any(_marked_handoff_states(entry.get("agent_run_state"))):
+                    raise validation_error_factory(
+                        "Cannot restore a protected nested agent tool. Provide the matching "
+                        "tool on the parent when loading the state, or retry the original "
+                        "in-memory state.",
+                        UserError,
                     )
-                except Exception:
-                    if any(_marked_handoff_states(entry.get("agent_run_state"))):
-                        raise
-                    continue
-                _ensure_restored_tool_call_allowed(
-                    tool_call=tool_call,
-                    allowed_callers=function_tool.allowed_callers,
-                    tool_name=(
-                        get_function_tool_qualified_name(function_tool) or function_tool.name
+                continue
+
+            tool_call_data_raw = entry.get("tool_call", {})
+            tool_call_data = (
+                dict(tool_call_data_raw) if isinstance(tool_call_data_raw, Mapping) else {}
+            )
+            try:
+                # RunState stores Python field names, including alias-only provider fields.
+                tool_call = ResponseFunctionToolCall.model_validate(tool_call_data, by_name=True)
+            except Exception:
+                if any(_marked_handoff_states(entry.get("agent_run_state"))):
+                    raise
+                continue
+            _ensure_restored_tool_call_allowed(
+                tool_call=tool_call,
+                allowed_callers=function_tool.allowed_callers,
+                tool_name=(get_function_tool_qualified_name(function_tool) or function_tool.name),
+            )
+
+            nested_state_data = entry.get("agent_run_state")
+            deserialized.append(
+                _DeserializedFunctionAction(
+                    action=ToolRunFunction(
+                        tool_call=tool_call,
+                        function_tool=function_tool,
+                    ),
+                    nested_agent_run_state_data=(
+                        nested_state_data if isinstance(nested_state_data, Mapping) else None
                     ),
                 )
-
-                nested_state_data = entry.get("agent_run_state")
-                deserialized.append(
-                    _DeserializedFunctionAction(
-                        action=ToolRunFunction(
-                            tool_call=tool_call,
-                            function_tool=function_tool,
-                        ),
-                        nested_agent_run_state_data=(
-                            nested_state_data if isinstance(nested_state_data, Mapping) else None
-                        ),
-                    )
-                )
-            return deserialized
-
-        action_specs: list[
-            tuple[
-                str,
-                str,
-                Mapping[Any, Any],
-                Callable[[dict[str, Any]], Any],
-                Callable[[Any, Any], Any],
-                Callable[[Mapping[str, Any]], NamedToolLookupKey | None] | None,
-            ]
-        ] = [
-            (
-                "handoffs",
-                "handoff",
-                handoffs_map,
-                lambda data: ResponseFunctionToolCall.model_validate(data, by_name=True),
-                lambda tool_call, handoff: ToolRunHandoff(tool_call=tool_call, handoff=handoff),
-                _resolve_handoff_tool_name,
-            ),
-            (
-                "computer_actions",
-                "computer",
-                computer_tools_map,
-                lambda data: ResponseComputerToolCall(**data),
-                lambda tool_call, computer_tool: ToolRunComputerAction(
-                    tool_call=tool_call, computer_tool=computer_tool
-                ),
-                None,
-            ),
-            (
-                "custom_tool_actions",
-                "custom_tool",
-                custom_tools_map,
-                lambda data: ResponseCustomToolCall(**data),
-                lambda tool_call, custom_tool: ToolRunCustom(
-                    tool_call=tool_call, custom_tool=custom_tool
-                ),
-                None,
-            ),
-            (
-                "local_shell_actions",
-                "local_shell",
-                local_shell_tools_map,
-                lambda data: _parse_with_adapter(_LOCAL_SHELL_CALL_ADAPTER, data),
-                lambda tool_call, local_shell_tool: ToolRunLocalShellCall(
-                    tool_call=tool_call, local_shell_tool=local_shell_tool
-                ),
-                None,
-            ),
-            (
-                "shell_actions",
-                "shell",
-                shell_tools_map,
-                lambda data: _parse_with_adapter(_LOCAL_SHELL_CALL_ADAPTER, data),
-                lambda tool_call, shell_tool: ToolRunShellCall(
-                    tool_call=tool_call, shell_tool=shell_tool
-                ),
-                None,
-            ),
-            (
-                "apply_patch_actions",
-                "apply_patch",
-                apply_patch_tools_map,
-                _parse_apply_patch_call,
-                lambda tool_call, apply_patch_tool: ToolRunApplyPatchCall(
-                    tool_call=tool_call, apply_patch_tool=apply_patch_tool
-                ),
-                None,
-            ),
-        ]
-
-        function_actions = _deserialize_function_actions()
-        action_groups: dict[str, list[Any]] = {
-            "functions": [function_action.action for function_action in function_actions]
-        }
-        for (
-            key,
-            tool_key,
-            tool_map,
-            call_parser,
-            action_factory,
-            name_resolver,
-        ) in action_specs:
-            action_groups[key] = _deserialize_actions(
-                processed_response_data.get(key, []),
-                tool_key=tool_key,
-                tool_map=tool_map,
-                call_parser=call_parser,
-                action_factory=action_factory,
-                name_resolver=name_resolver,
             )
-        return action_groups, function_actions
+        return deserialized
 
-    action_groups, function_actions = _deserialize_action_groups()
-    handoffs = action_groups["handoffs"]
-    functions = action_groups["functions"]
-    computer_actions = action_groups["computer_actions"]
-    custom_tool_actions = action_groups["custom_tool_actions"]
-    local_shell_actions = action_groups["local_shell_actions"]
-    shell_actions = action_groups["shell_actions"]
-    apply_patch_actions = action_groups["apply_patch_actions"]
+    function_actions = _deserialize_function_actions()
+    functions = [entry.action for entry in function_actions]
+    handoffs = _deserialize_actions(
+        "handoffs",
+        "handoff",
+        handoffs_map,
+        lambda data: ResponseFunctionToolCall.model_validate(data, by_name=True),
+        lambda call, target: ToolRunHandoff(handoff=target, tool_call=call),
+        _resolve_handoff_tool_name,
+    )
+    computer_actions = _deserialize_actions(
+        "computer_actions",
+        "computer",
+        computer_tools_map,
+        lambda data: ResponseComputerToolCall(**data),
+        ToolRunComputerAction,
+    )
+    custom_tool_actions = _deserialize_actions(
+        "custom_tool_actions",
+        "custom_tool",
+        custom_tools_map,
+        lambda data: ResponseCustomToolCall(**data),
+        ToolRunCustom,
+    )
+    local_shell_actions = _deserialize_actions(
+        "local_shell_actions",
+        "local_shell",
+        local_shell_tools_map,
+        _parse_shell_call,
+        ToolRunLocalShellCall,
+    )
+    shell_actions = _deserialize_actions(
+        "shell_actions", "shell", shell_tools_map, _parse_shell_call, ToolRunShellCall
+    )
+    apply_patch_actions = _deserialize_actions(
+        "apply_patch_actions",
+        "apply_patch",
+        apply_patch_tools_map,
+        _parse_apply_patch_call,
+        ToolRunApplyPatchCall,
+    )
 
     await _restore_pending_nested_agent_tool_runs(
         current_agent=current_agent,
