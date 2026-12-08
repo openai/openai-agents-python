@@ -636,6 +636,52 @@ class ChatCmplStreamHandler:
         state = StreamingState()
         output_layout = _StreamOutputLayout()
         sequence_number = SequenceNumber()
+
+        def assistant_message(*, completed: bool = False) -> ResponseOutputMessage:
+            message = ResponseOutputMessage(
+                id=FAKE_RESPONSES_ID,
+                content=[],
+                role="assistant",
+                type="message",
+                status="completed" if completed else "in_progress",
+            )
+            if state.provider_data:
+                message.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
+            if completed:
+                # Match the part indexes consumers saw, even when refusal preceded text.
+                parts = [
+                    entry
+                    for entry in (
+                        state.text_content_index_and_output,
+                        state.refusal_content_index_and_output,
+                    )
+                    if entry is not None
+                ]
+                parts.sort(key=lambda entry: entry[0])
+                message.content.extend(part for _, part in parts)
+            return message
+
+        def start_content_part(
+            index: int, part: ResponseOutputText | ResponseOutputRefusal
+        ) -> Iterator[TResponseStreamEvent]:
+            # The first content part opens the message; later parts share that message.
+            if index == 0:
+                yield ResponseOutputItemAddedEvent(
+                    item=assistant_message(),
+                    output_index=output_layout.assistant_message_output_index(state),
+                    type="response.output_item.added",
+                    sequence_number=sequence_number.get_and_increment(),
+                )
+            yield ResponseContentPartAddedEvent(
+                content_index=index,
+                item_id=FAKE_RESPONSES_ID,
+                output_index=output_layout.assistant_message_output_index(state),
+                # Added events retain their empty snapshot while the state accumulates deltas.
+                part=part.model_copy(deep=True),
+                type="response.content_part.added",
+                sequence_number=sequence_number.get_and_increment(),
+            )
+
         # Some providers (e.g. Anthropic on Amazon Bedrock via LiteLLM) signal a
         # safety block only through a content-filter finish_reason with an empty
         # or missing delta and no refusal field. Track its refusal text so we can
@@ -879,41 +925,8 @@ class ChatCmplStreamHandler:
                             logprobs=[],
                         ),
                     )
-                    # A refusal part already opened this assistant message, so only the new
-                    # content part is announced here. Re-announcing the message would emit a
-                    # second response.output_item.added for an item that is already open and
-                    # is closed by a single response.output_item.done.
-                    if content_index == 0:
-                        # Start a new assistant message stream
-                        assistant_item = ResponseOutputMessage(
-                            id=FAKE_RESPONSES_ID,
-                            content=[],
-                            role="assistant",
-                            type="message",
-                            status="in_progress",
-                        )
-                        if state.provider_data:
-                            assistant_item.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
-                        # Notify consumers of the start of a new output message
-                        yield ResponseOutputItemAddedEvent(
-                            item=assistant_item,
-                            output_index=output_layout.assistant_message_output_index(state),
-                            type="response.output_item.added",
-                            sequence_number=sequence_number.get_and_increment(),
-                        )
-                    yield ResponseContentPartAddedEvent(
-                        content_index=state.text_content_index_and_output[0],
-                        item_id=FAKE_RESPONSES_ID,
-                        output_index=output_layout.assistant_message_output_index(state),
-                        part=ResponseOutputText(
-                            text="",
-                            type="output_text",
-                            annotations=[],
-                            logprobs=[],
-                        ),
-                        type="response.content_part.added",
-                        sequence_number=sequence_number.get_and_increment(),
-                    )
+                    for event in start_content_part(*state.text_content_index_and_output):
+                        yield event
                 delta_logprobs = (
                     ChatCmplHelpers.convert_logprobs_for_text_delta(
                         choice_logprobs.content if choice_logprobs is not None else None
@@ -963,39 +976,8 @@ class ChatCmplStreamHandler:
                         refusal_index,
                         ResponseOutputRefusal(refusal="", type="refusal"),
                     )
-                    # A text part already opened this assistant message, so only the new
-                    # content part is announced here. Re-announcing the message would emit a
-                    # second response.output_item.added for an item that is already open and
-                    # is closed by a single response.output_item.done.
-                    if refusal_index == 0:
-                        # Start a new assistant message if one doesn't exist yet (in-progress)
-                        assistant_item = ResponseOutputMessage(
-                            id=FAKE_RESPONSES_ID,
-                            content=[],
-                            role="assistant",
-                            type="message",
-                            status="in_progress",
-                        )
-                        if state.provider_data:
-                            assistant_item.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
-                        # Notify downstream that the assistant message is starting
-                        yield ResponseOutputItemAddedEvent(
-                            item=assistant_item,
-                            output_index=output_layout.assistant_message_output_index(state),
-                            type="response.output_item.added",
-                            sequence_number=sequence_number.get_and_increment(),
-                        )
-                    yield ResponseContentPartAddedEvent(
-                        content_index=state.refusal_content_index_and_output[0],
-                        item_id=FAKE_RESPONSES_ID,
-                        output_index=output_layout.assistant_message_output_index(state),
-                        part=ResponseOutputRefusal(
-                            refusal="",
-                            type="refusal",
-                        ),
-                        type="response.content_part.added",
-                        sequence_number=sequence_number.get_and_increment(),
-                    )
+                    for event in start_content_part(*state.refusal_content_index_and_output):
+                        yield event
                 # Emit the delta for this segment of refusal
                 yield ResponseRefusalDeltaEvent(
                     content_index=state.refusal_content_index_and_output[0],
@@ -1149,44 +1131,16 @@ class ChatCmplStreamHandler:
             and state.refusal_content_index_and_output is None
             and not state.function_calls
         ):
-            # A content-filtered turn (e.g. Bedrock) can terminate with no
-            # emitted output. Its leading empty "" content delta is suppressed
-            # above so no text part opens, so we announce a fresh assistant
-            # message and place the refusal at content index 0. A reasoning item
-            # is a *separate* output item (it affects the message's output_index,
-            # via assistant_message_output_index, not its content_index) and is
-            # never appended to the assistant message's content — so the refusal,
-            # the sole content part, is at content_index 0 in both the stream and
-            # response.completed regardless of any reasoning item.
             refusal_index = 0
             refusal_message = content_filter_refusal
             state.refusal_content_index_and_output = (
                 refusal_index,
                 ResponseOutputRefusal(refusal=refusal_message, type="refusal"),
             )
-            assistant_item = ResponseOutputMessage(
-                id=FAKE_RESPONSES_ID,
-                content=[],
-                role="assistant",
-                type="message",
-                status="in_progress",
-            )
-            if state.provider_data:
-                assistant_item.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
-            yield ResponseOutputItemAddedEvent(
-                item=assistant_item,
-                output_index=output_layout.assistant_message_output_index(state),
-                type="response.output_item.added",
-                sequence_number=sequence_number.get_and_increment(),
-            )
-            yield ResponseContentPartAddedEvent(
-                content_index=refusal_index,
-                item_id=FAKE_RESPONSES_ID,
-                output_index=output_layout.assistant_message_output_index(state),
-                part=ResponseOutputRefusal(refusal="", type="refusal"),
-                type="response.content_part.added",
-                sequence_number=sequence_number.get_and_increment(),
-            )
+            for event in start_content_part(
+                refusal_index, ResponseOutputRefusal(refusal="", type="refusal")
+            ):
+                yield event
             yield ResponseRefusalDeltaEvent(
                 content_index=refusal_index,
                 delta=refusal_message,
@@ -1242,27 +1196,20 @@ class ChatCmplStreamHandler:
         for event in cls._finish_reasoning_item(state, sequence_number):
             yield event
 
-        if state.text_content_index_and_output:
-            # Send end event for this content part
-            yield ResponseContentPartDoneEvent(
-                content_index=state.text_content_index_and_output[0],
-                item_id=FAKE_RESPONSES_ID,
-                output_index=output_layout.assistant_message_output_index(state),
-                part=state.text_content_index_and_output[1],
-                type="response.content_part.done",
-                sequence_number=sequence_number.get_and_increment(),
-            )
-
-        if state.refusal_content_index_and_output:
-            # Send end event for this content part
-            yield ResponseContentPartDoneEvent(
-                content_index=state.refusal_content_index_and_output[0],
-                item_id=FAKE_RESPONSES_ID,
-                output_index=output_layout.assistant_message_output_index(state),
-                part=state.refusal_content_index_and_output[1],
-                type="response.content_part.done",
-                sequence_number=sequence_number.get_and_increment(),
-            )
+        # Preserve the released text-before-refusal order of content-part done events.
+        for indexed_part in (
+            state.text_content_index_and_output,
+            state.refusal_content_index_and_output,
+        ):
+            if indexed_part is not None:
+                yield ResponseContentPartDoneEvent(
+                    content_index=indexed_part[0],
+                    item_id=FAKE_RESPONSES_ID,
+                    output_index=output_layout.assistant_message_output_index(state),
+                    part=indexed_part[1],
+                    type="response.content_part.done",
+                    sequence_number=sequence_number.get_and_increment(),
+                )
 
         # Send completion events for function calls
         for index, function_call in state.function_calls.items():
@@ -1323,26 +1270,7 @@ class ChatCmplStreamHandler:
 
         # include text or refusal content if they exist
         if state.text_content_index_and_output or state.refusal_content_index_and_output:
-            assistant_msg = ResponseOutputMessage(
-                id=FAKE_RESPONSES_ID,
-                content=[],
-                role="assistant",
-                type="message",
-                status="completed",
-            )
-            if state.provider_data:
-                assistant_msg.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
-            # Assemble the parts in the order of the content indexes already announced by
-            # the content_part events. A refusal that opened before any text holds index 0
-            # and the text holds index 1, so appending text first would contradict the
-            # indexes consumers already received.
-            content_parts: list[tuple[int, ResponseOutputText | ResponseOutputRefusal]] = []
-            if state.text_content_index_and_output:
-                content_parts.append(state.text_content_index_and_output)
-            if state.refusal_content_index_and_output:
-                content_parts.append(state.refusal_content_index_and_output)
-            content_parts.sort(key=lambda entry: entry[0])
-            assistant_msg.content.extend(part for _, part in content_parts)
+            assistant_msg = assistant_message(completed=True)
             outputs.append(assistant_msg)
 
             # send a ResponseOutputItemDone for the assistant message
