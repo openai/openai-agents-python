@@ -2504,6 +2504,10 @@
 
 
 
+
+
+
+
 <div class="doc doc-object doc-class">
 
 
@@ -2580,27 +2584,33 @@
   
       dataclass
    (openai_agents.codex.provider.CallbackProvider)" href="../provider/#openai_agents.codex.provider.CallbackProvider">CallbackProvider</a></span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">codex_home</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><span title="os.PathLike">PathLike</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="ChatGPTProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.ChatGPTProvider)" href="../provider/#openai_agents.codex.provider.ChatGPTProvider">ChatGPTProvider</a></span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">codex_home</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><span title="os.PathLike">PathLike</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
 
 
   
       module-attribute
    (openai_agents.codex.model_input.ModelInputFilter)" href="../model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="UserInputGuardrail
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="UserInputGuardrail
 
 
   
       module-attribute
    (openai_agents.codex.input_guardrail.UserInputGuardrail)" href="../input_guardrail/#openai_agents.codex.input_guardrail.UserInputGuardrail">UserInputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
 
 
   
       module-attribute
    (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="../output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="#openai_agents.codex.session.Session">Session</a></span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="#openai_agents.codex.session.Session">Session</a></span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">

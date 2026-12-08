@@ -861,6 +861,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#openai_agents.codex.provider.ChatGPTProvider" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ChatGPTProvider
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#openai_agents.codex.provider.ResponsesProvider" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2037,6 +2048,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#openai_agents.codex.provider.ChatGPTProvider" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ChatGPTProvider
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#openai_agents.codex.provider.ResponsesProvider" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2269,6 +2291,69 @@
 
 
 
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="openai_agents.codex.provider.ChatGPTProvider" class="doc doc-heading">
+            <span class="doc doc-object-name doc-class-name">ChatGPTProvider</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+</h2>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Explicitly use the local Codex ChatGPT login and its plan entitlements.</p>
+<p>Sign in with the installed Codex CLI (<code>codex login</code>) first. Codex owns
+credential storage and refresh; the SDK never exposes those credentials.
+Only local runs using the built-in OpenAI endpoint are supported. Model
+input filters, model request/response hooks, remote history, and mixed
+providers are unavailable. Supply this opt-in again when resuming.
+API-key defaults remain unchanged. Account and workspace eligibility,
+model access, and usage limits are enforced by the Codex service.</p>
+<p>Example::</p>
+<div class="language-text highlight"><pre><span></span><code>agent = Agent(model=&quot;your-codex-model&quot;, provider=ChatGPTProvider())
+result = await agent.run(&quot;Summarize this repository&quot;)
+</code></pre></div>
+<p>This uses Codex authentication. Third-party applications that register
+their own clients must use the separate Sign in with ChatGPT flow:
+https://developers.openai.com/siwc/token-sharing-open-source/sign-in
+Do not distribute a shared login or expose this runner as a public service.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
 
 
 
