@@ -10,7 +10,7 @@ from openai_agents.codex import codex_version
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="python -m openai_agents.codex",
+        prog="python -I -m openai_agents.codex",
         description="Print the embedded Codex version or sign in with ChatGPT.",
     )
     parser.add_argument("--version", action="store_true", help="Print the embedded Codex version.")
@@ -24,15 +24,20 @@ def main() -> int:
     mode.add_argument("--device-auth", action="store_true", help="Sign in using a device code.")
     mode.add_argument("action", nargs="?", choices=["status"], help="Show the current Codex login.")
 
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    args = parser.parse_args(argv)
     if args.version or args.command is None:
         print(codex_version())
         return 0
 
+    # Require isolation at startup, before Python can search the working directory for the CLI.
+    if not sys.flags.isolated:
+        login.error("Start Python in isolated mode with -I before -m.")
+
     # Codex owns the terminal interaction, OAuth flow and credential store.
     executable = import_module("codex_cli_bin").bundled_codex_path()
     try:
-        return subprocess.call([executable, *sys.argv[1:]])
+        return subprocess.call([executable, *argv])
     except KeyboardInterrupt:
         return 130
 

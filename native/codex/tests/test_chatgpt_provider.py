@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -127,11 +128,13 @@ def test_packaged_login_status_and_version(tmp_path, mock_model):
     (home / "config.toml").write_text(
         'cli_auth_credentials_store = "file"\n[features]\nsecret_auth_storage = false\n'
     )
-    env = {**os.environ, "CODEX_HOME": str(home), "PATH": ""}
+    (tmp_path / "codex_cli_bin.py").write_text("raise SystemExit(73)\n")
+    env = {**os.environ, "CODEX_HOME": str(home), "PATH": "", "PYTHONPATH": str(tmp_path)}
 
-    def cli(*args):
+    def cli(*args, isolated=True):
+        flags = ["-I"] if isolated else []
         return subprocess.run(
-            [sys.executable, "-I", "-m", "openai_agents.codex", *args],
+            [sys.executable, *flags, "-m", "openai_agents.codex", *args],
             cwd=tmp_path,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -147,6 +150,10 @@ def test_packaged_login_status_and_version(tmp_path, mock_model):
     assert help_text.returncode == 0
     assert "--device-auth" in help_text.stdout
     assert "status" in help_text.stdout
+
+    unsafe = cli("login", "status", isolated=False)
+    assert unsafe.returncode == 2
+    assert "python -I -m openai_agents.codex login" in unsafe.stderr
 
     before = cli("login", "status")
     assert before.returncode == 1
@@ -175,7 +182,10 @@ def test_packaged_login_uses_bundled_cli(monkeypatch, tmp_path, args):
     # Let a stand-in CLI record the arguments without starting a real sign-in.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("codex_cli_bin.bundled_codex_path", lambda: sys.executable)
-    monkeypatch.setattr(sys, "argv", ["openai_agents.codex", "login", *args])
+    isolated = SimpleNamespace(
+        argv=["openai_agents.codex", "login", *args], flags=SimpleNamespace(isolated=1)
+    )
+    monkeypatch.setattr(__main__, "sys", isolated)
     (tmp_path / "login").write_text(
         "import json, sys\n"
         "from pathlib import Path\n"
@@ -285,7 +295,7 @@ def test_chatgpt_requires_credentials_before_dispatch(
             else:
                 await agent.run("Hello", **options)
         assert exc.value.code == "unauthorized"
-        assert "python -m openai_agents.codex login" in str(exc.value)
+        assert "python -I -m openai_agents.codex login" in str(exc.value)
         if resume:
             async with storage.lock(session_id) as saved:
                 assert saved.state == previous

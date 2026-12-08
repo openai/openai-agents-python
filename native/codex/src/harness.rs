@@ -1415,7 +1415,7 @@ async fn thread_manager(
         let login_required = || {
             RunFailure::new(
                 "unauthorized",
-                "ChatGPTProvider requires a local ChatGPT login. Run `python -m openai_agents.codex login` \
+                "ChatGPTProvider requires a local ChatGPT login. Run `python -I -m openai_agents.codex login` \
                  with the same CODEX_HOME. API keys are not used.",
             )
         };

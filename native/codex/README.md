@@ -81,17 +81,17 @@ In alpha.5, custom `instructions` replace the default Codex prompt. Omit `instru
 
 ### Use your ChatGPT plan
 
-Use a build from this branch for ChatGPT sign-in. This feature is unavailable in alpha.5.
+Install a build from this branch in a virtual environment. ChatGPT sign-in is unavailable in alpha.5.
 
-If you already signed in to Codex with ChatGPT, reuse that login. Otherwise, run this command in your SDK environment to sign in through a browser. The SDK includes the CLI.
+If you already signed in to Codex with ChatGPT, reuse that login. Otherwise, sign in through a browser with the CLI included in the SDK. Use Python's isolated mode (`-I`) so Python ignores the current directory and `PYTHONPATH` when it loads the SDK and CLI.
 
 ```sh
-python -m openai_agents.codex login
+python -I -m openai_agents.codex login
 ```
 
-On a machine without a browser, run `python -m openai_agents.codex login --device-auth` and follow the instructions on another device.
+On a machine without a browser, run `python -I -m openai_agents.codex login --device-auth` and follow the instructions on another device.
 
-Run `python -m openai_agents.codex login status` to check the sign-in method. Look for `Logged in using ChatGPT`. A saved API key can also produce a successful status, but it cannot authorize `ChatGPTProvider()`.
+Run `python -I -m openai_agents.codex login status` to check the sign-in method. Look for `Logged in using ChatGPT`. A saved API key can also produce a successful status, but it cannot authorize `ChatGPTProvider()`.
 
 Set `OPENAI_MODEL` to a model your plan supports. Pass `ChatGPTProvider()` to use your plan's Codex allowance for a local run. Signing in leaves the default API-key behavior unchanged.
 
