@@ -5,7 +5,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 
-from .pty_types import truncate_text_by_tokens
+from .pty_types import _BufferedPtyEntry, truncate_text_by_tokens
 
 
 def _incomplete_utf8_suffix_length(data: bytes | bytearray) -> int:
@@ -73,6 +73,19 @@ async def _drain_and_carry_incomplete_suffix(
             tail = bytes(output[-carry:])
             del output[-carry:]
             output_chunks.appendleft(tail)
+
+
+async def _collect_buffered_pty_output(
+    *, entry: _BufferedPtyEntry, yield_time_ms: int, max_output_tokens: int | None
+) -> tuple[bytes, int | None, bool]:
+    return await collect_pty_output(
+        output_chunks=entry.output_chunks,
+        output_lock=entry.output_lock,
+        output_notify=entry.output_notify,
+        is_done=entry.output_closed.is_set,
+        yield_time_ms=yield_time_ms,
+        max_output_tokens=max_output_tokens,
+    )
 
 
 async def collect_pty_output(

@@ -60,15 +60,21 @@ from ....sandbox.session.mount_lifecycle import (
     _settle_mount_transition,
     with_ephemeral_mounts_removed,
 )
-from ....sandbox.session.pty_output import collect_pty_output
+from ....sandbox.session.pty_output import (
+    _collect_buffered_pty_output,
+    collect_pty_output as collect_pty_output,
+)
 from ....sandbox.session.pty_types import (
-    PTY_PROCESSES_MAX,
+    PTY_PROCESSES_MAX as PTY_PROCESSES_MAX,
     PTY_PROCESSES_WARNING,
     PtyExecUpdate,
+    _prune_pty_entry,
+    _read_pty_update,
+    _terminate_all_pty_entries,
     allocate_pty_process_id,
-    clamp_pty_yield_time_ms,
-    process_id_to_prune_from_meta,
-    resolve_pty_write_yield_time_ms,
+    clamp_pty_yield_time_ms as clamp_pty_yield_time_ms,
+    process_id_to_prune_from_meta as process_id_to_prune_from_meta,
+    resolve_pty_write_yield_time_ms as resolve_pty_write_yield_time_ms,
 )
 from ....sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER, RuntimeHelperScript
 from ....sandbox.session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
@@ -1028,22 +1034,6 @@ class CloudflareSandboxSession(BaseSandboxSession):
             entry.output_closed.set()
             entry.output_notify.set()
 
-    async def _collect_pty_output(
-        self,
-        *,
-        entry: _CloudflarePtyProcessEntry,
-        yield_time_ms: int,
-        max_output_tokens: int | None,
-    ) -> tuple[bytes, int | None, bool]:
-        return await collect_pty_output(
-            output_chunks=entry.output_chunks,
-            output_lock=entry.output_lock,
-            output_notify=entry.output_notify,
-            is_done=entry.output_closed.is_set,
-            yield_time_ms=yield_time_ms,
-            max_output_tokens=max_output_tokens,
-        )
-
     async def _finalize_pty_update(
         self,
         *,
@@ -1071,19 +1061,10 @@ class CloudflareSandboxSession(BaseSandboxSession):
         )
 
     async def _prune_pty_processes_if_needed(self) -> _CloudflarePtyProcessEntry | None:
-        if len(self._pty_processes) < PTY_PROCESSES_MAX:
-            return None
-
-        meta = [
-            (process_id, entry.last_used, entry.output_closed.is_set())
-            for process_id, entry in self._pty_processes.items()
-        ]
-        process_id_to_prune = process_id_to_prune_from_meta(meta)
-        if process_id_to_prune is None:
-            return None
-
-        self._reserved_pty_process_ids.discard(process_id_to_prune)
-        return self._pty_processes.pop(process_id_to_prune, None)
+        return _prune_pty_entry(
+            self._pty_processes,
+            self._reserved_pty_process_ids,
+        )
 
     async def _terminate_pty_entry(self, entry: _CloudflarePtyProcessEntry) -> None:
         with suppress(Exception):
@@ -1106,6 +1087,8 @@ class CloudflareSandboxSession(BaseSandboxSession):
         elif ws is not None and not registered:
             with suppress(Exception):
                 await ws.close()
+
+    _collect_pty_output = staticmethod(_collect_buffered_pty_output)
 
     async def pty_exec_start(
         self,
@@ -1205,19 +1188,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
                 process_count,
             )
 
-        yield_time_ms = 10_000 if yield_time_s is None else int(yield_time_s * 1000)
-        output, original_token_count, output_closed = await self._collect_pty_output(
-            entry=entry,
-            yield_time_ms=clamp_pty_yield_time_ms(yield_time_ms),
-            max_output_tokens=max_output_tokens,
-        )
-        return await self._finalize_pty_update(
-            process_id=process_id,
-            entry=entry,
-            output=output,
-            original_token_count=original_token_count,
-            output_closed=output_closed,
-        )
+        return await _read_pty_update(self, entry, process_id, yield_time_s, max_output_tokens)
 
     async def pty_write_stdin(
         self,
@@ -1239,32 +1210,12 @@ class CloudflareSandboxSession(BaseSandboxSession):
             await entry.ws.send_bytes(chars.encode("utf-8"))
             await asyncio.sleep(0.1)
 
-        yield_time_ms = 250 if yield_time_s is None else int(yield_time_s * 1000)
-        output, original_token_count, output_closed = await self._collect_pty_output(
-            entry=entry,
-            yield_time_ms=resolve_pty_write_yield_time_ms(
-                yield_time_ms=yield_time_ms,
-                input_empty=chars == "",
-            ),
-            max_output_tokens=max_output_tokens,
-        )
-        entry.last_used = time.monotonic()
-        return await self._finalize_pty_update(
-            process_id=session_id,
-            entry=entry,
-            output=output,
-            original_token_count=original_token_count,
-            output_closed=output_closed,
+        return await _read_pty_update(
+            self, entry, session_id, yield_time_s, max_output_tokens, input_empty=chars == ""
         )
 
     async def pty_terminate_all(self) -> None:
-        async with self._pty_lock:
-            entries = list(self._pty_processes.values())
-            self._pty_processes.clear()
-            self._reserved_pty_process_ids.clear()
-
-        for entry in entries:
-            await self._terminate_pty_entry(entry)
+        await _terminate_all_pty_entries(self, self._pty_processes)
 
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         workspace_path = await self._validate_path_access(path)

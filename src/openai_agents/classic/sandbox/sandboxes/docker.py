@@ -54,15 +54,21 @@ from ..session import SandboxSession, SandboxSessionState
 from ..session.base_sandbox_session import BaseSandboxSession
 from ..session.dependencies import Dependencies
 from ..session.manager import Instrumentation
-from ..session.pty_output import collect_pty_output
+from ..session.pty_output import (
+    _collect_buffered_pty_output,
+    collect_pty_output as collect_pty_output,
+)
 from ..session.pty_types import (
-    PTY_PROCESSES_MAX,
+    PTY_PROCESSES_MAX as PTY_PROCESSES_MAX,
     PTY_PROCESSES_WARNING,
     PtyExecUpdate,
+    _prune_pty_entry,
+    _read_pty_update,
+    _terminate_all_pty_entries,
     allocate_pty_process_id,
-    clamp_pty_yield_time_ms,
-    process_id_to_prune_from_meta,
-    resolve_pty_write_yield_time_ms,
+    clamp_pty_yield_time_ms as clamp_pty_yield_time_ms,
+    process_id_to_prune_from_meta as process_id_to_prune_from_meta,
+    resolve_pty_write_yield_time_ms as resolve_pty_write_yield_time_ms,
 )
 from ..session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER, RuntimeHelperScript
 from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
@@ -1034,6 +1040,8 @@ class DockerSandboxSession(BaseSandboxSession):
         raw_sock = getattr(sock, "_sock", sock)
         return _DockerExecSocket(sock=sock, raw_sock=raw_sock, response=response)
 
+    _collect_pty_output = staticmethod(_collect_buffered_pty_output)
+
     async def pty_exec_start(
         self,
         *command: str | Path,
@@ -1155,19 +1163,7 @@ class DockerSandboxSession(BaseSandboxSession):
                 process_count,
             )
 
-        yield_time_ms = 10_000 if yield_time_s is None else int(yield_time_s * 1000)
-        output, original_token_count, output_closed = await self._collect_pty_output(
-            entry=entry,
-            yield_time_ms=clamp_pty_yield_time_ms(yield_time_ms),
-            max_output_tokens=max_output_tokens,
-        )
-        return await self._finalize_pty_update(
-            process_id=process_id,
-            entry=entry,
-            output=output,
-            original_token_count=original_token_count,
-            output_closed=output_closed,
-        )
+        return await _read_pty_update(self, entry, process_id, yield_time_s, max_output_tokens)
 
     async def pty_write_stdin(
         self,
@@ -1202,31 +1198,12 @@ class DockerSandboxSession(BaseSandboxSession):
                     raise
             await asyncio.sleep(0.1)
 
-        yield_time_ms = 250 if yield_time_s is None else int(yield_time_s * 1000)
-        output, original_token_count, output_closed = await self._collect_pty_output(
-            entry=entry,
-            yield_time_ms=resolve_pty_write_yield_time_ms(
-                yield_time_ms=yield_time_ms, input_empty=chars == ""
-            ),
-            max_output_tokens=max_output_tokens,
-        )
-        entry.last_used = time.monotonic()
-        return await self._finalize_pty_update(
-            process_id=session_id,
-            entry=entry,
-            output=output,
-            original_token_count=original_token_count,
-            output_closed=output_closed,
+        return await _read_pty_update(
+            self, entry, session_id, yield_time_s, max_output_tokens, input_empty=chars == ""
         )
 
     async def pty_terminate_all(self) -> None:
-        async with self._pty_lock:
-            entries = list(self._pty_processes.values())
-            self._pty_processes.clear()
-            self._reserved_pty_process_ids.clear()
-
-        for entry in entries:
-            await self._terminate_pty_entry(entry)
+        await _terminate_all_pty_entries(self, self._pty_processes)
 
     def _pump_pty_socket(
         self, entry: _DockerPtyProcessEntry, loop: asyncio.AbstractEventLoop
@@ -1314,22 +1291,6 @@ class DockerSandboxSession(BaseSandboxSession):
         if exit_code is not None:
             entry.exit_code = int(exit_code)
 
-    async def _collect_pty_output(
-        self,
-        *,
-        entry: _DockerPtyProcessEntry,
-        yield_time_ms: int,
-        max_output_tokens: int | None,
-    ) -> tuple[bytes, int | None, bool]:
-        return await collect_pty_output(
-            output_chunks=entry.output_chunks,
-            output_lock=entry.output_lock,
-            output_notify=entry.output_notify,
-            is_done=entry.output_closed.is_set,
-            yield_time_ms=yield_time_ms,
-            max_output_tokens=max_output_tokens,
-        )
-
     async def _finalize_pty_update(
         self,
         *,
@@ -1361,19 +1322,10 @@ class DockerSandboxSession(BaseSandboxSession):
         )
 
     def _prune_pty_processes_if_needed(self) -> _DockerPtyProcessEntry | None:
-        if len(self._pty_processes) < PTY_PROCESSES_MAX:
-            return None
-
-        meta = [
-            (process_id, entry.last_used, entry.output_closed.is_set())
-            for process_id, entry in self._pty_processes.items()
-        ]
-        process_id = process_id_to_prune_from_meta(meta)
-        if process_id is None:
-            return None
-
-        self._reserved_pty_process_ids.discard(process_id)
-        return self._pty_processes.pop(process_id, None)
+        return _prune_pty_entry(
+            self._pty_processes,
+            self._reserved_pty_process_ids,
+        )
 
     async def _terminate_pty_entry(self, entry: _DockerPtyProcessEntry) -> None:
         if entry.wait_task is not None:

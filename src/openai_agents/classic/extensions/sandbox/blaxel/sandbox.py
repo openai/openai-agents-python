@@ -52,11 +52,13 @@ from ....sandbox.session.pty_types import (
     PTY_PROCESSES_MAX,
     PTY_PROCESSES_WARNING,
     PtyExecUpdate,
+    _read_pty_update,
     _settle_pty_cleanup,
+    _terminate_all_pty_entries,
     allocate_pty_process_id,
-    clamp_pty_yield_time_ms,
+    clamp_pty_yield_time_ms as clamp_pty_yield_time_ms,
     process_id_to_prune_from_meta,
-    resolve_pty_write_yield_time_ms,
+    resolve_pty_write_yield_time_ms as resolve_pty_write_yield_time_ms,
 )
 from ....sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER, RuntimeHelperScript
 from ....sandbox.session.sandbox_client import BaseSandboxClient
@@ -883,19 +885,7 @@ class BlaxelSandboxSession(BaseSandboxSession):
                 process_count,
             )
 
-        yield_time_ms = 10_000 if yield_time_s is None else int(yield_time_s * 1000)
-        output, original_token_count, output_closed = await self._collect_pty_output(
-            entry=entry,
-            yield_time_ms=clamp_pty_yield_time_ms(yield_time_ms),
-            max_output_tokens=max_output_tokens,
-        )
-        return await self._finalize_pty_update(
-            process_id=process_id,
-            entry=entry,
-            output=output,
-            original_token_count=original_token_count,
-            output_closed=output_closed,
-        )
+        return await _read_pty_update(self, entry, process_id, yield_time_s, max_output_tokens)
 
     async def pty_write_stdin(
         self,
@@ -918,30 +908,12 @@ class BlaxelSandboxSession(BaseSandboxSession):
             )
             await asyncio.sleep(0.1)
 
-        yield_time_ms = 250 if yield_time_s is None else int(yield_time_s * 1000)
-        output, original_token_count, output_closed = await self._collect_pty_output(
-            entry=entry,
-            yield_time_ms=resolve_pty_write_yield_time_ms(
-                yield_time_ms=yield_time_ms, input_empty=chars == ""
-            ),
-            max_output_tokens=max_output_tokens,
-        )
-        entry.last_used = time.monotonic()
-        return await self._finalize_pty_update(
-            process_id=session_id,
-            entry=entry,
-            output=output,
-            original_token_count=original_token_count,
-            output_closed=output_closed,
+        return await _read_pty_update(
+            self, entry, session_id, yield_time_s, max_output_tokens, input_empty=chars == ""
         )
 
     async def pty_terminate_all(self) -> None:
-        async with self._pty_lock:
-            entries = list(self._pty_sessions.values())
-            self._pty_sessions.clear()
-            self._reserved_pty_process_ids.clear()
-        for entry in entries:
-            await self._terminate_pty_entry(entry)
+        await _terminate_all_pty_entries(self, self._pty_sessions)
 
     # -- PTY internals -------------------------------------------------------
 

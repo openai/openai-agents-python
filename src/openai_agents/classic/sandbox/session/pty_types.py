@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import random
+import time as _time
+import typing as _typing
+from collections import deque as _deque
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 
@@ -94,6 +97,104 @@ def process_id_to_prune_from_meta(meta: Sequence[tuple[int, float, bool]]) -> in
             return process_id
 
     return None
+
+
+class _PtyEntry(_typing.Protocol):
+    last_used: float
+
+
+class _BufferedPtyEntry(_PtyEntry, _typing.Protocol):
+    output_chunks: _deque[bytes]
+    output_lock: asyncio.Lock
+    output_notify: asyncio.Event
+    output_closed: asyncio.Event
+
+
+_BufferedEntryT = _typing.TypeVar("_BufferedEntryT", bound=_BufferedPtyEntry)
+
+
+def _prune_pty_entry(
+    processes: dict[int, _BufferedEntryT],
+    reserved_ids: set[int],
+) -> _BufferedEntryT | None:
+    if len(processes) < PTY_PROCESSES_MAX:
+        return None
+    process_id = process_id_to_prune_from_meta(
+        [(pid, entry.last_used, entry.output_closed.is_set()) for pid, entry in processes.items()]
+    )
+    if process_id is None:
+        return None
+    reserved_ids.discard(process_id)
+    return processes.pop(process_id, None)
+
+
+_EntryT = _typing.TypeVar("_EntryT", bound=_PtyEntry)
+_EntryT_contra = _typing.TypeVar("_EntryT_contra", contravariant=True)
+
+
+class _PtySession(_typing.Protocol[_EntryT_contra]):
+    _pty_lock: asyncio.Lock
+    _reserved_pty_process_ids: set[int]
+
+    async def _collect_pty_output(
+        self, *, entry: _EntryT_contra, yield_time_ms: int, max_output_tokens: int | None
+    ) -> tuple[bytes, int | None, bool]: ...
+
+    async def _finalize_pty_update(
+        self,
+        *,
+        process_id: int,
+        entry: _EntryT_contra,
+        output: bytes,
+        original_token_count: int | None,
+        output_closed: bool,
+    ) -> PtyExecUpdate: ...
+
+    async def _terminate_pty_entry(self, entry: _EntryT_contra) -> None: ...
+
+
+async def _read_pty_update(
+    session: _PtySession[_EntryT],
+    entry: _EntryT,
+    process_id: int,
+    yield_time_s: float | None,
+    max_output_tokens: int | None,
+    *,
+    input_empty: bool | None = None,
+) -> PtyExecUpdate:
+    """Read initial output, or poll after a write (including an empty write)."""
+    if input_empty is None:
+        delay = clamp_pty_yield_time_ms(
+            10_000 if yield_time_s is None else int(yield_time_s * 1000)
+        )
+    else:
+        delay = resolve_pty_write_yield_time_ms(
+            yield_time_ms=250 if yield_time_s is None else int(yield_time_s * 1000),
+            input_empty=input_empty,
+        )
+    output, token_count, closed = await session._collect_pty_output(
+        entry=entry, yield_time_ms=delay, max_output_tokens=max_output_tokens
+    )
+    if input_empty is not None:
+        entry.last_used = _time.monotonic()
+    return await session._finalize_pty_update(
+        process_id=process_id,
+        entry=entry,
+        output=output,
+        original_token_count=token_count,
+        output_closed=closed,
+    )
+
+
+async def _terminate_all_pty_entries(
+    session: _PtySession[_EntryT], processes: dict[int, _EntryT]
+) -> None:
+    async with session._pty_lock:
+        entries = list(processes.values())
+        processes.clear()
+        session._reserved_pty_process_ids.clear()
+    for entry in entries:
+        await session._terminate_pty_entry(entry)
 
 
 def truncate_text_by_tokens(text: str, max_output_tokens: int | None) -> tuple[str, int | None]:
