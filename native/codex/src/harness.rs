@@ -131,6 +131,8 @@ struct OpenParams {
     standard_responses: bool,
     auto_compact_token_limit: Option<i64>,
     tool_mode: Option<ToolMode>,
+    code_mode_max_output_tokens: Option<usize>,
+    tool_output_token_limit: Option<usize>,
     #[serde(default)]
     audio_input: bool,
     dynamic_tools: Vec<DynamicToolSpec>,
@@ -1153,6 +1155,7 @@ async fn open_inner(
         environments,
         requests.clone(),
         params.mcp_result_tools,
+        params.code_mode_max_output_tokens,
         hook_status.as_ref(),
         step.as_ref(),
     )
@@ -1162,6 +1165,9 @@ async fn open_inner(
         .models_manager_for_config(&config)
         .get_model_info(&model, &config.to_models_manager_config())
         .await;
+    if let Some(limit) = params.tool_output_token_limit {
+        config.tool_output_token_limit = Some(limit);
+    }
     if let Some(limit) = params.auto_compact_token_limit {
         config.model_auto_compact_token_limit = Some(
             model_info
@@ -1401,6 +1407,7 @@ async fn thread_manager(
     environments: Arc<EnvironmentManager>,
     requests: Arc<RootRequests>,
     mcp_result_tools: HashSet<String>,
+    code_mode_max_output_tokens: Option<usize>,
     hook_status: Option<&hook_status::HookStatus>,
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
@@ -1523,7 +1530,11 @@ async fn thread_manager(
             None,
             None,
         )
-        .with_code_mode_session_provider(mcp_results::provider(provider, mcp_result_tools))
+        .with_code_mode_session_provider(mcp_results::provider(
+            provider,
+            mcp_result_tools,
+            code_mode_max_output_tokens,
+        ))
     });
     if local && step.is_none() && skills.discover() {
         manager
