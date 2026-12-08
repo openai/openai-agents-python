@@ -295,3 +295,122 @@ def test_stopping_during_handoff_preserves_the_last_checkpoint(mock_model, cance
             assert len(mock_model.requests) == 1
 
     asyncio.run(asyncio.wait_for(run(), 10))
+
+
+@pytest.mark.parametrize("history", ["all", "messages"])
+def test_handoff_history_projection_keeps_messages_and_never_replays_removed_protocol(
+    mock_model, history
+):
+    effects = []
+
+    @function_tool
+    def sender_lookup() -> str:
+        effects.append("sender")
+        return "sender tool result"
+
+    @function_tool
+    def receiver_lookup() -> str:
+        effects.append("receiver")
+        return "receiver tool result"
+
+    sender = Agent(
+        name="Sender",
+        model="test",
+        instructions="Route the request.",
+        tool_mode="direct",
+        subagents=False,
+        tools=[sender_lookup],
+    )
+    receiver = Agent(
+        name="Receiver",
+        model="test",
+        instructions="Resolve the request.",
+        tool_mode="direct",
+        subagents=False,
+        tools=[receiver_lookup],
+        handoffs=[sender],
+        handoff_history=history,
+    )
+    sender.handoffs = [receiver]
+    mock_model.respond(
+        {"type": "reasoning", "summary": [], "encrypted_content": "sender_reasoning"},
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Routing the request."}],
+        },
+        {
+            "type": "function_call",
+            "name": "sender_lookup",
+            "call_id": "lookup_sender",
+            "arguments": "{}",
+        },
+        {
+            "type": "function_call",
+            "name": "transfer_to_receiver",
+            "call_id": "transfer_receiver",
+            "arguments": "{}",
+        },
+    )
+    mock_model.respond(
+        {"type": "reasoning", "summary": [], "encrypted_content": "receiver_reasoning"},
+        {
+            "type": "function_call",
+            "name": "receiver_lookup",
+            "call_id": "lookup_receiver",
+            "arguments": "{}",
+        },
+    )
+    mock_model.call("transfer_to_sender", {}, call_id="transfer_sender")
+    mock_model.reply("Resolved.")
+    result = asyncio.run(sender.run("Please resolve this request."))
+    assert result.final_output == "Resolved."
+    assert effects == ["sender", "receiver"]
+    assert len(mock_model.requests) == 4
+    _, received, continued, returned = mock_model.requests
+    assert len({body["prompt_cache_key"] for body in mock_model.requests}) == 1
+    assert "Resolve the request." in str(received)
+    assert "Route the request." not in str(received)
+    assert "Please resolve this request." in str(received["input"])
+    assert "Routing the request." in str(received["input"])
+    assert "sender_lookup" not in str(received["tools"])
+    protocol = [item for item in received["input"] if item.get("type") != "message"]
+    if history == "messages":
+        assert protocol == []
+        assert "sender_reasoning" not in str(returned["input"])
+        assert "sender tool result" not in str(returned["input"])
+    else:
+        assert "sender_reasoning" in str(protocol)
+        assert "sender tool result" in str(protocol)
+        assert {item.get("call_id") for item in protocol if "call_id" in item} == {
+            "lookup_sender",
+            "transfer_receiver",
+        }
+    assert "receiver_reasoning" in str(continued["input"])
+    assert "receiver tool result" in str(continued["input"])
+    assert "receiver_reasoning" in str(returned["input"])
+    assert "Route the request." in str(returned)
+    # The checkpoint changes the replay view without redacting the original audit rows.
+    assert "sender_reasoning" in result.state.to_json()
+    assert "sender tool result" in result.state.to_json()
+
+
+def test_handoff_history_rejects_unknown_modes_before_a_model_request(mock_model):
+    agent = Agent(model="fixture", handoff_history="unknown")
+    with pytest.raises(ValueError, match="handoff_history"):
+        asyncio.run(agent.run("Question"))
+    assert mock_model.requests == []
+
+
+@pytest.mark.parametrize("guardian_on_sender", [False, True])
+def test_messages_only_handoffs_reject_guardian_before_dispatch(mock_model, guardian_on_sender):
+    receiver = Agent(
+        name="Receiver",
+        model="fixture",
+        handoff_history="messages",
+        guardian=not guardian_on_sender,
+    )
+    sender = Agent(model="fixture", guardian=guardian_on_sender, handoffs=[receiver])
+    with pytest.raises(ValueError, match="Guardian"):
+        asyncio.run(sender.run("Question"))
+    assert mock_model.requests == []
