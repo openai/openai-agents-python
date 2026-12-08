@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from copy import deepcopy
 from dataclasses import replace
@@ -9,10 +10,13 @@ from typing import TYPE_CHECKING, Any
 
 from openai_agents.codex.approvals import ApprovalRequest
 from openai_agents.codex.errors import RunError
+from openai_agents.codex.provider import CallbackProvider, ResponsesProvider, _provider
 from openai_agents.codex.result import ConversationState
 from openai_agents.codex.tool import FunctionTool
 
 if TYPE_CHECKING:
+    from os import PathLike
+
     from openai_agents.codex.agent import Agent
     from openai_agents.codex.store import SessionStorage
 
@@ -76,11 +80,23 @@ def _pending_call(
 
 
 async def resume(
-    agent: Agent, session_id: str, storage: SessionStorage, turn_id: str, call_id: str
+    agent: Agent,
+    session_id: str,
+    storage: SessionStorage,
+    turn_id: str,
+    call_id: str,
+    provider: ResponsesProvider | CallbackProvider | None,
+    codex_home: str | PathLike[str] | None,
 ) -> bool:
     from openai_agents.codex._recovery import version_for
     from openai_agents.codex._settings import SessionSettings
-    from openai_agents.codex.engine import _Callbacks, _prepare_session, _TurnControl
+    from openai_agents.codex.agent import _AgentToolHandler
+    from openai_agents.codex.engine import (
+        _Callbacks,
+        _prepare_session,
+        _resolve_codex_home,
+        _TurnControl,
+    )
     from openai_agents.codex.sqlite import SQLiteSessionStorage, _Checkpoint
     from openai_agents.codex.store import _validate_id
 
@@ -100,6 +116,8 @@ async def resume(
         raise RunError(
             "Approval recovery requires direct local functions", code="unsupported_checkpoint_mode"
         )
+    provider = _provider(agent.provider if agent.provider is not None else provider)
+    home = None if codex_home is None else await asyncio.to_thread(_resolve_codex_home, codex_home)
     async with storage.lock(session_id) as record:
         assert isinstance(record, _Checkpoint)
         state = record.state
@@ -113,6 +131,8 @@ async def resume(
             )
         # Bind policies and handlers from the current application, never saved callbacks.
         settings = SessionSettings.read(state["sdk_settings"])
+        if settings.version != state["sdk_recovery"]["state_version"]:
+            raise RunError("Invalid policy snapshot", code="invalid_state")
         settings.require_no_executor()
         settings.bind(agent)
         _, functions = _prepare_session(agent, None, None)
@@ -131,7 +151,11 @@ async def resume(
             )
         # Bind this invocation's handler and policy references across awaits. The
         # reusable Agent remains the authority for revocation before dispatch.
+        source_handler = tool.handler
         bound_tool = replace(tool)
+        if isinstance(source_handler, _AgentToolHandler):
+            settings.require_model_bindings(provider, home)
+            bound_tool.handler = source_handler.bind(provider, home)._handler_for_call(None)
         functions = {**functions, tool.name: bound_tool}
         approver = agent.approval_handler
         control = _TurnControl()
@@ -140,7 +164,7 @@ async def resume(
             return (
                 agent.approval_handler is approver
                 and any(candidate is tool for candidate in agent.tools)
-                and tool.handler is bound_tool.handler
+                and tool.handler is source_handler
                 and all(getattr(tool, p) is getattr(bound_tool, p) for p in _POLICIES)
                 and declaration(tool) == call["approval"]["declaration"]
             )

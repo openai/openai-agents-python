@@ -6,7 +6,7 @@ use codex_app_server_protocol::item_event_to_server_notification;
 use codex_protocol::dynamic_tools::{DynamicToolCallRequest, DynamicToolResponse};
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::{ErrorEvent, EventMsg};
+use codex_protocol::protocol::{CodexErrorInfo, ErrorEvent, EventMsg};
 use serde_json::{Value, json};
 
 use crate::{Output, send};
@@ -170,9 +170,17 @@ impl RunFailure {
 
 impl From<ErrorEvent> for RunFailure {
     fn from(event: ErrorEvent) -> Self {
+        // The session's fixed key only enters auth recovery on an HTTP 401.
+        // Codex reports the failed refresh without the original status.
+        let info = match event.codex_error_info {
+            Some(CodexErrorInfo::Unauthorized) => {
+                json!({"unauthorized": {"http_status_code": 401}})
+            }
+            other => json!(other),
+        };
         Self {
             message: event.message,
-            info: json!(event.codex_error_info),
+            info,
         }
     }
 }

@@ -102,6 +102,8 @@ switch. Never use the manual path as an implicit workaround for a failed automat
 
 ## Embedded Codex alpha releases on `v1-alpha`
 
+Before publishing, compare the public API defaults and runtime behavior with the previous alpha. In the release notes' **Upgrading** section, list changes that affect existing code, including new limits. Explain how to keep the previous behavior when possible.
+
 Publish v1 alpha versions as GitHub Releases marked as prereleases. The `Codex release wheels` workflow builds artifacts only for release PRs from this repository into `v1-alpha`. The workflow has read-only permissions. A maintainer publishes the reviewed files separately. The release automation above, `.release-please-manifest.json` and `tests/fixtures/released_api_contract.json` belong to v0.
 
 1. Choose an unused `v1.X.Y-alpha.N` tag. Set the root `pyproject.toml` version to `1.X.YaN` and `native/codex/Cargo.toml` to `1.X.Y-alpha.N`. Update both lockfiles. Review the changes to confirm that only the two project versions changed.

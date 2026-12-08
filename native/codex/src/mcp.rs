@@ -1,6 +1,6 @@
 //! Raw pipes for an application-owned MCP session. Python owns the MCP protocol.
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use codex_core::config::resolve_bootstrap_http_client_factory;
@@ -19,6 +19,8 @@ use crate::{
     harness::{Sandbox, SandboxCwdError},
 };
 
+const STARTUP_STDERR_BYTES: usize = 8 * 1024;
+
 struct Output {
     events: ExecProcessEventReceiver,
     seq: u64,
@@ -29,19 +31,22 @@ struct Output {
 struct McpStdio {
     process: Option<Arc<dyn ExecProcess>>,
     output: Arc<Mutex<Output>>,
+    startup_stderr: Arc<StdMutex<Option<Vec<u8>>>>,
 }
 
 #[pyfunction]
+#[pyo3(signature = (sandbox, argv, env, startup_stderr=false))]
 pub(crate) fn open_mcp_stdio<'py>(
     py: Python<'py>,
     sandbox: String,
     argv: Vec<String>,
     env: HashMap<String, String>,
+    startup_stderr: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     check_runtime()?;
     py_async::future_into_py(py, async move {
         // Executor errors can contain the address, command or other launch data.
-        launch(sandbox, argv, env).await
+        launch(sandbox, argv, env, startup_stderr).await
     })
 }
 
@@ -49,6 +54,7 @@ async fn launch(
     sandbox: String,
     argv: Vec<String>,
     env: HashMap<String, String>,
+    startup_stderr: bool,
 ) -> PyResult<McpStdio> {
     let connection_error = || {
         PyRuntimeError::new_err("Cannot start MCP server on sandbox: executor connection failed")
@@ -111,6 +117,7 @@ async fn launch(
                 seq: 0,
                 exit_code: None,
             })),
+            startup_stderr: Arc::new(StdMutex::new(startup_stderr.then(Vec::new))),
             process: Some(started.process),
         })
     })
@@ -144,6 +151,7 @@ impl McpStdio {
     fn receive<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         check_runtime()?;
         let output = self.output.clone();
+        let startup_stderr = self.startup_stderr.clone();
         py_async::future_into_py(py, async move {
             let mut output = output.lock().await;
             loop {
@@ -152,6 +160,23 @@ impl McpStdio {
                         output.seq = chunk.seq;
                         if chunk.stream == ExecOutputStream::Stdout {
                             return Ok(Some(Arc::unwrap_or_clone(chunk.chunk.0)));
+                        }
+                        let mut stderr = startup_stderr
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if let Some(tail) = stderr.as_mut() {
+                            let bytes = &chunk.chunk.0;
+                            if bytes.len() >= STARTUP_STDERR_BYTES {
+                                tail.clear();
+                                tail.extend_from_slice(
+                                    &bytes[bytes.len() - STARTUP_STDERR_BYTES..],
+                                );
+                            } else {
+                                let overflow =
+                                    (tail.len() + bytes.len()).saturating_sub(STARTUP_STDERR_BYTES);
+                                tail.drain(..overflow);
+                                tail.extend_from_slice(bytes);
+                            }
                         }
                     }
                     Ok(ExecProcessEvent::Exited { seq, exit_code, .. })
@@ -174,6 +199,15 @@ impl McpStdio {
                 }
             }
         })
+    }
+
+    /// Stop retaining diagnostics at the initialization boundary and transfer the tail.
+    fn finish_startup_stderr(&self) -> Vec<u8> {
+        self.startup_stderr
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .unwrap_or_default()
     }
 
     fn write<'py>(&self, py: Python<'py>, data: Vec<u8>) -> PyResult<Bound<'py, PyAny>> {

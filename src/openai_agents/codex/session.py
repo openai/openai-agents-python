@@ -150,6 +150,7 @@ class Session:
         hooks: RunHooks | None = None,
         context: Any = None,
         provider: ResponsesProvider | CallbackProvider | None = None,
+        codex_home: str | PathLike[str] | None = None,
         model_input_filter: ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -170,6 +171,7 @@ class Session:
         )
         self._context = context
         self._provider = _provider(provider)
+        self._codex_home = codex_home
         if session_id is not None:
             _validate_id(session_id)
             if storage is None or state is not None:
@@ -202,6 +204,7 @@ class Session:
         storage: SessionStorage,
         environment: Environment | EllipsisType = ...,
         provider: ResponsesProvider | CallbackProvider | None = None,
+        codex_home: str | PathLike[str] | None = None,
         model_input_filter: ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -214,6 +217,7 @@ class Session:
             session_id=session_id,
             environment=environment,
             provider=provider,
+            codex_home=codex_home,
             model_input_filter=model_input_filter,
             input_guardrail=input_guardrail,
             output_guardrail=output_guardrail,
@@ -298,6 +302,7 @@ class Session:
                         self._state,
                         save_settings=self._storage is not None,
                         provider=self._provider,
+                        codex_home=self._codex_home,
                         input_guardrail=self._input_guardrail,
                         output_guarded=self._output_guardrail is not None,
                     )

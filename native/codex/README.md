@@ -259,6 +259,65 @@ A `PreToolUse` hook can deny a covered call by exiting with code 2 and writing a
 
 Use `PreModelRequest` and `PostModelRequest` around a model request. These hooks do not run for every HTTP retry. Use `SubagentStart` and `SubagentStop` for child agents. A `Stop` hook can ask Codex to continue. Set execution limits in your application.
 
+### Read an exit code in a Bash hook
+
+With `LocalEnvironment` or `Sandbox`, a Bash `PostToolUse` command receives
+`tool_exit_code` on stdin when the SDK can match a completed command. The field
+is an integer. Zero means success. The command's text stays in `tool_response`.
+A command can print any text, so use the numeric field to check the result.
+
+For example, save this script as `check_exit.py` in a trusted location on the
+executor. It tells the model about a failure and leaves unknown results alone.
+
+```python
+import json
+import sys
+
+event = json.load(sys.stdin)
+code = event.get("tool_exit_code")
+if code is not None and code != 0:
+    print(f"The command failed with exit code {code}.", file=sys.stderr)
+    sys.exit(2)
+```
+
+Set `OPENAI_MODEL` to a model available to your account. Adjust both paths
+for the executor, then pass the hook to your agent.
+
+```python
+import os
+
+from openai_agents.codex import Agent, Hook
+
+hook = Hook(
+    event="PostToolUse",
+    matcher="Bash",
+    command="/usr/bin/python3 /opt/hooks/check_exit.py",
+)
+agent = Agent(model=os.environ["OPENAI_MODEL"], hooks=[hook])
+```
+
+The hook runs after the command, including when `write_stdin` collects the
+result later. Exiting 2 sends feedback to the model. It cannot undo the command.
+Treat a missing field as unknown. The SDK can omit it if the process has no
+status, the call ID is ambiguous, or the result is no longer available.
+
+For a local hook, the application's Python interpreter reads the status from
+a temporary file in the SDK's user cache. The SDK removes the session's
+directory on close. Local workspace commands have read-only access to the
+SDK cache, even if the workspace includes it. If the SDK cannot store the
+status safely, the hook still runs without the field. Use a trusted user
+cache and treat the exit code as diagnostic information.
+
+A local session cannot start if the path to the SDK's `openai-agents` cache
+includes a symlink that workspace commands can replace. This rule also
+applies to sessions without hooks because an earlier command can stay active
+while a hook runs. Repair the link or move the user cache outside paths that
+commands can write to.
+
+For a sandbox, the SDK adds the field in memory before sending hook input
+over the existing executor connection. Neither path opens a listener for
+hooks. Keep your sandbox and gateway settings.
+
 ### Transform and approve Python tool calls
 
 For Python tools, request approval with `needs_approval=True` and provide a handler that returns a boolean. The handler runs on the Python worker, even when command hooks run on a remote executor.
@@ -379,7 +438,7 @@ asyncio.run(observe())
 
 Run `python observe.py` from the directory containing `repo-copy`. It makes billable model requests. If the agent runs a command, match `CommandOutputDelta.item_id` to the completed item's `id` when present. If `exit_code` is `None`, don't assume the command succeeded.
 
-`HookStarted` and `HookCompleted` describe hook runs. A `PostToolUse` hook doesn't receive a structured command exit code. To show the model's reply, [stream the text](../../docs/v1/streaming.md).
+`HookStarted` and `HookCompleted` describe hook runs. To show the model's reply, [stream the text](../../docs/v1/streaming.md).
 
 ### Validate final text after the turn
 

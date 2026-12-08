@@ -13,12 +13,13 @@ from openai_agents.codex.agent import Agent
 from openai_agents.codex.environment import Environment, LocalEnvironment
 from openai_agents.codex.errors import RunError
 from openai_agents.codex.hooks import _blocking_hook_ids
+from openai_agents.codex.provider import CallbackProvider, ResponsesProvider
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.skills import _has_skill_settings, _selector
 from openai_agents.codex.tool import FunctionTool
 
 # Versions 9 and 10 wrap checkpoints for interrupted tools.
-_SettingsVersion = Literal[1, 2, 3, 4, 5, 6, 7, 8, 11]
+_SettingsVersion = Literal[1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13]
 
 
 @dataclass
@@ -84,6 +85,19 @@ class SessionSettings:
             )
         return effective
 
+    def require_model_bindings(
+        self, provider: ResponsesProvider | CallbackProvider | None, codex_home: str | None
+    ) -> None:
+        if (self.version == 3 or self.needs_provider) and provider is None:
+            raise RunError(
+                "Supply provider= or Agent.provider to resume this session",
+                code="session_bindings_required",
+            )
+        if self.version in (12, 13) and codex_home is None:
+            raise RunError(
+                "Supply codex_home= to resume this session", code="session_bindings_required"
+            )
+
     def require_no_executor(self) -> None:
         if self.sandbox_id is not None:
             raise RunError(
@@ -110,7 +124,7 @@ class SessionSettings:
             raise RunError("Stored settings cannot grant subagent roles", code="invalid_state")
         _reject_stored_provider(value)
         version = value.get("version") if isinstance(value, dict) else None
-        if version == 11:
+        if version in (11, 13):
             hooks = value.get("required_blocking_hooks")
             if (
                 value.get("needs_hooks") is not True
@@ -124,7 +138,7 @@ class SessionSettings:
                 raise RunError("Invalid blocking hook requirements", code="invalid_state")
         elif isinstance(value, dict) and "required_blocking_hooks" in value:
             raise RunError("Invalid blocking hook snapshot version", code="invalid_state")
-        if version in (8, 11):
+        if version in (8, 11, 12, 13):
             names = value.get("required_subagent_roles")
             if (
                 not isinstance(names, list)
@@ -207,6 +221,7 @@ def settings_for(
     environment: Environment,
     *,
     provider_required: bool = False,
+    codex_home_required: bool = False,
     input_guarded: bool = False,
     output_guarded: bool = False,
 ) -> dict[str, Any]:
@@ -258,7 +273,10 @@ def settings_for(
     if agent.subagent_roles:
         version = 8
     blocking_hooks = _blocking_hook_ids(agent.hooks)
-    if blocking_hooks:
+    if codex_home_required:
+        # Version 11 requires blocking hooks. Keep that requirement in 13 when both apply.
+        version = 13 if blocking_hooks else 12
+    elif blocking_hooks:
         version = 11
     settings = SessionSettings(
         version=version,
