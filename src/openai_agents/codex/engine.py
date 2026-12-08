@@ -1225,6 +1225,14 @@ def _prepare_session(
     if limit is not None and (type(limit) is not int or not 0 < limit < 2**63):
         raise ValueError("auto_compact_token_limit must be a positive 64-bit integer")
     append = agent.instructions_mode == "codex"
+    cell_budget = agent.code_mode_max_output_tokens
+    if cell_budget is not None and (type(cell_budget) is not int or not 0 <= cell_budget < 2**53):
+        raise ValueError("code_mode_max_output_tokens must be a non-negative safe integer")
+    history_budget = agent.tool_output_token_limit
+    if history_budget is not None and (
+        type(history_budget) is not int or not 0 <= history_budget < 2**63
+    ):
+        raise ValueError("tool_output_token_limit must be a non-negative 64-bit integer")
     params: dict[str, Any] = {
         "approval_policy": policy,
         "hooks": _hook_config(agent.hooks),
@@ -1241,6 +1249,8 @@ def _prepare_session(
         "reasoning_summary": agent.reasoning.summary if agent.reasoning else None,
         "auto_compact_token_limit": limit,
         "tool_mode": agent.tool_mode,
+        "code_mode_max_output_tokens": cell_budget,
+        "tool_output_token_limit": history_budget,
         "dynamic_tools": [
             {
                 "type": "function",

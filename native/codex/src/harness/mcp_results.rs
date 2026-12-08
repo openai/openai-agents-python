@@ -10,19 +10,22 @@ use tokio_util::sync::CancellationToken;
 pub(super) fn provider(
     inner: ProcessOwnedGrpcCodeModeSessionProvider,
     tools: HashSet<String>,
+    max_output_tokens: Option<usize>,
 ) -> Arc<dyn cm::CodeModeSessionProvider> {
-    if tools.is_empty() {
+    if tools.is_empty() && max_output_tokens.is_none() {
         return Arc::new(inner);
     }
     Arc::new(McpResults {
         inner,
         tools: Arc::new(tools),
+        max_output_tokens,
     })
 }
 
 struct McpResults<T> {
     inner: T,
     tools: Arc<HashSet<String>>,
+    max_output_tokens: Option<usize>,
 }
 
 impl<T> McpResults<T> {
@@ -30,6 +33,7 @@ impl<T> McpResults<T> {
         Arc::new(McpResults {
             inner,
             tools: self.tools.clone(),
+            max_output_tokens: self.max_output_tokens,
         })
     }
 }
@@ -76,10 +80,11 @@ impl cm::CodeModeSessionDelegate for McpResults<Arc<dyn cm::CodeModeSessionDeleg
 impl cm::CodeModeSession for McpResults<Arc<dyn cm::CodeModeSession>> {
     fn execute(
         &self,
-        request: cm::ExecuteRequest,
+        mut request: cm::ExecuteRequest,
         delegate: Arc<dyn cm::CodeModeSessionDelegate>,
         preempt: Option<CancellationToken>,
     ) -> cm::CodeModeSessionResultFuture<'_, cm::StartedCell> {
+        request.max_output_tokens = request.max_output_tokens.or(self.max_output_tokens);
         self.inner.execute(request, self.wrap(delegate), preempt)
     }
 
@@ -89,16 +94,18 @@ impl cm::CodeModeSession for McpResults<Arc<dyn cm::CodeModeSession>> {
 
     fn wait(
         &self,
-        request: cm::WaitRequest,
+        mut request: cm::WaitRequest,
         preempt: Option<CancellationToken>,
     ) -> cm::CodeModeSessionResultFuture<'_, cm::WaitOutcome> {
+        request.max_output_tokens = request.max_output_tokens.or(self.max_output_tokens);
         self.inner.wait(request, preempt)
     }
 
     fn terminate(
         &self,
-        request: cm::TerminateRequest,
+        mut request: cm::TerminateRequest,
     ) -> cm::CodeModeSessionResultFuture<'_, cm::WaitOutcome> {
+        request.max_output_tokens = request.max_output_tokens.or(self.max_output_tokens);
         self.inner.terminate(request)
     }
 
@@ -119,7 +126,11 @@ impl cm::CodeModeSessionProvider for McpResults<ProcessOwnedGrpcCodeModeSessionP
     }
 
     fn default_session_options(&self) -> cm::CodeModeSessionOptions {
-        self.inner.default_session_options()
+        let mut options = self.inner.default_session_options();
+        if self.max_output_tokens.is_some() {
+            options.output_truncation = cm::CodeModeOutputTruncation::Server;
+        }
+        options
     }
 
     fn create_session(&self) -> cm::CodeModeSessionProviderFuture<'_> {
@@ -138,8 +149,11 @@ impl cm::CodeModeSessionProvider for McpResults<ProcessOwnedGrpcCodeModeSessionP
 
     fn create_session_with_options(
         &self,
-        options: cm::CodeModeSessionOptions,
+        mut options: cm::CodeModeSessionOptions,
     ) -> cm::CodeModeSessionProviderFuture<'_> {
+        if self.max_output_tokens.is_some() {
+            options.output_truncation = cm::CodeModeOutputTruncation::Server;
+        }
         Box::pin(async move {
             let session = self.inner.create_session_with_options(options).await?;
             Ok(self.wrap(session) as Arc<dyn cm::CodeModeSession>)

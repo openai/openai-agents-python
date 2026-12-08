@@ -297,6 +297,26 @@ class Agent:
     provides shell and file tools. Approval rules still apply.
     """
 
+    code_mode_max_output_tokens: int | None = None
+    """Default token budget for each Code Mode exec or wait observation.
+
+    `None` keeps the runtime's 10,000-token default. An explicit exec pragma
+    or wait `max_tokens` overrides this setting. Values range from zero to
+    `2**53 - 1`. Host byte and media limits still apply. Tool results retained
+    for the model also use the separate `tool_output_token_limit`. To retain
+    larger cell output, raise both limits. Neither sets the model's answer limit.
+    """
+
+    tool_output_token_limit: int | None = None
+    """Estimated token budget for tool results retained in model history.
+
+    `None` keeps the model's default or the loaded configuration. An explicit
+    non-negative integer overrides that default for all tool results. Core
+    adds a serialization allowance. Code Mode observations also have their
+    own `code_mode_max_output_tokens` budget and per-call exec/wait limits.
+    Raising this limit alone does not increase those observation limits.
+    """
+
     instructions_mode: Literal["custom", "codex"] = "custom"
     """Set `"codex"` to append `instructions` to the default prompt with its generic agent identity.
 
