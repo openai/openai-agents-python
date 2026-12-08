@@ -29,7 +29,12 @@ from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import _parse_item
 from openai_agents.codex.model_input import ModelInputFilter
 from openai_agents.codex.output_guardrail import FinalOutputGuardrail
-from openai_agents.codex.provider import CallbackProvider, ResponsesProvider, _provider
+from openai_agents.codex.provider import (
+    CallbackProvider,
+    ChatGPTProvider,
+    ResponsesProvider,
+    _provider,
+)
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.sqlite import _Checkpoint
@@ -149,7 +154,7 @@ class Session:
         session_id: str | None = None,
         hooks: RunHooks | None = None,
         context: Any = None,
-        provider: ResponsesProvider | CallbackProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None = None,
         codex_home: str | PathLike[str] | None = None,
         model_input_filter: ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
@@ -203,7 +208,7 @@ class Session:
         *,
         storage: SessionStorage,
         environment: Environment | EllipsisType = ...,
-        provider: ResponsesProvider | CallbackProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None = None,
         codex_home: str | PathLike[str] | None = None,
         model_input_filter: ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
@@ -287,11 +292,19 @@ class Session:
                         or self._observe_requests
                         or self._observe_responses
                     ):
+                        filtered_provider = (
+                            agent.provider if agent.provider is not None else self._provider
+                        )
+                        if isinstance(filtered_provider, ChatGPTProvider):
+                            raise ValueError(
+                                "ChatGPTProvider does not support model input filters, "
+                                "model request/response hooks, or remote history"
+                            )
                         from openai_agents.codex._filtered_requests import _FilteredRequests
 
                         self._engine._filter = await _FilteredRequests.open(
                             self._input_filter,
-                            agent.provider if agent.provider is not None else self._provider,
+                            filtered_provider,
                         )
                         self._engine._filter.history = self._remote_history
                         if self._observe_requests or self._observe_responses:

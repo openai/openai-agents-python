@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use codex_agent_graph_store::AgentGraphStore;
 use codex_app_server_protocol::{JSONRPCMessage, RequestId, ThreadItemPayload};
 use codex_core::config::{
-    ConfigBuilder, ConfigOverrides, LoaderOverrides, find_codex_home,
+    ConfigBuilder, ConfigOverrides, LoaderOverrides, bootstrap_auth_config, find_codex_home,
     load_config_toml_with_layer_stack,
 };
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
@@ -34,11 +34,11 @@ use codex_extension_api::{
 };
 use codex_history::{InitialHistory, RolloutItem};
 use codex_login::{
-    AuthRuntimeConfig, CodexAuth, ExternalAuth, ExternalAuthFuture, ExternalAuthRefreshContext,
-    RefreshTokenError,
+    AuthManagerConfig, AuthRuntimeConfig, CodexAuth, ExternalAuth, ExternalAuthFuture,
+    ExternalAuthRefreshContext, RefreshTokenError,
 };
 use codex_protocol::ThreadId;
-use codex_protocol::auth::{RefreshTokenFailedError, RefreshTokenFailedReason};
+use codex_protocol::auth::{AuthMode, RefreshTokenFailedError, RefreshTokenFailedReason};
 use codex_protocol::config_types::{
     ApprovalsReviewer, EnvironmentVariablePattern, ReasoningSummary, ShellEnvironmentPolicyInherit,
     WindowsSandboxLevel,
@@ -115,6 +115,8 @@ impl McpHookServers {
 struct OpenParams {
     model: Option<String>,
     provider: Option<ModelProvider>,
+    #[serde(default)]
+    chatgpt_login: bool,
     codex_home: Option<AbsolutePathBuf>,
     base_instructions: Option<String>,
     instructions: Option<String>,
@@ -679,6 +681,27 @@ async fn open_inner(
     step: Option<step::Options<'_>>,
     resume: Option<handoff::Resume>,
 ) -> Result<Session> {
+    if params.chatgpt_login {
+        ensure!(
+            params.provider.is_none() && params.sandbox.is_none() && !params.remote_history,
+            "ChatGPTProvider requires local execution without provider overrides or remote history"
+        );
+        ensure!(
+            !codex_login::is_workload_identity_selected(),
+            "ChatGPTProvider cannot use workload identity"
+        );
+        for name in [
+            "OPENAI_BASE_URL",
+            "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+            "CODEX_REVOKE_TOKEN_URL_OVERRIDE",
+            "CODEX_APP_SERVER_LOGIN_CLIENT_ID",
+        ] {
+            ensure!(
+                std::env::var_os(name).is_none(),
+                "ChatGPTProvider does not support endpoint or login overrides"
+            );
+        }
+    }
     // Codex needs host scratch space for runtime files, even with a remote executor.
     let scratch = tempfile::tempdir()?;
     let local_workspace = params.workspace.is_some();
@@ -863,6 +886,22 @@ async fn open_inner(
         })
         .build()
         .await?;
+    if params.chatgpt_login {
+        ensure!(
+            config.model_provider_id == "openai"
+                && config.model_provider.base_url.is_none()
+                && config.model_provider.model_catalog_url.is_none()
+                && config.model_provider.requires_openai_auth
+                && config.model_provider.env_key.is_none()
+                && config.model_provider.experimental_bearer_token.is_none()
+                && config.model_provider.auth.is_none()
+                && config.model_provider.gateway_oauth.is_none()
+                && config.model_provider.aws.is_none()
+                && config.chatgpt_base_url == "https://chatgpt.com/backend-api/",
+            "ChatGPTProvider requires the built-in OpenAI endpoints"
+        );
+        config.model_provider.env_http_headers = None;
+    }
     skills.configure(&mut config)?;
     let role_instructions = params
         .subagent_roles
@@ -1075,6 +1114,7 @@ async fn open_inner(
     let manager = thread_manager(
         &config,
         params.provider,
+        params.chatgpt_login,
         skills,
         params.codex_home.as_ref(),
         store.clone(),
@@ -1310,6 +1350,7 @@ impl ExternalAuth for SessionKey {
 async fn thread_manager(
     config: &Config,
     provider: Option<ModelProvider>,
+    chatgpt_login: bool,
     skills: &skills::Options,
     codex_home: Option<&AbsolutePathBuf>,
     store: Arc<InMemoryThreadStore>,
@@ -1320,20 +1361,73 @@ async fn thread_manager(
     hook_status: Option<&hook_status::HookStatus>,
     step: Option<&step::Options<'_>>,
 ) -> Result<Arc<ThreadManager>> {
-    let key = match provider {
-        Some(provider) => provider.api_key,
-        None => std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?,
+    let auth = if chatgpt_login {
+        let home = codex_home
+            .cloned()
+            .map(Ok)
+            .unwrap_or_else(find_codex_home)?;
+        // Read login policy from the same home and keyring backend as the CLI.
+        // Never let a project layer select the account, keyring or auth route.
+        let login = load_config_toml_with_layer_stack(
+            home.as_path(),
+            None,
+            Vec::new(),
+            LoaderOverrides {
+                ignore_user_and_project_exec_policy_rules: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|_| RunFailure::new("invalid_input", "Could not load the Codex login settings"))?;
+        ensure!(
+            login
+                .config_toml
+                .model_provider
+                .as_deref()
+                .is_none_or(|id| id == "openai")
+                && !login.config_toml.model_providers.contains_key("openai"),
+            "ChatGPTProvider requires the built-in OpenAI provider"
+        );
+        let auth_config = bootstrap_auth_config(home.as_path(), &login)
+            .map_err(|_| RunFailure::new("invalid_input", "Invalid Codex login settings"))?;
+        ensure!(
+            auth_config
+                .chatgpt_base_url
+                .as_deref()
+                .is_none_or(|url| url == config.chatgpt_base_url),
+            "ChatGPTProvider requires the built-in OpenAI endpoints"
+        );
+        let auth = AuthManager::shared_from_auth_config_with_auth_modes(
+            auth_config,
+            false,
+            vec![AuthMode::Chatgpt],
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not initialize the local Codex ChatGPT login"))?;
+        ensure!(
+            auth.auth()
+                .await
+                .is_some_and(|login| login.auth_mode() == AuthMode::Chatgpt),
+            "ChatGPTProvider requires a local ChatGPT login. Run `codex login` first; API keys are not used."
+        );
+        auth
+    } else {
+        let key = match provider {
+            Some(provider) => provider.api_key,
+            None => std::env::var("OPENAI_API_KEY").context("set OPENAI_API_KEY to run a turn")?,
+        };
+        ensure!(!key.trim().is_empty(), "OPENAI_API_KEY is empty");
+        let auth = AuthManager::from_api_key(
+            &key,
+            AuthRuntimeConfig {
+                codex_home: config.codex_home.to_path_buf(),
+                auth_route_config: config.auth_route_config(),
+            },
+        );
+        auth.set_external_auth(Arc::new(SessionKey(CodexAuth::from_api_key(&key))))
+            .await?;
+        auth
     };
-    ensure!(!key.trim().is_empty(), "OPENAI_API_KEY is empty");
-    let auth = AuthManager::from_api_key(
-        &key,
-        AuthRuntimeConfig {
-            codex_home: config.codex_home.to_path_buf(),
-            auth_route_config: config.auth_route_config(),
-        },
-    );
-    auth.set_external_auth(Arc::new(SessionKey(CodexAuth::from_api_key(&key))))
-        .await?;
     let startup = build_startup_models(
         config,
         auth,

@@ -13,7 +13,7 @@ from openai_agents.codex.agent import Agent
 from openai_agents.codex.environment import Environment, LocalEnvironment
 from openai_agents.codex.errors import RunError
 from openai_agents.codex.hooks import _blocking_hook_ids
-from openai_agents.codex.provider import CallbackProvider, ResponsesProvider
+from openai_agents.codex.provider import CallbackProvider, ChatGPTProvider, ResponsesProvider
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.skills import _has_skill_settings, _selector
 from openai_agents.codex.tool import FunctionTool
@@ -86,7 +86,9 @@ class SessionSettings:
         return effective
 
     def require_model_bindings(
-        self, provider: ResponsesProvider | CallbackProvider | None, codex_home: str | None
+        self,
+        provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None,
+        codex_home: str | None,
     ) -> None:
         if (self.version == 3 or self.needs_provider) and provider is None:
             raise RunError(

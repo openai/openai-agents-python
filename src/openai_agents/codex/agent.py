@@ -27,7 +27,7 @@ from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook, RunHooks
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.output_guardrail import FinalOutputGuardrail
-from openai_agents.codex.provider import CallbackProvider, ResponsesProvider
+from openai_agents.codex.provider import CallbackProvider, ChatGPTProvider, ResponsesProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.session import Session
@@ -40,7 +40,9 @@ from openai_agents.codex.tool import FunctionTool, Tool, function_tool
 @dataclass(frozen=True)
 class _AgentToolHandler:
     default: Callable[[dict[str, Any]], str | Awaitable[str]]
-    bind: Callable[[ResponsesProvider | CallbackProvider | None, str | None], FunctionTool]
+    bind: Callable[
+        [ResponsesProvider | CallbackProvider | ChatGPTProvider | None, str | None], FunctionTool
+    ]
 
     def __call__(self, arguments: dict[str, Any]) -> str | Awaitable[str]:
         return self.default(arguments)
@@ -317,7 +319,9 @@ class Agent:
     the schema and fail before the first request.
     """
 
-    provider: ResponsesProvider | CallbackProvider | None = field(default=None, repr=False)
+    provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None = field(
+        default=None, repr=False
+    )
     """Override the session default provider for this agent.
 
     Use `ResponsesProvider` or `ChatCompletionsProvider` for an endpoint.
@@ -371,7 +375,8 @@ class Agent:
         """
 
         def bind(
-            provider: ResponsesProvider | CallbackProvider | None, codex_home: str | None = None
+            provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None,
+            codex_home: str | None = None,
         ) -> FunctionTool:
             @function_tool(
                 name_override=tool_name,
@@ -424,7 +429,7 @@ class Agent:
         session_id: str | None = None,
         hooks: RunHooks | None = None,
         context: Any = None,
-        provider: ResponsesProvider | CallbackProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None = None,
         codex_home: str | PathLike[str] | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
@@ -485,7 +490,7 @@ class Agent:
         storage: SessionStorage,
         turn_id: str,
         call_id: str,
-        provider: ResponsesProvider | CallbackProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None = None,
         codex_home: str | PathLike[str] | None = None,
     ) -> bool:
         """Ask the current app to decide one saved approval.
@@ -527,7 +532,7 @@ class Agent:
         context: Any = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ResponsesProvider | CallbackProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None = None,
         codex_home: str | PathLike[str] | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
@@ -656,7 +661,7 @@ class Agent:
         context: Any = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ResponsesProvider | CallbackProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None = None,
         codex_home: str | PathLike[str] | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
@@ -785,7 +790,7 @@ class Runner:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ResponsesProvider | CallbackProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None = None,
         codex_home: str | PathLike[str] | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
