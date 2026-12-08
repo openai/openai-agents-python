@@ -826,6 +826,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.retired_tools" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        retired_tools
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.max_function_tool_concurrency" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4089,6 +4100,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.retired_tools" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        retired_tools
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.max_function_tool_concurrency" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6437,6 +6459,44 @@ tools, approvals and provider in Python.</p>
     <div class="doc doc-contents ">
 
         <p>Tools to make available alongside the harness's default tools.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.Agent.retired_tools" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">retired_tools</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">retired_tools</span><span class="p">:</span> <span class="n"><span title="list">list</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]</span> <span class="o">=</span> <span class="n"><span title="dataclasses.field">field</span></span><span class="p">(</span><span class="n"><span title="dataclasses.field(default_factory)">default_factory</span></span><span class="o">=</span><span class="n"><span title="list">list</span></span><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Names of functions deliberately removed from an earlier deployment.</p>
+<p>To resume a stored session after removing a function, leave it out of
+<code>tools</code> and list its old name here. For example, use
+<code>Agent(model=model, tools=[lookup], retired_tools=["old_lookup"])</code>.
+The SDK still requires handlers for every current function, and it
+retains earlier tool results in conversation history. This setting
+cannot retire tools with saved policies or approval requirements, or
+change the bindings of an interrupted turn. Supply it on the current
+agent. The SDK does not save this list.</p>
 
     </div>
 
