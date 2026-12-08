@@ -71,7 +71,7 @@ class MaxTurnsExceeded(RunError):
         super().__init__("Model call limit reached (max_turns)", code="max_turns_exceeded")
 
 
-_DEFAULT_MAX_TURNS = 10
+_DEFAULT_MAX_TURNS: int | None = None
 
 
 def _validate_max_turns(value: int | None) -> None:

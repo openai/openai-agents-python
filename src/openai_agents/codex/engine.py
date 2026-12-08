@@ -39,7 +39,7 @@ from openai_agents.codex.events import (
     _parse_event,
     _turn_input,
 )
-from openai_agents.codex.hooks import RunHooks, ToolInvocation, _hook_config
+from openai_agents.codex.hooks import RunHooks, ToolInvocation, _hook_config, _mcp_hook_servers
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import MessageItem, RunItem
 from openai_agents.codex.provider import CallbackProvider, ResponsesProvider, _provider
@@ -715,7 +715,9 @@ class Engine:
         self._function_limit = agent._function_limit(default=1)
         default_provider = provider
         provider = _provider(agent.provider) if agent.provider is not None else provider
-        params, functions = _prepare_session(agent, environment, state)
+        # Keep the binding checks and native registration on the same immutable hooks across awaits.
+        launch = replace(agent, hooks=list(agent.hooks))
+        params, functions = _prepare_session(launch, environment, state)
         audio_input = isinstance(provider, ChatCompletionsProvider)
         if audio_input:
             params["audio_input"] = True
@@ -791,7 +793,7 @@ class Engine:
                         code="session_bindings_required",
                     )
                 settings.require_model_bindings(provider, codex_home)
-                settings.bind(agent, interrupted=recovery_state is not None)
+                settings.bind(launch, interrupted=recovery_state is not None)
                 # Only a binding-aware reader may unwrap this snapshot for the
                 # native version-1 reader. Keep the caller's checkpoint intact.
                 params["state"] = {**state, "version": 1}
@@ -806,7 +808,7 @@ class Engine:
             or input_guardrail is not None
             or output_guarded
             or bool(agent.subagent_roles)
-            or any(hook.on_failure == "block" for hook in agent.hooks)
+            or any(hook.on_failure == "block" for hook in launch.hooks)
             or agent.output_type is not None
             or _has_skill_settings(agent)
             or provider is not None
@@ -818,7 +820,7 @@ class Engine:
             from openai_agents.codex._settings import settings_for
 
             self._settings = settings_for(
-                agent,
+                launch,
                 environment,
                 provider_required=provider is not None or has_agent_providers,
                 codex_home_required=codex_home is not None,
@@ -1255,6 +1257,10 @@ def _prepare_session(
         "skill_options": _skill_options(agent),
         "state": state,
     }
+    if servers := _mcp_hook_servers(agent.hooks):
+        if not isinstance(environment, LocalEnvironment):
+            raise RunError("MCP hooks require a LocalEnvironment", code="invalid_input")
+        params["mcp_hook_servers"] = servers
     mcp_results = [f.name for f in functions.values() if isinstance(f, _MCPResultTool)]
     if mcp_results:
         params["mcp_result_tools"] = mcp_results
