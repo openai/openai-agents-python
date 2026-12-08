@@ -438,11 +438,8 @@ def test_blocked_snapshot_preserves_accepted_prefix_with_reused_provider_id() ->
         [current_call, current_output],
         current_response,
         run_state=state,
-        owner_starts=run_loop._BlockedOutputOwnerStarts(
-            run_state_generated_items=2,
-            run_state_session_items=2,
-            run_state_model_responses=1,
-            run_state_tool_output_guardrail_results=0,
+        owner_starts=blocked_output._TurnBoundary(
+            checkpoint=blocked_output._HistoryStart(2, 2, 1, 0),
         ),
     )
 
@@ -613,15 +610,9 @@ def test_blocked_snapshot_application_baseexception_severs_every_owner(
             response,
             run_state=state,
             streamed_result=streamed_result,
-            owner_starts=run_loop._BlockedOutputOwnerStarts(
-                run_state_generated_items=2,
-                run_state_session_items=2,
-                run_state_model_responses=1,
-                run_state_tool_output_guardrail_results=1,
-                streamed_new_items=2,
-                streamed_model_input_items=2,
-                streamed_raw_responses=1,
-                streamed_tool_output_guardrail_results=1,
+            owner_starts=blocked_output._TurnBoundary(
+                checkpoint=blocked_output._HistoryStart(2, 2, 1, 1),
+                result=blocked_output._HistoryStart(2, 2, 1, 1),
             ),
         )
 

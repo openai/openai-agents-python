@@ -32,7 +32,7 @@ from ..run_context import RunContextWrapper
 from ..run_state import RunState
 from ..tool_guardrails import (
     ToolGuardrailFunctionOutput,
-    ToolInputGuardrailResult,
+    ToolInputGuardrailResult as ToolInputGuardrailResult,
     ToolOutputGuardrailResult,
 )
 from .run_steps import NextStepInterruption, ProcessedResponse
@@ -246,7 +246,6 @@ class _BlockedOutputSnapshot:
     """Prepared data-free replacements for one complete current response."""
 
     items: tuple[RunItem, ...]
-    processed_items: tuple[RunItem, ...]
     model_response: ModelResponse | None
 
 
@@ -258,31 +257,61 @@ class _BlockedOutputOwnerPlan:
 
 
 @_dc.dataclass(frozen=True)
-class _BlockedOutputOwnerStarts:
-    """Owner-specific current-response starts captured at trusted lifecycle boundaries."""
+class _HistoryStart:
+    """Lengths of the independently filtered histories before the current response."""
 
-    run_state_generated_items: int | None = None
-    run_state_session_items: int | None = None
-    run_state_model_responses: int | None = None
-    run_state_tool_output_guardrail_results: int | None = None
-    streamed_new_items: int | None = None
-    streamed_model_input_items: int | None = None
-    streamed_raw_responses: int | None = None
-    streamed_tool_output_guardrail_results: int | None = None
+    model_input: int | None = None
+    session: int | None = None
+    responses: int | None = None
+    tool_outputs: int | None = None
 
 
 @_dc.dataclass(frozen=True)
-class _BlockedOutputOwnerPrefixes:
-    """Accepted owner prefixes allocated before any blocked-output replacement begins."""
+class _TurnBoundary:
+    """The checkpoint and the live result can expose different prefixes of the same turn."""
 
-    run_state_generated_items: list[RunItem]
-    run_state_session_items: list[RunItem]
-    run_state_model_responses: list[ModelResponse]
-    run_state_tool_output_guardrail_results: list[ToolOutputGuardrailResult]
-    streamed_new_items: list[RunItem]
-    streamed_model_input_items: list[RunItem]
-    streamed_raw_responses: list[ModelResponse]
-    streamed_tool_output_guardrail_results: list[ToolOutputGuardrailResult]
+    checkpoint: _HistoryStart = _HistoryStart()
+    result: _HistoryStart = _HistoryStart()
+
+    @classmethod
+    def capture(
+        cls,
+        state: RunState[Any],
+        result: RunResultStreaming,
+        resumed: _CurrentResponseBoundary | None = None,
+        guardrail_start: int | None = None,
+    ) -> _TurnBoundary:
+        def start(
+            model_input: list[RunItem],
+            session: list[RunItem],
+            responses: list[ModelResponse],
+            tool_outputs: list[ToolOutputGuardrailResult],
+        ) -> _HistoryStart:
+            if resumed is None:
+                return _HistoryStart(
+                    len(model_input), len(session), len(responses), len(tool_outputs)
+                )
+            return _HistoryStart(
+                resumed.generated_start,
+                resumed.session_start,
+                len(responses) - 1,
+                len(tool_outputs) if guardrail_start is None else guardrail_start,
+            )
+
+        return cls(
+            start(
+                state._generated_items,
+                state._session_items,
+                state._model_responses,
+                state._tool_output_guardrail_results,
+            ),
+            start(
+                result._model_input_items,
+                result.new_items,
+                result.raw_responses,
+                result.tool_output_guardrail_results,
+            ),
+        )
 
 
 _OwnerItemT = TypeVar("_OwnerItemT")
@@ -290,25 +319,6 @@ _OwnerItemT = TypeVar("_OwnerItemT")
 
 def _has_output_guardrails(agent: Agent[Any], run_config: RunConfig) -> bool:
     return bool(agent.output_guardrails or run_config.output_guardrails)
-
-
-def _synchronize_accepted_run_state(
-    run_state: RunState[Any],
-    *,
-    generated_items: Sequence[RunItem],
-    session_items: Sequence[RunItem],
-    model_responses: Sequence[ModelResponse],
-    tool_input_guardrail_results: Sequence[ToolInputGuardrailResult],
-    tool_output_guardrail_results: Sequence[ToolOutputGuardrailResult],
-    current_turn: int,
-) -> None:
-    """Capture accepted run history before a guardrail-owned model response begins."""
-    run_state._generated_items = list(generated_items)
-    run_state._session_items = list(session_items)
-    run_state._model_responses = list(model_responses)
-    run_state._tool_input_guardrail_results = list(tool_input_guardrail_results)
-    run_state._tool_output_guardrail_results = list(tool_output_guardrail_results)
-    run_state._current_turn = current_turn
 
 
 def _should_defer_interrupted_session_items(
@@ -533,7 +543,6 @@ def _prepare_blocked_output_snapshot(
         )
     return _BlockedOutputSnapshot(
         items=retained_items,
-        processed_items=retained_processed_items,
         model_response=sanitized_response,
     )
 
@@ -545,122 +554,53 @@ def _blocked_output_owner_prefix(items: list[_OwnerItemT], start: int | None) ->
     return list.__getitem__(items, slice(0, start))
 
 
-def _prepare_blocked_output_owner_prefixes(
-    run_state: RunState[Any] | None,
-    streamed_result: RunResultStreaming | None,
-    owner_starts: _BlockedOutputOwnerStarts,
-) -> _BlockedOutputOwnerPrefixes:
-    """Allocate every accepted owner prefix before snapshot application begins."""
-    return _BlockedOutputOwnerPrefixes(
-        run_state_generated_items=(
-            _blocked_output_owner_prefix(
-                run_state._generated_items,
-                owner_starts.run_state_generated_items,
-            )
-            if run_state is not None
-            else []
-        ),
-        run_state_session_items=(
-            _blocked_output_owner_prefix(
-                run_state._session_items,
-                owner_starts.run_state_session_items,
-            )
-            if run_state is not None
-            else []
-        ),
-        run_state_model_responses=(
-            _blocked_output_owner_prefix(
-                run_state._model_responses,
-                owner_starts.run_state_model_responses,
-            )
-            if run_state is not None
-            else []
-        ),
-        run_state_tool_output_guardrail_results=(
-            _blocked_output_owner_prefix(
-                run_state._tool_output_guardrail_results,
-                owner_starts.run_state_tool_output_guardrail_results,
-            )
-            if run_state is not None
-            else []
-        ),
-        streamed_new_items=(
-            _blocked_output_owner_prefix(
-                streamed_result.new_items,
-                owner_starts.streamed_new_items,
-            )
-            if streamed_result is not None
-            else []
-        ),
-        streamed_model_input_items=(
-            _blocked_output_owner_prefix(
-                streamed_result._model_input_items,
-                owner_starts.streamed_model_input_items,
-            )
-            if streamed_result is not None
-            else []
-        ),
-        streamed_raw_responses=(
-            _blocked_output_owner_prefix(
-                streamed_result.raw_responses,
-                owner_starts.streamed_raw_responses,
-            )
-            if streamed_result is not None
-            else []
-        ),
-        streamed_tool_output_guardrail_results=(
-            _blocked_output_owner_prefix(
-                streamed_result.tool_output_guardrail_results,
-                owner_starts.streamed_tool_output_guardrail_results,
-            )
-            if streamed_result is not None
-            else []
-        ),
-    )
+@_dc.dataclass(frozen=True)
+class _AcceptedHistory:
+    """The prefixes that survive even if building or installing the replacement fails."""
 
+    generated: list[RunItem]
+    session: list[RunItem]
+    responses: list[ModelResponse]
+    tool_outputs: list[ToolOutputGuardrailResult]
 
-def _prepare_blocked_output_cleanup_plan(
-    run_state: RunState[Any] | None,
-    streamed_result: RunResultStreaming | None,
-    prefixes: _BlockedOutputOwnerPrefixes,
-) -> _BlockedOutputOwnerPlan:
-    """Prepare accepted-prefix cleanup containers before snapshot application begins."""
-    assignments: list[tuple[Any, str, Any]] = []
-    if run_state is not None:
-        assignments.extend(
-            [
-                (run_state, "_generated_items", prefixes.run_state_generated_items),
-                (run_state, "_session_items", prefixes.run_state_session_items),
-                (run_state, "_model_responses", prefixes.run_state_model_responses),
-                (run_state, "_last_processed_response", None),
-                (run_state, "_current_step", None),
-                (run_state, "_generated_items_last_processed_marker", None),
-                (
-                    run_state,
-                    "_tool_output_guardrail_results",
-                    prefixes.run_state_tool_output_guardrail_results,
-                ),
-            ]
+    @classmethod
+    def before(
+        cls, owner: RunState[Any] | RunResultStreaming | None, start: _HistoryStart
+    ) -> _AcceptedHistory:
+        if owner is None:
+            return cls([], [], [], [])
+        if isinstance(owner, RunState):
+            generated = owner._generated_items
+            session = owner._session_items
+            responses = owner._model_responses
+            outputs = owner._tool_output_guardrail_results
+        else:
+            generated = owner._model_input_items
+            session = owner.new_items
+            responses = owner.raw_responses
+            outputs = owner.tool_output_guardrail_results
+        return cls(
+            _blocked_output_owner_prefix(generated, start.model_input),
+            _blocked_output_owner_prefix(session, start.session),
+            _blocked_output_owner_prefix(responses, start.responses),
+            _blocked_output_owner_prefix(outputs, start.tool_outputs),
         )
-    if streamed_result is not None:
-        assignments.extend(
-            [
-                (streamed_result, "new_items", prefixes.streamed_new_items),
-                (streamed_result, "raw_responses", prefixes.streamed_raw_responses),
-                (
-                    streamed_result,
-                    "_model_input_items",
-                    prefixes.streamed_model_input_items,
-                ),
-                (streamed_result, "_last_processed_response", None),
-                (
-                    streamed_result,
-                    "tool_output_guardrail_results",
-                    prefixes.streamed_tool_output_guardrail_results,
-                ),
-            ]
+
+    def with_response(
+        self,
+        snapshot: _BlockedOutputSnapshot | None,
+        outputs: tuple[ToolOutputGuardrailResult, ...],
+    ) -> _AcceptedHistory:
+        items = snapshot.items if snapshot is not None else ()
+        responses = list(self.responses)
+        if snapshot is not None and snapshot.model_response is not None:
+            responses.append(snapshot.model_response)
+        return _AcceptedHistory(
+            [*self.generated, *items],
+            [*self.session, *items],
+            responses,
+            [*self.tool_outputs, *outputs],
         )
-    return _BlockedOutputOwnerPlan(assignments=tuple(assignments))
 
 
 def _sever_blocked_output_replay_graph(cleanup_plan: _BlockedOutputOwnerPlan) -> None:
@@ -715,110 +655,6 @@ def _data_free_tool_output_guardrail_results(
     return tuple(replacements)
 
 
-def _prepare_blocked_output_owner_plan(
-    boundary: _CurrentResponseBoundary,
-    snapshot: _BlockedOutputSnapshot | None,
-    model_response: ModelResponse | None,
-    run_state: RunState[Any] | None,
-    streamed_result: RunResultStreaming | None,
-    prefixes: _BlockedOutputOwnerPrefixes,
-    cleanup_plan: _BlockedOutputOwnerPlan,
-    blocked_message: str,
-) -> _BlockedOutputOwnerPlan:
-    """Build every owner replacement before applying any of them."""
-    safe_items = list(snapshot.items) if snapshot is not None else []
-    safe_response = snapshot.model_response if snapshot is not None else None
-    assignments: list[tuple[Any, str, Any]] = []
-    if streamed_result is not None:
-        public_results = streamed_result.tool_output_guardrail_results
-        current_results = list.__getitem__(
-            public_results,
-            slice(len(prefixes.streamed_tool_output_guardrail_results), None),
-        )
-    else:
-        current_results = []
-    if not current_results and run_state is not None:
-        current_results = list.__getitem__(
-            run_state._tool_output_guardrail_results,
-            slice(len(prefixes.run_state_tool_output_guardrail_results), None),
-        )
-    safe_tool_output_guardrail_results = _data_free_tool_output_guardrail_results(
-        current_results,
-        blocked_message,
-    )
-    if streamed_result is not None:
-        public_safe_results = [
-            *prefixes.streamed_tool_output_guardrail_results,
-            *safe_tool_output_guardrail_results,
-        ]
-    else:
-        public_safe_results = []
-
-    if run_state is not None:
-        if boundary.proven:
-            responses = [
-                *prefixes.run_state_model_responses,
-                *(
-                    [safe_response]
-                    if model_response is not None and safe_response is not None
-                    else []
-                ),
-            ]
-            run_state_safe_results = [
-                *prefixes.run_state_tool_output_guardrail_results,
-                *safe_tool_output_guardrail_results,
-            ]
-            assignments.extend(
-                [
-                    (
-                        run_state,
-                        "_generated_items",
-                        [*prefixes.run_state_generated_items, *safe_items],
-                    ),
-                    (
-                        run_state,
-                        "_session_items",
-                        [*prefixes.run_state_session_items, *safe_items],
-                    ),
-                    (run_state, "_model_responses", responses),
-                    (run_state, "_last_processed_response", None),
-                    (run_state, "_current_step", None),
-                    (run_state, "_generated_items_last_processed_marker", None),
-                    (run_state, "_tool_output_guardrail_results", run_state_safe_results),
-                ]
-            )
-        else:
-            return cleanup_plan
-
-    if streamed_result is not None:
-        responses = [
-            *prefixes.streamed_raw_responses,
-            *([safe_response] if model_response is not None and safe_response is not None else []),
-        ]
-        assignments.extend(
-            [
-                (
-                    streamed_result,
-                    "new_items",
-                    [*prefixes.streamed_new_items, *safe_items],
-                ),
-                (
-                    streamed_result,
-                    "_model_input_items",
-                    [*prefixes.streamed_model_input_items, *safe_items],
-                ),
-                (streamed_result, "raw_responses", responses),
-                (streamed_result, "_last_processed_response", None),
-                (
-                    streamed_result,
-                    "tool_output_guardrail_results",
-                    public_safe_results,
-                ),
-            ]
-        )
-    return _BlockedOutputOwnerPlan(assignments=tuple(assignments))
-
-
 def _apply_blocked_output_owner_plan(plan: _BlockedOutputOwnerPlan) -> None:
     """Apply only values that were fully constructed before the first owner swap."""
     for owner, field, value in plan.assignments:
@@ -831,17 +667,42 @@ def _retained_items_for_blocked_response(
     run_state: RunState[Any] | None = None,
     processed_response: ProcessedResponse | None = None,
     streamed_result: RunResultStreaming | None = None,
-    owner_starts: _BlockedOutputOwnerStarts | None = None,
+    owner_starts: _TurnBoundary | None = None,
     blocked_message: str = OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT,
 ) -> list[RunItem]:
     """Return a complete data-free response or discard the entire unsupported suffix."""
     boundary = _current_response_boundary(items, processed_response, run_state)
-    prefixes = _prepare_blocked_output_owner_prefixes(
-        run_state,
-        streamed_result,
-        owner_starts if owner_starts is not None else _BlockedOutputOwnerStarts(),
-    )
-    cleanup_plan = _prepare_blocked_output_cleanup_plan(run_state, streamed_result, prefixes)
+    starts = owner_starts or _TurnBoundary()
+    checkpoint = _AcceptedHistory.before(run_state, starts.checkpoint)
+    published = _AcceptedHistory.before(streamed_result, starts.result)
+
+    def plan(saved: _AcceptedHistory, live: _AcceptedHistory) -> _BlockedOutputOwnerPlan:
+        assignments: list[tuple[Any, str, Any]] = []
+        if run_state is not None:
+            assignments.extend(
+                (
+                    (run_state, "_generated_items", saved.generated),
+                    (run_state, "_session_items", saved.session),
+                    (run_state, "_model_responses", saved.responses),
+                    (run_state, "_last_processed_response", None),
+                    (run_state, "_current_step", None),
+                    (run_state, "_generated_items_last_processed_marker", None),
+                    (run_state, "_tool_output_guardrail_results", saved.tool_outputs),
+                )
+            )
+        if streamed_result is not None:
+            assignments.extend(
+                (
+                    (streamed_result, "new_items", live.session),
+                    (streamed_result, "_model_input_items", live.generated),
+                    (streamed_result, "raw_responses", live.responses),
+                    (streamed_result, "_last_processed_response", None),
+                    (streamed_result, "tool_output_guardrail_results", live.tool_outputs),
+                )
+            )
+        return _BlockedOutputOwnerPlan(tuple(assignments))
+
+    cleanup_plan = plan(checkpoint, published)
     snapshot: _BlockedOutputSnapshot | None = None
     try:
         if boundary.proven:
@@ -856,16 +717,24 @@ def _retained_items_for_blocked_response(
         _sever_blocked_output_replay_graph(cleanup_plan)
         raise
     try:
-        owner_plan = _prepare_blocked_output_owner_plan(
-            boundary,
-            snapshot,
-            model_response,
-            run_state,
-            streamed_result,
-            prefixes,
-            cleanup_plan,
-            blocked_message,
-        )
+        owner_plan = cleanup_plan
+        if boundary.proven or run_state is None:
+            current: list[ToolOutputGuardrailResult] = []
+            if streamed_result is not None:
+                current = list.__getitem__(
+                    streamed_result.tool_output_guardrail_results,
+                    slice(len(published.tool_outputs), None),
+                )
+            if not current and run_state is not None:
+                current = list.__getitem__(
+                    run_state._tool_output_guardrail_results,
+                    slice(len(checkpoint.tool_outputs), None),
+                )
+            safe = _data_free_tool_output_guardrail_results(current, blocked_message)
+            owner_plan = plan(
+                checkpoint.with_response(snapshot, safe),
+                published.with_response(snapshot, safe),
+            )
         _apply_blocked_output_owner_plan(owner_plan)
     except Exception as error:
         _sever_blocked_output_replay_graph(cleanup_plan)
