@@ -42,6 +42,7 @@ from openai_agents.codex.stream import _turn_stream
 from openai_agents.codex.usage import TokenUsage
 
 if TYPE_CHECKING:
+    from openai_agents.codex._remote_history import RemoteHistory
     from openai_agents.codex.agent import Agent
     from openai_agents.codex.approvals import ApprovalRequest
     from openai_agents.codex.tool import FunctionTool
@@ -181,11 +182,16 @@ class Session:
         self._state = ConversationState(deepcopy(state)) if state is not None else None
         self._engine = Engine()
         self._input_filter = model_input_filter
+        self._remote_history: RemoteHistory | None = None
         self._callbacks: _Callbacks | None = None
         self._lifecycle = asyncio.Lock()
         self._entered = False
         self._closing: asyncio.Task[None] | None = None
         self._turn: _Turn | None = None
+
+    def _with_remote_history(self, history: RemoteHistory | None) -> Session:
+        self._remote_history = history
+        return self
 
     @classmethod
     def resume(
@@ -272,6 +278,7 @@ class Session:
                             )
                     if (
                         self._input_filter is not None
+                        or self._remote_history is not None
                         or self._observe_requests
                         or self._observe_responses
                     ):
@@ -280,6 +287,7 @@ class Session:
                         self._engine._filter = await _FilteredRequests.open(
                             self._input_filter, self._provider
                         )
+                        self._engine._filter.history = self._remote_history
                         if self._observe_requests or self._observe_responses:
                             self._engine._filter.observe = self._model_request
                     callbacks, self._state = await self._engine._open_session(

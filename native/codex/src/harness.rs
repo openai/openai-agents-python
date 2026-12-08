@@ -69,6 +69,8 @@ struct OpenParams {
     instructions: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
+    #[serde(default)]
+    remote_history: bool,
     auto_compact_token_limit: Option<i64>,
     tool_mode: Option<ToolMode>,
     dynamic_tools: Vec<DynamicToolSpec>,
@@ -324,11 +326,17 @@ struct RootRequests {
     other_usage: ThreadUsage,
     // Request-only observers need a generation tag but no reply payload.
     model_observer: OnceLock<Option<Output>>,
+    remote_history: Option<CompletionReceipt>,
 }
+
+// A paused Python stream can leave completion events queued while Core starts
+// the next generation. Carry the last confirmed IDs on that request instead.
+type CompletionReceipt = Arc<Mutex<Option<String>>>;
 
 struct Attempt {
     failed: Arc<Mutex<Option<String>>>,
     observer: Option<(String, Output)>,
+    history: Option<(String, CompletionReceipt)>,
 }
 
 type ThreadUsage = Arc<Mutex<HashMap<String, Option<TokenUsage>>>>;
@@ -396,19 +404,25 @@ impl ModelRequestContributor for RootRequests {
         if let Some(left) = self.remaining.lock().unwrap().as_mut() {
             *left = left.saturating_sub(1);
         }
+        let mut history = None;
         let observer = self.model_observer.get().and_then(|output| {
             // HTTP retries can share a generation. The private relay assigns an
             // attempt ID on each send and removes this key before forwarding.
             let generation = ThreadId::new().to_string();
-            input
-                .client_metadata
-                .get_or_insert_default()
-                .insert("agents_sdk_generation".into(), generation.clone());
+            let metadata = input.client_metadata.get_or_insert_default();
+            metadata.insert("agents_sdk_generation".into(), generation.clone());
+            if let Some(receipt) = &self.remote_history {
+                if let Some(previous) = receipt.lock().unwrap().take() {
+                    metadata.insert("agents_sdk_completion".into(), previous);
+                }
+                history = Some((generation.clone(), receipt.clone()));
+            }
             output.as_ref().map(|output| (generation, output.clone()))
         });
         Some(Box::new(Attempt {
             failed: self.failed.clone(),
             observer,
+            history,
         }))
     }
 }
@@ -417,8 +431,25 @@ impl ModelResponseInterceptor for Attempt {
     fn intercept(self: Box<Self>, stream: ModelResponseStream) -> ModelResponseStream {
         let mut id = None;
         let failed = self.failed;
+        let history = self.history;
+        let mut calls = Vec::new();
         let stream = stream.inspect(move |event| match event {
             Ok(ResponseEvent::Created { response_id }) => id.clone_from(response_id),
+            Ok(ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { call_id, .. }))
+                if history.is_some() =>
+            {
+                calls.push(call_id.clone());
+            }
+            Ok(ResponseEvent::Completed { response_id, .. }) => {
+                if let Some((generation, receipt)) = &history {
+                    *receipt.lock().unwrap() = Some(
+                        json!({
+                            "generation": generation, "response_id": response_id, "calls": calls
+                        })
+                        .to_string(),
+                    );
+                }
+            }
             Err(ModelResponseError::CyberPolicy { .. }) => {
                 if let Ok(mut failed) = failed.lock() {
                     *failed = id.take();
@@ -907,6 +938,7 @@ async fn open_inner(
     }
     let requests = Arc::new(RootRequests {
         remaining: Mutex::new(remaining),
+        remote_history: params.remote_history.then(CompletionReceipt::default),
         ..Default::default()
     });
     let manager = thread_manager(
@@ -994,6 +1026,13 @@ async fn open_inner(
         None => conversation_tools(&config, &params.dynamic_tools, !skills.discover()),
     });
     let mut options = StartThreadOptions::new(config);
+    if params.remote_history {
+        // The provider owns the transcript. Local compaction would replace items
+        // that the next generation needs to match to the provider's stored calls.
+        options
+            .thread_extension_init
+            .insert(codex_core::compact::AutoCompactionDisabled);
+    }
     if params.load_user_instructions {
         use codex_extension_api::UserInstructionsProvider;
         let source = CodexHomeUserInstructionsProvider::new(find_codex_home()?);

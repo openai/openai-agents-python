@@ -782,6 +782,8 @@ class Engine:
             input_guardrail,
             mcp_reviews,
         )
+        if self._filter is not None and self._filter.history is not None:
+            params["remote_history"] = True
         opened = await self._request("handoff" if handoff else "open", params)
         if not handoff:
             snapshot: dict[str, Any] = state or {}
@@ -869,7 +871,9 @@ class Engine:
             observe = {}
             if on_checkpoint is not None:
                 observe["checkpoint_during_turn"] = True
-            if self._filter is not None and self._filter.observe is not None:
+            if self._filter is not None and (
+                self._filter.observe is not None or self._filter.history is not None
+            ):
                 observe["observe_model_responses"] = on_model_response is not None
             params: dict[str, Any] = {"text": text, "max_turns": max_turns, **observe}
             if output_schema is not None:
@@ -892,6 +896,8 @@ class Engine:
                     del reply
                     continue
                 if reply.get("method") == "callback/request":
+                    if self._filter is not None and self._filter.history is not None:
+                        self._filter.history.reserve_call(reply["params"]["call_id"])
                     control.dispatch(callbacks, reply, self._function_limit)
                     continue
                 if reply.get("method") == "callback/cancel":
