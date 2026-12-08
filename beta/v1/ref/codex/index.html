@@ -1002,6 +1002,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.provider" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        provider
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.as_tool" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1133,6 +1144,28 @@
     <span class="md-ellipsis">
       
         ApprovalRequest
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.WavInput" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        WavInput
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.ChatCompletionsProvider" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ChatCompletionsProvider
       
     </span>
   </a>
@@ -1857,10 +1890,32 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#openai_agents.codex.CallbackProvider" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CallbackProvider
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#openai_agents.codex.ModelProvider" class="md-nav__link">
     <span class="md-ellipsis">
       
         ModelProvider
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.ResponsesProvider" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ResponsesProvider
       
     </span>
   </a>
@@ -4155,6 +4210,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.provider" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        provider
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.as_tool" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4286,6 +4352,28 @@
     <span class="md-ellipsis">
       
         ApprovalRequest
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.WavInput" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        WavInput
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.ChatCompletionsProvider" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ChatCompletionsProvider
       
     </span>
   </a>
@@ -5010,10 +5098,32 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#openai_agents.codex.CallbackProvider" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CallbackProvider
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#openai_agents.codex.ModelProvider" class="md-nav__link">
     <span class="md-ellipsis">
       
         ModelProvider
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.ResponsesProvider" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ResponsesProvider
       
     </span>
   </a>
@@ -6038,8 +6148,9 @@ Turning off a source stops new reads and leaves earlier history intact.</p>
         <p>Agents the model can transfer this conversation to.</p>
 <p>Each named target adds a <code>transfer_to_&lt;name&gt;</code> tool. The target gets the
 history, uses its own model, instructions and tools, and stays active in
-the live session. It shares the session's provider and environment. Supply
-the active agent again to restore its tools or handoffs from storage.
+the live session. It uses its provider override or the session default.
+It shares the environment.
+Supply the active agent again to restore its tools or handoffs from storage.
 The first valid handoff in a batch takes effect after the batch finishes.
 Only the main agent can transfer. Close native subagents first.
 Use <code>as_tool()</code> when a specialist should return control to the caller.</p>
@@ -6788,6 +6899,56 @@ the schema and fail before the first request.</p>
 
 
 
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.Agent.provider" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">provider</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ResponsesProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.ResponsesProvider)" href="provider/#openai_agents.codex.provider.ResponsesProvider">ResponsesProvider</a></span> <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="CallbackProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.CallbackProvider)" href="provider/#openai_agents.codex.provider.CallbackProvider">CallbackProvider</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n"><span title="dataclasses.field">field</span></span><span class="p">(</span><span class="n"><span title="dataclasses.field(default)">default</span></span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n"><span title="dataclasses.field(repr)">repr</span></span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Override the session default provider for this agent.</p>
+<p>Use <code>ResponsesProvider</code> or <code>ChatCompletionsProvider</code> for an endpoint.
+Use <code>CallbackProvider</code> to supply an async stream of Responses events.</p>
+<p><code>None</code> inherits the provider supplied to <code>run()</code>, <code>stream()</code> or <code>session()</code>. Handoffs
+choose the target agent's override or that same session default. Native
+children inherit the active agent's provider. Model IDs do not select one.
+Providers and credentials are not saved. Bind them again when resuming.
+A provider-bound session with handoffs also requires an explicit session
+default through <code>provider=</code> on resume, even when this agent has an override.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
 <div class="doc doc-object doc-function">
 
 
@@ -6835,8 +6996,8 @@ the schema and fail before the first request.</p>
 
         <p>Expose this agent as a returning tool with one string <code>input</code> argument.</p>
 <p>Each invocation uses a fresh conversation and closes its session before returning.</p>
-<p>The child uses the calling session's model provider, this agent's configuration,
-and the environment supplied here.</p>
+<p>The child uses its override or the calling agent's provider.
+It uses this agent's configuration and the environment supplied here.</p>
 <p>Manager history, executors, and approvals are not inherited or granted by model arguments.</p>
 <p>Return final text by default; a missing final message raises EngineError.</p>
 <p>A trusted output extractor can inspect the completed result and validate its returned text.</p>
@@ -6888,31 +7049,38 @@ and the environment supplied here.</p>
 </span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">session_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">hooks</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="RunHooks (openai_agents.codex.hooks.RunHooks)" href="hooks/#openai_agents.codex.hooks.RunHooks">RunHooks</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">context</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelProvider
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ResponsesProvider
 
 
   
       dataclass
-   (openai_agents.codex.provider.ModelProvider)" href="provider/#openai_agents.codex.provider.ModelProvider">ModelProvider</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
+   (openai_agents.codex.provider.ResponsesProvider)" href="provider/#openai_agents.codex.provider.ResponsesProvider">ResponsesProvider</a></span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="CallbackProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.CallbackProvider)" href="provider/#openai_agents.codex.provider.CallbackProvider">CallbackProvider</a></span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
 
 
   
       module-attribute
    (openai_agents.codex.model_input.ModelInputFilter)" href="model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="UserInputGuardrail
+</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="UserInputGuardrail
 
 
   
       module-attribute
    (openai_agents.codex.input_guardrail.UserInputGuardrail)" href="input_guardrail/#openai_agents.codex.input_guardrail.UserInputGuardrail">UserInputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
+</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
 
 
   
       module-attribute
    (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="session/#openai_agents.codex.session.Session">Session</a></span>
+</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="session/#openai_agents.codex.session.Session">Session</a></span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
@@ -7013,7 +7181,12 @@ stored records.</p>
 
 </h3>
 <div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">run</span><span class="p">(</span>
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="WavInput
+
+
+  
+      dataclass
+   (openai_agents.codex.audio.WavInput)" href="audio/#openai_agents.codex.audio.WavInput">WavInput</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">max_turns</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n"><span title="openai_agents.codex.errors._DEFAULT_MAX_TURNS">_DEFAULT_MAX_TURNS</span></span><span class="p">,</span>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">text</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
@@ -7042,34 +7215,41 @@ stored records.</p>
 </span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">context</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">store</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ConversationStore (openai_agents.codex.store.ConversationStore)" href="store/#openai_agents.codex.store.ConversationStore">ConversationStore</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelProvider
+</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ResponsesProvider
 
 
   
       dataclass
-   (openai_agents.codex.provider.ModelProvider)" href="provider/#openai_agents.codex.provider.ModelProvider">ModelProvider</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
+   (openai_agents.codex.provider.ResponsesProvider)" href="provider/#openai_agents.codex.provider.ResponsesProvider">ResponsesProvider</a></span>
+</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="CallbackProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.CallbackProvider)" href="provider/#openai_agents.codex.provider.CallbackProvider">CallbackProvider</a></span>
+</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
 
 
   
       module-attribute
    (openai_agents.codex.model_input.ModelInputFilter)" href="model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="UserInputGuardrail
+</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="UserInputGuardrail
 
 
   
       module-attribute
    (openai_agents.codex.input_guardrail.UserInputGuardrail)" href="input_guardrail/#openai_agents.codex.input_guardrail.UserInputGuardrail">UserInputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
+</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
 
 
   
       module-attribute
    (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">output_type</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex._structured_output.OutputType">OutputType</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a>    <span class="n">previous_response_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-22"><a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a>    <span class="n">server_conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-23"><a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
+</span><span id="__span-0-22"><a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a>    <span class="n">output_type</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex._structured_output.OutputType">OutputType</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-23"><a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a>    <span class="n">previous_response_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-24"><a id="__codelineno-0-24" name="__codelineno-0-24" href="#__codelineno-0-24"></a>    <span class="n">server_conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-25"><a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
 
 
   
@@ -7136,7 +7316,12 @@ See <code>Agent.session</code> for guardrails and <code>model_input_filter</code
 
 </h3>
 <div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">stream</span><span class="p">(</span>
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="WavInput
+
+
+  
+      dataclass
+   (openai_agents.codex.audio.WavInput)" href="audio/#openai_agents.codex.audio.WavInput">WavInput</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">max_turns</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n"><span title="openai_agents.codex.errors._DEFAULT_MAX_TURNS">_DEFAULT_MAX_TURNS</span></span><span class="p">,</span>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">text</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
@@ -7165,34 +7350,41 @@ See <code>Agent.session</code> for guardrails and <code>model_input_filter</code
 </span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">context</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">store</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ConversationStore (openai_agents.codex.store.ConversationStore)" href="store/#openai_agents.codex.store.ConversationStore">ConversationStore</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelProvider
+</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ResponsesProvider
 
 
   
       dataclass
-   (openai_agents.codex.provider.ModelProvider)" href="provider/#openai_agents.codex.provider.ModelProvider">ModelProvider</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
+   (openai_agents.codex.provider.ResponsesProvider)" href="provider/#openai_agents.codex.provider.ResponsesProvider">ResponsesProvider</a></span>
+</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="CallbackProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.CallbackProvider)" href="provider/#openai_agents.codex.provider.CallbackProvider">CallbackProvider</a></span>
+</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
 
 
   
       module-attribute
    (openai_agents.codex.model_input.ModelInputFilter)" href="model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="UserInputGuardrail
+</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="UserInputGuardrail
 
 
   
       module-attribute
    (openai_agents.codex.input_guardrail.UserInputGuardrail)" href="input_guardrail/#openai_agents.codex.input_guardrail.UserInputGuardrail">UserInputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
+</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
 
 
   
       module-attribute
    (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="n">output_type</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex._structured_output.OutputType">OutputType</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a>    <span class="n">previous_response_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-22"><a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a>    <span class="n">server_conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-23"><a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
+</span><span id="__span-0-22"><a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a>    <span class="n">output_type</span><span class="p">:</span> <span class="n"><span title="openai_agents.codex._structured_output.OutputType">OutputType</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-23"><a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a>    <span class="n">previous_response_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-24"><a id="__codelineno-0-24" name="__codelineno-0-24" href="#__codelineno-0-24"></a>    <span class="n">server_conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-25"><a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
 
   
       module-attribute
@@ -7339,7 +7531,12 @@ The stream omits assistant message events and text deltas.
   
       dataclass
    (openai_agents.codex.agent.Agent)" href="agent/#openai_agents.codex.agent.Agent">Agent</a></span><span class="p">,</span>
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="WavInput
+
+
+  
+      dataclass
+   (openai_agents.codex.audio.WavInput)" href="audio/#openai_agents.codex.audio.WavInput">WavInput</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="o">*</span><span class="p">,</span>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">max_turns</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n"><span title="openai_agents.codex.errors._DEFAULT_MAX_TURNS">_DEFAULT_MAX_TURNS</span></span><span class="p">,</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">text</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
@@ -7366,13 +7563,20 @@ The stream omits assistant message events and text deltas.
 </span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">session_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">store</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ConversationStore (openai_agents.codex.store.ConversationStore)" href="store/#openai_agents.codex.store.ConversationStore">ConversationStore</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelProvider
+</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ResponsesProvider
 
 
   
       dataclass
-   (openai_agents.codex.provider.ModelProvider)" href="provider/#openai_agents.codex.provider.ModelProvider">ModelProvider</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
+   (openai_agents.codex.provider.ResponsesProvider)" href="provider/#openai_agents.codex.provider.ResponsesProvider">ResponsesProvider</a></span>
+</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="CallbackProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.CallbackProvider)" href="provider/#openai_agents.codex.provider.CallbackProvider">CallbackProvider</a></span>
+</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
 
 
   
@@ -7544,6 +7748,117 @@ Tool, executor, provider and credential settings are rejected.</p>
 
 
 
+<h2 id="openai_agents.codex.WavInput" class="doc doc-heading">
+            <span class="doc doc-object-name doc-class-name">WavInput</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+</h2>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>A text prompt and PCM WAV recording.</p>
+<p>Pass this object as <code>input</code> to Agent or Session run/stream. Read a local
+recording with <code>WavInput(text="Transcribe this.", data=path.read_bytes())</code>.
+Use a ChatCompletionsProvider. The whole WAV file must be smaller than
+12 MiB. Its first audio data chunk must be among the first 128 RIFF chunks.
+The encoded audio, prompt, history and other request fields must fit
+within the 16 MiB request limit.
+Audio is saved in conversation state and sent again with replayed history.
+Text-only input guardrails cannot inspect this input and are rejected.
+Audio output and provider file references are outside this input API.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="openai_agents.codex.ChatCompletionsProvider" class="doc doc-heading">
+            <span class="doc doc-object-name doc-class-name">ChatCompletionsProvider</span>
+
+
+</h2>
+
+
+    <div class="doc doc-contents ">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="CallbackProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.CallbackProvider)" href="provider/#openai_agents.codex.provider.CallbackProvider">CallbackProvider</a></code></p>
+
+
+
+        <p>Stream Chat Completions with the SDK's existing Chat converters.</p>
+<p>The application supplies a trusted HTTPS endpoint and key. Loopback HTTP
+is allowed for testing. Each request closes its client when done. The
+endpoint and key stay out of conversation state.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
 <h2 id="openai_agents.codex.Engine" class="doc doc-heading">
             <span class="doc doc-object-name doc-class-name">Engine</span>
 
@@ -7596,7 +7911,12 @@ to check the embedded runtime version.</p>
   
       dataclass
    (openai_agents.codex.agent.Agent)" href="agent/#openai_agents.codex.agent.Agent">Agent</a></span><span class="p">,</span>
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="WavInput
+
+
+  
+      dataclass
+   (openai_agents.codex.audio.WavInput)" href="audio/#openai_agents.codex.audio.WavInput">WavInput</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="o">*</span><span class="p">,</span>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">max_turns</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n"><span title="openai_agents.codex.errors._DEFAULT_MAX_TURNS">_DEFAULT_MAX_TURNS</span></span><span class="p">,</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">text</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
@@ -7616,13 +7936,20 @@ to check the embedded runtime version.</p>
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">state</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ConversationState (openai_agents.codex.result.ConversationState)" href="result/#openai_agents.codex.result.ConversationState">ConversationState</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">store</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ConversationStore (openai_agents.codex.store.ConversationStore)" href="store/#openai_agents.codex.store.ConversationStore">ConversationStore</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelProvider
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ResponsesProvider
 
 
   
       dataclass
-   (openai_agents.codex.provider.ModelProvider)" href="provider/#openai_agents.codex.provider.ModelProvider">ModelProvider</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
+   (openai_agents.codex.provider.ResponsesProvider)" href="provider/#openai_agents.codex.provider.ResponsesProvider">ResponsesProvider</a></span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="CallbackProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.CallbackProvider)" href="provider/#openai_agents.codex.provider.CallbackProvider">CallbackProvider</a></span>
+</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
 
 
   
@@ -7663,7 +7990,12 @@ to check the embedded runtime version.</p>
   
       dataclass
    (openai_agents.codex.agent.Agent)" href="agent/#openai_agents.codex.agent.Agent">Agent</a></span><span class="p">,</span>
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="WavInput
+
+
+  
+      dataclass
+   (openai_agents.codex.audio.WavInput)" href="audio/#openai_agents.codex.audio.WavInput">WavInput</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="o">*</span><span class="p">,</span>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">max_turns</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n"><span title="openai_agents.codex.errors._DEFAULT_MAX_TURNS">_DEFAULT_MAX_TURNS</span></span><span class="p">,</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">text</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
@@ -7683,13 +8015,20 @@ to check the embedded runtime version.</p>
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">state</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ConversationState (openai_agents.codex.result.ConversationState)" href="result/#openai_agents.codex.result.ConversationState">ConversationState</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">store</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ConversationStore (openai_agents.codex.store.ConversationStore)" href="store/#openai_agents.codex.store.ConversationStore">ConversationStore</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelProvider
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ResponsesProvider
 
 
   
       dataclass
-   (openai_agents.codex.provider.ModelProvider)" href="provider/#openai_agents.codex.provider.ModelProvider">ModelProvider</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
+   (openai_agents.codex.provider.ResponsesProvider)" href="provider/#openai_agents.codex.provider.ResponsesProvider">ResponsesProvider</a></span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="CallbackProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.CallbackProvider)" href="provider/#openai_agents.codex.provider.CallbackProvider">CallbackProvider</a></span>
+</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
 
   
       module-attribute
@@ -9794,8 +10133,118 @@ end callback. Effects of a completed handler remain if an observer raises.</p>
 
 
 
+<h2 id="openai_agents.codex.CallbackProvider" class="doc doc-heading">
+            <span class="doc doc-object-name doc-class-name">CallbackProvider</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+</h2>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>Use an app-supplied callback to stream Responses events.</p>
+<p>The adapter receives a complete, stateless Responses request dictionary and
+returns an async iterator of Responses event dictionaries. It owns provider
+conversion and credentials. The runner closes the iterator on completion or
+cancellation. Do not include credentials in events or request fields.
+This is a trusted model endpoint. Native children and private Guardian
+reviews also use this adapter. Keep their data out of application logs.
+Supply the provider again on resume. The SDK never saves callbacks or credentials.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
 <h2 id="openai_agents.codex.ModelProvider" class="doc doc-heading">
             <span class="doc doc-object-name doc-class-name">ModelProvider</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+</h2>
+
+
+    <div class="doc doc-contents ">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="ResponsesProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.ResponsesProvider)" href="provider/#openai_agents.codex.provider.ResponsesProvider">ResponsesProvider</a></code></p>
+
+
+
+        <p>Backward-compatible name for ResponsesProvider.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="openai_agents.codex.ResponsesProvider" class="doc doc-heading">
+            <span class="doc doc-object-name doc-class-name">ResponsesProvider</span>
 
 
   <span class="doc doc-labels">
@@ -10362,31 +10811,38 @@ isolation for a development server running directly on your host.</p>
   
       module-attribute
    (openai_agents.codex.environment.Environment)" href="environment/#openai_agents.codex.environment.Environment">Environment</a></span> <span class="o">|</span> <span class="n"><span title="types.EllipsisType">EllipsisType</span></span> <span class="o">=</span> <span class="o">...</span><span class="p">,</span>
-</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelProvider
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">provider</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ResponsesProvider
 
 
   
       dataclass
-   (openai_agents.codex.provider.ModelProvider)" href="provider/#openai_agents.codex.provider.ModelProvider">ModelProvider</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
+   (openai_agents.codex.provider.ResponsesProvider)" href="provider/#openai_agents.codex.provider.ResponsesProvider">ResponsesProvider</a></span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="CallbackProvider
+
+
+  
+      dataclass
+   (openai_agents.codex.provider.CallbackProvider)" href="provider/#openai_agents.codex.provider.CallbackProvider">CallbackProvider</a></span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">model_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
 
 
   
       module-attribute
    (openai_agents.codex.model_input.ModelInputFilter)" href="model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="UserInputGuardrail
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">input_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="UserInputGuardrail
 
 
   
       module-attribute
    (openai_agents.codex.input_guardrail.UserInputGuardrail)" href="input_guardrail/#openai_agents.codex.input_guardrail.UserInputGuardrail">UserInputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">output_guardrail</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="FinalOutputGuardrail
 
 
   
       module-attribute
    (openai_agents.codex.output_guardrail.FinalOutputGuardrail)" href="output_guardrail/#openai_agents.codex.output_guardrail.FinalOutputGuardrail">FinalOutputGuardrail</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="session/#openai_agents.codex.session.Session">Session</a></span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="Session (openai_agents.codex.session.Session)" href="session/#openai_agents.codex.session.Session">Session</a></span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
@@ -10508,7 +10964,12 @@ The input filter still runs. Turn hooks and output guardrails do not run.</p>
 
 </h3>
 <div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">run</span><span class="p">(</span>
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="WavInput
+
+
+  
+      dataclass
+   (openai_agents.codex.audio.WavInput)" href="audio/#openai_agents.codex.audio.WavInput">WavInput</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">text</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">max_turns</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n"><span title="openai_agents.codex.errors._DEFAULT_MAX_TURNS">_DEFAULT_MAX_TURNS</span></span><span class="p">,</span>
@@ -10556,7 +11017,12 @@ No successor turn is started automatically.</p>
 
 </h3>
 <div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">stream</span><span class="p">(</span>
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="nb">input</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><a class="autorefs autorefs-internal" title="WavInput
+
+
+  
+      dataclass
+   (openai_agents.codex.audio.WavInput)" href="audio/#openai_agents.codex.audio.WavInput">WavInput</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="o">*</span><span class="p">,</span>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">text</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">max_turns</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n"><span title="openai_agents.codex.errors._DEFAULT_MAX_TURNS">_DEFAULT_MAX_TURNS</span></span><span class="p">,</span>
@@ -12688,6 +13154,14 @@ information about the checks it performed and granular results.</p>
     </div>
 
 </div>
+
+
+
+
+
+
+
+
 
 
 
