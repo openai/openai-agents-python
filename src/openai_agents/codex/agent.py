@@ -535,6 +535,7 @@ class Agent:
         output_type: OutputType | None = None,
         previous_response_id: str | None = None,
         server_conversation_id: str | None = None,
+        store_response: bool = False,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
@@ -548,9 +549,11 @@ class Agent:
         before the next request. Separate runs and native children have their
         own lifetimes. This cap does not bound their requests or undo tool effects.
 
-        Use `previous_response_id` or `server_conversation_id` to continue
-        stored Responses history. Either option enables storage on the server
-        for this turn. The deprecated `conversation_id` is a key for `store` only.
+        Use `store_response=True` to start a new chain of stored Responses.
+        Pass `previous_response_id` or `server_conversation_id` to continue
+        existing server history. Each option enables server storage for this turn
+        and uses standard Responses. The deprecated `conversation_id` is a key
+        for the local `store` only.
         Continue with the same conversation ID or the final response ID from
         `result.usage.responses[-1].response_id`. The local state contains only
         this turn. Use direct function tools without an executor, subagents,
@@ -604,8 +607,10 @@ class Agent:
                 provider,
                 codex_home,
             )
-            if (environment is not ... and environment is not None) or any(
-                value is not None for value in options
+            if (
+                store_response
+                or (environment is not ... and environment is not None)
+                or any(value is not None for value in options)
             ):
                 raise RunError(
                     "Model steps require a fresh conversation without storage or an executor",
@@ -635,6 +640,7 @@ class Agent:
                 conversation_id=conversation_id,
                 previous_response_id=previous_response_id,
                 server_conversation_id=server_conversation_id,
+                store_response=store_response,
             )
         )
 
@@ -663,6 +669,7 @@ class Agent:
         output_type: OutputType | None = None,
         previous_response_id: str | None = None,
         server_conversation_id: str | None = None,
+        store_response: bool = False,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
@@ -670,7 +677,8 @@ class Agent:
         answer from the final result. `output_type` works as in `run()`.
         The stream omits assistant message events and text deltas.
         `max_turns`, `hooks`, `context`, `previous_response_id` and
-        `server_conversation_id` work as in `run()`, including provider storage.
+        `server_conversation_id` work as in `run()`. Use `store_response=True` to start
+        a new chain of stored Responses.
 
         The following arguments are deprecated.
 
@@ -687,7 +695,9 @@ class Agent:
         if store is not None and storage is not None:
             raise ValueError("Pass either store or storage")
         history = None
-        if previous_response_id is not None or server_conversation_id is not None:
+        if not isinstance(store_response, bool):
+            raise TypeError("store_response must be a bool")
+        if store_response or previous_response_id is not None or server_conversation_id is not None:
             from openai_agents.codex._remote_history import RemoteHistory
 
             history = RemoteHistory(previous_response_id, server_conversation_id)

@@ -238,6 +238,14 @@ class _FilteredRequests:
     ) -> None:
         if body.get("previous_response_id") or body.get("store") is not False:
             raise ValueError("Expected a complete stateless request")
+        provider = route.provider
+        if isinstance(provider, ResponsesProvider):
+            if provider.parallel_tool_calls is not None:
+                body["parallel_tool_calls"] = provider.parallel_tool_calls
+            if provider.verbosity is not None:
+                body.setdefault("text", {})["verbosity"] = provider.verbosity
+            if provider.prompt_cache_retention is not None:
+                body["prompt_cache_retention"] = provider.prompt_cache_retention
         if main_thread:
             # Register this task before entering application code, even under
             # an eager task factory.

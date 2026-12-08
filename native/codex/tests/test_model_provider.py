@@ -19,6 +19,8 @@ from openai_agents.codex import (
 )
 from openai_agents.codex.testing import MockModel, _handler
 
+from .test_function_tool import greeting_agent as greeting_agent
+
 
 @contextmanager
 def provider_server(key: str, barrier: Barrier | None = None) -> Iterator[tuple]:
@@ -242,3 +244,66 @@ def test_provider_requires_a_nonempty_single_line_key(key):
 def test_provider_repr_hides_endpoint_and_credential():
     provider = ModelProvider(base_url="https://private.example/v1", api_key="synthetic-secret")
     assert repr(provider) == "ModelProvider()"
+
+
+@pytest.mark.parametrize("on_agent", [False, True])
+def test_responses_controls_select_standard_format_and_preserve_text_schema(
+    greeting_agent, mock_model, on_agent
+):
+    from dataclasses import replace
+
+    from openai_agents.codex import function_tool
+
+    @function_tool
+    def lookup(query: str) -> str:
+        return query
+
+    with provider_server("synthetic-controls") as (provider, model, headers):
+        configured = replace(provider, parallel_tool_calls=False, verbosity="high")
+        model.reply('{"score": 3}')
+        agent = Agent(
+            model=greeting_agent.model,
+            tools=[lookup],
+            tool_mode="direct",
+            subagents=False,
+            provider=configured if on_agent else None,
+            output_type={
+                "type": "object",
+                "properties": {"score": {"type": "integer"}},
+                "required": ["score"],
+                "additionalProperties": False,
+            },
+        )
+        result = asyncio.run(agent.run("Score.", provider=None if on_agent else configured))
+        assert result.final_output == {"score": 3}
+        (body,) = model.requests
+        assert [spec["name"] for spec in body["tools"]] == ["lookup"]
+        assert body["parallel_tool_calls"] is False
+        assert body["text"]["verbosity"] == "high"
+        assert body["text"]["format"]["type"] == "json_schema"
+        assert body["store"] is False
+        assert headers == [("Bearer synthetic-controls", None, None)]
+        assert not mock_model.requests
+
+
+def test_explicit_standard_responses_and_legacy_retention(greeting_agent, mock_model):
+    from dataclasses import replace
+
+    with provider_server("synthetic-format") as (provider, model, _):
+        model.reply("Standard.")
+        model.reply("Retained.")
+        asyncio.run(
+            Agent(model=greeting_agent.model, subagents=False).run(
+                "First.", provider=replace(provider, standard_responses=True)
+            )
+        )
+        asyncio.run(
+            Agent(model="test").run(
+                "Next.", provider=replace(provider, prompt_cache_retention="24h")
+            )
+        )
+        standard, retained = model.requests
+        assert "tools" in standard
+        assert "prompt_cache_retention" not in standard
+        assert retained["prompt_cache_retention"] == "24h"
+        assert not mock_model.requests

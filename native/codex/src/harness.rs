@@ -78,6 +78,8 @@ struct OpenParams {
     reasoning_summary: Option<ReasoningSummary>,
     #[serde(default)]
     remote_history: bool,
+    #[serde(default)]
+    standard_responses: bool,
     auto_compact_token_limit: Option<i64>,
     tool_mode: Option<ToolMode>,
     #[serde(default)]
@@ -1072,8 +1074,16 @@ async fn open_inner(
     }
     // The catalog takes precedence over feature flags. Override it only in
     // this thread's config, retaining the selected model's other settings.
-    if direct_step || params.tool_mode == Some(ToolMode::Direct) || params.audio_input {
+    // Stored history needs standard top-level tools and item IDs from the
+    // first request, before the relay can project the next tool outputs.
+    let standard = params.remote_history || params.standard_responses;
+    if direct_step || params.tool_mode == Some(ToolMode::Direct) || params.audio_input || standard {
         let mut model = Arc::unwrap_or_clone(model_info.model);
+        if standard {
+            model.use_responses_lite = false;
+            // Send effort on the request. A Lite configuration update is not a stored item.
+            model.supports_reasoning_effort_updates = false;
+        }
         if direct_step || params.tool_mode == Some(ToolMode::Direct) {
             model.tool_mode = Some(ToolMode::Direct);
         }

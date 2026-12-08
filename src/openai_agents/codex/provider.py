@@ -3,7 +3,7 @@
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from ipaddress import ip_address
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 
@@ -15,10 +15,28 @@ class ResponsesProvider:
     Supply fresh settings when restoring a session. HTTPS is required except
     for loopback HTTP endpoints. URLs cannot contain user information, a query,
     or a fragment. Endpoints and keys are not saved in conversation state.
+
+    Set `standard_responses=True` to use the standard Responses format even
+    when the model normally uses Responses Lite. Setting any of the request
+    controls below also selects the standard format and uses the same private
+    HTTP relay and 16 MiB request limit as model hooks. The provider must
+    support the requested controls. Use `prompt_cache_retention` only with
+    models that support the older retention policy.
     """
 
     base_url: str = field(repr=False)
     api_key: str = field(repr=False)
+    standard_responses: bool = field(default=False, repr=False)
+    parallel_tool_calls: bool | None = field(default=None, repr=False)
+    verbosity: Literal["low", "medium", "high"] | None = field(default=None, repr=False)
+    prompt_cache_retention: Literal["in_memory", "24h"] | None = field(default=None, repr=False)
+
+    @property
+    def _has_request_controls(self) -> bool:
+        return any(
+            value is not None
+            for value in (self.parallel_tool_calls, self.verbosity, self.prompt_cache_retention)
+        )
 
     def __post_init__(self) -> None:
         valid = False
