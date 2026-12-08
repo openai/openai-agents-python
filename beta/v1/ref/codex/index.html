@@ -1002,6 +1002,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.code_mode_max_output_tokens" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        code_mode_max_output_tokens
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.tool_output_token_limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        tool_output_token_limit
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.instructions_mode" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4320,6 +4342,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.code_mode_max_output_tokens" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        code_mode_max_output_tokens
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.Agent.tool_output_token_limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        tool_output_token_limit
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.Agent.instructions_mode" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7118,6 +7162,76 @@ disable subagents and run without an executor.</p>
 </span></code></pre></div>
 <p>Deferred functions use tool search on supported models. A workspace still
 provides shell and file tools. Approval rules still apply.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.Agent.code_mode_max_output_tokens" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">code_mode_max_output_tokens</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">code_mode_max_output_tokens</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Default token budget for each Code Mode exec or wait observation.</p>
+<p><code>None</code> keeps the runtime's 10,000-token default. An explicit exec pragma
+or wait <code>max_tokens</code> overrides this setting. Values range from zero to
+<code>2**53 - 1</code>. Host byte and media limits still apply. Tool results retained
+for the model also use the separate <code>tool_output_token_limit</code>. To retain
+larger cell output, raise both limits. Neither sets the model's answer limit.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.Agent.tool_output_token_limit" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">tool_output_token_limit</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">tool_output_token_limit</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Estimated token budget for tool results retained in model history.</p>
+<p><code>None</code> keeps the model's default or the loaded configuration. An explicit
+non-negative integer overrides that default for all tool results. Core
+adds a serialization allowance. Code Mode observations also have their
+own <code>code_mode_max_output_tokens</code> budget and per-call exec/wait limits.
+Raising this limit alone does not increase those observation limits.</p>
 
     </div>
 
