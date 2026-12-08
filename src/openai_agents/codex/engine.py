@@ -1240,6 +1240,8 @@ def _prepare_session(
         "reasoning_effort": agent.reasoning.effort if agent.reasoning else None,
         "reasoning_summary": agent.reasoning.summary if agent.reasoning else None,
         "auto_compact_token_limit": limit,
+        "prompt_cache_key": agent.prompt_cache_key,
+        "prompt_cache_ttl": agent.prompt_cache_ttl,
         "tool_mode": agent.tool_mode,
         "dynamic_tools": [
             {

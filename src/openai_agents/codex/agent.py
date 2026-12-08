@@ -331,6 +331,22 @@ class Agent:
     default through `provider=` on resume, even when this agent has an override.
     """
 
+    prompt_cache_key: str | None = None
+    """Reuse an application-owned cache key across sessions and handoffs.
+
+    None preserves the session-derived key. Scope shared keys to the customer
+    or workspace whose cache accounting should be shared. This does not change
+    session identity or guarantee a cache hit. Saved sessions retain this value.
+    Set the same key on each agent participating in a handoff.
+    """
+
+    prompt_cache_ttl: Literal["30m", "12h"] | None = None
+    """Minimum lifetime for new prompt cache entries on supported Responses models.
+
+    None preserves the provider default. Longer lifetimes can have higher cache
+    write prices. This is separate from older models' prompt_cache_retention.
+    """
+
     def __post_init__(self) -> None:
         from openai_agents.codex.provider import _provider
 

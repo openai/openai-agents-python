@@ -71,5 +71,14 @@ class ModelInput:
     instructions: str | None
     """The base prompt. Set it to None to omit it from this request."""
 
+    prompt_cache_options: dict[str, Any] | None = None
+    """Responses cache options for this request, including mode and ttl.
+
+    For explicit caching, set {"mode": "explicit", "ttl": "30m"} and add
+    prompt_cache_breakpoint={"mode": "explicit"} to supported input content
+    blocks. None preserves the native request's options. Filters run only on
+    main-agent requests and must be supplied again when restoring a session.
+    """
+
 
 ModelInputFilter: TypeAlias = Callable[[ModelInput], ModelInput | Awaitable[ModelInput]]
