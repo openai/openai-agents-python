@@ -169,6 +169,23 @@ impl ConversationState {
         })
     }
 
+    fn from_history(
+        mut history: StoredThreadHistory,
+        mut children: Vec<StoredThreadHistory>,
+    ) -> Self {
+        // The login belongs to the local runtime. Snapshots travel between hosts.
+        for thread in std::iter::once(&mut history).chain(&mut children) {
+            clear_login_identity(&mut thread.items);
+        }
+        Self {
+            children,
+            version: STATE_VERSION,
+            recovery: None,
+            codex_revision: env!("CODEX_REVISION").to_owned(),
+            history,
+        }
+    }
+
     pub async fn capture(
         thread: &CodexThread,
         turn_id: Option<&str>,
@@ -214,26 +231,14 @@ impl ConversationState {
                     .context("read child history")?,
             );
         }
-        Ok(Self {
-            children,
-            version: STATE_VERSION,
-            recovery: None,
-            codex_revision: env!("CODEX_REVISION").to_owned(),
-            history,
-        })
+        Ok(Self::from_history(history, children))
     }
 
     /// Save actual accepted input and calls as interrupted work, omitting unchecked answers.
     pub async fn capture_progress(thread: &CodexThread, turn_id: &str) -> Result<Self> {
         thread.flush_rollout().await?;
         let history = thread.load_history(false).await?;
-        let mut state = Self {
-            children: Vec::new(),
-            version: STATE_VERSION,
-            recovery: None,
-            codex_revision: env!("CODEX_REVISION").to_owned(),
-            history,
-        };
+        let mut state = Self::from_history(history, Vec::new());
         state.discard_output(turn_id)?;
         state
             .history
@@ -563,6 +568,16 @@ pub(crate) async fn restore_step(
     }))
 }
 
+fn clear_login_identity(items: &mut [RolloutItem]) {
+    // Imported history can contain additional session metadata after the first header.
+    for item in items {
+        if let RolloutItem::SessionMeta(header) = item {
+            header.meta.creator_account_id = None;
+            header.meta.creator_user_id = None;
+        }
+    }
+}
+
 fn bind_history<'a>(
     history: &'a mut StoredThreadHistory,
     config: &Config,
@@ -579,6 +594,7 @@ fn bind_history<'a>(
             tools: tools.to_vec(),
         });
     }
+    clear_login_identity(&mut history.items);
     let Some((RolloutItem::SessionMeta(header), items)) = history.items.split_first_mut() else {
         bail!(
             "missing matching session metadata for thread {}",
