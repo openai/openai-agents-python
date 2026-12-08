@@ -281,41 +281,13 @@ def _map_run_item_occurrences(
     if not source_items:
         return [None] * len(current_items)
 
-    from ..run_internal.items import nested_history_run_item_occurrence_key
+    from ..run_internal.items import _RunItemOccurrences
 
-    source_indexes_by_identity: dict[int, deque[int]] = {}
-    source_indexes_by_occurrence_key: dict[str, deque[int]] = {}
-    for index, source_item in enumerate(source_items):
-        source_indexes_by_identity.setdefault(id(source_item), deque()).append(index)
-        occurrence_key = nested_history_run_item_occurrence_key(source_item)
-        if occurrence_key is not None:
-            source_indexes_by_occurrence_key.setdefault(occurrence_key, deque()).append(index)
-
-    used_source_indexes: set[int] = set()
-    mapped: list[RunItem | None] = []
-
-    def _take_unused(candidates: deque[int] | None) -> int | None:
-        while candidates:
-            candidate = candidates.popleft()
-            if candidate not in used_source_indexes:
-                return candidate
-        return None
-
-    for current_item in current_items:
-        source_index = _take_unused(
-            source_indexes_by_identity.get(id(current_item)),
-        )
-        current_key = nested_history_run_item_occurrence_key(current_item)
-        if source_index is None and current_key is not None:
-            source_index = _take_unused(
-                source_indexes_by_occurrence_key.get(current_key),
-            )
-        if source_index is None:
-            mapped.append(None)
-            continue
-        used_source_indexes.add(source_index)
-        mapped.append(source_items[source_index])
-    return mapped
+    occurrences = _RunItemOccurrences(source_items)
+    return [
+        source_items[index] if (index := occurrences.take(item)) is not None else None
+        for item in current_items
+    ]
 
 
 def default_handoff_history_mapper(

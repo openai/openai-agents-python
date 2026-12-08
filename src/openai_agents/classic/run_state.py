@@ -7,7 +7,7 @@ import copy
 import dataclasses
 import json
 import math
-from collections import deque
+from collections import deque as deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
@@ -117,9 +117,10 @@ from .run_context import RunContextWrapper, _ApprovalRecord, _FunctionToolApprov
 from .run_internal.items import (
     NestedHistoryOwnedItemRef,
     ReasoningItemIdPolicy,
+    _RunItemOccurrences,
     digest_input_item,
     ensure_nested_history_run_item_occurrence_key,
-    nested_history_run_item_occurrence_key,
+    nested_history_run_item_occurrence_key as nested_history_run_item_occurrence_key,
     run_item_to_input_item,
 )
 from .run_internal.tool_caller import (
@@ -1623,38 +1624,8 @@ class RunState(Generic[TContext, TAgent]):
         generated_items: Sequence[RunItem],
     ) -> list[int | None]:
         """Map generated occurrences to the same live occurrences in session history."""
-        session_indexes_by_identity: dict[int, deque[int]] = {}
-        session_indexes_by_occurrence_key: dict[str, deque[int]] = {}
-        for index, session_item in enumerate(self._session_items):
-            session_indexes_by_identity.setdefault(id(session_item), deque()).append(index)
-            occurrence_key = nested_history_run_item_occurrence_key(session_item)
-            if occurrence_key is not None:
-                session_indexes_by_occurrence_key.setdefault(occurrence_key, deque()).append(index)
-
-        used_session_indexes: set[int] = set()
-        indexes: list[int | None] = []
-
-        def _take_unused(candidates: deque[int] | None) -> int | None:
-            while candidates:
-                candidate = candidates.popleft()
-                if candidate not in used_session_indexes:
-                    return candidate
-            return None
-
-        for generated_item in generated_items:
-            session_index = _take_unused(
-                session_indexes_by_identity.get(id(generated_item)),
-            )
-            if session_index is None:
-                occurrence_key = nested_history_run_item_occurrence_key(generated_item)
-                if occurrence_key is not None:
-                    session_index = _take_unused(
-                        session_indexes_by_occurrence_key.get(occurrence_key),
-                    )
-            if session_index is not None:
-                used_session_indexes.add(session_index)
-            indexes.append(session_index)
-        return indexes
+        occurrences = _RunItemOccurrences(self._session_items)
+        return [occurrences.take(item) for item in generated_items]
 
     def _has_nested_approval_owner(self, item: ToolApprovalItem) -> bool:
         """A child-owned interruption does not need an occurrence in the parent history."""

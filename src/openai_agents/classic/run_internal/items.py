@@ -623,6 +623,57 @@ def reconcile_nested_history_owned_input_after_rewrite(
     return rewritten, retained
 
 
+class _RunItemOccurrences:
+    """Track unused positions in one item list, including copies with the same lineage."""
+
+    def __init__(self, items: Sequence[RunItem], *, compare_content: bool = False) -> None:
+        self.used: set[int] = set()
+        self.digests: list[str | None] = []
+        self._positions: dict[tuple[int | str, str | None], list[int]] = {}
+        for index, item in enumerate(items):
+            digest = None
+            if compare_content:
+                value = run_item_to_input_item(item)
+                digest = digest_input_item(value) if value is not None else None
+                self.digests.append(digest)
+                if digest is None:
+                    continue
+            self._positions.setdefault((id(item), digest), []).append(index)
+            key = nested_history_run_item_occurrence_key(item)
+            if key is not None:
+                self._positions.setdefault((key, digest), []).append(index)
+
+        # A list per key uses little memory when most items have exactly one match.
+        for positions in self._positions.values():
+            positions.reverse()
+
+    def _peek(self, key: int | str, digest: str | None) -> int | None:
+        matches = self._positions.get((key, digest))
+        while matches and matches[-1] in self.used:
+            matches.pop()
+        return matches[-1] if matches else None
+
+    def take(self, item: RunItem) -> int | None:
+        """Prefer the same object to any copy when mapping a filtered history."""
+        index = self._peek(id(item), None)
+        if index is None and (key := nested_history_run_item_occurrence_key(item)) is not None:
+            index = self._peek(key, None)
+        if index is not None:
+            self.used.add(index)
+        return index
+
+    def first(self, item: RunItem | None, digest: str | None = None) -> int | None:
+        """Return the earliest surviving occurrence. Callers decide when to claim it."""
+        if item is None:
+            return None
+        key = nested_history_run_item_occurrence_key(item)
+        identity = self._peek(id(item), digest)
+        copy = self._peek(key, digest) if key is not None else None
+        if identity is None:
+            return copy
+        return identity if copy is None else min(identity, copy)
+
+
 def resolve_nested_history_owned_item_indexes(
     run_items: Sequence[RunItem],
     owned_item_refs: Sequence[NestedHistoryOwnedItemRef],
@@ -631,34 +682,15 @@ def resolve_nested_history_owned_item_indexes(
     if not owned_item_refs:
         return set()
 
-    indexes_by_identity_digest: dict[tuple[int, str], deque[int]] = {}
-    indexes_by_occurrence_digest: dict[tuple[str, str], deque[int]] = {}
-    run_item_digests: list[str | None] = []
-    for index, run_item in enumerate(run_items):
-        input_item = run_item_to_input_item(run_item)
-        digest = digest_input_item(input_item) if input_item is not None else None
-        run_item_digests.append(digest)
-        if digest is None:
-            continue
-        indexes_by_identity_digest.setdefault((id(run_item), digest), deque()).append(index)
-        occurrence_key = nested_history_run_item_occurrence_key(run_item)
-        if occurrence_key is not None:
-            indexes_by_occurrence_digest.setdefault((occurrence_key, digest), deque()).append(index)
-
-    resolved: set[int] = set()
-
-    def _peek_unused(candidates: deque[int] | None) -> int | None:
-        while candidates and candidates[0] in resolved:
-            candidates.popleft()
-        return candidates[0] if candidates else None
-
+    occurrences = _RunItemOccurrences(run_items, compare_content=True)
+    resolved = occurrences.used
     for item_ref in owned_item_refs:
         occurrence_key = nested_history_run_item_occurrence_key(item_ref.run_item)
         stored_index = item_ref.session_index
         if (
             0 <= stored_index < len(run_items)
             and stored_index not in resolved
-            and run_item_digests[stored_index] == item_ref.digest
+            and occurrences.digests[stored_index] == item_ref.digest
             and item_ref.run_item is not None
             and (
                 run_items[stored_index] is item_ref.run_item
@@ -672,19 +704,9 @@ def resolve_nested_history_owned_item_indexes(
             resolved.add(stored_index)
             continue
 
-        identity_index = (
-            _peek_unused(indexes_by_identity_digest.get((id(item_ref.run_item), item_ref.digest)))
-            if item_ref.run_item is not None
-            else None
-        )
-        occurrence_index = (
-            _peek_unused(indexes_by_occurrence_digest.get((occurrence_key, item_ref.digest)))
-            if occurrence_key is not None
-            else None
-        )
-        candidates = [index for index in (identity_index, occurrence_index) if index is not None]
-        if candidates:
-            resolved.add(min(candidates))
+        index = occurrences.first(item_ref.run_item, item_ref.digest)
+        if index is not None:
+            resolved.add(index)
 
     return resolved
 
@@ -696,43 +718,13 @@ def rebase_nested_history_owned_item_refs(
 ) -> list[NestedHistoryOwnedItemRef]:
     """Rebase surviving ownership onto exact live input and session occurrences."""
     retained_refs = filter_nested_history_owned_item_refs_for_input(input, owned_item_refs)
-    indexes_by_identity_digest: dict[tuple[int, str], deque[int]] = {}
-    indexes_by_occurrence_digest: dict[tuple[str, str], deque[int]] = {}
-    for index, run_item in enumerate(run_items):
-        input_item = run_item_to_input_item(run_item)
-        digest = digest_input_item(input_item) if input_item is not None else None
-        if digest is None:
-            continue
-        indexes_by_identity_digest.setdefault((id(run_item), digest), deque()).append(index)
-        occurrence_key = nested_history_run_item_occurrence_key(run_item)
-        if occurrence_key is not None:
-            indexes_by_occurrence_digest.setdefault((occurrence_key, digest), deque()).append(index)
-
+    occurrences = _RunItemOccurrences(run_items, compare_content=True)
     rebased: list[NestedHistoryOwnedItemRef] = []
-    used_indexes: set[int] = set()
-
-    def _peek_unused(candidates: deque[int] | None) -> int | None:
-        while candidates and candidates[0] in used_indexes:
-            candidates.popleft()
-        return candidates[0] if candidates else None
-
     for item_ref in retained_refs:
-        occurrence_key = nested_history_run_item_occurrence_key(item_ref.run_item)
-        identity_index = (
-            _peek_unused(indexes_by_identity_digest.get((id(item_ref.run_item), item_ref.digest)))
-            if item_ref.run_item is not None
-            else None
-        )
-        occurrence_index = (
-            _peek_unused(indexes_by_occurrence_digest.get((occurrence_key, item_ref.digest)))
-            if occurrence_key is not None
-            else None
-        )
-        candidates = [index for index in (identity_index, occurrence_index) if index is not None]
-        if not candidates:
+        index = occurrences.first(item_ref.run_item, item_ref.digest)
+        if index is None:
             continue
-        index = min(candidates)
-        used_indexes.add(index)
+        occurrences.used.add(index)
         rebased.append(replace(item_ref, session_index=index, run_item=run_items[index]))
     return rebased
 
