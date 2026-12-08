@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True, kw_only=True)
-class ModelProvider:
+class ResponsesProvider:
     """A Responses-compatible endpoint and credential for one live session.
 
     Requests ignore OPENAI_ORGANIZATION and OPENAI_PROJECT from the process.
@@ -60,8 +60,13 @@ class ModelProvider:
 
 
 @dataclass(frozen=True, kw_only=True)
-class PythonModelProvider:
-    """Generate Responses events in Python for one live session.
+class ModelProvider(ResponsesProvider):
+    """Backward-compatible name for ResponsesProvider."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class CallbackProvider:
+    """Use an app-supplied callback to stream Responses events.
 
     The adapter receives a complete, stateless Responses request dictionary and
     returns an async iterator of Responses event dictionaries. It owns provider
@@ -69,19 +74,21 @@ class PythonModelProvider:
     cancellation. Do not include credentials in events or request fields.
     This is a trusted model endpoint. Native children and private Guardian
     reviews also use this adapter. Keep their data out of application logs.
-    Callbacks and credentials are never saved; supply a provider again on resume.
+    Supply the provider again on resume. The SDK never saves callbacks or credentials.
     """
 
     adapter: Callable[[dict[str, Any]], AsyncIterator[dict[str, Any]]] = field(repr=False)
 
     def __post_init__(self) -> None:
         if not callable(self.adapter):
-            raise TypeError("PythonModelProvider adapter must be callable")
+            raise TypeError("CallbackProvider adapter must be callable")
 
 
 def _provider(
-    value: ModelProvider | PythonModelProvider | None,
-) -> ModelProvider | PythonModelProvider | None:
-    if value is None or isinstance(value, (ModelProvider, PythonModelProvider)):
+    value: ResponsesProvider | CallbackProvider | None,
+) -> ResponsesProvider | CallbackProvider | None:
+    if value is None or isinstance(value, (ResponsesProvider, CallbackProvider)):
         return value
-    raise TypeError("provider requires ModelProvider or PythonModelProvider")
+    raise TypeError(
+        "provider must be a ResponsesProvider, ChatCompletionsProvider, or CallbackProvider"
+    )

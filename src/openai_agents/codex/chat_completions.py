@@ -18,10 +18,10 @@ from functools import partial
 from typing import Any, cast
 from uuid import uuid4
 
-from openai_agents.codex.provider import ModelProvider, PythonModelProvider
+from openai_agents.codex.provider import CallbackProvider, ResponsesProvider
 
 
-class ChatCompletionsProvider(PythonModelProvider):
+class ChatCompletionsProvider(CallbackProvider):
     """Stream Chat Completions with the SDK's existing Chat converters.
 
     The application supplies a trusted HTTPS endpoint and key. Loopback HTTP
@@ -30,12 +30,12 @@ class ChatCompletionsProvider(PythonModelProvider):
     """
 
     def __init__(self, *, base_url: str, api_key: str) -> None:
-        endpoint = ModelProvider(base_url=base_url, api_key=api_key)
+        endpoint = ResponsesProvider(base_url=base_url, api_key=api_key)
         super().__init__(adapter=partial(_stream, endpoint))
 
 
 async def _stream(
-    endpoint: ModelProvider, request: dict[str, Any]
+    endpoint: ResponsesProvider, request: dict[str, Any]
 ) -> AsyncIterator[dict[str, Any]]:
     import httpx2
     from openai import AsyncOpenAI, omit

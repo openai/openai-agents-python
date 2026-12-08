@@ -51,7 +51,7 @@ from openai_agents.codex.items import (
 )
 from openai_agents.codex.model_input import ModelInput, ModelInputFilter
 from openai_agents.codex.output_guardrail import FinalOutputGuardrail
-from openai_agents.codex.provider import ModelProvider, PythonModelProvider
+from openai_agents.codex.provider import CallbackProvider, ModelProvider, ResponsesProvider
 from openai_agents.codex.result import ConversationState, RunResult, TurnResult
 from openai_agents.codex.sandbox import Sandbox, local_sandbox
 from openai_agents.codex.session import Session
@@ -115,9 +115,10 @@ __all__ = [
     "MessageItem",
     "MaxTurnsExceeded",
     "ModelProvider",
+    "ResponsesProvider",
     "ChatCompletionsProvider",
+    "CallbackProvider",
     "WavInput",
-    "PythonModelProvider",
     "ModelInput",
     "ModelInputFilter",
     "ModelRequest",

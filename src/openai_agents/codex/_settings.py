@@ -97,12 +97,7 @@ class SessionSettings:
             and value["agent"].get("subagent_roles")
         ):
             raise RunError("Stored settings cannot grant subagent roles", code="invalid_state")
-        if (
-            isinstance(value, dict)
-            and isinstance(value.get("agent"), dict)
-            and value["agent"].get("provider") is not None
-        ):
-            raise RunError("Stored settings cannot grant model providers", code="invalid_state")
+        _reject_stored_provider(value)
         version = value.get("version") if isinstance(value, dict) else None
         if version == 8:
             names = value.get("required_subagent_roles")
@@ -155,6 +150,12 @@ class SessionSettings:
                 "Stored settings cannot include hooks or callbacks", code="invalid_state"
             )
         return settings
+
+
+def _reject_stored_provider(value: object) -> None:
+    agent = value.get("agent") if isinstance(value, dict) else None
+    if isinstance(agent, dict) and agent.get("provider") is not None:
+        raise RunError("Stored settings cannot grant model providers", code="invalid_state")
 
 
 def _policy_fields(tool: FunctionTool, guardian: bool) -> list[str]:

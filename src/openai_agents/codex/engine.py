@@ -41,7 +41,7 @@ from openai_agents.codex.events import (
 from openai_agents.codex.hooks import RunHooks, ToolInvocation, _hook_config
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import MessageItem, RunItem
-from openai_agents.codex.provider import ModelProvider, PythonModelProvider, _provider
+from openai_agents.codex.provider import CallbackProvider, ResponsesProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.skills import _has_skill_settings, _skill_options
@@ -100,7 +100,7 @@ class _Callbacks:
     agent: Agent
     handoffs: dict[str, Agent]
     environment: Environment
-    default_provider: ModelProvider | PythonModelProvider | None
+    default_provider: ResponsesProvider | CallbackProvider | None
     input_guardrail: UserInputGuardrail | None
     mcp_reviews: dict[str, _MCPHandler] = field(default_factory=dict)
     audio_input: bool = False
@@ -596,7 +596,7 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | PythonModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         prompt = _turn_input(input, text)
@@ -629,7 +629,7 @@ class Engine:
         state: ConversationState | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | PythonModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Deprecated. Use `agent.stream(prompt)` and see `Agent.stream` for keyword migrations.
 
@@ -684,7 +684,7 @@ class Engine:
         save_settings: bool = False,
         input_guardrail: UserInputGuardrail | None = None,
         output_guarded: bool = False,
-        provider: ModelProvider | PythonModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
         handoff: bool = False,
     ) -> tuple[_Callbacks, ConversationState | None]:
         recovery_state = state if state is not None and "sdk_recovery" in state else None
@@ -704,16 +704,14 @@ class Engine:
             params["audio_input"] = True
         targets = _add_handoffs(agent, params)
         has_agent_providers = _has_agent_provider(agent)
-        if self._filter is None and (
-            isinstance(provider, PythonModelProvider) or has_agent_providers
-        ):
+        if self._filter is None and (isinstance(provider, CallbackProvider) or has_agent_providers):
             from openai_agents.codex._filtered_requests import _FilteredRequests
 
             self._filter = await _FilteredRequests.open(None, provider)
         if provider is not None:
             from openai_agents.codex.agent import _AgentToolHandler
 
-            if isinstance(provider, ModelProvider):
+            if isinstance(provider, ResponsesProvider):
                 params["provider"] = {"base_url": provider.base_url, "api_key": provider.api_key}
             for name, tool in functions.items():
                 if isinstance(tool.handler, _AgentToolHandler):
@@ -729,18 +727,16 @@ class Engine:
 
                 state = ConversationState(await expand_context(self, params))
                 params["state"] = state
+            from openai_agents.codex._settings import _reject_stored_provider
+
             saved = state.get("sdk_settings")
+            _reject_stored_provider(saved)
             saved_version = saved.get("version") if isinstance(saved, dict) else None
             protected = saved_version in (2, 3, 4, 5, 6, 7, 8)
-            binding_snapshot = isinstance(saved, dict) and (
-                "required_subagent_roles" in saved
-                or "needs_output_type" in saved
-                or (
-                    isinstance(saved.get("agent"), dict)
-                    and saved["agent"].get("provider") is not None
-                )
+            role_snapshot = isinstance(saved, dict) and (
+                "required_subagent_roles" in saved or "needs_output_type" in saved
             )
-            if protected or binding_snapshot or state.get("version") in (2, 3, 4, 5, 6, 7, 8):
+            if protected or role_snapshot or state.get("version") in (2, 3, 4, 5, 6, 7, 8):
                 from openai_agents.codex._settings import SessionSettings
 
                 if not protected or state.get("version") != saved_version:

@@ -5,16 +5,48 @@ import pytest
 
 from openai_agents.codex import (
     Agent,
+    CallbackProvider,
     ConversationState,
     InMemorySessionStorage,
-    PythonModelProvider,
+    ResponsesProvider,
     RunError,
     RunHooks,
     RunResult,
     Session,
 )
 
-from .test_python_model_provider import response_events
+from .test_callback_provider import response_events
+
+
+@pytest.mark.parametrize("legacy_first", [True, False])
+def test_responses_provider_and_model_provider_share_saved_sessions(mock_model, legacy_first):
+    from .test_model_provider import provider_server
+
+    with provider_server("synthetic-legacy") as (legacy, model, headers):
+        current = ResponsesProvider(base_url=legacy.base_url, api_key="synthetic-current")
+        assert repr(current) == "ResponsesProvider()"
+        first, second = (legacy, current) if legacy_first else (current, legacy)
+        model.reply("First answer.")
+        model.reply("Second answer.")
+
+        async def run():
+            storage = InMemorySessionStorage()
+            agent = Agent(model="test", subagents=False)
+            result = await agent.run("Start.", provider=first, storage=storage)
+            assert result.output_text == "First answer."
+            assert first.api_key not in result.state.to_json()
+            assert first.base_url not in result.state.to_json()
+            async with agent.stream(
+                "Continue.", provider=second, storage=storage, session_id=result.session_id
+            ) as stream:
+                resumed = await stream.get_final_result()
+            assert resumed.output_text == "Second answer."
+            assert second.api_key not in resumed.state.to_json()
+
+        asyncio.run(run())
+        assert "First answer." in json.dumps(model.requests[1]["input"])
+        assert headers == [(f"Bearer {p.api_key}", None, None) for p in (first, second)]
+        assert not mock_model.requests
 
 
 @pytest.mark.parametrize("python_first", [False, True])
@@ -50,7 +82,7 @@ def test_handoff_uses_each_agents_provider_and_returns_to_session_default(
     specialist = Agent(
         name="Python",
         model="python-model",
-        provider=PythonModelProvider(adapter=adapter),
+        provider=CallbackProvider(adapter=adapter),
         tool_mode="direct",
         subagents=False,
     )
@@ -108,7 +140,7 @@ def test_agent_provider_overrides_explicit_default_but_handoff_restores_it(mock_
     target = Agent(name="Default", model="endpoint", subagents=False)
     agent = Agent(
         model="python",
-        provider=PythonModelProvider(adapter=adapter),
+        provider=CallbackProvider(adapter=adapter),
         handoffs=[target],
         subagents=False,
     )
@@ -133,7 +165,7 @@ def test_agent_provider_resume_requires_fresh_binding_and_never_saves_callback(m
 
     async def run():
         storage = InMemorySessionStorage()
-        agent = Agent(model="python", provider=PythonModelProvider(adapter=adapter))
+        agent = Agent(model="python", provider=CallbackProvider(adapter=adapter))
         assert "adapter" not in repr(agent)
         result = await agent.run("Start.", storage=storage)
         assert "provider" not in result.state["sdk_settings"]["agent"]
@@ -142,7 +174,8 @@ def test_agent_provider_resume_requires_fresh_binding_and_never_saves_callback(m
                 pytest.fail("Stored settings cannot bind a provider.")
         assert len(calls) == 1
         async with agent.session(storage=storage, session_id=result.session_id) as resumed:
-            assert (await resumed.run("Continue.")).output_text == "Bound."
+            async with resumed.stream("Continue.") as stream:
+                assert (await stream.get_final_result()).output_text == "Bound."
         raw = ConversationState.from_json(result.state.to_json())
         assert (await agent.run("Continue raw.", state=raw)).output_text == "Bound."
 
@@ -151,16 +184,32 @@ def test_agent_provider_resume_requires_fresh_binding_and_never_saves_callback(m
     assert not mock_model.requests
 
 
-def test_stored_agent_cannot_choose_provider_or_echo_its_credentials(mock_model):
+@pytest.mark.parametrize("explicit_agent", [True, False], ids=["agent", "stored"])
+def test_stored_agent_cannot_choose_provider_or_echo_its_credentials(mock_model, explicit_agent):
     mock_model.reply("Original.")
-    state = asyncio.run(Agent(model="test").run("Start.", storage=InMemorySessionStorage())).state
-    state["sdk_settings"]["agent"]["provider"] = {
-        "base_url": "https://synthetic-private.example/v1",
-        "api_key": "synthetic-private-key",
-    }
-    with pytest.raises(RunError, match="Invalid policy snapshot") as error:
-        asyncio.run(Agent(model="test").run("Continue.", state=state))
-    assert "synthetic-private" not in str(error.value)
+
+    async def run():
+        storage = InMemorySessionStorage()
+        agent = Agent(model="test")
+        result = await agent.run("Start.", storage=storage)
+        state = result.state
+        assert state["version"] == 1
+        state["sdk_settings"]["agent"]["provider"] = {
+            "base_url": "https://synthetic-private.example/v1",
+            "api_key": "synthetic-private-key",
+        }
+        async with storage.lock(result.session_id) as record:
+            record.state = state
+        with pytest.raises(RunError, match="cannot grant model providers") as error:
+            if explicit_agent:
+                await agent.run("Continue.", state=state)
+            else:
+                async with Session.resume(result.session_id, storage=storage):
+                    pytest.fail("Stored state must never select a provider.")
+        assert error.value.code == "invalid_state"
+        assert "synthetic-private" not in str(error.value)
+
+    asyncio.run(run())
     assert len(mock_model.requests) == 1
 
 
@@ -173,7 +222,7 @@ def test_native_child_uses_its_parents_provider_when_sibling_has_the_same_model(
         yield
 
     sibling = Agent(
-        name="Sibling", model="parent-model", provider=PythonModelProvider(adapter=sibling_adapter)
+        name="Sibling", model="parent-model", provider=CallbackProvider(adapter=sibling_adapter)
     )
 
     class Hooks(RunHooks):
@@ -208,7 +257,7 @@ def test_native_child_uses_its_parents_provider_when_sibling_has_the_same_model(
     async def run():
         agent = Agent(
             model="parent-model",
-            provider=PythonModelProvider(adapter=parent_adapter),
+            provider=CallbackProvider(adapter=parent_adapter),
             subagents=True,
             handoffs=[sibling],
         )
@@ -255,7 +304,7 @@ def test_mixed_handoff_resume_requires_the_session_default_before_any_request(mo
     specialist = Agent(
         name="Python",
         model="python",
-        provider=PythonModelProvider(adapter=adapter),
+        provider=CallbackProvider(adapter=adapter),
         subagents=False,
     )
     default.handoffs = [specialist]
@@ -309,7 +358,7 @@ def test_model_steps_reject_agent_provider_before_dispatch(mock_model):
 
     async def run():
         with use_model_steps(execute):
-            await Agent(model="python", provider=PythonModelProvider(adapter=adapter)).run("Start.")
+            await Agent(model="python", provider=CallbackProvider(adapter=adapter)).run("Start.")
 
     with pytest.raises(RunError, match="Model steps do not support agent provider overrides"):
         asyncio.run(run())
@@ -319,13 +368,11 @@ def test_model_steps_reject_agent_provider_before_dispatch(mock_model):
 def test_mixed_graph_requires_a_resume_default_before_the_first_handoff(mock_model):
     import os
 
-    from openai_agents.codex import ModelProvider
-
     async def adapter(_request):
         pytest.fail("The root did not transfer to this provider.")
         yield
 
-    specialist = Agent(name="Python", model="python", provider=PythonModelProvider(adapter=adapter))
+    specialist = Agent(name="Python", model="python", provider=CallbackProvider(adapter=adapter))
     root = Agent(model="default", handoffs=[specialist], subagents=False)
     mock_model.reply("No transfer.")
     mock_model.reply("Still default.")
@@ -336,7 +383,7 @@ def test_mixed_graph_requires_a_resume_default_before_the_first_handoff(mock_mod
         with pytest.raises(RunError, match="Supply provider=.*handoffs"):
             await root.run("Continue.", state=first.state)
         assert len(mock_model.requests) == 1
-        provider = ModelProvider(
+        provider = ResponsesProvider(
             base_url=os.environ["OPENAI_BASE_URL"],
             api_key="synthetic-restated-default",
         )

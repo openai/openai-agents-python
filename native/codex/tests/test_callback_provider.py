@@ -6,9 +6,9 @@ import pytest
 
 from openai_agents.codex import (
     Agent,
+    CallbackProvider,
     Engine,
     InMemorySessionStorage,
-    PythonModelProvider,
     RunError,
     RunHooks,
     RunResult,
@@ -47,7 +47,7 @@ def response_events(text, *, item=None):
 
 
 @pytest.mark.parametrize("caller", ["run", "stream", "engine"])
-def test_python_provider_drives_real_runner_and_stream_without_http_upstream(mock_model, caller):
+def test_callback_provider_drives_real_runner_and_stream_without_http_upstream(mock_model, caller):
     requests = []
 
     async def adapter(request):
@@ -57,8 +57,8 @@ def test_python_provider_drives_real_runner_and_stream_without_http_upstream(moc
 
     async def run():
         agent = Agent(model="offline-python", subagents=False)
-        provider = PythonModelProvider(adapter=adapter)
-        assert repr(provider) == "PythonModelProvider()"
+        provider = CallbackProvider(adapter=adapter)
+        assert repr(provider) == "CallbackProvider()"
         if caller == "engine":
             async with Engine() as engine:
                 return await engine.run(agent, "Hello.", provider=provider)
@@ -81,7 +81,7 @@ def test_python_provider_drives_real_runner_and_stream_without_http_upstream(moc
     assert not mock_model.requests
 
 
-def test_python_provider_preserves_tools_filters_hooks_and_resume_binding(mock_model):
+def test_callback_provider_preserves_tools_filters_hooks_and_resume_binding(mock_model):
     requests, observed, completed = [], [], []
 
     @function_tool
@@ -114,7 +114,7 @@ def test_python_provider_preserves_tools_filters_hooks_and_resume_binding(mock_m
     async def run():
         storage = InMemorySessionStorage()
         agent = Agent(model="offline-python", tools=[sensor], tool_mode="direct", subagents=False)
-        provider = PythonModelProvider(adapter=adapter)
+        provider = CallbackProvider(adapter=adapter)
         first = await agent.run(
             "Read sensor.",
             provider=provider,
@@ -150,7 +150,7 @@ def test_python_provider_preserves_tools_filters_hooks_and_resume_binding(mock_m
     assert not mock_model.requests
 
 
-def test_python_provider_inherits_into_agent_tools(mock_model):
+def test_callback_provider_inherits_into_agent_tools(mock_model):
     requests = []
     child = Agent(model="offline-child", subagents=False)
     parent = Agent(
@@ -173,7 +173,7 @@ def test_python_provider_inherits_into_agent_tools(mock_model):
         for event in response_events("Nested answer.", item=item):
             yield event
 
-    result = asyncio.run(parent.run("Delegate.", provider=PythonModelProvider(adapter=adapter)))
+    result = asyncio.run(parent.run("Delegate.", provider=CallbackProvider(adapter=adapter)))
     assert result.output_text == "Nested answer."
     assert [request["model"] for request in requests] == [
         "offline-parent",
@@ -183,7 +183,7 @@ def test_python_provider_inherits_into_agent_tools(mock_model):
     assert not mock_model.requests
 
 
-def test_python_provider_interrupt_closes_generator_before_next_turn(mock_model):
+def test_callback_provider_interrupt_closes_generator_before_next_turn(mock_model):
     async def run():
         started, cleaned = asyncio.Event(), asyncio.Event()
 
@@ -198,7 +198,7 @@ def test_python_provider_interrupt_closes_generator_before_next_turn(mock_model)
                 yield event
 
         async with Agent(model="offline-python").session(
-            provider=PythonModelProvider(adapter=adapter)
+            provider=CallbackProvider(adapter=adapter)
         ) as session:
             first = asyncio.create_task(session.run("Wait."))
             await started.wait()
@@ -212,7 +212,7 @@ def test_python_provider_interrupt_closes_generator_before_next_turn(mock_model)
     assert not mock_model.requests
 
 
-def test_python_provider_failure_keeps_callback_details_private(mock_model):
+def test_callback_provider_failure_keeps_callback_details_private(mock_model):
     calls = []
 
     async def adapter(_request):
@@ -222,9 +222,7 @@ def test_python_provider_failure_keeps_callback_details_private(mock_model):
 
     with pytest.raises(RunError) as error:
         asyncio.run(
-            Agent(model="offline-python").run(
-                "Hello.", provider=PythonModelProvider(adapter=adapter)
-            )
+            Agent(model="offline-python").run("Hello.", provider=CallbackProvider(adapter=adapter))
         )
     assert calls == [True]
     assert "synthetic-private-provider-key" not in str(error.value)
@@ -233,13 +231,15 @@ def test_python_provider_failure_keeps_callback_details_private(mock_model):
     assert not mock_model.requests
 
 
-def test_python_provider_rejects_non_callable_adapter():
+def test_callback_provider_rejects_non_callable_adapter():
     with pytest.raises(TypeError, match="must be callable"):
-        PythonModelProvider(adapter=json.loads("null"))
+        CallbackProvider(adapter=json.loads("null"))
 
 
 @pytest.mark.parametrize("observe", [False, True])
-def test_python_provider_handles_native_subagent_requests_without_actor_filter(mock_model, observe):
+def test_callback_provider_handles_native_subagent_requests_without_actor_filter(
+    mock_model, observe
+):
     requests, observed, filtered = [], [], []
     parent_calls = 0
 
@@ -275,7 +275,7 @@ def test_python_provider_handles_native_subagent_requests_without_actor_filter(m
     async def run():
         return await Agent(model="offline-python", subagents=True).run(
             "Ask a guide.",
-            provider=PythonModelProvider(adapter=adapter),
+            provider=CallbackProvider(adapter=adapter),
             hooks=Hooks() if observe else None,
             model_input_filter=edit,
         )
@@ -291,7 +291,7 @@ def test_python_provider_handles_native_subagent_requests_without_actor_filter(m
     assert not mock_model.requests
 
 
-def test_reused_engine_does_not_keep_the_previous_python_provider(mock_model):
+def test_reused_engine_does_not_keep_the_previous_callback_provider(mock_model):
     calls = []
 
     async def adapter(_request):
@@ -302,7 +302,7 @@ def test_reused_engine_does_not_keep_the_previous_python_provider(mock_model):
     async def run():
         agent = Agent(model="offline-python")
         async with Engine() as engine:
-            first = await engine.run(agent, "First.", provider=PythonModelProvider(adapter=adapter))
+            first = await engine.run(agent, "First.", provider=CallbackProvider(adapter=adapter))
             assert first.output_text == "Python."
             mock_model.reply("Endpoint.")
             assert (await engine.run(agent, "Second.")).output_text == "Endpoint."
@@ -313,15 +313,13 @@ def test_reused_engine_does_not_keep_the_previous_python_provider(mock_model):
 
 
 @pytest.mark.parametrize("invalid", ["empty", "not-an-event"])
-def test_python_provider_rejects_invalid_event_stream_without_upstream(mock_model, invalid):
+def test_callback_provider_rejects_invalid_event_stream_without_upstream(mock_model, invalid):
     async def adapter(_request):
         if invalid == "not-an-event":
             yield {"synthetic-private": "not an event"}
 
-    with pytest.raises(RunError, match="Python model adapter"):
+    with pytest.raises(RunError, match="model provider"):
         asyncio.run(
-            Agent(model="offline-python").run(
-                "Hello.", provider=PythonModelProvider(adapter=adapter)
-            )
+            Agent(model="offline-python").run("Hello.", provider=CallbackProvider(adapter=adapter))
         )
     assert not mock_model.requests

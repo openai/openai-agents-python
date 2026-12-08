@@ -29,7 +29,7 @@ from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import _parse_item
 from openai_agents.codex.model_input import ModelInputFilter
 from openai_agents.codex.output_guardrail import FinalOutputGuardrail
-from openai_agents.codex.provider import ModelProvider, PythonModelProvider, _provider
+from openai_agents.codex.provider import CallbackProvider, ResponsesProvider, _provider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.sqlite import _Checkpoint
@@ -148,7 +148,7 @@ class Session:
         session_id: str | None = None,
         hooks: RunHooks | None = None,
         context: Any = None,
-        provider: ModelProvider | PythonModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
         model_input_filter: ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -195,7 +195,7 @@ class Session:
         *,
         storage: SessionStorage,
         environment: Environment | EllipsisType = ...,
-        provider: ModelProvider | PythonModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
         model_input_filter: ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,

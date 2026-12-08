@@ -27,7 +27,7 @@ from openai_agents.codex.events import RunEvent, _drain, _turn_input
 from openai_agents.codex.hooks import Hook, RunHooks
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.output_guardrail import FinalOutputGuardrail
-from openai_agents.codex.provider import ModelProvider, PythonModelProvider
+from openai_agents.codex.provider import CallbackProvider, ResponsesProvider
 from openai_agents.codex.result import ConversationState, RunResult
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.session import Session
@@ -40,7 +40,7 @@ from openai_agents.codex.tool import FunctionTool, Tool, function_tool
 @dataclass(frozen=True)
 class _AgentToolHandler:
     default: Callable[[dict[str, Any]], str | Awaitable[str]]
-    bind: Callable[[ModelProvider | PythonModelProvider | None], FunctionTool]
+    bind: Callable[[ResponsesProvider | CallbackProvider | None], FunctionTool]
 
     def __call__(self, arguments: dict[str, Any]) -> str | Awaitable[str]:
         return self.default(arguments)
@@ -315,12 +315,15 @@ class Agent:
     the schema and fail before the first request.
     """
 
-    provider: ModelProvider | PythonModelProvider | None = field(default=None, repr=False)
+    provider: ResponsesProvider | CallbackProvider | None = field(default=None, repr=False)
     """Override the session default provider for this agent.
 
-    `None` inherits the provider supplied to `run()` or `session()`. Handoffs
+    Use `ResponsesProvider` or `ChatCompletionsProvider` for an endpoint.
+    Use `CallbackProvider` to supply an async stream of Responses events.
+
+    `None` inherits the provider supplied to `run()`, `stream()` or `session()`. Handoffs
     choose the target agent's override or that same session default. Native
-    children inherit the active agent's provider; model IDs do not select one.
+    children inherit the active agent's provider. Model IDs do not select one.
     Providers and credentials are not saved. Bind them again when resuming.
     A provider-bound session with handoffs also requires an explicit session
     default through `provider=` on resume, even when this agent has an override.
@@ -365,7 +368,7 @@ class Agent:
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
         """
 
-        def bind(provider: ModelProvider | PythonModelProvider | None) -> FunctionTool:
+        def bind(provider: ResponsesProvider | CallbackProvider | None) -> FunctionTool:
             @function_tool(
                 name_override=tool_name,
                 description_override=tool_description,
@@ -416,7 +419,7 @@ class Agent:
         session_id: str | None = None,
         hooks: RunHooks | None = None,
         context: Any = None,
-        provider: ModelProvider | PythonModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -506,7 +509,7 @@ class Agent:
         context: Any = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | PythonModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -612,7 +615,7 @@ class Agent:
         context: Any = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | PythonModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -703,7 +706,7 @@ class Runner:
         session_id: str | None = None,
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
-        provider: ModelProvider | PythonModelProvider | None = None,
+        provider: ResponsesProvider | CallbackProvider | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         if not isinstance(agent, Agent):

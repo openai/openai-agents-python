@@ -8,8 +8,8 @@ import pytest
 
 from openai_agents.codex import (
     Agent,
+    CallbackProvider,
     InMemorySessionStorage,
-    PythonModelProvider,
     RunError,
     RunHooks,
     RunResult,
@@ -182,7 +182,7 @@ def test_resume_cannot_silently_replace_recording_with_text(mock_model):
                 WavInput(text="Listen.", data=recording())
             )
             actor = Agent(
-                model="test", provider=PythonModelProvider(adapter=text_only), subagents=False
+                model="test", provider=CallbackProvider(adapter=text_only), subagents=False
             )
             with pytest.raises(RunError, match="WAV history"):
                 await actor.run("Again.", state=first.state)

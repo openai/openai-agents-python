@@ -16,7 +16,7 @@ import httpx2
 
 from openai_agents.codex.hooks import ModelRequest
 from openai_agents.codex.model_input import ModelInput, ModelInputFilter
-from openai_agents.codex.provider import ModelProvider, PythonModelProvider
+from openai_agents.codex.provider import CallbackProvider, ResponsesProvider
 
 
 def _send_error(
@@ -76,7 +76,7 @@ class _FilteredRequests:
     def __init__(
         self,
         callback: ModelInputFilter | None,
-        provider: ModelProvider | PythonModelProvider | None,
+        provider: ResponsesProvider | CallbackProvider | None,
     ) -> None:
         self.callback = callback
         self.observe: Callable[[str, ModelRequest], Awaitable[None]] | None = None
@@ -90,7 +90,9 @@ class _FilteredRequests:
 
     @classmethod
     async def open(
-        cls, callback: ModelInputFilter | None, provider: ModelProvider | PythonModelProvider | None
+        cls,
+        callback: ModelInputFilter | None,
+        provider: ResponsesProvider | CallbackProvider | None,
     ) -> _FilteredRequests:
         # Never route a private loopback request through an ambient HTTP proxy.
         if any(os.getenv(key) for key in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")):
@@ -105,7 +107,7 @@ class _FilteredRequests:
         relay.server = await asyncio.start_server(relay._accept, "127.0.0.1", 0)
         return relay
 
-    def _register(self, provider: ModelProvider | PythonModelProvider | None) -> bytes:
+    def _register(self, provider: ResponsesProvider | CallbackProvider | None) -> bytes:
         for path, route in self.routes.items():
             if route.provider is provider:
                 return path
@@ -119,7 +121,7 @@ class _FilteredRequests:
         return path
 
     def connection_for(
-        self, provider: ModelProvider | PythonModelProvider | None
+        self, provider: ResponsesProvider | CallbackProvider | None
     ) -> dict[str, Any]:
         path = self._register(provider)
         port = self.server.sockets[0].getsockname()[1]
@@ -212,7 +214,7 @@ class _FilteredRequests:
             # Callback exceptions may contain private data. Never forward the original
             # input on failure or copy the error into the transcript or access logs.
             message = (
-                "The Python model adapter could not send this request."
+                "The model provider could not send this request."
                 if route is not None and route.adapter is not None
                 else "The model input filter could not send this request."
             )
@@ -260,14 +262,14 @@ class _FilteredRequests:
 class _ProviderRoute:
     """Capture a trusted provider without exposing its credentials to native code."""
 
-    def __init__(self, provider: ModelProvider | PythonModelProvider | None) -> None:
+    def __init__(self, provider: ResponsesProvider | CallbackProvider | None) -> None:
         self.provider = provider
         self.headers: dict[str, str] = {}
-        self.adapter = provider.adapter if isinstance(provider, PythonModelProvider) else None
-        if isinstance(provider, PythonModelProvider):
+        self.adapter = provider.adapter if isinstance(provider, CallbackProvider) else None
+        if isinstance(provider, CallbackProvider):
             return
         if provider is None:
-            provider = ModelProvider(
+            provider = ResponsesProvider(
                 base_url=os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1",
                 api_key=os.getenv("OPENAI_API_KEY", ""),
             )
@@ -297,7 +299,7 @@ class _ProviderRoute:
                     conn,
                     writer,
                     400,
-                    "Python model providers require client-managed history. "
+                    "Callback and Chat Completions providers require client-managed history. "
                     "Omit the remote history ID or use a Responses endpoint.",
                 )
                 return
