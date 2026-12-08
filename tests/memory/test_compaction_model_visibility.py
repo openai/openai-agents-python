@@ -344,7 +344,7 @@ async def test_resumed_tool_output_stays_local_when_filtered(streamed: bool) -> 
 @pytest.mark.parametrize("approve", [False, True])
 @pytest.mark.parametrize("atomic_backend", [False, True])
 async def test_pending_approval_defers_automatic_compaction(
-    streamed: bool, approve: bool, atomic_backend: bool
+    streamed: bool, approve: bool, atomic_backend: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     client = MagicMock()
     summary = {"type": "compaction", "id": "cmp-test", "encrypted_content": "synthetic-summary"}
@@ -381,6 +381,9 @@ async def test_pending_approval_defers_automatic_compaction(
         else:
             state.reject(interrupted.interruptions[0])
         await run(agent, state, session, streamed)
+        client.responses.compact.assert_not_awaited()
+        assert "could not verify session history" in caplog.text
+        assert "restoring a saved RunState" in caplog.text
 
         for items in (model.calls[1].input, await session.get_items()):
             assert [item["type"] for item in items if item.get("call_id") == call.call_id] == [

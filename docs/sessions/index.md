@@ -280,6 +280,8 @@ print(result.final_output)
 
 By default, after each turn, the SDK checks whether the compaction candidate meets the threshold and compacts only if it does.
 
+If you restore a run with `RunState.from_json()` to approve a tool call, the runner can save the tool result and final answer but skip automatic compaction. The saved state doesn't tell the runner whether another writer changed the session during the pause. A later turn with new input can compact the history after reading it again.
+
 When automatic compaction runs, the SDK waits for it before `Runner.run(...)` returns or the streamed event iterator closes. Usage reported by the compaction request contributes to that run's [`Usage`](../usage.md) totals. By default, a manual `run_compaction()` call made later has no enclosing run context and does not update the completed run's usage object.
 
 `compaction_mode="previous_response_id"` uses Responses API response IDs retained by the compaction session and works best while that response chain remains available. `compaction_mode="input"` rebuilds the compaction request from the current session items instead, which is useful when the response chain is unavailable or you want the session contents to be the source of truth. The default `"auto"` chooses the safest available option.
