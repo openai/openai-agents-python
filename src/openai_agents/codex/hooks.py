@@ -30,6 +30,19 @@ class ModelRequest:
     instructions: str | None = field(repr=False)
     input: list[dict[str, Any]] = field(repr=False)
     """A detached copy of the Responses input items, as in `ModelInput`."""
+    tools: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    """Final top-level Responses tool declarations. Incremental catalogs remain in `input`."""
+    request_options: dict[str, Any] = field(default_factory=dict, repr=False)
+    """Selected provider-facing request controls, preserving omitted fields.
+
+    Includes `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options`,
+    `reasoning`, `text`,
+    `max_output_tokens`, `temperature`, `top_p`, `tool_choice`,
+    `parallel_tool_calls`, `include`, `service_tier`, `store`, `stream`,
+    `stream_options`, and `truncation` when present. Excludes arbitrary
+    metadata, transport headers, endpoint URLs, and credentials. Values may
+    contain sensitive data; the SDK does not log them automatically.
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -114,7 +127,7 @@ class RunHooks:
         """Called when control passes to another agent, before its start hook."""
 
     async def on_model_request(self, context: Any, agent: Agent, request: ModelRequest) -> None:
-        """Observe the filtered input before sending it, or after a guarded turn."""
+        """Observe input, tools and options before sending, or after a guarded turn."""
 
     async def on_model_response(self, context: Any, agent: Agent, response: ModelResponse) -> None:
         """Observe a completed reply, or wait for the output guardrail to accept the turn.

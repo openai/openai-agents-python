@@ -266,6 +266,29 @@ class _FilteredRequests:
                         model=body["model"],
                         instructions=data.instructions,
                         input=data.input,
+                        tools=body.get("tools", []),
+                        request_options={
+                            key: body[key]
+                            for key in (
+                                "prompt_cache_key",
+                                "prompt_cache_retention",
+                                "prompt_cache_options",
+                                "reasoning",
+                                "text",
+                                "max_output_tokens",
+                                "temperature",
+                                "top_p",
+                                "tool_choice",
+                                "parallel_tool_calls",
+                                "include",
+                                "service_tier",
+                                "store",
+                                "stream",
+                                "stream_options",
+                                "truncation",
+                            )
+                            if key in body
+                        },
                     ),
                 )
             if writer.is_closing():
