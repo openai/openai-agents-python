@@ -954,15 +954,6 @@ class RunContextWrapper(Generic[TContext]):
         exact = cls._get_per_call_approval_status_for_record(approval_entry, call_id)
         return exact if exact is not None else approval_entry.default_decision
 
-    def _get_per_call_approval_status_for_key(
-        self,
-        approval_key: str,
-        call_id: str,
-    ) -> bool | None:
-        """Return only exact-call decisions, ignoring sticky values on the same key."""
-        approval_entry = self._approvals.get(approval_key)
-        return self._get_per_call_approval_status_for_record(approval_entry, call_id)
-
     @staticmethod
     def _get_per_call_approval_status_for_record(
         approval_entry: _ApprovalRecord | None,
@@ -1062,6 +1053,41 @@ class RunContextWrapper(Generic[TContext]):
                     approval_record.sticky_scope = scope_identity[1]
         return status, self._get_rejection_message_for_key(approval_record, request_id)
 
+    def _approval_key_candidates(
+        self,
+        tool_name: str,
+        tool_namespace: str | None,
+        existing_pending: ToolApprovalItem | None,
+        tool_lookup_key: FunctionToolLookupKey | None,
+    ) -> list[str]:
+        """Check the pending key first, then explicit keys, then pending aliases."""
+        candidates: list[str] = []
+        explicit_namespace = (
+            tool_namespace if isinstance(tool_namespace, str) and tool_namespace else None
+        )
+        pending_keys: tuple[str, ...] = ()
+        if existing_pending is not None:
+            pending_namespace = self._resolve_tool_namespace(existing_pending)
+            candidates.append(self._resolve_approval_key(existing_pending))
+            pending_tool_name = self._resolve_tool_name(existing_pending)
+            pending_keys = self._resolve_approval_keys(existing_pending)
+            if pending_namespace is None:
+                pending_keys += (pending_tool_name,)
+
+        if explicit_namespace is not None or tool_lookup_key is not None:
+            candidates.extend(
+                get_function_tool_approval_keys(
+                    tool_name=tool_name,
+                    tool_namespace=explicit_namespace,
+                    tool_lookup_key=tool_lookup_key,
+                    include_legacy_deferred_key=True,
+                )
+            )
+        elif existing_pending is None:
+            candidates.append(tool_name)
+        candidates.extend(pending_keys)
+        return list(dict.fromkeys(candidates))
+
     def get_rejection_message(
         self,
         tool_name: str,
@@ -1087,63 +1113,9 @@ class RunContextWrapper(Generic[TContext]):
             assert hosted_query_record is not None
             return self._get_rejection_message_for_key(hosted_query_record, call_id)
 
-        candidates: list[str] = []
-        explicit_namespace = (
-            tool_namespace if isinstance(tool_namespace, str) and tool_namespace else None
+        candidates = self._approval_key_candidates(
+            tool_name, tool_namespace, existing_pending, tool_lookup_key
         )
-        pending_namespace = (
-            self._resolve_tool_namespace(existing_pending) if existing_pending is not None else None
-        )
-        pending_key = (
-            self._resolve_approval_key(existing_pending) if existing_pending is not None else None
-        )
-        pending_tool_name = (
-            self._resolve_tool_name(existing_pending) if existing_pending is not None else None
-        )
-        pending_keys = (
-            list(self._resolve_approval_keys(existing_pending))
-            if existing_pending is not None
-            else []
-        )
-
-        if existing_pending is not None and pending_key is not None:
-            candidates.append(pending_key)
-        explicit_keys = (
-            list(
-                get_function_tool_approval_keys(
-                    tool_name=tool_name,
-                    tool_namespace=explicit_namespace,
-                    tool_lookup_key=tool_lookup_key,
-                    include_legacy_deferred_key=True,
-                )
-            )
-            if explicit_namespace is not None or tool_lookup_key is not None
-            else []
-        )
-        for explicit_key in explicit_keys:
-            if explicit_key not in candidates:
-                candidates.append(explicit_key)
-        if not explicit_keys and pending_namespace and pending_key is not None:
-            if pending_key not in candidates:
-                candidates.append(pending_key)
-        if (
-            explicit_namespace is None
-            and tool_lookup_key is None
-            and existing_pending is None
-            and tool_name not in candidates
-        ):
-            candidates.append(tool_name)
-        if existing_pending is not None:
-            for pending_candidate in pending_keys:
-                if pending_candidate not in candidates:
-                    candidates.append(pending_candidate)
-            if (
-                pending_namespace is None
-                and pending_tool_name is not None
-                and pending_tool_name not in candidates
-            ):
-                candidates.append(pending_tool_name)
-
         for candidate in candidates:
             for record in self._approval_records_for_key(
                 candidate, existing_pending, call_id=call_id
@@ -1370,63 +1342,9 @@ class RunContextWrapper(Generic[TContext]):
                 )
                 return hosted_status if binding_status is not None else None
 
-        candidates: list[str] = []
-        explicit_namespace = (
-            tool_namespace if isinstance(tool_namespace, str) and tool_namespace else None
+        candidates = self._approval_key_candidates(
+            tool_name, tool_namespace, existing_pending, tool_lookup_key
         )
-        pending_namespace = (
-            self._resolve_tool_namespace(existing_pending) if existing_pending is not None else None
-        )
-        pending_key = (
-            self._resolve_approval_key(existing_pending) if existing_pending is not None else None
-        )
-        pending_tool_name = (
-            self._resolve_tool_name(existing_pending) if existing_pending is not None else None
-        )
-        pending_keys = (
-            list(self._resolve_approval_keys(existing_pending))
-            if existing_pending is not None
-            else []
-        )
-
-        if existing_pending is not None and pending_key is not None:
-            candidates.append(pending_key)
-        explicit_keys = (
-            list(
-                get_function_tool_approval_keys(
-                    tool_name=tool_name,
-                    tool_namespace=explicit_namespace,
-                    tool_lookup_key=tool_lookup_key,
-                    include_legacy_deferred_key=True,
-                )
-            )
-            if explicit_namespace is not None or tool_lookup_key is not None
-            else []
-        )
-        for explicit_key in explicit_keys:
-            if explicit_key not in candidates:
-                candidates.append(explicit_key)
-        if not explicit_keys and pending_namespace and pending_key is not None:
-            if pending_key not in candidates:
-                candidates.append(pending_key)
-        if (
-            explicit_namespace is None
-            and tool_lookup_key is None
-            and existing_pending is None
-            and tool_name not in candidates
-        ):
-            candidates.append(tool_name)
-        if existing_pending is not None:
-            for pending_candidate in pending_keys:
-                if pending_candidate not in candidates:
-                    candidates.append(pending_candidate)
-            if (
-                pending_namespace is None
-                and pending_tool_name is not None
-                and pending_tool_name not in candidates
-            ):
-                candidates.append(pending_tool_name)
-
         selected_invocation = (
             current_invocation if current_invocation is not None else existing_pending
         )

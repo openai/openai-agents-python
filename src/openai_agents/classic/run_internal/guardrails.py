@@ -215,42 +215,12 @@ async def run_input_guardrails(
         for guardrail in guardrails
     ]
 
-    guardrail_results: list[InputGuardrailResult] = []
-
-    def record(result: InputGuardrailResult) -> None:
-        guardrail_results.append(result)
-        if results_sink is not None:
-            results_sink.append(result)
-
-    try:
-        for done in asyncio.as_completed(guardrail_tasks):
-            result = await done
-            if result.output.tripwire_triggered:
-                record(result)
-                _reject_input_guardrail_tools(result)
-                for sibling in _unreported_guardrail_results(guardrail_tasks, guardrail_results):
-                    record(sibling)
-                for t in guardrail_tasks:
-                    t.cancel()
-                await asyncio.gather(*guardrail_tasks, return_exceptions=True)
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Guardrail tripwire triggered",
-                        data={"guardrail": result.guardrail.get_name()},
-                    )
-                )
-                raise InputGuardrailTripwireTriggered(result)
-            record(result)
-    except BaseException:
-        # On any error (including a guardrail raising or the caller being cancelled),
-        # cancel and await siblings so they don't leak past this function's return.
-        for t in guardrail_tasks:
-            if not t.done():
-                t.cancel()
-        await asyncio.gather(*guardrail_tasks, return_exceptions=True)
-        raise
-
-    return guardrail_results
+    return await _collect_guardrail_results(
+        guardrail_tasks,
+        results_sink,
+        InputGuardrailTripwireTriggered,
+        _reject_input_guardrail_tools,
+    )
 
 
 async def run_output_guardrails(
@@ -274,9 +244,20 @@ async def run_output_guardrails(
         for guardrail in guardrails
     ]
 
-    guardrail_results: list[OutputGuardrailResult] = []
+    return await _collect_guardrail_results(
+        guardrail_tasks, results_sink, OutputGuardrailTripwireTriggered
+    )
 
-    def record(result: OutputGuardrailResult) -> None:
+
+async def _collect_guardrail_results(
+    guardrail_tasks: list[asyncio.Task[TGuardrailResult]],
+    results_sink: list[TGuardrailResult] | None,
+    tripwire_error: Callable[[TGuardrailResult], Exception],
+    on_tripwire: Callable[[TGuardrailResult], None] | None = None,
+) -> list[TGuardrailResult]:
+    guardrail_results: list[TGuardrailResult] = []
+
+    def record(result: TGuardrailResult) -> None:
         guardrail_results.append(result)
         if results_sink is not None:
             results_sink.append(result)
@@ -286,6 +267,8 @@ async def run_output_guardrails(
             result = await done
             if result.output.tripwire_triggered:
                 record(result)
+                if on_tripwire is not None:
+                    on_tripwire(result)
                 for sibling in _unreported_guardrail_results(guardrail_tasks, guardrail_results):
                     record(sibling)
                 for t in guardrail_tasks:
@@ -297,7 +280,7 @@ async def run_output_guardrails(
                         data={"guardrail": result.guardrail.get_name()},
                     )
                 )
-                raise OutputGuardrailTripwireTriggered(result)
+                raise tripwire_error(result)
             record(result)
     except BaseException:
         # On any error (including a guardrail raising or the caller being cancelled),

@@ -239,6 +239,67 @@ class Handoff(Generic[TContext, TAgent]):
         )
 
 
+def _prepare_handoff_callback(
+    agent: TAgent,
+    on_handoff: OnHandoffWithInput[THandoffInput] | OnHandoffWithoutInput | None,
+    input_type: type[THandoffInput] | None,
+) -> tuple[dict[str, Any], Callable[[RunContextWrapper[Any], str | None], Awaitable[TAgent]]]:
+    """Validate the callback and build the schema and invocation for the captured agent."""
+    if input_type is not None and on_handoff is None:
+        raise UserError("You must provide on_handoff when input_type is provided")
+    type_adapter: TypeAdapter[Any] | None
+    if input_type is not None:
+        if not callable(on_handoff):
+            raise UserError("on_handoff must be callable")
+        sig = inspect.signature(on_handoff)
+        if len(sig.parameters) != 2:
+            raise UserError("on_handoff must take two arguments: context and input")
+
+        type_adapter = TypeAdapter(input_type)
+        input_json_schema = type_adapter.json_schema()
+    else:
+        type_adapter = None
+        input_json_schema = {}
+        if on_handoff is not None:
+            sig = inspect.signature(on_handoff)
+            if len(sig.parameters) != 1:
+                raise UserError("on_handoff must take one argument: context")
+
+    async def _invoke_handoff_impl(
+        ctx: RunContextWrapper[Any], input_json: str | None = None
+    ) -> TAgent:
+        if input_type is not None and type_adapter is not None:
+            if input_json is None:
+                _error_tracing.attach_error_to_current_span(
+                    SpanError(
+                        message="Handoff function expected non-null input, but got None",
+                        data={"details": "input_json is None"},
+                    )
+                )
+                raise ModelBehaviorError("Handoff function expected non-null input, but got None")
+
+            validated_input = _json.validate_json(
+                json_str=input_json,
+                type_adapter=type_adapter,
+                partial=False,
+                strict=True,
+                contains_tool_data=True,
+            )
+            input_func = cast(OnHandoffWithInput[THandoffInput], on_handoff)
+            result = input_func(ctx, validated_input)
+            if inspect.isawaitable(result):
+                await result
+        elif on_handoff is not None:
+            no_input_func = cast(OnHandoffWithoutInput, on_handoff)
+            result = no_input_func(ctx)
+            if inspect.isawaitable(result):
+                await result
+
+        return agent
+
+    return input_json_schema, _invoke_handoff_impl
+
+
 @overload
 def handoff(
     agent: Agent[TContext],
@@ -322,58 +383,7 @@ def handoff(
             transfer hooks or input filters propagate.
     """
 
-    if input_type is not None and on_handoff is None:
-        raise UserError("You must provide on_handoff when input_type is provided")
-    type_adapter: TypeAdapter[Any] | None
-    if input_type is not None:
-        if not callable(on_handoff):
-            raise UserError("on_handoff must be callable")
-        sig = inspect.signature(on_handoff)
-        if len(sig.parameters) != 2:
-            raise UserError("on_handoff must take two arguments: context and input")
-
-        type_adapter = TypeAdapter(input_type)
-        input_json_schema = type_adapter.json_schema()
-    else:
-        type_adapter = None
-        input_json_schema = {}
-        if on_handoff is not None:
-            sig = inspect.signature(on_handoff)
-            if len(sig.parameters) != 1:
-                raise UserError("on_handoff must take one argument: context")
-
-    async def _invoke_handoff_impl(
-        ctx: RunContextWrapper[Any], input_json: str | None = None
-    ) -> Agent[TContext]:
-        if input_type is not None and type_adapter is not None:
-            if input_json is None:
-                _error_tracing.attach_error_to_current_span(
-                    SpanError(
-                        message="Handoff function expected non-null input, but got None",
-                        data={"details": "input_json is None"},
-                    )
-                )
-                raise ModelBehaviorError("Handoff function expected non-null input, but got None")
-
-            validated_input = _json.validate_json(
-                json_str=input_json,
-                type_adapter=type_adapter,
-                partial=False,
-                strict=True,
-                contains_tool_data=True,
-            )
-            input_func = cast(OnHandoffWithInput[THandoffInput], on_handoff)
-            result = input_func(ctx, validated_input)
-            if inspect.isawaitable(result):
-                await result
-        elif on_handoff is not None:
-            no_input_func = cast(OnHandoffWithoutInput, on_handoff)
-            result = no_input_func(ctx)
-            if inspect.isawaitable(result):
-                await result
-
-        return agent
-
+    input_json_schema, invoke_handoff = _prepare_handoff_callback(agent, on_handoff, input_type)
     tool_name = tool_name_override or Handoff.default_tool_name(agent)
     tool_description = tool_description_override or Handoff.default_tool_description(agent)
 
@@ -395,7 +405,7 @@ def handoff(
         tool_name=tool_name,
         tool_description=tool_description,
         input_json_schema=input_json_schema,
-        on_invoke_handoff=partial(_invoke_handoff_with_redaction, _invoke_handoff_impl),
+        on_invoke_handoff=partial(_invoke_handoff_with_redaction, invoke_handoff),
         input_filter=input_filter,
         nest_handoff_history=nest_handoff_history,
         agent_name=agent.name,

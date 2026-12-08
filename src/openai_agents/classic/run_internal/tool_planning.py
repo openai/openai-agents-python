@@ -4,7 +4,8 @@ import asyncio
 import dataclasses as _dc
 import inspect
 import json
-from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
+import typing as _typing
+from collections.abc import Awaitable, Callable, Hashable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Any, TypeVar, cast
 
@@ -65,6 +66,10 @@ from .tool_execution import (
     get_mapping_or_attr,
     log_tool_action_error,
 )
+
+if _typing.TYPE_CHECKING:
+    from ..lifecycle import RunHooks
+    from ..run_config import RunConfig
 
 T = TypeVar("T")
 
@@ -988,6 +993,15 @@ async def _select_function_tool_runs_for_resume(
     return selected
 
 
+class _NativeToolOptions(_typing.TypedDict):
+    public_agent: Agent[Any]
+    hooks: RunHooks[Any]
+    context_wrapper: RunContextWrapper[Any]
+    config: RunConfig
+    tool_output_committer: Callable[[RunItem], None] | None
+    sibling_category_failure: asyncio.Event | None
+
+
 async def _execute_tool_plan(
     *,
     plan: ToolExecutionPlan,
@@ -1022,6 +1036,25 @@ async def _execute_tool_plan(
             or bool(plan.local_shell_calls)
         )
     )
+
+    def native_categories(
+        failure: asyncio.Event | None = None,
+    ) -> Iterator[Callable[[], Awaitable[list[RunItem]]]]:
+        options = _NativeToolOptions(
+            public_agent=public_agent,
+            hooks=hooks,
+            context_wrapper=context_wrapper,
+            config=run_config,
+            tool_output_committer=tool_output_committer,
+            sibling_category_failure=failure,
+        )
+        # Resolve each batch when it is reached in serial runs.
+        yield partial(execute_computer_actions, actions=plan.computer_actions, **options)
+        yield partial(execute_custom_tool_calls, calls=plan.custom_tool_calls, **options)
+        yield partial(execute_shell_calls, calls=plan.shell_calls, **options)
+        yield partial(execute_apply_patch_calls, calls=plan.apply_patch_calls, **options)
+        yield partial(execute_local_shell_calls, calls=plan.local_shell_calls, **options)
+
     if parallel:
         sibling_category_failure = asyncio.Event()
         native_category_failure = asyncio.Event()
@@ -1077,6 +1110,9 @@ async def _execute_tool_plan(
             if isinstance(error, asyncio.CancelledError):
                 _mark_tool_local_cancellation(error)
 
+        computer, custom, shell, apply_patch, local_shell = native_categories(
+            native_category_failure
+        )
         (
             (function_results, tool_input_guardrail_results, tool_output_guardrail_results),
             computer_results,
@@ -1098,66 +1134,11 @@ async def _execute_tool_plan(
                 tool_input_guardrail_results=tool_input_guardrail_results,
                 tool_output_guardrail_results=tool_output_guardrail_results,
             ),
-            run_native_category(
-                partial(
-                    execute_computer_actions,
-                    public_agent=public_agent,
-                    actions=plan.computer_actions,
-                    hooks=hooks,
-                    context_wrapper=context_wrapper,
-                    config=run_config,
-                    tool_output_committer=tool_output_committer,
-                    sibling_category_failure=native_category_failure,
-                )
-            ),
-            run_native_category(
-                partial(
-                    execute_custom_tool_calls,
-                    public_agent=public_agent,
-                    calls=plan.custom_tool_calls,
-                    hooks=hooks,
-                    context_wrapper=context_wrapper,
-                    config=run_config,
-                    tool_output_committer=tool_output_committer,
-                    sibling_category_failure=native_category_failure,
-                )
-            ),
-            run_native_category(
-                partial(
-                    execute_shell_calls,
-                    public_agent=public_agent,
-                    calls=plan.shell_calls,
-                    hooks=hooks,
-                    context_wrapper=context_wrapper,
-                    config=run_config,
-                    tool_output_committer=tool_output_committer,
-                    sibling_category_failure=native_category_failure,
-                )
-            ),
-            run_native_category(
-                partial(
-                    execute_apply_patch_calls,
-                    public_agent=public_agent,
-                    calls=plan.apply_patch_calls,
-                    hooks=hooks,
-                    context_wrapper=context_wrapper,
-                    config=run_config,
-                    tool_output_committer=tool_output_committer,
-                    sibling_category_failure=native_category_failure,
-                )
-            ),
-            run_native_category(
-                partial(
-                    execute_local_shell_calls,
-                    public_agent=public_agent,
-                    calls=plan.local_shell_calls,
-                    hooks=hooks,
-                    context_wrapper=context_wrapper,
-                    config=run_config,
-                    tool_output_committer=tool_output_committer,
-                    sibling_category_failure=native_category_failure,
-                )
-            ),
+            run_native_category(computer),
+            run_native_category(custom),
+            run_native_category(shell),
+            run_native_category(apply_patch),
+            run_native_category(local_shell),
             on_child_failure=on_category_failure,
             cancelled_children=cancelled_native_tasks,
             # Preserve both the finalization wait and its cancellation-cleanup window.
@@ -1180,46 +1161,14 @@ async def _execute_tool_plan(
             tool_input_guardrail_results=tool_input_guardrail_results,
             tool_output_guardrail_results=tool_output_guardrail_results,
         )
-        computer_results = await execute_computer_actions(
-            public_agent=public_agent,
-            actions=plan.computer_actions,
-            hooks=hooks,
-            context_wrapper=context_wrapper,
-            config=run_config,
-            tool_output_committer=tool_output_committer,
-        )
-        custom_tool_results = await execute_custom_tool_calls(
-            public_agent=public_agent,
-            calls=plan.custom_tool_calls,
-            hooks=hooks,
-            context_wrapper=context_wrapper,
-            config=run_config,
-            tool_output_committer=tool_output_committer,
-        )
-        shell_results = await execute_shell_calls(
-            public_agent=public_agent,
-            calls=plan.shell_calls,
-            hooks=hooks,
-            context_wrapper=context_wrapper,
-            config=run_config,
-            tool_output_committer=tool_output_committer,
-        )
-        apply_patch_results = await execute_apply_patch_calls(
-            public_agent=public_agent,
-            calls=plan.apply_patch_calls,
-            hooks=hooks,
-            context_wrapper=context_wrapper,
-            config=run_config,
-            tool_output_committer=tool_output_committer,
-        )
-        local_shell_results = await execute_local_shell_calls(
-            public_agent=public_agent,
-            calls=plan.local_shell_calls,
-            hooks=hooks,
-            context_wrapper=context_wrapper,
-            config=run_config,
-            tool_output_committer=tool_output_committer,
-        )
+        native_results = [await execute() for execute in native_categories()]
+        (
+            computer_results,
+            custom_tool_results,
+            shell_results,
+            apply_patch_results,
+            local_shell_results,
+        ) = native_results
 
     return (
         function_results,
