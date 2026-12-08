@@ -26,7 +26,7 @@ asyncio.run(main())
 
 Run `python followup.py`. The second answer should identify the fifth century using the first turn's history.
 
-A model call limit applies to one turn. To keep the alpha.5 limit, pass `max_turns=10` each time you call `session.run()` or `session.stream()`. To remove the limit, pass `max_turns=None`. See [model call limits by SDK version](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#limit-model-calls).
+The [model call limit](runtime.md#set-the-model-call-limit) applies to one turn. To use the same 10-call limit as alpha.5, pass `max_turns=10` each time you call `session.run()` or `session.stream()`. To remove the limit on alpha.5, pass `max_turns=None`.
 
 ## Reopen a session with SQLite
 

@@ -81,11 +81,14 @@ In alpha.5, custom `instructions` replace the default Codex prompt. Omit `instru
 
 ### Limit model calls
 
-In a build from this branch, Codex defaults to `max_turns=None`. A run can
-make more than 10 model calls. The published alpha.5 wheel and the Classic
-runner default to 10. Pass `max_turns=None` on alpha.5 to remove the limit.
+Codex defaults to 10 model calls per run only in alpha.5. Builds from this
+branch default to `max_turns=None`, so runs have no model call limit, as in
+alpha.4. To remove the limit on alpha.5, pass `max_turns=None` explicitly.
+The Classic runner still defaults to 10.
 
-To keep a 10-call limit, use `await agent.run(prompt, max_turns=10)`. You
+If your app accepts untrusted prompts, set a finite limit. A tool or handoff
+loop can keep incurring charges. For example, to limit a run to 10 model
+calls, use `await agent.run(prompt, max_turns=10)`. You
 can also pass `max_turns` to `agent.stream()`, `session.run()`, or
 `session.stream()`. Set it on each run you want to limit.
 
