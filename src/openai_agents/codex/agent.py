@@ -229,7 +229,7 @@ class Agent:
     """
 
     hooks: list[Hook] = field(default_factory=list)
-    """Codex command hooks to run on the selected executor."""
+    """Native command hooks or private `Hook.mcp_tool()` checks for local calls."""
 
     skills: Sequence[Skill | Path | str] | None = None
     """Use only the supplied skills, SKILL.md files or directories. An empty list turns
@@ -547,11 +547,12 @@ class Agent:
         activation, handoffs, model requests and responses, local tool calls
         and the final answer. Set command hooks on the agent.
 
-        `max_turns` limits the main agent to 10 model calls by default, including
-        handoffs. Each call counts once regardless of how many tools it requests.
-        Set `None` to remove the cap. Exceeding it raises `MaxTurnsExceeded`
-        before the next request. Separate runs and native children have their
-        own lifetimes. This cap does not bound their requests or undo tool effects.
+        By default, `max_turns=None` lets the main agent make as many model calls
+        as it needs. Pass `max_turns=10` to stop before the 11th call. Handoffs
+        share the limit. Each call counts once regardless of how many tools it
+        requests. If another call would exceed the limit, the SDK raises
+        `MaxTurnsExceeded`. Completed tool effects remain. The limit applies
+        only to this run and excludes native child agents.
 
         Use `previous_response_id` or `server_conversation_id` to continue
         stored Responses history. Either option enables storage on the server

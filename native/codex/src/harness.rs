@@ -49,6 +49,7 @@ use codex_protocol::models::{
     PermissionProfileSnapshot, ResponseItem,
 };
 use codex_protocol::openai_models::{InputModality, ModelsResponse, ReasoningEffort, ToolMode};
+use codex_protocol::permissions::{FileSystemAccessMode, FileSystemSandboxEntry};
 use codex_protocol::protocol::{
     CodexErrorInfo, EnvironmentConfig, EnvironmentConfigState, SkillScope, ThreadSource,
     TokenUsage, TurnAbortReason, TurnEnvironmentRequest,
@@ -66,6 +67,49 @@ use crate::children::Children;
 use crate::events::{RunFailure, TurnEvents};
 use crate::graph::AgentGraph;
 use crate::{Input, Output, state::ConversationState};
+
+// Only the SDK adapter is registered in Core. The policy servers stay behind it.
+#[derive(Deserialize)]
+struct McpHookServers {
+    python: PathBuf,
+    runtime_roots: Vec<PathBuf>,
+    policies: HashMap<String, String>,
+}
+
+impl McpHookServers {
+    fn protect_runtime(&self, workspace: &Path, profile: &mut PermissionProfile) -> Result<()> {
+        // Protect project-local packages before checking the launcher. A normal
+        // virtual environment can itself contain a symlink to the base Python.
+        let mut policy = profile.file_system_sandbox_policy();
+        for root in &self.runtime_roots {
+            if policy.can_write_local_path_with_cwd(root, workspace) {
+                policy.entries.push(FileSystemSandboxEntry::new(
+                    AbsolutePathBuf::from_absolute_path(root)?.into(),
+                    FileSystemAccessMode::Read,
+                ));
+            }
+        }
+        let writable = |path: &Path| policy.can_write_local_path_with_cwd(path, workspace);
+        for path in self.runtime_roots.iter().chain([&self.python]) {
+            ensure!(
+                !path
+                    .ancestors()
+                    .any(|part| part.is_symlink() && part.parent().is_some_and(writable)),
+                "MCP hook runtime uses a replaceable symlink. Move the Python environment outside the writable workspace"
+            );
+        }
+        // sys.executable can name a separate launcher outside both prefixes.
+        ensure!(
+            self.python.is_absolute()
+                && self.python.parent().is_some_and(|dir| !writable(dir))
+                && !writable(&self.python.canonicalize()?),
+            "MCP hook launcher is writable. Run the app from a trusted Python environment"
+        );
+        *profile =
+            PermissionProfile::from_runtime_permissions(&policy, profile.network_sandbox_policy());
+        Ok(())
+    }
+}
 
 #[derive(Deserialize)]
 struct OpenParams {
@@ -92,6 +136,7 @@ struct OpenParams {
     web_search: bool,
     hooks: HookEventsToml,
     hook_python: Option<String>,
+    mcp_hook_servers: Option<McpHookServers>,
     approval_policy: AskForApproval,
     guardian: bool,
     subagents: Option<bool>,
@@ -781,6 +826,28 @@ async fn open_inner(
         ("features.guardian_approval".into(), params.guardian.into()),
     ];
     overrides.extend(defaults);
+    if let Some(hooks) = params.mcp_hook_servers {
+        ensure!(local_workspace, "MCP hooks require a local environment");
+        hooks.protect_runtime(&workspace, &mut profile)?;
+        // Never reopen a workspace copy of the adapter when the server restarts.
+        const ADAPTER: &str = include_str!("../../../src/openai_agents/codex/_mcp_hook.py");
+        let mut servers = serde_json::Map::new();
+        for (name, policy) in hooks.policies {
+            servers.insert(
+                name,
+                json!({
+                    "command": hooks.python,
+                    "args": ["-I", "-B", "-c", ADAPTER],
+                    "env": {"AGENTS_MCP_HOOK": policy},
+                    "required": true,
+                }),
+            );
+        }
+        overrides.push((
+            "mcp_servers".into(),
+            serde_json::from_value(Value::Object(servers))?,
+        ));
+    }
     if params.skip_project_instructions {
         overrides.push(("project_doc_max_bytes".into(), 0.into()));
     }
