@@ -203,6 +203,19 @@ class Agent:
     tools: list[Tool] = field(default_factory=list)
     """Tools to make available alongside the harness's default tools."""
 
+    retired_tools: list[str] = field(default_factory=list)
+    """Names of functions deliberately removed from an earlier deployment.
+
+    To resume a stored session after removing a function, leave it out of
+    `tools` and list its old name here. For example, use
+    `Agent(model=model, tools=[lookup], retired_tools=["old_lookup"])`.
+    The SDK still requires handlers for every current function, and it
+    retains earlier tool results in conversation history. This setting
+    cannot retire tools with saved policies or approval requirements, or
+    change the bindings of an interrupted turn. Supply it on the current
+    agent. The SDK does not save this list.
+    """
+
     max_function_tool_concurrency: int | Literal["auto"] | None = "auto"
     """Limit simultaneous Python tool calls in each agent thread.
 

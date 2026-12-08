@@ -236,7 +236,7 @@ class Session:
             if self._environment is ...:
                 settings.require_no_executor()
                 self._environment = None
-            agent = settings.bind(self._agent)
+            agent = settings.bind(self._agent, interrupted="sdk_recovery" in self._state)
             if self._environment is not None and self._agent is None:
                 raise RunError(
                     "Supply an agent with agent.session() to resume with an executor",
