@@ -1849,6 +1849,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.Hook.on_failure" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_failure
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.hooks.Hook.from_file" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2738,6 +2749,17 @@
     <span class="md-ellipsis">
       
         timeout
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#openai_agents.codex.hooks.Hook.on_failure" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_failure
       
     </span>
   </a>
@@ -4137,6 +4159,43 @@ end callback. Effects of a completed handler remain if an observer raises.</p>
 
 
 
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="openai_agents.codex.hooks.Hook.on_failure" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">on_failure</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-class-attribute"><code>class-attribute</code></small>
+      <small class="doc doc-label doc-label-instance-attribute"><code>instance-attribute</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">on_failure</span><span class="p">:</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">&#39;continue&#39;</span><span class="p">,</span> <span class="s1">&#39;block&#39;</span><span class="p">]</span> <span class="o">=</span> <span class="s1">&#39;continue&#39;</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>How to handle a command failure, including a timeout.</p>
+<p>Set <code>on_failure="block"</code> on a synchronous <code>PreToolUse</code> hook to deny the
+matching call if the check fails. By default the tool can still run.
+An explicit denial blocks the call under either policy.</p>
+<p>To resume, supply each blocking hook again with the same command, matcher
+and timeout. You can reorder hooks and add new ones. A handoff activates
+the receiving agent's hooks. The SDK checks declarations, not the contents
+of scripts they run.</p>
+
+    </div>
+
+</div>
+
+
+
+
+
+
 <div class="doc doc-object doc-function">
 
 
@@ -4171,8 +4230,9 @@ executor opens. Review the file and supply the current hooks again.
 Saved state cannot grant trust.</p>
 <p>The file uses Codex's <code>{"hooks": {"PreToolUse": [{"matcher": "Bash",
 "hooks": [{"type": "command", "command": "exit 2"}]}]}}</code> format.
-Only event, matcher, command and timeout are supported. Other fields
-raise <code>ValueError</code> after digest verification. Reads are limited to 1 MiB.</p>
+Use <code>"onFailure": "block"</code> on a <code>PreToolUse</code> command to deny a call
+on failure. Unsupported fields raise <code>ValueError</code> after digest verification.
+Reads are limited to 1 MiB.</p>
 <p>Commands run on the selected executor, as with ordinary <code>Hook</code> values.
 Paths in a command refer to that executor's filesystem. This method
 verifies declarations, not scripts or other command dependencies. It
