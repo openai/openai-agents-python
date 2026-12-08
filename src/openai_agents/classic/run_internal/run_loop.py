@@ -1073,6 +1073,16 @@ async def start_streaming(
     # Batch runs drive this loop inline and publish results only after successful completion.
     streaming = not isinstance(streamed_result, _NonstreamRunResult)
 
+    # A resumed batch keeps earlier verdicts for reporting, but only the current
+    # attempt can block a handoff or discard a completed tool's output.
+    attempt_start = 0 if streaming else len(streamed_result.input_guardrail_results)
+
+    def first_input_tripwire(start: int = attempt_start) -> InputGuardrailResult | None:
+        for verdict in streamed_result.input_guardrail_results[start:]:
+            if verdict.output.tripwire_triggered:
+                return verdict
+        return None
+
     async def check_input(
         agent: Agent[TContext],
         guardrails: list[_InputGuardrail[TContext]],
@@ -1375,22 +1385,20 @@ async def start_streaming(
                 else copy_input_items(items),
                 span,
             )
-            for result in streamed_result.input_guardrail_results[start:]:
-                if result.output.tripwire_triggered:
-                    streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
-                    if not streamed_result._stream_input_persisted:
-                        await persist_session_items_for_guardrail_trip(
-                            session,
-                            server_conversation_tracker,
-                            streamed_result._original_input_for_persistence,
-                            starting_input,
-                            run_state,
-                            store=current_agent.model_settings.resolve(
-                                run_config.model_settings
-                            ).store,
-                            wrapper=context_wrapper,
-                        )
-                    raise InputGuardrailTripwireTriggered(result)
+            result = first_input_tripwire(start)
+            if result is not None:
+                streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
+                if not streamed_result._stream_input_persisted:
+                    await persist_session_items_for_guardrail_trip(
+                        session,
+                        server_conversation_tracker,
+                        streamed_result._original_input_for_persistence,
+                        starting_input,
+                        run_state,
+                        store=current_agent.model_settings.resolve(run_config.model_settings).store,
+                        wrapper=context_wrapper,
+                    )
+                raise InputGuardrailTripwireTriggered(result)
 
         def snapshot_tools() -> None:
             root = run_state._starting_agent
@@ -1813,16 +1821,7 @@ async def start_streaming(
                     run_state._input_guardrail_results = list(
                         streamed_result.input_guardrail_results
                     )
-                tripping_result = next(
-                    (
-                        result
-                        for result in streamed_result.input_guardrail_results[
-                            previous_result_count:
-                        ]
-                        if result.output.tripwire_triggered
-                    ),
-                    None,
-                )
+                tripping_result = first_input_tripwire(previous_result_count)
                 if tripping_result is not None:
                     raise InputGuardrailTripwireTriggered(tripping_result)
 
@@ -1895,14 +1894,14 @@ async def start_streaming(
                 if not streaming:
                     # A turn-limit response belongs to the handler. It must not include
                     # a previous interrupted response when deciding what may be saved.
-                    async def save_handler_output(items: list[RunItem]) -> None:
+                    async def save_handler_output(
+                        items: list[RunItem], agent: Agent[Any] = current_agent
+                    ) -> None:
                         if items:
                             await writes.save_max_turns_output(
                                 items,
                                 None,
-                                current_agent.model_settings.resolve(
-                                    run_config.model_settings
-                                ).store,
+                                agent.model_settings.resolve(run_config.model_settings).store,
                             )
                             streamed_result._model_input_items.extend(items)
                             streamed_result.new_items.extend(items)
@@ -1951,6 +1950,7 @@ async def start_streaming(
                     publish_events: bool,
                     include_in_history: bool = include_in_history,
                     synthesized_item: RunItem = synthesized_item,
+                    is_resumed_state: bool = is_resumed_state,
                 ) -> None:
                     if not include_in_history:
                         return
@@ -2077,7 +2077,7 @@ async def start_streaming(
                     if not partial_tool_results:
                         raise
                     input_task = streamed_result._input_guardrails_task
-                    if partial_tool_results and input_task is not None and not input_task.done():
+                    if input_task is not None and not input_task.done():
                         # The finalizer already waits for this verdict. Settle it before
                         # publishing, without letting a late verdict replace the tool error.
                         streamed_result._tool_error_selected = True
@@ -2092,14 +2092,7 @@ async def start_streaming(
                         and not input_task.cancelled()
                         and input_task.exception() is None
                     )
-                    if (
-                        partial_tool_results
-                        and input_accepted
-                        and not any(
-                            result.output.tripwire_triggered
-                            for result in streamed_result.input_guardrail_results
-                        )
-                    ):
+                    if input_accepted and first_input_tripwire() is None:
                         partial_result = partial_tool_results[0]
                         streamed_result._model_input_items.extend(partial_result.new_step_items)
                         streamed_result.new_items.extend(partial_result.new_step_items)
@@ -2226,9 +2219,9 @@ async def start_streaming(
                     try:
                         if streamed_result._input_guardrails_task is not None:
                             await streamed_result._input_guardrails_task
-                        for guardrail_result in streamed_result.input_guardrail_results:
-                            if guardrail_result.output.tripwire_triggered:
-                                raise InputGuardrailTripwireTriggered(guardrail_result)
+                        rejection = first_input_tripwire()
+                        if rejection is not None:
+                            raise InputGuardrailTripwireTriggered(rejection)
                     except BaseException:
                         run_state._terminal_unrecoverable = True
                         raise
@@ -2421,14 +2414,7 @@ async def start_streaming(
                     streamed_result, ignore_cancelled=True
                 )
                 if triggered:
-                    first_trigger = next(
-                        (
-                            result
-                            for result in streamed_result.input_guardrail_results
-                            if result.output.tripwire_triggered
-                        ),
-                        None,
-                    )
+                    first_trigger = first_input_tripwire()
                     if first_trigger is not None:
                         raise InputGuardrailTripwireTriggered(first_trigger)
             except Exception as e:

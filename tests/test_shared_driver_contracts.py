@@ -205,13 +205,16 @@ async def test_cancelled_turn_limit_guardrail_keeps_handler_output_out_of_the_se
     from agents import output_guardrail
     from tests.utils.simple_session import SimpleListSession
 
+    checked = []
+
     @output_guardrail
     async def cancel(ctx, agent, output):
-        raise asyncio.CancelledError("check cancelled")
+        checked.append(output)
+        raise asyncio.CancelledError
 
     session = SimpleListSession()
     agent = Agent(name="outer", model=ScriptedModel(), output_guardrails=[cancel])
-    with pytest.raises(asyncio.CancelledError, match="check cancelled"):
+    with pytest.raises(asyncio.CancelledError):
         await Runner.run(
             agent,
             "start",
@@ -219,6 +222,7 @@ async def test_cancelled_turn_limit_guardrail_keeps_handler_output_out_of_the_se
             session=session,
             error_handlers={"max_turns": lambda _: "limited"},
         )
+    assert checked == ["limited"]
     assert await session.get_items() == [{"role": "user", "content": "start"}]
 
 
@@ -245,3 +249,62 @@ async def test_completed_approval_does_not_serialize_the_interrupted_response_ag
     checkpoint = result.to_state().to_json()
     assert checkpoint["last_processed_response"] is None
     assert checkpoint["current_turn_persisted_item_count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_step", ["handoff", "partial_failure"])
+async def test_cleared_input_rejection_does_not_block_a_later_batch_attempt(next_step):
+    from agents import GuardrailFunctionOutput, InputGuardrail, RunHooks
+    from agents.exceptions import InputGuardrailTripwireTriggered, UserError
+    from tests.test_run_state_pending_input import _make_after_turn_state
+    from tests.utils.simple_session import SimpleListSession
+
+    session = SimpleListSession()
+    model, agent, state, _ = await _make_after_turn_state(session=session)
+
+    def reject(ctx, agent, input):
+        return GuardrailFunctionOutput(output_info="denied", tripwire_triggered=True)
+
+    agent.input_guardrails = [InputGuardrail(guardrail_function=reject)]
+    state.add_input("discard this request")
+    with pytest.raises(InputGuardrailTripwireTriggered):
+        await Runner.run(agent, state, session=session)
+    state.clear_pending_input()
+    agent.input_guardrails = []
+
+    if next_step == "handoff":
+        agent.handoffs = [Agent(name="delegate", model=ScriptedModel([[get_text_message("done")]]))]
+        model.enqueue([get_function_tool_call("transfer_to_delegate", "{}", call_id="transfer")])
+        result = await Runner.run(agent, state, session=session)
+        assert result.final_output == "done"
+        assert [r.output.output_info for r in result.input_guardrail_results] == ["denied"]
+        return
+
+    completed = asyncio.Event()
+
+    class Hooks(RunHooks):
+        async def on_tool_end(self, context, agent, tool, result):
+            if tool.name == "commit":
+                completed.set()
+
+    @function_tool
+    async def commit() -> str:
+        return "completed"
+
+    @function_tool(failure_error_function=None)
+    async def fail() -> str:
+        await completed.wait()
+        raise ValueError("sibling failed")
+
+    agent.tools = [commit, fail]
+    model.enqueue(
+        [
+            get_function_tool_call("commit", "{}", call_id="first"),
+            get_function_tool_call("fail", "{}", call_id="second"),
+        ]
+    )
+    with pytest.raises(UserError, match="sibling failed"):
+        await Runner.run(agent, state, session=session, hooks=Hooks())
+    saved = [item for item in await session.get_items() if item.get("call_id") == "first"]
+    assert [item["type"] for item in saved] == ["function_call", "function_call_output"]
+    assert saved[-1]["output"] == "completed"
