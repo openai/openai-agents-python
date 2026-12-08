@@ -22,7 +22,11 @@ from openai_agents.classic.mcp._compat import (
     result_structured_content,
     tool_input_schema,
 )
-from openai_agents.codex.extensions._mcp_stdio import _SandboxMCPServerStdio, sandbox_streams
+from openai_agents.codex.extensions._mcp_stdio import (
+    SandboxMCPStartupError as SandboxMCPStartupError,
+    _SandboxMCPServerStdio,
+    sandbox_streams,
+)
 from openai_agents.codex.items import ToolCallOutputItem
 from openai_agents.codex.sandbox import Sandbox
 from openai_agents.codex.tool import (
@@ -265,6 +269,7 @@ def sandbox_stdio_server(
     env: Mapping[str, str] | None = None,
     max_list_pages: int,
     client_session_timeout_seconds: float | None = 5,
+    startup_stderr: bool = False,
 ) -> MCPServerStdio:
     """Run a trusted stdio MCP command on a specific sandbox's executor.
 
@@ -279,9 +284,17 @@ def sandbox_stdio_server(
 
     Each incoming UTF-8 JSON line can contain up to 8 MiB. Invalid or oversized
     messages close the transport. Discover tools again after reconnecting.
+
+    Set ``startup_stderr=True`` only in trusted application code to retain the
+    final 8 KiB of executor stderr during initialization. On initialization failure,
+    ``SandboxMCPStartupError.stderr_tail`` provides those raw bytes separately from
+    the sanitized error message. They can contain secrets. Successful initialization
+    and cancellation discard the tail, and later stderr is never retained.
     """
     if not isinstance(sandbox, Sandbox):
         raise TypeError("Expected a Sandbox")
+    if not isinstance(startup_stderr, bool):
+        raise TypeError("startup_stderr must be a bool")
     if isinstance(args, str):
         raise TypeError("Pass command arguments as a sequence of strings")
     argv = [command, *args]
@@ -291,7 +304,11 @@ def sandbox_stdio_server(
         max_list_pages=max_list_pages,
         client_session_timeout_seconds=client_session_timeout_seconds,
         streams_factory=lambda: sandbox_streams(
-            sandbox, argv, overrides, startup_failure=server._startup_failed
+            sandbox,
+            argv,
+            overrides,
+            startup_failure=server._startup_failed,
+            startup_stderr=server._capture_startup_stderr if startup_stderr else None,
         ),
     )
     return server

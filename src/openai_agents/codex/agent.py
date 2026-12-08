@@ -40,7 +40,7 @@ from openai_agents.codex.tool import FunctionTool, Tool, function_tool
 @dataclass(frozen=True)
 class _AgentToolHandler:
     default: Callable[[dict[str, Any]], str | Awaitable[str]]
-    bind: Callable[[ResponsesProvider | CallbackProvider | None], FunctionTool]
+    bind: Callable[[ResponsesProvider | CallbackProvider | None, str | None], FunctionTool]
 
     def __call__(self, arguments: dict[str, Any]) -> str | Awaitable[str]:
         return self.default(arguments)
@@ -169,7 +169,8 @@ class Agent:
     """Read personal guidance when opening a session, even without a workspace.
 
     Codex uses the first nonempty `AGENTS.override.md` or `AGENTS.md` in
-    `CODEX_HOME` (default `~/.codex`). It puts this before workspace guidance.
+    the session's `codex_home`, or `CODEX_HOME` (default `~/.codex`) when
+    omitted. It puts this before workspace guidance.
     """
 
     load_project_instructions: bool = True
@@ -178,7 +179,8 @@ class Agent:
     load_config: bool = False
     """Read optional `config.toml` defaults when opening a session.
 
-    Codex reads the personal file under `CODEX_HOME` (default `~/.codex`).
+    Codex reads the personal file in the session's `codex_home`, or
+    `CODEX_HOME` (default `~/.codex`) when omitted.
     For a local workspace, it reads project `.codex/config.toml` only if
     the project is trusted. For example, the personal file can contain
     `[projects."/work/app"]` followed by `trust_level = "trusted"`.
@@ -351,8 +353,8 @@ class Agent:
 
         Each invocation uses a fresh conversation and closes its session before returning.
 
-        The child uses its override or the calling agent's provider.
-        It uses this agent's configuration and the environment supplied here.
+        The child uses its provider override or the calling agent's provider.
+        It inherits the calling session's personal home and uses the environment supplied here.
 
         Manager history, executors, and approvals are not inherited or granted by model arguments.
 
@@ -368,7 +370,9 @@ class Agent:
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
         """
 
-        def bind(provider: ResponsesProvider | CallbackProvider | None) -> FunctionTool:
+        def bind(
+            provider: ResponsesProvider | CallbackProvider | None, codex_home: str | None = None
+        ) -> FunctionTool:
             @function_tool(
                 name_override=tool_name,
                 description_override=tool_description,
@@ -382,6 +386,7 @@ class Agent:
                     workspace=workspace,
                     sandbox=sandbox,
                     provider=provider,
+                    codex_home=codex_home,
                 )
                 if custom_output_extractor is not None:
                     output = custom_output_extractor(result)
@@ -420,11 +425,17 @@ class Agent:
         hooks: RunHooks | None = None,
         context: Any = None,
         provider: ResponsesProvider | CallbackProvider | None = None,
+        codex_home: str | PathLike[str] | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
     ) -> Session:
         """Open a conversation for multiple turns with `async with`.
+
+        Set `codex_home` to an existing, trusted directory for personal settings
+        and local skill discovery. Personal instructions and configuration still
+        require their load options. Runtime files stay in a private directory.
+        Supply the home again on resume. History can include guidance and skill paths.
 
         Pass a `RunHooks` subclass instance and optional `context` to observe
         each turn in Python. Its model hooks share the input filter's request
@@ -461,6 +472,7 @@ class Agent:
             hooks=hooks,
             context=context,
             provider=provider,
+            codex_home=codex_home,
             model_input_filter=model_input_filter,
             input_guardrail=input_guardrail,
             output_guardrail=output_guardrail,
@@ -473,8 +485,14 @@ class Agent:
         storage: SessionStorage,
         turn_id: str,
         call_id: str,
+        provider: ResponsesProvider | CallbackProvider | None = None,
+        codex_home: str | PathLike[str] | None = None,
     ) -> bool:
-        """Ask the current app to decide one saved approval, without a model request.
+        """Ask the current app to decide one saved approval.
+
+        The parent makes no model request. An approved agent tool runs its child.
+        Supply the current `provider` and `codex_home` again for that tool if
+        the session used them.
 
         The tool must still declare needs_approval=True and the same non-secret
         approval_revision, schema and policies. The app must bump its revision
@@ -491,7 +509,7 @@ class Agent:
         """
         from openai_agents.codex._pending_approval import resume
 
-        return await resume(self, session_id, storage, turn_id, call_id)
+        return await resume(self, session_id, storage, turn_id, call_id, provider, codex_home)
 
     async def run(
         self,
@@ -510,6 +528,7 @@ class Agent:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ResponsesProvider | CallbackProvider | None = None,
+        codex_home: str | PathLike[str] | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -583,6 +602,7 @@ class Agent:
                 previous_response_id,
                 server_conversation_id,
                 provider,
+                codex_home,
             )
             if (environment is not ... and environment is not None) or any(
                 value is not None for value in options
@@ -606,6 +626,7 @@ class Agent:
                 hooks=hooks,
                 context=context,
                 provider=provider,
+                codex_home=codex_home,
                 model_input_filter=model_input_filter,
                 input_guardrail=input_guardrail,
                 output_guardrail=output_guardrail,
@@ -635,6 +656,7 @@ class Agent:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ResponsesProvider | CallbackProvider | None = None,
+        codex_home: str | PathLike[str] | None = None,
         model_input_filter: model_input.ModelInputFilter | None = None,
         input_guardrail: UserInputGuardrail | None = None,
         output_guardrail: FinalOutputGuardrail | None = None,
@@ -711,6 +733,7 @@ class Agent:
                     hooks=hooks,
                     context=context,
                     provider=provider,
+                    codex_home=codex_home,
                     model_input_filter=model_input_filter,
                     input_guardrail=input_guardrail,
                     output_guardrail=output_guardrail,
@@ -762,6 +785,7 @@ class Runner:
         store: ConversationStore | None = None,
         conversation_id: str | None = None,
         provider: ResponsesProvider | CallbackProvider | None = None,
+        codex_home: str | PathLike[str] | None = None,
     ) -> RunResult:
         """Deprecated. Use `await agent.run(prompt)` and see `Agent.run` for keyword migrations."""
         if not isinstance(agent, Agent):
@@ -777,6 +801,7 @@ class Runner:
             storage=storage,
             session_id=session_id,
             provider=provider,
+            codex_home=codex_home,
             store=store,
             conversation_id=conversation_id,
         )

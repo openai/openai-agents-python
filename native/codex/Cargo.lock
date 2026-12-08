@@ -8073,6 +8073,8 @@ name = "openai-agents-codex-native"
 version = "1.0.0-alpha.5"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64 0.22.1",
  "codex-agent-graph-store",
  "codex-analytics",
  "codex-app-server-protocol",
@@ -8095,17 +8097,23 @@ dependencies = [
  "codex-thread-store",
  "codex-utils-path-uri",
  "codex-utils-rustls-provider",
+ "codex-websocket-client",
  "dirs",
  "futures",
+ "hyper",
+ "hyper-util",
  "junction",
  "pyo3",
  "pyo3-async-runtimes",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "toml_edit 0.23.10+spec-1.0.0",
+ "uuid",
 ]
 
 [[package]]

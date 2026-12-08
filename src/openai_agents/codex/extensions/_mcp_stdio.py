@@ -36,22 +36,49 @@ def _initialization_failure(error: BaseException) -> str:
     return "MCP initialization failed"
 
 
+class SandboxMCPStartupError(RuntimeError):
+    """A sanitized startup failure with an explicitly requested stderr tail.
+
+    ``stderr_tail`` contains at most the final 8 KiB of raw executor stderr. It can
+    contain secrets. It is empty unless the server enables ``startup_stderr``.
+    The exception message excludes stderr, including when capture is enabled.
+    """
+
+    def __init__(self, reason: str, *, stderr_tail: bytes = b"") -> None:
+        super().__init__(f"Cannot start MCP server on sandbox: {reason}")
+        self.stderr_tail = stderr_tail
+
+
 class _SandboxMCPServerStdio(MCPServerStdio):
     _startup_reason: str | None = None
+    _startup_stderr_capture: Callable[[], bytes] | None = None
+
+    def _capture_startup_stderr(self, finish: Callable[[], bytes]) -> None:
+        self._startup_stderr_capture = finish
 
     def _startup_failed(self, reason: str) -> None:
         self._startup_reason = reason
 
     async def connect(self) -> None:
         self._startup_reason = None
+        reason = None
+        stderr_tail = b""
         try:
             await super().connect()  # type: ignore[no-untyped-call]
         except Exception as error:
             # Replace initialization failures after cleanup without retaining peer data.
             reason = self._startup_reason or _initialization_failure(error)
-        else:
-            return
-        raise RuntimeError(f"Cannot start MCP server on sandbox: {reason}")
+        finally:
+            # Clear capture on success, failure and cancellation; keep bytes only for failures.
+            capture = self._startup_stderr_capture
+            self._startup_stderr_capture = None
+            if capture is not None:
+                if reason is None:
+                    capture()
+                else:
+                    stderr_tail = capture()
+        if reason is not None:
+            raise SandboxMCPStartupError(reason, stderr_tail=stderr_tail)
 
 
 @asynccontextmanager
@@ -61,6 +88,7 @@ async def sandbox_streams(
     env: dict[str, str],
     *,
     startup_failure: Callable[[str], None],
+    startup_stderr: Callable[[Callable[[], bytes]], None] | None = None,
 ) -> AsyncIterator[
     tuple[
         MemoryObjectReceiveStream[SessionMessage | Exception],
@@ -70,11 +98,16 @@ async def sandbox_streams(
     incoming, read = anyio.create_memory_object_stream[SessionMessage | Exception](0)
     write, outgoing = anyio.create_memory_object_stream[SessionMessage](0)
     try:
-        process = await _native().open_mcp_stdio(json.dumps(sandbox._params()), argv, env)
+        process = await _native().open_mcp_stdio(
+            json.dumps(sandbox._params()), argv, env, startup_stderr is not None
+        )
     except RuntimeError as error:
         # The native adapter only emits SDK-generated launch and connection reasons.
         startup_failure(str(error).removeprefix("Cannot start MCP server on sandbox: "))
         raise
+
+    if startup_stderr is not None:
+        startup_stderr(process.finish_startup_stderr)
 
     async def receive() -> None:
         line = bytearray()

@@ -12,6 +12,12 @@ class EngineError(RuntimeError):
 class RunError(EngineError):
     """A failed run with the items and usage observed before the failure.
 
+    If the model provider rejects the session's fixed credential with HTTP 401,
+    the SDK reports ``unauthorized`` and stops without resending the same key.
+    Check the key and gateway access. A 401 alone cannot distinguish a bad key
+    from revoked access. Earlier versions could report a connection error or
+    exhaust the model call limit instead.
+
     On initial input, ``input_rejected`` or ``input_guardrail_failed`` means
     no turn started. The open session keeps its last snapshot in ``state``.
     On ``Session.steer()``, these errors reject only the correction. The
