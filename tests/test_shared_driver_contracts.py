@@ -308,3 +308,87 @@ async def test_cleared_input_rejection_does_not_block_a_later_batch_attempt(next
     saved = [item for item in await session.get_items() if item.get("call_id") == "first"]
     assert [item["type"] for item in saved] == ["function_call", "function_call_output"]
     assert saved[-1]["output"] == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("falsey", ["agent", "state"])
+async def test_resume_uses_the_saved_agent_even_when_objects_test_false(streamed, falsey):
+    from agents import RunContextWrapper, RunState
+
+    class FalseAgent(Agent):
+        def __bool__(self) -> bool:
+            return False
+
+    class FalseState(RunState):
+        def __bool__(self) -> bool:
+            return False
+
+    agent_type = FalseAgent if falsey == "agent" else Agent
+    state_type = FalseState if falsey == "state" else RunState
+    root = Agent(name="original", model=ScriptedModel())
+    current = agent_type(name="current", model=ScriptedModel([[get_text_message("resumed")]]))
+    state = state_type(
+        context=RunContextWrapper(context={}), original_input="start", starting_agent=current
+    )
+
+    if streamed:
+        result = Runner.run_streamed(root, state)
+        agents = [
+            event.new_agent
+            async for event in result.stream_events()
+            if event.type == "agent_updated_stream_event"
+        ]
+        assert agents == [current]
+    else:
+        result = await Runner.run(root, state)
+
+    assert result.final_output == "resumed"
+    assert result.last_agent is current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_session_load_failure_leaves_the_callers_computer_open(streamed):
+    from agents import (
+        ComputerProvider,
+        ComputerTool,
+        RunContextWrapper,
+        dispose_resolved_computers,
+        resolve_computer,
+    )
+    from tests.test_computer_tool_lifecycle import FakeComputer
+    from tests.utils.simple_session import SimpleListSession
+
+    class BrokenSession(SimpleListSession):
+        async def get_items(self, *args, **kwargs):
+            await asyncio.sleep(0)
+            raise RuntimeError("session load failed")
+
+    disposed = []
+
+    async def create(**kwargs):
+        return FakeComputer()
+
+    async def dispose(*, computer, **kwargs):
+        disposed.append(computer)
+
+    tool = ComputerTool(computer=ComputerProvider(create=create, dispose=dispose))
+    context = RunContextWrapper(context={})
+    original = await resolve_computer(tool=tool, run_context=context)
+    agent = Agent(name="caller", model=ScriptedModel(), tools=[tool])
+    try:
+        with pytest.raises(RuntimeError, match="session load failed"):
+            if streamed:
+                result = Runner.run_streamed(
+                    agent, "start", context=context, session=BrokenSession()
+                )
+                async for _ in result.stream_events():
+                    pass
+            else:
+                await Runner.run(agent, "start", context=context, session=BrokenSession())
+        assert disposed == []
+        assert await resolve_computer(tool=tool, run_context=context) is original
+    finally:
+        await dispose_resolved_computers(run_context=context)
+    assert disposed == [original]
