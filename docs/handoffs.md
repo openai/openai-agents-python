@@ -153,6 +153,10 @@ handoff_obj = handoff(
 
 `remove_all_tools` removes structured tool items. It does not redact tool arguments or results already copied into ordinary messages or nested-history summaries. Use a custom input filter to remove or redact those message contents when needed.
 
+If the model calls a function and hands off in the same response, `remove_all_tools` can drop the completed call and its result. If the run then pauses for approval, `RunState.from_json()` can fail to restore it.
+
+If your app manages the history and can store both items, leave the handoff unfiltered and keep nested history off. Use [`call_model_input_filter`](running_agents.md#call-model-input-filter) on every request to the receiving agent, including later runs. Omit the call and result with the matching `call_id` and any reasoning items tied to that call. The saved run, session history, and stream events can still contain these items.
+
 With `Runner.run_streamed`, the runner can emit `tool_called` and `handoff_requested` before `remove_all_tools` runs. The filter removes the output items from `new_items`, so you can see those calls without the corresponding `tool_output` and `handoff_occured` events. To track the active agent, read `new_agent` on `agent_updated_stream_event`.
 
 ## Recommended prompts
