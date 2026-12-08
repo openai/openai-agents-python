@@ -43,6 +43,12 @@ def test_json_dumps_preserves_formatted_lines() -> None:
     assert rendered.splitlines() == ["{", '  "text": "東京\\u2028\\u2029\\u0085\\u007f"', "}"]
 
 
+def test_json_dumps_preserves_interleaved_escapes_in_keys_and_values() -> None:
+    text = "東\u2028\ud800👋\x7f\u2028\udfff\\u2028" * 64
+    escaped = r"東\u2028\ud800👋\u007f\u2028\udfff\\u2028" * 64
+    assert json_dumps({text: text}, indent=2) == f'{{\n  "{escaped}": "{escaped}"\n}}'
+
+
 def test_to_dump_compatible():
     # Given a list of message dictionaries, ensure the returned list is a deep copy.
     input_iter = [
