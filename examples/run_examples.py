@@ -102,9 +102,10 @@ DEFAULT_AUTO_SKIP = {
     "examples/sandbox/extensions/daytona/usaspending_text2sql/setup_db.py",
     "examples/sandbox/extensions/e2b_runner.py",
     "examples/sandbox/extensions/modal_runner.py",
-    # This local workflow gives model-selected shell commands access to the host.
+    # These examples give model-selected shell commands access to the host.
     "examples/sandbox/extensions/temporal/local_hello_workflow.py",
     "examples/sandbox/extensions/temporal/temporal_sandbox_agent.py",
+    "examples/sandbox/sandbox_agent_with_tools.py",
     # Vercel also requires its own provider credentials.
     "examples/sandbox/extensions/vercel_runner.py",
     "examples/sandbox/memory_s3.py",

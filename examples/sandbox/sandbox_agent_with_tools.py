@@ -23,6 +23,7 @@ from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from examples.auto_mode import is_auto_mode
 from examples.sandbox.misc.example_support import text_manifest, tool_call_name
 from examples.sandbox.misc.workspace_shell import WorkspaceShellCapability
 
@@ -44,6 +45,12 @@ def get_discount_approval_path(discount_percent: int) -> str:
 
 
 async def main(model: str, question: str) -> None:
+    if is_auto_mode():
+        raise SystemExit(
+            "This example cannot run in auto mode: model-selected shell commands run on the host. "
+            "Run it explicitly only for trusted local execution or within external isolation."
+        )
+
     # This manifest becomes the workspace that the sandbox agent can inspect.
     manifest = text_manifest(
         {
