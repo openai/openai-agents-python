@@ -281,77 +281,39 @@ class OpenAIServerConversationTracker:
                 "tool_search_output_item",
             }
 
-            if isinstance(raw_item, dict):
-                item_id = _normalize_server_item_id(raw_item.get("id"))
-                call_id = _extract_call_id(raw_item)
-                has_output_payload = _has_output_payload(raw_item)
-                has_call_id = isinstance(call_id, str)
-                if (
-                    isinstance(call_id, str)
-                    and has_output_payload
-                    and call_id in unsent_tool_call_ids
-                ):
-                    continue
-                should_mark = (
-                    item_id is not None
-                    or (has_call_id and (has_output_payload or is_tool_call_item))
-                    or is_input_item
-                    or is_tool_search_item
-                )
-                if not should_mark:
-                    continue
+            item_id = _normalize_server_item_id(
+                raw_item.get("id") if isinstance(raw_item, dict) else getattr(raw_item, "id", None)
+            )
+            call_id = _extract_call_id(raw_item)
+            has_output_payload = _has_output_payload(raw_item)
+            has_call_id = isinstance(call_id, str)
+            if isinstance(call_id, str) and has_output_payload and call_id in unsent_tool_call_ids:
+                continue
+            should_mark = (
+                item_id is not None
+                or (has_call_id and (has_output_payload or is_tool_call_item))
+                or is_input_item
+                or is_tool_search_item
+            )
+            if not should_mark:
+                continue
 
-                _track_object_once(self.sent_items, raw_item)
-                fp = _fingerprint_for_tracker(raw_item)
-                if is_input_item:
-                    self.accepted_input_item_ids.add(run_item.input_id)
-                elif fp:
-                    self.sent_item_fingerprints.add(fp)
-                    if is_tool_search_item:
-                        self.server_output_fingerprints.add(fp)
-                anonymous_tool_search_fp = _anonymous_tool_search_fingerprint(raw_item)
-                if anonymous_tool_search_fp:
-                    self.restored_anonymous_tool_search_fingerprints.add(anonymous_tool_search_fp)
+            _track_object_once(self.sent_items, raw_item)
+            fp = _fingerprint_for_tracker(raw_item)
+            if is_input_item:
+                self.accepted_input_item_ids.add(run_item.input_id)
+            elif fp:
+                self.sent_item_fingerprints.add(fp)
+                if is_tool_search_item:
+                    self.server_output_fingerprints.add(fp)
+            anonymous_tool_search_fp = _anonymous_tool_search_fingerprint(raw_item)
+            if anonymous_tool_search_fp:
+                self.restored_anonymous_tool_search_fingerprints.add(anonymous_tool_search_fp)
 
-                if item_id is not None:
-                    self.server_item_ids.add(item_id)
-                if isinstance(call_id, str) and has_output_payload:
-                    self.server_tool_call_ids.add(call_id)
-            else:
-                item_id = _normalize_server_item_id(getattr(raw_item, "id", None))
-                call_id = _extract_call_id(raw_item)
-                has_output_payload = _has_output_payload(raw_item)
-                has_call_id = isinstance(call_id, str)
-                if (
-                    isinstance(call_id, str)
-                    and has_output_payload
-                    and call_id in unsent_tool_call_ids
-                ):
-                    continue
-                should_mark = (
-                    item_id is not None
-                    or (has_call_id and (has_output_payload or is_tool_call_item))
-                    or is_input_item
-                    or is_tool_search_item
-                )
-                if not should_mark:
-                    continue
-
-                _track_object_once(self.sent_items, raw_item)
-                fp = _fingerprint_for_tracker(raw_item)
-                if is_input_item:
-                    self.accepted_input_item_ids.add(run_item.input_id)
-                elif fp:
-                    self.sent_item_fingerprints.add(fp)
-                    if is_tool_search_item:
-                        self.server_output_fingerprints.add(fp)
-                anonymous_tool_search_fp = _anonymous_tool_search_fingerprint(raw_item)
-                if anonymous_tool_search_fp:
-                    self.restored_anonymous_tool_search_fingerprints.add(anonymous_tool_search_fp)
-                if item_id is not None:
-                    self.server_item_ids.add(item_id)
-                if isinstance(call_id, str) and has_output_payload:
-                    self.server_tool_call_ids.add(call_id)
+            if item_id is not None:
+                self.server_item_ids.add(item_id)
+            if isinstance(call_id, str) and has_output_payload:
+                self.server_tool_call_ids.add(call_id)
         self.primed_from_state = True
 
     def track_server_items(self, model_response: ModelResponse | None) -> None:

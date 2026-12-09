@@ -10,7 +10,7 @@ import math
 from collections import deque as deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, partial as _partial
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, cast, get_args
 from uuid import uuid4
 
@@ -36,7 +36,14 @@ from openai.types.responses.response_output_item import (
     Program,
     ProgramOutput,
 )
-from pydantic import BaseModel, StringConstraints, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict as _ConfigDict,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    with_config as _with_config,
+)
 from typing_extensions import NotRequired, TypedDict, TypeVar
 
 from ._run_state_agent_identity import (
@@ -176,6 +183,7 @@ RunStateValidationErrorFactory = Callable[
 ]
 
 
+@_with_config(_ConfigDict(strict=True, extra="forbid"))
 class _HeldCurrentResponse(TypedDict):
     """The current logical turn's suffix within an ordered withheld batch."""
 
@@ -183,6 +191,7 @@ class _HeldCurrentResponse(TypedDict):
     start: int
 
 
+@_with_config(_ConfigDict(strict=True, extra="forbid"))
 class _SessionCompactionModelExchange(TypedDict):
     """Digests of one successful model exchange and its resolved replay policy."""
 
@@ -190,7 +199,8 @@ class _SessionCompactionModelExchange(TypedDict):
     reasoning_item_id_policy: Literal["preserve", "omit"] | None
 
 
-class _PendingSessionWrite(TypedDict):
+@_with_config(_ConfigDict(strict=True, extra="forbid"))
+class _PendingSessionWriteMetadata(TypedDict):
     """One canonical resumed-output append awaiting acknowledgement.
 
     ``held`` marks a batch the interruption park withheld because the agent's output
@@ -216,7 +226,6 @@ class _PendingSessionWrite(TypedDict):
     """
 
     session_id: str
-    items: list[TResponseInputItem]
     before: list[str] | None
     persisted_count: int
     held: NotRequired[bool]
@@ -233,6 +242,21 @@ class _PendingSessionWrite(TypedDict):
     has_local_tool_outputs: NotRequired[bool]
     reasoning_item_id_policy: NotRequired[ReasoningItemIdPolicy | None]
     current_response: NotRequired[_HeldCurrentResponse]
+
+
+class _PendingSessionWrite(_PendingSessionWriteMetadata):
+    items: list[TResponseInputItem]
+
+
+class _PendingSessionWriteEnvelope(_PendingSessionWriteMetadata):
+    # Durable history accepts any JSON object, including provider extensions.
+    # Validate only the envelope here, not the Responses input union.
+    items: list[dict[str, Any]]
+
+
+_PENDING_SESSION_WRITE_ADAPTER: TypeAdapter[_PendingSessionWriteEnvelope] = TypeAdapter(
+    _PendingSessionWriteEnvelope
+)
 
 
 def _default_run_state_validation_error(
@@ -851,6 +875,58 @@ def _copy_tool_approval_raw_item(raw_item: Any) -> Any:
     raise TypeError("Unsupported tool approval raw item")
 
 
+@dataclass(frozen=True)
+class _LiveToolInvocation:
+    """One live action's authority inputs, without a cached wire representation."""
+
+    raw_item: Any
+    tool_lookup_key: FunctionToolLookupKey | None = None
+    tool_name: str | None = None
+    invocation_role: str | None = None
+
+    def identity_and_scope(self) -> tuple[str, str, str, str] | None:
+        return tool_invocation_identity_and_scope(
+            self.raw_item,
+            tool_lookup_key=self.tool_lookup_key,
+            tool_name=self.tool_name,
+            invocation_role=self.invocation_role,
+        )
+
+
+def _live_processed_invocations(response: ProcessedResponse) -> Iterator[_LiveToolInvocation]:
+    """Project typed actions at the point of use, preserving group order and identities."""
+    for function_run in response.functions:
+        yield _LiveToolInvocation(
+            function_run.tool_call,
+            tool_lookup_key=get_function_tool_lookup_key_for_tool(function_run.function_tool),
+        )
+    for handoff_run in response.handoffs:
+        yield _LiveToolInvocation(handoff_run.tool_call, invocation_role="handoff")
+    yield from _live_native_invocations(response)
+    for mcp_run in response.mcp_approval_requests:
+        yield _LiveToolInvocation(mcp_run.request_item)
+
+
+def _live_native_invocations(response: ProcessedResponse) -> Iterator[_LiveToolInvocation]:
+    """Project native and unresolved calls whose names affect restored tool identity."""
+    for computer_run in response.computer_actions:
+        yield _LiveToolInvocation(computer_run.tool_call, tool_name=computer_run.computer_tool.name)
+    for custom_run in response.custom_tool_calls:
+        yield _LiveToolInvocation(custom_run.tool_call, tool_name=custom_run.custom_tool.name)
+    for local_shell_run in response.local_shell_calls:
+        yield _LiveToolInvocation(
+            local_shell_run.tool_call, tool_name=local_shell_run.local_shell_tool.name
+        )
+    for shell_run in response.shell_calls:
+        yield _LiveToolInvocation(shell_run.tool_call, tool_name=shell_run.shell_tool.name)
+    for apply_patch_run in response.apply_patch_calls:
+        yield _LiveToolInvocation(
+            apply_patch_run.tool_call, tool_name=apply_patch_run.apply_patch_tool.name
+        )
+    for missing_run in response.function_tools_not_found:
+        yield _LiveToolInvocation(missing_run.tool_call, tool_name=missing_run.tool_name)
+
+
 @dataclass
 class RunState(Generic[TContext, TAgent]):
     """Serializable snapshot of an agent run, including context, usage, and interruptions.
@@ -1349,66 +1425,8 @@ class RunState(Generic[TContext, TAgent]):
                 and current_record.fingerprint == fingerprint
             )
             current_response_identities = [
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_lookup_key=get_function_tool_lookup_key_for_tool(run.function_tool),
-                    )
-                    for run in self._last_processed_response.functions
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        invocation_role="handoff",
-                    )
-                    for run in self._last_processed_response.handoffs
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.computer_tool.name,
-                    )
-                    for run in self._last_processed_response.computer_actions
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.custom_tool.name,
-                    )
-                    for run in self._last_processed_response.custom_tool_calls
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.local_shell_tool.name,
-                    )
-                    for run in self._last_processed_response.local_shell_calls
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.shell_tool.name,
-                    )
-                    for run in self._last_processed_response.shell_calls
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.apply_patch_tool.name,
-                    )
-                    for run in self._last_processed_response.apply_patch_calls
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.tool_name,
-                    )
-                    for run in self._last_processed_response.function_tools_not_found
-                ),
-                *(
-                    tool_invocation_identity_and_scope(run.request_item)
-                    for run in self._last_processed_response.mcp_approval_requests
-                ),
+                invocation.identity_and_scope()
+                for invocation in _live_processed_invocations(self._last_processed_response)
             ]
             current_state_owns_approval = (
                 current_state_owns_approval and approval_identity in current_response_identities
@@ -4833,94 +4851,33 @@ async def _build_run_state_from_json(
             if _at_least(_HELD_PENDING_SESSION_WRITE_MIN_SCHEMA_VERSION)
             else set()
         )
-        compaction_exchange = (
-            pending_write.get("compaction_model_exchange")
-            if isinstance(pending_write, dict)
-            else None
-        )
+        try:
+            envelope = _PENDING_SESSION_WRITE_ADAPTER.validate_python(pending_write)
+        except ValidationError:
+            raise validation_error_factory(
+                "Run state pending Session write is invalid", UserError
+            ) from None
+        held = envelope.get("held", False)
+        current_response = envelope.get("current_response")
         if (
             (schema_major, schema_minor) < (1, 17)
             or not isinstance(state._current_step, NextStepRunAgain | NextStepInterruption)
-            or not isinstance(pending_write, dict)
-            or set(pending_write) - compaction_keys - held_keys != base_keys
-            or ("held" in pending_write and type(pending_write["held"]) is not bool)
-            or (pending_write.get("held") is True and pending_write.get("before") is not None)
-            or (pending_write.get("held") is True and "current_response" not in pending_write)
+            or set(envelope) - compaction_keys - held_keys != base_keys
+            or not envelope["items"]
+            or envelope["persisted_count"] < 0
+            or (held and (envelope["before"] is not None or current_response is None))
             or (
-                "reasoning_item_id_policy" in pending_write
-                and pending_write["reasoning_item_id_policy"] not in (None, "preserve", "omit")
+                not held
+                and ("reasoning_item_id_policy" in envelope or current_response is not None)
             )
             or (
-                "current_response" in pending_write
+                current_response is not None
                 and (
-                    not isinstance(pending_write["current_response"], dict)
-                    or set(pending_write["current_response"]) != {"turn", "start"}
-                    or type(pending_write["current_response"]["turn"]) is not int
-                    or not 0 <= pending_write["current_response"]["turn"] <= state._current_turn
-                    or type(pending_write["current_response"]["start"]) is not int
-                    or not isinstance(pending_write.get("items"), list)
-                    or not 0
-                    <= pending_write["current_response"]["start"]
-                    <= len(pending_write["items"])
+                    not 0 <= current_response["turn"] <= state._current_turn
+                    or not 0 <= current_response["start"] <= len(envelope["items"])
                 )
             )
-            # These keys describe the withheld batch, so they are meaningless on an
-            # ordinary pending write and are refused there rather than restored as
-            # state nothing consumes.
-            or (
-                not pending_write.get("held")
-                and (
-                    "reasoning_item_id_policy" in pending_write
-                    or "current_response" in pending_write
-                )
-            )
-            or not isinstance(pending_write.get("session_id"), str)
-            or not isinstance(pending_write.get("items"), list)
-            or not pending_write["items"]
-            or not all(isinstance(item, dict) for item in pending_write["items"])
-            or (
-                pending_write.get("before") is not None
-                and (
-                    not isinstance(pending_write["before"], list)
-                    or not all(isinstance(item, str) for item in pending_write["before"])
-                )
-            )
-            or type(pending_write.get("persisted_count")) is not int
-            or pending_write["persisted_count"] < 0
-            or (
-                "response_id" in pending_write
-                and pending_write["response_id"] is not None
-                and not isinstance(pending_write["response_id"], str)
-            )
-            or (
-                "store" in pending_write
-                and pending_write["store"] is not None
-                and not isinstance(pending_write["store"], bool)
-            )
-            or (
-                "append_acknowledged" in pending_write
-                and not isinstance(pending_write["append_acknowledged"], bool)
-            )
-            or (
-                pending_write.get("append_acknowledged") is True and pending_write["before"] is None
-            )
-            or (
-                "compaction_model_exchange" in pending_write
-                and (
-                    not isinstance(compaction_exchange, dict)
-                    or set(compaction_exchange) != {"item_digests", "reasoning_item_id_policy"}
-                    or not isinstance(compaction_exchange["item_digests"], list)
-                    or not all(
-                        isinstance(digest, str) for digest in compaction_exchange["item_digests"]
-                    )
-                    or compaction_exchange["reasoning_item_id_policy"]
-                    not in (None, "preserve", "omit")
-                )
-            )
-            or (
-                "has_local_tool_outputs" in pending_write
-                and not isinstance(pending_write["has_local_tool_outputs"], bool)
-            )
+            or (envelope.get("append_acknowledged") is True and envelope["before"] is None)
         ):
             raise validation_error_factory("Run state pending Session write is invalid", UserError)
         state._pending_session_write = copy.deepcopy(cast(_PendingSessionWrite, pending_write))
@@ -5018,24 +4975,9 @@ def _validate_completed_tool_invocations(
     if state._last_processed_response is not None:
         for run_item in state._last_processed_response.new_items:
             collect_resolved_tool_name(run_item.raw_item, getattr(run_item, "tool_name", None))
-        for computer_run in state._last_processed_response.computer_actions:
-            collect_resolved_tool_name(computer_run.tool_call, computer_run.computer_tool.name)
-        for custom_run in state._last_processed_response.custom_tool_calls:
-            collect_resolved_tool_name(custom_run.tool_call, custom_run.custom_tool.name)
-        for local_shell_run in state._last_processed_response.local_shell_calls:
-            collect_resolved_tool_name(
-                local_shell_run.tool_call,
-                local_shell_run.local_shell_tool.name,
-            )
-        for shell_run in state._last_processed_response.shell_calls:
-            collect_resolved_tool_name(shell_run.tool_call, shell_run.shell_tool.name)
-        for apply_patch_run in state._last_processed_response.apply_patch_calls:
-            collect_resolved_tool_name(
-                apply_patch_run.tool_call,
-                apply_patch_run.apply_patch_tool.name,
-            )
-        for missing_run in state._last_processed_response.function_tools_not_found:
-            collect_resolved_tool_name(missing_run.tool_call, missing_run.tool_name)
+        for invocation in _live_native_invocations(state._last_processed_response):
+            if invocation.tool_name is not None:
+                collect_resolved_tool_name(invocation.raw_item, invocation.tool_name)
 
     restored_call_occurrences: list[
         dict[
@@ -5299,6 +5241,126 @@ def _deserialize_model_responses(responses_data: list[dict[str, Any]]) -> list[M
     return result
 
 
+def _restore_run_item(
+    data: Mapping[str, Any],
+    agent: Agent[Any],
+    raw: Any,
+    *,
+    agent_map: dict[str, Agent[Any]],
+    agent_identity_map: Mapping[str, Agent[Any]] | None,
+    validation_error_factory: RunStateValidationErrorFactory,
+) -> RunItem | None:
+    """Reconstruct one typed item; every history and response uses this boundary.
+
+    Raw payload validation stays specific to the item kind. In particular an
+    approval's own payload remains authoritative, even if an invocation ledger
+    elsewhere in the checkpoint describes a valid call with the same ID.
+    """
+    match data["type"]:
+        case "input_item":
+            input_id = data.get("input_id")
+            if isinstance(input_id, str):
+                return InputItem(agent=agent, raw_item=raw, input_id=input_id)
+            return InputItem(agent=agent, raw_item=raw)
+        case "message_output_item":
+            return MessageOutputItem(agent=agent, raw_item=_deserialize_message_output_item(raw))
+        case "tool_search_call_item":
+            return ToolSearchCallItem(agent=agent, raw_item=coerce_tool_search_call_raw_item(raw))
+        case "tool_search_output_item":
+            return ToolSearchOutputItem(
+                agent=agent, raw_item=coerce_tool_search_output_raw_item(raw)
+            )
+        case "tool_call_item":
+            tool_name = data.get("tool_name")
+            return ToolCallItem(
+                agent=agent,
+                raw_item=_deserialize_tool_call_raw_item(raw),
+                description=data.get("description"),
+                title=data.get("title"),
+                tool_origin=_deserialize_tool_origin(data.get("tool_origin")),
+                _resolved_tool_name=tool_name if isinstance(tool_name, str) else None,
+            )
+        case "tool_call_output_item":
+            output = _deserialize_tool_call_output_raw_item(raw)
+            if output is None:
+                return None
+            custom_data = data.get("custom_data")
+            return ToolCallOutputItem(
+                agent=agent,
+                raw_item=output,
+                output=data.get("output", ""),
+                tool_origin=_deserialize_tool_origin(data.get("tool_origin")),
+                custom_data=custom_data if isinstance(custom_data, dict) and custom_data else None,
+            )
+        case "reasoning_item":
+            return ReasoningItem(agent=agent, raw_item=ResponseReasoningItem(**raw))
+        case "handoff_call_item":
+            return HandoffCallItem(
+                agent=agent,
+                raw_item=ResponseFunctionToolCall.model_validate(raw, by_name=True),
+            )
+        case "handoff_output_item" | "compaction_item":
+            source = target = None
+            if data["type"] == "handoff_output_item":
+                source = _resolve_agent_from_data(
+                    data.get("source_agent"),
+                    agent_map,
+                    agent_identity_map,
+                    validation_error_factory=validation_error_factory,
+                )
+                target = _resolve_agent_from_data(
+                    data.get("target_agent"),
+                    agent_map,
+                    agent_identity_map,
+                    validation_error_factory=validation_error_factory,
+                )
+                if source is None or target is None:
+                    log_model_and_tool_data_warning(
+                        logger,
+                        "Skipping handoff output item: could not resolve agents",
+                        diagnostic_message=(
+                            "Skipping handoff_output_item: could not resolve agents "
+                            "(source=%s, target=%s)."
+                        ),
+                        diagnostic_args=lambda: (
+                            data.get("source_agent"),
+                            data.get("target_agent"),
+                        ),
+                    )
+                    return None
+            # Released snapshots accept unrecognized input union members here.
+            try:
+                raw = _response_input_adapter().validate_python(raw)
+            except ValidationError:
+                pass
+            if data["type"] == "compaction_item":
+                return CompactionItem(agent=agent, raw_item=raw)
+            assert source is not None and target is not None
+            return HandoffOutputItem(
+                agent=agent, raw_item=raw, source_agent=source, target_agent=target
+            )
+        case "mcp_list_tools_item":
+            return MCPListToolsItem(agent=agent, raw_item=McpListTools(**raw))
+        case "mcp_approval_request_item":
+            return MCPApprovalRequestItem(agent=agent, raw_item=McpApprovalRequest(**raw))
+        case "mcp_approval_response_item":
+            response = _MCP_APPROVAL_RESPONSE_ADAPTER.validate_python(raw)
+            caller = raw.get("caller")
+            if caller is not None:
+                cast(dict[str, Any], response)["caller"] = caller
+            return MCPApprovalResponseItem(agent=agent, raw_item=response)
+        case "tool_approval_item":
+            return _deserialize_tool_approval_item(
+                data,
+                agent_map=agent_map,
+                agent_identity_map=agent_identity_map,
+                fallback_agent=agent,
+                pre_normalized_raw_item=raw,
+                validation_error_factory=validation_error_factory,
+            )
+    return None
+
+
 def _deserialize_items(
     items_data: list[dict[str, Any]],
     agent_map: dict[str, Agent[Any]],
@@ -5317,18 +5379,6 @@ def _deserialize_items(
     """
 
     result: list[RunItem] = []
-
-    def _capture_diagnostic_args(*values: object) -> Callable[[], tuple[object, ...]]:
-        def diagnostic_args() -> tuple[object, ...]:
-            return values
-
-        return diagnostic_args
-
-    def _capture_diagnostic_extra(**values: object) -> Callable[[], Mapping[str, object]]:
-        def diagnostic_extra() -> Mapping[str, object]:
-            return values
-
-        return diagnostic_extra
 
     def _resolve_agent_info(
         item_data: Mapping[str, Any], item_type: str
@@ -5370,14 +5420,14 @@ def _deserialize_items(
                     logger,
                     "Agent not found, skipping item",
                     diagnostic_message="Agent %s not found, skipping item",
-                    diagnostic_args=_capture_diagnostic_args(agent_name),
+                    diagnostic_args=_partial(tuple, (agent_name,)),
                 )
             else:
                 log_model_and_tool_data_warning(
                     logger,
                     "Item missing agent field, skipping",
                     diagnostic_message="Item missing agent field, skipping: %s",
-                    diagnostic_args=_capture_diagnostic_args(item_type),
+                    diagnostic_args=_partial(tuple, (item_type,)),
                 )
             continue
 
@@ -5387,180 +5437,16 @@ def _deserialize_items(
         )
 
         try:
-            if item_type == "input_item":
-                input_id = item_data.get("input_id")
-                if isinstance(input_id, str):
-                    input_item = InputItem(
-                        agent=agent,
-                        raw_item=cast(TResponseInputItem, normalized_raw_item),
-                        input_id=input_id,
-                    )
-                else:
-                    input_item = InputItem(
-                        agent=agent,
-                        raw_item=cast(TResponseInputItem, normalized_raw_item),
-                    )
-                result.append(input_item)
-
-            elif item_type == "message_output_item":
-                raw_item_msg = _deserialize_message_output_item(normalized_raw_item)
-                result.append(MessageOutputItem(agent=agent, raw_item=raw_item_msg))
-
-            elif item_type == "tool_search_call_item":
-                raw_item_tool_search_call = coerce_tool_search_call_raw_item(normalized_raw_item)
-                result.append(ToolSearchCallItem(agent=agent, raw_item=raw_item_tool_search_call))
-
-            elif item_type == "tool_search_output_item":
-                raw_item_tool_search_output = coerce_tool_search_output_raw_item(
-                    normalized_raw_item
-                )
-                result.append(
-                    ToolSearchOutputItem(agent=agent, raw_item=raw_item_tool_search_output)
-                )
-
-            elif item_type == "tool_call_item":
-                # Tool call items can be function calls, shell calls, apply_patch calls,
-                # MCP calls, etc. Check the type field to determine which type to deserialize as
-                raw_item_tool = _deserialize_tool_call_raw_item(normalized_raw_item)
-                # Preserve display metadata if it was stored with the item.
-                description = item_data.get("description")
-                title = item_data.get("title")
-                tool_origin = _deserialize_tool_origin(item_data.get("tool_origin"))
-                result.append(
-                    ToolCallItem(
-                        agent=agent,
-                        raw_item=raw_item_tool,
-                        description=description,
-                        title=title,
-                        tool_origin=tool_origin,
-                        _resolved_tool_name=(
-                            item_data.get("tool_name")
-                            if isinstance(item_data.get("tool_name"), str)
-                            else None
-                        ),
-                    )
-                )
-
-            elif item_type == "tool_call_output_item":
-                # For tool call outputs, validate and convert the raw dict
-                # Try to determine the type based on the dict structure
-                raw_item_output = _deserialize_tool_call_output_raw_item(normalized_raw_item)
-                if raw_item_output is None:
-                    continue
-                stored_custom_data = item_data.get("custom_data")
-                custom_data = (
-                    stored_custom_data
-                    if isinstance(stored_custom_data, dict) and stored_custom_data
-                    else None
-                )
-                result.append(
-                    ToolCallOutputItem(
-                        agent=agent,
-                        raw_item=raw_item_output,
-                        output=item_data.get("output", ""),
-                        tool_origin=_deserialize_tool_origin(item_data.get("tool_origin")),
-                        custom_data=custom_data,
-                    )
-                )
-
-            elif item_type == "reasoning_item":
-                raw_item_reason = ResponseReasoningItem(**normalized_raw_item)
-                result.append(ReasoningItem(agent=agent, raw_item=raw_item_reason))
-
-            elif item_type == "handoff_call_item":
-                raw_item_handoff = ResponseFunctionToolCall.model_validate(
-                    normalized_raw_item, by_name=True
-                )
-                result.append(HandoffCallItem(agent=agent, raw_item=raw_item_handoff))
-
-            elif item_type == "handoff_output_item":
-                source_agent = _resolve_agent_from_data(
-                    item_data.get("source_agent"),
-                    agent_map,
-                    agent_identity_map,
-                    validation_error_factory=validation_error_factory,
-                )
-                target_agent = _resolve_agent_from_data(
-                    item_data.get("target_agent"),
-                    agent_map,
-                    agent_identity_map,
-                    validation_error_factory=validation_error_factory,
-                )
-
-                # If we cannot resolve both agents, skip this item gracefully
-                if source_agent is None or target_agent is None:
-                    source_name = item_data.get("source_agent")
-                    target_name = item_data.get("target_agent")
-                    log_model_and_tool_data_warning(
-                        logger,
-                        "Skipping handoff output item: could not resolve agents",
-                        diagnostic_message=(
-                            "Skipping handoff_output_item: could not resolve agents "
-                            "(source=%s, target=%s)."
-                        ),
-                        diagnostic_args=_capture_diagnostic_args(source_name, target_name),
-                    )
-                    continue
-
-                # For handoff output items, we need to validate the raw_item
-                # as a TResponseInputItem (which is a union type)
-                # If validation fails, use the raw dict as-is (for test compatibility)
-                try:
-                    raw_item_handoff_output = _response_input_adapter().validate_python(
-                        normalized_raw_item
-                    )
-                except ValidationError:
-                    # If validation fails, use the raw dict as-is
-                    # This allows tests to use mock data that doesn't match
-                    # the exact TResponseInputItem union types
-                    raw_item_handoff_output = normalized_raw_item  # type: ignore[assignment]
-                result.append(
-                    HandoffOutputItem(
-                        agent=agent,
-                        raw_item=raw_item_handoff_output,
-                        source_agent=source_agent,
-                        target_agent=target_agent,
-                    )
-                )
-
-            elif item_type == "compaction_item":
-                try:
-                    raw_item_compaction = _response_input_adapter().validate_python(
-                        normalized_raw_item
-                    )
-                except ValidationError:
-                    raw_item_compaction = normalized_raw_item  # type: ignore[assignment]
-                result.append(CompactionItem(agent=agent, raw_item=raw_item_compaction))
-
-            elif item_type == "mcp_list_tools_item":
-                raw_item_mcp_list = McpListTools(**normalized_raw_item)
-                result.append(MCPListToolsItem(agent=agent, raw_item=raw_item_mcp_list))
-
-            elif item_type == "mcp_approval_request_item":
-                raw_item_mcp_req = McpApprovalRequest(**normalized_raw_item)
-                result.append(MCPApprovalRequestItem(agent=agent, raw_item=raw_item_mcp_req))
-
-            elif item_type == "mcp_approval_response_item":
-                # Validate and convert the raw dict to McpApprovalResponse
-                raw_item_mcp_response = _MCP_APPROVAL_RESPONSE_ADAPTER.validate_python(
-                    normalized_raw_item
-                )
-                caller = normalized_raw_item.get("caller")
-                if caller is not None:
-                    cast(dict[str, Any], raw_item_mcp_response)["caller"] = caller
-                result.append(MCPApprovalResponseItem(agent=agent, raw_item=raw_item_mcp_response))
-
-            elif item_type == "tool_approval_item":
-                approval_item = _deserialize_tool_approval_item(
-                    item_data,
-                    agent_map=agent_map,
-                    agent_identity_map=agent_identity_map,
-                    fallback_agent=agent,
-                    pre_normalized_raw_item=normalized_raw_item,
-                    validation_error_factory=validation_error_factory,
-                )
-                if approval_item is not None:
-                    result.append(approval_item)
+            restored = _restore_run_item(
+                item_data,
+                agent,
+                normalized_raw_item,
+                agent_map=agent_map,
+                agent_identity_map=agent_identity_map,
+                validation_error_factory=validation_error_factory,
+            )
+            if restored is not None:
+                result.append(restored)
 
         except UserError:
             raise
@@ -5569,7 +5455,7 @@ def _deserialize_items(
                 logger,
                 "Failed to deserialize item",
                 e,
-                diagnostic_extra=_capture_diagnostic_extra(item_type=item_type),
+                diagnostic_extra=_partial(dict, item_type=item_type),
             )
             continue
 

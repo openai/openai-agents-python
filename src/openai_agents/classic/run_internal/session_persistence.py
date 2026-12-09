@@ -79,6 +79,7 @@ from .items import (
     order_current_turn_tool_outputs,
     reconcile_nested_history_owned_input_after_rewrite,
     run_item_to_input_item,
+    run_items_to_input_items as _run_items_to_input_items,
     strip_internal_input_item_metadata,
 )
 from .oai_conversation import OpenAIServerConversationTracker
@@ -529,7 +530,6 @@ async def prepare_input_with_session(
             history_for_callback,
             ignore_openai_conversation_item_ids=is_openai_conversation_session,
         )
-        new_counts = _build_frequency_map(new_items_for_callback)
 
         appended: list[Any] = []
         for combined_index, item in enumerate(combined):
@@ -539,7 +539,6 @@ async def prepare_input_with_session(
             )
             new_key = _session_item_key(item)
             if _consume_reference(new_refs, new_key, item):
-                new_counts[new_key] = max(new_counts.get(new_key, 0) - 1, 0)
                 if id(item) in original_history_object_ids:
                     prune_history_indexes.add(combined_index)
                 else:
@@ -555,10 +554,6 @@ async def prepare_input_with_session(
             if history_counts.get(history_key, 0) > 0:
                 history_counts[history_key] = history_counts.get(history_key, 0) - 1
                 prune_history_indexes.add(combined_index)
-                continue
-            if new_counts.get(new_key, 0) > 0:
-                new_counts[new_key] = max(new_counts.get(new_key, 0) - 1, 0)
-                appended.append(item)
                 continue
             appended.append(item)
 
@@ -778,6 +773,18 @@ async def _apply_post_write_compaction(
             wrapper._session_compaction_is_automatic = False  # type: ignore[attr-defined]
 
 
+def _session_input_items(
+    run_items: Sequence[RunItem], reasoning_item_id_policy: ReasoningItemIdPolicy | None
+) -> list[TResponseInputItem]:
+    """Convert accepted run items to the canonical persistence shape."""
+    converted: list[TResponseInputItem] = []
+    for run_item in run_items:
+        item = run_item_to_input_item(run_item, reasoning_item_id_policy)
+        if item is not None:
+            converted.append(ensure_input_item_format(item))
+    return converted
+
+
 async def save_result_to_session(
     session: Session | None,
     original_input: str | list[TResponseInputItem],
@@ -846,12 +853,7 @@ async def save_result_to_session(
     persistence_reasoning_item_id_policy = (
         None if is_openai_conversation_session else resolved_reasoning_item_id_policy
     )
-    new_items_as_input: list[TResponseInputItem] = []
-    for run_item in new_run_items:
-        converted = run_item_to_input_item(run_item, persistence_reasoning_item_id_policy)
-        if converted is None:
-            continue
-        new_items_as_input.append(ensure_input_item_format(converted))
+    new_items_as_input = _session_input_items(new_run_items, persistence_reasoning_item_id_policy)
 
     ignore_ids_for_matching = _ignore_ids_for_matching(session)
 
@@ -874,15 +876,10 @@ async def save_result_to_session(
         _fingerprint_or_repr(item, ignore_ids_for_matching=ignore_ids_for_matching)
         for item in items_to_save
     ]
-    serialized_to_save_counts: dict[str, int] = {}
-    for serialized in serialized_to_save:
-        serialized_to_save_counts[serialized] = serialized_to_save_counts.get(serialized, 0) + 1
-
-    saved_run_items_count = 0
-    for serialized in serialized_new_items:
-        if serialized_to_save_counts.get(serialized, 0) > 0:
-            serialized_to_save_counts[serialized] -= 1
-            saved_run_items_count += 1
+    # Count the converted occurrences that survive the ordered dedup, before transport filtering.
+    saved_run_items_count = sum(
+        (Counter(serialized_new_items) & Counter(serialized_to_save)).values()
+    )
 
     if is_openai_conversation_session:
         items_to_save = [
@@ -1193,10 +1190,7 @@ def _held_items_safe_to_settle(
                     {"type": _TOOL_CALL_TO_OUTPUT_TYPE[key[0]], "call_id": key[1]},
                 )
             )
-    for run_item in run_items:
-        converted = run_item_to_input_item(run_item, reasoning_item_id_policy)
-        if converted is not None:
-            working.append(converted)
+    working.extend(_run_items_to_input_items(run_items, reasoning_item_id_policy))
     pruned = drop_orphan_function_calls(working)
     surviving = {id(item) for item in pruned}
 
@@ -1256,9 +1250,7 @@ def held_session_items_for_save(
     start = _held_current_response_start(pending, current_turn)
     prior, current = pending["items"][:start], pending["items"][start:]
     policy = pending.get("reasoning_item_id_policy", reasoning_item_id_policy)
-    converted = [
-        value for item in items if (value := run_item_to_input_item(item, policy)) is not None
-    ]
+    converted = _run_items_to_input_items(items, policy)
     current_requests = {key for item in current if (key := _held_pair_identity(item)) is not None}
     final_requests = {key for item in converted if (key := _held_pair_identity(item)) is not None}
     if current_requests and current_requests <= final_requests:
@@ -1266,11 +1258,7 @@ def held_session_items_for_save(
     if handoff_input_filtered:
         view = [
             *converted,
-            *[
-                value
-                for item in filtered_context_items or ()
-                if (value := run_item_to_input_item(item, policy)) is not None
-            ],
+            *_run_items_to_input_items(filtered_context_items or (), policy),
         ]
         filtered_requests = {
             key: item for item in view if (key := _held_pair_identity(item)) is not None
@@ -1335,12 +1323,7 @@ def defer_interrupted_session_write(
         reasoning_item_id_policy = None
     if pending is not None and "reasoning_item_id_policy" in pending:
         reasoning_item_id_policy = pending["reasoning_item_id_policy"]
-    converted_run_items: list[TResponseInputItem] = []
-    for run_item in run_items:
-        as_input = run_item_to_input_item(run_item, reasoning_item_id_policy)
-        if as_input is None:
-            continue
-        converted_run_items.append(ensure_input_item_format(as_input))
+    converted_run_items = _session_input_items(run_items, reasoning_item_id_policy)
 
     base_items = list(pending["items"]) if pending is not None else []
     current_start = (
@@ -2086,11 +2069,11 @@ def _build_frequency_map(
     ignore_openai_conversation_item_ids: bool = False,
 ) -> dict[str, int]:
     """Count how many times each serialized key appears in a collection."""
-    freq: dict[str, int] = {}
-    for item in items:
-        key = _session_item_key(
-            item,
-            ignore_openai_conversation_item_ids=ignore_openai_conversation_item_ids,
+    return dict(
+        Counter(
+            _session_item_key(
+                item, ignore_openai_conversation_item_ids=ignore_openai_conversation_item_ids
+            )
+            for item in items
         )
-        freq[key] = freq.get(key, 0) + 1
-    return freq
+    )

@@ -192,6 +192,31 @@ def _populate_state_from_result(
     return state
 
 
+def _checkpoint_from_result(
+    result: RunResult | RunResultStreaming, *, current_turn: int
+) -> RunState[Any]:
+    """Snapshot the current continuation input and its result-owned persistence frontier."""
+    # Use the handoff/resume input, rather than serializing a mutated public-history view.
+    original_input = getattr(result, "_original_input", None)
+    state = RunState(
+        context=result.context_wrapper._copy_for_run_state(),
+        original_input=original_input if original_input is not None else result.input,
+        starting_agent=_starting_agent_for_state(result),
+        max_turns=result.max_turns,
+    )
+    return _populate_state_from_result(
+        state,
+        result,
+        current_turn=current_turn,
+        last_processed_response=result._last_processed_response,
+        current_turn_persisted_item_count=result._current_turn_persisted_item_count,
+        tool_use_tracker_snapshot=result._tool_use_tracker_snapshot,
+        conversation_id=result._conversation_id,
+        previous_response_id=result._previous_response_id,
+        auto_previous_response_id=result._auto_previous_response_id,
+    )
+
+
 def _copy_pending_nested_agent_tool_states(state: RunState[Any], result: RunResultBase) -> None:
     """Bind detached nested approval checkpoints to the new outer checkpoint scope."""
     if state._last_processed_response is None:
@@ -636,27 +661,7 @@ class RunResult(RunResultBase):
             ```
         """
         # Create a RunState from the current result
-        original_input_for_state = getattr(self, "_original_input", None)
-        state = RunState(
-            context=self.context_wrapper._copy_for_run_state(),
-            original_input=original_input_for_state
-            if original_input_for_state is not None
-            else self.input,
-            starting_agent=_starting_agent_for_state(self),
-            max_turns=self.max_turns,
-        )
-
-        state = _populate_state_from_result(
-            state,
-            self,
-            current_turn=self._current_turn,
-            last_processed_response=self._last_processed_response,
-            current_turn_persisted_item_count=self._current_turn_persisted_item_count,
-            tool_use_tracker_snapshot=self._tool_use_tracker_snapshot,
-            conversation_id=self._conversation_id,
-            previous_response_id=self._previous_response_id,
-            auto_previous_response_id=self._auto_previous_response_id,
-        )
+        state = _checkpoint_from_result(self, current_turn=self._current_turn)
         _copy_pending_nested_agent_tool_states(state, self)
         return state
 
@@ -1308,24 +1313,7 @@ class RunResultStreaming(RunResultBase):
         # Create a RunState from the current result
         # Use _original_input (updated on handoffs/resume when input history changes).
         # This avoids serializing a mutated view of input history.
-        state = RunState(
-            context=self.context_wrapper._copy_for_run_state(),
-            original_input=self._original_input if self._original_input is not None else self.input,
-            starting_agent=_starting_agent_for_state(self),
-            max_turns=self.max_turns,
-        )
-
-        state = _populate_state_from_result(
-            state,
-            self,
-            current_turn=self.current_turn,
-            last_processed_response=self._last_processed_response,
-            current_turn_persisted_item_count=self._current_turn_persisted_item_count,
-            tool_use_tracker_snapshot=self._tool_use_tracker_snapshot,
-            conversation_id=self._conversation_id,
-            previous_response_id=self._previous_response_id,
-            auto_previous_response_id=self._auto_previous_response_id,
-        )
+        state = _checkpoint_from_result(self, current_turn=self.current_turn)
         if (
             isinstance(self._state, RunState)
             and self._last_processed_response is not None
