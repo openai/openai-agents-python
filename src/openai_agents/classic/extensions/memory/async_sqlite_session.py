@@ -12,6 +12,7 @@ import aiosqlite
 
 from ...items import TResponseInputItem
 from ...memory import SessionABC
+from ...memory._ordered_history import read_ordered_history as _read_ordered_history
 from ...memory.session import _CompactionSnapshot
 from ...memory.session_settings import (
     SessionSettings,
@@ -261,7 +262,7 @@ class AsyncSQLiteSession(SessionABC):
         if history_window is not None:
             history_window.limit = session_limit
 
-        def _decode_rows(rows: list[Any]) -> list[TResponseInputItem]:
+        async def _decode_rows(rows: list[Any]) -> list[TResponseInputItem]:
             items: list[TResponseInputItem] = []
             for (message_data,) in rows:
                 try:
@@ -273,56 +274,24 @@ class AsyncSQLiteSession(SessionABC):
             return items
 
         async with self._locked_connection() as conn:
-            if session_limit is None:
-                cursor = await conn.execute(
-                    f"""
-                    SELECT message_data FROM {self.messages_table}
-                    WHERE session_id = ?
-                    ORDER BY id ASC
-                """,
-                    (self.session_id,),
+
+            async def fetch(window: int | None) -> list[Any]:
+                query = (
+                    f"SELECT message_data FROM {self.messages_table} "
+                    "WHERE session_id = ? ORDER BY id "
                 )
+                params: tuple[str | int, ...] = (self.session_id,)
+                if window is None:
+                    query += "ASC"
+                else:
+                    query += "DESC LIMIT ?"
+                    params += (window,)
+                cursor = await conn.execute(query, params)
                 rows = list(await cursor.fetchall())
                 await cursor.close()
-                return _decode_rows(rows)
+                return rows if window is None else rows[::-1]
 
-            if session_limit > 0:
-                # Expand the fetch window when corrupt rows sit among the newest entries so
-                # limit counts valid conversation items, matching EncryptedSession and pop_item.
-                window = session_limit
-                while True:
-                    cursor = await conn.execute(
-                        f"""
-                        SELECT message_data FROM {self.messages_table}
-                        WHERE session_id = ?
-                        ORDER BY id DESC
-                        LIMIT ?
-                        """,
-                        (self.session_id, window),
-                    )
-                    rows = list(await cursor.fetchall())
-                    await cursor.close()
-                    items = _decode_rows(rows[::-1])
-                    if len(items) >= session_limit:
-                        return items[-session_limit:]
-                    if len(rows) < window:
-                        return items
-                    window *= 2
-
-            # Preserve historical non-positive LIMIT semantics (including SQLite's
-            # unlimited behavior for negative values).
-            cursor = await conn.execute(
-                f"""
-                SELECT message_data FROM {self.messages_table}
-                WHERE session_id = ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (self.session_id, session_limit),
-            )
-            rows = list(await cursor.fetchall())
-            await cursor.close()
-            return _decode_rows(rows[::-1])
+            return await _read_ordered_history(fetch, _decode_rows, session_limit)
 
     _windowed_get_items = get_items
 

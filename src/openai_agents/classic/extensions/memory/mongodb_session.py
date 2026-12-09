@@ -38,6 +38,7 @@ import weakref
 from datetime import datetime, timezone
 from typing import Any, ClassVar
 
+from ...memory._ordered_history import read_ordered_history as _read_ordered_history
 from ._optional_imports import raise_optional_dependency_error
 
 try:
@@ -342,24 +343,14 @@ class MongoDBSession(SessionABC):
                         continue
             return items
 
-        if session_limit is None:
-            cursor = self._messages.find(query).sort("seq", 1)
-            return await _decode_docs(await cursor.to_list())
+        async def fetch(window: int | None) -> list[Any]:
+            cursor = self._messages.find(query).sort("seq", 1 if window is None else -1)
+            if window is not None:
+                cursor = cursor.limit(window)
+            docs: list[Any] = await cursor.to_list()
+            return docs if window is None else docs[::-1]
 
-        # Fetch the latest N documents in reverse order, then reverse the
-        # list to restore chronological order. Expand the fetch window when corrupt
-        # documents sit among the newest entries so limit counts valid conversation
-        # items, matching pop_item and the SQLite backends.
-        window = session_limit
-        while True:
-            cursor = self._messages.find(query).sort("seq", -1).limit(window)
-            docs = await cursor.to_list()
-            items = await _decode_docs(docs[::-1])
-            if len(items) >= session_limit:
-                return items[-session_limit:]
-            if len(docs) < window:
-                return items
-            window *= 2
+        return await _read_ordered_history(fetch, _decode_docs, session_limit)
 
     _windowed_get_items = get_items
 

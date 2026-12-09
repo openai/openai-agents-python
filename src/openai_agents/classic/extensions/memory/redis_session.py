@@ -27,6 +27,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, cast
 
+from ...memory._ordered_history import read_ordered_history as _read_ordered_history
 from ._optional_imports import raise_optional_dependency_error
 
 try:
@@ -676,27 +677,16 @@ class RedisSession(SessionABC):
 
         async with self._lock:
             self._check_not_closed()
-            if session_limit is None:
-                # Get all messages in chronological order
-                raw_messages = await self._redis.lrange(self._messages_key, 0, -1)
-                return await _decode_messages(raw_messages)
 
-            if session_limit <= 0:
-                return []
+            async def fetch(window: int | None) -> list[Any]:
+                if window is not None and window <= 0:
+                    return []
+                # Redis negative indices select the chronological suffix directly.
+                start = 0 if window is None else -window
+                rows: list[Any] = await self._redis.lrange(self._messages_key, start, -1)
+                return rows
 
-            # Get the latest N messages (Redis list is ordered chronologically)
-            # Use negative indices to get from the end - Redis uses -N to -1 for last N items.
-            # Expand the fetch window when corrupt messages sit among the newest entries so
-            # limit counts valid conversation items, matching pop_item and the other backends.
-            window = session_limit
-            while True:
-                raw_messages = await self._redis.lrange(self._messages_key, -window, -1)
-                items = await _decode_messages(raw_messages)
-                if len(items) >= session_limit:
-                    return items[-session_limit:]
-                if len(raw_messages) < window:
-                    return items
-                window *= 2
+            return await _read_ordered_history(fetch, _decode_messages, session_limit)
 
     _windowed_get_items = get_items
 

@@ -326,36 +326,22 @@ class DaprSession(SessionABC):
             messages = self._decode_messages(response.data)
             if not messages:
                 return []
-            if session_limit is not None:
-                if session_limit <= 0:
-                    return []
-                # Walk back from the newest entry so limit counts valid conversation items:
-                # a corrupt entry is skipped instead of spending the caller's budget, matching
-                # pop_item and the other session backends.
-                latest_first: list[TResponseInputItem] = []
-                for msg in reversed(messages):
-                    try:
-                        if isinstance(msg, str):
-                            item = await self._deserialize_item(msg)
-                        else:
-                            item = msg
-                    except (json.JSONDecodeError, TypeError):
-                        continue
-                    latest_first.append(item)
-                    if len(latest_first) == session_limit:
-                        break
-                latest_first.reverse()
-                return latest_first
+            if session_limit is not None and session_limit <= 0:
+                return []
+            # A bounded read decodes newest first and stops at its valid-item
+            # budget; an unbounded read preserves forward decoder invocation.
+            source = reversed(messages) if session_limit is not None else iter(messages)
             items: list[TResponseInputItem] = []
-            for msg in messages:
+            for msg in source:
                 try:
-                    if isinstance(msg, str):
-                        item = await self._deserialize_item(msg)
-                    else:
-                        item = msg
-                    items.append(item)
+                    item = await self._deserialize_item(msg) if isinstance(msg, str) else msg
                 except (json.JSONDecodeError, TypeError):
                     continue
+                items.append(item)
+                if session_limit is not None and len(items) == session_limit:
+                    break
+            if session_limit is not None:
+                items.reverse()
             return items
 
     _windowed_get_items = get_items
@@ -373,33 +359,7 @@ class DaprSession(SessionABC):
         async with self._lock:
             self._check_not_closed()
             serialized_items: list[str] = [await self._serialize_item(item) for item in items]
-            attempt = 0
-            while True:
-                attempt += 1
-                response = await self._dapr_client.get_state(
-                    store_name=self._state_store_name,
-                    key=self._messages_key,
-                    state_metadata=self._get_read_metadata(),
-                )
-                existing_messages = self._decode_messages_for_update(response.data)
-                updated_messages = existing_messages + serialized_items
-                messages_json = json.dumps(updated_messages, separators=(",", ":"))
-                etag = response.etag
-                try:
-                    await self._dapr_client.save_state(
-                        store_name=self._state_store_name,
-                        key=self._messages_key,
-                        value=messages_json,
-                        etag=etag,
-                        state_metadata=self._get_metadata(),
-                        options=self._get_state_options(concurrency=Concurrency.first_write),
-                    )
-                    break
-                except Exception as error:
-                    should_retry = await self._handle_concurrency_conflict(error, attempt)
-                    if should_retry:
-                        continue
-                    raise
+            await self._mutate_messages(serialized_items)
 
             # Update metadata, preserving created_at across subsequent writes. A plain write
             # would let a later append overwrite created_at with its own now, so the save is
@@ -460,41 +420,56 @@ class DaprSession(SessionABC):
         async with self._lock:
             self._check_not_closed()
             while True:
-                attempt = 0
-                while True:
-                    attempt += 1
-                    response = await self._dapr_client.get_state(
-                        store_name=self._state_store_name,
-                        key=self._messages_key,
-                        state_metadata=self._get_read_metadata(),
-                    )
-                    messages = self._decode_messages(response.data)
-                    if not messages:
-                        return None
-                    last_item = messages.pop()
-                    messages_json = json.dumps(messages, separators=(",", ":"))
-                    etag = getattr(response, "etag", None) or None
-                    try:
-                        await self._dapr_client.save_state(
-                            store_name=self._state_store_name,
-                            key=self._messages_key,
-                            value=messages_json,
-                            etag=etag,
-                            state_metadata=self._get_metadata(),
-                            options=self._get_state_options(concurrency=Concurrency.first_write),
-                        )
-                        break
-                    except Exception as error:
-                        should_retry = await self._handle_concurrency_conflict(error, attempt)
-                        if should_retry:
-                            continue
-                        raise
+                found, last_item = await self._mutate_messages(None)
+                if not found:
+                    return None
                 try:
                     if isinstance(last_item, str):
                         return await self._deserialize_item(last_item)
                     return last_item  # type: ignore[no-any-return]
                 except (json.JSONDecodeError, TypeError):
                     continue
+
+    async def _mutate_messages(self, append: list[str] | None) -> tuple[bool, Any]:
+        """Commit one aggregate-state revision, retrying only an uncommitted conflict.
+
+        Appends strictly validate persisted state before rewriting it. Pops retain
+        the legacy tolerant decoder and claim each corrupt tail in its own
+        revision. The caller owns the session lock and post-commit metadata.
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            response = await self._dapr_client.get_state(
+                store_name=self._state_store_name,
+                key=self._messages_key,
+                state_metadata=self._get_read_metadata(),
+            )
+            etag: str | None
+            if append is not None:
+                messages = self._decode_messages_for_update(response.data) + append
+                claimed = None
+                etag = response.etag
+            else:
+                messages = self._decode_messages(response.data)
+                if not messages:
+                    return False, None
+                claimed = messages.pop()
+                etag = getattr(response, "etag", None) or None
+            messages_json = json.dumps(messages, separators=(",", ":"))
+            try:
+                await self._dapr_client.save_state(
+                    store_name=self._state_store_name,
+                    key=self._messages_key,
+                    value=messages_json,
+                    etag=etag,
+                    state_metadata=self._get_metadata(),
+                    options=self._get_state_options(concurrency=Concurrency.first_write),
+                )
+                return True, claimed
+            except Exception as error:
+                if not await self._handle_concurrency_conflict(error, attempt):
+                    raise
 
     async def clear_session(self) -> None:
         """Clear all items for this session."""

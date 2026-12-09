@@ -25,6 +25,7 @@ from ...logger import (
     log_model_and_tool_action_error,
 )
 from ...memory import SQLiteSession
+from ...memory._ordered_history import read_ordered_history_sync as _read_ordered_history_sync
 from ...memory.session_settings import SessionSettings, resolve_session_limit
 from ...memory.sqlite_session import _await_mutation
 
@@ -491,62 +492,23 @@ class AdvancedSQLiteSession(SQLiteSession):
             with self._locked_connection() as conn:
                 resolved_branch_id = self._resolve_read_branch(conn, branch_id)
                 with closing(conn.cursor()) as cursor:
-                    # Get message IDs in correct order for this branch
-                    if session_limit is None:
-                        cursor.execute(
-                            f"""
-                            SELECT m.message_data
-                            FROM {self.messages_table} m
+
+                    def fetch(window: int | None) -> list[Any]:
+                        query = f"""
+                            SELECT m.message_data FROM {self.messages_table} m
                             JOIN message_structure s ON m.id = s.message_id
                                 AND m.session_id = s.session_id
                             WHERE m.session_id = ? AND s.branch_id = ?
-                            ORDER BY s.sequence_number ASC
-                        """,
-                            (self.session_id, resolved_branch_id),
-                        )
-                        return _decode_rows(cursor.fetchall())
+                            ORDER BY s.sequence_number
+                        """
+                        params = (self.session_id, resolved_branch_id)
+                        if window is None:
+                            return cursor.execute(query + " ASC", params).fetchall()
+                        return cursor.execute(
+                            query + " DESC LIMIT ?", (*params, window)
+                        ).fetchall()[::-1]
 
-                    if session_limit > 0:
-                        # Expand the fetch window when corrupt rows sit among the newest
-                        # entries so limit counts valid conversation items, matching
-                        # SQLiteSession.get_items and the inherited pop_item.
-                        window = session_limit
-                        while True:
-                            cursor.execute(
-                                f"""
-                                SELECT m.message_data
-                                FROM {self.messages_table} m
-                                JOIN message_structure s ON m.id = s.message_id
-                                    AND m.session_id = s.session_id
-                                WHERE m.session_id = ? AND s.branch_id = ?
-                                ORDER BY s.sequence_number DESC
-                                LIMIT ?
-                            """,
-                                (self.session_id, resolved_branch_id, window),
-                            )
-                            rows = cursor.fetchall()
-                            items = _decode_rows(list(reversed(rows)))
-                            if len(items) >= session_limit:
-                                return items[-session_limit:]
-                            if len(rows) < window:
-                                return items
-                            window *= 2
-
-                    # Preserve historical non-positive LIMIT semantics (including SQLite's
-                    # unlimited behavior for negative values).
-                    cursor.execute(
-                        f"""
-                        SELECT m.message_data
-                        FROM {self.messages_table} m
-                        JOIN message_structure s ON m.id = s.message_id
-                            AND m.session_id = s.session_id
-                        WHERE m.session_id = ? AND s.branch_id = ?
-                        ORDER BY s.sequence_number DESC
-                        LIMIT ?
-                    """,
-                        (self.session_id, resolved_branch_id, session_limit),
-                    )
-                    return _decode_rows(list(reversed(cursor.fetchall())))
+                    return _read_ordered_history_sync(fetch, _decode_rows, session_limit)
 
         return await asyncio.to_thread(_get_items_sync)
 
@@ -883,11 +845,8 @@ class AdvancedSQLiteSession(SQLiteSession):
 
             if self._is_user_message(item):
                 user_message_count += 1
-                item_turn = current_turn + user_message_count
-                item_branch_turn = current_branch_turn + user_message_count
-            else:
-                item_turn = current_turn + user_message_count
-                item_branch_turn = current_branch_turn + user_message_count
+            item_turn = current_turn + user_message_count
+            item_branch_turn = current_branch_turn + user_message_count
 
             structure_data.append(
                 (
@@ -1566,71 +1525,31 @@ class AdvancedSQLiteSession(SQLiteSession):
 
                     branch_id = self._reserve_branch_id(cursor, new_branch_id, from_turn_number)
 
-                    # Get all messages before the branch point
+                    # Copy references in SQL while the transaction owns both branches.
+                    # New sequence numbers follow the global maximum; message IDs and
+                    # both turn numbers retain their source meaning.
                     cursor.execute(
                         """
-                        SELECT
-                            ms.message_id,
-                            ms.message_type,
-                            ms.sequence_number,
-                            ms.user_turn_number,
-                            ms.branch_turn_number,
-                            ms.tool_name
-                        FROM message_structure ms
-                        WHERE ms.session_id = ? AND ms.branch_id = ?
-                        AND ms.branch_turn_number < ?
-                        ORDER BY ms.sequence_number
-                    """,
-                        (self.session_id, source_branch_id, from_turn_number),
+                        INSERT INTO message_structure
+                        (session_id, message_id, branch_id, message_type, sequence_number,
+                         user_turn_number, branch_turn_number, tool_name)
+                        SELECT session_id, message_id, ?, message_type,
+                               (SELECT COALESCE(MAX(sequence_number), 0)
+                                FROM message_structure WHERE session_id = ?)
+                               + ROW_NUMBER() OVER (ORDER BY sequence_number),
+                               user_turn_number, branch_turn_number, tool_name
+                        FROM message_structure
+                        WHERE session_id = ? AND branch_id = ? AND branch_turn_number < ?
+                        ORDER BY sequence_number
+                        """,
+                        (
+                            branch_id,
+                            self.session_id,
+                            self.session_id,
+                            source_branch_id,
+                            from_turn_number,
+                        ),
                     )
-
-                    messages_to_copy = cursor.fetchall()
-
-                    if messages_to_copy:
-                        # Get the max sequence number for the new inserts
-                        cursor.execute(
-                            """
-                            SELECT COALESCE(MAX(sequence_number), 0)
-                            FROM message_structure
-                            WHERE session_id = ?
-                        """,
-                            (self.session_id,),
-                        )
-
-                        seq_start = cursor.fetchone()[0]
-
-                        # Insert copied messages with new branch_id
-                        new_structure_data = []
-                        for i, (
-                            msg_id,
-                            msg_type,
-                            _,
-                            user_turn,
-                            branch_turn,
-                            tool_name,
-                        ) in enumerate(messages_to_copy):
-                            new_structure_data.append(
-                                (
-                                    self.session_id,
-                                    msg_id,  # Same message_id (sharing the actual message data)
-                                    branch_id,
-                                    msg_type,
-                                    seq_start + i + 1,  # New sequence number
-                                    user_turn,  # Keep same global turn number
-                                    branch_turn,  # Keep same branch turn number
-                                    tool_name,
-                                )
-                            )
-
-                        cursor.executemany(
-                            """
-                            INSERT INTO message_structure
-                            (session_id, message_id, branch_id, message_type, sequence_number,
-                             user_turn_number, branch_turn_number, tool_name)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                            new_structure_data,
-                        )
 
                 conn.commit()
                 return branch_id, turn_content, source_branch_id, generation, from_turn_number
@@ -1884,32 +1803,15 @@ class AdvancedSQLiteSession(SQLiteSession):
         def _get_usage_sync():
             """Synchronous helper to get session usage data."""
             with self._locked_connection() as conn:
+                query = """
+                    SELECT SUM(requests), SUM(input_tokens), SUM(output_tokens),
+                           SUM(total_tokens), COUNT(*)
+                    FROM turn_usage WHERE session_id = ?
+                """
+                params: tuple[str, ...] = (self.session_id,)
                 if branch_id:
-                    # Branch-specific usage
-                    query = """
-                        SELECT
-                            SUM(requests) as total_requests,
-                            SUM(input_tokens) as total_input_tokens,
-                            SUM(output_tokens) as total_output_tokens,
-                            SUM(total_tokens) as total_total_tokens,
-                            COUNT(*) as total_turns
-                        FROM turn_usage
-                        WHERE session_id = ? AND branch_id = ?
-                    """
-                    params: tuple[str, ...] = (self.session_id, branch_id)
-                else:
-                    # All branches
-                    query = """
-                        SELECT
-                            SUM(requests) as total_requests,
-                            SUM(input_tokens) as total_input_tokens,
-                            SUM(output_tokens) as total_output_tokens,
-                            SUM(total_tokens) as total_total_tokens,
-                            COUNT(*) as total_turns
-                        FROM turn_usage
-                        WHERE session_id = ?
-                    """
-                    params = (self.session_id,)
+                    query += " AND branch_id = ?"
+                    params += (branch_id,)
 
                 with closing(conn.cursor()) as cursor:
                     cursor.execute(query, params)
@@ -1948,88 +1850,43 @@ class AdvancedSQLiteSession(SQLiteSession):
             """Synchronous helper to get turn usage statistics."""
             with self._locked_connection() as conn:
                 resolved_branch_id = self._resolve_read_branch(conn, branch_id)
-                if user_turn_number is not None:
-                    query = """
-                        SELECT requests, input_tokens, output_tokens, total_tokens,
-                               input_tokens_details, output_tokens_details
-                        FROM turn_usage
-                        WHERE session_id = ? AND branch_id = ? AND user_turn_number = ?
-                    """
-
-                    with closing(conn.cursor()) as cursor:
-                        cursor.execute(
-                            query,
-                            (self.session_id, resolved_branch_id, user_turn_number),
-                        )
-                        row = cursor.fetchone()
-
-                        if row:
-                            # Parse JSON details if present
-                            input_details = None
-                            output_details = None
-
-                            if row[4]:  # input_tokens_details
-                                try:
-                                    input_details = json.loads(row[4])
-                                except json.JSONDecodeError:
-                                    pass
-
-                            if row[5]:  # output_tokens_details
-                                try:
-                                    output_details = json.loads(row[5])
-                                except json.JSONDecodeError:
-                                    pass
-
-                            return {
-                                "requests": row[0],
-                                "input_tokens": row[1],
-                                "output_tokens": row[2],
-                                "total_tokens": row[3],
-                                "input_tokens_details": input_details,
-                                "output_tokens_details": output_details,
-                            }
-                        return {}
-
                 query = """
                     SELECT user_turn_number, requests, input_tokens, output_tokens,
                            total_tokens, input_tokens_details, output_tokens_details
-                    FROM turn_usage
-                    WHERE session_id = ? AND branch_id = ?
-                    ORDER BY user_turn_number
+                    FROM turn_usage WHERE session_id = ? AND branch_id = ?
                 """
-
+                params: tuple[str | int, ...] = (self.session_id, resolved_branch_id)
+                if user_turn_number is not None:
+                    query += " AND user_turn_number = ?"
+                    params += (user_turn_number,)
+                else:
+                    query += " ORDER BY user_turn_number"
                 with closing(conn.cursor()) as cursor:
-                    cursor.execute(query, (self.session_id, resolved_branch_id))
+                    cursor.execute(query, params)
                     results = []
                     for row in cursor.fetchall():
-                        # Parse JSON details if present
-                        input_details = None
-                        output_details = None
-
-                        if row[5]:  # input_tokens_details
-                            try:
-                                input_details = json.loads(row[5])
-                            except json.JSONDecodeError:
-                                pass
-
-                        if row[6]:  # output_tokens_details
-                            try:
-                                output_details = json.loads(row[6])
-                            except json.JSONDecodeError:
-                                pass
-
-                        results.append(
-                            {
-                                "user_turn_number": row[0],
-                                "requests": row[1],
-                                "input_tokens": row[2],
-                                "output_tokens": row[3],
-                                "total_tokens": row[4],
-                                "input_tokens_details": input_details,
-                                "output_tokens_details": output_details,
-                            }
-                        )
-                    return results
+                        # Parse JSON details if present, preserving malformed-detail fallback.
+                        details = []
+                        for raw in row[5:7]:
+                            value = None
+                            if raw:
+                                try:
+                                    value = json.loads(raw)
+                                except json.JSONDecodeError:
+                                    pass
+                            details.append(value)
+                        result = {
+                            "requests": row[1],
+                            "input_tokens": row[2],
+                            "output_tokens": row[3],
+                            "total_tokens": row[4],
+                            "input_tokens_details": details[0],
+                            "output_tokens_details": details[1],
+                        }
+                        if user_turn_number is not None:
+                            return result
+                        results.append({"user_turn_number": row[0], **result})
+                    return {} if user_turn_number is not None else results
 
         result = await asyncio.to_thread(_get_turn_usage_sync)
 

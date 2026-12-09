@@ -38,7 +38,7 @@ from sqlalchemy import (
     Index,
     Integer,
     MetaData,
-    Select,
+    Select as Select,
     String,
     Table,
     Text,
@@ -59,6 +59,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import StaticPool
 
 from ...items import TResponseInputItem
+from ...memory._ordered_history import read_ordered_history as _read_ordered_history
 from ...memory.session import SessionABC, _CompactionSnapshot
 from ...memory.session_settings import (
     SessionSettings,
@@ -371,44 +372,22 @@ class SQLAlchemySession(SessionABC):
                     continue
             return items
 
-        def _latest_first_stmt(row_limit: int) -> Select[tuple[str]]:
-            # Use DESC + LIMIT to get the latest N
-            # then reverse later for chronological order.
-            return (
-                select(self._messages.c.message_data)
-                .where(self._messages.c.session_id == self.session_id)
-                .order_by(self._messages.c.id.desc())
-                .limit(row_limit)
-            )
-
         async with self._session() as sess:
-            if session_limit is None:
-                stmt = (
-                    select(self._messages.c.message_data)
-                    .where(self._messages.c.session_id == self.session_id)
-                    .order_by(self._messages.c.id.asc())
+
+            async def fetch(window: int | None) -> list[str]:
+                stmt = select(self._messages.c.message_data).where(
+                    self._messages.c.session_id == self.session_id
                 )
+                if window is None:
+                    stmt = stmt.order_by(self._messages.c.id.asc())
+                else:
+                    # Non-positive LIMIT behavior remains dialect-defined.
+                    stmt = stmt.order_by(self._messages.c.id.desc()).limit(window)
                 result = await sess.execute(stmt)
-                return await _decode_rows([row[0] for row in result.all()])
+                rows = [row[0] for row in result.all()]
+                return rows if window is None else rows[::-1]
 
-            if session_limit > 0:
-                # Expand the fetch window when corrupt rows sit among the newest entries so
-                # limit counts valid conversation items, matching pop_item and the SQLite
-                # backends.
-                window = session_limit
-                while True:
-                    result = await sess.execute(_latest_first_stmt(window))
-                    rows: list[str] = [row[0] for row in result.all()]
-                    items = await _decode_rows(rows[::-1])
-                    if len(items) >= session_limit:
-                        return items[-session_limit:]
-                    if len(rows) < window:
-                        return items
-                    window *= 2
-
-            # Preserve existing non-positive LIMIT semantics, which are dialect-defined.
-            result = await sess.execute(_latest_first_stmt(session_limit))
-            return await _decode_rows([row[0] for row in result.all()][::-1])
+            return await _read_ordered_history(fetch, _decode_rows, session_limit)
 
     _windowed_get_items = get_items
 
