@@ -41,6 +41,15 @@ DAPR_SESSION_EXAMPLE = "examples/memory/dapr_session_example.py"
 DEFAULT_REDIS_URL = "redis://localhost:6379/0"
 LOCAL_REDIS_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
+MCP_V2_EXAMPLES = {
+    "examples/mcp/manager_example/smoke_test.py",
+    "examples/mcp/sse_example/main.py",
+    "examples/mcp/sse_remote_example/main.py",
+    "examples/mcp/streamablehttp_custom_client_example/main.py",
+    "examples/mcp/streamablehttp_example/main.py",
+    "examples/sandbox/sandbox_agent_with_tools.py",
+}
+
 COMMON_PATH_HINTS = (
     Path.home() / ".local" / "bin",
     Path("/opt/homebrew/bin"),
@@ -93,9 +102,10 @@ DEFAULT_AUTO_SKIP = {
     "examples/sandbox/extensions/daytona/usaspending_text2sql/setup_db.py",
     "examples/sandbox/extensions/e2b_runner.py",
     "examples/sandbox/extensions/modal_runner.py",
-    # This local workflow gives model-selected shell commands access to the host.
+    # These examples give model-selected shell commands access to the host.
     "examples/sandbox/extensions/temporal/local_hello_workflow.py",
     "examples/sandbox/extensions/temporal/temporal_sandbox_agent.py",
+    "examples/sandbox/sandbox_agent_with_tools.py",
     # Vercel also requires its own provider credentials.
     "examples/sandbox/extensions/vercel_runner.py",
     "examples/sandbox/memory_s3.py",
@@ -134,7 +144,11 @@ class ExampleScript:
     @property
     def command(self) -> list[str]:
         # Run via module path so relative imports inside examples work.
-        command = build_uv_run_command()
+        if self.relpath in MCP_V2_EXAMPLES:
+            # These local servers require MCP v2. The default Blaxel extra requires v1.
+            command = ["uv", "run", "--isolated", "--with", "mcp==2.3.0"]
+        else:
+            command = build_uv_run_command()
         if self.relpath.startswith("examples/decisions/"):
             # These recipes need the native Decisions resource without changing the lockfile.
             command.extend(["--with", "openai>=3.26.0,<4"])

@@ -6,9 +6,9 @@ connections, including SSL certificates, proxy settings, and custom timeouts.
 
 import asyncio
 import os
-import shutil
 import socket
 import subprocess
+import sys
 import time
 from typing import Any, cast
 
@@ -102,12 +102,6 @@ async def main():
 
 
 if __name__ == "__main__":
-    # Let's make sure the user has uv installed
-    if not shutil.which("uv"):
-        raise RuntimeError(
-            "uv is not installed. Please install it: https://docs.astral.sh/uv/getting-started/installation/"
-        )
-
     # We'll run the Streamable HTTP server in a subprocess. Usually this would be a remote server, but for this
     # demo, we'll run it locally at STREAMABLE_HTTP_URL
     process: subprocess.Popen[Any] | None = None
@@ -117,11 +111,10 @@ if __name__ == "__main__":
 
         print(f"Starting Streamable HTTP server at {STREAMABLE_HTTP_URL} ...")
 
-        # Run `uv run server.py` to start the Streamable HTTP server
         env = os.environ.copy()
         env.setdefault("STREAMABLE_HTTP_HOST", STREAMABLE_HTTP_HOST)
         env.setdefault("STREAMABLE_HTTP_PORT", str(STREAMABLE_HTTP_PORT))
-        process = subprocess.Popen(["uv", "run", server_file], env=env)
+        process = subprocess.Popen([sys.executable, server_file], env=env)
         # Give it 3 seconds to start
         time.sleep(3)
 

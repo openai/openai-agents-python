@@ -51,11 +51,19 @@ def test_discovery_tags_ignore_checkout_directory(
 
 
 @pytest.mark.parametrize("auto_source", ["argument", "environment", "manual"])
-def test_local_temporal_runner_selection(
+@pytest.mark.parametrize(
+    "relpath",
+    [
+        "examples/sandbox/extensions/temporal/local_hello_workflow.py",
+        "examples/sandbox/sandbox_agent_with_tools.py",
+    ],
+)
+def test_host_shell_example_runner_selection(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     auto_source: str,
+    relpath: str,
 ) -> None:
     monkeypatch.delenv("EXAMPLES_AUTO_SKIP", raising=False)
     monkeypatch.setenv(
@@ -67,7 +75,7 @@ def test_local_temporal_runner_selection(
     args = [
         "run_examples.py",
         "--filter",
-        "local_hello_workflow",
+        str(Path(relpath)),
         "--logs-dir",
         str(tmp_path / "logs"),
         "--main-log",
@@ -84,7 +92,6 @@ def test_local_temporal_runner_selection(
     assert run_examples.main() == 0
 
     output = capsys.readouterr().out
-    relpath = "examples/sandbox/extensions/temporal/local_hello_workflow.py"
     assert f"- {'RUN ' if auto_source == 'manual' else 'SKIP'} {relpath}" in output
     if auto_source != "manual":
         assert "(skipped: auto-skip)" in output
@@ -189,6 +196,24 @@ async def test_local_temporal_entrypoint_refuses_auto_mode(
         start_server.assert_awaited_once()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="The example requires the Unix-only backend")
+@pytest.mark.asyncio
+async def test_sandbox_agent_with_tools_refuses_auto_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from examples.sandbox import sandbox_agent_with_tools
+
+    monkeypatch.setenv("EXAMPLES_INTERACTIVE_MODE", "AUTO")
+    monkeypatch.setenv("EXAMPLES_AUTO_SKIP", "examples/basic/hello_world.py")
+    start_server = Mock(side_effect=AssertionError("The MCP server must not start in auto mode"))
+    monkeypatch.setattr(sandbox_agent_with_tools, "MCPServerStdio", start_server)
+
+    with pytest.raises(SystemExit, match="cannot run in auto mode"):
+        await sandbox_agent_with_tools.main("unused", "unused")
+
+    start_server.assert_not_called()
+
+
 def test_default_auto_skip_excludes_prerequisite_bound_examples() -> None:
     expected = {
         "examples/sandbox/docker/mounts/azure_mount_read_write.py",
@@ -231,6 +256,33 @@ def test_example_command_runs_python_unbuffered(monkeypatch) -> None:
     )
 
     assert example.command == ["uv", "run", "python", "-u", "-m", "examples.basic.hello_world"]
+
+
+def test_local_mcp_examples_use_v2_without_conflicting_extras(monkeypatch) -> None:
+    monkeypatch.setenv("EXAMPLES_UV_EXTRAS", "blaxel")
+    for module in (
+        "examples.mcp.manager_example.smoke_test",
+        "examples.mcp.sse_example.main",
+        "examples.mcp.sse_remote_example.main",
+        "examples.mcp.streamablehttp_custom_client_example.main",
+        "examples.mcp.streamablehttp_example.main",
+        "examples.sandbox.sandbox_agent_with_tools",
+    ):
+        path = run_examples.ROOT_DIR.joinpath(*module.split(".")).with_suffix(".py")
+        assert run_examples.ExampleScript(path).command == [
+            "uv",
+            "run",
+            "--isolated",
+            "--with",
+            "mcp==2.3.0",
+            "python",
+            "-u",
+            "-m",
+            module,
+        ]
+
+    filesystem = run_examples.ROOT_DIR / "examples/mcp/filesystem_example/main.py"
+    assert run_examples.ExampleScript(filesystem).command[:4] == ["uv", "run", "--extra", "blaxel"]
 
 
 @pytest.mark.parametrize("extras", ["", "litellm"])

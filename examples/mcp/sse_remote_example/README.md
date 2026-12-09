@@ -5,7 +5,7 @@ Python port of the JS `examples/mcp/sse-example.ts`. By default it starts the bu
 Run it with:
 
 ```bash
-uv run python examples/mcp/sse_remote_example/main.py
+uv run --isolated --with mcp==2.3.0 python examples/mcp/sse_remote_example/main.py
 ```
 
 Prerequisites:
