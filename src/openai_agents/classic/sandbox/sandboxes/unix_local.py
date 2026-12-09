@@ -977,21 +977,9 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         normalized = self.normalize_path(path)
         if user is not None:
             command = ("ls", "-la", "--", str(normalized))
-            try:
-                result = await self._run_file_operation_as_user("ls", normalized, user=user)
-            except OSError as e:
-                raise ExecNonZeroError(
-                    ExecResult(stdout=b"", stderr=str(e).encode("utf-8"), exit_code=1),
-                    command=command,
-                    cause=e,
-                ) from e
-            if result.returncode:
-                raise ExecNonZeroError(
-                    ExecResult(
-                        stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode
-                    ),
-                    command=command,
-                )
+            result = await self._run_file_operation_as_user(
+                "ls", normalized, user=user, command_for_errors=command
+            )
             return [
                 FileEntry(
                     path=entry["path"],
@@ -1120,7 +1108,9 @@ class UnixLocalSandboxSession(BaseSandboxSession):
 
         workspace_path = self.normalize_path(path, for_write=True)
         if user is not None:
-            await self._write_stream_with_exec(workspace_path, payload.stream, user=user)
+            await self._run_file_operation_as_user(
+                "write", workspace_path, payload=payload.stream, user=user
+            )
             return
 
         try:
@@ -1142,23 +1132,13 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         normalized_destination = self._normalize_entry_path(destination, for_write=True)
         command = ("mv", "-f", "--", str(normalized_source), str(normalized_destination))
         if user is not None:
-            try:
-                result = await self._run_file_operation_as_user(
-                    "rename", normalized_source, normalized_destination, user=user
-                )
-            except OSError as e:
-                raise ExecNonZeroError(
-                    ExecResult(stdout=b"", stderr=str(e).encode("utf-8"), exit_code=1),
-                    command=command,
-                    cause=e,
-                ) from e
-            if result.returncode:
-                raise ExecNonZeroError(
-                    ExecResult(
-                        stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode
-                    ),
-                    command=command,
-                )
+            await self._run_file_operation_as_user(
+                "rename",
+                normalized_source,
+                normalized_destination,
+                user=user,
+                command_for_errors=command,
+            )
             return
         try:
             self._files.rename(normalized_source, normalized_destination)
@@ -1182,27 +1162,14 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         normalized_right = normalize(right)
         command = ("test", str(normalized_left), "-ef", str(normalized_right))
         if user is not None:
-            try:
-                result = await self._run_file_operation_as_user(
-                    "same_file",
-                    normalized_left,
-                    normalized_right,
-                    user=user,
-                    payload=b"1" if follow_symlinks else b"0",
-                )
-            except OSError as e:
-                raise ExecNonZeroError(
-                    ExecResult(stdout=b"", stderr=str(e).encode("utf-8"), exit_code=1),
-                    command=command,
-                    cause=e,
-                ) from e
-            if result.returncode:
-                raise ExecNonZeroError(
-                    ExecResult(
-                        stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode
-                    ),
-                    command=command,
-                )
+            result = await self._run_file_operation_as_user(
+                "same_file",
+                normalized_left,
+                normalized_right,
+                user=user,
+                payload=b"1" if follow_symlinks else b"0",
+                command_for_errors=command,
+            )
             return bool(json.loads(result.stdout))
         try:
             return self._files.same_file(
@@ -1240,8 +1207,11 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         requested = Path(path)
         target = self.normalize_path(requested.parent, for_write=True) / requested.name
         if user is not None:
-            await self._write_new_stream_with_exec(
-                target, payload.stream, user=user, owner_only=owner_only
+            await self._run_file_operation_as_user(
+                "write_new_private" if owner_only else "write_new",
+                target,
+                payload=payload.stream,
+                user=user,
             )
             return
 
@@ -1259,111 +1229,89 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         except OSError as e:
             raise WorkspaceArchiveWriteError(path=target, cause=e) from e
 
-    async def _write_new_stream_with_exec(
-        self,
-        path: Path,
-        stream: io.IOBase,
-        *,
-        user: str | User,
-        owner_only: bool = False,
-    ) -> None:
-        payload = stream.read()
-        if isinstance(payload, str):
-            payload = payload.encode("utf-8")
-        elif not isinstance(payload, bytes):
-            payload = bytes(payload)
-        try:
-            result = await self._run_file_operation_as_user(
-                "write_new_private" if owner_only else "write_new", path, user=user, payload=payload
-            )
-        except OSError as e:
-            raise WorkspaceArchiveWriteError(path=path, cause=e) from e
-        if result.returncode == _unix_local_file_ops._EXISTING_TARGET_EXIT_CODE:
-            raise FileExistsError(str(path))
-        if result.returncode == _unix_local_file_ops._INCOMPLETE_CREATE_EXIT_CODE:
-            raise WorkspaceArchiveWriteError(
-                path=path,
-                retryable=False,
-                message=_INCOMPLETE_CREATE_MESSAGE,
-            )
-        if result.returncode:
-            raise WorkspaceArchiveWriteError(
-                path=path,
-                context={
-                    "stderr": result.stderr.decode("utf-8", errors="replace"),
-                    "operation": "write_new",
-                },
-            )
-
-    async def _write_stream_with_exec(
-        self,
-        path: Path,
-        stream: io.IOBase,
-        *,
-        user: str | User,
-    ) -> None:
-        payload = stream.read()
-        if isinstance(payload, str):
-            payload = payload.encode("utf-8")
-        elif not isinstance(payload, bytes):
-            payload = bytes(payload)
-        try:
-            result = await self._run_file_operation_as_user(
-                "write", path, user=user, payload=payload
-            )
-        except OSError as e:
-            raise WorkspaceArchiveWriteError(path=path, cause=e) from e
-        if result.returncode:
-            raise WorkspaceArchiveWriteError(
-                path=path,
-                context={
-                    "stderr": result.stderr.decode("utf-8", errors="replace"),
-                    "operation": "write",
-                },
-            )
-
     async def _run_file_operation_as_user(
         self,
         operation: Literal["ls", "write", "write_new", "write_new_private", "rename", "same_file"],
         path: Path,
         *more_paths: Path,
         user: str | User,
-        payload: bytes = b"",
+        payload: bytes | io.IOBase = b"",
+        command_for_errors: tuple[str, ...] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
-        # Authorization is synchronous and captured for this operation before dispatch.
-        for_write = operation in ("write", "write_new", "write_new_private", "rename")
-        paths = [self._files.authorize(each, for_write=for_write) for each in (path, *more_paths)]
-        command = self._prepare_exec_command(
-            "python3",
-            "-I",
-            "-S",
-            "-c",
-            _USER_FILE_WORKER_SOURCE,
-            operation,
-            *(str(each) for each in paths),
-            shell=False,
-            user=user,
-        )
-        # Resolve sudo from trusted host configuration, never the workspace's command environment.
-        executable = shutil.which(command[0])
-        if executable is None:
-            raise FileNotFoundError(f"UnixLocal user dispatcher is unavailable: {command[0]}")
-        command[0] = executable
+        if not isinstance(payload, bytes):
+            raw = payload.read()
+            payload = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
 
-        # This trusted worker enforces the file boundary itself, like direct host file I/O.
-        # It does not execute workspace commands or load workspace Python modules.
-        def run_worker() -> subprocess.CompletedProcess[bytes]:
-            return subprocess.run(
-                command,
-                input=payload,
-                capture_output=True,
-                cwd="/",
-                env={"PATH": os.defpath},
-                start_new_session=True,
-                check=False,
+        try:
+            # Authorization is synchronous and captured for this operation before dispatch.
+            for_write = operation in ("write", "write_new", "write_new_private", "rename")
+            paths = [
+                self._files.authorize(each, for_write=for_write) for each in (path, *more_paths)
+            ]
+            command = self._prepare_exec_command(
+                "python3",
+                "-I",
+                "-S",
+                "-c",
+                _USER_FILE_WORKER_SOURCE,
+                operation,
+                *(str(each) for each in paths),
+                shell=False,
+                user=user,
             )
+            # Resolve sudo from trusted host configuration, never the workspace's
+            # command environment.
+            executable = shutil.which(command[0])
+            if executable is None:
+                raise FileNotFoundError(f"UnixLocal user dispatcher is unavailable: {command[0]}")
+            command[0] = executable
 
-        return await run_blocking_workspace_io(run_worker)
+            # This trusted worker enforces the file boundary itself, like direct host file I/O.
+            # It does not execute workspace commands or load workspace Python modules.
+            def run_worker() -> subprocess.CompletedProcess[bytes]:
+                return subprocess.run(
+                    command,
+                    input=payload,
+                    capture_output=True,
+                    cwd="/",
+                    env={"PATH": os.defpath},
+                    start_new_session=True,
+                    check=False,
+                )
+
+            result = await run_blocking_workspace_io(run_worker)
+        except OSError as exc:
+            if command_for_errors is None:
+                raise WorkspaceArchiveWriteError(path=path, cause=exc) from exc
+            raise ExecNonZeroError(
+                ExecResult(stdout=b"", stderr=str(exc).encode("utf-8"), exit_code=1),
+                command=command_for_errors,
+                cause=exc,
+            ) from exc
+
+        if result.returncode and command_for_errors is not None:
+            raise ExecNonZeroError(
+                ExecResult(stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode),
+                command=command_for_errors,
+            )
+        if operation in ("write_new", "write_new_private"):
+            if result.returncode == _unix_local_file_ops._EXISTING_TARGET_EXIT_CODE:
+                raise FileExistsError(str(path))
+            if result.returncode == _unix_local_file_ops._INCOMPLETE_CREATE_EXIT_CODE:
+                raise WorkspaceArchiveWriteError(
+                    path=path,
+                    retryable=False,
+                    message=_INCOMPLETE_CREATE_MESSAGE,
+                )
+        if result.returncode:
+            raise WorkspaceArchiveWriteError(
+                path=path,
+                context={
+                    "stderr": result.stderr.decode("utf-8", errors="replace"),
+                    "operation": "write" if operation == "write" else "write_new",
+                },
+            )
+        return result
 
     async def running(self) -> bool:
         return self._running

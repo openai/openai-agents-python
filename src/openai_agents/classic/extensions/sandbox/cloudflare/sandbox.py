@@ -17,11 +17,17 @@ import io
 import json
 import logging
 import os
+import re as _re
 import shlex
 import time
 import uuid
 from collections import deque
-from contextlib import suppress
+from collections.abc import AsyncIterator as _AsyncIterator
+from contextlib import (
+    AbstractAsyncContextManager as _AbstractAsyncContextManager,
+    asynccontextmanager as _asynccontextmanager,
+    suppress,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -240,39 +246,15 @@ class _SSELineDecoder:
                 data = data[1:]
         raw = self._buf + data
         self._buf = b""
-
-        lines: list[str] = []
-        i = 0
-        length = len(raw)
-        while i < length:
-            cr = raw.find(b"\r", i)
-            lf = raw.find(b"\n", i)
-
-            if cr == -1 and lf == -1:
-                self._buf = raw[i:]
-                break
-
-            if cr != -1 and (lf == -1 or cr < lf):
-                line = raw[i:cr]
-                if cr + 1 < length and raw[cr + 1 : cr + 2] == b"\n":
-                    i = cr + 2
-                elif cr + 1 == length:
-                    # A CR is a complete line ending on its own, so deliver the line now
-                    # rather than waiting to learn whether a LF follows. Only remember that
-                    # a LF opening the next chunk belongs to this CRLF; without that, the
-                    # LF reads as a blank line and dispatches the event early, splitting one
-                    # multi-line event into several.
-                    self._skip_leading_lf = True
-                    lines.append(line.decode("utf-8"))
-                    break
-                else:
-                    i = cr + 1
-                lines.append(line.decode("utf-8"))
-            else:
-                line = raw[i:lf]
-                i = lf + 1
-                lines.append(line.decode("utf-8"))
-
+        # Split the wire bytes before decoding UTF-8 so multibyte code points can
+        # straddle chunks. CRLF is one delimiter; either CR or LF also ends a line.
+        parts = _re.split(rb"\r\n|\r|\n", raw)
+        pending = parts.pop()
+        lines = [part.decode("utf-8") for part in parts]
+        self._buf = pending
+        # A trailing CR already delivered its line. Consume a possible LF in the
+        # next chunk instead of dispatching a false blank line between SSE fields.
+        self._skip_leading_lf = raw.endswith(b"\r")
         return lines
 
     def flush(self) -> list[str]:
@@ -1217,6 +1199,53 @@ class CloudflareSandboxSession(BaseSandboxSession):
     async def pty_terminate_all(self) -> None:
         await _terminate_all_pty_entries(self, self._pty_processes)
 
+    @_asynccontextmanager
+    async def _workspace_response(
+        self,
+        response: _AbstractAsyncContextManager[aiohttp.ClientResponse],
+        *,
+        path: Path,
+        error_cls: type[WorkspaceArchiveReadError] | type[WorkspaceArchiveWriteError],
+        file_request: bool = False,
+    ) -> _AsyncIterator[aiohttp.ClientResponse]:
+        """Own workspace response validation and translate transport failures once."""
+        try:
+            async with response as resp:
+                if resp.status != 200:
+                    body: dict[str, Any] = {}
+                    try:
+                        body = await resp.json(content_type=None)
+                    except Exception:
+                        pass
+                    if (
+                        file_request
+                        and error_cls is WorkspaceArchiveReadError
+                        and resp.status == 404
+                    ):
+                        raise WorkspaceReadNotFoundError(
+                            path=path, context={"message": body.get("error", "not found")}
+                        )
+                    path_escape = file_request and resp.status == 403
+                    raise error_cls(
+                        path=path,
+                        context={
+                            "reason": "path_escape" if path_escape else "http_error",
+                            "http_status": resp.status,
+                            "message": body.get(
+                                "error",
+                                "path escapes /workspace" if path_escape else f"HTTP {resp.status}",
+                            ),
+                        },
+                        retryable=False
+                        if path_escape
+                        else _cloudflare_retryability_for_status(resp.status),
+                    )
+                yield resp
+        except Exception as exc:
+            if isinstance(exc, (WorkspaceReadNotFoundError, error_cls)):
+                raise
+            raise error_cls(path=path, cause=exc) from exc
+
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         workspace_path = await self._validate_path_access(path)
         url_path = quote(sandbox_path_str(workspace_path).lstrip("/"), safe="/")
@@ -1263,55 +1292,13 @@ class CloudflareSandboxSession(BaseSandboxSession):
         url_path = quote(sandbox_path_str(workspace_path).lstrip("/"), safe="/")
         url = self._url(f"file/{url_path}")
 
-        try:
-            async with http.get(url, timeout=self._request_timeout()) as resp:
-                if resp.status == 404:
-                    body: dict[str, Any] = {}
-                    try:
-                        body = await resp.json(content_type=None)
-                    except Exception:
-                        pass
-                    raise WorkspaceReadNotFoundError(
-                        path=workspace_path,
-                        context={"message": body.get("error", "not found")},
-                    )
-                if resp.status == 403:
-                    body = {}
-                    try:
-                        body = await resp.json(content_type=None)
-                    except Exception:
-                        pass
-                    raise WorkspaceArchiveReadError(
-                        path=workspace_path,
-                        context={
-                            "reason": "path_escape",
-                            "http_status": resp.status,
-                            "message": body.get("error", "path escapes /workspace"),
-                        },
-                        retryable=False,
-                    )
-                if resp.status != 200:
-                    body = {}
-                    try:
-                        body = await resp.json(content_type=None)
-                    except Exception:
-                        pass
-                    raise WorkspaceArchiveReadError(
-                        path=workspace_path,
-                        context={
-                            "reason": "http_error",
-                            "http_status": resp.status,
-                            "message": body.get("error", f"HTTP {resp.status}"),
-                        },
-                        retryable=_cloudflare_retryability_for_status(resp.status),
-                    )
-                return io.BytesIO(self._decode_streamed_payload(await resp.read()))
-        except (WorkspaceReadNotFoundError, WorkspaceArchiveReadError):
-            raise
-        except aiohttp.ClientError as e:
-            raise WorkspaceArchiveReadError(path=workspace_path, cause=e) from e
-        except Exception as e:
-            raise WorkspaceArchiveReadError(path=workspace_path, cause=e) from e
+        async with self._workspace_response(
+            http.get(url, timeout=self._request_timeout()),
+            path=workspace_path,
+            error_cls=WorkspaceArchiveReadError,
+            file_request=True,
+        ) as resp:
+            return io.BytesIO(self._decode_streamed_payload(await resp.read()))
 
     async def write(
         self,
@@ -1337,49 +1324,18 @@ class CloudflareSandboxSession(BaseSandboxSession):
         url_path = quote(sandbox_path_str(workspace_path).lstrip("/"), safe="/")
         url = self._url(f"file/{url_path}")
 
-        try:
-            async with http.put(
+        async with self._workspace_response(
+            http.put(
                 url,
                 data=payload_bytes,
                 headers={"Content-Type": "application/octet-stream"},
                 timeout=self._request_timeout(),
-            ) as resp:
-                if resp.status == 403:
-                    body: dict[str, Any] = {}
-                    try:
-                        body = await resp.json(content_type=None)
-                    except Exception:
-                        pass
-                    raise WorkspaceArchiveWriteError(
-                        path=workspace_path,
-                        context={
-                            "reason": "path_escape",
-                            "http_status": resp.status,
-                            "message": body.get("error", "path escapes /workspace"),
-                        },
-                        retryable=False,
-                    )
-                if resp.status != 200:
-                    body = {}
-                    try:
-                        body = await resp.json(content_type=None)
-                    except Exception:
-                        pass
-                    raise WorkspaceArchiveWriteError(
-                        path=workspace_path,
-                        context={
-                            "reason": "http_error",
-                            "http_status": resp.status,
-                            "message": body.get("error", f"HTTP {resp.status}"),
-                        },
-                        retryable=_cloudflare_retryability_for_status(resp.status),
-                    )
-        except WorkspaceArchiveWriteError:
-            raise
-        except aiohttp.ClientError as e:
-            raise WorkspaceArchiveWriteError(path=workspace_path, cause=e) from e
-        except Exception as e:
-            raise WorkspaceArchiveWriteError(path=workspace_path, cause=e) from e
+            ),
+            path=workspace_path,
+            error_cls=WorkspaceArchiveWriteError,
+            file_request=True,
+        ):
+            pass
 
     async def running(self) -> bool:
         http = self._session()
@@ -1411,30 +1367,12 @@ class CloudflareSandboxSession(BaseSandboxSession):
 
         http = self._session()
         url = self._url("persist")
-        try:
-            async with http.post(url, params=params, timeout=self._request_timeout()) as resp:
-                if resp.status != 200:
-                    body: dict[str, Any] = {}
-                    try:
-                        body = await resp.json(content_type=None)
-                    except Exception:
-                        pass
-                    raise WorkspaceArchiveReadError(
-                        path=root,
-                        context={
-                            "reason": "http_error",
-                            "http_status": resp.status,
-                            "message": body.get("error", f"HTTP {resp.status}"),
-                        },
-                        retryable=_cloudflare_retryability_for_status(resp.status),
-                    )
-                return io.BytesIO(self._decode_streamed_payload(await resp.read()))
-        except WorkspaceArchiveReadError:
-            raise
-        except aiohttp.ClientError as e:
-            raise WorkspaceArchiveReadError(path=root, cause=e) from e
-        except Exception as e:
-            raise WorkspaceArchiveReadError(path=root, cause=e) from e
+        async with self._workspace_response(
+            http.post(url, params=params, timeout=self._request_timeout()),
+            path=root,
+            error_cls=WorkspaceArchiveReadError,
+        ) as resp:
+            return io.BytesIO(self._decode_streamed_payload(await resp.read()))
 
     async def _hydrate_workspace_via_http(self, data: io.IOBase) -> None:
         root = self._workspace_root_path()
@@ -1473,34 +1411,17 @@ class CloudflareSandboxSession(BaseSandboxSession):
         root = self._workspace_root_path()
         http = self._session()
         url = self._url("hydrate")
-        try:
-            async with http.post(
+        async with self._workspace_response(
+            http.post(
                 url,
                 data=payload,
                 headers={"Content-Type": "application/octet-stream"},
                 timeout=self._request_timeout(),
-            ) as resp:
-                if resp.status != 200:
-                    body: dict[str, Any] = {}
-                    try:
-                        body = await resp.json(content_type=None)
-                    except Exception:
-                        pass
-                    raise WorkspaceArchiveWriteError(
-                        path=root,
-                        context={
-                            "reason": "http_error",
-                            "http_status": resp.status,
-                            "message": body.get("error", f"HTTP {resp.status}"),
-                        },
-                        retryable=_cloudflare_retryability_for_status(resp.status),
-                    )
-        except WorkspaceArchiveWriteError:
-            raise
-        except aiohttp.ClientError as e:
-            raise WorkspaceArchiveWriteError(path=root, cause=e) from e
-        except Exception as e:
-            raise WorkspaceArchiveWriteError(path=root, cause=e) from e
+            ),
+            path=root,
+            error_cls=WorkspaceArchiveWriteError,
+        ):
+            pass
 
     @redact_mount_error_data
     async def persist_workspace(self) -> io.IOBase:
