@@ -724,7 +724,7 @@
   <span class="md-ellipsis">
     
   
-    Realtime agents 가이드
+    실시간 에이전트 가이드
   
 
     
@@ -1467,7 +1467,7 @@
   <a href="#shared-patterns-across-transports" class="md-nav__link">
     <span class="md-ellipsis">
       
-        전송 방식 공통 패턴
+        전송 방식 간 공통 패턴
       
     </span>
   </a>
@@ -1573,7 +1573,7 @@
   <a href="#credentials-across-handoffs" class="md-nav__link">
     <span class="md-ellipsis">
       
-        핸드오프 전후의 자격 증명
+        핸드오프 간 자격 증명
       
     </span>
   </a>
@@ -1964,7 +1964,7 @@
   <a href="#shared-patterns-across-transports" class="md-nav__link">
     <span class="md-ellipsis">
       
-        전송 방식 공통 패턴
+        전송 방식 간 공통 패턴
       
     </span>
   </a>
@@ -2070,7 +2070,7 @@
   <a href="#credentials-across-handoffs" class="md-nav__link">
     <span class="md-ellipsis">
       
-        핸드오프 전후의 자격 증명
+        핸드오프 간 자격 증명
       
     </span>
   </a>
@@ -2311,20 +2311,19 @@
 
 
 <h1 id="model-context-protocol-mcp">Model context protocol (MCP)</h1>
-<p><a href="https://modelcontextprotocol.io/introduction">Model context protocol</a> (MCP)은 애플리케이션이 언어 모델에 도구와
-컨텍스트를 제공하는 방식을 표준화합니다. 공식 문서에서는 다음과 같이 설명합니다.</p>
+<p><a href="https://modelcontextprotocol.io/introduction">Model context protocol</a>(MCP)은 애플리케이션이 언어 모델에 도구와 컨텍스트를 제공하는 방식을 표준화합니다. 공식 문서에서는 다음과 같이 설명합니다.</p>
 <blockquote>
 <p>MCP는 애플리케이션이 LLM에 컨텍스트를 제공하는 방식을 표준화하는 개방형 프로토콜입니다. MCP를 AI
-애플리케이션용 USB-C 포트라고 생각하면 됩니다. USB-C가 기기를 다양한 주변 장치 및 액세서리에 연결하는 표준화된 방식을 제공하는 것처럼, MCP는
-AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 방식을 제공합니다.</p>
+애플리케이션용 USB-C 포트라고 생각할 수 있습니다. USB-C가 기기를 다양한 주변 장치 및 액세서리에 연결하는 표준화된 방법을 제공하는 것처럼, MCP는
+AI 모델을 서로 다른 데이터 소스와 도구에 연결하는 표준화된 방법을 제공합니다.</p>
 </blockquote>
-<p>Agents Python SDK는 여러 MCP 전송 방식을 지원합니다. 따라서 기존 MCP 서버를 재사용하거나 직접 서버를 구축하여 파일 시스템, HTTP 또는 커넥터 기반 도구를 에이전트에 제공할 수 있습니다.</p>
+<p>Agents Python SDK는 여러 MCP 전송 방식을 지원합니다. 이를 통해 기존 MCP 서버를 재사용하거나 자체 서버를 구축하여 파일 시스템, HTTP 또는 커넥터 기반 도구를 에이전트에 제공할 수 있습니다.</p>
 <div class="admonition warning">
 <p class="admonition-title">연결 전 MCP 서버 신뢰성 확인</p>
-<p>MCP 도구는 모델 컨텍스트의 데이터를 노출하고 사용자가 제공한 자격 증명으로 작업을 수행할 수 있습니다. 신뢰할 수 있는 서버에만 연결하고, 최소 권한 자격 증명을 사용하며, 액세스 토큰은 URL이 아닌 인증 필드나 헤더에 보관하고, 민감한 작업에는 승인을 요구하세요. <a href="https://developers.openai.com/api/docs/guides/tools-connectors-mcp#risks-and-safety">OpenAI MCP 보안 지침</a>을 참고하세요.</p>
+<p>MCP 도구는 모델 컨텍스트의 데이터를 노출하고 제공된 자격 증명을 사용하여 작업을 수행할 수 있습니다. 신뢰할 수 있는 서버에만 연결하고, 최소 권한 자격 증명을 사용하며, 액세스 토큰은 URL이 아닌 권한 부여 필드 또는 헤더에 보관하고, 민감한 작업에는 승인을 요구하세요. <a href="https://developers.openai.com/api/docs/guides/tools-connectors-mcp#risks-and-safety">OpenAI MCP 보안 지침</a>을 참고하세요.</p>
 </div>
 <h2 id="choosing-an-mcp-integration">MCP 통합 선택</h2>
-<p>MCP 서버를 에이전트에 연결하기 전에 도구 호출을 어디에서 실행해야 하는지, 어떤 전송 방식에 접근할 수 있는지 결정하세요. 아래 표에는 Python SDK가 지원하는 옵션이 요약되어 있습니다.</p>
+<p>MCP 서버를 에이전트에 연결하기 전에 도구 호출을 실행할 위치와 접근할 수 있는 전송 방식을 결정하세요. 아래 표에는 Python SDK가 지원하는 옵션이 요약되어 있습니다.</p>
 <table>
 <thead>
 <tr>
@@ -2334,7 +2333,7 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </thead>
 <tbody>
 <tr>
-<td>OpenAI의 Responses API가 모델을 대신하여 공개적으로 접근 가능한 MCP 서버를 호출하도록 설정</td>
+<td>OpenAI의 Responses API가 모델을 대신해 공개적으로 접근 가능한 MCP 서버를 호출하도록 설정</td>
 <td><a class="autorefs autorefs-internal" title="HostedMCPTool
 
 
@@ -2351,28 +2350,28 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 <td><a class="autorefs autorefs-internal" title="MCPServerSse" href="../../ref/mcp/server/#agents.mcp.server.MCPServerSse"><code>MCPServerSse</code></a>를 통한 <strong>SSE 지원 HTTP MCP 서버</strong></td>
 </tr>
 <tr>
-<td>로컬 프로세스를 시작하고 stdin/stdout을 통해 통신</td>
+<td>로컬 프로세스를 실행하고 stdin/stdout을 통해 통신</td>
 <td><a class="autorefs autorefs-internal" title="MCPServerStdio" href="../../ref/mcp/server/#agents.mcp.server.MCPServerStdio"><code>MCPServerStdio</code></a>을 통한 <strong>stdio MCP 서버</strong></td>
 </tr>
 </tbody>
 </table>
-<p>아래 섹션에서는 각 옵션과 구성 방법, 그리고 어떤 경우에 특정 전송 방식을 선택해야 하는지 설명합니다.</p>
-<p>원격 MCP 서버의 경우 서버 제공업체 문서에서 엔드포인트 URL과 인증 요구 사항을 확인하세요. <a href="https://registry.modelcontextprotocol.io/">공식 MCP Registry</a>에서도 공개된 서버를 찾을 수 있습니다. 제공업체의 웹사이트 URL과 다를 수 있는 MCP 엔드포인트 URL을 사용하여 SDK를 구성하세요.</p>
+<p>아래 섹션에서는 각 옵션과 구성 방법, 그리고 특정 전송 방식을 다른 방식보다 우선해야 하는 경우를 설명합니다.</p>
+<p>원격 MCP 서버의 경우 서버 제공자의 문서에서 엔드포인트 URL과 인증 요구 사항을 확인하세요. 공개된 서버는 <a href="https://registry.modelcontextprotocol.io/">공식 MCP Registry</a>에서도 찾을 수 있습니다. 제공자의 웹사이트 URL과 다를 수 있는 MCP 엔드포인트 URL로 SDK를 구성하세요.</p>
 <h2 id="mcp-python-sdk-v1-and-v2">MCP Python SDK v1 및 v2</h2>
-<p>Agents SDK는 <code>mcp&gt;=1.19.0,&lt;3</code> 종속성 범위를 통해 <code>mcp</code> Python 패키지의 두 주요 버전을 모두 지원합니다. 설치된 <code>mcp</code> 패키지 버전은 서버와 협상되는 MCP 프로토콜 버전과 별개입니다. Agents SDK는 설치된 패키지의 메이저 버전을 감지하고 stdio, SSE 및 Streamable HTTP 연결에 자동으로 맞추므로 일반적인 서버 구성에서는 버전을 전환할 필요가 없습니다.</p>
-<p>MCP Python SDK v2가 설치되어 있으면 Agents SDK는 구성된 로컬 전송 방식에 <code>mode="auto"</code>을 적용하여 v2 <code>mcp.Client</code>을 생성합니다. 클라이언트는 먼저 설치된 MCP SDK가 지원하는 최신 프로토콜 버전으로 <code>server/discover</code> 프로브를 전송합니다. 최신 서버는 프로브에 응답하고 클라이언트는 그 결과를 채택합니다. 이전 서버가 <code>server/discover</code>을 지원하지 않으면 클라이언트는 레거시 <code>initialize</code> 핸드셰이크로 대체하고 여기서 협상된 프로토콜 버전을 사용합니다. 따라서 MCP Python SDK v2를 설치해도 모든 연결에서 최신 MCP 프로토콜 버전을 사용하도록 강제되지는 않습니다. MCP Python SDK의 <a href="https://py.sdk.modelcontextprotocol.io/protocol-versions/">프로토콜 버전 협상 가이드</a>를 참고하세요.</p>
-<p>대부분의 애플리케이션에서는 종속성 해결 도구가 호환되는 버전을 선택하도록 하는 것이 좋습니다. 애플리케이션에서 특정 메이저 버전을 유지해야 한다면 <code>openai-agents</code>과 함께 명시적인 제약 조건을 추가하세요.</p>
+<p>Agents SDK는 <code>mcp&gt;=1.19.0,&lt;3</code> 종속성 범위를 통해 <code>mcp</code> Python 패키지의 두 주요 버전을 모두 지원합니다. 설치된 <code>mcp</code> 패키지 버전은 서버와 협상되는 MCP 프로토콜 버전과 별개입니다. Agents SDK는 설치된 패키지의 메이저 버전을 감지하여 stdio, SSE 및 Streamable HTTP 연결을 자동으로 조정하므로 일반적인 서버 구성에는 버전 전환 설정이 필요하지 않습니다.</p>
+<p>MCP Python SDK v2가 설치된 경우 Agents SDK는 구성된 로컬 전송 방식에 <code>mode="auto"</code>을 적용한 v2 <code>mcp.Client</code>을 생성합니다. 클라이언트는 먼저 설치된 MCP SDK가 지원하는 최신 프로토콜 버전으로 <code>server/discover</code> 프로브를 전송합니다. 최신 서버는 이 프로브에 응답하고 클라이언트는 해당 결과를 채택합니다. 이전 서버가 <code>server/discover</code>을 지원하지 않으면 클라이언트는 레거시 <code>initialize</code> 핸드셰이크로 대체하고 여기서 협상된 프로토콜 버전을 사용합니다. 따라서 MCP Python SDK v2를 설치하더라도 모든 연결이 최신 MCP 프로토콜 버전을 사용하도록 강제되지는 않습니다. MCP Python SDK의 <a href="https://py.sdk.modelcontextprotocol.io/protocol-versions/">프로토콜 버전 협상 가이드</a>를 참고하세요.</p>
+<p>대부분의 애플리케이션에서는 종속성 해결 도구가 호환되는 버전을 선택하도록 해야 합니다. 애플리케이션이 특정 메이저 버전을 유지해야 한다면 <code>openai-agents</code>과 함께 명시적인 제약 조건을 추가하세요.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c1"># MCP Python SDK v1</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">&quot;mcp&gt;=1.19.0,&lt;2&quot;</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="c1"># MCP Python SDK v2</span>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">&quot;mcp&gt;=2,&lt;3&quot;</span>
 </span></code></pre></div>
-<p>HTTP 전송 방식 사용자 지정에는 설치된 MCP 패키지가 소유한 HTTP 스택을 사용해야 합니다.</p>
+<p>HTTP 전송 방식 사용자 정의에는 설치된 MCP 패키지가 소유한 HTTP 스택을 사용해야 합니다.</p>
 <table>
 <thead>
 <tr>
-<th>사용자 지정</th>
+<th>사용자 정의</th>
 <th>MCP Python SDK v1</th>
 <th>MCP Python SDK v2</th>
 </tr>
@@ -2395,15 +2394,15 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </tr>
 </tbody>
 </table>
-<p>가능하면 아래 Streamable HTTP 예제와 같이 <code>Authorization</code> 헤더를 사용하세요. <code>Authorization</code> 헤더는 두 패키지 버전에서 변경 없이 작동합니다. 애플리케이션에서 <code>params["auth"]</code> 또는 <code>params["httpx_client_factory"]</code>을 제공하는 경우 해당 값에는 설치된 <code>mcp</code> 패키지 메이저 버전의 HTTP 타입을 사용해야 합니다. 애플리케이션에서 <code>MCPServerStreamableHttp</code>의 <code>params["ignore_initialized_notification_failure"] = True</code>을 설정한 경우 업그레이드하기 전에 <code>mcp&lt;2</code>을 유지하거나 해당 옵션을 비활성화해야 합니다.</p>
+<p>가능하면 아래 Streamable HTTP 예제와 같이 <code>Authorization</code> 헤더를 사용하세요. <code>Authorization</code> 헤더는 두 패키지 버전 모두에서 변경 없이 작동합니다. 애플리케이션이 <code>params["auth"]</code> 또는 <code>params["httpx_client_factory"]</code>를 제공하는 경우 해당 값은 설치된 <code>mcp</code> 패키지의 메이저 버전에 맞는 HTTP 타입을 사용해야 합니다. 애플리케이션이 <code>MCPServerStreamableHttp</code>의 <code>params["ignore_initialized_notification_failure"] = True</code>을 설정하는 경우 업그레이드하기 전에 <code>mcp&lt;2</code>을 유지하거나 해당 옵션을 비활성화해야 합니다.</p>
 <p>OpenAI Responses API가 원격 MCP 연결을 관리하므로 이러한 로컬 <code>mcp</code> 종속성 요구 사항은 <a class="autorefs autorefs-internal" title="HostedMCPTool
 
 
   
       dataclass
-  " href="../../ref/tool/#agents.tool.HostedMCPTool"><code>HostedMCPTool</code></a>에는 적용되지 않습니다.</p>
+  " href="../../ref/tool/#agents.tool.HostedMCPTool"><code>HostedMCPTool</code></a>에 적용되지 않습니다.</p>
 <h2 id="agent-level-mcp-configuration">에이전트 수준 MCP 구성</h2>
-<p>전송 방식을 선택하는 것 외에도 <code>Agent.mcp_config</code>을 설정하여 MCP 도구가 준비되는 방식을 조정할 수 있습니다.</p>
+<p>전송 방식 선택 외에도 <code>Agent.mcp_config</code>을 설정하여 MCP 도구가 준비되는 방식을 조정할 수 있습니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
@@ -2422,35 +2421,35 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span></code></pre></div>
 <p>참고:</p>
 <ul>
-<li><code>convert_schemas_to_strict</code>은 최선형(best-effort)으로 동작합니다. 스키마를 변환할 수 없으면 원래 스키마가 사용됩니다.</li>
-<li><code>failure_error_function</code>은 MCP 도구 호출 실패를 모델에 표시하는 방식을 제어합니다.</li>
-<li><code>failure_error_function</code>이 설정되지 않은 경우 SDK는 기본 도구 오류 포매터를 사용합니다.</li>
+<li><code>convert_schemas_to_strict</code>은 최선형 방식으로 동작합니다. 스키마를 변환할 수 없으면 원래 스키마가 사용됩니다.</li>
+<li><code>failure_error_function</code>은 MCP 도구 호출 실패가 모델에 표시되는 방식을 제어합니다.</li>
+<li><code>failure_error_function</code>이 설정되지 않으면 SDK는 기본 도구 오류 포매터를 사용합니다.</li>
 <li>서버 수준의 <code>failure_error_function</code>은 해당 서버에 대해 <code>Agent.mcp_config["failure_error_function"]</code>을 재정의합니다.</li>
-<li><code>include_server_in_tool_names</code>은 명시적으로 활성화해야 합니다. 활성화하면 각 로컬 MCP 도구가 결정론적인 서버 접두사 이름으로 모델에 노출되므로 여러 MCP 서버가 같은 이름의 도구를 게시할 때 충돌을 방지하는 데 도움이 됩니다. 생성된 이름은 ASCII에 안전하고 <code>FunctionTool</code> 인스턴스의 이름 길이 제한을 준수하며, 동일한 에이전트에 구성된 로컬 <code>FunctionTool</code> 인스턴스의 이름이나 활성화된 핸드오프와 충돌하지 않습니다. SDK는 원래 서버에서 원래 MCP 도구 이름을 사용하여 계속 호출합니다.</li>
+<li><code>include_server_in_tool_names</code>은 명시적으로 활성화해야 합니다. 활성화하면 각 로컬 MCP 도구가 결정론적인 서버 접두사 이름으로 모델에 노출되므로 여러 MCP 서버가 같은 이름의 도구를 게시할 때 충돌을 방지하는 데 도움이 됩니다. 생성된 이름은 ASCII에서 안전하고 <code>FunctionTool</code> 인스턴스의 이름 길이 제한을 준수하며, 같은 에이전트에 있는 로컬 <code>FunctionTool</code> 인스턴스의 구성된 이름이나 활성화된 핸드오프와 충돌하지 않습니다. SDK는 여전히 원래 서버에서 원래 MCP 도구 이름을 호출합니다.</li>
 </ul>
-<h2 id="shared-patterns-across-transports">전송 방식 공통 패턴</h2>
-<p>전송 방식을 선택한 후에는 대부분의 통합에서 다음과 같은 사항을 결정해야 합니다.</p>
+<h2 id="shared-patterns-across-transports">전송 방식 간 공통 패턴</h2>
+<p>전송 방식을 선택한 후에는 대부분의 통합에서 다음과 같은 동일한 후속 결정을 내려야 합니다.</p>
 <ul>
-<li>일부 도구만 노출하는 방법(<a href="#tool-filtering">도구 필터링</a>)</li>
+<li>도구의 일부만 노출하는 방법(<a href="#tool-filtering">도구 필터링</a>)</li>
 <li>서버가 재사용 가능한 프롬프트도 제공하는지 여부(<a href="#prompts">프롬프트</a>)</li>
 <li><code>list_tools()</code>을 캐시할지 여부(<a href="#caching">캐싱</a>)</li>
 <li>MCP 활동이 트레이스에 표시되는 방식(<a href="#tracing">트레이싱</a>)</li>
 </ul>
-<p>로컬 MCP 서버(<code>MCPServerStdio</code>, <code>MCPServerSse</code>, <code>MCPServerStreamableHttp</code>)에서는 승인 정책과 호출별 <code>_meta</code> 페이로드도 공통 개념입니다. Streamable HTTP 섹션에서 가장 완전한 예제를 제공하며, 동일한 패턴이 다른 로컬 전송 방식에도 적용됩니다.</p>
+<p>로컬 MCP 서버(<code>MCPServerStdio</code>, <code>MCPServerSse</code>, <code>MCPServerStreamableHttp</code>)에서는 승인 정책과 호출별 <code>_meta</code> 페이로드도 공통 개념입니다. Streamable HTTP 섹션에서 가장 완전한 예제를 제공하며, 다른 로컬 전송 방식에도 동일한 패턴이 적용됩니다.</p>
 <h2 id="1-hosted-mcp-server-tools">1. 호스티드 MCP 서버 도구</h2>
-<p>호스티드 툴은 전체 도구 왕복 과정을 OpenAI 인프라에서 처리합니다. 코드에서 도구 목록을 가져오고 호출하는 대신 <a class="autorefs autorefs-internal" title="HostedMCPTool
+<p>호스티드 툴은 전체 도구 왕복 과정을 OpenAI 인프라에서 처리합니다. 코드에서 도구를 나열하고 호출하는 대신 <a class="autorefs autorefs-internal" title="HostedMCPTool
 
 
   
       dataclass
-  " href="../../ref/tool/#agents.tool.HostedMCPTool"><code>HostedMCPTool</code></a>이 서버 레이블과 선택적 커넥터 메타데이터를 Responses API로 전달합니다. 모델은 Python 프로세스에 대한 추가 콜백 없이 원격 서버의 도구 목록을 가져와 호출합니다. 현재 호스티드 툴은 Responses API의 호스티드 MCP 통합을 지원하는 OpenAI 모델에서 작동합니다.</p>
+  " href="../../ref/tool/#agents.tool.HostedMCPTool"><code>HostedMCPTool</code></a>이 서버 레이블과 선택적 커넥터 메타데이터를 Responses API로 전달합니다. 모델은 Python 프로세스에 추가 콜백을 보내지 않고 원격 서버의 도구를 나열하고 호출합니다. 현재 호스티드 툴은 Responses API의 호스티드 MCP 통합을 지원하는 OpenAI 모델에서 작동합니다.</p>
 <h3 id="basic-hosted-mcp-tool">기본 호스티드 MCP 도구</h3>
 <p>에이전트의 <code>tools</code> 목록에 <a class="autorefs autorefs-internal" title="HostedMCPTool
 
 
   
       dataclass
-  " href="../../ref/tool/#agents.tool.HostedMCPTool"><code>HostedMCPTool</code></a>을 추가하여 호스티드 툴을 생성합니다. <code>tool_config</code>
+  " href="../../ref/tool/#agents.tool.HostedMCPTool"><code>HostedMCPTool</code></a>을 추가하여 호스티드 툴을 생성하세요. <code>tool_config</code>
 딕셔너리는 REST API로 전송할 JSON을 그대로 반영합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
@@ -2482,16 +2481,15 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span><span id="__span-2-28"><a id="__codelineno-2-28" name="__codelineno-2-28" href="#__codelineno-2-28"></a>
 </span><span id="__span-2-29"><a id="__codelineno-2-29" name="__codelineno-2-29" href="#__codelineno-2-29"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
-<p>호스티드 서버는 도구를 자동으로 노출하므로 <code>mcp_servers</code>에 추가하지 않아도 됩니다.</p>
-<p>호스티드 툴 검색에서 호스티드 MCP 서버를 지연 로드하도록 하려면 <code>tool_config["defer_loading"] = True</code>을 설정하고 에이전트에 <a class="autorefs autorefs-internal" title="ToolSearchTool
+<p>호스팅된 서버는 도구를 자동으로 노출하므로 <code>mcp_servers</code>에 추가하지 않습니다.</p>
+<p>호스티드 도구 검색이 호스티드 MCP 서버를 지연 로드하도록 하려면 <code>tool_config["defer_loading"] = True</code>을 설정하고 에이전트에 <a class="autorefs autorefs-internal" title="ToolSearchTool
 
 
   
       dataclass
-  " href="../../ref/tool/#agents.tool.ToolSearchTool"><code>ToolSearchTool</code></a>을 추가하세요. 이 기능은 OpenAI Responses 모델에서만 지원됩니다. 전체 도구 검색 설정과 제약 조건은 <a href="../tools/#hosted-tool-search">도구</a>를 참고하세요.</p>
+  " href="../../ref/tool/#agents.tool.ToolSearchTool"><code>ToolSearchTool</code></a>을 추가하세요. 이는 OpenAI Responses 모델에서만 지원됩니다. 전체 도구 검색 설정과 제약 조건은 <a href="../tools/#hosted-tool-search">도구</a>를 참고하세요.</p>
 <h3 id="streaming-hosted-mcp-results">호스티드 MCP 결과 스트리밍</h3>
-<p>호스티드 툴은 함수 도구와 정확히 동일한 방식으로 결과 스트리밍을 지원합니다. 모델이 아직 작업 중인 동안
-증분 MCP 출력을 사용하려면 <code>Runner.run_streamed</code>을 사용하세요.</p>
+<p>호스티드 툴은 함수 도구와 정확히 같은 방식으로 결과 스트리밍을 지원합니다. 모델이 계속 작업하는 동안 증분 MCP 출력을 사용하려면 <code>Runner.run_streamed</code>을 사용하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Summarise this repository&#39;s top languages&quot;</span><span class="p">)</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>    <span class="k">if</span> <span class="n">event</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;run_item_stream_event&quot;</span><span class="p">:</span>
@@ -2499,10 +2497,10 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="optional-approval-flows">선택적 승인 흐름</h3>
-<p>서버가 민감한 작업을 수행할 수 있는 경우 각 도구 실행 전에 사람 또는 프로그램의 승인을 요구할 수 있습니다. <code>tool_config</code>에서 단일 정책(<code>"always"</code>, <code>"never"</code>) 또는 도구 이름을 정책에 매핑하는 딕셔너리를 사용하여 <code>require_approval</code>을 구성하세요. Python 내부에서 결정하려면 <code>on_approval_request</code> 콜백을 제공하세요.</p>
+<p>서버가 민감한 작업을 수행할 수 있다면 각 도구를 실행하기 전에 사람 또는 프로그램의 승인을 요구할 수 있습니다. <code>tool_config</code>에서 <code>require_approval</code>을 단일 정책(<code>"always"</code>, <code>"never"</code>) 또는 도구 이름을 정책에 매핑하는 딕셔너리로 구성하세요. Python 내부에서 결정을 내리려면 <code>on_approval_request</code> 콜백을 제공하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">MCPToolApprovalFunctionResult</span><span class="p">,</span> <span class="n">MCPToolApprovalRequest</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>
-</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">SAFE_TOOLS</span> <span class="o">=</span> <span class="p">{</span><span class="s2">&quot;read_wiki_structure&quot;</span><span class="p">,</span> <span class="s2">&quot;read_wiki_contents&quot;</span><span class="p">,</span> <span class="s2">&quot;ask_question&quot;</span><span class="p">}</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">SAFE_TOOLS</span> <span class="o">=</span> <span class="p">{</span><span class="s2">&quot;read_wiki_structure&quot;</span><span class="p">,</span> <span class="s2">&quot;read_wiki_contents&quot;</span><span class="p">,</span> <span class="s2">&quot;ask_wiki_question&quot;</span><span class="p">}</span>
 </span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>
 </span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>
 </span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="k">def</span><span class="w"> </span><span class="nf">approve_tool</span><span class="p">(</span><span class="n">request</span><span class="p">:</span> <span class="n">MCPToolApprovalRequest</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">MCPToolApprovalFunctionResult</span><span class="p">:</span>
@@ -2526,9 +2524,9 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span><span id="__span-4-24"><a id="__codelineno-4-24" name="__codelineno-4-24" href="#__codelineno-4-24"></a>    <span class="p">],</span>
 </span><span id="__span-4-25"><a id="__codelineno-4-25" name="__codelineno-4-25" href="#__codelineno-4-25"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>콜백은 동기 또는 비동기일 수 있으며, 모델이 실행을 계속하기 위해 승인 데이터가 필요할 때마다 호출됩니다.</p>
+<p>콜백은 동기식 또는 비동기식일 수 있으며 모델이 실행을 계속하기 위해 승인 데이터가 필요할 때마다 호출됩니다.</p>
 <h3 id="connector-backed-hosted-servers">커넥터 기반 호스티드 서버</h3>
-<p>호스티드 MCP는 OpenAI 커넥터도 지원합니다. <code>server_url</code>을 지정하는 대신 <code>connector_id</code>과 액세스 토큰을 제공하세요. Responses API가 인증을 처리하고 호스티드 서버가 커넥터의 도구를 노출합니다.</p>
+<p>호스티드 MCP는 OpenAI 커넥터도 지원합니다. <code>server_url</code>을 지정하는 대신 <code>connector_id</code>와 액세스 토큰을 제공하세요. Responses API가 인증을 처리하고 호스팅된 서버가 커넥터의 도구를 노출합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="n">HostedMCPTool</span><span class="p">(</span>
@@ -2541,9 +2539,9 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span><span id="__span-5-10"><a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a>    <span class="p">}</span>
 </span><span id="__span-5-11"><a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>스트리밍, 승인 및 커넥터를 포함하여 완전히 작동하는 호스티드 툴 샘플은 <a href="https://github.com/openai/openai-agents-python/tree/main/examples/hosted_mcp"><code>examples/hosted_mcp</code></a>에서 확인할 수 있습니다.</p>
+<p>스트리밍, 승인 및 커넥터를 포함하여 완전히 작동하는 호스티드 툴 샘플은 <a href="https://github.com/openai/openai-agents-python/tree/main/examples/hosted_mcp"><code>examples/hosted_mcp</code></a>에 있습니다.</p>
 <h2 id="2-streamable-http-mcp-servers">2. Streamable HTTP MCP 서버</h2>
-<p>네트워크 연결을 직접 관리하려면 <a class="autorefs autorefs-internal" title="MCPServerStreamableHttp" href="../../ref/mcp/server/#agents.mcp.server.MCPServerStreamableHttp"><code>MCPServerStreamableHttp</code></a>을 사용하세요. Streamable HTTP 서버는 전송 방식을 직접 제어하거나 짧은 지연 시간을 유지하면서 자체 인프라에서 서버를 실행하려는 경우에 적합합니다.</p>
+<p>네트워크 연결을 직접 관리하려면 <a class="autorefs autorefs-internal" title="MCPServerStreamableHttp" href="../../ref/mcp/server/#agents.mcp.server.MCPServerStreamableHttp"><code>MCPServerStreamableHttp</code></a>을 사용하세요. Streamable HTTP 서버는 전송 방식을 직접 제어하거나 지연 시간을 낮게 유지하면서 자체 인프라에서 서버를 실행하려는 경우에 적합합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 </span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>
@@ -2578,35 +2576,35 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span></code></pre></div>
 <p>생성자는 다음과 같은 추가 옵션을 받습니다.</p>
 <ul>
-<li><code>client_session_timeout_seconds</code>는 MCP ClientSession 읽기 타임아웃을 제어하며, 기본값은 <code>5</code>초입니다. 이 기본값은 <code>MCPServerStdio</code>, <code>MCPServerSse</code>, <code>MCPServerStreamableHttp</code>에 적용됩니다. <code>datetime.timedelta</code>로 표현 가능하고 1마이크로초 이상인 양의 유한 값은 유한 타임아웃을 설정하며, <code>None</code>과 <code>0</code>은 이를 비활성화합니다. 그 밖의 값은 서버 생성 시 거부됩니다.</li>
-<li><code>use_structured_content</code>은 텍스트 출력보다 <code>tool_result.structured_content</code>을 우선할지 여부를 전환합니다.</li>
+<li><code>client_session_timeout_seconds</code>은 MCP ClientSession 읽기 타임아웃을 제어하며 <code>MCPServerStdio</code>, <code>MCPServerSse</code>, <code>MCPServerStreamableHttp</code>에서 기본값은 <code>5</code>초입니다. <code>datetime.timedelta</code>로 표현할 수 있고 1마이크로초 이상인 유한한 양수 값은 유한한 타임아웃을 설정합니다. <code>None</code>과 <code>0</code>은 타임아웃을 비활성화합니다. 그 밖의 값은 서버 생성 시 거부됩니다.</li>
+<li><code>use_structured_content</code>은 텍스트 출력보다 <code>tool_result.structured_content</code>을 우선할지 전환합니다.</li>
 <li>
-<p><code>max_retry_attempts</code>는 이 서버에서 SDK가 <code>list_tools()</code> 및 <code>call_tool()</code>을 재시도하는 횟수를 제한합니다. 기본값(<code>0</code>)은 이러한 재시도를 비활성화합니다. <code>-1</code>은 횟수 제한을 없앱니다.</p>
-<p>도구가 환불을 처리한 뒤 응답이 유실되면 재시도로 환불이 두 번 처리될 수 있습니다. 서버에서 호출하는 모든 도구를 반복 실행해도 안전한 경우에만 재시도를 활성화하세요. 예를 들어 결제 서비스가 같은 멱등성 키에 대해 환불을 한 번만 처리한다면 환불 도구는 시도할 때마다 동일한 키를 재사용할 수 있습니다. 그렇지 않으면 재시도를 비활성화한 상태로 두세요. 다시 시도하기 전에 서비스가 첫 번째 요청의 처리를 끝냈고 해당 변경 사항은 적용하지 않았음을 확인하세요.</p>
+<p><code>max_retry_attempts</code>은 SDK가 이 서버에서 <code>list_tools()</code>과 <code>call_tool()</code>을 재시도하는 횟수를 제한합니다. 기본값(<code>0</code>)은 이러한 재시도를 비활성화합니다. <code>-1</code>은 제한을 없앱니다.</p>
+<p>도구가 환불을 처리했지만 응답이 유실되면 재시도로 인해 두 번째 환불이 처리될 수 있습니다. 서버에서 호출하는 모든 도구를 안전하게 반복할 수 있는 경우에만 재시도를 활성화하세요. 예를 들어 결제 서비스가 키마다 한 번만 환불을 처리한다면 환불 도구가 각 시도에서 동일한 멱등성 키를 재사용할 수 있습니다. 그렇지 않다면 재시도를 비활성화하세요. 다시 시도하기 전에 서비스가 변경 사항을 중복 적용하지 않고 첫 번째 요청의 처리를 완료했는지 확인하세요.</p>
 </li>
 <li>
-<p><code>retry_backoff_seconds_base</code>는 지수 백오프의 기본 지연 시간을 초 단위로 설정합니다.</p>
+<p><code>retry_backoff_seconds_base</code>은 지수 백오프의 기본 지연 시간을 초 단위로 설정합니다.</p>
 </li>
-<li><code>retry_backoff_seconds_max</code>는 재시도 사이의 최대 지연 시간을 초 단위로 설정합니다. 기본값인 <code>None</code>은 지수 백오프의 상한을 두지 않습니다.</li>
-<li><code>max_list_pages</code>는 자동 <code>list_tools()</code> 또는 <code>list_prompts()</code> 호출 한 번당 성공적으로 가져올 수 있는 페이지 수를 제한합니다. 기본값인 <code>None</code>은 페이지 수를 제한하지 않습니다. 양의 정수로 제한하면 마지막 허용 페이지에서 목록을 모두 가져온 경우에는 성공합니다. 이후 페이지를 더 가져와야 한다면 부분 목록을 반환하거나 캐시하지 않고 <code>UserError</code>를 발생시킵니다.</li>
-<li><code>tool_filter</code>을 사용하면 일부 도구만 노출할 수 있습니다(<a href="#tool-filtering">도구 필터링</a> 참고).</li>
-<li><code>require_approval</code>은 로컬 MCP 도구에서 휴먼인더루프 승인 정책을 활성화합니다.</li>
-<li><code>failure_error_function</code>은 모델에 표시되는 MCP 도구 실패 메시지를 사용자 지정합니다. 대신 오류를 발생시키려면 <code>None</code>으로 설정하세요.</li>
+<li><code>retry_backoff_seconds_max</code>은 재시도 사이의 지연 시간을 초 단위로 제한합니다. <code>None</code>(기본값)는 지수 백오프에 제한을 두지 않습니다.</li>
+<li><code>max_list_pages</code>은 자동 <code>list_tools()</code> 또는 <code>list_prompts()</code> 호출당 성공한 페이지 수를 제한합니다. <code>None</code>(기본값)은 페이지 제한을 적용하지 않습니다. 양의 정수 제한을 사용하면 마지막으로 허용된 페이지에서 완료되는 경우 성공하며, 추가로 계속하려고 하면 부분 목록을 반환하거나 캐시하지 않고 <code>UserError</code>이 발생합니다.</li>
+<li><code>tool_filter</code>을 사용하면 도구의 일부만 노출할 수 있습니다(<a href="#tool-filtering">도구 필터링</a> 참고).</li>
+<li><code>require_approval</code>은 로컬 MCP 도구에 휴먼인더루프 (HITL) 승인 정책을 활성화합니다.</li>
+<li><code>failure_error_function</code>은 모델에 표시되는 MCP 도구 실패 메시지를 사용자 정의합니다. 오류를 대신 발생시키려면 <code>None</code>로 설정하세요.</li>
 <li><code>tool_meta_resolver</code>은 <code>call_tool()</code> 전에 호출별 MCP <code>_meta</code> 페이로드를 삽입합니다.</li>
-<li><code>custom_data_extractor</code>는 <code>MCPToolCustomDataContext</code>를 받아 MCP 도구 출력 항목을 내보낼 때 사용할 SDK 전용 사용자 지정 데이터를 반환합니다.</li>
+<li><code>custom_data_extractor</code>은 <code>MCPToolCustomDataContext</code>을 받아 내보낸 MCP 도구 출력 항목을 위한 SDK 전용 사용자 정의 데이터를 반환합니다.</li>
 </ul>
 <h3 id="approval-policies-for-local-mcp-servers">로컬 MCP 서버의 승인 정책</h3>
 <p><code>MCPServerStdio</code>, <code>MCPServerSse</code>, <code>MCPServerStreamableHttp</code>은 모두 <code>require_approval</code>을 받습니다.</p>
 <p>지원되는 형식:</p>
 <ul>
 <li>모든 도구에 적용되는 <code>"always"</code> 또는 <code>"never"</code></li>
-<li><code>True</code>은 모든 도구에 승인을 요구하고, <code>False</code>은 어떤 도구에도 승인을 요구하지 않습니다(각각 <code>"always"</code> 및 <code>"never"</code>과 동일).</li>
+<li><code>True</code>은 모든 도구에 승인을 요구하고 <code>False</code>은 어떤 도구에도 승인을 요구하지 않습니다(각각 <code>"always"</code> 및 <code>"never"</code>과 동일)</li>
 <li>도구별 맵(예: <code>{"delete_file": "always", "read_file": "never"}</code>)</li>
 <li>그룹화된 객체: <code>{"always": {"tool_names": [...]}, "never": {"tool_names": [...]}}</code></li>
-<li><code>(run_context, agent, tool) -&gt; bool | Awaitable[bool]</code> 시그니처를 사용하는 동기 또는 비동기 callable. 승인을 요구하려면 <code>True</code>을 반환하고, 승인 없이 호출을 허용하려면 <code>False</code>을 반환합니다.</li>
+<li><code>(run_context, agent, tool) -&gt; bool | Awaitable[bool]</code> 시그니처를 사용하는 동기식 또는 비동기식 호출 가능 객체. 승인이 필요하면 <code>True</code>을, 승인 없이 호출을 허용하려면 <code>False</code>을 반환합니다.</li>
 </ul>
-<p>도구별 맵과 그룹화된 객체는 모두 정확히 일치하는 MCP 도구 이름에만 적용됩니다. 나열하지 않은 도구는 서버가 나중에 추가한 도구까지 포함하여 승인 없이 실행될 수 있습니다. <code>"*"</code>는 이름이 <code>*</code>인 도구 하나에만 일치합니다.</p>
-<p><code>require_approval="always"</code>로 설정하면 모든 도구에 승인을 요구합니다. 예외를 두려면 호출 가능 함수를 사용하세요. 다음 예제는 <code>list_files</code>를 제외한 모든 도구에 승인을 요구합니다.</p>
+<p>도구별 맵과 그룹화된 객체는 모두 정확한 MCP 도구 이름과 일치합니다. 생략한 도구는 서버가 나중에 추가하는 도구를 포함해 승인 없이 실행될 수 있습니다. <code>"*"</code>은 이름이 <code>*</code>인 도구에만 일치합니다.</p>
+<p>모든 도구에 승인을 요구하려면 <code>require_approval="always"</code>로 설정하세요. 예외를 만들려면 호출 가능 객체를 사용하세요. 다음 예제는 <code>list_files</code>을 제외한 모든 도구에 승인을 요구합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.mcp</span><span class="w"> </span><span class="kn">import</span> <span class="n">MCPServerStreamableHttp</span>
 </span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>
 </span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="n">server</span> <span class="o">=</span> <span class="n">MCPServerStreamableHttp</span><span class="p">(</span>
@@ -2615,12 +2613,12 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>    <span class="n">require_approval</span><span class="o">=</span><span class="k">lambda</span> <span class="n">run_context</span><span class="p">,</span> <span class="n">agent</span><span class="p">,</span> <span class="n">tool</span><span class="p">:</span> <span class="n">tool</span><span class="o">.</span><span class="n">name</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">{</span><span class="s2">&quot;list_files&quot;</span><span class="p">},</span>
 </span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>callable은 현재 <code>RunContextWrapper</code>, 에이전트 및 <code>tool.annotations</code>을 포함하는 원래 MCP SDK <code>Tool</code>를 받습니다. callable은 애플리케이션 컨텍스트 또는 도구 메타데이터를 사용하여 승인 필요 여부를 결정할 수 있습니다. 서버가 제공하는 주석은 참고용 힌트입니다. 애플리케이션이 서버의 분류를 신뢰하는 경우에만 승인 생략에 사용하세요.</p>
-<p><code>FunctionTool.needs_approval</code> callable과 달리 로컬 MCP <code>require_approval</code> callable은 특정 호출의 인수나 호출 ID를 받지 않습니다.</p>
-<p><code>agent</code>을 제공하지 않고 <code>MCPUtil.to_function_tool()</code>을 직접 호출하면 callable 정책은 호출되지 않으며 변환된 도구에는 승인이 필요합니다. 이 실패 시 차단(fail-closed) 대체 동작은 레거시 직접 변환 호출에 적용됩니다.</p>
+<p>호출 가능 객체는 현재 <code>RunContextWrapper</code>, 에이전트, 그리고 <code>tool.annotations</code>을 포함한 원래 MCP SDK <code>Tool</code>을 받습니다. 호출 가능 객체는 애플리케이션 컨텍스트 또는 도구 메타데이터를 사용하여 승인이 필요한지 결정할 수 있습니다. 서버가 제공하는 어노테이션은 참고용 힌트입니다. 애플리케이션이 서버의 분류를 신뢰하는 경우에만 이를 사용하여 승인을 생략하세요.</p>
+<p><code>FunctionTool.needs_approval</code> 호출 가능 객체와 달리 로컬 MCP <code>require_approval</code> 호출 가능 객체는 특정 호출의 인수나 호출 ID를 받지 않습니다.</p>
+<p><code>agent</code>을 제공하지 않고 <code>MCPUtil.to_function_tool()</code>을 직접 호출하면 호출 가능 정책이 실행되지 않고 변환된 도구에 승인이 필요하게 됩니다. 이 실패 시 차단 방식의 대체 동작은 레거시 직접 변환 호출에 적용됩니다.</p>
 <p>전체 일시 중지/재개 흐름은 <a href="../human_in_the_loop/">휴먼인더루프</a>와 <code>examples/mcp/get_all_mcp_tools_example/main.py</code>을 참고하세요.</p>
 <h3 id="per-call-metadata-with-tool_meta_resolver"><code>tool_meta_resolver</code>을 사용한 호출별 메타데이터</h3>
-<p>MCP 서버가 <code>_meta</code>의 요청 메타데이터(예: 테넌트 ID 또는 트레이스 컨텍스트)를 요구할 때는 <code>tool_meta_resolver</code>을 사용하세요. 아래 예제에서는 <code>Runner.run(...)</code>에 <code>context</code>으로 <code>dict</code>을 전달한다고 가정합니다.</p>
+<p>MCP 서버가 <code>_meta</code>에서 요청 메타데이터(예: 테넌트 ID 또는 트레이스 컨텍스트)를 요구하는 경우 <code>tool_meta_resolver</code>을 사용하세요. 아래 예제에서는 <code>Runner.run(...)</code>에 <code>context</code>으로 <code>dict</code>을 전달한다고 가정합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.mcp</span><span class="w"> </span><span class="kn">import</span> <span class="n">MCPServerStreamableHttp</span><span class="p">,</span> <span class="n">MCPToolMetaContext</span>
 </span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>
 </span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>
@@ -2638,17 +2636,17 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span><span id="__span-8-15"><a id="__codelineno-8-15" name="__codelineno-8-15" href="#__codelineno-8-15"></a>    <span class="n">tool_meta_resolver</span><span class="o">=</span><span class="n">resolve_meta</span><span class="p">,</span>
 </span><span id="__span-8-16"><a id="__codelineno-8-16" name="__codelineno-8-16" href="#__codelineno-8-16"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>실행 컨텍스트가 Pydantic 모델, 데이터 클래스 또는 사용자 지정 클래스인 경우 속성 접근을 사용하여 테넌트 ID를 읽으세요.</p>
-<h3 id="credentials-across-handoffs">핸드오프 전후의 자격 증명</h3>
-<p>두 에이전트가 <code>MCPServerStreamableHttp</code> 인스턴스 하나를 공유하고 <code>Authorization</code> 헤더 값을 <code>params["headers"]</code>에 고정해 두면, MCP 서버는 핸드오프 전후에 동일한 자격 증명을 받습니다.</p>
-<p>서버가 두 에이전트를 구분해야 한다면 에이전트마다 별도의 <code>MCPServerStreamableHttp</code> 인스턴스를 생성하세요. 두 인스턴스는 같은 URL을 사용할 수 있습니다. 각 인스턴스에 자격 증명을 지정하되, 서버가 그 자격 증명이 해당 에이전트의 것인지 검증할 수 있어야 합니다. 각 에이전트의 <code>mcp_servers</code> 목록에 해당 인스턴스를 전달하세요.</p>
-<p>도구를 호출할 때마다 MCP 서버는 자격 증명을 검증하고 호출자가 요청한 리소스에서 해당 도구를 사용할 권한이 있는지 확인해야 합니다. 클라이언트는 <code>_meta</code>에 임의의 에이전트 이름을 넣을 수 있으며, 이때 <code>tool_meta_resolver</code>를 사용합니다. 이 서명되지 않은 레이블은 로깅에만 사용하고, 이를 근거로 접근 권한을 부여해서는 안 됩니다.</p>
+<p>실행 컨텍스트가 Pydantic 모델, 데이터 클래스 또는 사용자 정의 클래스라면 속성 접근으로 테넌트 ID를 읽으세요.</p>
+<h3 id="credentials-across-handoffs">핸드오프 간 자격 증명</h3>
+<p>두 에이전트가 <code>params["headers"]</code>에 고정된 <code>Authorization</code> 헤더가 있는 <code>MCPServerStreamableHttp</code> 인스턴스를 공유하면 MCP 서버는 핸드오프 전후에 동일한 자격 증명을 받습니다.</p>
+<p>서버가 에이전트를 구분해야 한다면 에이전트마다 별도의 <code>MCPServerStreamableHttp</code> 인스턴스를 생성하세요. 두 인스턴스는 동일한 URL을 사용할 수 있습니다. 각 인스턴스에 해당 에이전트의 것임을 서버가 검증할 수 있는 자격 증명을 부여하세요. 각 인스턴스를 해당 에이전트의 <code>mcp_servers</code> 목록에 전달하세요.</p>
+<p>모든 도구 호출에서 MCP 서버는 자격 증명을 검증하고 호출자가 요청된 리소스에 해당 도구를 사용할 수 있는지 확인해야 합니다. 클라이언트는 <code>tool_meta_resolver</code>을 통해 <code>_meta</code>에 임의의 에이전트 이름을 제공할 수 있습니다. 이 서명되지 않은 레이블은 로깅에만 사용하고 이를 근거로 액세스 권한을 부여해서는 안 됩니다.</p>
 <h3 id="mcp-tool-outputs-text-images-and-other-content">MCP 도구 출력: 텍스트, 이미지 및 기타 콘텐츠</h3>
-<p>MCP 결과가 콘텐츠 블록을 사용하는 경우 SDK는 텍스트 콘텐츠를 텍스트 출력으로 전달하고 이미지 콘텐츠를 도구 출력의 이미지 타입 항목으로 매핑합니다. 오디오 및 리소스 블록을 포함한 기타 MCP 콘텐츠 블록 타입의 경우 SDK는 해당 블록의 유효한 JSON 직렬화 값을 가진 텍스트 출력을 전달합니다. 여러 콘텐츠 블록이 포함된 응답은 출력 항목 목록으로 전달됩니다. <code>use_structured_content=True</code>이 비어 있지 않고 오류가 아닌 <code>structuredContent</code> 페이로드를 선택하면 해당 구조화된 페이로드가 이러한 콘텐츠 블록보다 우선합니다. 구조화된 콘텐츠가 없거나 비어 있으면 콘텐츠 블록을 대신 사용합니다.</p>
+<p>MCP 결과가 콘텐츠 블록을 사용하는 경우 SDK는 텍스트 콘텐츠를 텍스트 출력으로 전달하고 이미지 콘텐츠를 도구 출력의 이미지 유형 항목으로 매핑합니다. 오디오 및 리소스 블록을 포함한 다른 MCP 콘텐츠 블록 유형의 경우 SDK는 블록을 유효한 JSON으로 직렬화한 값을 텍스트 출력으로 전달합니다. 여러 콘텐츠 블록이 포함된 응답은 출력 항목 목록으로 전달됩니다. <code>use_structured_content=True</code>이 비어 있지 않고 오류가 아닌 <code>structuredContent</code> 페이로드를 선택하면 해당 구조화된 페이로드가 이러한 콘텐츠 블록보다 우선합니다. 구조화된 콘텐츠가 없거나 비어 있으면 콘텐츠 블록으로 대체됩니다.</p>
 <h2 id="3-http-with-sse-mcp-servers">3. SSE 지원 HTTP MCP 서버</h2>
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
-<p>MCP 프로젝트에서는 Server-Sent Events 전송 방식을 더 이상 권장하지 않습니다. 새 통합에서는 Streamable HTTP 또는 stdio를 사용하고, SSE는 레거시 서버에만 유지하세요.</p>
+<p>MCP 프로젝트에서는 Server-Sent Events 전송 방식을 더 이상 권장하지 않습니다. 새로운 통합에는 Streamable HTTP 또는 stdio를 우선하고 SSE는 레거시 서버에만 사용하세요.</p>
 </div>
 <p>MCP 서버가 SSE 지원 HTTP 전송 방식을 구현하는 경우 <a class="autorefs autorefs-internal" title="MCPServerSse" href="../../ref/mcp/server/#agents.mcp.server.MCPServerSse"><code>MCPServerSse</code></a>을 인스턴스화하세요. 전송 방식을 제외하면 API는 Streamable HTTP 서버와 동일합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
@@ -2674,7 +2672,7 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span><span id="__span-9-21"><a id="__codelineno-9-21" name="__codelineno-9-21" href="#__codelineno-9-21"></a>    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="4-stdio-mcp-servers">4. stdio MCP 서버</h2>
-<p>로컬 하위 프로세스로 실행되는 MCP 서버에는 <a class="autorefs autorefs-internal" title="MCPServerStdio" href="../../ref/mcp/server/#agents.mcp.server.MCPServerStdio"><code>MCPServerStdio</code></a>을 사용하세요. SDK는 프로세스를 생성하고 파이프를 열린 상태로 유지하며 컨텍스트 관리자가 종료될 때 자동으로 닫습니다. 이 옵션은 빠른 개념 증명이나 서버가 명령줄 진입점만 노출하는 경우에 유용합니다.</p>
+<p>로컬 하위 프로세스로 실행되는 MCP 서버에는 <a class="autorefs autorefs-internal" title="MCPServerStdio" href="../../ref/mcp/server/#agents.mcp.server.MCPServerStdio"><code>MCPServerStdio</code></a>을 사용하세요. SDK가 프로세스를 생성하고 파이프를 열린 상태로 유지하며 컨텍스트 관리자가 종료될 때 자동으로 닫습니다. 이 옵션은 빠른 개념 증명이나 서버가 명령줄 진입점만 노출하는 경우에 유용합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
 </span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.mcp</span><span class="w"> </span><span class="kn">import</span> <span class="n">MCPServerStdio</span>
@@ -2699,12 +2697,12 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span><span id="__span-10-22"><a id="__codelineno-10-22" name="__codelineno-10-22" href="#__codelineno-10-22"></a>    <span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>
 </span></code></pre></div>
 <div class="admonition tip">
-<p class="admonition-title">패키지 실행기의 콜드 스타트</p>
-<p><code>npx -y</code>나 <code>uvx</code> 같은 패키지 실행기는 MCP 서버가 시작되기 전에 패키지를 다운로드할 수 있습니다. 연결을 설정하는 동안 다운로드에 시간을 쓰지 않도록 연결하기 전에 패키지를 설치하세요.</p>
-<p>위 예제에서는 초기화와 이후 세션 요청에 더 많은 시간을 허용하도록 <code>client_session_timeout_seconds</code>를 늘립니다. MCP Python SDK v1에서는 이 설정으로 초기화 중 패키지를 다운로드할 시간도 확보할 수 있습니다. MCP Python SDK v2에서는 최초 <code>server/discover</code> 요청에 별도의 타임아웃이 있으며, 이 설정으로 변경할 수 없습니다. v2의 콜드 스타트가 느리다면 패키지를 미리 설치하세요. 세션 타임아웃만 늘려서는 연결 설정의 모든 단계를 제어할 수 없습니다.</p>
+<p class="admonition-title">패키지 실행 도구의 콜드 스타트</p>
+<p><code>npx -y</code> 및 <code>uvx</code> 같은 패키지 실행 도구는 MCP 서버가 시작되기 전에 패키지를 다운로드할 수 있습니다. 이러한 다운로드에 연결 설정 시간을 소모하지 않도록 연결 전에 패키지를 설치하세요.</p>
+<p>이 예제에서는 초기화와 이후 세션 요청에 더 많은 시간을 허용하도록 <code>client_session_timeout_seconds</code>을 늘립니다. MCP Python SDK v1에서는 초기화 중 패키지 다운로드 시간도 확보할 수 있습니다. MCP Python SDK v2에서는 최초 <code>server/discover</code> 요청에 이 설정으로 변경되지 않는 별도의 타임아웃이 있습니다. v2 콜드 스타트가 느리다면 패키지를 미리 설치하세요. 세션 타임아웃만 늘려서는 연결 설정의 모든 단계를 제어할 수 없습니다.</p>
 </div>
 <h2 id="5-mcp-server-manager">5. MCP 서버 관리자</h2>
-<p>MCP 서버가 여러 개인 경우 <code>MCPServerManager</code>을 사용하여 미리 연결하고, 성공적으로 연결된 서버만 에이전트에 노출하세요. 생성자 옵션과 재연결 동작은 <a href="../ref/mcp/manager/">MCPServerManager API 레퍼런스</a>를 참고하세요.</p>
+<p>MCP 서버가 여러 개인 경우 <code>MCPServerManager</code>를 사용하여 서버에 미리 연결하고, 성공적으로 연결된 서버만 에이전트에 노출하세요. 생성자 옵션과 재연결 동작은 <a href="../ref/mcp/manager/">MCPServerManager API 레퍼런스</a>를 참고하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.mcp</span><span class="w"> </span><span class="kn">import</span> <span class="n">MCPServerManager</span><span class="p">,</span> <span class="n">MCPServerStreamableHttp</span>
 </span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a>
@@ -2724,18 +2722,18 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span></code></pre></div>
 <p>주요 동작:</p>
 <ul>
-<li><code>drop_failed_servers=True</code>(기본값)인 경우 <code>active_servers</code>에는 성공적으로 연결된 서버만 포함됩니다.</li>
-<li>입력 이터러블에 동일한 서버 객체가 반복되어도 관리자는 해당 서버를 한 번만 소유합니다. <code>all_servers</code>과 <code>active_servers</code>에는 항목이 하나만 포함되며, 해당 서버의 연결 및 정리도 한 번만 실행됩니다.</li>
+<li><code>active_servers</code>은 <code>drop_failed_servers=True</code>(기본값)일 때 성공적으로 연결된 서버만 포함합니다.</li>
+<li>입력 이터러블에 같은 서버 객체가 반복되면 관리자는 해당 서버를 한 번만 소유합니다. <code>all_servers</code>과 <code>active_servers</code>에는 하나의 항목만 포함되며, 해당 서버의 연결과 정리는 한 번만 실행됩니다.</li>
 <li>실패는 <code>failed_servers</code>과 <code>errors</code>에서 추적됩니다.</li>
-<li>첫 번째 연결 실패 시 예외를 발생시키려면 <code>strict=True</code>을 설정하세요.</li>
-<li>실패한 서버를 다시 시도하려면 <code>reconnect(failed_only=True)</code>을 호출하고, 모든 서버를 다시 시작하려면 <code>reconnect(failed_only=False)</code>을 호출하세요.</li>
-<li><code>connect_all()</code>, <code>reconnect()</code>, <code>cleanup_all()</code> 호출은 직렬화됩니다. 수명 주기 작업 하나가 이미 실행 중이면 다른 수명 주기 작업은 동일한 서버를 동시에 연결하거나 정리하지 않고 기존 작업이 완료될 때까지 기다립니다.</li>
-<li>수명 주기 동작을 조정하려면 <code>connect_timeout_seconds</code>, <code>cleanup_timeout_seconds</code>, <code>connect_in_parallel</code>을 설정하세요. 두 수명 주기 타임아웃의 기본값은 10초입니다. 양의 유한 초 값 또는 비활성화를 위한 <code>None</code>을 받을 수 있으며, 생성 시점과 할당 시점 모두에 유효성이 검사됩니다. 0은 즉시 기한이 만료되므로 거부됩니다.</li>
+<li>첫 번째 연결 실패 시 예외를 발생시키려면 <code>strict=True</code>로 설정하세요.</li>
+<li>실패한 서버를 재시도하려면 <code>reconnect(failed_only=True)</code>을 호출하고, 모든 서버를 다시 시작하려면 <code>reconnect(failed_only=False)</code>을 호출하세요.</li>
+<li><code>connect_all()</code>, <code>reconnect()</code>, <code>cleanup_all()</code> 호출은 직렬화됩니다. 수명 주기 작업이 이미 실행 중이라면 다른 수명 주기 작업은 같은 서버에 동시에 연결하거나 서버를 정리하지 않고 기존 작업이 끝날 때까지 기다립니다.</li>
+<li>수명 주기 동작을 조정하려면 <code>connect_timeout_seconds</code>, <code>cleanup_timeout_seconds</code>, <code>connect_in_parallel</code>을 설정하세요. 두 수명 주기 타임아웃의 기본값은 모두 10초입니다. 유한한 양수 초 단위 값 또는 비활성화를 위한 <code>None</code>을 사용할 수 있으며, 생성 시와 할당 시 모두 검증됩니다. 0은 즉시 기한이 만료되므로 거부됩니다.</li>
 </ul>
 <h2 id="common-server-capabilities">공통 서버 기능</h2>
-<p>아래 섹션은 MCP 서버 전송 방식 전반에 적용됩니다. 정확한 API 범위는 서버 클래스에 따라 달라집니다.</p>
+<p>아래 섹션은 MCP 서버 전송 방식 전반에 적용됩니다. 정확한 API 표면은 서버 클래스에 따라 달라집니다.</p>
 <h2 id="tool-filtering">도구 필터링</h2>
-<p>각 MCP 서버는 에이전트에 필요한 함수만 노출할 수 있도록 도구 필터를 지원합니다. 필터링은 생성 시점에 수행하거나 실행별로 동적으로 수행할 수 있습니다.</p>
+<p>각 MCP 서버는 에이전트에 필요한 함수만 노출할 수 있도록 도구 필터를 지원합니다. 필터링은 생성 시 수행하거나 실행별로 동적으로 수행할 수 있습니다.</p>
 <h3 id="static-tool-filtering">정적 도구 필터링</h3>
 <p>간단한 허용/차단 목록을 구성하려면 <a class="autorefs autorefs-internal" title="create_static_tool_filter" href="../ref/mcp/util/#agents.mcp.util.create_static_tool_filter"><code>create_static_tool_filter</code></a>을 사용하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
@@ -2754,12 +2752,12 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span></code></pre></div>
 <p><code>allowed_tool_names</code>과 <code>blocked_tool_names</code>이 모두 제공되면 SDK는 먼저 허용 목록을 적용한 다음 남은 집합에서 차단된 도구를 제거합니다.</p>
 <h3 id="dynamic-tool-filtering">동적 도구 필터링</h3>
-<p>더 정교한 로직이 필요하면 <a class="autorefs autorefs-internal" title="ToolFilterContext
+<p>더 정교한 로직을 사용하려면 <a class="autorefs autorefs-internal" title="ToolFilterContext
 
 
   
       dataclass
-  " href="../ref/mcp/util/#agents.mcp.util.ToolFilterContext"><code>ToolFilterContext</code></a>를 받는 callable을 전달하세요. callable은 동기 또는 비동기일 수 있으며, 도구를 노출해야 할 때 <code>True</code>을 반환합니다.</p>
+  " href="../ref/mcp/util/#agents.mcp.util.ToolFilterContext"><code>ToolFilterContext</code></a>을 받는 호출 가능 객체를 전달하세요. 호출 가능 객체는 동기식 또는 비동기식일 수 있으며 도구를 노출해야 할 때 <code>True</code>을 반환합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
 </span><span id="__span-13-2"><a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a>
 </span><span id="__span-13-3"><a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.mcp</span><span class="w"> </span><span class="kn">import</span> <span class="n">MCPServerStdio</span><span class="p">,</span> <span class="n">ToolFilterContext</span>
@@ -2784,7 +2782,7 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span></code></pre></div>
 <p>필터 컨텍스트는 활성 <code>run_context</code>, 도구를 요청하는 <code>agent</code>, <code>server_name</code>을 제공합니다.</p>
 <h2 id="tool-guardrails">도구 가드레일</h2>
-<p>로컬 MCP 서버 클래스는 <code>tool_input_guardrails</code>과 <code>tool_output_guardrails</code>을 받습니다. SDK는 필터링 후 남아 있는 모든 MCP 도구에 이러한 서버 전체 가드레일을 연결합니다. 입력 가드레일은 MCP 서버 호출을 차단하고 대체 콘텐츠를 제공할 수 있으며, 출력 가드레일은 SDK가 변환된 MCP 결과를 모델로 다시 보내기 전에 검사합니다. 이러한 가드레일은 <a href="../guardrails/#tool-guardrails">도구 가드레일</a>에 설명된 것과 동일한 함수 도구 실행 파이프라인, 승인 순서, 결과 추적 및 트립와이어 예외를 사용합니다.</p>
+<p>로컬 MCP 서버 클래스는 <code>tool_input_guardrails</code>과 <code>tool_output_guardrails</code>을 받습니다. SDK는 필터링 후 남아 있는 모든 MCP 도구에 이러한 서버 전역 가드레일을 연결합니다. 입력 가드레일은 MCP 서버 호출을 차단하고 대체 콘텐츠를 제공할 수 있으며, 출력 가드레일은 SDK가 변환된 MCP 결과를 모델에 다시 보내기 전에 검사합니다. 이러한 가드레일은 <a href="../guardrails/#tool-guardrails">도구 가드레일</a>에 설명된 것과 동일한 함수 도구 실행 파이프라인, 승인 순서, 결과 추적 및 트립와이어 예외를 사용합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
 </span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a>
 </span><span id="__span-14-3"><a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolGuardrailFunctionOutput</span>
@@ -2810,18 +2808,18 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span><span id="__span-14-23"><a id="__codelineno-14-23" name="__codelineno-14-23" href="#__codelineno-14-23"></a>    <span class="n">tool_input_guardrails</span><span class="o">=</span><span class="p">[</span><span class="n">block_secret_arguments</span><span class="p">],</span>
 </span><span id="__span-14-24"><a id="__codelineno-14-24" name="__codelineno-14-24" href="#__codelineno-14-24"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>이 구성은 <code>MCPServerStdio</code>, <code>MCPServerSse</code>, <code>MCPServerStreamableHttp</code>과 같은 로컬 MCP 서버 객체가 노출하는 도구에만 적용됩니다. Responses API가 호스티드 툴로 실행하는 <a class="autorefs autorefs-internal" title="HostedMCPTool
+<p>이 구성은 <code>MCPServerStdio</code>, <code>MCPServerSse</code>, <code>MCPServerStreamableHttp</code> 같은 로컬 MCP 서버 객체가 노출하는 도구에만 적용됩니다. Responses API가 호스티드 툴로 실행하는 <a class="autorefs autorefs-internal" title="HostedMCPTool
 
 
   
       dataclass
   " href="../../ref/tool/#agents.tool.HostedMCPTool"><code>HostedMCPTool</code></a>에는 클라이언트 측 도구 가드레일을 추가하지 않습니다.</p>
 <h2 id="prompts">프롬프트</h2>
-<p>MCP 서버는 에이전트 instructions를 동적으로 생성하는 프롬프트도 제공할 수 있습니다. 프롬프트를 지원하는 서버는 다음 두
+<p>MCP 서버는 에이전트 instructions를 동적으로 생성하는 프롬프트도 제공할 수 있습니다. 프롬프트를 지원하는 서버는 두 가지
 메서드를 제공합니다.</p>
 <ul>
 <li><code>list_prompts()</code>은 사용 가능한 프롬프트 템플릿을 열거합니다.</li>
-<li><code>get_prompt(name, arguments)</code>은 선택적으로 매개변수와 함께 구체적인 프롬프트를 가져옵니다.</li>
+<li><code>get_prompt(name, arguments)</code>은 선택적으로 매개변수를 사용하여 구체적인 프롬프트를 가져옵니다.</li>
 </ul>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-15-2"><a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a>
@@ -2838,24 +2836,24 @@ AI 모델을 다양한 데이터 소스와 도구에 연결하는 표준화된 �
 </span><span id="__span-15-13"><a id="__codelineno-15-13" name="__codelineno-15-13" href="#__codelineno-15-13"></a><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="pagination">페이지네이션</h2>
-<p>내장 로컬 MCP 서버 클래스는 도구와 프롬프트를 나열할 때 <code>nextCursor</code>을 자동으로 따라갑니다. <code>list_tools()</code>은 필터를 적용하거나 캐시를 채우기 전에 전체 도구 목록을 수집하며, <code>list_prompts()</code>은 <code>nextCursor=None</code>이 포함된 하나의 결합된 결과를 반환합니다. 이후 페이지에서 오류가 발생하거나 서버가 커서를 반복하면 일부 결과를 노출하거나 캐시하는 대신 작업에서 오류가 발생합니다.</p>
-<p>리소스는 명시적으로 페이지네이션됩니다. 다음 페이지를 가져오려면 <code>list_resources()</code> 또는 <code>list_resource_templates()</code>의 <code>nextCursor</code>을 <code>cursor</code> 인수로 다시 전달하세요.</p>
+<p>기본 제공 로컬 MCP 서버 클래스는 도구와 프롬프트를 나열할 때 <code>nextCursor</code>을 자동으로 따라갑니다. <code>list_tools()</code>은 필터를 적용하거나 캐시를 채우기 전에 전체 도구 목록을 수집하고, <code>list_prompts()</code>은 <code>nextCursor=None</code>과 함께 하나로 결합된 결과를 반환합니다. 이후 페이지에서 오류가 발생하거나 서버가 커서를 반복하면 부분 결과를 노출하거나 캐시하지 않고 작업에서 오류가 발생합니다.</p>
+<p>리소스에는 명시적인 페이지네이션이 계속 적용됩니다. 다음 페이지를 가져오려면 <code>list_resources()</code> 또는 <code>list_resource_templates()</code>의 <code>nextCursor</code>을 <code>cursor</code> 인수로 다시 전달하세요.</p>
 <h2 id="caching">캐싱</h2>
-<p>모든 에이전트 실행은 각 MCP 서버에서 <code>list_tools()</code>을 호출합니다. 원격 서버로 인해 지연 시간이 눈에 띄게 늘어날 수 있으므로 모든 MCP 서버 클래스는 <code>cache_tools_list</code> 옵션을 제공합니다. 도구 정의가 자주 변경되지 않는다고 확신하는 경우에만 <code>True</code>으로 설정하세요. 나중에 새 목록을 강제로 가져오려면 서버 인스턴스에서 <code>invalidate_tools_cache()</code>을 호출하세요.</p>
-<p><code>cache_tools_list=False</code>인 경우에도 <code>call_tool()</code>은 마지막으로 가져온 도구 목록으로 필수 인수를 확인할 수 있습니다. 같은 서버 인스턴스를 다시 연결했다면 <code>await server.list_tools()</code>를 실행한 뒤 <code>server.call_tool()</code>을 직접 호출하세요. 동적 도구 필터를 사용하는 경우 <code>run_context</code>와 <code>agent</code>를 <code>list_tools()</code>에 전달하세요.</p>
-<p>캐싱이 활성화되면 각 <code>list_tools()</code> 결과에는 중첩된 입력 스키마를 포함하여 캐시된 도구 정의와 분리된 복사본이 들어 있습니다. 동적 도구 필터 콜백도 분리된 복사본을 검사합니다. 따라서 반환된 도구나 필터가 받은 도구를 변경해도 서버의 캐시된 스키마 또는 이후 <code>list_tools()</code> 결과는 변경되지 않습니다.</p>
+<p>각 에이전트 실행은 모든 MCP 서버에서 <code>list_tools()</code>을 호출합니다. 원격 서버는 상당한 지연 시간을 유발할 수 있으므로 모든 MCP 서버 클래스는 <code>cache_tools_list</code> 옵션을 제공합니다. 도구 정의가 자주 변경되지 않는다고 확신하는 경우에만 <code>True</code>로 설정하세요. 나중에 새 목록을 강제로 가져오려면 서버 인스턴스에서 <code>invalidate_tools_cache()</code>을 호출하세요.</p>
+<p><code>cache_tools_list=False</code>을 사용하면 <code>call_tool()</code>이 마지막 도구 목록을 계속 사용하여 필수 인수를 확인할 수 있습니다. 동일한 서버 인스턴스에 다시 연결하는 경우 <code>server.call_tool()</code>을 직접 호출하기 전에 <code>await server.list_tools()</code>을 실행하세요. 동적 도구 필터를 사용하는 경우 <code>list_tools()</code>에 <code>run_context</code>과 <code>agent</code>를 전달하세요.</p>
+<p>캐싱이 활성화되면 각 <code>list_tools()</code> 결과에는 중첩된 입력 스키마를 포함하여 캐시된 도구 정의에서 분리된 사본이 포함됩니다. 동적 도구 필터 콜백도 분리된 사본을 검사합니다. 따라서 반환된 도구 또는 필터가 받은 도구를 변경해도 서버의 캐시된 스키마나 이후 <code>list_tools()</code> 결과는 변경되지 않습니다.</p>
 <h2 id="tracing">트레이싱</h2>
 <p><a href="../tracing/">트레이싱</a>은 다음을 포함한 MCP 활동을 자동으로 캡처합니다.</p>
 <ol>
 <li>도구 목록을 가져오기 위한 MCP 서버 호출</li>
-<li>도구 호출의 MCP 관련 정보</li>
+<li>도구 호출에 관한 MCP 관련 정보</li>
 </ol>
 <p><img alt="MCP 트레이싱 스크린샷" src="../../assets/images/mcp-tracing.jpg" /></p>
 <h2 id="further-reading">추가 자료</h2>
 <ul>
 <li><a href="https://modelcontextprotocol.io/">Model Context Protocol</a> – 사양 및 설계 가이드</li>
 <li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/mcp">examples/mcp</a> – 실행 가능한 stdio, SSE 및 Streamable HTTP 샘플</li>
-<li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/hosted_mcp">examples/hosted_mcp</a> – 승인 및 커넥터를 포함한 전체 호스티드 MCP 데모</li>
+<li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/hosted_mcp">examples/hosted_mcp</a> – 승인 및 커넥터를 포함한 완전한 호스티드 MCP 데모</li>
 </ul>
 
 

@@ -722,7 +722,7 @@
   <span class="md-ellipsis">
     
   
-    リアルタイムエージェントガイド
+    Realtime エージェントガイド
   
 
     
@@ -1135,7 +1135,7 @@
   <a href="#basic-usage" class="md-nav__link">
     <span class="md-ellipsis">
       
-        基本的な使用法
+        基本的な使用方法
       
     </span>
   </a>
@@ -1715,7 +1715,7 @@
   <a href="#basic-usage" class="md-nav__link">
     <span class="md-ellipsis">
       
-        基本的な使用法
+        基本的な使用方法
       
     </span>
   </a>
@@ -1857,7 +1857,7 @@
 
 
 <h1 id="_1">ハンドオフ</h1>
-<p>ハンドオフにより、エージェントはタスクを別のエージェントに委任できます。これは、異なるエージェントがそれぞれ別の領域を専門とするシナリオで特に有用です。たとえば、カスタマーサポートアプリでは、注文状況、返金、FAQ などのタスクをそれぞれ専門に処理するエージェントを用意できます。</p>
+<p>ハンドオフを使用すると、エージェントはタスクを別のエージェントに委任できます。これは、異なるエージェントがそれぞれ別の領域を専門としているシナリオで特に役立ちます。たとえば、カスタマーサポートアプリでは、注文状況、返金、FAQ などのタスクをそれぞれ専門に処理するエージェントを用意できます。</p>
 <p>ハンドオフは、LLM に対してツールとして表現されます。そのため、<code>Refund Agent</code> という名前のエージェントへのハンドオフがある場合、ツール名は <code>transfer_to_refund_agent</code> になります。</p>
 <h2 id="creating-a-handoff">ハンドオフの作成</h2>
 <p>すべてのエージェントには <a class="autorefs autorefs-internal" title="handoffs
@@ -1873,9 +1873,9 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/agent/#agents.agent.Agent.handoff_description"><code>handoff_description</code></a> が設定されている場合、デフォルトのツール説明に追加されます。完全な <code>handoff()</code> オブジェクトを作成せずに、モデルがそのハンドオフを選択すべきタイミングを示すために使用してください。</p>
+  " href="../../ref/agent/#agents.agent.Agent.handoff_description"><code>handoff_description</code></a> が設定されている場合、デフォルトのツール説明に追加されます。完全な <code>handoff()</code> オブジェクトを作成せずに、モデルがそのハンドオフを選択すべきタイミングを示すヒントとして使用できます。</p>
 <p>Agents SDK が提供する <a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> 関数を使用して、ハンドオフを作成できます。この関数では、ハンドオフ先のエージェントに加えて、オプションのオーバーライドや入力フィルターを指定できます。</p>
-<h3 id="basic-usage">基本的な使用法</h3>
+<h3 id="basic-usage">基本的な使用方法</h3>
 <p>単純なハンドオフは、次のように作成できます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">handoff</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
@@ -1889,18 +1889,18 @@
 <li>エージェントを直接使用することも（<code>billing_agent</code> のように）、<code>handoff()</code> 関数を使用することもできます。</li>
 </ol>
 <h3 id="customizing-handoffs-via-the-handoff-function"><code>handoff()</code> 関数によるハンドオフのカスタマイズ</h3>
-<p><a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> 関数を使用すると、さまざまな要素をカスタマイズできます。</p>
+<p><a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> 関数を使用すると、さまざまな項目をカスタマイズできます。</p>
 <ul>
-<li><code>agent</code>: ハンドオフ先となるエージェントです。</li>
+<li><code>agent</code>: ハンドオフ先のエージェントです。</li>
 <li><code>tool_name_override</code>: デフォルトでは <code>Handoff.default_tool_name()</code> 関数が使用され、<code>transfer_to_&lt;agent_name&gt;</code> に解決されます。これはオーバーライドできます。</li>
 <li><code>tool_description_override</code>: <code>Handoff.default_tool_description()</code> のデフォルトのツール説明をオーバーライドします。</li>
-<li><code>on_handoff</code>: ハンドオフが呼び出されたときに実行されるコールバック関数です。ハンドオフが呼び出されることが判明した時点で、データ取得を開始する場合などに役立ちます。この関数はエージェントのコンテキストを受け取り、必要に応じて LLM が生成した入力も受け取れます。入力データは <code>input_type</code> パラメーターによって制御されます。</li>
+<li><code>on_handoff</code>: ハンドオフが呼び出されたときに実行されるコールバック関数です。ハンドオフが呼び出されることが分かった時点で、データ取得を開始する場合などに役立ちます。この関数はエージェントコンテキストを受け取り、必要に応じて LLM が生成した入力も受け取れます。入力データは <code>input_type</code> パラメーターによって制御されます。</li>
 <li><code>input_type</code>: ハンドオフのツール呼び出し引数のスキーマです。設定すると、解析済みのペイロードが <code>on_handoff</code> に渡されます。</li>
-<li><code>input_filter</code>: 次のエージェントが受け取る入力をフィルタリングできます。詳細については後述します。</li>
+<li><code>input_filter</code>: 次のエージェントが受け取る入力をフィルタリングできます。詳細は以下を参照してください。</li>
 <li><code>is_enabled</code>: ハンドオフが有効かどうかを指定します。ブール値、またはブール値を返す関数を指定でき、実行時にハンドオフを動的に有効化または無効化できます。</li>
-<li><code>nest_handoff_history</code>: RunConfig レベルの <code>nest_handoff_history</code> 設定に対する、ハンドオフごとのオプションのオーバーライドです。<code>None</code> の場合、代わりに有効な実行設定で定義された値が使用されます。</li>
+<li><code>nest_handoff_history</code>: RunConfig レベルの <code>nest_handoff_history</code> 設定に対する、ハンドオフ単位のオプションのオーバーライドです。<code>None</code> の場合、アクティブな実行設定で定義された値が代わりに使用されます。</li>
 </ul>
-<p><a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> ヘルパーは、渡された特定の <code>agent</code> に常に制御を移します。複数の移行先が考えられる場合は、移行先ごとに 1 つのハンドオフを登録し、モデルにその中から選択させてください。独自のハンドオフコードで、呼び出し時にどのエージェントを返すかを決定する必要がある場合にのみ、カスタムの <a class="autorefs autorefs-internal" title="Handoff
+<p><a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> ヘルパーは、渡された特定の <code>agent</code> に常に制御を移します。複数の移譲先があり得る場合は、移譲先ごとに 1 つのハンドオフを登録し、モデルにその中から選択させます。独自のハンドオフコードが呼び出し時に返すエージェントを決定する必要がある場合にのみ、カスタムの <a class="autorefs autorefs-internal" title="Handoff
 
 
   
@@ -1923,7 +1923,7 @@
 </span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="handoff-inputs">ハンドオフ入力</h2>
-<p>状況によっては、ハンドオフを呼び出す際に、LLM から何らかのデータを提供させたい場合があります。たとえば、「エスカレーション担当エージェント」へのハンドオフを考えてみましょう。ログに記録できるように、モデルから理由を提供させることができます。</p>
+<p>状況によっては、ハンドオフを呼び出す際に LLM からデータを提供させたい場合があります。たとえば、「エスカレーションエージェント」へのハンドオフを考えてみましょう。ログに記録できるように、モデルから理由を提供させたい場合があります。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">handoff</span><span class="p">,</span> <span class="n">RunContextWrapper</span>
@@ -1946,31 +1946,31 @@
 </span><span id="__span-2-20"><a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a><span class="p">)</span>
 </span></code></pre></div>
 <p><code>input_type</code> は、ハンドオフのツール呼び出し自体の引数を記述します。SDK はそのスキーマをハンドオフツールの <code>parameters</code> としてモデルに公開し、返された JSON をローカルで検証して、解析済みの値を <code>on_handoff</code> に渡します。</p>
-<p><code>is_enabled</code> は、モデルがハンドオフ引数を返す前、SDK が利用可能なハンドオフを準備する際に評価されるため、引数を持つハンドオフ内の値を認可することはできません。認可が解析済みフィールドに依存する場合は、アプリケーション側で副作用が発生する前に、<code>on_handoff</code> の先頭で確認してください。認可に失敗した場合は、値を返すのではなく例外を送出してください。<code>on_handoff</code> が正常に返ると、SDK は移行を続行します。ツール入力ガードレールは関数ツールに適用され、ハンドオフには適用されません。</p>
-<p>これは、次のエージェントのメイン入力を置き換えるものではなく、別の移行先を選択するものでもありません。<a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> ヘルパーは、引き続きラップした特定のエージェントに移行し、受信側のエージェントも、<a class="autorefs autorefs-internal" title="input_filter
+<p><code>is_enabled</code> は、モデルがハンドオフ引数を返す前に、SDK が利用可能なハンドオフを準備する際に評価されるため、引数を伴うハンドオフ内の値を認可することはできません。認可が解析済みフィールドに依存する場合は、アプリケーション側の副作用が発生する前に、<code>on_handoff</code> の冒頭で確認してください。認可に失敗した場合は、値を返すのではなく例外を発生させてください。<code>on_handoff</code> が正常に戻ると、SDK は移譲を続行します。ツール入力ガードレールは関数ツールに適用され、ハンドオフには適用されません。</p>
+<p>これは次のエージェントのメイン入力を置き換えるものではなく、別の移譲先を選択するものでもありません。<a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> ヘルパーは引き続きラップした特定のエージェントに移譲し、<a class="autorefs autorefs-internal" title="input_filter
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/handoffs/#agents.handoffs.Handoff.input_filter"><code>input_filter</code></a> またはネストされたハンドオフ履歴の設定で変更しない限り、会話履歴を引き続き参照できます。</p>
-<p><code>input_type</code> は、<a class="autorefs autorefs-internal" title="context
+  " href="../../ref/handoffs/#agents.handoffs.Handoff.input_filter"><code>input_filter</code></a> またはネストされたハンドオフ履歴の設定で変更しない限り、受け取り側のエージェントには引き続き会話履歴が表示されます。</p>
+<p><code>input_type</code> は <a class="autorefs autorefs-internal" title="context
 
 
   
       instance-attribute
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a> とも別のものです。<code>input_type</code> は、すでにローカルに存在するアプリケーション状態や依存関係ではなく、ハンドオフ時にモデルが決定するメタデータに使用してください。</p>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a> とも別のものです。<code>input_type</code> は、ローカルにすでに存在するアプリケーションの状態や依存関係ではなく、ハンドオフ時にモデルが決定するメタデータに使用してください。</p>
 <h3 id="when-to-use-input_type"><code>input_type</code> の使用場面</h3>
-<p>ハンドオフで、<code>reason</code>、<code>language</code>、<code>priority</code>、<code>summary</code> など、モデルが生成する少量のメタデータが必要な場合は、<code>input_type</code> を使用します。たとえば、トリアージエージェントは <code>{ "reason": "duplicate_charge", "priority": "high" }</code> を指定して返金担当エージェントにハンドオフでき、返金担当エージェントが引き継ぐ前に、<code>on_handoff</code> でそのメタデータをログに記録したり永続化したりできます。</p>
+<p>ハンドオフで <code>reason</code>、<code>language</code>、<code>priority</code>、<code>summary</code> など、モデルが生成する少量のメタデータが必要な場合は、<code>input_type</code> を使用します。たとえば、トリアージエージェントは <code>{ "reason": "duplicate_charge", "priority": "high" }</code> を伴って返金エージェントにハンドオフでき、返金エージェントが引き継ぐ前に、<code>on_handoff</code> でそのメタデータをログに記録または永続化できます。</p>
 <p>目的が異なる場合は、別の仕組みを選択してください。</p>
 <ul>
-<li>既存のアプリケーション状態と依存関係は、<a class="autorefs autorefs-internal" title="context
+<li>既存のアプリケーションの状態と依存関係は、<a class="autorefs autorefs-internal" title="context
 
 
   
       instance-attribute
   " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a> に格納します。<a href="../context/">コンテキストガイド</a>を参照してください。</li>
-<li>受信側のエージェントに表示される履歴を変更する場合は、<a class="autorefs autorefs-internal" title="input_filter
+<li>受け取り側のエージェントに表示される履歴を変更する場合は、<a class="autorefs autorefs-internal" title="input_filter
 
 
   
@@ -1989,8 +1989,8 @@
       class-attribute
       instance-attribute
   " href="../../ref/run/#agents.run.RunConfig.handoff_history_mapper"><code>RunConfig.handoff_history_mapper</code></a> を使用します。</li>
-<li>複数の専門エージェントが移行先の候補となる場合は、移行先ごとに 1 つのハンドオフを登録します。<code>input_type</code> は選択されたハンドオフにメタデータを追加できますが、移行先を振り分けることはできません。</li>
-<li>会話を移行せずに、ネストされた専門エージェントへ構造化入力を渡す場合は、<a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool(parameters=...)</code></a> の使用を推奨します。<a href="../tools/#structured-input-for-tool-agents">ツール</a>を参照してください。</li>
+<li>複数の専門エージェントが移譲先の候補になる場合は、移譲先ごとに 1 つのハンドオフを登録します。<code>input_type</code> は選択されたハンドオフにメタデータを追加できますが、移譲先間の振り分けは行いません。</li>
+<li>会話を移譲せずに、ネストされた専門エージェントへ構造化入力を渡す場合は、<a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool(parameters=...)</code></a> を優先してください。<a href="../tools/#structured-input-for-tool-agents">ツール</a>を参照してください。</li>
 </ul>
 <h2 id="input-filters">入力フィルター</h2>
 <p>ハンドオフが発生すると、新しいエージェントが会話を引き継ぎ、それまでの会話履歴全体を参照できるようになります。これを変更する場合は、<a class="autorefs autorefs-internal" title="input_filter
@@ -2010,39 +2010,39 @@
 
   
       dataclass
-  " href="../../ref/handoffs/#agents.handoffs.HandoffInputData"><code>HandoffInputData</code></a> には、次のものが含まれます。</p>
+  " href="../../ref/handoffs/#agents.handoffs.HandoffInputData"><code>HandoffInputData</code></a> には、以下が含まれます。</p>
 <ul>
 <li><code>input_history</code>: <code>Runner.run(...)</code> が開始される前の入力履歴です。</li>
 <li><code>pre_handoff_items</code>: ハンドオフが呼び出されたエージェントターンより前に生成された項目です。</li>
 <li><code>new_items</code>: ハンドオフ呼び出しとハンドオフ出力項目を含む、現在のターン中に生成された項目です。</li>
-<li><code>input_items</code>: <code>new_items</code> の代わりに次のエージェントへ転送するオプションの項目です。セッション履歴用の <code>new_items</code> をそのまま維持しながら、モデル入力をフィルタリングできます。</li>
-<li><code>run_context</code>: ハンドオフが呼び出された時点で有効だった <a class="autorefs autorefs-internal" title="RunContextWrapper
+<li><code>input_items</code>: <code>new_items</code> の代わりに次のエージェントへ転送するオプションの項目です。ストリーミングとセッション履歴用の <code>new_items</code> をそのまま維持しながら、モデル入力をフィルタリングできます。</li>
+<li><code>run_context</code>: ハンドオフが呼び出された時点でアクティブだった <a class="autorefs autorefs-internal" title="RunContextWrapper
 
 
   
       dataclass
   " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a> です。</li>
 </ul>
-<p>ネストされたハンドオフ履歴は、オプトイン形式のベータ版として利用でき、安定化を進めている間はデフォルトで無効になっています。<a class="autorefs autorefs-internal" title="nest_handoff_history
+<p>ネストされたハンドオフ履歴は、オプトインのベータ機能として利用でき、安定化を進めている間はデフォルトで無効になっています。<a class="autorefs autorefs-internal" title="nest_handoff_history
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.nest_handoff_history"><code>RunConfig.nest_handoff_history</code></a> を有効にすると、Runner は、要約可能な履歴を順序付けされたアシスタント要約セグメントに圧縮しながら、情報を損なわないメッセージ項目を元の位置に保持します。生成される各要約セグメントでは <code>&lt;CONVERSATION HISTORY&gt;</code> ラッパーが使用され、その後のハンドオフでは、順序付けされたトランスクリプトを再構築する前に、以前に生成されたセグメントがフラット化されます。セッション、<code>RunState</code>、<code>RunResult.to_input_list()</code> は、SDK のデフォルト履歴に移動されたメッセージの出現箇所を正確に追跡し、同じ出現箇所が二重に追加されないようにします。内容が同一でも別個のメッセージは保持されます。<a class="autorefs autorefs-internal" title="handoff_history_mapper
+  " href="../../ref/run/#agents.run.RunConfig.nest_handoff_history"><code>RunConfig.nest_handoff_history</code></a> を有効にすると、ランナーは要約可能な履歴を順序付けされたアシスタント要約セグメントに圧縮しつつ、完全なメッセージ項目を元の位置に保持します。生成される各要約セグメントでは <code>&lt;CONVERSATION HISTORY&gt;</code> ラッパーが使用され、後続のハンドオフでは、順序付けされたトランスクリプトを再構築する前に、以前に生成されたセグメントがフラット化されます。セッション、<code>RunState</code>、<code>RunResult.to_input_list()</code> は、この SDK デフォルトの履歴に移動されたメッセージの各出現を正確に追跡し、それらが二重に追加されないようにします。内容が同一でも別個のメッセージは保持されます。組み込みのセグメント化を使用せず、次のエージェントへの入力項目の正確なリストを返す独自のマッピング関数を、<a class="autorefs autorefs-internal" title="handoff_history_mapper
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.handoff_history_mapper"><code>RunConfig.handoff_history_mapper</code></a> を介して独自のマッピング関数を指定し、組み込みのセグメント分割を使用する代わりに、次のエージェント向けの入力項目の正確なリストを返すこともできます。このオプトインは、ハンドオフの <code>input_filter</code> と有効な実行の <code>RunConfig.handoff_input_filter</code> のどちらも設定されていない場合にのみ適用されます。そのため、ペイロードをすでにカスタマイズしている既存のコード（このリポジトリ内のコード例を含む）は、変更なしで現在の動作を維持します。<a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff(...)</code></a> に <code>nest_handoff_history=True</code> または <code>False</code> を渡すことで、単一のハンドオフに対するネスト動作をオーバーライドできます。これにより、<a class="autorefs autorefs-internal" title="nest_handoff_history
+  " href="../../ref/run/#agents.run.RunConfig.handoff_history_mapper"><code>RunConfig.handoff_history_mapper</code></a> で指定できます。このオプトインは、ハンドオフの <code>input_filter</code> とアクティブな実行の <code>RunConfig.handoff_input_filter</code> のどちらも設定されていない場合にのみ適用されます。そのため、このリポジトリ内のコード例を含め、すでにペイロードをカスタマイズしている既存のコードは、変更なしで現在の動作を維持します。<a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff(...)</code></a> に <code>nest_handoff_history=True</code> または <code>False</code> を渡して <a class="autorefs autorefs-internal" title="nest_handoff_history
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/handoffs/#agents.handoffs.Handoff.nest_handoff_history"><code>Handoff.nest_handoff_history</code></a> が設定されます。生成される要約セグメントのラッパーテキストのみを変更する場合は、エージェントを実行する前に <a class="autorefs autorefs-internal" title="set_conversation_history_wrappers" href="../../ref/handoffs/#agents.handoffs.set_conversation_history_wrappers"><code>set_conversation_history_wrappers</code></a> を呼び出してください。後続の実行でデフォルトのラッパーに戻す必要がある場合は、事前に <a class="autorefs autorefs-internal" title="reset_conversation_history_wrappers" href="../../ref/handoffs/#agents.handoffs.reset_conversation_history_wrappers"><code>reset_conversation_history_wrappers</code></a> を呼び出してください。</p>
-<p>ネストされたハンドオフ履歴は、トランスクリプトの表現方法を変更しますが、機密データを秘匿化するものではありません。対応する構造化ツール項目が個別に転送されなくなった場合でも、ツール呼び出し引数とツール出力が、生成されたアシスタント要約に残ることがあります。受信側のエージェントとそのモデルプロバイダーは、転送される履歴の受信者として扱ってください。</p>
+  " href="../../ref/handoffs/#agents.handoffs.Handoff.nest_handoff_history"><code>Handoff.nest_handoff_history</code></a> を設定することで、単一のハンドオフに対してネスト動作をオーバーライドできます。生成される要約セグメントのラッパーテキストのみを変更する場合は、エージェントを実行する前に <a class="autorefs autorefs-internal" title="set_conversation_history_wrappers" href="../../ref/handoffs/#agents.handoffs.set_conversation_history_wrappers"><code>set_conversation_history_wrappers</code></a> を呼び出します。後続の実行でデフォルトのラッパーに戻す必要がある場合は、その前に <a class="autorefs autorefs-internal" title="reset_conversation_history_wrappers" href="../../ref/handoffs/#agents.handoffs.reset_conversation_history_wrappers"><code>reset_conversation_history_wrappers</code></a> を呼び出します。</p>
+<p>ネストされたハンドオフ履歴は、トランスクリプトの表現方法を変更しますが、機密データを秘匿化するものではありません。対応する構造化ツール項目が個別に転送されなくなった場合でも、ツール呼び出し引数とツール出力は、生成されたアシスタント要約に残る可能性があります。受け取り側のエージェントとそのモデルプロバイダーを、転送される履歴の受信者として扱ってください。</p>
 <p>クライアント管理の履歴では、明示的な <a class="autorefs autorefs-internal" title="input_filter
 
 
@@ -2055,16 +2055,16 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.handoff_input_filter"><code>RunConfig.handoff_input_filter</code></a> を使用して、受信側のエージェントが参照できる内容を選択または秘匿化してください。カスタムフィルターから <code>nest_handoff_history</code> も呼び出す場合は、その呼び出しの前に <code>input_history</code>、<code>pre_handoff_items</code>、<code>new_items</code> をサニタイズしてください。このヘルパーは、これら 3 つのフィールドからネストされた履歴を構築し、既存の <code>input_items</code> オーバーライドを無視します。そのため、<code>input_items</code> だけをフィルタリングすると、除外したツールの内容が生成された要約に残る可能性があります。</p>
-<p>セッション履歴用に元の <code>new_items</code> を保持する必要がある場合、フィルターは代わりに <code>nest_handoff_history</code> を呼び出し、ネストされた実行結果を返す前に、返された <code>input_history</code> をサニタイズできます。ネスト後に <code>input_items</code> だけを消去または置換しても、すでに <code>input_history</code> に含まれている内容は削除されません。</p>
-<p>サーバー管理の会話（<code>conversation_id</code>、<code>previous_response_id</code>、または <code>auto_previous_response_id</code>）では、ハンドオフ入力フィルターはサポートされません。受信側のエージェントにそのサーバー管理の履歴を継承させてはならない場合は、入力を明示的に選択した別の実行を使用してください。その別の実行では、元の <code>conversation_id</code> または <code>previous_response_id</code> を再利用しないでください。</p>
-<p>ハンドオフと有効な <a class="autorefs autorefs-internal" title="handoff_input_filter
+  " href="../../ref/run/#agents.run.RunConfig.handoff_input_filter"><code>RunConfig.handoff_input_filter</code></a> を使用して、受け取り側のエージェントに表示してよい内容を選択または秘匿化します。カスタムフィルターでも <code>nest_handoff_history</code> を呼び出す場合は、その呼び出しの前に <code>input_history</code>、<code>pre_handoff_items</code>、<code>new_items</code> をサニタイズしてください。このヘルパーはこれら 3 つのフィールドからネストされた履歴を構築し、既存の <code>input_items</code> オーバーライドを無視します。そのため、<code>input_items</code> のみをフィルタリングしても、除外したツールの内容が生成された要約に残る可能性があります。</p>
+<p>フィルターでセッション履歴用の元の <code>new_items</code> を保持する必要がある場合は、代わりに <code>nest_handoff_history</code> を呼び出し、返された <code>input_history</code> をサニタイズしてからネストされた実行結果を返すことができます。ネスト後に <code>input_items</code> のみをクリアまたは置換しても、すでに <code>input_history</code> に含まれている内容は削除されません。</p>
+<p>サーバー管理の会話（<code>conversation_id</code>、<code>previous_response_id</code>、または <code>auto_previous_response_id</code>）では、ハンドオフ入力フィルターはサポートされません。受け取り側のエージェントにそのサーバー管理の履歴を継承させてはならない場合は、明示的に選択した入力を使用して別の実行を行ってください。その別の実行では、元の <code>conversation_id</code> または <code>previous_response_id</code> を再利用しないでください。</p>
+<p>ハンドオフとアクティブな <a class="autorefs autorefs-internal" title="handoff_input_filter
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.handoff_input_filter"><code>RunConfig.handoff_input_filter</code></a> の両方でフィルターが定義されている場合、その特定のハンドオフでは、ハンドオフごとの <a class="autorefs autorefs-internal" title="input_filter
+  " href="../../ref/run/#agents.run.RunConfig.handoff_input_filter"><code>RunConfig.handoff_input_filter</code></a> の両方でフィルターが定義されている場合、その特定のハンドオフでは、ハンドオフ単位の <a class="autorefs autorefs-internal" title="input_filter
 
 
   
@@ -2073,9 +2073,9 @@
   " href="../../ref/handoffs/#agents.handoffs.Handoff.input_filter"><code>input_filter</code></a> が優先されます。</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>ハンドオフは、単一の実行内にとどまります。入力ガードレールは引き続きチェーン内の最初のエージェントにのみ適用され、出力ガードレールは最終出力を生成するエージェントにのみ適用されます。ワークフロー内の各カスタム関数ツール呼び出しの前後でチェックが必要な場合は、ツールガードレールを使用してください。</p>
+<p>ハンドオフは単一の実行内に留まります。入力ガードレールは引き続きチェーン内の最初のエージェントにのみ適用され、出力ガードレールは最終出力を生成するエージェントにのみ適用されます。ワークフロー内の各カスタム関数ツール呼び出しに対してチェックが必要な場合は、ツールガードレールを使用してください。</p>
 </div>
-<p>履歴からすべてのツール呼び出しを削除するなど、一般的なパターンの一部は、<a class="autorefs autorefs-internal" href="../../ref/extensions/handoff_filters/#agents.extensions.handoff_filters"><code>agents.extensions.handoff_filters</code></a> に実装されています。</p>
+<p>一般的なパターンの一部（たとえば、履歴からすべてのツール呼び出しを削除する場合）は、<a class="autorefs autorefs-internal" href="../../ref/extensions/handoff_filters/#agents.extensions.handoff_filters"><code>agents.extensions.handoff_filters</code></a> に実装されています。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">handoff</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.extensions</span><span class="w"> </span><span class="kn">import</span> <span class="n">handoff_filters</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
@@ -2089,14 +2089,17 @@
 <ol>
 <li><code>FAQ agent</code> が呼び出されると、履歴からツールに関連するすべての項目が自動的に削除されます。</li>
 </ol>
-<p><code>remove_all_tools</code> は、構造化ツール項目を削除します。通常のメッセージまたはネストされた履歴の要約にすでにコピーされたツール引数や結果は秘匿化しません。必要に応じて、それらのメッセージ内容を削除または秘匿化するには、カスタム入力フィルターを使用してください。</p>
+<p><code>remove_all_tools</code> は構造化ツール項目を削除します。通常のメッセージまたはネストされた履歴の要約にすでにコピーされているツール引数や実行結果は秘匿化されません。必要に応じて、カスタム入力フィルターを使用して、それらのメッセージ内容を削除または秘匿化してください。</p>
+<p>モデルが同じレスポンス内で関数を呼び出してハンドオフした場合、<code>remove_all_tools</code> は完了済みの呼び出しとその実行結果を削除できます。その後、承認待ちのために実行が一時停止すると、<code>RunState.from_json()</code> でそれらを復元できない可能性があります。</p>
+<p>アプリが履歴を管理し、両方の項目を保存できる場合は、ハンドオフをフィルタリングせず、ネストされた履歴を無効のままにしてください。後続の実行を含め、受け取り側のエージェントへのすべてのリクエストで <a href="../running_agents/#call-model-input-filter"><code>call_model_input_filter</code></a> を使用します。一致する <code>call_id</code> を持つ呼び出しと実行結果、およびその呼び出しに関連付けられた推論項目を除外します。保存された実行、セッション履歴、ストリームイベントには、引き続きこれらの項目が含まれる可能性があります。</p>
+<p><code>Runner.run_streamed</code> を使用すると、<code>remove_all_tools</code> が実行される前に、ランナーが <code>tool_called</code> と <code>handoff_requested</code> を生成することがあります。フィルターは <code>new_items</code> から出力項目を削除するため、対応する <code>tool_output</code> と <code>handoff_occured</code> のイベントがなくても、それらの呼び出しを確認できます。アクティブなエージェントを追跡するには、<code>agent_updated_stream_event</code> の <code>new_agent</code> を参照してください。</p>
 <h2 id="recommended-prompts">推奨プロンプト</h2>
-<p>LLM がハンドオフを正しく理解できるように、エージェントにハンドオフに関する情報を含めることを推奨します。<a class="autorefs autorefs-internal" title="RECOMMENDED_PROMPT_PREFIX
+<p>LLM がハンドオフを適切に理解できるようにするため、エージェントにハンドオフに関する情報を含めることを推奨します。<a class="autorefs autorefs-internal" title="RECOMMENDED_PROMPT_PREFIX
 
 
   
       module-attribute
-  " href="../../ref/extensions/handoff_prompt/#agents.extensions.handoff_prompt.RECOMMENDED_PROMPT_PREFIX"><code>agents.extensions.handoff_prompt.RECOMMENDED_PROMPT_PREFIX</code></a> に推奨プレフィックスが用意されています。また、<a class="autorefs autorefs-internal" title="prompt_with_handoff_instructions" href="../../ref/extensions/handoff_prompt/#agents.extensions.handoff_prompt.prompt_with_handoff_instructions"><code>agents.extensions.handoff_prompt.prompt_with_handoff_instructions</code></a> を呼び出すことで、推奨データをプロンプトへ自動的に追加できます。</p>
+  " href="../../ref/extensions/handoff_prompt/#agents.extensions.handoff_prompt.RECOMMENDED_PROMPT_PREFIX"><code>agents.extensions.handoff_prompt.RECOMMENDED_PROMPT_PREFIX</code></a> に推奨プレフィックスが用意されています。または、<a class="autorefs autorefs-internal" title="prompt_with_handoff_instructions" href="../../ref/extensions/handoff_prompt/#agents.extensions.handoff_prompt.prompt_with_handoff_instructions"><code>agents.extensions.handoff_prompt.prompt_with_handoff_instructions</code></a> を呼び出して、推奨データをプロンプトに自動的に追加できます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.extensions.handoff_prompt</span><span class="w"> </span><span class="kn">import</span> <span class="n">RECOMMENDED_PROMPT_PREFIX</span>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>

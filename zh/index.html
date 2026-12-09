@@ -343,7 +343,7 @@
   <a href="#why-use-the-agents-sdk" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Agents SDK 的使用理由
+        选择 Agents SDK 的理由
       
     </span>
   </a>
@@ -1680,7 +1680,7 @@
   <a href="#why-use-the-agents-sdk" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Agents SDK 的使用理由
+        选择 Agents SDK 的理由
       
     </span>
   </a>
@@ -1771,48 +1771,48 @@
 
 
 <h1 id="openai-agents-sdk">OpenAI Agents SDK</h1>
-<p><a href="https://github.com/openai/openai-agents-python">OpenAI Agents SDK</a>让您能够使用一个轻量、易用且仅包含极少抽象概念的软件包，构建智能体式 AI 应用。它是我们之前智能体实验项目<a href="https://github.com/openai/swarm/tree/main">Swarm</a>的生产就绪升级版。Agents SDK 仅包含一小组基础组件：</p>
+<p><a href="https://github.com/openai/openai-agents-python">OpenAI Agents SDK</a> 让你能够使用一个轻量、易用且抽象极少的软件包构建智能体式 AI 应用。它是我们此前智能体实验项目 <a href="https://github.com/openai/swarm/tree/main">Swarm</a> 面向生产环境的升级版本。Agents SDK 仅包含一组非常精简的基础组件：</p>
 <ul>
-<li><strong>智能体</strong>，即配备了指令和工具的 LLM</li>
-<li><strong>Agents as tools / 任务转移</strong>，允许智能体将特定任务委派给其他智能体</li>
-<li><strong>安全防护措施</strong>，用于验证智能体的输入和输出</li>
+<li><strong>智能体</strong>：配备指令和工具的 LLM</li>
+<li><strong>Agents as tools / 任务转移</strong>：允许智能体将特定任务委派给其他智能体</li>
+<li><strong>安全防护措施</strong>：用于验证智能体的输入和输出</li>
 </ul>
-<p>这些基础组件与 Python 结合使用时，足以表达工具与智能体之间的复杂关系，让您无需经历陡峭的学习曲线即可构建实际应用。此外，SDK 还内置了<strong>追踪</strong>功能，让您能够可视化和调试智能体流程、对其进行评估，甚至针对您的应用微调模型。</p>
-<h2 id="why-use-the-agents-sdk">Agents SDK 的使用理由</h2>
-<p>SDK 遵循两项核心设计原则：</p>
+<p>这些基础组件与 Python 结合后，足以表达工具与智能体之间的复杂关系，让你无须经历陡峭的学习曲线即可构建实际应用。使用内置的<a href="tracing/">追踪</a>功能调试单次运行，并将失败转化为可重复执行的<a href="https://developers.openai.com/api/docs/guides/agent-evals">工作流评估</a>。</p>
+<h2 id="why-use-the-agents-sdk">选择 Agents SDK 的理由</h2>
+<p>SDK 的设计遵循两项核心原则：</p>
 <ol>
-<li>提供足以带来使用价值的功能，同时将基础组件控制在较少数量，以便快速学习。</li>
-<li>开箱即用，同时允许您精确自定义具体行为。</li>
+<li>功能足以体现使用价值，同时将基础组件精简到易于快速掌握。</li>
+<li>开箱即用，同时支持精确自定义运行行为。</li>
 </ol>
-<p>以下是 SDK 的主要功能：</p>
+<p>SDK 的主要功能如下：</p>
 <ul>
-<li><strong>智能体</strong>：使用指令、工具、安全防护措施、任务转移以及持续运行直至任务完成的内置循环来构建智能体。</li>
-<li><strong>沙箱智能体</strong>：在真正隔离的工作区中运行专项智能体。沙箱智能体支持由清单定义的文件、沙箱客户端选择，以及可恢复的沙箱会话。</li>
-<li><strong>实时智能体</strong>：使用<code>gpt-realtime-2.1</code>、自动中断检测、上下文管理、安全防护措施等功能构建强大的语音智能体。</li>
-<li><strong>语音智能体</strong>：构建结合语音转文本、智能体工作流和文本转语音的语音管线。</li>
-<li><strong>Python 优先</strong>：使用内置语言特性编排和串联智能体，无需学习新的抽象概念。</li>
-<li><strong>Agents as tools / 任务转移</strong>：一种在多个智能体之间协调和委派工作的强大机制。</li>
-<li><strong>安全防护措施</strong>：在执行智能体的同时并行运行输入验证和安全检查，并在检查未通过时快速失败。</li>
-<li><strong>函数工具</strong>：通过自动生成模式和由 Pydantic 提供支持的验证，将任意 Python 函数转换为工具。</li>
-<li><strong>MCP 服务器工具调用</strong>：内置集成，可同时向智能体提供远程 MCP 工具和函数工具。</li>
+<li><strong>智能体</strong>：使用指令、工具、安全防护措施和任务转移来构建智能体，并通过内置循环持续运行，直至任务完成。</li>
+<li><strong>沙盒智能体</strong>：在真正隔离的工作区中运行专业智能体。沙盒智能体支持由清单定义的文件、沙盒客户端选择以及可恢复的沙盒会话。</li>
+<li><strong>实时智能体</strong>：使用 <code>gpt-realtime-2.1</code>、自动中断检测、上下文管理、安全防护措施等功能构建强大的语音智能体。</li>
+<li><strong>语音智能体</strong>：构建由语音转文本、智能体工作流和文本转语音组成的语音管道。</li>
+<li><strong>Python 优先</strong>：使用内置语言特性编排和串联智能体，无须学习新的抽象概念。</li>
+<li><strong>Agents as tools / 任务转移</strong>：用于在多个智能体之间协调和委派工作的强大机制。</li>
+<li><strong>安全防护措施</strong>：与智能体执行并行运行输入验证和安全检查，并在检查未通过时快速失败。</li>
+<li><strong>函数工具</strong>：将任意 Python 函数转换为工具，并自动生成架构以及使用 Pydantic 进行验证。</li>
+<li><strong>MCP 服务器工具调用</strong>：通过内置集成，将远程 MCP 工具与函数工具一同提供给智能体。</li>
 <li><strong>会话</strong>：用于在智能体循环中维护工作上下文的持久化记忆层。</li>
-<li><strong>人在回路中</strong>：用于在智能体运行期间引入人工参与的内置机制。</li>
-<li><strong>追踪</strong>：用于可视化、调试和监控工作流的内置追踪功能，并支持 OpenAI 的评估、微调和蒸馏工具套件。</li>
+<li><strong>人在回路</strong>：在智能体运行期间引入人工参与的内置机制。</li>
+<li><strong>追踪</strong>：检查工作流中的模型调用、工具调用、安全防护措施和任务转移。</li>
 </ul>
 <h2 id="agents-sdk-or-responses-api">Agents SDK 与 Responses API 的选择</h2>
-<p>对于 OpenAI 模型，SDK 默认使用 Responses API，但它会将模型调用封装在更高层级的运行时中。</p>
+<p>对于 OpenAI 模型，SDK 默认使用 Responses API，但会通过更高级别的运行时封装模型调用。</p>
 <p>以下情况适合直接使用 Responses API：</p>
 <ul>
-<li>您希望自行掌控循环、工具分派和状态处理</li>
-<li>您的工作流生命周期较短，主要目标是返回模型响应</li>
+<li>你希望自行掌控循环、工具分派和状态处理</li>
+<li>你的工作流生命周期较短，主要用于返回模型响应</li>
 </ul>
 <p>以下情况适合使用 Agents SDK：</p>
 <ul>
-<li>您希望由运行时管理轮次、工具执行、安全防护措施、任务转移或会话</li>
-<li>您的智能体需要生成产物，或通过多个协调步骤完成操作</li>
-<li>您需要通过<a href="sandbox_agents/">沙箱智能体</a>获得真实工作区或可恢复执行能力</li>
+<li>你希望由运行时管理交互轮次、工具执行、安全防护措施、任务转移或会话</li>
+<li>你的智能体需要生成工件，或执行多个相互协调的步骤</li>
+<li>你需要通过<a href="sandbox_agents/">沙盒智能体</a>获得真实工作区或可恢复的执行能力</li>
 </ul>
-<p>您无需在整个应用中只选择一种方式。许多应用会使用 SDK 管理工作流，同时针对较低层级的执行路径直接调用 Responses API。</p>
+<p>你无须在整个应用中只选择一种方式。许多应用会使用 SDK 管理工作流，同时在需要更底层控制的路径中直接调用 Responses API。</p>
 <h2 id="installation">安装</h2>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>pip<span class="w"> </span>install<span class="w"> </span>openai-agents
 </span></code></pre></div>
@@ -1828,18 +1828,18 @@
 </span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="c1"># Functions calling themselves,</span>
 </span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="c1"># Infinite loop&#39;s dance.</span>
 </span></code></pre></div>
-<p>（<em>运行此代码时，请确保已设置<code>OPENAI_API_KEY</code>环境变量</em>）</p>
+<p>（<em>运行此示例时，请确保已设置 <code>OPENAI_API_KEY</code> 环境变量</em>）</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">OPENAI_API_KEY</span><span class="o">=</span>sk-...
 </span></code></pre></div>
 <h2 id="start-here">入门</h2>
 <ul>
-<li>通过<a href="quickstart/">快速入门</a>构建您的第一个文本智能体。</li>
-<li>然后在<a href="running_agents/#choose-a-memory-strategy">运行智能体</a>中决定如何跨轮次传递状态。</li>
-<li>如果任务依赖真实文件、仓库或每个智能体独立的隔离工作区状态，请阅读<a href="sandbox_agents/">沙箱智能体快速入门</a>。</li>
-<li>如果您正在任务转移与管理器式编排之间进行选择，请阅读<a href="multi_agent/">智能体编排</a>。</li>
+<li>通过<a href="quickstart/">快速入门</a>构建你的第一个文本智能体。</li>
+<li>然后在<a href="running_agents/#choose-a-memory-strategy">运行智能体</a>中选择如何在多个交互轮次之间传递状态。</li>
+<li>如果任务依赖实际文件、代码仓库或各智能体相互隔离的工作区状态，请阅读<a href="sandbox_agents/">沙盒智能体快速入门</a>。</li>
+<li>如果你正在任务转移与管理器式编排之间进行选择，请阅读<a href="multi_agent/">智能体编排</a>。</li>
 </ul>
 <h2 id="choose-your-path">路径选择</h2>
-<p>当您明确想完成的工作，但不确定应该参阅哪个页面时，请使用此表。</p>
+<p>当你明确了要完成的任务，但不知道应查阅哪个页面时，请使用此表。</p>
 <table>
 <thead>
 <tr>
@@ -1853,23 +1853,23 @@
 <td><a href="quickstart/">快速入门</a></td>
 </tr>
 <tr>
-<td>添加函数工具、托管工具或 agents as tools</td>
+<td>添加函数工具、托管工具或 Agents as tools</td>
 <td><a href="tools/">工具</a></td>
 </tr>
 <tr>
-<td>在真正隔离的工作区中运行编码、审查或文档智能体</td>
-<td><a href="sandbox_agents/">沙箱智能体快速入门</a>和<a href="sandbox/clients/">沙箱客户端</a></td>
+<td>在真正隔离的工作区内运行编码、审查或文档智能体</td>
+<td><a href="sandbox_agents/">沙盒智能体快速入门</a>和<a href="sandbox/clients/">沙盒客户端</a></td>
 </tr>
 <tr>
 <td>在任务转移与管理器式编排之间进行选择</td>
 <td><a href="multi_agent/">智能体编排</a></td>
 </tr>
 <tr>
-<td>跨轮次保留记忆</td>
+<td>在多个交互轮次之间保留记忆</td>
 <td><a href="running_agents/#choose-a-memory-strategy">运行智能体</a>和<a href="sessions/">会话</a></td>
 </tr>
 <tr>
-<td>使用 OpenAI 模型、WebSocket 传输或非 OpenAI 提供商</td>
+<td>使用 OpenAI 模型、websocket 传输或非 OpenAI 提供商</td>
 <td><a href="models/">模型</a></td>
 </tr>
 <tr>
@@ -1877,12 +1877,12 @@
 <td><a href="results/">结果</a></td>
 </tr>
 <tr>
-<td>使用<code>gpt-realtime-2.1</code>构建低延迟语音智能体</td>
+<td>使用 <code>gpt-realtime-2.1</code> 构建低延迟语音智能体</td>
 <td><a href="realtime/quickstart/">实时智能体快速入门</a>和<a href="realtime/transport/">实时传输</a></td>
 </tr>
 <tr>
-<td>构建语音转文本 / 智能体 / 文本转语音管线</td>
-<td><a href="voice/quickstart/">语音管线快速入门</a></td>
+<td>构建语音转文本 / 智能体 / 文本转语音管道</td>
+<td><a href="voice/quickstart/">语音管道快速入门</a></td>
 </tr>
 </tbody>
 </table>

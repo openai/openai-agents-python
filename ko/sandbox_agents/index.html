@@ -828,7 +828,7 @@
   <span class="md-ellipsis">
     
   
-    Realtime agents 가이드
+    실시간 에이전트 가이드
   
 
     
@@ -1811,26 +1811,26 @@
 
 
 <h1 id="_1">빠른 시작</h1>
-<p>최신 에이전트는 파일 시스템의 실제 파일을 다룰 수 있을 때 가장 효과적으로 작동합니다. Agents SDK의 <strong>샌드박스 에이전트</strong>는 모델에 대규모 문서 모음을 검색하고, 파일을 편집하고, 명령을 실행하고, 결과물을 생성하며, 저장된 샌드박스 상태에서 작업을 이어갈 수 있는 영구 워크스페이스를 제공합니다.</p>
-<p>SDK는 파일 스테이징, 파일 시스템 도구, 셸 액세스, 샌드박스 수명 주기, 스냅샷 및 제공업체별 연동 코드를 직접 구성하지 않아도 이러한 실행 하네스를 제공합니다. 일반적인 <code>Agent</code> 및 <code>Runner</code> 흐름을 유지하면서 워크스페이스용 <code>Manifest</code>, 샌드박스 네이티브 도구용 기능, 작업 실행 위치를 지정하는 <code>SandboxRunConfig</code>을 추가하면 됩니다.</p>
+<p>최신 에이전트는 파일 시스템의 실제 파일을 다룰 수 있을 때 가장 효과적으로 작동합니다. Agents SDK의 <strong>샌드박스 에이전트</strong>는 모델이 대규모 문서 집합을 검색하고, 파일을 편집하고, 명령을 실행하고, 아티팩트를 생성하고, 저장된 샌드박스 상태에서 작업을 재개할 수 있는 영구적인 작업 공간을 제공합니다.</p>
+<p>SDK는 파일 스테이징, 파일 시스템 도구, 셸 액세스, 샌드박스 수명 주기, 스냅샷, 제공자별 연동 코드를 직접 구성하지 않아도 이러한 실행 환경을 제공합니다. 일반적인 <code>Agent</code> 및 <code>Runner</code> 흐름을 유지하면서 작업 공간을 위한 <code>Manifest</code>, 샌드박스 네이티브 도구를 위한 기능, 작업 실행 위치를 지정하는 <code>SandboxRunConfig</code>을 추가하면 됩니다.</p>
 <h2 id="prerequisites">사전 요구 사항</h2>
 <ul>
 <li>Python 3.10 이상</li>
-<li>OpenAI Agents SDK에 대한 기본 지식</li>
-<li>샌드박스 클라이언트. 신뢰할 수 있는 로컬 개발 환경에서는 <code>UnixLocalSandboxClient</code>로 시작합니다.</li>
+<li>OpenAI Agents SDK에 대한 기본적인 이해</li>
+<li>샌드박스 클라이언트. 신뢰할 수 있는 로컬 개발에서는 <code>UnixLocalSandboxClient</code>로 시작합니다.</li>
 </ul>
 <h2 id="installation">설치</h2>
-<p>SDK를 아직 설치하지 않았다면 다음을 실행합니다.</p>
+<p>아직 SDK를 설치하지 않았다면 다음을 실행합니다.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>pip<span class="w"> </span>install<span class="w"> </span>openai-agents
 </span></code></pre></div>
 <p>Docker 기반 샌드박스의 경우:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">&quot;openai-agents[docker]&quot;</span>
 </span></code></pre></div>
 <h2 id="create-a-local-sandbox-agent">로컬 샌드박스 에이전트 생성</h2>
-<p>이 예제는 로컬 저장소를 <code>repo/</code> 아래에 스테이징하고, 로컬 스킬을 지연 로드하며, 러너가 실행을 위한 Unix 로컬 샌드박스 세션을 생성하도록 합니다.</p>
+<p>이 예제는 로컬 저장소를 <code>repo/</code> 아래에 스테이징하고, 로컬 스킬을 지연 로드하며, 실행기가 해당 실행을 위한 Unix 로컬 샌드박스 세션을 생성하도록 합니다.</p>
 <div class="admonition warning">
-<p class="admonition-title">로컬 명령의 호스트 권한 사용</p>
-<p>Linux에서 <code>UnixLocalSandboxClient</code>은 명령에 운영체제 수준의 격리를 추가하지 않습니다. macOS에서는 <code>sandbox-exec</code>을 통해 파일 시스템 제한을 적용하지만 네트워크 격리는 제공하지 않습니다. 이 예제는 신뢰할 수 있는 로컬 개발 환경이나 외부에서 격리된 환경에서 사용합니다. 신뢰할 수 없는 입력의 영향을 받는 명령을 포함해 신뢰할 수 없는 명령을 실행하려면 적절하게 구성된 Docker 또는 호스티드 샌드박스를 선택하거나 외부 격리를 제공해야 합니다. <a href="../sandbox/clients/#decision-guide">Unix 로컬 실행 제한</a>을 참조하세요.</p>
+<p class="admonition-title">로컬 명령은 호스트 권한 사용</p>
+<p>Linux에서 <code>UnixLocalSandboxClient</code>는 명령에 운영 체제 수준의 격리를 추가하지 않습니다. macOS에서는 <code>sandbox-exec</code>을 통해 파일 시스템 제한을 적용하지만 네트워크 격리는 제공하지 않습니다. 이 예제는 신뢰할 수 있는 로컬 개발 또는 외부에서 격리된 환경에서 사용합니다. 신뢰할 수 없는 입력의 영향을 받는 명령을 포함하여 신뢰할 수 없는 명령을 실행하려면 적절하게 구성된 Docker 또는 호스티드 샌드박스를 선택하거나 외부 격리를 제공해야 합니다. <a href="../sandbox/clients/#decision-guide">Unix 로컬 실행 제한</a>을 참조하세요.</p>
 </div>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
@@ -1876,7 +1876,7 @@
 </span><span id="__span-2-42"><a id="__codelineno-2-42" name="__codelineno-2-42" href="#__codelineno-2-42"></a>
 </span><span id="__span-2-43"><a id="__codelineno-2-43" name="__codelineno-2-43" href="#__codelineno-2-43"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 </span><span id="__span-2-44"><a id="__codelineno-2-44" name="__codelineno-2-44" href="#__codelineno-2-44"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
-</span><span id="__span-2-45"><a id="__codelineno-2-45" name="__codelineno-2-45" href="#__codelineno-2-45"></a>        <span class="n">build_agent</span><span class="p">(</span><span class="s2">&quot;gpt-5.6-sol&quot;</span><span class="p">),</span>
+</span><span id="__span-2-45"><a id="__codelineno-2-45" name="__codelineno-2-45" href="#__codelineno-2-45"></a>        <span class="n">build_agent</span><span class="p">(</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">),</span>
 </span><span id="__span-2-46"><a id="__codelineno-2-46" name="__codelineno-2-46" href="#__codelineno-2-46"></a>        <span class="s2">&quot;Open `repo/task.md`, fix the issue, run the targeted test, and summarize the change.&quot;</span><span class="p">,</span>
 </span><span id="__span-2-47"><a id="__codelineno-2-47" name="__codelineno-2-47" href="#__codelineno-2-47"></a>        <span class="n">run_config</span><span class="o">=</span><span class="n">RunConfig</span><span class="p">(</span>
 </span><span id="__span-2-48"><a id="__codelineno-2-48" name="__codelineno-2-48" href="#__codelineno-2-48"></a>            <span class="n">sandbox</span><span class="o">=</span><span class="n">SandboxRunConfig</span><span class="p">(</span><span class="n">client</span><span class="o">=</span><span class="n">UnixLocalSandboxClient</span><span class="p">()),</span>
@@ -1889,12 +1889,12 @@
 </span><span id="__span-2-55"><a id="__codelineno-2-55" name="__codelineno-2-55" href="#__codelineno-2-55"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
 </span><span id="__span-2-56"><a id="__codelineno-2-56" name="__codelineno-2-56" href="#__codelineno-2-56"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
-<p><a href="https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/docs/coding_task.py">examples/sandbox/docs/coding_task.py</a>를 참조하세요. 이 예제는 작은 셸 기반 저장소를 사용하므로 Unix 로컬 실행 전반에서 결과를 결정론적으로 검증할 수 있습니다.</p>
+<p><a href="https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/docs/coding_task.py">examples/sandbox/docs/coding_task.py</a>를 참조하세요. 이 예제는 작은 셸 기반 저장소를 사용하므로 Unix 로컬 실행 전반에서 결정론적으로 검증할 수 있습니다.</p>
 <h2 id="key-choices">주요 선택 사항</h2>
-<p>기본 실행이 정상적으로 작동하면 일반적으로 다음 항목을 선택하게 됩니다.</p>
+<p>기본 실행이 정상적으로 작동한 후에는 일반적으로 다음 항목을 선택하게 됩니다.</p>
 <ul>
-<li><code>default_manifest</code>: 새로운 샌드박스 세션에 사용할 파일, 저장소, 디렉터리 및 마운트</li>
-<li><code>instructions</code>: 여러 프롬프트에 걸쳐 적용할 간단한 워크플로 규칙</li>
+<li><code>default_manifest</code>: 새 샌드박스 세션에 사용할 파일, 저장소, 디렉터리 및 마운트</li>
+<li><code>instructions</code>: 여러 프롬프트에 공통으로 적용할 간단한 워크플로 규칙</li>
 <li><code>base_instructions</code>: SDK 샌드박스 프롬프트를 교체하기 위한 고급 우회 수단</li>
 <li><code>capabilities</code>: 파일 시스템 편집/이미지 검사, 셸, 스킬, 메모리 및 SDK의 압축 메커니즘과 같은 샌드박스 네이티브 도구</li>
 <li><code>run_as</code>: 모델이 사용하는 도구가 실행되는 샌드박스 사용자 계정</li>
@@ -1904,10 +1904,10 @@
 <h2 id="where-to-go-next">다음 단계</h2>
 <ul>
 <li><a href="../sandbox/guide/">개념</a>: 매니페스트, 기능, 권한, 스냅샷, 실행 구성 및 구성 패턴을 알아봅니다.</li>
-<li><a href="../sandbox/clients/">샌드박스 클라이언트</a>: Unix 로컬, Docker, 호스티드 제공업체 및 마운트 전략을 선택합니다.</li>
+<li><a href="../sandbox/clients/">샌드박스 클라이언트</a>: Unix 로컬, Docker, 호스티드 제공자 및 마운트 전략을 선택합니다.</li>
 <li><a href="../sandbox/memory/">에이전트 메모리</a>: 이전 샌드박스 실행에서 얻은 교훈을 보존하고 재사용합니다.</li>
 </ul>
-<p>셸 액세스를 가끔 사용하는 여러 도구 중 하나로만 활용한다면 <a href="../tools/">도구 가이드</a>의 호스티드 셸부터 시작합니다. 워크스페이스 격리, 샌드박스 클라이언트 선택 또는 샌드박스 세션 재개 동작이 설계의 일부라면 샌드박스 에이전트를 사용합니다.</p>
+<p>셸 액세스를 가끔 사용하는 도구 중 하나로만 활용한다면 <a href="../tools/">도구 가이드</a>의 호스티드 셸부터 시작하세요. 작업 공간 격리, 샌드박스 클라이언트 선택 또는 샌드박스 세션 재개 동작이 설계의 일부라면 샌드박스 에이전트를 사용하세요.</p>
 
 
 

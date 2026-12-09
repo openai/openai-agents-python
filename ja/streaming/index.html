@@ -722,7 +722,7 @@
   <span class="md-ellipsis">
     
   
-    リアルタイムエージェントガイド
+    Realtime エージェントガイド
   
 
     
@@ -1089,19 +1089,19 @@
   <a href="#cancel-streaming-after-the-current-turn" class="md-nav__link">
     <span class="md-ellipsis">
       
-        現在のターン終了後のストリーミング停止
+        現在のターン後のストリーミング停止
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="現在のターン終了後のストリーミング停止">
+    <nav class="md-nav" aria-label="現在のターン後のストリーミング停止">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
   <a href="#stop-when-your-event-consumer-exits-early" class="md-nav__link">
     <span class="md-ellipsis">
       
-        イベントの受信処理が途中で終了したときの実行停止
+        イベントコンシューマーの早期終了時の停止
       
     </span>
   </a>
@@ -1714,19 +1714,19 @@
   <a href="#cancel-streaming-after-the-current-turn" class="md-nav__link">
     <span class="md-ellipsis">
       
-        現在のターン終了後のストリーミング停止
+        現在のターン後のストリーミング停止
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="現在のターン終了後のストリーミング停止">
+    <nav class="md-nav" aria-label="現在のターン後のストリーミング停止">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
   <a href="#stop-when-your-event-consumer-exits-early" class="md-nav__link">
     <span class="md-ellipsis">
       
-        イベントの受信処理が途中で終了したときの実行停止
+        イベントコンシューマーの早期終了時の停止
       
     </span>
   </a>
@@ -1835,7 +1835,7 @@
 
 
 <h1 id="_1">ストリーミング</h1>
-<p>ストリーミングを使用すると、エージェント実行の進行中に更新を購読できます。これは、エンドユーザーに進捗状況や部分的な応答を表示する際に便利です。</p>
+<p>ストリーミングを使用すると、進行中のエージェント実行の更新をサブスクライブできます。これは、エンドユーザーに進捗の更新や部分的なレスポンスを表示する際に役立ちます。</p>
 <p>ストリーミングするには、<a class="autorefs autorefs-internal" title="run_streamed
 
 
@@ -1851,22 +1851,22 @@
 
   
       module-attribute
-  " href="../../ref/stream_events/#agents.stream_events.StreamEvent"><code>StreamEvent</code></a> オブジェクトの非同期ストリームが返されます。</p>
-<p>非同期イテレーターが完了するまで、<code>result.stream_events()</code> の取得を続けてください。ストリーミング実行はイテレーターが終了するまで完了せず、セッションの永続化、承認情報の記録、履歴の圧縮などの後処理は、最後に表示されるトークンが到着した後に完了する場合があります。ループが終了すると、<code>result.is_complete</code> に最終的な実行状態が反映されます。</p>
+  " href="../../ref/stream_events/#agents.stream_events.StreamEvent"><code>StreamEvent</code></a> オブジェクトの非同期ストリームが得られます。</p>
+<p>非同期イテレーターが終了するまで、<code>result.stream_events()</code> を消費し続けてください。ストリーミング実行は、イテレーターが終了するまで完了しません。また、セッションの永続化、承認状態の記録、履歴の圧縮などの後処理が完了するのは、最後に表示されるトークンの到着後になる場合があります。ループが終了すると、<code>result.is_complete</code> に最終的な実行状態が反映されます。</p>
 <h2 id="raw-response-events">raw レスポンスイベント</h2>
 <p><a class="autorefs autorefs-internal" title="RawResponsesStreamEvent
 
 
   
       dataclass
-  " href="../../ref/stream_events/#agents.stream_events.RawResponsesStreamEvent"><code>RawResponsesStreamEvent</code></a> オブジェクトは、LLM から直接渡された raw イベントをラップします。各オブジェクトの <code>data</code> フィールドには、<code>response.created</code> や <code>response.output_text.delta</code> などの型を持つ OpenAI Responses API イベントが含まれます。これらのイベントは、応答メッセージが生成され次第、ユーザーにストリーミングしたい場合に便利です。</p>
-<p>コンピュータツールの raw イベントでは、保存された実行結果と同様に、プレビュー版と GA 版の区別が維持されます。プレビュー版のフローでは、1 つの <code>action</code> を持つ <code>computer_call</code> 項目がストリーミングされます。一方、<code>gpt-5.5</code> では、バッチ化された <code>actions[]</code> を持つ <code>computer_call</code> 項目をストリーミングできます。上位レベルの <a class="autorefs autorefs-internal" title="RunItemStreamEvent
+  " href="../../ref/stream_events/#agents.stream_events.RawResponsesStreamEvent"><code>RawResponsesStreamEvent</code></a> オブジェクトは、LLM から直接渡される raw イベントをラップします。各オブジェクトの <code>data</code> フィールドには、<code>response.created</code> や <code>response.output_text.delta</code> などの型を持つ OpenAI Responses API イベントが含まれます。これらのイベントは、生成されたレスポンスメッセージをすぐにユーザーへストリーミングする場合に便利です。</p>
+<p>コンピュータツールの raw イベントでは、保存済みの結果と同様に、プレビュー版と GA 版の区別が維持されます。プレビュー版のフローでは、1 つの <code>action</code> を含む <code>computer_call</code> 項目がストリーミングされる一方、<code>gpt-5.5</code> では、複数の <code>actions[]</code> を一括した <code>computer_call</code> 項目がストリーミングされることがあります。上位レベルの <a class="autorefs autorefs-internal" title="RunItemStreamEvent
 
 
   
       dataclass
-  " href="../../ref/stream_events/#agents.stream_events.RunItemStreamEvent"><code>RunItemStreamEvent</code></a> インターフェースでは、このためにコンピュータ専用の特別なイベント名は追加されません。どちらの形式も引き続き <code>tool_called</code> として公開され、スクリーンショットの実行結果は <code>computer_call_output</code> 項目をラップする <code>tool_output</code> として返されます。</p>
-<p>たとえば、以下では LLM が生成したテキストをトークン単位で出力します。</p>
+  " href="../../ref/stream_events/#agents.stream_events.RunItemStreamEvent"><code>RunItemStreamEvent</code></a> インターフェースでは、これに対してコンピュータ専用の特別なイベント名は追加されません。どちらの形式も引き続き <code>tool_called</code> として公開され、スクリーンショットの結果は <code>computer_call_output</code> 項目をラップする <code>tool_output</code> として返されます。</p>
+<p>たとえば、次のコードは LLM が生成したテキストをトークンごとに出力します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai.types.responses</span><span class="w"> </span><span class="kn">import</span> <span class="n">ResponseTextDeltaEvent</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
@@ -1888,7 +1888,7 @@
 </span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 <h2 id="streaming-and-approvals">ストリーミングと承認</h2>
-<p>ストリーミングは、ツールの承認待ちで一時停止する実行にも対応しています。ツールに承認が必要な場合、<code>result.stream_events()</code> は終了し、保留中の承認が <a class="autorefs autorefs-internal" title="interruptions
+<p>ストリーミングは、ツールの承認待ちで一時停止する実行にも対応しています。ツールに承認が必要な場合、<code>result.stream_events()</code> が終了し、保留中の承認が <a class="autorefs autorefs-internal" title="interruptions
 
 
   
@@ -1912,25 +1912,25 @@
 </span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>    <span class="k">async</span> <span class="k">for</span> <span class="n">_event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
 </span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>        <span class="k">pass</span>
 </span></code></pre></div>
-<p>一時停止と再開の手順全体については、<a href="../human_in_the_loop/">human-in-the-loop ガイド</a>を参照してください。</p>
-<h2 id="cancel-streaming-after-the-current-turn">現在のターン終了後のストリーミング停止</h2>
-<p>ストリーミング実行を途中で停止する必要がある場合は、<a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>result.cancel()</code></a> を呼び出します。デフォルトでは、実行は直ちに停止します。停止する前に現在のターンを正常に完了させるには、代わりに <code>result.cancel(mode="after_turn")</code> を呼び出します。</p>
-<p>ストリーミング実行は、<code>result.stream_events()</code> が完了するまで完了しません。最後に表示されるトークンの後も、SDK がセッション項目を永続化したり、承認状態を確定したり、履歴を圧縮したりしている場合があります。</p>
-<p><a class="autorefs autorefs-internal" title="to_input_list" href="../../ref/result/#agents.result.RunResultBase.to_input_list"><code>result.to_input_list(mode="normalized")</code></a> から手動で続行していて、<code>cancel(mode="after_turn")</code> がツールターンの後に停止した場合は、新しいユーザーターンをすぐに追加するのではなく、その正規化済み入力を使用して <code>result.last_agent</code> を再実行し、未完了の既存ユーザーターンを続行します。</p>
+<p>一時停止と再開の詳しい手順については、<a href="../human_in_the_loop/">ヒューマンインザループガイド</a>を参照してください。</p>
+<h2 id="cancel-streaming-after-the-current-turn">現在のターン後のストリーミング停止</h2>
+<p>ストリーミング実行を途中で停止する必要がある場合は、<a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>result.cancel()</code></a> を呼び出します。デフォルトでは、実行が直ちに停止します。現在のターンを正常に完了してから停止するには、代わりに <code>result.cancel(mode="after_turn")</code> を呼び出します。</p>
+<p>ストリーミング実行は、<code>result.stream_events()</code> が終了するまで完了しません。最後に表示されるトークンの後も、SDK がセッション項目の永続化、承認状態の確定、履歴の圧縮を続けている場合があります。</p>
+<p><a class="autorefs autorefs-internal" title="to_input_list" href="../../ref/result/#agents.result.RunResultBase.to_input_list"><code>result.to_input_list(mode="normalized")</code></a> から手動で処理を続行しており、<code>cancel(mode="after_turn")</code> がツールターンの後で停止した場合は、新しいユーザーターンをすぐに追加するのではなく、その正規化済み入力を指定して <code>result.last_agent</code> を再実行し、未完了の既存ユーザーターンを続行してください。</p>
 <ul>
-<li>未完了の実行を再開する前に新しいユーザー入力が到着した場合は、最後まで取得した実行結果を <code>result.to_state()</code> で変換し、<a class="autorefs autorefs-internal" title="add_input" href="../../ref/run_state/#agents.run_state.RunState.add_input"><code>state.add_input(...)</code></a> を呼び出して、その状態から再開します。Runner は、次のモデル呼び出しの直前に準備済みの入力を取り込みます。<a href="../results/#add-input-before-resuming">再開前の入力追加</a>を参照してください。</li>
-<li>ストリーミング実行がツールの承認待ちで停止した場合、それを新しいターンとして扱わないでください。ストリームを最後まで取得し、<code>result.interruptions</code> を確認して、代わりに <code>result.to_state()</code> から再開します。</li>
-<li><a class="autorefs autorefs-internal" title="session_input_callback
+<li>未完了の実行を再開する前に新しいユーザー入力が届いた場合は、最後まで消費した実行結果を <code>result.to_state()</code> で変換し、<a class="autorefs autorefs-internal" title="add_input" href="../../ref/run_state/#agents.run_state.RunState.add_input"><code>state.add_input(...)</code></a> を呼び出してから、その状態から再開します。Runner は、次のモデル呼び出しの直前に保留中の入力を取り込みます。書き換え後に重複メッセージを保存する例については、<a href="../sessions/#control-how-history-and-new-input-merge">履歴と新しい入力のマージ方法の制御</a>を参照してください。</li>
+<li>ストリーミング実行がツールの承認待ちで停止した場合、それを新しいターンとして扱わないでください。ストリームを最後まで消費し、<code>result.interruptions</code> を確認してから、<code>result.to_state()</code> から再開します。</li>
+<li>取得したセッション履歴と新しいユーザー入力を次のモデル呼び出しの前にどのようにマージするかをカスタマイズするには、<a class="autorefs autorefs-internal" title="session_input_callback
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.session_input_callback"><code>RunConfig.session_input_callback</code></a> を使用すると、取得したセッション履歴と新しいユーザー入力を次のモデル呼び出しの前にどのようにマージするかをカスタマイズできます。そこで新しいターンの項目を書き換えた場合、そのターンでは書き換え後の内容が永続化されます。</li>
+  " href="../../ref/run/#agents.run.RunConfig.session_input_callback"><code>RunConfig.session_input_callback</code></a> を使用します。書き換え後に重複メッセージを保存する例については、<a href="../sessions/#control-how-history-and-new-input-merge">履歴と新しい入力のマージ方法の制御</a>を参照してください。</li>
 </ul>
-<h3 id="stop-when-your-event-consumer-exits-early">イベントの受信処理が途中で終了したときの実行停止</h3>
-<p>バックグラウンドでの実行とイベントの受信処理は、それぞれ別のライフサイクルを持ちます。アプリケーションがイベントを読み取る <code>async for</code> ループを途中で抜けた場合や、イベントの処理中に例外が発生したり受信処理がキャンセルされたりした場合でも、モデルやツールの呼び出しが続くことがあります。<code>aclose()</code> でイベントのイテレーターを閉じるだけでは、実行の終了を待つことになります。キャンセルは要求されません。一方、受信処理が次のイベントを待っている間にキャンセルされると、実行のキャンセルも要求されます。不要な処理を確実に止めるには、キャンセルが起きるタイミングに頼らないでください。</p>
-<p>1 つの受信処理が実行を管理している場合は、途中で終了するときに明示的にキャンセルし、クリーンアップを待ってください。以下の例では、<code>agent</code> は使用するエージェント、<code>forward(event)</code> はアプリケーションの非同期イベントハンドラーです。</p>
+<h3 id="stop-when-your-event-consumer-exits-early">イベントコンシューマーの早期終了時の停止</h3>
+<p>バックグラウンド実行とイベントコンシューマーのライフタイムは別々です。アプリケーションがイベントの <code>async for</code> ループを途中で抜けた場合、イベントの処理中に例外を送出した場合、またはイベントの処理中にコンシューマーをキャンセルした場合でも、実行はモデルやツールの呼び出しを続ける可能性があります。<code>aclose()</code> だけでイベントイテレーターを閉じると、実行が完了するまで待機しますが、キャンセルは要求されません。コンシューマーが次のイベントを待機している間のキャンセルでは実行のキャンセルが要求されるため、不要な処理を停止する目的で、キャンセルが発生するタイミングに依存しないでください。</p>
+<p>1 つのコンシューマーが実行を管理する場合は、早期終了時に明示的にキャンセルし、クリーンアップを待機してください。次の例では、<code>agent</code> がエージェントで、<code>forward(event)</code> がアプリケーションの非同期イベントハンドラーです。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Runner</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="nb">input</span><span class="o">=</span><span class="s2">&quot;Please tell me 5 jokes.&quot;</span><span class="p">)</span>
@@ -1949,22 +1949,22 @@
 </span><span id="__span-2-16"><a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>        <span class="k">async</span> <span class="k">for</span> <span class="n">_event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
 </span><span id="__span-2-17"><a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>            <span class="k">pass</span>
 </span></code></pre></div>
-<p>イベントを正常に最後まで読み取った場合、実行結果は変わりません。途中での <code>break</code>、ハンドラーの例外、受信処理のキャンセルのいずれかが発生すると、クリーンアップブロックに入ります。<code>cancel()</code> はキャンセルを要求します。クリーンアップ用のストリームを最後まで読み取ると、SDK がストリームの後処理を行います。<code>result.is_complete</code> も、クリーンアップ用ストリームの終了も、ツール内のすべての非同期の終了処理が完了したことを保証しません。それらの完了に依存するアプリケーションは、ツールのクリーンアップを別途追跡し、完了を待つ必要があります。</p>
-<p>この例では、受信処理は 1 つだけで、非同期ツールはキャンセルに協調的に応答することを前提としています。クリーンアップ中に再度キャンセルされると、クリーンアップブロックが中断される場合があります。また、クリーンアップ中のエラーが元の例外に取って代わる場合もあります。これらのケースに対処する必要があるアプリケーションでは、クリーンアップ用のタスクを監視し、エラー処理の方針を明確に定める必要があります。キャンセルしても、すでに生じたツールの副作用は取り消せません。</p>
+<p>通常どおり最後まで消費した場合、実行結果は変更されません。早期の <code>break</code>、ハンドラーの例外、またはコンシューマーのキャンセルが発生すると、クリーンアップブロックに入ります。<code>cancel()</code> はキャンセルを要求し、クリーンアップストリームを消費すると SDK のストリームクリーンアップ処理が実行されます。<code>result.is_complete</code> も、クリーンアップストリームの完了も、ツール内のすべての非同期ファイナライザーが完了したことを保証しません。これらのファイナライザーに依存するアプリケーションでは、ツールのクリーンアップを個別に追跡して待機する必要があります。</p>
+<p>この例では、コンシューマーが 1 つであり、非同期ツールが協調的に動作することを前提としています。クリーンアップ中にさらにキャンセルが発生すると、クリーンアップブロックが中断される可能性があります。また、クリーンアップの失敗によって元の例外が置き換えられる可能性があります。これらのケースを処理する必要があるアプリケーションでは、監視下のクリーンアップタスクと明示的なエラー処理ポリシーが必要です。キャンセルしても、すでに発生したツールの作用を元に戻すことはできません。</p>
 <h2 id="run-item-events-and-agent-events">実行項目イベントとエージェントイベント</h2>
 <p><a class="autorefs autorefs-internal" title="RunItemStreamEvent
 
 
   
       dataclass
-  " href="../../ref/stream_events/#agents.stream_events.RunItemStreamEvent"><code>RunItemStreamEvent</code></a> は、より上位レベルのイベントです。項目の生成が完全に完了したときに通知されます。これにより、トークンごとではなく、「メッセージが生成された」「ツールが実行された」などの単位で進捗状況を通知できます。同様に、<a class="autorefs autorefs-internal" title="AgentUpdatedStreamEvent
+  " href="../../ref/stream_events/#agents.stream_events.RunItemStreamEvent"><code>RunItemStreamEvent</code></a> は、より上位レベルのイベントです。項目の生成が完全に完了したときに通知されます。これにより、トークンごとではなく、「メッセージが生成された」「ツールが実行された」などの単位で進捗の更新を送信できます。同様に、<a class="autorefs autorefs-internal" title="AgentUpdatedStreamEvent
 
 
   
       dataclass
-  " href="../../ref/stream_events/#agents.stream_events.AgentUpdatedStreamEvent"><code>AgentUpdatedStreamEvent</code></a> は、現在のエージェントが変更されたとき（ハンドオフの結果など）に更新を提供します。</p>
+  " href="../../ref/stream_events/#agents.stream_events.AgentUpdatedStreamEvent"><code>AgentUpdatedStreamEvent</code></a> は、現在のエージェントが変更されたとき、たとえばハンドオフの結果として変更されたときに更新を通知します。</p>
 <h3 id="run-item-event-names">実行項目イベント名</h3>
-<p><code>RunItemStreamEvent.name</code> では、次の固定されたセマンティックイベント名のセットを使用します。</p>
+<p><code>RunItemStreamEvent.name</code> は、固定された一連のセマンティックイベント名を使用します。</p>
 <ul>
 <li><code>message_output_created</code></li>
 <li><code>handoff_requested</code></li>
@@ -1978,10 +1978,10 @@
 <li><code>mcp_approval_response</code></li>
 <li><code>mcp_list_tools</code></li>
 </ul>
-<p><code>handoff_occured</code> は、後方互換性のため意図的に誤った綴りになっています。</p>
+<p><code>handoff_occured</code> は、後方互換性のために意図的にスペルが誤っています。</p>
 <p>ハンドオフ呼び出しは <code>handoff_requested</code> としてのみ生成され、<code>tool_called</code> として重複して生成されることはありません。同じターン内の通常の関数ツール呼び出しでは、引き続き <code>tool_called</code> が生成されます。</p>
-<p>ホスト型ツール検索を使用すると、モデルがツール検索リクエストを発行したときに <code>tool_search_called</code> が生成され、Responses API がロード済みのサブセットを返したときに <code>tool_search_output_created</code> が生成されます。</p>
-<p>Programmatic Tool Calling を使用する場合、生成された <code>program</code> と、プログラム側が所有する通常の子ツール呼び出しに対して <code>tool_called</code> が生成されます。子ツールの出力と、生成された <code>program</code> に対応する <code>program_output</code> に対しては、<code>tool_output</code> が生成されます。プログラム側が所有するホスト型 MCP の <code>mcp_approval_request</code> 項目と <code>mcp_list_tools</code> 項目は例外です。これらはそれぞれ、<a class="autorefs autorefs-internal" title="MCPApprovalRequestItem
+<p>ホスト型ツール検索を使用する場合、モデルがツール検索リクエストを発行すると <code>tool_search_called</code> が生成され、Responses API が読み込まれたサブセットを返すと <code>tool_search_output_created</code> が生成されます。</p>
+<p>プログラムによるツール呼び出しでは、生成された <code>program</code> と、通常のプログラム所有の子ツール呼び出しに対して <code>tool_called</code> が生成されます。子ツールの出力と、生成された <code>program</code> に対応する <code>program_output</code> に対しては、<code>tool_output</code> が生成されます。プログラム所有のホスト型 MCP の <code>mcp_approval_request</code> 項目と <code>mcp_list_tools</code> 項目は例外です。これらはそれぞれ <a class="autorefs autorefs-internal" title="MCPApprovalRequestItem
 
 
   
@@ -1991,8 +1991,8 @@
 
   
       dataclass
-  " href="../../ref/items/#agents.items.MCPListToolsItem"><code>MCPListToolsItem</code></a> をラップする <code>mcp_approval_requested</code> と <code>mcp_list_tools</code> として生成されます。その他の項目を区別するには、raw 項目の <code>type</code> を確認してください。プログラム側が所有する子呼び出しには、型が <code>program</code> で、呼び出し元 ID により親プログラムを識別できる <code>caller</code> も含まれます。</p>
-<p>たとえば、以下では raw イベントを無視し、更新をユーザーにストリーミングします。</p>
+  " href="../../ref/items/#agents.items.MCPListToolsItem"><code>MCPListToolsItem</code></a> をラップし、<code>mcp_approval_requested</code> と <code>mcp_list_tools</code> として生成されます。残りの項目を区別するには、raw 項目の <code>type</code> を確認してください。プログラム所有の子呼び出しには、型が <code>program</code> で、呼び出し元 ID が親プログラムを識別する <code>caller</code> も含まれます。</p>
+<p>たとえば、次のコードは raw イベントを無視し、ユーザーに更新をストリーミングします。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">random</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">ItemHelpers</span><span class="p">,</span> <span class="n">Runner</span>

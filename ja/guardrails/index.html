@@ -722,7 +722,7 @@
   <span class="md-ellipsis">
     
   
-    リアルタイムエージェントガイド
+    Realtime エージェントガイド
   
 
     
@@ -1845,22 +1845,22 @@
 
 
 <h1 id="_1">ガードレール</h1>
-<p>ガードレールを使用すると、ユーザー入力とエージェント出力のチェックおよび検証を行えます。たとえば、非常に高性能である一方、低速でコストも高いモデルを使用して、顧客からの依頼に対応するエージェントがあるとします。悪意のあるユーザーに、数学の宿題を手伝うようモデルへ依頼されるのは望ましくありません。そこで、高速で低コストのモデルを使用してガードレールを実行できます。ガードレールが悪意のある利用を検出すると、すぐにエラーを発生させ、時間とコストを節約できます。ブロッキング実行では、高コストのモデルが開始されないことが保証されます。一方、並列実行では、ガードレールが完了する前に高コストのモデルがすでに開始されている場合があります。詳細については、以下の「実行モード」を参照してください。</p>
+<p>ガードレールを使用すると、ユーザー入力とエージェント出力のチェックおよび検証を行えます。たとえば、非常に高性能で、そのため低速かつ高コストなモデルを使用して顧客のリクエストに対応するエージェントがあるとします。悪意のあるユーザーが、数学の宿題を手伝うようモデルに依頼できる状況は避けたいでしょう。そのため、高速で低コストなモデルを使用してガードレールを実行できます。ガードレールが悪意のある使用を検出した場合は、ただちにエラーを発生させ、時間とコストを節約できます。ブロッキング実行では、高コストなモデルが開始されないことが保証されます。一方、並列実行では、ガードレールが完了する前に高コストなモデルがすでに開始されている場合があります。詳細については、以下の「実行モード」を参照してください。</p>
 <p>ガードレールには、次の 2 種類があります。</p>
 <ol>
 <li>入力ガードレールは、最初のユーザー入力に対して実行されます</li>
 <li>出力ガードレールは、最終的なエージェント出力に対して実行されます</li>
 </ol>
 <h2 id="workflow-boundaries">ワークフローの境界</h2>
-<p>ガードレールはエージェントやツールに設定されますが、すべてがワークフロー内の同じ時点で実行されるわけではありません。</p>
+<p>ガードレールはエージェントとツールに関連付けられますが、ワークフロー内で常に同じ時点に実行されるわけではありません。</p>
 <ul>
 <li><strong>入力ガードレール</strong> は、チェーン内の最初のエージェントに対してのみ実行されます。</li>
 <li><strong>出力ガードレール</strong> は、最終出力を生成するエージェントに対してのみ実行されます。</li>
-<li><strong>ツールガードレール</strong> は、サーバーでガードレールが設定されているローカル MCP ツールを含め、ガードレールが設定された関数ツールが呼び出されるたびに実行されます。入力ガードレールは実行前に、出力ガードレールは実行後に実行されます。</li>
+<li><strong>ツールガードレール</strong> は、保護対象の関数ツールが呼び出されるたびに実行されます。これには、サーバーでガードレールが設定されているローカル MCP ツールも含まれ、入力ガードレールは実行前、出力ガードレールは実行後に実行されます。</li>
 </ul>
-<p>マネージャー、ハンドオフ、または処理を委任された専門エージェントを含むワークフローで、カスタム関数ツールを呼び出すたびに前後のチェックが必要な場合は、エージェントレベルの入力ガードレールや出力ガードレールだけに依存せず、ツールガードレールを使用してください。</p>
+<p>マネージャー、ハンドオフ、または委任先の専門エージェントを含むワークフローで、カスタム関数ツールの各呼び出しの前後いずれか、または両方でチェックが必要な場合は、エージェントレベルの入出力ガードレールだけに依存せず、ツールガードレールを使用してください。</p>
 <h2 id="input-guardrails">入力ガードレール</h2>
-<p>ガードレールは外部の分類器を直接呼び出すことができ、別のエージェントを実行する必要はありません。ネイティブの OpenAI Decisions クライアントの例については、<a href="../models/#decisions-api">Decisions API</a> を参照してください。</p>
+<p>ガードレールは外部分類器を直接呼び出せるため、別のエージェントを実行する必要はありません。ネイティブ OpenAI Decisions クライアントの例については、<a href="../models/#decisions-api">Decisions API</a> を参照してください。</p>
 <p>入力ガードレールは、次の 3 ステップで実行されます。</p>
 <ol>
 <li>まず、ガードレールはエージェントに渡されたものと同じ入力を受け取ります。</li>
@@ -1869,7 +1869,7 @@
 
   
       dataclass
-  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a> を生成し、それが <a class="autorefs autorefs-internal" title="InputGuardrailResult
+  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a> が生成され、それが <a class="autorefs autorefs-internal" title="InputGuardrailResult
 
 
   
@@ -1880,22 +1880,23 @@
 
   
       instance-attribute
-  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput.tripwire_triggered"><code>.tripwire_triggered</code></a> が true かどうかを確認します。true の場合、<a class="autorefs autorefs-internal" title="InputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.InputGuardrailTripwireTriggered"><code>InputGuardrailTripwireTriggered</code></a> 例外が発生するため、ユーザーへ適切に応答したり、例外を処理したりできます。</li>
+  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput.tripwire_triggered"><code>.tripwire_triggered</code></a> が true かどうかを確認します。true の場合は <a class="autorefs autorefs-internal" title="InputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.InputGuardrailTripwireTriggered"><code>InputGuardrailTripwireTriggered</code></a> 例外が発生するため、ユーザーに適切に応答したり、例外を処理したりできます。</li>
 </ol>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>入力ガードレールはユーザー入力に対して実行されることを想定しているため、エージェントのガードレールは、そのエージェントが <em>最初の</em> エージェントである場合にのみ実行されます。なぜ <code>guardrails</code> プロパティが <code>Runner.run</code> に渡されるのではなく、エージェント上にあるのか疑問に思うかもしれません。これは、ガードレールが実際のエージェントに関連する傾向があるためです。エージェントごとに異なるガードレールを実行するため、コードを同じ場所に配置すると可読性が向上します。</p>
+<p>入力ガードレールはユーザー入力に対して実行することを目的としているため、エージェントのガードレールは、そのエージェントが <em>最初の</em> エージェントである場合にのみ実行されます。ガードレールを <code>Runner.run</code> に渡すのではなく、なぜエージェントに <code>guardrails</code> プロパティがあるのか疑問に思うかもしれません。これは、ガードレールが実際のエージェントに関連する傾向があるためです。エージェントごとに異なるガードレールを実行するため、コードを同じ場所に配置すると可読性が向上します。</p>
 </div>
 <h3 id="execution-modes">実行モード</h3>
 <p>入力ガードレールは、次の 2 つの実行モードをサポートしています。</p>
 <ul>
 <li>
-<p><strong>並列実行</strong> （デフォルト、 <code>run_in_parallel=True</code> ）: ガードレールはエージェントの実行と並行して実行されます。両方が同時に開始されるため、レイテンシーを最小限に抑えられます。ただし、ガードレールのトリップワイヤーが作動した場合でも、キャンセルされるまでにエージェントがすでにトークンを消費し、ツールを実行している可能性があります。</p>
+<p><strong>並列実行</strong>（デフォルト、<code>run_in_parallel=True</code>）：ガードレールはエージェントの実行と同時に実行されます。両方が同時に開始されるため、レイテンシーを最小限に抑えられます。ただし、ガードレールのトリップワイヤーが作動した場合でも、キャンセルされる前にエージェントがすでにトークンを消費し、ツールを実行している可能性があります。</p>
 </li>
 <li>
-<p><strong>ブロッキング実行</strong> （ <code>run_in_parallel=False</code> ）: ガードレールは、エージェントが開始される <em>前に</em> 実行され、完了します。ガードレールのトリップワイヤーが作動した場合、エージェントは一切実行されないため、トークンの消費やツールの実行を防止できます。これは、コストを最適化したい場合や、ツール呼び出しによる潜在的な副作用を回避したい場合に最適です。</p>
+<p><strong>ブロッキング実行</strong>（<code>run_in_parallel=False</code>）：ガードレールは、エージェントが開始される <em>前に</em> 実行され、完了します。ガードレールのトリップワイヤーが作動した場合、エージェントは実行されないため、トークンの消費とツールの実行を防げます。これは、コストを最適化したい場合や、ツール呼び出しによる潜在的な副作用を回避したい場合に最適です。</p>
 </li>
 </ul>
+<p>Runner に <a href="../sessions/">セッション</a> を渡した場合、入力ガードレールが入力を拒否しても、デフォルトではユーザー入力が保存されます。これは、ストリーミングの有無にかかわらず、両方のモードに適用されます。同じセッションで後から実行すると、拒否された入力がモデルに送信される可能性があります。その入力をセッション履歴に含めないようにするには、アプリ内で入力をチェックし、チェックに合格した場合にのみ Runner を呼び出してください。</p>
 <h2 id="output-guardrails">出力ガードレール</h2>
 <p>出力ガードレールは、次の 3 ステップで実行されます。</p>
 <ol>
@@ -1905,7 +1906,7 @@
 
   
       dataclass
-  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a> を生成し、それが <a class="autorefs autorefs-internal" title="OutputGuardrailResult
+  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a> が生成され、それが <a class="autorefs autorefs-internal" title="OutputGuardrailResult
 
 
   
@@ -1916,43 +1917,43 @@
 
   
       instance-attribute
-  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput.tripwire_triggered"><code>.tripwire_triggered</code></a> が true かどうかを確認します。true の場合、<a class="autorefs autorefs-internal" title="OutputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.OutputGuardrailTripwireTriggered"><code>OutputGuardrailTripwireTriggered</code></a> 例外が発生するため、ユーザーへ適切に応答したり、例外を処理したりできます。</li>
+  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput.tripwire_triggered"><code>.tripwire_triggered</code></a> が true かどうかを確認します。true の場合は <a class="autorefs autorefs-internal" title="OutputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.OutputGuardrailTripwireTriggered"><code>OutputGuardrailTripwireTriggered</code></a> 例外が発生するため、ユーザーに適切に応答したり、例外を処理したりできます。</li>
 </ol>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>出力ガードレールはエージェントの最終出力に対して実行されることを想定しているため、エージェントのガードレールは、そのエージェントが <em>最後の</em> エージェントである場合にのみ実行されます。入力ガードレールと同様に、これはガードレールが実際のエージェントに関連する傾向があるためです。エージェントごとに異なるガードレールを実行するため、コードを同じ場所に配置すると可読性が向上します。</p>
-<p>出力ガードレールは常にエージェントの完了後に実行されるため、 <code>run_in_parallel</code> パラメーターはサポートされません。</p>
+<p>出力ガードレールは最終的なエージェント出力に対して実行することを目的としているため、エージェントのガードレールは、そのエージェントが <em>最後の</em> エージェントである場合にのみ実行されます。入力ガードレールと同様、これはガードレールが実際のエージェントに関連する傾向があるためです。エージェントごとに異なるガードレールを実行するため、コードを同じ場所に配置すると可読性が向上します。</p>
+<p>出力ガードレールは常にエージェントの完了後に実行されるため、<code>run_in_parallel</code> パラメーターはサポートされません。</p>
 </div>
-<p>出力トリップワイヤーとガードレール関数が発生させる例外では、セッションの動作が異なります。トリップワイヤーは、最終出力の候補を拒否します。トリップワイヤーが作動すると、ランナーは設定済みのセッションに対し、拒否された最終出力の候補を除外しながら、すでに完了したツール呼び出しおよびツール出力項目と、それらの呼び出しの再実行に必要な推論コンテキストを保存するよう要求します。ランナーは、このトリップワイヤーのルールをストリーミング実行と非ストリーミング実行の両方に適用します。ガードレール関数がトリップワイヤーの実行結果を返す代わりに例外を発生させた場合、ランナーは判定を不明として扱い、ガードレール例外を公開する前に、完了した最終ターンの項目を保存するよう設定済みのセッションに要求します。そのセッションへの書き込みも失敗した場合は、セッション書き込みエラーが優先されます。ストリーミング実行でも、非ストリーミング実行と同じ保存順序を使用し、 <code>stream_events()</code> から終端例外を発生させます。出力ガードレールの実行中に <a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>RunResultStreaming.cancel()</code></a> を即座に呼び出すと、実行中のガードレールがキャンセルされ、最終ターンのセッション書き込みは開始されません。</p>
-<p>終端となる関数ツール出力には追加の処理が必要です。これは、エージェントレベルの出力ガードレールが値をチェックする前に、ツールがすでに実行されているためです。<a class="autorefs autorefs-internal" title="tool_use_behavior
+<p>出力トリップワイヤーと、ガードレール関数によって発生した例外では、セッションの動作が異なります。トリップワイヤーは、最終出力の候補を拒否します。トリップワイヤーが作動すると、Runner は設定済みのセッションに対し、すでに完了したツール呼び出しとツール出力の項目を、それらの呼び出しの再実行に必要な推論コンテキストとともに永続化するよう要求しますが、拒否された最終出力の候補は除外します。Runner は、このトリップワイヤーのルールをストリーミング実行と非ストリーミング実行の両方に適用します。ガードレール関数がトリップワイヤーの実行結果を返す代わりに例外を発生させた場合、Runner は判定を不明として扱い、ガードレール例外を表面化する前に、完了した最終ターンの項目を永続化するよう設定済みのセッションに要求します。そのセッションへの書き込みも失敗した場合は、セッション書き込みエラーが優先されます。ストリーミング実行では、非ストリーミング実行と同じ永続化順序を使用し、<code>stream_events()</code> から終端例外を発生させます。出力ガードレールの実行中に <a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>RunResultStreaming.cancel()</code></a> を即座に呼び出すと、実行中のガードレールがキャンセルされ、最終ターンのセッション書き込みは開始されません。</p>
+<p>終端の関数ツール出力については、エージェントレベルの出力ガードレールが値をチェックする前にツールがすでに実行されているため、追加の処理が必要です。<a class="autorefs autorefs-internal" title="tool_use_behavior
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/agent/#agents.agent.Agent.tool_use_behavior"><code>Agent.tool_use_behavior</code></a> によってそのツールの実行結果が最終出力になり、出力トリップワイヤーがそれを拒否した場合、検証済みフィールドから関数呼び出しと出力のペアを再構築できる場合に限り、SDK は再実行可能なペアを保持します。保持される <code>function_call_output</code> ペイロードは、デフォルトテキストの <code>"Output withheld by an output guardrail."</code> に置き換えられます。元のツール出力ペイロードは、セッション、 <code>RunState</code> 、ストリーミングされた実行結果の状態、サンドボックスメモリ入力のいずれにも保持されません。SDK は、関数の引数を含め、再実行に必要な検証済みの関数呼び出しメタデータを保持します。そのため、このメタデータには、拒否された出力にも含まれていたデータが含まれる場合があります。現在のレスポンスの <a class="autorefs autorefs-internal" title="OutputGuardrailResult
+  " href="../../ref/agent/#agents.agent.Agent.tool_use_behavior"><code>Agent.tool_use_behavior</code></a> によってそのツールの実行結果が最終出力となり、出力トリップワイヤーがそれを拒否した場合、SDK は検証済みフィールドから呼び出しと出力のペアを再構築できる場合にのみ、再実行可能な関数呼び出しと出力のペアを保持します。保持される <code>function_call_output</code> ペイロードは、デフォルトのテキスト <code>"Output withheld by an output guardrail."</code> に置き換えられます。元のツール出力ペイロードは、セッション、<code>RunState</code>、ストリーミングされた実行結果の状態、サンドボックスのメモリ入力には保持されません。SDK は、関数の引数など、再実行に必要な検証済みの関数呼び出しメタデータを保持するため、そのメタデータには拒否された出力にも含まれていたデータが含まれる可能性があります。現在のレスポンスの <a class="autorefs autorefs-internal" title="OutputGuardrailResult
 
 
   
       dataclass
-  " href="../../ref/guardrail/#agents.guardrail.OutputGuardrailResult"><code>OutputGuardrailResult</code></a> オブジェクトでも、 <code>agent_output</code> は解決済みのプレースホルダーに置き換えられ、 <code>output_info</code> はクリアされます。現在のレスポンスの <a class="autorefs autorefs-internal" title="ToolOutputGuardrailResult
+  " href="../../ref/guardrail/#agents.guardrail.OutputGuardrailResult"><code>OutputGuardrailResult</code></a> オブジェクトでも、<code>agent_output</code> は解決済みのプレースホルダーに置き換えられ、<code>output_info</code> はクリアされます。現在のレスポンスの <a class="autorefs autorefs-internal" title="ToolOutputGuardrailResult
 
 
   
       dataclass
-  " href="../../ref/tool_guardrails/#agents.tool_guardrails.ToolOutputGuardrailResult"><code>ToolOutputGuardrailResult</code></a> オブジェクトでは、許可または拒否の動作タイプは保持されますが、ペイロードを含む <code>output_info</code> と拒否メッセージは同じプレースホルダーに置き換えられます。以前に承認されたターンとガードレールの実行結果は変更されません。レスポンスに推論や、SDK が安全にサニタイズできない別の構造が含まれている場合、SDK は拒否された出力ペイロードを保持せず、現在のレスポンスのサフィックス全体を破棄します。例外を発生させたガードレール関数は拒否の判定を返していないため、完了した終端ツールのターンには、前述の例外時の保存動作が適用されます。</p>
-<p>アプリケーションでデータを含まない別のプレースホルダーが必要な場合は、<a class="autorefs autorefs-internal" title="output_guardrail_blocked_message
+  " href="../../ref/tool_guardrails/#agents.tool_guardrails.ToolOutputGuardrailResult"><code>ToolOutputGuardrailResult</code></a> オブジェクトでは、許可または拒否を示す動作タイプは保持されますが、ペイロードを含む <code>output_info</code> と拒否メッセージは同じプレースホルダーに置き換えられます。それ以前に承認されたターンとガードレールの実行結果は変更されません。レスポンスに推論や、SDK が安全にサニタイズできない別の形式が含まれている場合、SDK は拒否された出力ペイロードを保持せず、現在のレスポンスのサフィックス全体を破棄します。例外を発生させたガードレール関数は拒否判定を返していないため、完了した終端ツールのターンには、前述の例外時の永続化動作が適用されます。</p>
+<p>アプリケーションで別のデータを含まないプレースホルダーが必要な場合は、<a class="autorefs autorefs-internal" title="output_guardrail_blocked_message
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.output_guardrail_blocked_message"><code>RunConfig.output_guardrail_blocked_message</code></a> に空でない文字列または同期フォーマッターを設定します。フォーマッターは、SDK のデフォルト値、ガードレール名、エージェント、アクティブな実行コンテキストを含む <a class="autorefs autorefs-internal" title="OutputGuardrailBlockedMessageArgs
+  " href="../../ref/run/#agents.run.RunConfig.output_guardrail_blocked_message"><code>RunConfig.output_guardrail_blocked_message</code></a> に空でない文字列または同期フォーマッターを設定します。フォーマッターは <a class="autorefs autorefs-internal" title="OutputGuardrailBlockedMessageArgs
 
 
   
       dataclass
-  " href="../ref/run_config/#agents.run_config.OutputGuardrailBlockedMessageArgs"><code>OutputGuardrailBlockedMessageArgs</code></a> を受け取ります。拒否されたツール出力やガードレールの <code>output_info</code> を受け取ることはありません。返されたテキストは、SDK がサニタイズ済みの終端ツールのターンを保持するすべての場所で保存および再実行されるため、機密データを含めず、実行コンテキストからシークレットをコピーしないでください。フォーマッターが例外を発生させる、 <code>None</code> を返す、空または文字列以外の値を返す、あるいは awaitable を生成する場合、SDK はデフォルトのプレースホルダーを使用します。 <code>RunConfig</code> の構築時には、非同期フォーマッター関数は拒否されます。</p>
+  " href="../ref/run_config/#agents.run_config.OutputGuardrailBlockedMessageArgs"><code>OutputGuardrailBlockedMessageArgs</code></a> を受け取ります。これには、SDK のデフォルト、ガードレール名、エージェント、アクティブな実行コンテキストが含まれます。拒否されたツール出力やガードレールの <code>output_info</code> を受け取ることはありません。返されたテキストは、SDK がサニタイズ済みの終端ツールのターンを保持するすべての場所で永続化され、再実行されます。そのため、機密データを含めず、実行コンテキストからシークレットをコピーしないでください。フォーマッターが例外を発生させた場合、<code>None</code> を返した場合、空または文字列以外の値を返した場合、あるいは awaitable を生成した場合、SDK はデフォルトのプレースホルダーを使用します。非同期フォーマッター関数は、<code>RunConfig</code> の構築時に拒否されます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">OutputGuardrailBlockedMessageArgs</span><span class="p">,</span> <span class="n">RunConfig</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
@@ -1963,11 +1964,11 @@
 </span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="n">run_config</span> <span class="o">=</span> <span class="n">RunConfig</span><span class="p">(</span><span class="n">output_guardrail_blocked_message</span><span class="o">=</span><span class="n">blocked_message</span><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="tool-guardrails">ツールガードレール</h2>
-<p>ツールガードレールは <strong><code>FunctionTool</code> インスタンス</strong> をラップし、これらのツールの呼び出しを実行前後に検証またはブロックできるようにします。ツール自体に設定され、そのツールが呼び出されるたびに実行されます。</p>
+<p>ツールガードレールは <strong><code>FunctionTool</code> のインスタンス</strong> をラップし、実行前後にそれらのツールへの呼び出しを検証またはブロックできるようにします。ツール自体に設定され、そのツールが呼び出されるたびに実行されます。</p>
 <ul>
 <li>入力ツールガードレールはツールの実行前に実行され、呼び出しのスキップ、出力のメッセージへの置き換え、またはトリップワイヤーの作動が可能です。</li>
 <li>出力ツールガードレールはツールの実行後に実行され、出力の置き換えまたはトリップワイヤーの作動が可能です。</li>
-<li>関数ツールで承認が必要な場合、入力ツールガードレールは通常、承認後かつ実行直前に実行されます。保留中の承認による中断が通知される前に入力チェックを実行する場合は、<a class="autorefs autorefs-internal" title="tool_execution
+<li>関数ツールに承認が必要な場合、入力ツールガードレールは通常、承認後かつ実行直前に実行されます。保留中の承認による中断が発生する前にこれらの入力チェックを実行する場合は、<a class="autorefs autorefs-internal" title="tool_execution
 
 
   
@@ -1978,21 +1979,21 @@
 
   
       dataclass
-  " href="../ref/run_config/#agents.run_config.ToolExecutionConfig"><code>ToolExecutionConfig(pre_approval_tool_input_guardrails=True)</code></a> に設定します。この承認前チェックに合格した呼び出しも、ツールの実行前に承認後のチェックを再度受けます。</li>
-<li>ツールガードレールは、 <code>FunctionTool</code> 実行パイプラインを使用します。 <code>tool</code> または <a class="autorefs autorefs-internal" title="function_tool" href="../../ref/tool/#agents.tool.function_tool"><code>function_tool</code></a> で作成したカスタムツールに直接設定できます。ローカル MCP サーバーに <code>tool_input_guardrails</code> と <code>tool_output_guardrails</code> を設定することもできます。SDK は、これらのリストをそのサーバーが公開するすべてのツールに設定します。ハンドオフは関数ツールパイプラインではなく SDK のハンドオフパイプラインを通じて実行されるため、ツールガードレールはハンドオフ呼び出し自体には適用されません。ホスト型ツール（ <code>WebSearchTool</code> 、 <code>FileSearchTool</code> 、 <code>HostedMCPTool</code> 、 <code>CodeInterpreterTool</code> 、 <code>ImageGenerationTool</code> ）および組み込み実行ツール（ <code>ComputerTool</code> 、 <code>ShellTool</code> 、 <code>ApplyPatchTool</code> 、 <code>LocalShellTool</code> ）は、このガードレールパイプラインを使用しません。また、<a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> は現在、ツールガードレールのオプションを直接公開していません。ローカル MCP の設定については、<a href="../mcp/#tool-guardrails">MCP サーバーのツールガードレール</a>を参照してください。</li>
+  " href="../ref/run_config/#agents.run_config.ToolExecutionConfig"><code>ToolExecutionConfig(pre_approval_tool_input_guardrails=True)</code></a> に設定します。この承認前チェックに合格した呼び出しも、ツールが実行される前に、承認後に再度チェックされます。</li>
+<li>ツールガードレールは、<code>FunctionTool</code> 実行パイプラインを使用します。<code>tool</code> または <a class="autorefs autorefs-internal" title="function_tool" href="../../ref/tool/#agents.tool.function_tool"><code>function_tool</code></a> で作成したカスタムツールに直接関連付けられます。また、ローカル MCP サーバーで <code>tool_input_guardrails</code> と <code>tool_output_guardrails</code> を設定することもできます。SDK は、これらのリストを、そのサーバーが公開するすべてのツールに関連付けます。ハンドオフは関数ツールパイプラインではなく SDK のハンドオフパイプラインを通じて実行されるため、ツールガードレールはハンドオフ呼び出し自体には適用されません。ホスト型ツール（<code>WebSearchTool</code>、<code>FileSearchTool</code>、<code>HostedMCPTool</code>、<code>CodeInterpreterTool</code>、<code>ImageGenerationTool</code>）と組み込み実行ツール（<code>ComputerTool</code>、<code>ShellTool</code>、<code>ApplyPatchTool</code>、<code>LocalShellTool</code>）では、このガードレールパイプラインは使用されません。また、<a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> は現在、ツールガードレールのオプションを直接公開していません。ローカル MCP の設定については、<a href="../mcp/#tool-guardrails">MCP サーバーのツールガードレール</a>を参照してください。</li>
 </ul>
 <p>詳細については、以下のコードスニペットを参照してください。</p>
 <h2 id="tripwires">トリップワイヤー</h2>
-<p>エージェントの入力または出力がガードレールに合格しなかった場合、ガードレールはトリップワイヤーを使用して通知できます。ランナーは直ちに <code>InputGuardrailTripwireTriggered</code> または <code>OutputGuardrailTripwireTriggered</code> 例外を発生させ、エージェントの実行を停止します。ツールガードレールでは、対応する <code>ToolInputGuardrailTripwireTriggered</code> および <code>ToolOutputGuardrailTripwireTriggered</code> 例外が使用されます。</p>
-<p>エージェントレベルのトリップワイヤーでは、例外の <code>guardrail_result</code> によって、トリップワイヤーを作動させたガードレールを特定できます。ランナーが発生させた入力トリップワイヤーの場合、 <code>exception.run_data.input_guardrail_results</code> には、実行が停止する前に完了したすべての入力ガードレールの実行結果が含まれます。これには、トリップワイヤーを作動させた実行結果も含まれます。出力トリップワイヤーでは、 <code>exception.run_data.output_guardrail_results</code> を通じて同等の累積結果が提供されます。</p>
-<p>一方、ツールのトリップワイヤー例外では、トリップワイヤーを作動させた <code>guardrail</code> と <code>output</code> が直接公開されます。これらの <code>run_data.tool_input_guardrail_results</code> および <code>run_data.tool_output_guardrail_results</code> リストには、失敗前に完了したターンから累積された実行結果が保持されます。トリップワイヤーを作動させた実行結果は、例外の <code>output</code> から取得できます。 <code>MaxTurnsExceeded</code> など、ランナーによって管理されるその他の失敗でも、完了したツールガードレールの実行結果がこれらのリストに保持されます。 <code>stream_events()</code> が例外を発生させた後、ストリーミングされた実行結果では、同じエージェントおよびツールガードレールの累積結果リストが公開されます。ランナーが管理する実行パスの外部で例外が発生した場合、 <code>run_data</code> は <code>None</code> になることがあります。</p>
+<p>エージェントの入力または出力がガードレールに合格しなかった場合、ガードレールはトリップワイヤーによってそのことを通知できます。Runner はただちに <code>InputGuardrailTripwireTriggered</code> または <code>OutputGuardrailTripwireTriggered</code> 例外を発生させ、エージェントの実行を停止します。ツールガードレールでは、対応する <code>ToolInputGuardrailTripwireTriggered</code> および <code>ToolOutputGuardrailTripwireTriggered</code> 例外が使用されます。</p>
+<p>エージェントレベルのトリップワイヤーでは、例外の <code>guardrail_result</code> により、トリップワイヤーを作動させたガードレールを特定できます。Runner によって入力トリップワイヤーが発生した場合、<code>exception.run_data.input_guardrail_results</code> には、実行が停止する前に完了したすべての入力ガードレールの実行結果が含まれます。これには、トリップワイヤーを作動させた実行結果も含まれます。出力トリップワイヤーでは、同等の累積された実行結果が <code>exception.run_data.output_guardrail_results</code> を通じて提供されます。</p>
+<p>一方、ツールのトリップワイヤー例外は、作動の原因となった <code>guardrail</code> と <code>output</code> を直接公開します。その <code>run_data.tool_input_guardrail_results</code> および <code>run_data.tool_output_guardrail_results</code> リストには、エラーが発生する前に完了したターンから累積された実行結果が保持されます。作動の原因となった実行結果は、例外の <code>output</code> を通じて取得できます。<code>MaxTurnsExceeded</code> など、Runner が管理するその他のエラーでも、完了したツールガードレールの実行結果がこれらのリストに保持されます。<code>stream_events()</code> が例外を発生させた後、ストリーミングされた実行結果は、同じ累積されたエージェントおよびツールのガードレール実行結果リストを公開します。Runner が管理する実行パスの外部で例外が発生した場合、<code>run_data</code> は <code>None</code> になることがあります。</p>
 <h2 id="implementing-a-guardrail">ガードレールの実装</h2>
 <p>入力を受け取り、<a class="autorefs autorefs-internal" title="GuardrailFunctionOutput
 
 
   
       dataclass
-  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a> を返す関数を用意する必要があります。この例では、内部でエージェントを実行することでこれを実現します。</p>
+  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a> を返す関数を用意する必要があります。この例では、内部でエージェントを実行することによって実装します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>    <span class="n">Agent</span><span class="p">,</span>
@@ -2046,10 +2047,10 @@
 </span><span id="__span-1-51"><a id="__codelineno-1-51" name="__codelineno-1-51" href="#__codelineno-1-51"></a>        <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;Math homework guardrail tripped&quot;</span><span class="p">)</span>
 </span></code></pre></div>
 <ol>
-<li>このエージェントをガードレール関数で使用します。</li>
-<li>これは、エージェントの入力とコンテキストを受け取り、実行結果を返すガードレール関数です。</li>
+<li>ガードレール関数でこのエージェントを使用します。</li>
+<li>これはエージェントの入力とコンテキストを受け取り、実行結果を返すガードレール関数です。</li>
 <li>ガードレールの実行結果には追加情報を含めることができます。</li>
-<li>これは、ワークフローを定義する実際のエージェントです。</li>
+<li>これはワークフローを定義する実際のエージェントです。</li>
 </ol>
 <p>出力ガードレールも同様です。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
@@ -2109,10 +2110,10 @@
 </span><span id="__span-2-55"><a id="__codelineno-2-55" name="__codelineno-2-55" href="#__codelineno-2-55"></a>        <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;Math output guardrail tripped&quot;</span><span class="p">)</span>
 </span></code></pre></div>
 <ol>
-<li>これは、実際のエージェントの出力型です。</li>
-<li>これは、ガードレールの出力型です。</li>
-<li>これは、エージェントの出力を受け取り、実行結果を返すガードレール関数です。</li>
-<li>これは、ワークフローを定義する実際のエージェントです。</li>
+<li>これは実際のエージェントの出力型です。</li>
+<li>これはガードレールの出力型です。</li>
+<li>これはエージェントの出力を受け取り、実行結果を返すガードレール関数です。</li>
+<li>これはワークフローを定義する実際のエージェントです。</li>
 </ol>
 <p>最後に、ツールガードレールの例を示します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>

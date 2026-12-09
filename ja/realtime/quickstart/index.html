@@ -774,12 +774,12 @@
   <a href="#create-a-server-side-realtime-session" class="md-nav__link">
     <span class="md-ellipsis">
       
-        サーバー側リアルタイムセッションの作成
+        サーバーサイドのリアルタイムセッションの作成
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="サーバー側リアルタイムセッションの作成">
+    <nav class="md-nav" aria-label="サーバーサイドのリアルタイムセッションの作成">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -797,7 +797,7 @@
   <a href="#2-define-the-starting-agent" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. 開始エージェントの定義
+        2. 初期エージェントの定義
       
     </span>
   </a>
@@ -835,7 +835,7 @@
   <a href="#what-this-quickstart-does-not-include" class="md-nav__link">
     <span class="md-ellipsis">
       
-        本クイックスタートの対象外
+        このクイックスタートに含まれない内容
       
     </span>
   </a>
@@ -898,7 +898,7 @@
   <span class="md-ellipsis">
     
   
-    リアルタイムエージェントガイド
+    Realtime エージェントガイド
   
 
     
@@ -1765,12 +1765,12 @@
   <a href="#create-a-server-side-realtime-session" class="md-nav__link">
     <span class="md-ellipsis">
       
-        サーバー側リアルタイムセッションの作成
+        サーバーサイドのリアルタイムセッションの作成
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="サーバー側リアルタイムセッションの作成">
+    <nav class="md-nav" aria-label="サーバーサイドのリアルタイムセッションの作成">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1788,7 +1788,7 @@
   <a href="#2-define-the-starting-agent" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. 開始エージェントの定義
+        2. 初期エージェントの定義
       
     </span>
   </a>
@@ -1826,7 +1826,7 @@
   <a href="#what-this-quickstart-does-not-include" class="md-nav__link">
     <span class="md-ellipsis">
       
-        本クイックスタートの対象外
+        このクイックスタートに含まれない内容
       
     </span>
   </a>
@@ -1953,28 +1953,28 @@
 
 
 <h1 id="_1">クイックスタート</h1>
-<p>Python SDK のリアルタイムエージェントは、WebSocket トランスポート経由の OpenAI Realtime APIを基盤とする、サーバー側で動作する低レイテンシーのエージェントです。</p>
+<p>Python SDK のリアルタイムエージェントは、WebSocket トランスポート経由の OpenAI Realtime API を基盤とする、サーバーサイドの低レイテンシーエージェントです。</p>
 <div class="admonition note">
 <p class="admonition-title">Python SDK の境界</p>
-<p>Python SDK は、ブラウザー向け WebRTC トランスポートを <strong>提供しません</strong> 。このページでは、サーバー側の WebSocket を介して Python で管理されるリアルタイムセッションのみを扱います。この SDK は、サーバー側のオーケストレーション、ツール、承認、テレフォニー統合に使用してください。<a href="../transport/">リアルタイムトランスポート</a>も参照してください。</p>
+<p>Python SDK は、ブラウザー向けの WebRTC トランスポートを <strong>提供しません</strong> 。このページでは、サーバーサイドの WebSocket を介して Python で管理するリアルタイムセッションのみを取り上げます。この SDK は、サーバーサイドのオーケストレーション、ツール、承認、テレフォニー連携に使用してください。<a href="../transport/">リアルタイムトランスポート</a>も参照してください。</p>
 </div>
 <h2 id="prerequisites">前提条件</h2>
 <ul>
 <li>Python 3.10 以降</li>
 <li>OpenAI API キー</li>
-<li>OpenAI Agents SDKの基本的な知識</li>
+<li>OpenAI Agents SDK に関する基礎知識</li>
 </ul>
 <h2 id="installation">インストール</h2>
-<p>まだインストールしていない場合は、OpenAI Agents SDKをインストールします。</p>
+<p>OpenAI Agents SDK をまだインストールしていない場合は、次のようにインストールします。</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>pip<span class="w"> </span>install<span class="w"> </span>openai-agents
 </span></code></pre></div>
-<h2 id="create-a-server-side-realtime-session">サーバー側リアルタイムセッションの作成</h2>
+<h2 id="create-a-server-side-realtime-session">サーバーサイドのリアルタイムセッションの作成</h2>
 <h3 id="1-import-the-realtime-components">1. リアルタイムコンポーネントのインポート</h3>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.realtime</span><span class="w"> </span><span class="kn">import</span> <span class="n">RealtimeAgent</span><span class="p">,</span> <span class="n">RealtimeRunner</span>
 </span></code></pre></div>
-<h3 id="2-define-the-starting-agent">2. 開始エージェントの定義</h3>
+<h3 id="2-define-the-starting-agent">2. 初期エージェントの定義</h3>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">RealtimeAgent</span><span class="p">(</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">,</span>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;You are a helpful voice assistant. Keep responses short and conversational.&quot;</span><span class="p">,</span>
@@ -2006,7 +2006,7 @@
 </span><span id="__span-3-22"><a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="4-start-the-session-and-send-input">4. セッションの開始と入力の送信</h3>
-<p><code>runner.run()</code> は <code>RealtimeSession</code> を返します。セッションコンテキストに入ると、接続が開かれます。</p>
+<p><code>runner.run()</code> は <code>RealtimeSession</code> を返します。セッションコンテキストに入ると接続が開かれます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="n">session</span> <span class="o">=</span> <span class="k">await</span> <span class="n">runner</span><span class="o">.</span><span class="n">run</span><span class="p">()</span>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>
@@ -2029,32 +2029,32 @@
 </span><span id="__span-4-20"><a id="__codelineno-4-20" name="__codelineno-4-20" href="#__codelineno-4-20"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
 </span><span id="__span-4-21"><a id="__codelineno-4-21" name="__codelineno-4-21" href="#__codelineno-4-21"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
-<p><code>session.send_message()</code> は、プレーン文字列または構造化されたリアルタイムメッセージを受け付けます。raw オーディオチャンクには、<a class="autorefs autorefs-internal" title="send_audio
+<p><code>session.send_message()</code> は、プレーンな文字列または構造化されたリアルタイムメッセージを受け付けます。raw 音声チャンクには、<a class="autorefs autorefs-internal" title="send_audio
 
 
   
       async
   " href="../../../ref/realtime/session/#agents.realtime.session.RealtimeSession.send_audio"><code>session.send_audio()</code></a> を使用してください。</p>
-<h2 id="what-this-quickstart-does-not-include">本クイックスタートの対象外</h2>
+<h2 id="what-this-quickstart-does-not-include">このクイックスタートに含まれない内容</h2>
 <ul>
-<li>マイク入力とスピーカー再生のコード。<a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime"><code>examples/realtime</code></a> のリアルタイムコード例を参照してください。</li>
-<li>SIP / テレフォニーの接続フロー。<a href="../transport/">リアルタイムトランスポート</a>および <a href="../guide/#sip-and-telephony">SIP セクション</a>を参照してください。</li>
+<li>マイク入力とスピーカー再生のコード。<a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime"><code>examples/realtime</code></a> にあるリアルタイムのコード例を参照してください。</li>
+<li>SIP / テレフォニーのアタッチフロー。<a href="../transport/">リアルタイムトランスポート</a>と <a href="../guide/#sip-and-telephony">SIP のセクション</a>を参照してください。</li>
 </ul>
 <h2 id="key-settings">主要な設定</h2>
-<p>基本的なセッションが動作した後、多くの場合に次に使用される設定は以下のとおりです。</p>
+<p>基本的なセッションが動作した後、一般的に次に使用される設定は以下のとおりです。</p>
 <ul>
 <li><code>model_name</code></li>
-<li><code>audio.input.format</code>, <code>audio.output.format</code></li>
+<li><code>audio.input.format</code>、<code>audio.output.format</code></li>
 <li><code>audio.input.transcription</code></li>
 <li><code>audio.input.noise_reduction</code></li>
 <li>自動ターン検出用の <code>audio.input.turn_detection</code></li>
 <li><code>audio.output.voice</code></li>
-<li><code>tool_choice</code>, <code>prompt</code>, <code>tracing</code></li>
-<li><code>async_tool_calls</code>, <code>tool_execution.pre_approval_tool_input_guardrails</code>, <code>guardrails_settings.debounce_text_length</code>, <code>tool_error_formatter</code></li>
+<li><code>tool_choice</code>、<code>tracing</code></li>
+<li><code>async_tool_calls</code>、<code>tool_execution.pre_approval_tool_input_guardrails</code>、<code>guardrails_settings.debounce_text_length</code>、<code>tool_error_formatter</code></li>
 </ul>
 <p><code>input_audio_format</code>、<code>output_audio_format</code>、<code>input_audio_transcription</code>、<code>turn_detection</code> などの従来のフラットなエイリアスも引き続き機能しますが、新しいコードではネストされた <code>audio</code> 設定を推奨します。</p>
 <p>ターンを手動で制御するには、<a href="../guide/#manual-response-control">リアルタイムエージェントガイド</a>で説明されている低レベルの <code>session.update</code> / <code>input_audio_buffer.commit</code> / <code>response.create</code> フローを使用してください。</p>
-<p>完全なスキーマについては、<a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.config.RealtimeRunConfig"><code>RealtimeRunConfig</code></a> および <a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.config.RealtimeSessionModelSettings"><code>RealtimeSessionModelSettings</code></a> を参照してください。</p>
+<p>完全なスキーマについては、<a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.config.RealtimeRunConfig"><code>RealtimeRunConfig</code></a> と <a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.config.RealtimeSessionModelSettings"><code>RealtimeSessionModelSettings</code></a> を参照してください。</p>
 <h2 id="connection-options">接続オプション</h2>
 <p>環境変数に API キーを設定します。</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">OPENAI_API_KEY</span><span class="o">=</span><span class="s2">&quot;your-api-key-here&quot;</span>
@@ -2066,15 +2066,15 @@
 <ul>
 <li><code>url</code>: カスタム WebSocket エンドポイント</li>
 <li><code>headers</code>: カスタムリクエストヘッダー</li>
-<li><code>call_id</code>: 既存のリアルタイム通話への接続。このリポジトリで文書化されている接続フローは SIP です。</li>
-<li><code>playback_tracker</code>: ユーザーが実際に聞いたオーディオ量の報告</li>
+<li><code>call_id</code>: 既存のリアルタイム通話へのアタッチ。このリポジトリで文書化されているアタッチフローは SIP です。</li>
+<li><code>playback_tracker</code>: ユーザーが実際に聞いた音声量の報告</li>
 </ul>
 <p><code>headers</code> を明示的に渡した場合、SDK は <code>Authorization</code> ヘッダーを自動的に <strong>挿入しません</strong> 。</p>
-<p>Azure OpenAIに接続する場合は、<code>model_config["url"]</code> を GA 版 Realtime エンドポイント URL に設定し、ヘッダーを明示的に渡してください。リアルタイムエージェントでは、従来のベータ版パス（<code>/openai/realtime?api-version=...</code>）を避けてください。詳細については、<a href="../guide/#low-level-access-and-custom-endpoints">リアルタイムエージェントガイド</a>を参照してください。</p>
+<p>Azure OpenAI に接続する場合は、<code>model_config["url"]</code> を GA Realtime エンドポイント URL に設定し、ヘッダーを明示的に渡してください。リアルタイムエージェントでは、従来のベータ版パス（<code>/openai/realtime?api-version=...</code>）を使用しないでください。詳細については、<a href="../guide/#low-level-access-and-custom-endpoints">リアルタイムエージェントガイド</a>を参照してください。</p>
 <h2 id="next-steps">次のステップ</h2>
 <ul>
-<li>サーバー側 WebSocket と SIP のどちらを使用するか選択するには、<a href="../transport/">リアルタイムトランスポート</a>をお読みください。</li>
-<li>ライフサイクル、構造化入力、承認、ハンドオフ、ガードレール、低レベル制御については、<a href="../guide/">リアルタイムエージェントガイド</a>をお読みください。</li>
+<li><a href="../transport/">リアルタイムトランスポート</a>を読み、サーバーサイドの WebSocket と SIP のどちらを使用するか選択してください。</li>
+<li>ライフサイクル、構造化入力、承認、ハンドオフ、ガードレール、低レベル制御については、<a href="../guide/">リアルタイムエージェントガイド</a>を参照してください。</li>
 <li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime"><code>examples/realtime</code></a> のコード例を参照してください。</li>
 </ul>
 
