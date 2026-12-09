@@ -26,6 +26,11 @@ from agents.models.interface import ModelTracing
 from agents.models.openai_provider import OpenAIProvider
 
 MODEL_NAME = os.getenv("REASONING_MODEL_NAME") or "gpt-6.2-sol"
+INSTRUCTIONS = "You are a helpful assistant that explains your reasoning step by step."
+QUESTION = (
+    "A recursive function uses T(n) = 2 * T(n - 1) + 1 with T(0) = 1. "
+    "Compute T(20) and derive a closed form."
+)
 
 
 async def stream_with_reasoning_content():
@@ -37,15 +42,15 @@ async def stream_with_reasoning_content():
     model = provider.get_model(MODEL_NAME)
 
     print("\n=== Streaming Example ===")
-    print("Prompt: Write a haiku about recursion in programming")
+    print(f"Prompt: {QUESTION}")
 
     reasoning_content = ""
     regular_content = ""
 
     output_text_already_started = False
     async for event in model.stream_response(
-        system_instructions="You are a helpful assistant that writes creative content.",
-        input="Write a haiku about recursion in programming",
+        system_instructions=INSTRUCTIONS,
+        input=QUESTION,
         model_settings=ModelSettings(reasoning=Reasoning(effort="high", summary="auto")),
         tools=[],
         output_schema=None,
@@ -82,15 +87,11 @@ async def get_response_with_reasoning_content():
     model = provider.get_model(MODEL_NAME)
 
     print("\n=== Non-streaming Example ===")
-    prompt = (
-        "A recursive function uses T(n) = 2 * T(n - 1) + 1 with T(0) = 1. "
-        "Compute T(20) and derive a closed form."
-    )
-    print(f"Prompt: {prompt}")
+    print(f"Prompt: {QUESTION}")
 
     response = await model.get_response(
-        system_instructions="You are a helpful assistant that explains technical concepts clearly.",
-        input=prompt,
+        system_instructions=INSTRUCTIONS,
+        input=QUESTION,
         model_settings=ModelSettings(reasoning=Reasoning(effort="high", summary="auto")),
         tools=[],
         output_schema=None,
