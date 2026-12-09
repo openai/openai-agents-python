@@ -12,12 +12,12 @@ from openai.types.chat import (
     ChatCompletionContentPartInputAudioParam,
     ChatCompletionContentPartParam,
     ChatCompletionContentPartTextParam,
-    ChatCompletionDeveloperMessageParam,
+    ChatCompletionDeveloperMessageParam as ChatCompletionDeveloperMessageParam,
     ChatCompletionMessage,
     ChatCompletionMessageFunctionToolCallParam,
     ChatCompletionMessageParam,
     ChatCompletionNamedToolChoiceParam,
-    ChatCompletionSystemMessageParam,
+    ChatCompletionSystemMessageParam as ChatCompletionSystemMessageParam,
     ChatCompletionToolMessageParam,
     ChatCompletionUserMessageParam,
 )
@@ -711,68 +711,38 @@ class Converter:
             return current_assistant_msg
 
         for item in items:
-            # 1) Check easy input message
-            if easy_msg := cls.maybe_easy_input_message(item):
-                role = easy_msg["role"]
-                content = easy_msg["content"]
-
-                if role == "user":
-                    flush_assistant_message()
-                    msg_user: ChatCompletionUserMessageParam = {
-                        "role": "user",
-                        "content": cls.extract_all_content(content),
-                    }
-                    result.append(msg_user)
-                elif role == "system":
-                    flush_assistant_message()
-                    msg_system: ChatCompletionSystemMessageParam = {
-                        "role": "system",
-                        "content": cls.extract_text_content(content),
-                    }
-                    result.append(msg_system)
-                elif role == "developer":
-                    flush_assistant_message()
-                    msg_developer: ChatCompletionDeveloperMessageParam = {
-                        "role": "developer",
-                        "content": cls.extract_text_content(content),
-                    }
-                    result.append(msg_developer)
-                elif role == "assistant":
-                    flush_assistant_message()
-                    msg_assistant: ChatCompletionAssistantMessageParam = {
-                        "role": "assistant",
-                        "content": cls.extract_text_content(content),
-                    }
-                    result.append(msg_assistant)
-                else:
-                    raise UserError(f"Unexpected role in easy_input_message: {role}")
-
-            # 2) Check input message
-            elif in_msg := cls.maybe_input_message(item):
-                role = in_msg["role"]
-                content = in_msg["content"]
+            # Easy input and typed input messages share one role/content grammar.
+            # Only the easy form permits an assistant role; output assistant messages
+            # use the separate accumulation path below.
+            easy_msg = cls.maybe_easy_input_message(item)
+            in_msg = cls.maybe_input_message(item) if not easy_msg else None
+            if easy_msg or in_msg:
+                input_message = easy_msg or in_msg
+                assert input_message is not None
+                role = input_message["role"]
+                content = input_message["content"]
+                allowed_roles = (
+                    ("user", "system", "developer", "assistant")
+                    if easy_msg
+                    else ("user", "system", "developer")
+                )
+                if role not in allowed_roles:
+                    kind = "easy_input_message" if easy_msg else "input_message"
+                    raise UserError(f"Unexpected role in {kind}: {role}")
                 flush_assistant_message()
-
                 if role == "user":
-                    msg_user = {
-                        "role": "user",
-                        "content": cls.extract_all_content(content),
-                    }
-                    result.append(msg_user)
-                elif role == "system":
-                    msg_system = {
-                        "role": "system",
-                        "content": cls.extract_text_content(content),
-                    }
-                    result.append(msg_system)
-                elif role == "developer":
-                    msg_developer = {
-                        "role": "developer",
-                        "content": cls.extract_text_content(content),
-                    }
-                    result.append(msg_developer)
+                    result.append(
+                        ChatCompletionUserMessageParam(
+                            role="user", content=cls.extract_all_content(content)
+                        )
+                    )
                 else:
-                    raise UserError(f"Unexpected role in input_message: {role}")
+                    result.append(
+                        cast(
+                            ChatCompletionMessageParam,
+                            {"role": role, "content": cls.extract_text_content(content)},
+                        )
+                    )
 
             # 3) response output message => assistant
             elif resp_msg := cls.maybe_response_output_message(item):

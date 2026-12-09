@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import json
-import time
+import time as time
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping
 from copy import copy
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
@@ -28,6 +28,7 @@ from ...handoffs import Handoff
 from ...items import ItemHelpers, ModelResponse, TResponseInputItem, TResponseStreamEvent
 from ...logger import log_model_action_debug as log_model_action_debug, logger
 from ...model_settings import ModelSettings
+from ...models import _chat_pipeline
 from ...models._openai_retry import get_openai_retry_advice
 from ...models._response_terminal import (
     response_error_event_failure_error,
@@ -37,12 +38,12 @@ from ...models._retry_runtime import should_disable_provider_managed_retries
 from ...models._stream_cleanup import _close_if_supported, _StreamCleanup
 from ...models._trace import (
     model_config_for_trace,
-    populate_generation_span,
-    record_generation_tools,
+    populate_generation_span as populate_generation_span,
+    record_generation_tools as record_generation_tools,
 )
 from ...models.chatcmpl_converter import Converter
 from ...models.chatcmpl_helpers import HEADERS, HEADERS_OVERRIDE, ChatCmplHelpers
-from ...models.chatcmpl_stream_handler import ChatCmplStreamHandler
+from ...models.chatcmpl_stream_handler import ChatCmplStreamHandler as ChatCmplStreamHandler
 from ...models.default_models import _omit_model_defaults, get_default_model_settings
 from ...models.fake_id import FAKE_RESPONSES_ID
 from ...models.interface import Model, ModelTracing
@@ -625,88 +626,40 @@ class AnyLLMModel(Model):
                 first_choice = response.choices[0]
                 message = first_choice.message
 
-            if _debug.DONT_LOG_MODEL_DATA:
-                logger.debug("Received model response")
-            else:
-                if message is not None:
-                    logger.debug(
-                        "LLM resp:\n%s\n",
-                        json.dumps(message.model_dump(), indent=2, ensure_ascii=False),
-                    )
-                else:
-                    finish_reason = first_choice.finish_reason if first_choice is not None else "-"
-                    logger.debug("LLM resp had no message. finish_reason: %s", finish_reason)
+            usage = _chat_pipeline.usage_from_chat_completion(getattr(response, "usage", None))
 
-            usage = (
-                Usage(
-                    requests=1,
-                    input_tokens=response.usage.prompt_tokens or 0,
-                    output_tokens=response.usage.completion_tokens or 0,
-                    total_tokens=response.usage.total_tokens or 0,
-                    input_tokens_details=response.usage.prompt_tokens_details,  # type: ignore[arg-type]
-                    output_tokens_details=response.usage.completion_tokens_details,  # type: ignore[arg-type]
-                )
-                if response.usage is not None
-                # The request completed, so it counts even when the provider omits usage.
-                else Usage(requests=1)
-            )
+            def apply_terminal(
+                message: ChatCompletionMessage | None, finish_reason: str | None
+            ) -> ChatCompletionMessage | None:
+                # A filtered empty message must remain distinguishable from an empty turn.
+                if (
+                    message is not None
+                    and finish_reason == "content_filter"
+                    and (not message.content and not message.refusal and not message.tool_calls)
+                ):
+                    message.refusal = "Response withheld by the provider's content filter."
+                return message
 
-            # Some providers signal a filtered non-streaming completion only through
-            # finish_reason="content_filter" and an otherwise empty message. Preserve
-            # that terminal signal as a refusal instead of returning an empty output.
-            if (
-                message is not None
-                and first_choice is not None
-                and first_choice.finish_reason == "content_filter"
-                and not message.content
-                and not message.refusal
-                and not message.tool_calls
-            ):
-                message.refusal = "Response withheld by the provider's content filter."
-
-            if tracing.include_data():
-                span_generation.span_data.output = (
-                    [message.model_dump()] if message is not None else []
-                )
-            span_generation.span_data.usage = {
-                "requests": usage.requests,
-                "input_tokens": usage.input_tokens,
-                "output_tokens": usage.output_tokens,
-                "total_tokens": usage.total_tokens,
-                "input_tokens_details": usage.input_tokens_details.model_dump(),
-                "output_tokens_details": usage.output_tokens_details.model_dump(),
-            }
-
-            provider_data: dict[str, Any] = {"model": self.model}
-            if message is not None and hasattr(response, "id"):
-                provider_data["response_id"] = response.id
-
-            items = (
-                Converter.message_to_output_items(
-                    _normalize_any_llm_message(message),
-                    provider_data=provider_data,
-                )
-                if message is not None
-                else []
-            )
-
-            logprob_models = None
-            if (
-                first_choice is not None
+            logprobs = (
+                ChatCmplHelpers.convert_logprobs_for_output_text(first_choice.logprobs.content)
+                if first_choice is not None
                 and first_choice.logprobs is not None
                 and first_choice.logprobs.content
-            ):
-                logprob_models = ChatCmplHelpers.convert_logprobs_for_output_text(
-                    first_choice.logprobs.content
-                )
-
-            if logprob_models:
-                self._attach_logprobs_to_output(items, logprob_models)
-
-            return ModelResponse(
-                output=items,
+                else None
+            )
+            return _chat_pipeline.finish_chat_completion(
+                message=message,
+                finish_reason=first_choice.finish_reason if first_choice is not None else None,
+                normalize=_normalize_any_llm_message,
+                apply_terminal=apply_terminal,
                 usage=usage,
-                response_id=None,
+                has_usage=response.usage is not None,
+                model=self.model,
+                response_id=getattr(response, "id", None),
+                span=span_generation,
+                tracing=tracing,
+                logprobs=logprobs,
+                attach_logprobs=self._attach_logprobs_to_output,
                 raw_usage=(
                     _extract_raw_usage_snapshot(response, fallback=response.usage)
                     if model_settings.preserve_raw_usage is True
@@ -756,31 +709,21 @@ class AnyLLMModel(Model):
                 prompt=prompt,
             )
 
-            final_response: Response | None = None
-            raw_usage_options: dict[str, Any] = (
-                {"preserve_raw_usage": True} if model_settings.preserve_raw_usage is True else {}
-            )
-            async with _StreamCleanup(stream) as cleanup:
-                async for chunk in ChatCmplStreamHandler.handle_stream(
+            async with contextlib.aclosing(
+                _chat_pipeline.stream_chat_completion(
                     response,
-                    cast(
-                        Any,
-                        self._normalize_chat_stream(
-                            stream,
-                            preserve_raw_usage=model_settings.preserve_raw_usage is True,
-                        ),
+                    self._normalize_chat_stream(
+                        stream, preserve_raw_usage=model_settings.preserve_raw_usage is True
                     ),
+                    source=stream,
                     model=self.model,
-                    **raw_usage_options,
-                ):
-                    # Record terminal state and populate the span before yielding so a consumer
-                    # that stops at the completed event still leaves a fully recorded span.
-                    if chunk.type == "response.completed":
-                        final_response = chunk.response
-                        cleanup.terminal_event_seen = True
-                        populate_generation_span(span_generation, final_response, tracing)
-
-                    yield chunk
+                    span=span_generation,
+                    tracing=tracing,
+                    preserve_raw_usage=model_settings.preserve_raw_usage is True,
+                )
+            ) as events:
+                async for event in events:
+                    yield event
 
     @overload
     async def _fetch_chat_response(
@@ -843,21 +786,18 @@ class AnyLLMModel(Model):
         if any(name in self.model.lower() for name in ["anthropic", "claude", "gemini"]):
             converted_messages = self._fix_tool_message_ordering(converted_messages)
 
-        if system_instructions:
-            converted_messages.insert(0, {"content": system_instructions, "role": "system"})
-        converted_messages = _to_dump_compatible(converted_messages)
+        request = _chat_pipeline.ChatCompletionRequest.prepare(
+            converted_messages,
+            system_instructions,
+            model_settings,
+            tools,
+            handoffs,
+            output_schema,
+            span,
+            tracing,
+        )
 
-        if tracing.include_data():
-            span.span_data.input = converted_messages
-
-        tool_choice = Converter.convert_tool_choice(model_settings.tool_choice)
-        response_format = Converter.convert_response_format(output_schema)
-        converted_tools = [Converter.tool_to_openai(tool) for tool in tools] if tools else []
-        for handoff in handoffs:
-            converted_tools.append(Converter.convert_handoff_tool(handoff))
-        converted_tools = _to_dump_compatible(converted_tools)
-        record_generation_tools(span, tracing, converted_tools)
-        parallel_tool_calls = model_settings.parallel_tool_calls if converted_tools else None
+        parallel_tool_calls = model_settings.parallel_tool_calls if request.tools else None
 
         if _debug.DONT_LOG_MODEL_DATA:
             logger.debug("Calling LLM")
@@ -866,11 +806,11 @@ class AnyLLMModel(Model):
                 "Calling any-llm provider %s with messages:\n%s\nTools:\n%s\nStream: %s\n"
                 "Tool choice: %s\nResponse format: %s\n",
                 self._provider_name,
-                json.dumps(converted_messages, indent=2, ensure_ascii=False),
-                json.dumps(converted_tools, indent=2, ensure_ascii=False),
+                json.dumps(request.messages, indent=2, ensure_ascii=False),
+                json.dumps(request.tools, indent=2, ensure_ascii=False),
                 stream,
-                tool_choice,
-                response_format,
+                request.tool_choice,
+                request.response_format,
             )
 
         reasoning_effort = (
@@ -916,15 +856,15 @@ class AnyLLMModel(Model):
 
         ret = await self._get_provider().acompletion(
             model=self._provider_model,
-            messages=converted_messages,
-            tools=converted_tools or None,
+            messages=request.messages,
+            tools=request.tools or None,
             temperature=model_settings.temperature,
             top_p=model_settings.top_p,
             frequency_penalty=model_settings.frequency_penalty,
             presence_penalty=model_settings.presence_penalty,
             max_tokens=model_settings.max_tokens,
-            tool_choice=self._remove_not_given(tool_choice),
-            response_format=self._remove_not_given(response_format),
+            tool_choice=self._remove_not_given(request.tool_choice),
+            response_format=self._remove_not_given(request.response_format),
             parallel_tool_calls=parallel_tool_calls,
             stream=stream,
             stream_options=stream_options,
@@ -947,19 +887,7 @@ class AnyLLMModel(Model):
                 )
             return normalized_response
 
-        response = Response(
-            id=FAKE_RESPONSES_ID,
-            created_at=time.time(),
-            model=self.model,
-            object="response",
-            output=[],
-            tool_choice=Converter.convert_tool_choice_for_response(tool_choice),
-            top_p=model_settings.top_p,
-            temperature=model_settings.temperature,
-            tools=[],
-            parallel_tool_calls=parallel_tool_calls or False,
-            reasoning=model_settings.reasoning,
-        )
+        response = request.stream_response(self.model, model_settings, parallel_tool_calls)
         return response, cast(AsyncIterator[ChatCompletionChunk], ret)
 
     @overload
@@ -1391,15 +1319,7 @@ class AnyLLMModel(Model):
         return cleaned
 
     def _attach_logprobs_to_output(self, output_items: list[Any], logprobs: list[Any]) -> None:
-        from openai.types.responses import ResponseOutputMessage, ResponseOutputText
-
-        for output_item in output_items:
-            if not isinstance(output_item, ResponseOutputMessage):
-                continue
-            for content in output_item.content:
-                if isinstance(content, ResponseOutputText):
-                    content.logprobs = logprobs
-                    return
+        _chat_pipeline.attach_logprobs_to_output(output_items, logprobs)
 
     def _remove_not_given(self, value: Any) -> Any:
         if value is omit or isinstance(value, NotGiven):
@@ -1417,94 +1337,4 @@ class AnyLLMModel(Model):
     def _fix_tool_message_ordering(
         self, messages: list[ChatCompletionMessageParam]
     ) -> list[ChatCompletionMessageParam]:
-        if not messages:
-            return messages
-
-        tool_call_messages: dict[str, tuple[int, ChatCompletionMessageParam]] = {}
-        tool_result_messages: dict[str, tuple[int, ChatCompletionMessageParam]] = {}
-        paired_tool_result_indices: set[int] = set()
-        fixed_messages: list[ChatCompletionMessageParam] = []
-        used_indices: set[int] = set()
-
-        for index, message in enumerate(messages):
-            if not isinstance(message, dict):
-                continue
-            message_dict = cast(dict[str, Any], message)
-
-            if message_dict.get("role") == "assistant" and message_dict.get("tool_calls"):
-                tool_calls = message_dict.get("tool_calls", [])
-                if isinstance(tool_calls, list):
-                    split_idx = 0
-                    for tool_call in tool_calls:
-                        if isinstance(tool_call, dict) and tool_call.get("id"):
-                            # Create a separate assistant message for each tool call.
-                            # Only the first split keeps the assistant text/thinking
-                            # blocks/reasoning fields; the rest carry tool_calls only,
-                            # to avoid duplicating signed thinking blocks (which
-                            # Anthropic rejects) and assistant text in history.
-                            single_tool_msg = message_dict.copy()
-                            single_tool_msg["tool_calls"] = [tool_call]
-                            if split_idx > 0:
-                                for shared_field in (
-                                    "content",
-                                    "thinking_blocks",
-                                    "reasoning_content",
-                                    "reasoning",
-                                ):
-                                    single_tool_msg.pop(shared_field, None)
-                            tool_call_messages[str(tool_call["id"])] = (
-                                index,
-                                cast(ChatCompletionMessageParam, single_tool_msg),
-                            )
-                            split_idx += 1
-            elif message_dict.get("role") == "tool" and message_dict.get("tool_call_id"):
-                tool_result_messages[str(message_dict["tool_call_id"])] = (
-                    index,
-                    cast(ChatCompletionMessageParam, message_dict),
-                )
-
-        for tool_id in tool_call_messages:
-            if tool_id in tool_result_messages:
-                paired_tool_result_indices.add(tool_result_messages[tool_id][0])
-
-        for index, original_message in enumerate(messages):
-            if index in used_indices:
-                continue
-
-            if not isinstance(original_message, dict):
-                fixed_messages.append(original_message)
-                used_indices.add(index)
-                continue
-
-            role = original_message.get("role")
-            if role == "assistant" and original_message.get("tool_calls"):
-                tool_calls = original_message.get("tool_calls", [])
-                if isinstance(tool_calls, list):
-                    for tool_call in tool_calls:
-                        if not isinstance(tool_call, dict):
-                            continue
-                        tool_id_value = tool_call.get("id")
-                        if not isinstance(tool_id_value, str):
-                            continue
-                        tool_id = tool_id_value
-                        if tool_id in tool_call_messages and tool_id in tool_result_messages:
-                            _, tool_call_message = tool_call_messages[tool_id]
-                            tool_result_index, tool_result_message = tool_result_messages[tool_id]
-                            fixed_messages.append(tool_call_message)
-                            fixed_messages.append(tool_result_message)
-                            used_indices.add(tool_call_messages[tool_id][0])
-                            used_indices.add(tool_result_index)
-                        elif tool_id in tool_call_messages:
-                            _, tool_call_message = tool_call_messages[tool_id]
-                            fixed_messages.append(tool_call_message)
-                            used_indices.add(tool_call_messages[tool_id][0])
-                used_indices.add(index)
-            elif role == "tool":
-                if index not in paired_tool_result_indices:
-                    fixed_messages.append(original_message)
-                used_indices.add(index)
-            else:
-                fixed_messages.append(original_message)
-                used_indices.add(index)
-
-        return fixed_messages
+        return _chat_pipeline.order_tool_messages(messages, any_llm=True)

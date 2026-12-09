@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import contextlib as _contextlib
 import json
 import os
-import time
+import time as time
 from collections.abc import AsyncIterator
 from copy import copy
 from typing import Any, Literal, cast, overload
 
-from openai.types.responses.response_usage import OutputTokensDetails
+from openai.types.responses.response_usage import OutputTokensDetails as OutputTokensDetails
 
 from openai_agents.classic.exceptions import ModelBehaviorError
+
+from ...models.fake_id import FAKE_RESPONSES_ID as FAKE_RESPONSES_ID
+from ...usage import Usage as Usage
 
 try:
     import litellm
@@ -42,19 +46,18 @@ from ...handoffs import Handoff
 from ...items import ModelResponse, TResponseInputItem, TResponseStreamEvent
 from ...logger import log_model_action_debug as log_model_action_debug, logger
 from ...model_settings import ModelSettings
+from ...models import _chat_pipeline
 from ...models._openai_retry import get_openai_retry_advice
 from ...models._retry_runtime import should_disable_provider_managed_retries
-from ...models._stream_cleanup import _StreamCleanup
 from ...models._trace import (
     model_config_for_trace,
-    populate_generation_span,
-    record_generation_tools,
+    populate_generation_span as populate_generation_span,
+    record_generation_tools as record_generation_tools,
 )
 from ...models.chatcmpl_converter import Converter
 from ...models.chatcmpl_helpers import HEADERS, HEADERS_OVERRIDE, ChatCmplHelpers
-from ...models.chatcmpl_stream_handler import ChatCmplStreamHandler
+from ...models.chatcmpl_stream_handler import ChatCmplStreamHandler as ChatCmplStreamHandler
 from ...models.default_models import _omit_model_defaults, get_default_model_settings
-from ...models.fake_id import FAKE_RESPONSES_ID
 from ...models.interface import Model, ModelTracing
 from ...models.reasoning_content_replay import ShouldReplayReasoningContent
 from ...retry import ModelRetryAdvice, ModelRetryAdviceRequest
@@ -62,13 +65,7 @@ from ...tool import Tool
 from ...tracing import generation_span
 from ...tracing.span_data import GenerationSpanData
 from ...tracing.spans import Span
-from ...usage import (
-    Usage,
-    _cache_write_tokens,
-    _make_input_tokens_details,
-)
 from ...util._error_tracing import model_span_errors
-from ...util._json import _to_dump_compatible
 
 
 def _patch_litellm_serializer_warnings() -> None:
@@ -283,128 +280,53 @@ class LitellmModel(Model):
                     first_choice = choice
                     message = choice.message
 
-            if _debug.DONT_LOG_MODEL_DATA:
-                logger.debug("Received model response")
-            else:
-                if message is not None:
-                    logger.debug(
-                        "LLM resp:\n%s\n",
-                        json.dumps(message.model_dump(), indent=2, ensure_ascii=False),
-                    )
-                else:
-                    finish_reason = first_choice.finish_reason if first_choice is not None else "-"
-                    logger.debug("LLM resp had no message. finish_reason: %s", finish_reason)
+            usage = _chat_pipeline.usage_from_chat_completion(getattr(response, "usage", None))
 
-            if hasattr(response, "usage"):
-                response_usage = response.usage
-                usage = (
-                    Usage(
-                        requests=1,
-                        input_tokens=response_usage.prompt_tokens or 0,
-                        output_tokens=response_usage.completion_tokens or 0,
-                        total_tokens=response_usage.total_tokens or 0,
-                        input_tokens_details=_make_input_tokens_details(
-                            cached_tokens=getattr(
-                                response_usage.prompt_tokens_details, "cached_tokens", 0
-                            )
-                            or 0,
-                            cache_write_tokens=_cache_write_tokens(
-                                response_usage.prompt_tokens_details
-                            ),
-                        ),
-                        output_tokens_details=OutputTokensDetails(
-                            reasoning_tokens=getattr(
-                                response_usage.completion_tokens_details, "reasoning_tokens", 0
-                            )
-                            or 0
-                        ),
-                    )
-                    if response_usage is not None
-                    # The request completed, so it counts even when the provider omits usage.
-                    else Usage(requests=1)
-                )
-            else:
-                usage = Usage(requests=1)
-                logger.warning("No usage information returned from Litellm")
+            def apply_terminal(
+                message: litellm.types.utils.Message | None, finish_reason: str | None
+            ) -> litellm.types.utils.Message | None:
+                # Anthropic on Bedrock may signal safety filtering only via the finish
+                # reason. Keep the provider refusal field so downstream refusal handling
+                # runs instead of retrying an indistinguishable empty turn.
+                if (
+                    message is not None
+                    and finish_reason == "content_filter"
+                    and (not message.content and not getattr(message, "tool_calls", None))
+                ):
+                    fields = getattr(message, "provider_specific_fields", None) or {}
+                    if not fields.get("refusal"):
+                        fields["refusal"] = "Response withheld by the provider's content filter."
+                        message.provider_specific_fields = fields
+                return message
 
-            if tracing.include_data():
-                span_generation.span_data.output = (
-                    [message.model_dump()] if message is not None else []
-                )
-            span_generation.span_data.usage = {
-                "requests": usage.requests,
-                "input_tokens": usage.input_tokens,
-                "output_tokens": usage.output_tokens,
-                "total_tokens": usage.total_tokens,
-                "input_tokens_details": usage.input_tokens_details.model_dump(),
-                "output_tokens_details": usage.output_tokens_details.model_dump(),
-            }
-
-            # Surface content-filter refusals explicitly. Some providers (e.g.
-            # Anthropic on Amazon Bedrock) signal a safety block only via
-            # ``finish_reason == "content_filter"`` with an empty message and no
-            # ``refusal`` field. Without this, ``message`` converts to zero
-            # output items and the caller sees an indistinguishable "empty turn",
-            # which drives agent loops into fruitless retries. Synthesize a
-            # refusal so downstream handling (ResponseOutputRefusal) fires.
-            if (
-                message is not None
-                and first_choice is not None
-                and getattr(first_choice, "finish_reason", None) == "content_filter"
-                and not message.content
-                and not getattr(message, "tool_calls", None)
-            ):
-                provider_specific_fields = getattr(message, "provider_specific_fields", None) or {}
-                if not provider_specific_fields.get("refusal"):
-                    provider_specific_fields["refusal"] = (
-                        "Response withheld by the provider's content filter."
-                    )
-                    message.provider_specific_fields = provider_specific_fields
-
-            # Build provider_data for provider specific fields
-            provider_data: dict[str, Any] = {"model": self.model}
-            if message is not None and hasattr(response, "id"):
-                provider_data["response_id"] = response.id
-
-            items = (
-                Converter.message_to_output_items(
-                    LitellmConverter.convert_message_to_openai(message, model=self.model),
-                    provider_data=provider_data,
-                )
-                if message is not None
-                else []
+            # LiteLLM omits logprobs entirely unless requested.
+            choice_logprobs = getattr(first_choice, "logprobs", None)
+            logprobs = (
+                ChatCmplHelpers.convert_logprobs_for_output_text(choice_logprobs.content)
+                if choice_logprobs is not None and getattr(choice_logprobs, "content", None)
+                else None
             )
-
-            # LiteLLM's Choices omits the logprobs attribute entirely when it was not requested,
-            # so access it defensively (mirrors the finish_reason handling above).
-            logprob_models = None
-            choice_logprobs = (
-                getattr(first_choice, "logprobs", None) if first_choice is not None else None
-            )
-            if choice_logprobs is not None and getattr(choice_logprobs, "content", None):
-                logprob_models = ChatCmplHelpers.convert_logprobs_for_output_text(
-                    choice_logprobs.content
-                )
-
-            if logprob_models:
-                self._attach_logprobs_to_output(items, logprob_models)
-
-            return ModelResponse(
-                output=items,
+            return _chat_pipeline.finish_chat_completion(
+                message=message,
+                finish_reason=getattr(first_choice, "finish_reason", None),
+                normalize=lambda message: LitellmConverter.convert_message_to_openai(
+                    message, model=self.model
+                ),
+                apply_terminal=apply_terminal,
                 usage=usage,
-                response_id=None,
+                has_usage=getattr(response, "usage", None) is not None,
+                model=self.model,
+                response_id=getattr(response, "id", None),
+                span=span_generation,
+                tracing=tracing,
+                logprobs=logprobs,
+                attach_logprobs=self._attach_logprobs_to_output,
+                trace_before_terminal=True,
+                warn_missing_usage=not hasattr(response, "usage"),
             )
 
     def _attach_logprobs_to_output(self, output_items: list[Any], logprobs: list[Any]) -> None:
-        from openai.types.responses import ResponseOutputMessage, ResponseOutputText
-
-        for output_item in output_items:
-            if not isinstance(output_item, ResponseOutputMessage):
-                continue
-            for content in output_item.content:
-                if isinstance(content, ResponseOutputText):
-                    content.logprobs = logprobs
-                    return
+        _chat_pipeline.attach_logprobs_to_output(output_items, logprobs)
 
     async def stream_response(
         self,
@@ -449,20 +371,17 @@ class LitellmModel(Model):
                 prompt=prompt,
             )
 
-            final_response: Response | None = None
-            async with _StreamCleanup(stream) as cleanup:
-                async for chunk in ChatCmplStreamHandler.handle_stream(
-                    response, stream, model=self.model
-                ):
-                    if chunk.type == "response.completed":
-                        final_response = chunk.response
-                        cleanup.terminal_event_seen = True
-                        # Populate the span before yielding, because a caller that stops
-                        # consuming at the terminal event closes this generator and never
-                        # resumes it, which would leave the span without usage.
-                        populate_generation_span(span_generation, final_response, tracing)
-
-                    yield chunk
+            async with _contextlib.aclosing(
+                _chat_pipeline.stream_chat_completion(
+                    response,
+                    stream,
+                    model=self.model,
+                    span=span_generation,
+                    tracing=tracing,
+                )
+            ) as events:
+                async for event in events:
+                    yield event
 
     @overload
     async def _fetch_response(
@@ -533,41 +452,29 @@ class LitellmModel(Model):
                 converted_messages
             )
 
-        if system_instructions:
-            converted_messages.insert(
-                0,
-                {
-                    "content": system_instructions,
-                    "role": "system",
-                },
-            )
-        converted_messages = _to_dump_compatible(converted_messages)
+        request = _chat_pipeline.ChatCompletionRequest.prepare(
+            converted_messages,
+            system_instructions,
+            model_settings,
+            tools,
+            handoffs,
+            output_schema,
+            span,
+            tracing,
+        )
 
-        if tracing.include_data():
-            span.span_data.input = converted_messages
-
-        tool_choice = Converter.convert_tool_choice(model_settings.tool_choice)
-        response_format = Converter.convert_response_format(output_schema)
-
-        converted_tools = [Converter.tool_to_openai(tool) for tool in tools] if tools else []
-
-        for handoff in handoffs:
-            converted_tools.append(Converter.convert_handoff_tool(handoff))
-
-        converted_tools = _to_dump_compatible(converted_tools)
-        record_generation_tools(span, tracing, converted_tools)
-        parallel_tool_calls = model_settings.parallel_tool_calls if converted_tools else None
+        parallel_tool_calls = model_settings.parallel_tool_calls if request.tools else None
 
         if _debug.DONT_LOG_MODEL_DATA:
             logger.debug("Calling LLM")
         else:
             messages_json = json.dumps(
-                converted_messages,
+                request.messages,
                 indent=2,
                 ensure_ascii=False,
             )
             tools_json = json.dumps(
-                converted_tools,
+                request.tools,
                 indent=2,
                 ensure_ascii=False,
             )
@@ -578,8 +485,8 @@ class LitellmModel(Model):
                 messages_json,
                 tools_json,
                 stream,
-                tool_choice,
-                response_format,
+                request.tool_choice,
+                request.response_format,
             )
 
         reasoning_effort = self._get_reasoning_effort(model_settings)
@@ -606,7 +513,7 @@ class LitellmModel(Model):
         if model_settings.extra_args:
             extra_kwargs.update(model_settings.extra_args)
 
-        if converted_tools:
+        if request.tools:
             # SDK tools are already converted to ordinary function tools, so LiteLLM's proxy-only
             # MCP discovery would add unsupported server dependencies without handling them.
             extra_kwargs.setdefault("_skip_mcp_handler", True)
@@ -628,15 +535,15 @@ class LitellmModel(Model):
 
         ret = await litellm.acompletion(
             model=self.model,
-            messages=converted_messages,
-            tools=converted_tools or None,
+            messages=request.messages,
+            tools=request.tools or None,
             temperature=model_settings.temperature,
             top_p=model_settings.top_p,
             frequency_penalty=model_settings.frequency_penalty,
             presence_penalty=model_settings.presence_penalty,
             max_tokens=model_settings.max_tokens,
-            tool_choice=self._remove_not_given(tool_choice),
-            response_format=self._remove_not_given(response_format),
+            tool_choice=self._remove_not_given(request.tool_choice),
+            response_format=self._remove_not_given(request.response_format),
             parallel_tool_calls=parallel_tool_calls,
             stream=stream,
             stream_options=stream_options,
@@ -651,19 +558,7 @@ class LitellmModel(Model):
         if isinstance(ret, litellm.types.utils.ModelResponse):
             return ret
 
-        response = Response(
-            id=FAKE_RESPONSES_ID,
-            created_at=time.time(),
-            model=self.model,
-            object="response",
-            output=[],
-            tool_choice=Converter.convert_tool_choice_for_response(tool_choice),
-            top_p=model_settings.top_p,
-            temperature=model_settings.temperature,
-            tools=[],
-            parallel_tool_calls=parallel_tool_calls or False,
-            reasoning=model_settings.reasoning,
-        )
+        response = request.stream_response(self.model, model_settings, parallel_tool_calls)
         return response, ret
 
     def _convert_gemini_extra_content_to_provider_specific_fields(
@@ -734,122 +629,7 @@ class LitellmModel(Model):
         Required for Anthropic and Vertex AI Gemini APIs which require tool calls to immediately
         precede their corresponding tool responses in conversation history.
         """  # noqa: E501
-        if not messages:
-            return messages
-
-        # Collect all tool calls and tool results
-        tool_call_messages = {}  # tool_id -> (index, message)
-        tool_result_messages = {}  # tool_id -> (index, message)
-        other_messages = []  # (index, message) for non-tool messages
-
-        for i, message in enumerate(messages):
-            if not isinstance(message, dict):
-                other_messages.append((i, message))
-                continue
-
-            role = message.get("role")
-
-            if role == "assistant" and message.get("tool_calls"):
-                # Extract tool calls from this assistant message
-                tool_calls = message.get("tool_calls", [])
-                if isinstance(tool_calls, list):
-                    for split_idx, tool_call in enumerate(tool_calls):
-                        if isinstance(tool_call, dict):
-                            tool_id = tool_call.get("id")
-                            if tool_id:
-                                # Create a separate assistant message for each tool call.
-                                # Only the first split keeps the assistant text/thinking
-                                # blocks/reasoning content; the rest carry tool_calls only,
-                                # to avoid duplicating signed thinking blocks (which
-                                # Anthropic rejects) and assistant text in history.
-                                single_tool_msg = cast(dict[str, Any], message.copy())
-                                single_tool_msg["tool_calls"] = [tool_call]
-                                if split_idx > 0:
-                                    for shared_field in (
-                                        "content",
-                                        "thinking_blocks",
-                                        "reasoning_content",
-                                    ):
-                                        single_tool_msg.pop(shared_field, None)
-                                tool_call_messages[tool_id] = (
-                                    i,
-                                    cast(ChatCompletionMessageParam, single_tool_msg),
-                                )
-
-            elif role == "tool":
-                tool_call_id = message.get("tool_call_id")
-                if tool_call_id:
-                    tool_result_messages[tool_call_id] = (i, message)
-                else:
-                    other_messages.append((i, message))
-            else:
-                other_messages.append((i, message))
-
-        # First, identify which tool results will be paired to avoid duplicates
-        paired_tool_result_indices = set()
-        for tool_id in tool_call_messages:
-            if tool_id in tool_result_messages:
-                tool_result_idx, _ = tool_result_messages[tool_id]
-                paired_tool_result_indices.add(tool_result_idx)
-
-        # Create the fixed message sequence
-        fixed_messages: list[ChatCompletionMessageParam] = []
-        used_indices = set()
-
-        # Add messages in their original order, but ensure tool_use → tool_result pairing
-        for i, original_message in enumerate(messages):
-            if i in used_indices:
-                continue
-
-            if not isinstance(original_message, dict):
-                fixed_messages.append(original_message)
-                used_indices.add(i)
-                continue
-
-            role = original_message.get("role")
-
-            if role == "assistant" and original_message.get("tool_calls"):
-                # Process each tool call in this assistant message
-                tool_calls = original_message.get("tool_calls", [])
-                if isinstance(tool_calls, list):
-                    for tool_call in tool_calls:
-                        if isinstance(tool_call, dict):
-                            tool_id = tool_call.get("id")
-                            if (
-                                tool_id
-                                and tool_id in tool_call_messages
-                                and tool_id in tool_result_messages
-                            ):
-                                # Add tool_use → tool_result pair
-                                _, tool_call_msg = tool_call_messages[tool_id]
-                                tool_result_idx, tool_result_msg = tool_result_messages[tool_id]
-
-                                fixed_messages.append(tool_call_msg)
-                                fixed_messages.append(tool_result_msg)
-
-                                # Mark both as used
-                                used_indices.add(tool_call_messages[tool_id][0])
-                                used_indices.add(tool_result_idx)
-                            elif tool_id and tool_id in tool_call_messages:
-                                # Tool call without result - add just the tool call
-                                _, tool_call_msg = tool_call_messages[tool_id]
-                                fixed_messages.append(tool_call_msg)
-                                used_indices.add(tool_call_messages[tool_id][0])
-
-                used_indices.add(i)  # Mark original multi-tool message as used
-
-            elif role == "tool":
-                # Only preserve unmatched tool results to avoid duplicates
-                if i not in paired_tool_result_indices:
-                    fixed_messages.append(original_message)
-                used_indices.add(i)
-
-            else:
-                # Regular message - add it normally
-                fixed_messages.append(original_message)
-                used_indices.add(i)
-
-        return fixed_messages
+        return _chat_pipeline.order_tool_messages(messages)
 
     def _remove_not_given(self, value: Any) -> Any:
         if value is omit or isinstance(value, NotGiven):

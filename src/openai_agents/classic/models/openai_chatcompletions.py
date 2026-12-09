@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import contextlib as _contextlib
 import json
-import time
+import time as time
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -12,8 +13,8 @@ from openai.types.chat.chat_completion import Choice
 from openai.types.responses import (
     Response,
     ResponseOutputItem,
-    ResponseOutputMessage,
-    ResponseOutputText,
+    ResponseOutputMessage as ResponseOutputMessage,
+    ResponseOutputText as ResponseOutputText,
 )
 from openai.types.responses.response_output_text import Logprob
 from openai.types.responses.response_prompt_param import ResponsePromptParam
@@ -30,20 +31,23 @@ from ..tracing import generation_span
 from ..tracing.span_data import GenerationSpanData
 from ..tracing.spans import Span
 from ..usage import (
-    Usage,
+    Usage as Usage,
     _raw_usage_snapshot,
 )
 from ..util._error_tracing import model_span_errors
-from ..util._json import _to_dump_compatible
+from . import _chat_pipeline
 from ._openai_retry import get_openai_retry_advice
 from ._retry_runtime import should_disable_provider_managed_retries
-from ._stream_cleanup import _StreamCleanup
-from ._trace import model_config_for_trace, populate_generation_span, record_generation_tools
+from ._trace import (
+    model_config_for_trace,
+    populate_generation_span as populate_generation_span,
+    record_generation_tools as record_generation_tools,
+)
 from .chatcmpl_converter import Converter
 from .chatcmpl_helpers import HEADERS, HEADERS_OVERRIDE, ChatCmplHelpers
 from .chatcmpl_stream_handler import ChatCmplStreamHandler
 from .default_models import _omit_model_defaults
-from .fake_id import FAKE_RESPONSES_ID
+from .fake_id import FAKE_RESPONSES_ID as FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
 from .reasoning_content_replay import ShouldReplayReasoningContent
 
@@ -258,124 +262,51 @@ class OpenAIChatCompletionsModel(Model):
                 first_choice = response.choices[0]
                 message = first_choice.message
 
-            if _debug.DONT_LOG_MODEL_DATA:
-                logger.debug("Received model response")
-            else:
-                if message is not None:
-                    logger.debug(
-                        "LLM resp:\n%s\n",
-                        json.dumps(message.model_dump(), indent=2, ensure_ascii=False),
+            usage = _chat_pipeline.usage_from_chat_completion(getattr(response, "usage", None))
+
+            def apply_terminal(
+                message: ChatCompletionMessage | None, finish_reason: str | None
+            ) -> ChatCompletionMessage | None:
+                # Some providers signal a filtered completion only through the finish
+                # reason and an empty or missing message. Preserve it as a refusal.
+                refusal = (
+                    ChatCmplHelpers.content_filter_refusal(
+                        finish_reason,
+                        recognize_extended_content_filter=self._recognize_extended_content_filter,
                     )
-                else:
-                    finish_reason = first_choice.finish_reason if first_choice is not None else "-"
-                    logger.debug("LLM resp had no message. finish_reason: %s", finish_reason)
-
-            usage = (
-                Usage(
-                    requests=1,
-                    input_tokens=response.usage.prompt_tokens or 0,
-                    output_tokens=response.usage.completion_tokens or 0,
-                    total_tokens=response.usage.total_tokens or 0,
-                    # BeforeValidator in Usage normalizes these from Chat Completions types
-                    input_tokens_details=response.usage.prompt_tokens_details,  # type: ignore[arg-type]
-                    output_tokens_details=response.usage.completion_tokens_details,  # type: ignore[arg-type]
+                    if message is not None or self._recognize_extended_content_filter
+                    else None
                 )
-                if response.usage is not None
-                # The request completed, so it counts even when the provider omits usage.
-                else Usage(requests=1)
-            )
+                if refusal is not None:
+                    if message is None:
+                        message = ChatCompletionMessage(role="assistant", refusal=refusal)
+                    elif not message.content and not message.refusal and not message.tool_calls:
+                        message.refusal = refusal
+                return message
 
-            # Record the request and token usage on the span before the terminal
-            # branches below, so a ModelBehaviorError raised for a truncated empty
-            # completion still leaves the request and usage accounted for.
-            span_generation.span_data.usage = {
-                "requests": usage.requests,
-                "input_tokens": usage.input_tokens,
-                "output_tokens": usage.output_tokens,
-                "total_tokens": usage.total_tokens,
-                "input_tokens_details": usage.input_tokens_details.model_dump(),
-                "output_tokens_details": usage.output_tokens_details.model_dump(),
-            }
-
-            # Some providers signal a filtered non-streaming completion only through a
-            # content-filter finish_reason and an empty or missing message. Preserve
-            # that terminal signal as a refusal instead of returning an empty output.
-            content_filter_refusal = (
-                ChatCmplHelpers.content_filter_refusal(
-                    first_choice.finish_reason,
-                    recognize_extended_content_filter=self._recognize_extended_content_filter,
-                )
+            logprobs = (
+                ChatCmplHelpers.convert_logprobs_for_output_text(first_choice.logprobs.content)
                 if first_choice is not None
-                and (message is not None or self._recognize_extended_content_filter)
-                else None
-            )
-            if content_filter_refusal is not None:
-                if message is None:
-                    message = ChatCompletionMessage(
-                        role="assistant", refusal=content_filter_refusal
-                    )
-                elif not message.content and not message.refusal and not message.tool_calls:
-                    message.refusal = content_filter_refusal
-
-            # A completion truncated before any visible token (finish_reason="length")
-            # is a token- or reasoning-budget exhaustion, not a policy refusal.
-            # Surface it as a model behavior error rather than manufacturing a
-            # refusal that would route through model_refusal handlers.
-            if (
-                message is not None
-                and first_choice is not None
-                and first_choice.finish_reason == "length"
-                and not message.content
-                and not message.refusal
-                and not message.tool_calls
-            ):
-                error = ModelBehaviorError(
-                    "Chat Completions response terminated with finish_reason='length' "
-                    "but produced no assistant text, tool call, or refusal."
-                )
-                if response.usage is not None:
-                    error._terminal_usage = usage
-                raise error
-
-            if tracing.include_data():
-                span_generation.span_data.output = (
-                    [message.model_dump()] if message is not None else []
-                )
-
-            # Build provider_data for provider_specific_fields
-            provider_data = {"model": self.model}
-            if message is not None and hasattr(response, "id"):
-                provider_data["response_id"] = response.id
-
-            items = (
-                Converter.message_to_output_items(
-                    message,
-                    provider_data=provider_data,
-                    strict_feature_validation=self._strict_feature_validation,
-                )
-                if message is not None
-                else []
-            )
-
-            logprob_models = None
-            if (
-                first_choice is not None
                 and first_choice.logprobs is not None
                 and first_choice.logprobs.content
-            ):
-                logprob_models = ChatCmplHelpers.convert_logprobs_for_output_text(
-                    first_choice.logprobs.content
-                )
-
-            if logprob_models:
-                self._attach_logprobs_to_output(items, logprob_models)
-
-            return ModelResponse(
-                output=items,
+                else None
+            )
+            return _chat_pipeline.finish_chat_completion(
+                message=message,
+                finish_reason=first_choice.finish_reason if first_choice is not None else None,
+                normalize=lambda message: message,
+                apply_terminal=apply_terminal,
                 usage=usage,
-                response_id=None,
-                # The OpenAI SDK records the `x-request-id` header on every parsed response,
-                # so callers can inspect the same debugging handle as on the Responses path.
+                has_usage=response.usage is not None,
+                model=self.model,
+                response_id=getattr(response, "id", None),
+                span=span_generation,
+                tracing=tracing,
+                logprobs=logprobs,
+                attach_logprobs=self._attach_logprobs_to_output,
+                strict_feature_validation=self._strict_feature_validation,
+                raise_on_length_truncation=True,
+                # Parsed OpenAI responses expose the same debugging handle as Responses.
                 request_id=getattr(response, "_request_id", None),
                 raw_usage=(
                     _raw_usage_snapshot(response.usage)
@@ -410,14 +341,7 @@ class OpenAIChatCompletionsModel(Model):
     def _attach_logprobs_to_output(
         self, output_items: list[ResponseOutputItem], logprobs: list[Logprob]
     ) -> None:
-        for output_item in output_items:
-            if not isinstance(output_item, ResponseOutputMessage):
-                continue
-
-            for content in output_item.content:
-                if isinstance(content, ResponseOutputText):
-                    content.logprobs = logprobs
-                    return
+        _chat_pipeline.attach_logprobs_to_output(output_items, logprobs)
 
     async def stream_response(
         self,
@@ -470,43 +394,28 @@ class OpenAIChatCompletionsModel(Model):
 
             self._attach_stream_request_id(response, stream)
 
-            final_response: Response | None = None
-            stream_for_handler: AsyncIterator[ChatCompletionChunk]
-            if self._buffer_streamed_tool_calls:
-                stream_for_handler = ChatCmplStreamHandler.buffer_tool_call_stream(stream)
-            else:
-                stream_for_handler = stream
-
-            raw_usage_options: dict[str, Any] = (
-                {"preserve_raw_usage": True} if model_settings.preserve_raw_usage is True else {}
+            stream_for_handler = (
+                ChatCmplStreamHandler.buffer_tool_call_stream(stream)
+                if self._buffer_streamed_tool_calls
+                else stream
             )
-            async with _StreamCleanup(stream) as cleanup:
-                try:
-                    async for chunk in ChatCmplStreamHandler.handle_stream(
-                        response,
-                        cast(AsyncStream[ChatCompletionChunk], stream_for_handler),
-                        model=self.model,
-                        strict_feature_validation=self._strict_feature_validation,
-                        raise_on_length_truncation=True,
-                        recognize_extended_content_filter=self._recognize_extended_content_filter,
-                        require_finish_reason=ChatCmplHelpers.is_openai(self._client),
-                        **raw_usage_options,
-                    ):
-                        if chunk.type == "response.completed":
-                            final_response = chunk.response
-                            cleanup.terminal_event_seen = True
-                            # Populate the span before yielding, because a caller that stops
-                            # consuming at the terminal event closes this generator and never
-                            # resumes it, which would leave the span without usage.
-                            populate_generation_span(span_generation, final_response, tracing)
-
-                        yield chunk
-                except ModelBehaviorError:
-                    # The handler preserves the request and any reported token usage on the
-                    # base response before raising (e.g. a token-budget-exhausted empty
-                    # completion). Attach it to the span before the error surfaces.
-                    populate_generation_span(span_generation, response, tracing)
-                    raise
+            async with _contextlib.aclosing(
+                _chat_pipeline.stream_chat_completion(
+                    response,
+                    stream_for_handler,
+                    source=stream,
+                    model=self.model,
+                    span=span_generation,
+                    tracing=tracing,
+                    strict_feature_validation=self._strict_feature_validation,
+                    preserve_raw_usage=model_settings.preserve_raw_usage is True,
+                    raise_on_length_truncation=True,
+                    recognize_extended_content_filter=self._recognize_extended_content_filter,
+                    require_finish_reason=ChatCmplHelpers.is_openai(self._client),
+                )
+            ) as events:
+                async for event in events:
+                    yield event
 
     def _handle_unsupported_server_managed_conversation_state(
         self,
@@ -594,46 +503,34 @@ class OpenAIChatCompletionsModel(Model):
             strict_feature_validation=self._strict_feature_validation,
         )
 
-        if system_instructions:
-            converted_messages.insert(
-                0,
-                {
-                    "content": system_instructions,
-                    "role": "system",
-                },
-            )
-        converted_messages = _to_dump_compatible(converted_messages)
+        request = _chat_pipeline.ChatCompletionRequest.prepare(
+            converted_messages,
+            system_instructions,
+            model_settings,
+            tools,
+            handoffs,
+            output_schema,
+            span,
+            tracing,
+        )
 
-        if tracing.include_data():
-            span.span_data.input = converted_messages
-
-        tool_choice = Converter.convert_tool_choice(model_settings.tool_choice)
-        response_format = Converter.convert_response_format(output_schema)
-
-        converted_tools = [Converter.tool_to_openai(tool) for tool in tools] if tools else []
-
-        for handoff in handoffs:
-            converted_tools.append(Converter.convert_handoff_tool(handoff))
-
-        converted_tools = _to_dump_compatible(converted_tools)
-        record_generation_tools(span, tracing, converted_tools)
-        tools_param = converted_tools if converted_tools else omit
+        tools_param = request.tools if request.tools else omit
         # Chat Completions rejects parallel_tool_calls unless tools are present, so derive it
         # from the converted list, which also covers handoff-only turns.
         parallel_tool_calls: bool | Omit = (
-            self._non_null_or_omit(model_settings.parallel_tool_calls) if converted_tools else omit
+            self._non_null_or_omit(model_settings.parallel_tool_calls) if request.tools else omit
         )
 
         if _debug.DONT_LOG_MODEL_DATA:
             logger.debug("Calling LLM")
         else:
             messages_json = json.dumps(
-                converted_messages,
+                request.messages,
                 indent=2,
                 ensure_ascii=False,
             )
             tools_json = json.dumps(
-                converted_tools,
+                request.tools,
                 indent=2,
                 ensure_ascii=False,
             )
@@ -642,8 +539,8 @@ class OpenAIChatCompletionsModel(Model):
                 messages_json,
                 tools_json,
                 stream,
-                tool_choice,
-                response_format,
+                request.tool_choice,
+                request.response_format,
             )
 
         reasoning_effort = (
@@ -653,7 +550,7 @@ class OpenAIChatCompletionsModel(Model):
         # Keep Responses defaults and caller-provided effort overrides unchanged.
         if (
             reasoning_effort is None
-            and self._tools_require_non_reasoning_mode(bool(converted_tools))
+            and self._tools_require_non_reasoning_mode(bool(request.tools))
             and "reasoning_effort" not in (model_settings.extra_args or {})
         ):
             reasoning_effort = "none"
@@ -667,15 +564,15 @@ class OpenAIChatCompletionsModel(Model):
 
         create_kwargs: dict[str, Any] = {
             "model": self.model,
-            "messages": converted_messages,
+            "messages": request.messages,
             "tools": tools_param,
             "temperature": self._non_null_or_omit(model_settings.temperature),
             "top_p": self._non_null_or_omit(model_settings.top_p),
             "frequency_penalty": self._non_null_or_omit(model_settings.frequency_penalty),
             "presence_penalty": self._non_null_or_omit(model_settings.presence_penalty),
             "max_tokens": self._non_null_or_omit(model_settings.max_tokens),
-            "tool_choice": tool_choice,
-            "response_format": response_format,
+            "tool_choice": request.tool_choice,
+            "response_format": request.response_format,
             "parallel_tool_calls": parallel_tool_calls,
             "stream": cast(Any, stream_param),
             "stream_options": self._non_null_or_omit(stream_options),
@@ -732,19 +629,7 @@ class OpenAIChatCompletionsModel(Model):
         if isinstance(ret, ChatCompletion):
             return ret
 
-        response = Response(
-            id=FAKE_RESPONSES_ID,
-            created_at=time.time(),
-            model=self.model,
-            object="response",
-            output=[],
-            tool_choice=Converter.convert_tool_choice_for_response(tool_choice),
-            top_p=model_settings.top_p,
-            temperature=model_settings.temperature,
-            tools=[],
-            parallel_tool_calls=parallel_tool_calls or False,
-            reasoning=model_settings.reasoning,
-        )
+        response = request.stream_response(self.model, model_settings, parallel_tool_calls)
         return response, ret
 
     def _get_client(self) -> AsyncOpenAI:
