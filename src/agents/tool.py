@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import copy
 import functools
 import inspect
@@ -1964,17 +1965,20 @@ def _build_handled_function_tool_error_handler(
             )
         )
 
-        log_prefix = (
-            f"{log_label} {function_tool.name}" if include_tool_name_in_log_messages else log_label
-        )
-        if _debug.DONT_LOG_TOOL_DATA:
-            logger.debug("%s failed", log_prefix)
-            return
+        with contextlib.suppress(Exception):
+            if _debug.DONT_LOG_TOOL_DATA:
+                logger.debug("%s failed", log_label)
+                return
 
-        if include_input_json_in_logs:
-            logger.error("%s failed: %s %s", log_prefix, input_json, error, exc_info=error)
-        else:
-            logger.error("%s failed: %s", log_prefix, error, exc_info=error)
+            log_prefix = (
+                f"{log_label} {function_tool.name}"
+                if include_tool_name_in_log_messages
+                else log_label
+            )
+            if include_input_json_in_logs:
+                logger.error("%s failed: %s %s", log_prefix, input_json, error, exc_info=error)
+            else:
+                logger.error("%s failed: %s", log_prefix, error, exc_info=error)
 
     return _on_handled_error
 

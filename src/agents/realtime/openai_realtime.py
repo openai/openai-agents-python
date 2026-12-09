@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import inspect
 import json
 import math
@@ -100,7 +101,7 @@ from agents.util._types import MaybeAwaitable
 
 from .. import _debug
 from ..exceptions import UserError
-from ..logger import logger
+from ..logger import log_model_and_tool_action_warning, logger
 from ..run_context import RunContextWrapper, TContext
 from ..tracing import get_trace_provider
 from ..usage import Usage
@@ -208,10 +209,11 @@ def _server_event_type(event: Any) -> Any:
 
 
 def _log_server_event_validation_failure(event: Any) -> None:
-    if _debug.DONT_LOG_MODEL_DATA:
-        logger.error("Failed to validate server event")
-    else:
-        logger.error("Failed to validate server event: %s", event, exc_info=True)
+    with contextlib.suppress(Exception):
+        if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
+            logger.error("Failed to validate server event")
+        else:
+            logger.error("Failed to validate server event: %s", event, exc_info=True)
 
 
 @dataclass(frozen=True)
@@ -656,11 +658,13 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             except BaseException:
                 try:
                     await self.close()
-                except BaseException:
-                    logger.warning(
-                        "Failed to clean up after Realtime connection setup failure",
-                        exc_info=True,
-                    )
+                except BaseException as cleanup_error:
+                    with contextlib.suppress(Exception):
+                        log_model_and_tool_action_warning(
+                            logger,
+                            "Failed to clean up after Realtime connection setup failure",
+                            cleanup_error,
+                        )
                 raise
         except BaseException:
             self.model = previous_model
@@ -797,10 +801,12 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                     )
                 else:
                     await self._send_raw_message(converted)
-            elif _debug.DONT_LOG_MODEL_DATA:
-                logger.error("Failed to convert raw message")
             else:
-                logger.error("Failed to convert raw message: %s", event)
+                with contextlib.suppress(Exception):
+                    if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
+                        logger.error("Failed to convert raw message")
+                    else:
+                        logger.error("Failed to convert raw message: %s", event)
         elif isinstance(event, RealtimeModelSendUserInput):
             await self._send_user_input(event)
         elif isinstance(event, RealtimeModelSendAudio):

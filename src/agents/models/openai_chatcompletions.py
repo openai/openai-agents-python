@@ -311,7 +311,7 @@ class OpenAIChatCompletionsModel(Model):
                 first_choice = response.choices[0]
                 message = first_choice.message
 
-            if _debug.DONT_LOG_MODEL_DATA:
+            if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                 logger.debug("Received model response")
             else:
                 if message is not None:
@@ -705,7 +705,7 @@ class OpenAIChatCompletionsModel(Model):
             self._non_null_or_omit(model_settings.parallel_tool_calls) if converted_tools else omit
         )
 
-        if _debug.DONT_LOG_MODEL_DATA:
+        if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
             logger.debug("Calling LLM")
         else:
             messages_json = json.dumps(
