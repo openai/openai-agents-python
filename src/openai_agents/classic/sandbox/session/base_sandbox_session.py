@@ -1079,20 +1079,9 @@ class BaseSandboxSession(abc.ABC):
     async def _check_write_with_exec(
         self, path: Path | str, *, user: str | User | None = None
     ) -> Path:
-        workspace_path = await self._validate_path_access(path, for_write=True)
-        path_arg = sandbox_path_str(workspace_path)
-        cmd = ("sh", "-c", _WRITE_ACCESS_CHECK_SCRIPT, "sh", path_arg)
-        result = await self.exec(*cmd, shell=False, user=user)
-        if not result.ok():
-            raise WorkspaceArchiveWriteError(
-                path=workspace_path,
-                context={
-                    "command": ["sh", "-c", "<write_access_check>", path_arg],
-                    "stdout": result.stdout.decode("utf-8", errors="replace"),
-                    "stderr": result.stderr.decode("utf-8", errors="replace"),
-                },
-            )
-        return workspace_path
+        return await self._check_workspace_mutation_with_exec(
+            path, _WRITE_ACCESS_CHECK_SCRIPT, "write", user=user
+        )
 
     async def _check_mkdir_with_exec(
         self,
@@ -1101,27 +1090,9 @@ class BaseSandboxSession(abc.ABC):
         parents: bool = False,
         user: str | User | None = None,
     ) -> Path:
-        workspace_path = await self._validate_path_access(path, for_write=True)
-        parents_flag = "1" if parents else "0"
-        path_arg = sandbox_path_str(workspace_path)
-        cmd = ("sh", "-c", _MKDIR_ACCESS_CHECK_SCRIPT, "sh", path_arg, parents_flag)
-        result = await self.exec(*cmd, shell=False, user=user)
-        if not result.ok():
-            raise WorkspaceArchiveWriteError(
-                path=workspace_path,
-                context={
-                    "command": [
-                        "sh",
-                        "-c",
-                        "<mkdir_access_check>",
-                        path_arg,
-                        parents_flag,
-                    ],
-                    "stdout": result.stdout.decode("utf-8", errors="replace"),
-                    "stderr": result.stderr.decode("utf-8", errors="replace"),
-                },
-            )
-        return workspace_path
+        return await self._check_workspace_mutation_with_exec(
+            path, _MKDIR_ACCESS_CHECK_SCRIPT, "mkdir", "1" if parents else "0", user=user
+        )
 
     async def _check_rm_with_exec(
         self,
@@ -1130,22 +1101,26 @@ class BaseSandboxSession(abc.ABC):
         recursive: bool = False,
         user: str | User | None = None,
     ) -> Path:
+        return await self._check_workspace_mutation_with_exec(
+            path, _RM_ACCESS_CHECK_SCRIPT, "rm", "1" if recursive else "0", user=user
+        )
+
+    async def _check_workspace_mutation_with_exec(
+        self,
+        path: Path | str,
+        script: str,
+        operation: Literal["write", "mkdir", "rm"],
+        *flags: str,
+        user: str | User | None = None,
+    ) -> Path:
         workspace_path = await self._validate_path_access(path, for_write=True)
-        recursive_flag = "1" if recursive else "0"
         path_arg = sandbox_path_str(workspace_path)
-        cmd = ("sh", "-c", _RM_ACCESS_CHECK_SCRIPT, "sh", path_arg, recursive_flag)
-        result = await self.exec(*cmd, shell=False, user=user)
+        result = await self.exec("sh", "-c", script, "sh", path_arg, *flags, shell=False, user=user)
         if not result.ok():
             raise WorkspaceArchiveWriteError(
                 path=workspace_path,
                 context={
-                    "command": [
-                        "sh",
-                        "-c",
-                        "<rm_access_check>",
-                        path_arg,
-                        recursive_flag,
-                    ],
+                    "command": ["sh", "-c", f"<{operation}_access_check>", path_arg, *flags],
                     "stdout": result.stdout.decode("utf-8", errors="replace"),
                     "stderr": result.stderr.decode("utf-8", errors="replace"),
                 },

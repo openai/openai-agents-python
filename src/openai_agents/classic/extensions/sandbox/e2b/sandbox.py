@@ -23,6 +23,7 @@ import json
 import logging
 import shlex
 import time
+import typing as _typing
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -46,10 +47,10 @@ from ....sandbox.errors import (
     WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
     WorkspaceStartError,
-    WorkspaceWriteTypeError,
+    WorkspaceWriteTypeError as WorkspaceWriteTypeError,
 )
 from ....sandbox.manifest import Manifest
-from ....sandbox.session import SandboxSession, SandboxSessionState
+from ....sandbox.session import SandboxSession, SandboxSessionState, _remote_operations
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
 from ....sandbox.session.bounded_read import collect_bounded
 from ....sandbox.session.dependencies import Dependencies
@@ -76,9 +77,15 @@ from ....sandbox.util.retry import (
     iter_exception_chain,
     retry_async,
 )
-from ....sandbox.util.tar_utils import UnsafeTarMemberError, validate_tar_bytes
+from ....sandbox.util.tar_utils import (
+    UnsafeTarMemberError as UnsafeTarMemberError,
+    validate_tar_bytes as validate_tar_bytes,
+)
 from ....sandbox.workspace_paths import posix_path_for_error, sandbox_path_str
 from .._checkpoint import with_checkpoint_mounts_removed as _with_checkpoint_mounts_removed
+
+if _typing.TYPE_CHECKING:
+    from e2b import AsyncSandbox as _E2BSandboxAPI, PtySize as _PtySize
 
 WorkspacePersistenceMode = Literal["tar", "snapshot"]
 E2BTimeoutAction = Literal["kill", "pause"]
@@ -191,86 +198,6 @@ def _decode_e2b_snapshot_ref(raw: bytes) -> str | None:
     return snapshot_id if isinstance(snapshot_id, str) and snapshot_id else None
 
 
-class _E2BFilesAPI:
-    async def write(
-        self,
-        path: str,
-        data: bytes,
-        request_timeout: float | None = None,
-    ) -> object:
-        raise NotImplementedError
-
-    async def remove(self, path: str, request_timeout: float | None = None) -> object:
-        raise NotImplementedError
-
-    async def make_dir(self, path: str, request_timeout: float | None = None) -> object:
-        raise NotImplementedError
-
-    async def read(self, path: str, format: str = "bytes") -> object:
-        raise NotImplementedError
-
-
-class _E2BCommandsAPI:
-    async def run(
-        self,
-        command: str,
-        background: bool | None = None,
-        envs: dict[str, str] | None = None,
-        user: str | User | None = None,
-        cwd: str | None = None,
-        on_stdout: object | None = None,
-        on_stderr: object | None = None,
-        stdin: bool | None = None,
-        timeout: float | None = None,
-        request_timeout: float | None = None,
-    ) -> object:
-        raise NotImplementedError
-
-
-class _E2BPtyAPI:
-    async def create(
-        self,
-        *,
-        size: object,
-        cwd: str | None = None,
-        envs: dict[str, str] | None = None,
-        timeout: float | None = None,
-        on_data: object | None = None,
-    ) -> object:
-        raise NotImplementedError
-
-    async def send_stdin(
-        self,
-        pid: object,
-        data: bytes,
-        request_timeout: float | None = None,
-    ) -> object:
-        raise NotImplementedError
-
-
-class _E2BSandboxAPI:
-    sandbox_id: object
-    files: _E2BFilesAPI
-    commands: _E2BCommandsAPI
-    pty: _E2BPtyAPI
-    connection_config: object
-
-    async def pause(self) -> object:
-        raise NotImplementedError
-
-    async def kill(self) -> object:
-        raise NotImplementedError
-
-    async def is_running(self, request_timeout: float | None = None) -> object:
-        raise NotImplementedError
-
-    def get_host(self, port: int) -> str:
-        raise NotImplementedError
-
-    async def create_snapshot(self, **opts: object) -> object:
-        raise NotImplementedError
-
-
 class _E2BSandboxFactoryAPI:
     async def create(
         self,
@@ -359,89 +286,11 @@ def _import_sandbox_class(sandbox_type: E2BSandboxType) -> _E2BSandboxFactoryAPI
         else:
             raise ImportError(missing_msg) from e
 
-    return cast(_E2BSandboxFactoryAPI, Sandbox)
+    return cast("_E2BSandboxFactoryAPI", Sandbox)
 
 
 def _as_sandbox_api(sandbox: object) -> _E2BSandboxAPI:
-    return cast(_E2BSandboxAPI, sandbox)
-
-
-def _sandbox_id(sandbox: object) -> object:
-    return _as_sandbox_api(sandbox).sandbox_id
-
-
-async def _sandbox_write_file(
-    sandbox: object,
-    path: str,
-    data: bytes,
-    *,
-    request_timeout: float | None = None,
-) -> object:
-    return await _as_sandbox_api(sandbox).files.write(
-        path,
-        data,
-        request_timeout=request_timeout,
-    )
-
-
-async def _sandbox_remove_file(
-    sandbox: object,
-    path: str,
-    *,
-    request_timeout: float | None = None,
-) -> object:
-    return await _as_sandbox_api(sandbox).files.remove(path, request_timeout=request_timeout)
-
-
-async def _sandbox_make_dir(
-    sandbox: object,
-    path: str,
-    *,
-    request_timeout: float | None = None,
-) -> object:
-    return await _as_sandbox_api(sandbox).files.make_dir(path, request_timeout=request_timeout)
-
-
-async def _sandbox_read_file(sandbox: object, path: str, *, format: str = "bytes") -> object:
-    return await _as_sandbox_api(sandbox).files.read(path, format=format)
-
-
-async def _sandbox_run_command(
-    sandbox: object,
-    command: str,
-    *,
-    timeout: float | None = None,
-    cwd: str | None = None,
-    envs: dict[str, str] | None = None,
-    user: str | None = None,
-) -> object:
-    return await _as_sandbox_api(sandbox).commands.run(
-        command,
-        timeout=timeout,
-        cwd=cwd,
-        envs=envs,
-        user=user,
-    )
-
-
-async def _sandbox_pause(sandbox: object) -> object:
-    return await _as_sandbox_api(sandbox).pause()
-
-
-async def _sandbox_kill(sandbox: object) -> object:
-    return await _as_sandbox_api(sandbox).kill()
-
-
-async def _sandbox_is_running(sandbox: object, *, request_timeout: float | None = None) -> object:
-    return await _as_sandbox_api(sandbox).is_running(request_timeout=request_timeout)
-
-
-def _sandbox_get_host(sandbox: object, port: int) -> str:
-    return _as_sandbox_api(sandbox).get_host(port)
-
-
-async def _sandbox_create_snapshot(sandbox: object) -> object:
-    return await _as_sandbox_api(sandbox).create_snapshot()
+    return cast("_E2BSandboxAPI", sandbox)
 
 
 async def _sandbox_create(
@@ -741,7 +590,7 @@ class E2BSandboxSession(BaseSandboxSession):
 
     async def _resolve_exposed_port(self, port: int) -> ExposedPortEndpoint:
         try:
-            host = _sandbox_get_host(self._sandbox, port)
+            host = self._sandbox.get_host(port)
         except Exception as e:
             raise ExposedPortUnavailableError(
                 port=port,
@@ -788,8 +637,7 @@ class E2BSandboxSession(BaseSandboxSession):
         if path.as_posix() == "/":
             return
         try:
-            await _sandbox_make_dir(
-                self._sandbox,
+            await self._sandbox.files.make_dir(
                 sandbox_path_str(path),
                 request_timeout=self.state.timeouts.fast_op_s,
             )
@@ -804,8 +652,7 @@ class E2BSandboxSession(BaseSandboxSession):
         """Create the workspace root through the command API before using it as `cwd`."""
         root = self._workspace_root_path().as_posix()
         envs = await self._resolved_envs()
-        result = await _sandbox_run_command(
-            self._sandbox,
+        result = await self._sandbox.commands.run(
             f"mkdir -p -- {shlex.quote(root)}",
             timeout=self.state.timeouts.fast_op_s,
             cwd="/",
@@ -871,9 +718,9 @@ class E2BSandboxSession(BaseSandboxSession):
 
         try:
             if self.state.pause_on_exit:
-                await _sandbox_pause(self._sandbox)
+                await self._sandbox.pause()
             else:
-                await _sandbox_kill(self._sandbox)
+                await self._sandbox.kill()
         except Exception as e:
             if self.state.pause_on_exit:
                 log_tool_action_warning(
@@ -883,7 +730,7 @@ class E2BSandboxSession(BaseSandboxSession):
                     diagnostic_extra=diagnostic_extra,
                 )
                 try:
-                    await _sandbox_kill(self._sandbox)
+                    await self._sandbox.kill()
                 except Exception as kill_exc:
                     log_tool_action_warning(
                         logger,
@@ -921,8 +768,7 @@ class E2BSandboxSession(BaseSandboxSession):
         command_exit_exc = _import_command_exit_exception()
 
         try:
-            result = await _sandbox_run_command(
-                self._sandbox,
+            result = await self._sandbox.commands.run(
                 cmd_str,
                 timeout=exec_timeout,
                 cwd=cwd,
@@ -995,7 +841,8 @@ class E2BSandboxSession(BaseSandboxSession):
         try:
             if tty:
                 handle = await self._sandbox.pty.create(
-                    size=_E2BPtySize(rows=24, cols=80),
+                    # E2B only reads rows and cols. Keep the SDK optional for injected clients.
+                    size=cast("_PtySize", _E2BPtySize(rows=24, cols=80)),
                     cwd=cwd,
                     envs=envs,
                     timeout=exec_timeout,
@@ -1119,8 +966,8 @@ class E2BSandboxSession(BaseSandboxSession):
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         workspace_path = await self._validate_path_access(path)
         try:
-            stream = await _sandbox_read_file(
-                self._sandbox, sandbox_path_str(workspace_path), format="stream"
+            stream = await self._sandbox.files.read(
+                sandbox_path_str(workspace_path), format="stream"
             )
             async with cast(Any, stream) as chunks:
                 return await collect_bounded(chunks, max_bytes)
@@ -1139,8 +986,8 @@ class E2BSandboxSession(BaseSandboxSession):
         not_found_error_types = _e2b_not_found_error_types()
 
         try:
-            content = await _sandbox_read_file(
-                self._sandbox, sandbox_path_str(workspace_path), format="bytes"
+            content = await self._sandbox.files.read(
+                sandbox_path_str(workspace_path), format="bytes"
             )
             if isinstance(content, bytes | bytearray):
                 data = bytes(content)
@@ -1164,17 +1011,12 @@ class E2BSandboxSession(BaseSandboxSession):
         if user is not None:
             await self._check_write_with_exec(path, user=user)
 
-        payload = data.read()
-        if isinstance(payload, str):
-            payload = payload.encode("utf-8")
-        if not isinstance(payload, bytes | bytearray):
-            raise WorkspaceWriteTypeError(path=path, actual_type=type(payload).__name__)
+        payload = _remote_operations.workspace_payload(data, path=path)
 
         workspace_path = await self._validate_path_access(path, for_write=True)
 
         try:
-            await _sandbox_write_file(
-                self._sandbox,
+            await self._sandbox.files.write(
                 sandbox_path_str(workspace_path),
                 bytes(payload),
                 request_timeout=self.state.timeouts.file_upload_s,
@@ -1187,8 +1029,7 @@ class E2BSandboxSession(BaseSandboxSession):
             return False
         try:
             return bool(
-                await _sandbox_is_running(
-                    self._sandbox,
+                await self._sandbox.is_running(
                     request_timeout=self.state.timeouts.keepalive_s,
                 )
             )
@@ -1348,8 +1189,7 @@ class E2BSandboxSession(BaseSandboxSession):
         error_root = posix_path_for_error(self._workspace_root_path())
         try:
             envs = await self._resolved_envs()
-            result = await _sandbox_run_command(
-                self._sandbox,
+            result = await self._sandbox.commands.run(
                 tar_cmd,
                 timeout=self.state.timeouts.snapshot_tar_s,
                 cwd="/",
@@ -1417,7 +1257,7 @@ class E2BSandboxSession(BaseSandboxSession):
             snapshot_id: str | None = None
             try:
                 snap = await asyncio.wait_for(
-                    _sandbox_create_snapshot(self._sandbox),
+                    self._sandbox.create_snapshot(),
                     timeout=self.state.timeouts.snapshot_tar_s,
                 )
                 snapshot_id = getattr(snap, "snapshot_id", None)
@@ -1480,17 +1320,13 @@ class E2BSandboxSession(BaseSandboxSession):
         error_root = posix_path_for_error(root)
         tar_path = f"/tmp/sandbox-hydrate-{self.state.session_id.hex}.tar"
 
-        raw = data.read()
-        if isinstance(raw, str):
-            raw = raw.encode("utf-8")
-        if not isinstance(raw, bytes | bytearray):
-            raise WorkspaceWriteTypeError(path=Path(tar_path), actual_type=type(raw).__name__)
+        raw = _remote_operations.workspace_payload(data, path=Path(tar_path))
 
         snapshot_id = _decode_e2b_snapshot_ref(bytes(raw))
         if snapshot_id is not None:
             try:
                 try:
-                    await _sandbox_kill(self._sandbox)
+                    await self._sandbox.kill()
                 except Exception:
                     pass
 
@@ -1516,7 +1352,7 @@ class E2BSandboxSession(BaseSandboxSession):
                     mcp=self.state.mcp,
                 )
                 self._sandbox = _as_sandbox_api(sandbox)
-                self.state.sandbox_id = str(_sandbox_id(sandbox))
+                self.state.sandbox_id = str(_as_sandbox_api(sandbox).sandbox_id)
                 self._workspace_root_ready = True
                 return
             except Exception as e:
@@ -1529,33 +1365,17 @@ class E2BSandboxSession(BaseSandboxSession):
                     cause=e,
                 ) from e
 
-        try:
-            validate_tar_bytes(
-                bytes(raw),
-                allow_external_symlink_targets=False,
-            )
-        except UnsafeTarMemberError as e:
-            raise WorkspaceArchiveWriteError(
-                path=error_root,
-                context={
-                    "reason": "unsafe_or_invalid_tar",
-                    "member": e.member,
-                    "detail": str(e),
-                },
-                cause=e,
-            ) from e
+        _remote_operations.validate_workspace_tar(bytes(raw), path=error_root)
 
         try:
             await self._ensure_workspace_root()
             envs = await self._resolved_envs()
-            await _sandbox_write_file(
-                self._sandbox,
+            await self._sandbox.files.write(
                 tar_path,
                 bytes(raw),
                 request_timeout=self.state.timeouts.file_upload_s,
             )
-            result = await _sandbox_run_command(
-                self._sandbox,
+            result = await self._sandbox.commands.run(
                 f"tar -C {shlex.quote(root.as_posix())} -xf {shlex.quote(tar_path)}",
                 timeout=self.state.timeouts.snapshot_tar_s,
                 cwd="/",
@@ -1579,8 +1399,7 @@ class E2BSandboxSession(BaseSandboxSession):
         finally:
             try:
                 envs = await self._resolved_envs()
-                await _sandbox_run_command(
-                    self._sandbox,
+                await self._sandbox.commands.run(
                     f"rm -f -- {shlex.quote(tar_path)}",
                     timeout=self.state.timeouts.cleanup_s,
                     cwd="/",
@@ -1663,7 +1482,7 @@ class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
             session_id=session_id,
             manifest=manifest,
             snapshot=snapshot_instance,
-            sandbox_id=str(_sandbox_id(sandbox)),
+            sandbox_id=str(_as_sandbox_api(sandbox).sandbox_id),
             sandbox_type=sandbox_type,
             template=options.template,
             sandbox_timeout=options.timeout,
@@ -1716,8 +1535,8 @@ class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
                 timeout=state.sandbox_timeout,
             )
             if not state.pause_on_exit and not preserves_timeout_paused_state:
-                is_running = await _sandbox_is_running(
-                    sandbox, request_timeout=state.timeouts.keepalive_s
+                is_running = await _as_sandbox_api(sandbox).is_running(
+                    request_timeout=state.timeouts.keepalive_s
                 )
                 if not is_running:
                     raise RuntimeError("sandbox_not_running")
@@ -1736,7 +1555,7 @@ class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
                 mcp=state.mcp,
             )
         if not reconnected:
-            state.sandbox_id = str(_sandbox_id(sandbox))
+            state.sandbox_id = str(_as_sandbox_api(sandbox).sandbox_id)
             state.workspace_root_ready = False
 
         inner = E2BSandboxSession.from_state(state, sandbox=sandbox)

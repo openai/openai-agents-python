@@ -1,5 +1,6 @@
 import abc
 import inspect
+import posixpath as _posixpath
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
@@ -515,20 +516,10 @@ class Manifest(BaseModel):
         if rel_path.is_absolute():
             raise InvalidManifestPathError(rel=original_path.as_posix(), reason="absolute")
 
-        normalized_parts: list[str] = []
-        for part in rel_path.parts:
-            if part in ("", "."):
-                continue
-            if part == "..":
-                if not normalized_parts:
-                    raise InvalidManifestPathError(
-                        rel=original_path.as_posix(), reason="escape_root"
-                    )
-                normalized_parts.pop()
-                continue
-            normalized_parts.append(part)
-
-        return posix_path_as_path(PurePosixPath(*normalized_parts))
+        normalized = PurePosixPath(_posixpath.normpath(rel_path.as_posix()))
+        if ".." in normalized.parts:
+            raise InvalidManifestPathError(rel=original_path.as_posix(), reason="escape_root")
+        return posix_path_as_path(normalized)
 
     @classmethod
     def _normalize_in_workspace_path(cls, root: Path, path: Path) -> Path | None:

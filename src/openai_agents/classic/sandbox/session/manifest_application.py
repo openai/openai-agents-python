@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
+from functools import partial as _partial
 from pathlib import Path
 
 from ...run_config import DEFAULT_MAX_MANIFEST_ENTRY_CONCURRENCY
@@ -81,52 +82,23 @@ class ManifestApplier:
                 await self._exec_checked_nonzero("usermod", "-aG", group.name, user.name)
 
     def _ephemeral_entries(self, manifest: Manifest) -> list[tuple[Path, BaseEntry]]:
-        entries: list[tuple[Path, BaseEntry]] = []
-        for rel_dest, artifact in manifest.entries.items():
-            self._collect_ephemeral_entries(
-                rel_dest=Manifest._coerce_rel_path(rel_dest),
-                artifact=artifact,
-                out=entries,
-            )
-        return entries
+        selected: list[tuple[Path, BaseEntry]] = []
 
-    def _collect_ephemeral_entries(
-        self,
-        *,
-        rel_dest: Path,
-        artifact: BaseEntry,
-        out: list[tuple[Path, BaseEntry]],
-    ) -> None:
-        manifest_rel = Manifest._coerce_rel_path(rel_dest)
-        Manifest._validate_rel_path(manifest_rel)
-        if artifact.ephemeral:
-            out.append((manifest_rel, self._prune_to_ephemeral(artifact)))
-            return
-        if isinstance(artifact, Dir):
-            for child_name, child_artifact in artifact.children.items():
-                self._collect_ephemeral_entries(
-                    rel_dest=manifest_rel / Manifest._coerce_rel_path(child_name),
-                    artifact=child_artifact,
-                    out=out,
-                )
+        def collect(entries: dict[str | Path, BaseEntry], parent: Path) -> None:
+            for name, artifact in entries.items():
+                path = Manifest._coerce_rel_path(parent / Manifest._coerce_rel_path(name))
+                Manifest._validate_rel_path(path)
+                if artifact.ephemeral:
+                    # An ephemeral directory owns replay of its complete subtree.
+                    owned = (
+                        artifact.model_copy(deep=True) if isinstance(artifact, Dir) else artifact
+                    )
+                    selected.append((path, owned))
+                elif isinstance(artifact, Dir):
+                    collect(artifact.children, path)
 
-    def _prune_to_ephemeral(self, artifact: BaseEntry) -> BaseEntry:
-        if not isinstance(artifact, Dir):
-            return artifact
-        if artifact.ephemeral:
-            return artifact.model_copy(deep=True)
-
-        pruned_children: dict[str | Path, BaseEntry] = {}
-        for child_name, child_artifact in artifact.children.items():
-            if child_artifact.ephemeral:
-                pruned_children[child_name] = self._prune_to_ephemeral(child_artifact)
-                continue
-            if isinstance(child_artifact, Dir):
-                nested = self._prune_to_ephemeral(child_artifact)
-                if isinstance(nested, Dir) and nested.children:
-                    pruned_children[child_name] = nested
-
-        return artifact.model_copy(update={"children": pruned_children}, deep=True)
+        collect(manifest.entries, Path("."))
+        return selected
 
     @staticmethod
     def _paths_overlap(left: Path, right: Path) -> bool:
@@ -146,19 +118,10 @@ class ManifestApplier:
             if not parallel_batch:
                 return
 
-            def _make_apply_task(
-                dest: Path,
-                artifact: BaseEntry,
-            ) -> Callable[[], Awaitable[list[MaterializedFile]]]:
-                async def _apply() -> list[MaterializedFile]:
-                    return await self._apply_entry(artifact, dest, base_dir)
-
-                return _apply
-
             batch = list(parallel_batch)
             parallel_batch.clear()
             batch_files = await gather_in_order(
-                [_make_apply_task(dest, artifact) for dest, artifact in batch],
+                [_partial(self._apply_entry, artifact, dest, base_dir) for dest, artifact in batch],
                 max_concurrency=self._max_entry_concurrency,
             )
             for entry_files in batch_files:

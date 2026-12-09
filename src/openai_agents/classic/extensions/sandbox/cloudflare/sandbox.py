@@ -48,10 +48,10 @@ from ....sandbox.errors import (
     WorkspaceReadNotFoundError,
     WorkspaceStartError,
     WorkspaceStopError,
-    WorkspaceWriteTypeError,
+    WorkspaceWriteTypeError as WorkspaceWriteTypeError,
 )
 from ....sandbox.manifest import Manifest
-from ....sandbox.session import SandboxSession, SandboxSessionState
+from ....sandbox.session import SandboxSession, SandboxSessionState, _remote_operations
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
 from ....sandbox.session.bounded_read import collect_bounded
 from ....sandbox.session.dependencies import Dependencies
@@ -75,7 +75,10 @@ from ....sandbox.session.sandbox_client import BaseSandboxClient, BaseSandboxCli
 from ....sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ....sandbox.types import ExecResult, ExposedPortEndpoint, User
 from ....sandbox.util.retry import retry_async
-from ....sandbox.util.tar_utils import UnsafeTarMemberError, validate_tar_bytes
+from ....sandbox.util.tar_utils import (
+    UnsafeTarMemberError as UnsafeTarMemberError,
+    validate_tar_bytes as validate_tar_bytes,
+)
 from ....sandbox.workspace_paths import coerce_posix_path, posix_path_as_path, sandbox_path_str
 
 _DEFAULT_EXEC_TIMEOUT_S = 30.0
@@ -1373,11 +1376,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
         if user is not None:
             await self._check_write_with_exec(path, user=user)
 
-        payload = data.read()
-        if isinstance(payload, str):
-            payload = payload.encode("utf-8")
-        if not isinstance(payload, bytes | bytearray):
-            raise WorkspaceWriteTypeError(path=error_path, actual_type=type(payload).__name__)
+        payload = _remote_operations.workspace_payload(data, path=error_path)
 
         payload_bytes = bytes(payload)
         workspace_path = await self._validate_path_access(path, for_write=True)
@@ -1494,21 +1493,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
             raise WorkspaceArchiveWriteError(path=root, context={"reason": "non_bytes_payload"})
 
         payload = bytes(raw)
-        try:
-            validate_tar_bytes(
-                payload,
-                allow_external_symlink_targets=False,
-            )
-        except UnsafeTarMemberError as e:
-            raise WorkspaceArchiveWriteError(
-                path=root,
-                context={
-                    "reason": "unsafe_or_invalid_tar",
-                    "member": e.member,
-                    "detail": str(e),
-                },
-                cause=e,
-            ) from e
+        _remote_operations.validate_workspace_tar(payload, path=root)
 
         # Each upload attempt sends the same validated bytes, even for one-pass input streams.
         await self._post_workspace_archive(payload)

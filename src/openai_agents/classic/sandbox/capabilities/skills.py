@@ -49,78 +49,61 @@ _SCOPED_SKILL_PATH_ERROR = (
     "skill path must be non-empty and workspace-relative when sandbox.cwd is configured"
 )
 
-_HOW_TO_USE_SKILLS_SECTION = "\n".join(
-    [
-        "### How to use skills",
-        "- Discovery: The list above is the skills available in this session "
-        "(name + description + file path). Skill bodies live on disk at the listed paths.",
-        "- Trigger rules: If the user names a skill (with `$SkillName` or plain text) "
-        "OR the task clearly matches a skill's description shown above, you must use that "
-        "skill for that turn. Multiple mentions mean use them all. Do not carry skills "
-        "across turns unless re-mentioned.",
-        "- Missing/blocked: If a named skill isn't in the list or the path can't be read, "
-        "say so briefly and continue with the best fallback.",
-        "- How to use a skill (progressive disclosure):",
-        "  1) After deciding to use a skill, open its `SKILL.md`. Read only enough to "
-        "follow the workflow.",
-        "  2) If `SKILL.md` points to extra folders such as `references/`, load only the "
-        "specific files needed for the request; don't bulk-load everything.",
-        "  3) If `scripts/` exist, prefer running or patching them instead of retyping "
-        "large code blocks.",
-        "  4) If `assets/` or templates exist, reuse them instead of recreating from scratch.",
-        "- Coordination and sequencing:",
-        "  - If multiple skills apply, choose the minimal set that covers the request "
-        "and state the order you'll use them.",
-        "  - Announce which skill(s) you're using and why (one short line). "
-        "If you skip an obvious skill, say why.",
-        "- Context hygiene:",
-        "  - Keep context small: summarize long sections instead of pasting them; "
-        "only load extra files when needed.",
-        "  - Avoid deep reference-chasing: prefer opening only files directly linked "
-        "from `SKILL.md` unless you're blocked.",
-        "  - When variants exist (frameworks, providers, domains), pick only the relevant "
-        "reference file(s) and note that choice.",
-        "- Safety and fallback: If a skill can't be applied cleanly (missing files, "
-        "unclear instructions), state the issue, pick the next-best approach, and continue.",
-    ]
-)
 
-_HOW_TO_USE_LAZY_SKILLS_SECTION = "\n".join(
-    [
-        "### How to use skills",
+def _how_to_use_skills_section(*, lazy: bool) -> str:
+    """Render the common skill workflow with the source's discovery and loading rules."""
+    discovery = (
         "- Discovery: The list above is the skill index available in this session "
         "(name + description + workspace path). In lazy mode, those paths are loaded "
-        "on demand instead of being present up front.",
-        "- Trigger rules: If the user names a skill (with `$SkillName` or plain text) "
-        "OR the task clearly matches a skill's description shown above, you must use that "
-        "skill for that turn. Multiple mentions mean use them all. Do not carry skills "
-        "across turns unless re-mentioned.",
-        "- Missing/blocked: If a named skill isn't in the list or the path can't be read, "
-        "say so briefly and continue with the best fallback.",
-        "- How to use a skill (progressive disclosure):",
+        "on demand instead of being present up front."
+        if lazy
+        else "- Discovery: The list above is the skills available in this session "
+        "(name + description + file path). Skill bodies live on disk at the listed paths."
+    )
+    first_step = (
         "  1) After deciding to use a lazy skill, call `load_skill` for that skill first, "
-        "then open its `SKILL.md`.",
-        "  2) If `SKILL.md` points to extra folders such as `references/`, load only the "
-        "specific files needed for the request; don't bulk-load everything.",
-        "  3) If `scripts/` exist, prefer running or patching them instead of retyping "
-        "large code blocks.",
-        "  4) If `assets/` or templates exist, reuse them instead of recreating from scratch.",
-        "- Coordination and sequencing:",
-        "  - If multiple skills apply, choose the minimal set that covers the request "
-        "and state the order you'll use them.",
-        "  - Announce which skill(s) you're using and why (one short line). "
-        "If you skip an obvious skill, say why.",
-        "- Context hygiene:",
-        "  - Keep context small: summarize long sections instead of pasting them; "
-        "only load extra files when needed.",
-        "  - Avoid deep reference-chasing: prefer opening only files directly linked "
-        "from `SKILL.md` unless you're blocked.",
-        "  - When variants exist (frameworks, providers, domains), pick only the relevant "
-        "reference file(s) and note that choice.",
-        "- Safety and fallback: If a skill can't be applied cleanly (missing files, "
-        "unclear instructions), state the issue, pick the next-best approach, and continue.",
-    ]
-)
+        "then open its `SKILL.md`."
+        if lazy
+        else "  1) After deciding to use a skill, open its `SKILL.md`. Read only enough to "
+        "follow the workflow."
+    )
+    return "\n".join(
+        [
+            "### How to use skills",
+            discovery,
+            "- Trigger rules: If the user names a skill (with `$SkillName` or plain text) "
+            "OR the task clearly matches a skill's description shown above, you must use that "
+            "skill for that turn. Multiple mentions mean use them all. Do not carry skills "
+            "across turns unless re-mentioned.",
+            "- Missing/blocked: If a named skill isn't in the list or the path can't be read, "
+            "say so briefly and continue with the best fallback.",
+            "- How to use a skill (progressive disclosure):",
+            first_step,
+            "  2) If `SKILL.md` points to extra folders such as `references/`, load only the "
+            "specific files needed for the request; don't bulk-load everything.",
+            "  3) If `scripts/` exist, prefer running or patching them instead of retyping "
+            "large code blocks.",
+            "  4) If `assets/` or templates exist, reuse them instead of recreating from scratch.",
+            "- Coordination and sequencing:",
+            "  - If multiple skills apply, choose the minimal set that covers the request "
+            "and state the order you'll use them.",
+            "  - Announce which skill(s) you're using and why (one short line). "
+            "If you skip an obvious skill, say why.",
+            "- Context hygiene:",
+            "  - Keep context small: summarize long sections instead of pasting them; "
+            "only load extra files when needed.",
+            "  - Avoid deep reference-chasing: prefer opening only files directly linked "
+            "from `SKILL.md` unless you're blocked.",
+            "  - When variants exist (frameworks, providers, domains), pick only the relevant "
+            "reference file(s) and note that choice.",
+            "- Safety and fallback: If a skill can't be applied cleanly (missing files, "
+            "unclear instructions), state the issue, pick the next-best approach, and continue.",
+        ]
+    )
+
+
+_HOW_TO_USE_SKILLS_SECTION = _how_to_use_skills_section(lazy=False)
+_HOW_TO_USE_LAZY_SKILLS_SECTION = _how_to_use_skills_section(lazy=True)
 
 
 @dataclass(frozen=True)
@@ -327,48 +310,28 @@ def _validate_relative_path(
     field_name: str,
     context: Mapping[str, object] | None = None,
 ) -> Path:
-    if (windows_path := windows_absolute_path(value)) is not None:
-        raise SkillsConfigError(
-            message=f"{field_name} must be a relative path",
-            context={
-                "field": field_name,
-                "path": windows_path.as_posix(),
-                "reason": "absolute",
-                **(context or {}),
-            },
-        )
-    rel_posix = coerce_posix_path(value)
-    if rel_posix.is_absolute():
-        raise SkillsConfigError(
-            message=f"{field_name} must be a relative path",
-            context={
-                "field": field_name,
-                "path": rel_posix.as_posix(),
-                "reason": "absolute",
-                **(context or {}),
-            },
-        )
-    if ".." in rel_posix.parts:
-        raise SkillsConfigError(
-            message=f"{field_name} must not escape the skills root",
-            context={
-                "field": field_name,
-                "path": rel_posix.as_posix(),
-                "reason": "escape_root",
-                **(context or {}),
-            },
-        )
-    if rel_posix.parts in [(), (".",)]:
-        raise SkillsConfigError(
-            message=f"{field_name} must be non-empty",
-            context={
-                "field": field_name,
-                "path": rel_posix.as_posix(),
-                "reason": "empty",
-                **(context or {}),
-            },
-        )
-    return posix_path_as_path(rel_posix)
+    windows_path = windows_absolute_path(value)
+    relative = windows_path if windows_path is not None else coerce_posix_path(value)
+    if windows_path is not None or relative.is_absolute():
+        reason = "absolute"
+        message = f"{field_name} must be a relative path"
+    elif ".." in relative.parts:
+        reason = "escape_root"
+        message = f"{field_name} must not escape the skills root"
+    elif not relative.parts:
+        reason = "empty"
+        message = f"{field_name} must be non-empty"
+    else:
+        return posix_path_as_path(coerce_posix_path(relative))
+    raise SkillsConfigError(
+        message=message,
+        context={
+            "field": field_name,
+            "path": relative.as_posix(),
+            "reason": reason,
+            **(context or {}),
+        },
+    )
 
 
 def _manifest_entry_paths(manifest: Manifest) -> set[Path]:

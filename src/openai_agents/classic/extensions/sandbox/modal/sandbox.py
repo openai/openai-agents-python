@@ -52,10 +52,10 @@ from ....sandbox.errors import (
     WorkspaceArchiveWriteError,
     WorkspaceStartError,
     WorkspaceStopError,
-    WorkspaceWriteTypeError,
+    WorkspaceWriteTypeError as WorkspaceWriteTypeError,
 )
 from ....sandbox.manifest import Manifest
-from ....sandbox.session import SandboxSession, SandboxSessionState
+from ....sandbox.session import SandboxSession, SandboxSessionState, _remote_operations
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
 from ....sandbox.session.dependencies import Dependencies
 from ....sandbox.session.manager import Instrumentation
@@ -1315,11 +1315,7 @@ class ModalSandboxSession(BaseSandboxSession):
         if user is not None:
             await self._check_write_with_exec(path, user=user)
 
-        payload = data.read()
-        if isinstance(payload, str):
-            payload = payload.encode("utf-8")
-        if not isinstance(payload, bytes | bytearray):
-            raise WorkspaceWriteTypeError(path=path, actual_type=type(payload).__name__)
+        payload = _remote_operations.workspace_payload(data, path=path)
 
         await self._ensure_sandbox()
         assert self._sandbox is not None
@@ -1521,10 +1517,10 @@ class ModalSandboxSession(BaseSandboxSession):
         caller_cancelled = False
         teardown_transition_ambiguous = False
 
-        async def restore_ephemeral_paths() -> WorkspaceArchiveReadError | None:
+        async def restore_ephemeral_paths() -> None:
             backup_path = self._modal_snapshot_ephemeral_backup_path
             if backup_path is None:
-                return None
+                return
 
             restore_cmd = (
                 f"if [ ! -f {shlex.quote(backup_path.as_posix())} ]; then "
@@ -1537,7 +1533,7 @@ class ModalSandboxSession(BaseSandboxSession):
             )
             out = await self.exec("sh", "-lc", restore_cmd, shell=False)
             if not out.ok():
-                return WorkspaceArchiveReadError(
+                raise WorkspaceArchiveReadError(
                     path=error_root,
                     context={
                         "reason": "snapshot_directory_ephemeral_restore_failed",
@@ -1545,12 +1541,6 @@ class ModalSandboxSession(BaseSandboxSession):
                         "stderr": out.stderr.decode("utf-8", "replace"),
                     },
                 )
-            return None
-
-        async def restore_ephemeral_paths_or_raise() -> None:
-            restore_error = await restore_ephemeral_paths()
-            if restore_error is not None:
-                raise restore_error
 
         snapshot_error: WorkspaceArchiveReadError | None = None
         cleanup_error: WorkspaceArchiveReadError | None = None
@@ -1654,7 +1644,7 @@ class ModalSandboxSession(BaseSandboxSession):
             if remount_error is None:
                 restore_transition_error, restore_cancelled = await _settle_mount_transition(
                     self,
-                    restore_ephemeral_paths_or_raise(),
+                    restore_ephemeral_paths(),
                 )
                 caller_cancelled = caller_cancelled or restore_cancelled
                 if isinstance(restore_transition_error, WorkspaceArchiveReadError):
@@ -1669,32 +1659,13 @@ class ModalSandboxSession(BaseSandboxSession):
             else:
                 restore_error = None
 
-            cleanup_error = remount_error
-            if restore_error is not None:
-                if cleanup_error is None:
-                    cleanup_error = restore_error
-                else:
-                    additional_restore_errors = cleanup_error.context.setdefault(
-                        "additional_restore_errors", []
-                    )
-                    assert isinstance(additional_restore_errors, list)
-                    additional_restore_errors.append(
-                        {
-                            "message": restore_error.message,
-                            "cause_type": (
-                                type(restore_error.cause).__name__
-                                if restore_error.cause is not None
-                                else None
-                            ),
-                            "cause": str(restore_error.cause) if restore_error.cause else None,
-                        }
-                    )
-
-            if cleanup_error is not None:
-                if snapshot_error is not None:
-                    cleanup_error.context["snapshot_error_before_restore_corruption"] = {
-                        "message": snapshot_error.message
-                    }
+            # Restore plain paths only after remount succeeds, so the two cleanup
+            # failures are mutually exclusive. Cleanup retains precedence over capture.
+            cleanup_error = remount_error or restore_error
+            if cleanup_error is not None and snapshot_error is not None:
+                cleanup_error.context["snapshot_error_before_restore_corruption"] = {
+                    "message": snapshot_error.message
+                }
 
             if teardown_transition_ambiguous and remount_error is None:
                 termination_error, termination_cancelled = await _terminate_ambiguous_mount_session(

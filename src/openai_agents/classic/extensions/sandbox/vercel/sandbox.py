@@ -50,11 +50,16 @@ from ....sandbox.errors import (
     WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
     WorkspaceStartError,
-    WorkspaceWriteTypeError,
+    WorkspaceWriteTypeError as WorkspaceWriteTypeError,
 )
 from ....sandbox.manifest import Manifest
 from ....sandbox.materialization import MaterializationResult
-from ....sandbox.session import SandboxSession, SandboxSessionState, manifest_ops
+from ....sandbox.session import (
+    SandboxSession,
+    SandboxSessionState,
+    _remote_operations,
+    manifest_ops,
+)
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
 from ....sandbox.session.bounded_read import collect_bounded
 from ....sandbox.session.dependencies import Dependencies
@@ -1322,14 +1327,7 @@ class VercelSandboxSession(BaseSandboxSession):
             self._reject_user_arg(op="write", user=user)
 
         normalized_path = await self._validate_path_access(path, for_write=True)
-        payload = data.read()
-        if isinstance(payload, str):
-            payload = payload.encode("utf-8")
-        if not isinstance(payload, bytes | bytearray):
-            raise WorkspaceWriteTypeError(
-                path=normalized_path,
-                actual_type=type(payload).__name__,
-            )
+        payload = _remote_operations.workspace_payload(data, path=normalized_path)
         try:
             await self._write_files_with_retry(
                 [{"path": sandbox_path_str(normalized_path), "content": bytes(payload)}]
@@ -1428,14 +1426,7 @@ class VercelSandboxSession(BaseSandboxSession):
             await self._hydrate_workspace_with_s3_mounts(data)
 
     async def _hydrate_workspace_with_s3_mounts(self, data: io.IOBase) -> None:
-        raw = data.read()
-        if isinstance(raw, str):
-            raw = raw.encode("utf-8")
-        if not isinstance(raw, bytes | bytearray):
-            raise WorkspaceWriteTypeError(
-                path=self._workspace_root_path(),
-                actual_type=type(raw).__name__,
-            )
+        raw = _remote_operations.workspace_payload(data, path=self._workspace_root_path())
 
         raw_bytes = bytes(raw)
         if self._active_s3_mount_paths:

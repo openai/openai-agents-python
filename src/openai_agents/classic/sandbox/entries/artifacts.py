@@ -465,6 +465,65 @@ class LocalDir(BaseEntry):
                 os.close(fd)
         return MaterializedFile(path=child_dest, sha256=checksum)
 
+    @staticmethod
+    def _local_dir_flags() -> int:
+        return (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+
+    def _open_local_dir_chain(
+        self,
+        *,
+        src_root: Path,
+        fd: int,
+        parts: tuple[str, ...],
+        regular_leaf: bool = False,
+        changed_child: Path | None = None,
+    ) -> int:
+        """Own descriptor traversal for both source roots and files below them.
+
+        Retain ancestors until traversal finishes; transfer only the final descriptor.
+        Never follow a replaced directory or file, including during error classification.
+        """
+        retained = [fd]
+        try:
+            for index, part in enumerate(parts):
+                relative = Path(*parts[: index + 1])
+                expect_dir = not (regular_leaf and index == len(parts) - 1)
+                flags = (
+                    self._local_dir_flags()
+                    if expect_dir
+                    else (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                )
+                try:
+                    child = os.open(part, flags, dir_fd=retained[-1])
+                except OSError as error:
+                    raise self._local_dir_open_error(
+                        src_root=src_root,
+                        parent_fd=retained[-1],
+                        entry_name=part,
+                        rel_child=relative,
+                        expect_dir=expect_dir,
+                        error=error,
+                    ) from error
+                retained.append(child)
+                mode = os.fstat(child).st_mode
+                if not (stat.S_ISDIR(mode) if expect_dir else stat.S_ISREG(mode)):
+                    raise LocalDirReadError(
+                        src=src_root,
+                        context={
+                            "reason": "path_changed_during_copy",
+                            "child": (changed_child or relative).as_posix(),
+                        },
+                    )
+            return retained.pop()
+        finally:
+            for descriptor in reversed(retained):
+                os.close(descriptor)
+
     def _open_local_dir_file_for_copy(
         self,
         *,
@@ -480,82 +539,31 @@ class LocalDir(BaseEntry):
                 rel_child=rel_child,
                 source_grants=source_grants,
             )
-
-        dir_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_DIRECTORY", 0)
-            | getattr(os, "O_NOFOLLOW", 0)
-        )
-        file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        dir_fds: list[int] = []
-        current_rel = Path()
         try:
-            current_fd = self._open_local_dir_src_root_fd(
+            fd = self._open_local_dir_src_root_fd(
                 base_dir=base_dir,
                 src_root=src_root,
                 source_grants=source_grants,
             )
-            dir_fds.append(current_fd)
-            for part in rel_child.parts[:-1]:
-                current_rel = current_rel / part if current_rel.parts else Path(part)
-                try:
-                    next_fd = os.open(part, dir_flags, dir_fd=current_fd)
-                except OSError as e:
-                    raise self._local_dir_open_error(
-                        src_root=src_root,
-                        parent_fd=current_fd,
-                        entry_name=part,
-                        rel_child=current_rel,
-                        expect_dir=True,
-                        error=e,
-                    ) from e
-                next_stat = os.fstat(next_fd)
-                if not stat.S_ISDIR(next_stat.st_mode):
-                    raise LocalDirReadError(
-                        src=src_root,
-                        context={
-                            "reason": "path_changed_during_copy",
-                            "child": rel_child.as_posix(),
-                        },
-                    )
-                dir_fds.append(next_fd)
-                current_fd = next_fd
-
-            try:
-                leaf_fd = os.open(rel_child.name, file_flags, dir_fd=current_fd)
-            except OSError as e:
-                raise self._local_dir_open_error(
-                    src_root=src_root,
-                    parent_fd=current_fd,
-                    entry_name=rel_child.name,
-                    rel_child=rel_child,
-                    expect_dir=False,
-                    error=e,
-                ) from e
-            leaf_stat = os.fstat(leaf_fd)
-            if not stat.S_ISREG(leaf_stat.st_mode):
-                os.close(leaf_fd)
-                raise LocalDirReadError(
-                    src=src_root,
-                    context={"reason": "path_changed_during_copy", "child": rel_child.as_posix()},
-                )
-            return leaf_fd
+            return self._open_local_dir_chain(
+                src_root=src_root,
+                fd=fd,
+                parts=rel_child.parts or ("",),
+                regular_leaf=True,
+                changed_child=rel_child,
+            )
         except FileNotFoundError:
             raise LocalDirReadError(
                 src=src_root,
                 context={"reason": "path_changed_during_copy", "child": rel_child.as_posix()},
             ) from None
-        except OSError as e:
-            if e.errno == errno.ELOOP:
+        except OSError as error:
+            if error.errno == errno.ELOOP:
                 raise LocalDirReadError(
                     src=src_root,
                     context={"reason": "symlink_not_supported", "child": rel_child.as_posix()},
-                ) from e
-            raise LocalFileReadError(src=src_root / rel_child, cause=e) from e
-        finally:
-            for dir_fd in reversed(dir_fds):
-                os.close(dir_fd)
+                ) from error
+            raise LocalFileReadError(src=src_root / rel_child, cause=error) from error
 
     def _open_local_dir_src_root_fd(
         self,
@@ -566,59 +574,17 @@ class LocalDir(BaseEntry):
     ) -> int:
         assert self.src is not None
         self._resolved_src_input(base_dir, source_grants=source_grants)
-
-        dir_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_DIRECTORY", 0)
-            | getattr(os, "O_NOFOLLOW", 0)
-        )
-        dir_fds: list[int] = []
-        current_rel = Path()
-        if self.src.is_absolute():
-            current_path = Path(self.src.anchor)
-            parts = self.src.parts[1:]
-        else:
-            current_path = base_dir
-            parts = self.src.parts
-
+        start = Path(self.src.anchor) if self.src.is_absolute() else base_dir
+        parts = self.src.parts[1:] if self.src.is_absolute() else self.src.parts
         try:
-            current_fd = os.open(current_path, dir_flags)
-            dir_fds.append(current_fd)
-            for part in parts:
-                current_rel = current_rel / part if current_rel.parts else Path(part)
-                try:
-                    next_fd = os.open(part, dir_flags, dir_fd=current_fd)
-                except OSError as e:
-                    raise self._local_dir_open_error(
-                        src_root=src_root,
-                        parent_fd=current_fd,
-                        entry_name=part,
-                        rel_child=current_rel,
-                        expect_dir=True,
-                        error=e,
-                    ) from e
-                next_stat = os.fstat(next_fd)
-                if not stat.S_ISDIR(next_stat.st_mode):
-                    raise LocalDirReadError(
-                        src=src_root,
-                        context={
-                            "reason": "path_changed_during_copy",
-                            "child": current_rel.as_posix(),
-                        },
-                    )
-                dir_fds.append(next_fd)
-                current_fd = next_fd
-            return dir_fds.pop()
+            fd = os.open(start, self._local_dir_flags())
+            return self._open_local_dir_chain(src_root=src_root, fd=fd, parts=parts)
         except FileNotFoundError:
             raise LocalDirReadError(
                 src=src_root, context={"reason": "path_changed_during_copy"}
             ) from None
-        except OSError as e:
-            raise LocalDirReadError(src=src_root, cause=e) from e
-        finally:
-            for dir_fd in reversed(dir_fds):
-                os.close(dir_fd)
+        except OSError as error:
+            raise LocalDirReadError(src=src_root, cause=error) from error
 
     def _local_dir_open_error(
         self,

@@ -8,7 +8,7 @@ import zipfile
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Literal, cast
+from typing import Literal as Literal, cast
 
 from ...run_config import SandboxArchiveLimits
 from ..errors import ExecNonZeroError, WorkspaceArchiveWriteError
@@ -63,7 +63,7 @@ class WorkspaceArchiveExtractor:
         data: io.IOBase,
         archive_limits: SandboxArchiveLimits | None = None,
     ) -> None:
-        child_entry_cache: dict[Path, dict[str, EntryKind]] = {}
+        target = _ExtractionTarget(self, destination_root)
         try:
             with tarfile.open(fileobj=data, mode="r|*") as archive:
                 validate_tar_archive_for_extraction(archive, archive_limits=archive_limits)
@@ -75,22 +75,10 @@ class WorkspaceArchiveExtractor:
                     if rel_path is None:
                         continue
 
-                    await self._ensure_no_symlink_extract_parents(
-                        destination_root=destination_root,
-                        rel_path=rel_path,
-                        member_name=member.name,
-                        error_type="tar",
-                        child_entry_cache=child_entry_cache,
-                    )
+                    await target.check(rel_path, member.name, UnsafeTarMemberError)
                     dest = destination_root / rel_path
                     if member.isdir():
-                        await self._mkdir(dest)
-                        self._record_extract_entry(
-                            child_entry_cache=child_entry_cache,
-                            destination_root=destination_root,
-                            path=dest,
-                            kind=EntryKind.DIRECTORY,
-                        )
+                        await target.mkdir(dest)
                         continue
 
                     fileobj = archive.extractfile(member)
@@ -100,20 +88,9 @@ class WorkspaceArchiveExtractor:
                             reason="missing file payload",
                         )
                     try:
-                        await self._mkdir(dest.parent)
-                        self._record_extract_entry(
-                            child_entry_cache=child_entry_cache,
-                            destination_root=destination_root,
-                            path=dest.parent,
-                            kind=EntryKind.DIRECTORY,
-                        )
+                        await target.mkdir(dest.parent)
                         await self._write(dest, cast(io.IOBase, fileobj))
-                        self._record_extract_entry(
-                            child_entry_cache=child_entry_cache,
-                            destination_root=destination_root,
-                            path=dest,
-                            kind=EntryKind.FILE,
-                        )
+                        target.record(dest, EntryKind.FILE)
                     finally:
                         fileobj.close()
         except UnsafeTarMemberError as e:
@@ -139,7 +116,7 @@ class WorkspaceArchiveExtractor:
         data: io.IOBase,
         archive_limits: SandboxArchiveLimits | None = None,
     ) -> None:
-        child_entry_cache: dict[Path, dict[str, EntryKind]] = {}
+        target = _ExtractionTarget(self, destination_root)
         try:
             with zipfile_compatible_stream(data) as zip_data:
                 with zipfile.ZipFile(zip_data) as archive:
@@ -149,39 +126,16 @@ class WorkspaceArchiveExtractor:
                         if rel_path is None:
                             continue
 
-                        await self._ensure_no_symlink_extract_parents(
-                            destination_root=destination_root,
-                            rel_path=rel_path,
-                            member_name=member.filename,
-                            error_type="zip",
-                            child_entry_cache=child_entry_cache,
-                        )
+                        await target.check(rel_path, member.filename, UnsafeZipMemberError)
                         dest = destination_root / rel_path
                         if member.is_dir():
-                            await self._mkdir(dest)
-                            self._record_extract_entry(
-                                child_entry_cache=child_entry_cache,
-                                destination_root=destination_root,
-                                path=dest,
-                                kind=EntryKind.DIRECTORY,
-                            )
+                            await target.mkdir(dest)
                             continue
 
-                        await self._mkdir(dest.parent)
-                        self._record_extract_entry(
-                            child_entry_cache=child_entry_cache,
-                            destination_root=destination_root,
-                            path=dest.parent,
-                            kind=EntryKind.DIRECTORY,
-                        )
+                        await target.mkdir(dest.parent)
                         with archive.open(member, mode="r") as member_data:
                             await self._write(dest, cast(io.IOBase, member_data))
-                        self._record_extract_entry(
-                            child_entry_cache=child_entry_cache,
-                            destination_root=destination_root,
-                            path=dest,
-                            kind=EntryKind.FILE,
-                        )
+                        target.record(dest, EntryKind.FILE)
         except UnsafeZipMemberError as e:
             raise WorkspaceArchiveWriteError(
                 path=archive_path,
@@ -199,96 +153,58 @@ class WorkspaceArchiveExtractor:
         except (zipfile.BadZipFile, OSError) as e:
             raise WorkspaceArchiveWriteError(path=archive_path, cause=e) from e
 
-    async def _ensure_no_symlink_extract_parents(
+
+class _ExtractionTarget:
+    """Own destination topology for one validated archive extraction."""
+
+    def __init__(self, extractor: WorkspaceArchiveExtractor, root: Path) -> None:
+        self.extractor = extractor
+        self.root = root
+        self.children: dict[Path, dict[str, EntryKind]] = {}
+
+    async def check(
         self,
-        *,
-        destination_root: Path,
-        rel_path: Path,
+        relative: Path,
         member_name: str,
-        error_type: Literal["tar", "zip"],
-        child_entry_cache: dict[Path, dict[str, EntryKind]],
+        error_class: type[UnsafeTarMemberError] | type[UnsafeZipMemberError],
     ) -> None:
-        symlink_component = await self._find_symlink_component(
-            base_dir=destination_root,
-            rel_path=rel_path,
-            child_entry_cache=child_entry_cache,
-        )
-        if symlink_component is None:
-            return
-
-        reason = f"symlink in parent path: {symlink_component.as_posix()}"
-        if error_type == "tar":
-            raise UnsafeTarMemberError(member=member_name, reason=reason)
-        raise UnsafeZipMemberError(member=member_name, reason=reason)
-
-    async def _find_symlink_component(
-        self,
-        *,
-        base_dir: Path,
-        rel_path: Path,
-        child_entry_cache: dict[Path, dict[str, EntryKind]],
-    ) -> Path | None:
-        current_dir = base_dir
+        current = self.root
         traversed = Path()
-
-        for part in rel_path.parts:
-            entry_kind = await self._lookup_child_entry_kind(
-                current_dir,
-                part,
-                child_entry_cache=child_entry_cache,
-            )
-            if entry_kind is None:
-                return None
-
+        for part in relative.parts:
+            entries = self.children.get(current)
+            if entries is None:
+                try:
+                    listing = await self.extractor._ls(current)
+                except ExecNonZeroError:
+                    return
+                entries = {Path(entry.path).name: entry.kind for entry in listing}
+                self.children[current] = entries
+            kind = entries.get(part)
+            if kind is None:
+                return
             traversed /= part
-            if entry_kind == EntryKind.SYMLINK:
-                return traversed
+            if kind == EntryKind.SYMLINK:
+                raise error_class(
+                    member=member_name,
+                    reason=f"symlink in parent path: {traversed.as_posix()}",
+                )
+            current /= part
 
-            current_dir = current_dir / part
+    async def mkdir(self, path: Path) -> None:
+        await self.extractor._mkdir(path)
+        self.record(path, EntryKind.DIRECTORY)
 
-        return None
-
-    async def _lookup_child_entry_kind(
-        self,
-        parent_dir: Path,
-        child_name: str,
-        *,
-        child_entry_cache: dict[Path, dict[str, EntryKind]],
-    ) -> EntryKind | None:
-        cached_entries = child_entry_cache.get(parent_dir)
-        if cached_entries is None:
-            try:
-                entries = await self._ls(parent_dir)
-            except ExecNonZeroError:
-                return None
-            cached_entries = {Path(entry.path).name: entry.kind for entry in entries}
-            child_entry_cache[parent_dir] = cached_entries
-
-        return cached_entries.get(child_name)
-
-    @staticmethod
-    def _record_extract_entry(
-        *,
-        child_entry_cache: dict[Path, dict[str, EntryKind]],
-        destination_root: Path,
-        path: Path,
-        kind: EntryKind,
-    ) -> None:
+    def record(self, path: Path, kind: EntryKind) -> None:
         try:
-            rel_path = path.relative_to(destination_root)
+            parts = path.relative_to(self.root).parts
         except ValueError:
             return
-
-        if not rel_path.parts:
-            return
-
-        current_dir = destination_root
-        for index, part in enumerate(rel_path.parts):
-            child_kind = kind if index == len(rel_path.parts) - 1 else EntryKind.DIRECTORY
-            cached_entries = child_entry_cache.get(current_dir)
-            if cached_entries is not None:
-                cached_entries[part] = child_kind
-            current_dir = current_dir / part
+        current = self.root
+        for index, part in enumerate(parts):
+            entries = self.children.get(current)
+            if entries is not None:
+                entries[part] = kind if index == len(parts) - 1 else EntryKind.DIRECTORY
+            current /= part
 
 
 def _supports_zip_random_access(stream: io.IOBase) -> bool:

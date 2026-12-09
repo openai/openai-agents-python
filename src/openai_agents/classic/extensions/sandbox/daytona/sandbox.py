@@ -39,10 +39,10 @@ from ....sandbox.errors import (
     WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
     WorkspaceStartError,
-    WorkspaceWriteTypeError,
+    WorkspaceWriteTypeError as WorkspaceWriteTypeError,
 )
 from ....sandbox.manifest import Manifest
-from ....sandbox.session import SandboxSession, SandboxSessionState
+from ....sandbox.session import SandboxSession, SandboxSessionState, _remote_operations
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
 from ....sandbox.session.bounded_read import collect_bounded
 from ....sandbox.session.dependencies import Dependencies
@@ -69,7 +69,10 @@ from ....sandbox.util.retry import (
     iter_exception_chain,
     retry_async,
 )
-from ....sandbox.util.tar_utils import UnsafeTarMemberError, validate_tar_bytes
+from ....sandbox.util.tar_utils import (
+    UnsafeTarMemberError as UnsafeTarMemberError,
+    validate_tar_bytes as validate_tar_bytes,
+)
 from ....sandbox.workspace_paths import (
     coerce_posix_path,
     posix_path_as_path,
@@ -1012,11 +1015,7 @@ class DaytonaSandboxSession(BaseSandboxSession):
         if user is not None:
             await self._check_write_with_exec(path, user=user)
 
-        payload = data.read()
-        if isinstance(payload, str):
-            payload = payload.encode("utf-8")
-        if not isinstance(payload, bytes | bytearray):
-            raise WorkspaceWriteTypeError(path=error_path, actual_type=type(payload).__name__)
+        payload = _remote_operations.workspace_payload(data, path=error_path)
 
         workspace_path = await self._validate_path_access(path, for_write=True)
         try:
@@ -1123,27 +1122,9 @@ class DaytonaSandboxSession(BaseSandboxSession):
     async def hydrate_workspace(self, data: io.IOBase) -> None:
         root = self._workspace_root_path()
         tar_path = f"/tmp/sandbox-hydrate-{self.state.session_id.hex}.tar"
-        payload = data.read()
-        if isinstance(payload, str):
-            payload = payload.encode("utf-8")
-        if not isinstance(payload, bytes | bytearray):
-            raise WorkspaceWriteTypeError(path=Path(tar_path), actual_type=type(payload).__name__)
+        payload = _remote_operations.workspace_payload(data, path=Path(tar_path))
 
-        try:
-            validate_tar_bytes(
-                bytes(payload),
-                allow_external_symlink_targets=False,
-            )
-        except UnsafeTarMemberError as e:
-            raise WorkspaceArchiveWriteError(
-                path=root,
-                context={
-                    "reason": "unsafe_or_invalid_tar",
-                    "member": e.member,
-                    "detail": str(e),
-                },
-                cause=e,
-            ) from e
+        _remote_operations.validate_workspace_tar(bytes(payload), path=root)
 
         try:
             await self.mkdir(root, parents=True)

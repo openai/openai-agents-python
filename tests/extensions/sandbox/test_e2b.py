@@ -2533,7 +2533,7 @@ async def test_e2b_exec_timeout_preserves_provider_details(
         _ = (args, kwargs)
         raise _FakeTimeout()
 
-    monkeypatch.setattr(e2b_module, "_sandbox_run_command", _raise_timeout)
+    monkeypatch.setattr(sandbox.commands, "run", _raise_timeout)
 
     with pytest.raises(ExecTimeoutError) as exc_info:
         await session._exec_internal("python3", "build.py", timeout=2.0)  # noqa: SLF001
@@ -2565,7 +2565,7 @@ async def test_e2b_exec_maps_httpcore_read_timeout_to_timeout_error(
         _ = (args, kwargs)
         raise ReadTimeout()
 
-    monkeypatch.setattr(e2b_module, "_sandbox_run_command", _raise_timeout)
+    monkeypatch.setattr(sandbox.commands, "run", _raise_timeout)
 
     with pytest.raises(ExecTimeoutError) as exc_info:
         await session._exec_internal("python3", "build.py", timeout=2.0)  # noqa: SLF001
@@ -2603,7 +2603,7 @@ async def test_e2b_exec_maps_missing_sandbox_not_found_to_transport_error(
         _ = (args, kwargs)
         raise _FakeNotFound("The sandbox was not found: request failed")
 
-    monkeypatch.setattr(e2b_module, "_sandbox_run_command", _raise_not_found)
+    monkeypatch.setattr(sandbox.commands, "run", _raise_not_found)
 
     with pytest.raises(ExecTransportError) as exc_info:
         await session._exec_internal("python3", "build.py", timeout=2.0)  # noqa: SLF001
@@ -2638,7 +2638,7 @@ async def test_e2b_exec_marks_rate_limit_retryable(
         _ = (args, kwargs)
         raise _FakeRateLimit("rate limit exceeded")
 
-    monkeypatch.setattr(e2b_module, "_sandbox_run_command", _raise_rate_limit)
+    monkeypatch.setattr(sandbox.commands, "run", _raise_rate_limit)
 
     with pytest.raises(ExecTransportError) as exc_info:
         await session._exec_internal("python3", "build.py", timeout=2.0)  # noqa: SLF001
@@ -2673,7 +2673,7 @@ async def test_e2b_exec_marks_deterministic_provider_errors_non_retryable(
         _ = (args, kwargs)
         raise _FakeGitAuth("git authentication failed")
 
-    monkeypatch.setattr(e2b_module, "_sandbox_run_command", _raise_git_auth)
+    monkeypatch.setattr(sandbox.commands, "run", _raise_git_auth)
 
     with pytest.raises(ExecTransportError) as exc_info:
         await session._exec_internal("python3", "build.py", timeout=2.0)  # noqa: SLF001
@@ -2701,7 +2701,7 @@ async def test_e2b_exec_transport_preserves_provider_details(
         _ = (args, kwargs)
         raise RuntimeError("connection closed while reading HTTP status line")
 
-    monkeypatch.setattr(e2b_module, "_sandbox_run_command", _raise_transport)
+    monkeypatch.setattr(sandbox.commands, "run", _raise_transport)
 
     with pytest.raises(ExecTransportError) as exc_info:
         await session._exec_internal("python3", "build.py", timeout=2.0)  # noqa: SLF001
