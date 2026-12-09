@@ -118,6 +118,8 @@ else:
 
 
 T = TypeVar("T")
+_PageT = TypeVar("_PageT")
+_ItemT = TypeVar("_ItemT")
 GetSessionIdCallback = Callable[[], str | None]
 
 _streamable_http_module = __import__(
@@ -1008,6 +1010,12 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         self._get_session_id: GetSessionIdCallback | None = None
         self._v2_session_id: str | None = None
 
+    def _require_session(self) -> ClientSession:
+        session = self.session
+        if not session:
+            raise UserError("Server not initialized. Make sure you call `connect()` first.")
+        return session
+
     async def _maybe_serialize_request(self, func: Callable[[], Awaitable[T]]) -> T:
         if not self._serialize_session_requests:
             return await func()
@@ -1225,16 +1233,9 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         http_error: Exception,
     ) -> UserError:
         """Build a credential-safe error for an MCP request operation."""
-        error_message = f"Failed to {operation} on MCP server '{self._error_name}': "
-        if is_http_status_error(http_error):
-            error_message += f"HTTP error {http_status_code(http_error)}"
-        elif is_http_connect_error(http_error):
-            error_message += "Connection lost. The server may have disconnected."
-        elif is_http_timeout_error(http_error):
-            error_message += "Connection timeout."
-        else:
-            error_message += "Request failed."
-        return UserError(error_message)
+        return self._request_transport_error(
+            f"Failed to {operation} on MCP server '{self._error_name}'", http_error
+        )
 
     async def _run_request_with_transport_error_redaction(
         self,
@@ -1278,6 +1279,68 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             raise base_error_group
         assert transport_error is not None
         self._raise_mapped_transport_error(transport_error, None)
+
+    async def _run_legacy_request(
+        self,
+        message: str,
+        request: Callable[[], Awaitable[T]],
+        *,
+        include_groups: bool = False,
+    ) -> T:
+        """Map transport failures without retaining unsafe exception context.
+
+        Shared HTTP tool requests also unwrap transport exception groups. Other
+        legacy requests preserve groups and safe non-connect request failures.
+        """
+        cause: Exception | None = None
+        mapped: UserError | None = None
+        try:
+            return await request()
+        except mcp_compat.HTTP_STATUS_ERROR_TYPES + mcp_compat.HTTP_REQUEST_ERROR_TYPES as error:
+            cause = _safe_transport_cause(error)
+            if (
+                is_http_request_error(error)
+                and cause is not None
+                and not is_http_connect_error(error)
+            ):
+                raise
+            mapped = self._request_transport_error(message, error)
+        except BaseExceptionGroup as group:
+            if not include_groups:
+                raise
+            errors = self._extract_http_errors_from_exception(group)
+            if not errors:
+                raise
+            unsafe_error = _first_unretainable_transport_error(errors)
+            selected_error = unsafe_error or errors[0]
+            cause = _safe_transport_cause(selected_error)
+            if (
+                is_http_request_error(selected_error)
+                and cause is not None
+                and not (
+                    is_http_connect_error(selected_error) or is_http_timeout_error(selected_error)
+                )
+            ):
+                raise
+            mapped = self._request_transport_error(message, selected_error)
+            if cause is None:
+                errors.clear()
+                del selected_error
+                del unsafe_error
+        assert mapped is not None
+        self._raise_mapped_transport_error(mapped, cause)
+
+    @staticmethod
+    def _request_transport_error(message: str, error: Exception) -> UserError:
+        if is_http_status_error(error):
+            detail = f"HTTP error {http_status_code(error)}"
+        elif is_http_connect_error(error):
+            detail = "Connection lost. The server may have disconnected."
+        elif is_http_timeout_error(error):
+            detail = "Connection timeout."
+        else:
+            detail = "Request failed."
+        return UserError(f"{message}: {detail}")
 
     def _retry_backoff_seconds(self, backoffs_taken: int) -> float:
         """Return the configured exponential delay after the given number of backoffs."""
@@ -1361,18 +1424,39 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                     close_client.set()
                 return
 
-            transport = await exit_stack.enter_async_context(self.create_streams())
-            read, write, *rest = transport
+            yield await self._enter_client_session(exit_stack, read_timeout)
+
+    async def _enter_client_session(
+        self,
+        exit_stack: AsyncExitStack,
+        read_timeout: timedelta | float | None,
+        *,
+        shared: bool = False,
+    ) -> ClientSession:
+        """Acquire into the owning stack without changing shared identity for isolated sessions."""
+        if MCP_V2:
             session = await exit_stack.enter_async_context(
-                cast(Any, ClientSession)(
-                    read,
-                    write,
-                    cast(timedelta | None, read_timeout),
-                    message_handler=self.message_handler,
-                )
+                self._client_session_context(read_timeout)
             )
-            await session.initialize()
-            yield session
+            if shared:
+                self.server_initialize_result = getattr(session, "initialize_result", None)
+            return cast(ClientSession, session)
+        transport = await exit_stack.enter_async_context(self.create_streams())
+        read, write, *rest = transport
+        if shared:
+            self._get_session_id = rest[0] if rest and callable(rest[0]) else None
+        session = await exit_stack.enter_async_context(
+            cast(Any, ClientSession)(
+                read,
+                write,
+                cast(timedelta | None, read_timeout),
+                message_handler=self.message_handler,
+            )
+        )
+        initialize_result = await session.initialize()
+        if shared:
+            self.server_initialize_result = initialize_result
+        return cast(ClientSession, session)
 
     async def connect(self):
         """Connect to the server."""
@@ -1383,25 +1467,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         connection_exception: BaseException | None = None
         cleanup_failure: BaseException | None = None
         try:
-            if MCP_V2:
-                session = await self.exit_stack.enter_async_context(
-                    self._client_session_context(read_timeout)
-                )
-                self.server_initialize_result = getattr(session, "initialize_result", None)
-            else:
-                v1_read_timeout = cast(timedelta | None, read_timeout)
-                transport = await self.exit_stack.enter_async_context(self.create_streams())
-                read, write, *rest = transport
-                self._get_session_id = rest[0] if rest and callable(rest[0]) else None
-                session = await self.exit_stack.enter_async_context(
-                    cast(Any, ClientSession)(
-                        read,
-                        write,
-                        v1_read_timeout,
-                        message_handler=self.message_handler,
-                    )
-                )
-                self.server_initialize_result = await session.initialize()
+            session = await self._enter_client_session(self.exit_stack, read_timeout, shared=True)
             self.session = session
             connection_succeeded = True
         except BaseException as e:
@@ -1480,14 +1546,9 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         _page_check: Callable[[ListToolsResult], None] | None = None,
     ) -> list[MCPTool]:
         """List the tools available on the server."""
-        if not self.session:
-            raise UserError("Server not initialized. Make sure you call `connect()` first.")
-        session = self.session
-        assert session is not None
+        session = self._require_session()
 
-        transport_error: UserError | None = None
-        transport_cause: Exception | None = None
-        try:
+        async def request() -> list[MCPTool]:
             tools: list[MCPTool]
             if (
                 _page_check is None
@@ -1500,77 +1561,14 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 refresh_generation = self._tools_cache_generation
                 self._tools_refresh_sequence += 1
                 refresh_sequence = self._tools_refresh_sequence
-                tools = []
-                cursor: str | None = None
-                seen_cursors: set[str | None] = set()
-
-                async def fetch_pages() -> Literal[
-                    "complete", "repeated_cursor", "page_limit", "metadata_limit"
-                ]:
-                    nonlocal cursor
-                    while True:
-                        if (
-                            self.max_list_pages is not None
-                            and len(seen_cursors) >= self.max_list_pages
-                        ):
-                            return "page_limit"
-                        result = await self._list_tools_page(session, cursor)
-                        if _page_check is not None:
-                            try:
-                                _page_check(result)
-                            except ValueError:
-                                return "metadata_limit"
-                        tools.extend(result.tools)
-                        seen_cursors.add(cursor)
-                        next_cursor = result_next_cursor(result)
-                        if next_cursor is None:
-                            return "complete"
-                        if next_cursor in seen_cursors:
-                            return "repeated_cursor"
-                        cursor = next_cursor
-
-                pagination_status: str | None = None
-                pagination_failure: BaseException | None = None
-                try:
-                    pagination_status = (
-                        await self._run_with_retries(fetch_pages)
-                        if _page_check is None
-                        else await fetch_pages()
-                    )
-                except BaseException as error:
-                    if cursor is None:
-                        raise
-                    if isinstance(error, BaseExceptionGroup):
-                        pagination_failure = _credential_safe_exception_group(error)
-                    elif isinstance(error, Exception):
-                        pagination_failure = self._user_error_for_request_operation(
-                            "list tools", error
-                        )
-                    else:
-                        pagination_failure = _credential_safe_exception_leaf(error)
-
-                if pagination_failure is not None or pagination_status != "complete":
-                    cursor = None
-                    seen_cursors.clear()
-                    tools.clear()
-                    del fetch_pages
-                    if pagination_failure is not None:
-                        raise pagination_failure from None
-                    if pagination_status == "metadata_limit":
-                        raise UserError("MCP discovery exceeded its metadata limit") from None
-                    if pagination_status == "page_limit":
-                        raise UserError(
-                            "MCP tool listing exceeded max_list_pages. Increase max_list_pages "
-                            "to allow more pages, or check the server pagination."
-                        ) from None
-                    raise UserError(
-                        f"MCP server '{self._error_name}' returned a repeated cursor while "
-                        "listing tools."
-                    ) from None
-
-                cursor = None
-                seen_cursors.clear()
-                del fetch_pages
+                _, tools = await self._collect_pages(
+                    "tools",
+                    lambda cursor: self._list_tools_page(session, cursor),
+                    lambda page: page.tools,
+                    retry=_page_check is None,
+                    check=_page_check,
+                )
+                del _
                 if (
                     refresh_generation == self._tools_cache_generation
                     and refresh_sequence > self._tools_last_published_refresh_sequence
@@ -1587,34 +1585,88 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             # objects (and nested input schemas) would otherwise remain shared with
             # the cache and let callers corrupt required-parameter validation.
             return _snapshot_tools(filtered_tools)
-        except mcp_compat.HTTP_STATUS_ERROR_TYPES as e:
-            status_code = http_status_code(e)
-            transport_error = UserError(
-                f"Failed to list tools from MCP server '{self._error_name}': "
-                f"HTTP error {status_code}"
-            )
-            transport_cause = _safe_transport_cause(e)
-        except mcp_compat.HTTP_REQUEST_ERROR_TYPES as e:
-            transport_cause = _safe_transport_cause(e)
-            if transport_cause is not None and not is_http_connect_error(e):
-                raise
-            if is_http_connect_error(e):
-                transport_error = UserError(
-                    f"Failed to list tools from MCP server '{self._error_name}': Connection lost. "
-                    f"The server may have disconnected."
-                )
-            elif is_http_timeout_error(e):
-                transport_error = UserError(
-                    f"Failed to list tools from MCP server '{self._error_name}': "
-                    "Connection timeout."
-                )
-            else:
-                transport_error = UserError(
-                    f"Failed to list tools from MCP server '{self._error_name}': Request failed."
-                )
 
-        assert transport_error is not None
-        self._raise_mapped_transport_error(transport_error, transport_cause)
+        return await self._run_legacy_request(
+            f"Failed to list tools from MCP server '{self._error_name}'",
+            request,
+        )
+
+    async def _collect_pages(
+        self,
+        operation: Literal["tools", "prompts"],
+        fetch: Callable[[str | None], Awaitable[_PageT]],
+        items_of: Callable[[_PageT], list[_ItemT]],
+        *,
+        retry: bool = False,
+        check: Callable[[_PageT], None] | None = None,
+    ) -> tuple[_PageT, list[_ItemT]]:
+        """Collect a listing atomically, preserving retry progress and cursor secrecy."""
+        items: list[_ItemT] = []
+        cursor: str | None = None
+        seen: set[str | None] = set()
+        first: _PageT | None = None
+
+        async def collect() -> Literal[
+            "complete", "repeated_cursor", "page_limit", "metadata_limit"
+        ]:
+            nonlocal cursor, first
+            while True:
+                if self.max_list_pages is not None and len(seen) >= self.max_list_pages:
+                    return "page_limit"
+                page = await fetch(cursor)
+                if check is not None:
+                    try:
+                        check(page)
+                    except ValueError:
+                        return "metadata_limit"
+                if first is None:
+                    first = page
+                items.extend(items_of(page))
+                seen.add(cursor)
+                next_cursor = result_next_cursor(page)
+                if next_cursor is None:
+                    return "complete"
+                if next_cursor in seen:
+                    return "repeated_cursor"
+                cursor = next_cursor
+
+        failure: BaseException | None = None
+        status: str | None = None
+        try:
+            status = await self._run_with_retries(collect) if retry else await collect()
+        except BaseException as error:
+            if cursor is None:
+                raise
+            if isinstance(error, BaseExceptionGroup):
+                failure = _credential_safe_exception_group(error)
+            elif isinstance(error, Exception):
+                failure = self._user_error_for_request_operation(f"list {operation}", error)
+            else:
+                failure = _credential_safe_exception_leaf(error)
+
+        if failure is not None or status != "complete":
+            # Partial data and cursors must not survive through error traceback locals.
+            cursor = None
+            seen.clear()
+            items.clear()
+            first = None
+            del collect
+            if failure is not None:
+                raise failure from None
+            if status == "metadata_limit":
+                raise UserError("MCP discovery exceeded its metadata limit") from None
+            if status == "page_limit":
+                singular = "tool" if operation == "tools" else "prompt"
+                raise UserError(
+                    f"MCP {singular} listing exceeded max_list_pages. Increase max_list_pages "
+                    "to allow more pages, or check the server pagination."
+                ) from None
+            raise UserError(
+                f"MCP server '{self._error_name}' returned a repeated cursor while "
+                f"listing {operation}."
+            ) from None
+        assert first is not None
+        return first, items
 
     async def call_tool(
         self,
@@ -1625,59 +1677,39 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         _dispatch_check: Callable[[], None] | None = None,
     ) -> CallToolResult:
         """Invoke a tool on the server."""
-        if not self.session:
-            raise UserError("Server not initialized. Make sure you call `connect()` first.")
-        session = self.session
-        assert session is not None
+        session = self._require_session()
 
-        transport_error: UserError | None = None
-        transport_cause: Exception | None = None
-        try:
+        async def request() -> CallToolResult:
             self._validate_required_parameters(tool_name=tool_name, arguments=arguments)
 
             async def send() -> CallToolResult:
                 if _dispatch_check is not None:
                     _dispatch_check()
-                if meta is None:
-                    return await session.call_tool(tool_name, arguments)
-                return cast(
-                    CallToolResult,
-                    await cast(Any, session).call_tool(tool_name, arguments, meta=meta),
-                )
+                return await self._call_tool_with_session(session, tool_name, arguments, meta)
 
             if _dispatch_check is not None:
                 # The guard authorizes one attempt, even if retry settings change mid-call.
                 return await self._maybe_serialize_request(send)
             return await self._run_with_retries(lambda: self._maybe_serialize_request(send))
-        except mcp_compat.HTTP_STATUS_ERROR_TYPES as e:
-            status_code = http_status_code(e)
-            transport_error = UserError(
-                f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                f"HTTP error {status_code}"
-            )
-            transport_cause = _safe_transport_cause(e)
-        except mcp_compat.HTTP_REQUEST_ERROR_TYPES as e:
-            transport_cause = _safe_transport_cause(e)
-            if transport_cause is not None and not is_http_connect_error(e):
-                raise
-            if is_http_connect_error(e):
-                transport_error = UserError(
-                    f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                    "Connection lost. The server may have disconnected."
-                )
-            elif is_http_timeout_error(e):
-                transport_error = UserError(
-                    f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                    "Connection timeout."
-                )
-            else:
-                transport_error = UserError(
-                    f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                    "Request failed."
-                )
 
-        assert transport_error is not None
-        self._raise_mapped_transport_error(transport_error, transport_cause)
+        return await self._run_legacy_request(
+            f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}'",
+            request,
+        )
+
+    async def _call_tool_with_session(
+        self,
+        session: ClientSession,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+        meta: dict[str, Any] | None = None,
+    ) -> CallToolResult:
+        if meta is None:
+            return await session.call_tool(tool_name, arguments)
+        return cast(
+            CallToolResult,
+            await cast(Any, session).call_tool(tool_name, arguments, meta=meta),
+        )
 
     def _validate_required_parameters(
         self, tool_name: str, arguments: dict[str, Any] | None
@@ -1717,74 +1749,21 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         self,
     ) -> ListPromptsResult:
         """List the prompts available on the server."""
-        if not self.session:
-            raise UserError("Server not initialized. Make sure you call `connect()` first.")
-        session = self.session
-        assert session is not None
-        result = await self._list_prompts_page(session)
+        session = self._require_session()
+        result, prompts = await self._collect_pages(
+            "prompts",
+            lambda cursor: self._list_prompts_page(session, cursor),
+            lambda page: page.prompts,
+        )
         if result_next_cursor(result) is None:
             return result
-
-        prompts = list(result.prompts)
-        cursor: str | None = result_next_cursor(result)
-        seen_cursors: set[str | None] = {None}
-        pagination_failure: BaseException | None = None
-        repeated_cursor = False
-        page_limit_reached = False
-        page: ListPromptsResult | None = None
-        next_cursor: str | None = None
-        while cursor is not None:
-            if self.max_list_pages is not None and len(seen_cursors) >= self.max_list_pages:
-                page_limit_reached = True
-                break
-            try:
-                page = await self._list_prompts_page(session, cursor)
-            except BaseException as error:
-                if isinstance(error, BaseExceptionGroup):
-                    pagination_failure = _credential_safe_exception_group(error)
-                elif isinstance(error, Exception):
-                    pagination_failure = self._user_error_for_request_operation(
-                        "list prompts", error
-                    )
-                else:
-                    pagination_failure = _credential_safe_exception_leaf(error)
-                break
-            prompts.extend(page.prompts)
-            seen_cursors.add(cursor)
-            next_cursor = result_next_cursor(page)
-            if next_cursor is not None and next_cursor in seen_cursors:
-                repeated_cursor = True
-                break
-            cursor = next_cursor
-
-        if pagination_failure is not None or repeated_cursor or page_limit_reached:
-            cursor = None
-            seen_cursors.clear()
-            prompts.clear()
-            page = None
-            next_cursor = None
-            del result
-            if pagination_failure is not None:
-                raise pagination_failure from None
-            if page_limit_reached:
-                raise UserError(
-                    "MCP prompt listing exceeded max_list_pages. Increase max_list_pages "
-                    "to allow more pages, or check the server pagination."
-                ) from None
-            raise UserError(
-                f"MCP server '{self._error_name}' returned a repeated cursor while listing prompts."
-            ) from None
-
         return cast(ListPromptsResult, clear_result_next_cursor(result, prompts=prompts))
 
     async def get_prompt(
         self, name: str, arguments: dict[str, Any] | None = None
     ) -> GetPromptResult:
         """Get a specific prompt from the server."""
-        if not self.session:
-            raise UserError("Server not initialized. Make sure you call `connect()` first.")
-        session = self.session
-        assert session is not None
+        session = self._require_session()
         return await self._run_request_with_transport_error_redaction(
             "get prompt",
             lambda: self._maybe_serialize_request(lambda: session.get_prompt(name, arguments)),
@@ -1792,10 +1771,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
 
     async def list_resources(self, cursor: str | None = None) -> ListResourcesResult:
         """List the resources available on the server."""
-        if not self.session:
-            raise UserError("Server not initialized. Make sure you call `connect()` first.")
-        session = self.session
-        assert session is not None
+        session = self._require_session()
         return await self._run_request_with_transport_error_redaction(
             "list resources",
             lambda: self._maybe_serialize_request(
@@ -1815,10 +1791,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         self, cursor: str | None = None
     ) -> ListResourceTemplatesResult:
         """List the resource templates available on the server."""
-        if not self.session:
-            raise UserError("Server not initialized. Make sure you call `connect()` first.")
-        session = self.session
-        assert session is not None
+        session = self._require_session()
         return await self._run_request_with_transport_error_redaction(
             "list resource templates",
             lambda: self._maybe_serialize_request(
@@ -1843,16 +1816,32 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             uri: The URI of the resource to read. See :class:`~pydantic.networks.AnyUrl`
                 for the supported URI formats.
         """
-        if not self.session:
-            raise UserError("Server not initialized. Make sure you call `connect()` first.")
-        session = self.session
-        assert session is not None
+        session = self._require_session()
         return await self._run_request_with_transport_error_redaction(
             "read resource",
             lambda: self._maybe_serialize_request(
                 lambda: cast(Any, session).read_resource(resource_uri(uri))
             ),
         )
+
+    def _log_cleanup_exception(self, error: BaseException) -> None:
+        # Suppress RuntimeError about cancel scopes: MCP background-task failures can cause
+        # them during async-generator cleanup. Check only direct group leaves, as before.
+        errors = error.exceptions if isinstance(error, BaseExceptionGroup) else (error,)
+        if any(isinstance(exc, RuntimeError) and "cancel scope" in str(exc) for exc in errors):
+            log_tool_action_debug(
+                logger,
+                get_mcp_server_log_message(
+                    "Ignoring cancel scope error during cleanup of MCP server", self
+                ),
+                error,
+            )
+        else:
+            log_tool_action_error(
+                logger,
+                get_mcp_server_log_message("Error cleaning up MCP server", self),
+                error,
+            )
 
     async def cleanup(self):
         """Cleanup the server."""
@@ -1905,25 +1894,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                             safe_error_group,
                         )
                     else:
-                        # No HTTP error found, suppress RuntimeError about cancel scopes.
-                        has_cancel_scope_error = any(
-                            isinstance(exc, RuntimeError) and "cancel scope" in str(exc)
-                            for exc in e.exceptions
-                        )
-                        if has_cancel_scope_error:
-                            log_tool_action_debug(
-                                logger,
-                                get_mcp_server_log_message(
-                                    "Ignoring cancel scope error during cleanup of MCP server", self
-                                ),
-                                e,
-                            )
-                        else:
-                            log_tool_action_error(
-                                logger,
-                                get_mcp_server_log_message("Error cleaning up MCP server", self),
-                                e,
-                            )
+                        self._log_cleanup_exception(e)
                 else:
                     log_tool_action_error(
                         logger,
@@ -1931,22 +1902,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                         e,
                     )
             except Exception as e:
-                # Suppress RuntimeError about cancel scopes - this is a known issue with the MCP
-                # library when background tasks fail during async generator cleanup
-                if isinstance(e, RuntimeError) and "cancel scope" in str(e):
-                    log_tool_action_debug(
-                        logger,
-                        get_mcp_server_log_message(
-                            "Ignoring cancel scope error during cleanup of MCP server", self
-                        ),
-                        e,
-                    )
-                else:
-                    log_tool_action_error(
-                        logger,
-                        get_mcp_server_log_message("Error cleaning up MCP server", self),
-                        e,
-                    )
+                self._log_cleanup_exception(e)
             finally:
                 self.session = None
                 self._get_session_id = None
@@ -2503,20 +2459,6 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         async with self._client_session_context(read_timeout) as session:
             yield session
 
-    async def _call_tool_with_session(
-        self,
-        session: ClientSession,
-        tool_name: str,
-        arguments: dict[str, Any] | None,
-        meta: dict[str, Any] | None = None,
-    ) -> CallToolResult:
-        if meta is None:
-            return await session.call_tool(tool_name, arguments)
-        return cast(
-            CallToolResult,
-            await cast(Any, session).call_tool(tool_name, arguments, meta=meta),
-        )
-
     def _should_retry_in_isolated_session(self, exc: BaseException) -> bool:
         if isinstance(exc, asyncio.CancelledError | ClosedResourceError):
             return True
@@ -2622,9 +2564,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         if not self.session:
             raise UserError("Server not initialized. Make sure you call `connect()` first.")
 
-        transport_error: UserError | None = None
-        transport_cause: Exception | None = None
-        try:
+        async def request() -> CallToolResult:
             self._validate_required_parameters(tool_name=tool_name, arguments=arguments)
             if _dispatch_check is not None:
                 # Keep shared-session shielding and cancellation cleanup, but never
@@ -2660,88 +2600,24 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                     if used_isolated_retry and self.max_retry_attempts != -1:
                         retries_used += 1
                     return result
-                except _IsolatedSessionRetryFailed as exc:
-                    retries_used += 1
+                except Exception as exc:
+                    isolated_failure = isinstance(exc, _IsolatedSessionRetryFailed)
+                    if isolated_failure:
+                        retries_used += 1
                     if self.max_retry_attempts != -1 and retries_used >= self.max_retry_attempts:
-                        if exc.__cause__ is not None:
+                        if isolated_failure and exc.__cause__ is not None:
                             raise exc.__cause__ from exc
                         raise
                     backoff = self._retry_backoff_seconds(backoffs_taken)
                     backoffs_taken += 1
                     await asyncio.sleep(backoff)
-                except Exception:
-                    if self.max_retry_attempts != -1 and retries_used >= self.max_retry_attempts:
-                        raise
-                    backoff = self._retry_backoff_seconds(backoffs_taken)
-                    backoffs_taken += 1
-                    await asyncio.sleep(backoff)
                 first_attempt = False
-        except mcp_compat.HTTP_STATUS_ERROR_TYPES as e:
-            status_code = http_status_code(e)
-            transport_error = UserError(
-                f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                f"HTTP error {status_code}"
-            )
-            transport_cause = _safe_transport_cause(e)
-        except mcp_compat.HTTP_REQUEST_ERROR_TYPES as e:
-            transport_cause = _safe_transport_cause(e)
-            if transport_cause is not None and not is_http_connect_error(e):
-                raise
-            if is_http_connect_error(e):
-                transport_error = UserError(
-                    f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                    "Connection lost. The server may have disconnected."
-                )
-            elif is_http_timeout_error(e):
-                transport_error = UserError(
-                    f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                    "Connection timeout."
-                )
-            else:
-                transport_error = UserError(
-                    f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                    "Request failed."
-                )
-        except BaseExceptionGroup as e:
-            http_errors = self._extract_http_errors_from_exception(e)
-            if not http_errors:
-                raise
 
-            unsafe_http_error = _first_unretainable_transport_error(http_errors)
-            http_error = unsafe_http_error or http_errors[0]
-            transport_cause = _safe_transport_cause(http_error)
-            if is_http_status_error(http_error):
-                status_code = http_status_code(http_error)
-                transport_error = UserError(
-                    f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                    f"HTTP error {status_code}"
-                )
-            elif is_http_connect_error(http_error):
-                transport_error = UserError(
-                    f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                    "Connection lost. The server may have disconnected."
-                )
-            elif is_http_timeout_error(http_error):
-                transport_error = UserError(
-                    f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                    "Connection timeout."
-                )
-            elif is_http_request_error(http_error):
-                if transport_cause is not None:
-                    raise
-                transport_error = UserError(
-                    f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
-                    "Request failed."
-                )
-            else:
-                raise
-            if transport_cause is None:
-                http_errors.clear()
-                del http_error
-                del unsafe_http_error
-
-        assert transport_error is not None
-        self._raise_mapped_transport_error(transport_error, transport_cause)
+        return await self._run_legacy_request(
+            f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}'",
+            request,
+            include_groups=True,
+        )
 
     @property
     def name(self) -> str:
