@@ -365,7 +365,7 @@ class ChildrenWorkflow:
         manager = Agent(
             model="fixture",
             tools=[*child_tools, _tool("parent_gate", "name", parent_gate)],
-            max_function_tool_concurrency=1,
+            max_function_tool_concurrency=2 if case == "parallel" else 1,
         )
         result = await run_with_subagents(
             manager,
@@ -453,13 +453,21 @@ def _script(model, case):
         model.reply("Manager returned early")
     else:
         model.call("collect_agent", {"id": "agent-1"})
-        if case == "retry":
+        if case in ("serial", "parallel"):
+            model.respond(
+                _call("lookup", "left", {"idempotency_key": "left"}),
+                _call("lookup", "right", {"idempotency_key": "right"}),
+            )
+        elif case == "retry":
             model.call("lookup", {"idempotency_key": "child-one"})
+        if case in ("serial", "parallel", "retry"):
             model.reply("Child one result")
             model.reply("Manager collected child one")
 
 
-@pytest.mark.parametrize("case", ["restart", "early", "cancel", "exhaust", "retry"])
+@pytest.mark.parametrize(
+    "case", ["restart", "early", "cancel", "exhaust", "retry", "serial", "parallel"]
+)
 def test_local_worker_lifecycle_and_replay(tmp_path, case):
     async def scenario():
         cli = shutil.which("temporal")
@@ -550,6 +558,24 @@ def test_local_worker_lifecycle_and_replay(tmp_path, case):
             if e.HasField("activity_task_scheduled_event_attributes")
         ]
         assert scheduled.count("codex_model") == len(model.requests)
-        assert scheduled.count("children.lookup") == (1 if case == "retry" else 0)
+        if case in ("serial", "parallel"):
+            assert result["text"] == "Manager collected child one"
+            assert _effects == {"left", "right"}
+            first, second = [
+                e.event_id
+                for e in history.events
+                if e.HasField("activity_task_scheduled_event_attributes")
+                and e.activity_task_scheduled_event_attributes.activity_type.name
+                == "children.lookup"
+            ]
+            completed = next(
+                e.event_id
+                for e in history.events
+                if e.HasField("activity_task_completed_event_attributes")
+                and e.activity_task_completed_event_attributes.scheduled_event_id == first
+            )
+            assert (completed < second) == (case == "serial")
+        else:
+            assert scheduled.count("children.lookup") == (1 if case == "retry" else 0)
 
     asyncio.run(scenario())
