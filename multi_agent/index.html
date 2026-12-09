@@ -5138,7 +5138,7 @@
 <li>Monitor your app and iterate on it. See where things go wrong, and iterate on your prompts.</li>
 <li>Allow the agent to introspect and improve. For example, run it in a loop, and let it critique itself; or, provide error messages and let it improve.</li>
 <li>Have specialized agents that excel in one task, rather than having a general purpose agent that is expected to be good at anything.</li>
-<li>Invest in <a href="https://platform.openai.com/docs/guides/evals">evals</a>. This lets you train your agents to improve and get better at tasks.</li>
+<li><a href="https://developers.openai.com/api/docs/guides/agent-evals">Evaluate your workflow</a>. Add cases that reproduce failures you find in <a href="../tracing/">traces</a>. Run the same cases before and after a change. Check the final answer, which tools the model selected, the arguments it supplied, and which agent received each handoff. For completed handoffs, inspect <code>HandoffOutputItem.target_agent</code> in <a href="../results/"><code>result.new_items</code></a>.</li>
 </ol>
 <p>If you want the core SDK primitives behind this style of orchestration, start with <a href="../tools/">tools</a>, <a href="../handoffs/">handoffs</a>, and <a href="../running_agents/">running agents</a>.</p>
 <h2 id="orchestrating-via-code">Orchestrating via code</h2>

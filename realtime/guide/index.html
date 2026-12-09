@@ -5521,8 +5521,10 @@
 <li>Model choice is configured at the session level, not per agent.</li>
 <li>Structured outputs are not supported.</li>
 <li>Voice can be configured, but it cannot change after the session has already produced spoken audio.</li>
-<li>Instructions, function tools, handoffs, hooks, and output guardrails all still work.</li>
+<li>Realtime agents support instructions, function tools, handoffs, and output guardrails.</li>
+<li><code>RealtimeSession</code> does not call the lifecycle hooks you pass to <code>RealtimeAgent</code>. <code>RealtimeRunner</code> does not accept run hooks.</li>
 </ul>
+<p>To observe model responses, tool calls, and handoffs, iterate over <a href="#events-history-and-interruptions">session events</a>. To decide whether a function tool can run, use <a href="#tool-approvals">tool approvals</a>. The <code>tool_start</code> event does not pause execution.</p>
 <p><code>RealtimeSessionModelSettings</code> supports both a newer nested <code>audio</code> config and older flat aliases. Prefer the nested shape for new code, and start with <code>gpt-realtime-2.1</code> for new realtime agents:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">runner</span> <span class="o">=</span> <span class="n">RealtimeRunner</span><span class="p">(</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">starting_agent</span><span class="o">=</span><span class="n">agent</span><span class="p">,</span>

@@ -5086,7 +5086,7 @@
 <li><strong>Agents as tools / Handoffs</strong>, which allow agents to delegate to other agents for specific tasks</li>
 <li><strong>Guardrails</strong>, which enable validation of agent inputs and outputs</li>
 </ul>
-<p>In combination with Python, these primitives are powerful enough to express complex relationships between tools and agents, and allow you to build real-world applications without a steep learning curve. In addition, the SDK comes with built-in <strong>tracing</strong> that lets you visualize and debug your agentic flows, as well as evaluate them and even fine-tune models for your application.</p>
+<p>In combination with Python, these primitives are powerful enough to express complex relationships between tools and agents, and allow you to build real-world applications without a steep learning curve. Use built-in <a href="tracing/">tracing</a> to debug individual runs and turn failures into repeatable <a href="https://developers.openai.com/api/docs/guides/agent-evals">workflow evaluations</a>.</p>
 <h2 id="why-use-the-agents-sdk">Why use the Agents SDK</h2>
 <p>The SDK has two driving design principles:</p>
 <ol>
@@ -5106,7 +5106,7 @@
 <li><strong>MCP server tool calling</strong>: Built-in integration that exposes remote MCP tools to agents alongside function tools.</li>
 <li><strong>Sessions</strong>: A persistent memory layer for maintaining working context within an agent loop.</li>
 <li><strong>Human in the loop</strong>: Built-in mechanisms for involving humans during agent runs.</li>
-<li><strong>Tracing</strong>: Built-in tracing for visualizing, debugging, and monitoring workflows, with support for the OpenAI suite of evaluation, fine-tuning, and distillation tools.</li>
+<li><strong>Tracing</strong>: Inspect model calls, tool calls, guardrails, and handoffs across a workflow.</li>
 </ul>
 <h2 id="agents-sdk-or-responses-api">Agents SDK or Responses API?</h2>
 <p>The SDK uses the Responses API by default for OpenAI models, but it wraps model calls in a higher-level runtime.</p>
