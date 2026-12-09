@@ -371,6 +371,7 @@ async def main(model_name: str) -> None:
                 result = Runner.run_streamed(
                     agent,
                     _initial_input(),
+                    max_turns=20,
                     run_config=RunConfig(
                         sandbox=SandboxRunConfig(session=sandbox),
                         tracing_disabled=True,
