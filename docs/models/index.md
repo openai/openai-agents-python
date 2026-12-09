@@ -704,6 +704,8 @@ The OpenAI Chat Completions API can return audio output, but [`OpenAIChatComplet
 
 If a streaming or non-streaming Chat Completions response ends with `finish_reason="length"` before producing assistant text, a tool call, or a refusal, the adapter raises [`ModelBehaviorError`][agents.exceptions.ModelBehaviorError]. The SDK treats this empty result as token- or reasoning-budget exhaustion, not as a content-policy refusal, so model-refusal handlers do not run for it.
 
+Some providers return `finish_reason="content_filter:<reason>"` with no text, refusal, or tool calls. To recognize these responses as refusals, set `recognize_extended_content_filter=True` on `OpenAIChatCompletionsModel`. This also handles a bare `content_filter` with a missing message and applies to streaming, including buffered streams. By default, the adapter synthesizes a refusal only for a bare `content_filter` with an empty message or an empty stream.
+
 To wait for the full arguments before the SDK emits any function calls, set `buffer_streamed_tool_calls=True`. The SDK then emits the calls when the Chat Completions stream ends.
 
 ```python

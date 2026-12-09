@@ -133,7 +133,7 @@ If both the handoff and the active [`RunConfig.handoff_input_filter`][agents.run
 
 !!! note
 
-    Handoffs stay within a single run. Input guardrails still apply only to the first agent in the chain, and output guardrails only to the agent that produces the final output. Use tool guardrails when you need checks around each custom function-tool call inside the workflow.
+    Handoffs stay within a single run. By default, input guardrails apply only to the first agent. Set `RunConfig(run_handoff_input_guardrails=True)` to [check each destination agent's input](guardrails.md#input-guardrails-after-a-handoff) before its first model call. Output guardrails apply only to the agent that produces the final output. Use tool guardrails when you need checks around each custom function-tool call inside the workflow.
 
 There are some common patterns (for example removing all tool calls from the history), which are implemented for you in [`agents.extensions.handoff_filters`][]
 
