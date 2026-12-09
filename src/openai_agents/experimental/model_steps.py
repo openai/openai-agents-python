@@ -50,7 +50,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from openai_agents.codex.agent import Agent, Reasoning, _model_steps
+from openai_agents.codex.agent import Agent, Reasoning, _AgentToolHandler, _model_steps
 from openai_agents.codex.engine import Engine, _prepare_session, _receive, _turn_result
 from openai_agents.codex.errors import MaxTurnsExceeded, RunError
 from openai_agents.codex.events import ItemCompleted, ResponseCompleted, _parse_event
@@ -78,10 +78,11 @@ def use_model_steps(
     The deprecated Codex Runner.run delegates to Agent.run. Streaming and session
     methods bypass this scope. Child tasks inherit it. Await them before exiting.
 
-    Use fresh text turns without an executor, policies or subagents. Calls in one model response
-    run concurrently by default. Set `Agent.max_function_tool_concurrency` to a
-    positive integer to limit them. Results return in model order before the next step.
-    Use a manual async Codex FunctionTool or a plain Classic function tool.
+    Use fresh text turns without an executor, policies or native subagents.
+    Calls in one response run concurrently by default. Set `Agent.max_function_tool_concurrency`
+    to a positive integer to limit them. Results return in model order before the next step.
+    Use a manual async Codex FunctionTool, a plain Classic function tool, or
+    Agent.as_tool() with a text-only child. The child cannot delegate again.
     If a strict Classic call omits a required top-level argument, the model
     gets one chance per turn to correct the batch before any callback runs.
     Tool callbacks replay in the calling context. Schedule side effects as
@@ -219,6 +220,10 @@ def _restore_item(packed: list[Any], turn: str) -> _Payload:
             turn_id, created = chat
             chat = {"create_time": created, "turn_id": turn_id}
         body = {"type": kind, **dict(zip(_TOOL_FIELDS[kind], values, strict=True)), _CHAT: chat}
+    elif body["type"] == "reasoning" and "content" not in body:
+        # Native history omits empty reasoning content, then writes null on resume.
+        # Match that representation without changing the workflow's original record.
+        body = {**body, "content": None}
     meta = {k: v for k, v in zip(_ORDER, position, strict=True) if v is not None}
     meta["client_authored"] = False
     return {"type": "response_item", "payload": body, "metadata": meta}
@@ -442,30 +447,41 @@ def _assemble(
 _Invoke = Callable[[str, _Payload], Awaitable[Any]]
 
 
-def _tool(tool: object) -> tuple[_Payload, _Invoke]:
+def _tool(tool: object, *, allow_delegation: bool = True) -> tuple[_Payload, _Invoke]:
     if type(tool) is FunctionTool:
         if tool.defer_loading:
             raise ValueError("Model steps do not support defer_loading")
+        if tool.needs_approval or tool._mcp_review(False) is not None or tool._has_policy:
+            raise ValueError("Expected a manual async function tool without policies")
+        spec = {
+            "name": tool.name,
+            "description": tool.description,
+            "type": "function",
+            "inputSchema": tool.parameters,
+        }
         handler = tool.handler
+        if type(handler) is _AgentToolHandler:
+            if not allow_delegation:
+                raise ValueError("Model step children cannot delegate to other agents")
+            child = handler.model_step_agent
+            if child is None:
+                raise ValueError("Model step agent tools cannot use executors or custom extractors")
+            child_settings, _ = _settings(child, allow_delegation=False)
+            child._function_limit(default=None)
+            _params(child_settings)
+            # The SDK's async binding retains the original argument validator.
+            handler = handler.default
         # A decorated synchronous tool may offload work to an executor during replay.
         if (
             not inspect.iscoroutinefunction(handler)
             or getattr(handler, "_invoke_with_check", None) is not None
-            or tool.needs_approval
-            or tool._mcp_review(False) is not None
-            or tool._has_policy
         ):
             raise ValueError("Expected a manual async function tool without policies")
 
         async def invoke_native(_call_id: str, arguments: _Payload) -> Any:
             return await handler(arguments)
 
-        return {
-            "name": tool.name,
-            "description": tool.description,
-            "type": "function",
-            "inputSchema": tool.parameters,
-        }, invoke_native
+        return spec, invoke_native
 
     # Existing integrations use Classic function tools to schedule their own activities.
     from openai_agents.classic import FunctionTool as ClassicTool
@@ -508,7 +524,9 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
     }, invoke_classic
 
 
-def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
+def _settings(
+    agent: Agent, *, allow_delegation: bool = True
+) -> tuple[_Payload, dict[str, _Invoke]]:
     if agent.provider is not None:
         raise ValueError("Model steps do not support agent provider overrides")
     if agent.output_type is not None:
@@ -520,6 +538,7 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
         or agent.subagents not in (False, None)
         or agent.subagent_roles
         or agent.hooks
+        or agent.handoffs
         or agent.guardian
         or agent.approval_handler is not None
         or agent.approval_policy not in (None, "never")
@@ -532,7 +551,7 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
     invokers = {}
     tools = []
     for tool in agent.tools:
-        spec, invoke = _tool(tool)
+        spec, invoke = _tool(tool, allow_delegation=allow_delegation)
         name = spec["name"]
         if not name or name in invokers:
             raise ValueError("Empty or duplicate workflow tool name")

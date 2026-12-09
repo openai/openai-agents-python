@@ -1,6 +1,6 @@
 .PHONY: sync format format-check lint typecheck tests check
 
-SOURCES = src/openai_agents native/codex/tests
+SOURCES = src/openai_agents native/codex/tests native/codex/temporal_tests
 
 sync:
 	uv sync --locked --all-extras --no-extra codex-modal --group dev --config-setting 'build-args=--profile dev'

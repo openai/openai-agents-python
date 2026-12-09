@@ -73,9 +73,19 @@ OPENAI_AGENTS_DISABLE_TRACING=1 uv run --locked python -I \
 
 The example starts a local Temporal server and a scripted model. The model requests one lookup and then two in parallel. After both servers stop, the replayer checks the history offline. Expect `Replayed three model calls and three tool calls without repeating any.`
 
+## Delegate to a named specialist on v1-alpha
+
+These helpers require a wheel built from this checkout.
+
+Add `specialist.as_tool("research", "Check stock.", max_turns=4)` to the manager's tools to wait for a named specialist and receive the child's final text.
+
+Each child starts with a fresh conversation and cannot delegate again. A specialist uses its own configuration. Use the default text extractor and omit executors, approval policies and provider overrides.
+
+The manager's `max_turns` and reported usage cover only its own calls. Set the specialist's budget on `as_tool` for each invocation.
+
 ## Limits and upgrades
 
-- Use fresh text turns and activity tools. The adapter uses the [experimental model-step hooks](../../src/openai_agents/experimental/model_steps.py). They exclude executors, policies and subagents. Streaming and sessions bypass them. Keep those operations outside workflows.
+- Use fresh text turns and activity tools. The [experimental model-step hooks](../../src/openai_agents/experimental/model_steps.py) exclude executors, policies, native `subagents=True`, deferred tools and persistent Code Mode sessions. Streaming and sessions bypass them. Keep those operations outside workflows.
 - The plugin registers `codex_model` unless you set `register_activities=False`. In that case an activity worker on the model task queue must register it. Codex defaults to one attempt. An explicit model retry policy applies to both runtimes. Codex requires remote model activities without heartbeats or dynamic summaries. `model_provider` configures Classic only.
 - Replay reuses completed activities. Workflow code, including the callback that schedules a tool, runs again. Keep side effects in activities. If a worker crashes before Temporal records the result, a retry can repeat the effect. Use idempotency keys where needed.
 - Protect activity inputs and results as conversation data. Start the trial on a new task queue. Keep the pinned build available for histories it created. Before switching to a future Temporal plugin with native v1 support, test replay of those histories or let the old workflows finish.
