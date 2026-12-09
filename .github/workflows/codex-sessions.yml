@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/codex-sessions.yml'
       - 'examples/codex/temporal_replay.py'
+      - 'examples/codex/temporal_delegation.py'
       - 'native/codex/**'
       - 'src/openai_agents/**'
       - 'Makefile'
@@ -77,4 +78,5 @@ jobs:
             'temporalio[openai-agents,opentelemetry]==1.28.0' 'pytest>=9.0.3'
           uv pip check --python "$python"
           "$python" -I examples/codex/temporal_replay.py
+          "$python" -I examples/codex/temporal_delegation.py
           "$python" -I -m pytest native/codex/temporal_tests

@@ -141,6 +141,7 @@ jobs:
                   [python, "-I", "-m", "pytest",
                    tests / "test_namespaces.py",
                    tests / "test_classic_resume.py",
+                   f"{tests / 'test_catalog.py'}::test_only_metadata_is_visible_and_cells_do_not_share_state",
                    f"{tests / 'test_session.py'}::test_collect_result_after_partial_or_complete_stream"],
                   check=True,
               )
