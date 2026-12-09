@@ -4,25 +4,25 @@ search:
 ---
 # クイックスタート
 
-最新のエージェントは、ファイルシステム内の実際のファイルを操作できる場合に最も効果を発揮します。Agents SDK の **サンドボックスエージェント** は、大規模なドキュメント群の検索、ファイルの編集、コマンドの実行、成果物の生成、保存済みのサンドボックス状態からの作業再開が可能な永続ワークスペースをモデルに提供します。
+最新のエージェントは、ファイルシステム内の実ファイルを操作できる場合に最も効果的に機能します。Agents SDK の **サンドボックスエージェント** は、大規模なドキュメントセットの検索、ファイルの編集、コマンドの実行、成果物の生成、保存されたサンドボックス状態からの作業再開が可能な永続的ワークスペースをモデルに提供します。
 
-SDK は、ファイルのステージング、ファイルシステムツール、シェルアクセス、サンドボックスのライフサイクル、スナップショット、プロバイダー固有の連携処理を自分で接続することなく、この実行基盤を提供します。通常の `Agent` と `Runner` のフローを維持したまま、ワークスペース用の `Manifest`、サンドボックスネイティブツール用の機能、作業の実行場所を指定する `SandboxRunConfig` を追加できます。
+SDK は、ファイルのステージング、ファイルシステムツール、シェルアクセス、サンドボックスのライフサイクル、スナップショット、プロバイダー固有の連携を自分で組み合わせることなく、この実行基盤を提供します。通常の `Agent` と `Runner` のフローを維持したまま、ワークスペース用の `Manifest`、サンドボックスネイティブツール用の機能、作業の実行場所を指定する `SandboxRunConfig` を追加します。
 
 ## 前提条件 {#prerequisites}
 
-- Python 3.10 以上
-- OpenAI Agents SDK に関する基本的な知識
-- サンドボックスクライアント。信頼できるローカル開発では、まず `UnixLocalSandboxClient` を使用します。
+- Python 3.10 以降
+- OpenAI Agents SDK の基本的な知識
+- サンドボックスクライアント。信頼できるローカル開発では、`UnixLocalSandboxClient` から始めます。
 
 ## インストール {#installation}
 
-SDK をまだインストールしていない場合は、次を実行します。
+SDK をまだインストールしていない場合:
 
 ```bash
 pip install openai-agents
 ```
 
-Docker ベースのサンドボックスの場合は、次を実行します。
+Docker ベースのサンドボックスの場合:
 
 ```bash
 pip install "openai-agents[docker]"
@@ -30,11 +30,11 @@ pip install "openai-agents[docker]"
 
 ## ローカルサンドボックスエージェントの作成 {#create-a-local-sandbox-agent}
 
-この例では、ローカルリポジトリを `repo/` 配下にステージングし、ローカルスキルを遅延読み込みして、ランナーに実行用の Unix ローカルサンドボックスセッションを作成させます。
+この例では、ローカルリポジトリを `repo/` 以下にステージングし、ローカルスキルを遅延読み込みして、実行時に Runner が Unix ローカルのサンドボックスセッションを作成するようにします。
 
 !!! warning "ローカルコマンドによるホスト権限の使用"
 
-    Linux では、`UnixLocalSandboxClient` はコマンドに OS レベルの隔離を追加しません。macOS では、`sandbox-exec` を介してファイルシステムの制限を適用しますが、ネットワークの隔離は提供しません。この例は、信頼できるローカル開発、または外部で隔離された環境内で使用してください。信頼できない入力の影響を受けるコマンドを含む、信頼できないコマンドを実行する場合は、適切に構成された Docker サンドボックスまたはホステッドサンドボックスを選択するか、外部の隔離環境を用意してください。[Unix ローカル実行の制限](sandbox/clients.md#decision-guide)を参照してください。
+    Linux では、`UnixLocalSandboxClient` はコマンドに対して OS レベルの制限を追加しません。macOS では、`sandbox-exec` を通じてファイルシステムの制限を適用しますが、ネットワーク分離は提供しません。この例は、信頼できるローカル開発、または外部で隔離された環境内で使用してください。信頼できない入力の影響を受けるコマンドなど、信頼できないコマンドについては、適切に構成された Docker サンドボックスまたはホステッドサンドボックスを選択するか、外部の隔離機構を用意してください。[Unix ローカル実行の制限](sandbox/clients.md#decision-guide)を参照してください。
 
 ```python
 import asyncio
@@ -81,7 +81,7 @@ def build_agent(model: str) -> SandboxAgent[None]:
 
 async def main() -> None:
     result = await Runner.run(
-        build_agent("gpt-5.6-sol"),
+        build_agent("gpt-6.2-sol"),
         "Open `repo/task.md`, fix the issue, run the targeted test, and summarize the change.",
         run_config=RunConfig(
             sandbox=SandboxRunConfig(client=UnixLocalSandboxClient()),
@@ -95,16 +95,16 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-[examples/sandbox/docs/coding_task.py](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/docs/coding_task.py)を参照してください。このコード例では小規模なシェルベースのリポジトリを使用しているため、Unix ローカルでの実行において決定論的に検証できます。
+[examples/sandbox/docs/coding_task.py](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/docs/coding_task.py)を参照してください。このコード例では、シェルベースの小さなリポジトリを使用しているため、Unix ローカル実行間で決定論的に検証できます。
 
 ## 主な選択項目 {#key-choices}
 
-基本的な実行が動作した後、多くの場合に次に選択する項目は以下のとおりです。
+基本的な実行が機能した後、多くの場合に次に検討する項目は次のとおりです。
 
-- `default_manifest`: 新規サンドボックスセッション用のファイル、リポジトリ、ディレクトリ、マウント
-- `instructions`: 複数のプロンプトに共通して適用する短いワークフロールール
+- `default_manifest`: 新しいサンドボックスセッションで使用するファイル、リポジトリ、ディレクトリ、マウント
+- `instructions`: 複数のプロンプトに適用する短いワークフロールール
 - `base_instructions`: SDK のサンドボックスプロンプトを置き換えるための高度なエスケープハッチ
-- `capabilities`: ファイルシステムの編集／画像検査、シェル、スキル、メモリ、SDK の圧縮メカニズムなどのサンドボックスネイティブツール
+- `capabilities`: ファイルシステムの編集や画像検査、シェル、スキル、メモリ、SDK のコンパクション機構などのサンドボックスネイティブツール
 - `run_as`: モデル向けツールを実行するサンドボックスのユーザーアカウント
 - `SandboxRunConfig.client`: サンドボックスのバックエンド
 - `SandboxRunConfig.session`、`session_state`、または `snapshot`: 後続の実行で以前の作業に再接続する方法
@@ -113,6 +113,6 @@ if __name__ == "__main__":
 
 - [概念](sandbox/guide.md): マニフェスト、機能、権限、スナップショット、実行設定、構成パターンについて説明します。
 - [サンドボックスクライアント](sandbox/clients.md): Unix ローカル、Docker、ホステッドプロバイダー、マウント戦略を選択します。
-- [エージェントメモリ](sandbox/memory.md): 以前のサンドボックス実行で得た知見を保存し、再利用します。
+- [エージェントメモリ](sandbox/memory.md): 以前のサンドボックス実行から得た知見を保持して再利用します。
 
-シェルアクセスが、ときどき使用するツールの一つにすぎない場合は、[ツールガイド](tools.md)のホステッドシェルから始めてください。ワークスペースの隔離、サンドボックスクライアントの選択、サンドボックスセッションの再開動作が設計の一部となる場合は、サンドボックスエージェントを使用してください。
+シェルアクセスをときどき使用するツールの 1 つとして利用するだけの場合は、[ツールガイド](tools.md)のホステッドシェルから始めてください。ワークスペースの分離、サンドボックスクライアントの選択、サンドボックスセッションの再開動作が設計の一部となる場合は、サンドボックスエージェントを使用してください。
