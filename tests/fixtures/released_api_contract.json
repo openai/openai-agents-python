@@ -1,6 +1,6 @@
 {
-  "baseline": "v0.26.2",
-  "baseline_commit": "ccecbf8fbca8486e492ccce2cb64482ca7942b8b",
+  "baseline": "v0.27.0",
+  "baseline_commit": "b9a85bfd5a80a91d15704d38d87a596395561963",
   "callables": {
     "Agent": {
       "dataclass_fields": [
@@ -13059,6 +13059,26 @@
           "binding": "instance",
           "execution_kind": "sync",
           "parameters": []
+        },
+        "on_function_tool_call_id": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "span"
+            },
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "call_id"
+            }
+          ]
         },
         "on_span_end": {
           "binding": "instance",
