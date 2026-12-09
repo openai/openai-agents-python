@@ -33,6 +33,7 @@ async def run_with_subagents(
     The manager gains ``start_agent(input)`` and ``collect_agent(id)`` tools.
     Children use the manager's model, instructions and reasoning, but receive
     only their own prompt and the explicit identity subset in ``child_tools``.
+    Each child applies the manager's function tool concurrency limit independently.
     They cannot delegate. IDs and completed outcomes belong to this run only.
     Collection returns final text and can be repeated. Child failures surface
     when collected. An uncollected failure does not replace the manager's result.
@@ -68,6 +69,7 @@ async def run_with_subagents(
             instructions=manager.instructions,
             instructions_mode=manager.instructions_mode,
             reasoning=replace(manager.reasoning) if manager.reasoning is not None else None,
+            max_function_tool_concurrency=manager.max_function_tool_concurrency,
             tools=cast(list[Tool], permitted),
         )
         child_settings, _ = _settings(child, allow_delegation=False)

@@ -88,6 +88,8 @@ Each child starts with a fresh conversation and cannot delegate again. A special
 
 By default, up to two generic children run at once and four can start per run. Each gets six model calls. Set `max_active`, `max_children` and `child_max_turns` to change those limits.
 
+Each generic child inherits the manager's `max_function_tool_concurrency` setting. The limit applies to each agent separately. For example, a limit of one lets the manager and a child each run one tool at the same time.
+
 A manager can call at most two named specialists in one response, even if they have different names. The adapter rejects a larger batch before any tool runs. Set `max_turns` on `as_tool` to limit each invocation.
 
 The manager's `max_turns` and reported usage cover only its own calls. To track total usage, include the model activities for every child.
