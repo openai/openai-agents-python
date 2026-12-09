@@ -75,7 +75,7 @@ def test_host_shell_example_runner_selection(
     args = [
         "run_examples.py",
         "--filter",
-        relpath,
+        str(Path(relpath)),
         "--logs-dir",
         str(tmp_path / "logs"),
         "--main-log",
