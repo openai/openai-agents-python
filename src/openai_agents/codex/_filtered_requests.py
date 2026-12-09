@@ -7,7 +7,7 @@ import inspect
 import json
 import os
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from typing import Any
 from uuid import uuid4
@@ -16,7 +16,7 @@ import h11
 import httpx2
 
 from openai_agents.codex._remote_history import _MAX_REQUEST_BYTES, RemoteHistory
-from openai_agents.codex.hooks import ModelRequest
+from openai_agents.codex.hooks import ModelRequest, ToolArgumentsDelta
 from openai_agents.codex.model_input import ModelInput, ModelInputFilter
 from openai_agents.codex.provider import CallbackProvider, ResponsesProvider
 
@@ -89,6 +89,7 @@ class _FilteredRequests:
         self.callback = callback
         self.history: RemoteHistory | None = None
         self.observe: Callable[[str, ModelRequest], Awaitable[None]] | None = None
+        self.observe_arguments: Callable[[ToolArgumentsDelta], Awaitable[None]] | None = None
         self.thread_id: str | None = None
         self.token = secrets.token_urlsafe(32)
         self.tasks: dict[asyncio.StreamWriter, asyncio.Task[None]] = {}
@@ -242,6 +243,7 @@ class _FilteredRequests:
         main_thread: bool,
         route: _ProviderRoute,
     ) -> None:
+        arguments = None
         if body.get("previous_response_id") or body.get("store") is not False:
             raise ValueError("Expected a complete stateless request")
         provider = route.provider
@@ -270,44 +272,51 @@ class _FilteredRequests:
                     )
                     return
             data = await _edit(body, self.callback)
-            if self.observe is not None and generation is not None and not writer.is_closing():
-                await self.observe(
-                    generation,
-                    ModelRequest(
-                        request_id=uuid4().hex,
-                        thread_id=metadata["thread_id"],
-                        turn_id=metadata["turn_id"],
-                        model=body["model"],
-                        instructions=data.instructions,
-                        input=data.input,
-                        tools=body.get("tools", []),
-                        request_options={
-                            key: body[key]
-                            for key in (
-                                "prompt_cache_key",
-                                "prompt_cache_retention",
-                                "prompt_cache_options",
-                                "reasoning",
-                                "text",
-                                "max_output_tokens",
-                                "temperature",
-                                "top_p",
-                                "tool_choice",
-                                "parallel_tool_calls",
-                                "include",
-                                "service_tier",
-                                "store",
-                                "stream",
-                                "stream_options",
-                                "truncation",
-                            )
-                            if key in body
-                        },
-                    ),
+            if (
+                (self.observe is not None or self.observe_arguments is not None)
+                and generation is not None
+                and not writer.is_closing()
+            ):
+                request = ModelRequest(
+                    request_id=uuid4().hex,
+                    thread_id=metadata["thread_id"],
+                    turn_id=metadata["turn_id"],
+                    model=body["model"],
+                    instructions=data.instructions,
+                    input=data.input,
+                    tools=body.get("tools", []),
+                    request_options={
+                        key: body[key]
+                        for key in (
+                            "prompt_cache_key",
+                            "prompt_cache_retention",
+                            "prompt_cache_options",
+                            "reasoning",
+                            "text",
+                            "max_output_tokens",
+                            "temperature",
+                            "top_p",
+                            "tool_choice",
+                            "parallel_tool_calls",
+                            "include",
+                            "service_tier",
+                            "store",
+                            "stream",
+                            "stream_options",
+                            "truncation",
+                        )
+                        if key in body
+                    },
                 )
+                if self.observe_arguments is not None:
+                    from openai_agents.codex._tool_arguments import _ToolArgumentsObserver
+
+                    arguments = _ToolArgumentsObserver(request, self.observe_arguments)
+                if self.observe is not None:
+                    await self.observe(generation, request)
             if writer.is_closing():
                 return
-        await route.forward(conn, writer, headers, body)
+        await route.forward(conn, writer, headers, body, arguments)
 
 
 class _ProviderRoute:
@@ -339,6 +348,7 @@ class _ProviderRoute:
         writer: asyncio.StreamWriter,
         headers: dict[bytes, bytes],
         body: dict[str, Any],
+        observe_arguments: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         if self.adapter is not None:
             if (
@@ -361,6 +371,8 @@ class _ProviderRoute:
                     payload = json.dumps(event, allow_nan=False).encode()
                     if not isinstance(event, dict) or not isinstance(event.get("type"), str):
                         raise TypeError("Expected a Responses event dictionary")
+                    if observe_arguments is not None:
+                        await observe_arguments(event)
                     if conn.our_state is h11.SEND_RESPONSE:
                         writer.write(
                             conn.send(
@@ -417,9 +429,22 @@ class _ProviderRoute:
                             h11.Response(status_code=response.status_code, headers=reply_headers)
                         )
                     )
-                    async for chunk in response.aiter_bytes():
-                        writer.write(conn.send(h11.Data(data=chunk)))
-                        await writer.drain()
+                    if observe_arguments is None or not response.is_success:
+                        async for chunk in response.aiter_bytes():
+                            writer.write(conn.send(h11.Data(data=chunk)))
+                            await writer.drain()
+                    else:
+                        from openai._streaming import SSEDecoder
+
+                        async def forwarded() -> AsyncIterator[bytes]:
+                            async for chunk in response.aiter_bytes():
+                                yield chunk
+                                writer.write(conn.send(h11.Data(data=chunk)))
+                                await writer.drain()
+
+                        async for sse_event in SSEDecoder().aiter_bytes(forwarded()):
+                            if sse_event.data and sse_event.data != "[DONE]":
+                                await observe_arguments(sse_event.json())
                     writer.write(conn.send(h11.EndOfMessage()))
         except (httpx2.NetworkError, httpx2.TimeoutException, httpx2.RemoteProtocolError):
             _send_error(conn, writer, 502, "The connection to the model provider failed.")

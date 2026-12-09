@@ -31,6 +31,7 @@ from openai_agents.codex.hooks import (
     ModelRequest,
     ModelResponse,
     RunHooks,
+    ToolArgumentsDelta,
     ToolInvocation,
 )
 from openai_agents.codex.input_guardrail import UserInputGuardrail
@@ -139,6 +140,7 @@ __all__ = [
     "RunError",
     "RunEvent",
     "RunHooks",
+    "ToolArgumentsDelta",
     "RunItem",
     "RunResult",
     "RunRetrying",
