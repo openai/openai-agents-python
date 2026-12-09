@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from functools import partial
 
 import pytest
 
@@ -29,6 +30,7 @@ from agents.realtime.model_inputs import (
 )
 from agents.realtime.session import (
     RealtimeSession,
+    _guardrail_diagnostic_extra,
 )
 
 from . import session_test_support
@@ -264,6 +266,73 @@ class TestGuardrailFunctionality:
         context = records[0].__dict__["openai_agents_diagnostic_context"]
         assert context["guardrail_type"].endswith("._FailingGuardrailCallable")
         assert records[0].exc_info is not None
+
+    def test_guardrail_diagnostics_preserve_explicit_metadata_and_custom_names(self):
+        class CustomGuardrail(OutputGuardrail):
+            def get_name(self):
+                return "custom"
+
+        callback = partial(lambda *args: None, "PRIVATE_BOUND_VALUE")
+        explicit = OutputGuardrail(callback, name="explicit")
+        custom = CustomGuardrail(callback)
+        assert _guardrail_diagnostic_extra(explicit) == {"guardrail_name": "explicit"}
+        assert _guardrail_diagnostic_extra(custom) == {"guardrail_name": "custom"}
+        callback.__name__ = "metadata"  # type: ignore[attr-defined]
+        assert _guardrail_diagnostic_extra(OutputGuardrail(callback)) == {
+            "guardrail_name": "metadata"
+        }
+
+    @pytest.mark.parametrize("wrap", [lambda f: f, lambda f: partial(f, "PRIVATE_BOUND_VALUE")])
+    @pytest.mark.parametrize(
+        "model_redacted,tool_redacted", [(False, False), (True, False), (False, True)]
+    )
+    async def test_unnamed_guardrail_failure_diagnostics(
+        self, mock_model, monkeypatch, caplog, wrap, model_redacted, tool_redacted
+    ):
+        class FailingCheck:
+            def __call__(self, *args):
+                raise RuntimeError("guardrail error")
+
+        callback = wrap(FailingCheck())
+        session = RealtimeSession(
+            mock_model,
+            RealtimeAgent(name="test", output_guardrails=[OutputGuardrail(callback)]),
+            None,
+        )
+        monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", model_redacted)
+        monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", tool_redacted)
+        try:
+            with caplog.at_level(logging.WARNING, logger="openai.agents"):
+                assert await session._run_output_guardrails("text", "response") is False
+            record = caplog.records[-1]
+            if model_redacted or tool_redacted:
+                assert "openai_agents_diagnostic_context" not in record.__dict__
+                assert record.exc_info is None
+            else:
+                expected_type = type(callback)
+                assert record.__dict__["openai_agents_diagnostic_context"] == {
+                    "guardrail_type": f"{expected_type.__module__}.{expected_type.__qualname__}"
+                }
+            assert "PRIVATE_BOUND_VALUE" not in logging.Formatter().format(record)
+        finally:
+            await session.close()
+
+    @pytest.mark.parametrize("wrap", [lambda f: f, lambda f: partial(f, "PRIVATE_BOUND_VALUE")])
+    async def test_unnamed_guardrail_tripwire_feedback(self, mock_model, wrap):
+        class Reject:
+            async def __call__(self, *args):
+                return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+        guardrail = OutputGuardrail(wrap(Reject()))
+        session = RealtimeSession(
+            mock_model, RealtimeAgent(name="test", output_guardrails=[guardrail]), None
+        )
+        try:
+            assert await session._run_output_guardrails("text", "response") is True
+            assert mock_model.sent_messages == ["guardrail triggered: Reject"]
+            assert mock_model.interrupts_called == 1
+        finally:
+            await session.close()
 
     @pytest.mark.asyncio
     async def test_transcript_delta_triggers_guardrail_at_threshold(
