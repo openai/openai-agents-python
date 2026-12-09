@@ -65,8 +65,9 @@ class ToolArgumentsDelta:
     """A provisional argument fragment from one model request attempt.
 
     Match fragments by `request_id` and `item_id`. A retry has a new
-    `request_id`, even if the provider reuses its item or call IDs. Discard
-    unfinished attempts; the completed tool item remains authoritative.
+    `request_id`, even if the provider reuses its item or call IDs. For
+    Chat Completions, the SDK derives `item_id` from the output index.
+    Discard unfinished attempts. The completed call remains authoritative.
     """
 
     request_id: str

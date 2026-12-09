@@ -274,14 +274,18 @@ def test_argument_hook_alone_filters_internal_calls_and_does_not_synthesize_frag
             count += 1
             if count == 1:
                 # Added-only native/internal calls must never escape through the hook.
-                for name, namespace in [("exec_command", None), ("render", "internal")]:
+                for name, namespace in [
+                    ("exec_command", None),
+                    ("render", "internal"),
+                    ("render", "direct_tools"),
+                ]:
                     for event in function_events(complete=False, name=name, namespace=namespace):
                         if event["type"] == "response.output_item.added":
                             event["item"]["id"] = name + str(namespace)
                         if event["type"] == "response.function_call_arguments.delta":
                             event["item_id"] = name + str(namespace)
                         yield event
-                for event in function_events():
+                for event in function_events(namespace="functions"):
                     yield event
             else:
                 for event in answer_events():
@@ -293,6 +297,7 @@ def test_argument_hook_alone_filters_internal_calls_and_does_not_synthesize_frag
         )
         assert result.output_text == "Done."
         assert [event.name for event in fragments] == ["render", "render"]
+        assert [event.namespace for event in fragments] == ["functions", "functions"]
         fragments.clear()
         count = 0
 
@@ -530,6 +535,51 @@ def test_child_function_fragments_stay_private(mock_model):
     )
 
 
+def test_compaction_cannot_publish_arguments_and_restores_the_turn_hook(mock_model):
+    from openai_agents.codex import InMemorySessionStorage
+
+    fragments, executed = [], []
+
+    @function_tool
+    def render(text: str) -> str:
+        executed.append(text)
+        return text
+
+    class Hooks(RunHooks):
+        async def on_tool_arguments_delta(self, _context, _agent, event):
+            fragments.append(event.delta)
+
+    mock_model.reply("First.")
+    # A compaction response can contain a provisional call before the summary.
+    mock_model.events(
+        *function_events(complete=False, prefix="private-compaction"),
+        {
+            "type": "response.output_item.done",
+            "output_index": 1,
+            "item": {"type": "compaction", "id": "summary", "encrypted_content": "safe"},
+        },
+        completed(),
+    )
+    mock_model.events(*function_events())
+    mock_model.reply("Done.")
+
+    async def run():
+        agent = Agent(model="test", tools=[render], tool_mode="direct", subagents=False)
+        async with agent.session(
+            environment=None, storage=InMemorySessionStorage(), hooks=Hooks()
+        ) as session:
+            await session.run("First.")
+            await session.compact()
+            assert not executed
+            result = await session.run("Render.")
+            assert result.output_text == "Done."
+
+    asyncio.run(asyncio.wait_for(run(), 20))
+    assert any(i.get("type") == "compaction_trigger" for i in mock_model.requests[1]["input"])
+    assert fragments == ['{"text":', '"héllo"}']
+    assert executed == ["héllo"]
+
+
 def test_interleaved_calls_keep_their_own_item_and_call_id(mock_model):
     async def run():
         observed, executed, count = [], [], 0
@@ -592,7 +642,8 @@ def test_interleaved_calls_keep_their_own_item_and_call_id(mock_model):
     assert not mock_model.requests
 
 
-def test_uncorrelated_fragment_fails_without_observing_or_executing(mock_model):
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_uncorrelated_fragment_fails_without_observing_or_executing(mock_model, duplicate):
     from openai_agents.codex import RunError
 
     async def run():
@@ -601,14 +652,23 @@ def test_uncorrelated_fragment_fails_without_observing_or_executing(mock_model):
                 pytest.fail("An uncorrelated fragment must not be delivered")
 
         async def adapter(_request):
+            if duplicate:
+                # An ordinary callback must supply distinct IDs, even at different indices.
+                _, added, _ = function_events(complete=False)
+                yield added
+                yield {**added, "output_index": 1}
             yield {
                 "type": "response.function_call_arguments.delta",
-                "item_id": "unknown",
+                "item_id": "fn_same" if duplicate else "unknown",
                 "delta": "private-invalid-fragment",
             }
 
+        @function_tool
+        def render() -> str:
+            pytest.fail("An uncorrelated fragment must not execute")
+
         with pytest.raises(RunError) as error:
-            await Agent(model="test", subagents=False).run(
+            await Agent(model="test", tools=[render], tool_mode="direct", subagents=False).run(
                 "Answer.", provider=CallbackProvider(adapter=adapter), hooks=Hooks()
             )
         assert "private-invalid-fragment" not in str(error.value)

@@ -410,8 +410,10 @@ class Session:
     async def _read_compaction(self, turn: _Turn) -> BaseException | None:
         relay = self._engine._filter
         observe = relay.observe if relay is not None else None
+        observe_arguments = relay.observe_arguments if relay is not None else None
         if relay is not None:
             relay.observe = None
+            relay.observe_arguments = None
         try:
             async with self._lock() as record:
                 if record.state != self._state:
@@ -437,6 +439,7 @@ class Session:
         finally:
             if relay is not None:
                 relay.observe = observe
+                relay.observe_arguments = observe_arguments
             self._turn = None
 
     async def run(
@@ -744,13 +747,13 @@ class Session:
         # Only application functions are public. Native and namespaced internal
         # tools can also produce function-call events in the provider stream.
         tool = self._callbacks.functions.get(event.name)
-        expected_namespace = (
-            "direct_tools"
+        allowed_namespaces = (
+            ("direct_tools",)
             if getattr(tool, "direct_only", False) is True
             and self._callbacks.agent.tool_mode != "direct"
-            else None
+            else (None, "functions")
         )
-        if tool is None or event.namespace != expected_namespace:
+        if tool is None or event.namespace not in allowed_namespaces:
             return
         try:
             await self._hooks.on_tool_arguments_delta(self._context, self._callbacks.agent, event)

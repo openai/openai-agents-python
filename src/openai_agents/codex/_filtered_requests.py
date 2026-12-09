@@ -16,6 +16,7 @@ import h11
 import httpx2
 
 from openai_agents.codex._remote_history import _MAX_REQUEST_BYTES, RemoteHistory
+from openai_agents.codex.chat_completions import ChatCompletionsProvider
 from openai_agents.codex.hooks import ModelRequest, ToolArgumentsDelta
 from openai_agents.codex.model_input import ModelInput, ModelInputFilter
 from openai_agents.codex.provider import CallbackProvider, ResponsesProvider
@@ -311,7 +312,11 @@ class _FilteredRequests:
                 if self.observe_arguments is not None:
                     from openai_agents.codex._tool_arguments import _ToolArgumentsObserver
 
-                    arguments = _ToolArgumentsObserver(request, self.observe_arguments)
+                    arguments = _ToolArgumentsObserver(
+                        request,
+                        self.observe_arguments,
+                        chat_completions=isinstance(route.provider, ChatCompletionsProvider),
+                    )
                 if self.observe is not None:
                     await self.observe(generation, request)
             if writer.is_closing():
