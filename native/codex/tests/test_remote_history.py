@@ -426,3 +426,169 @@ def test_starting_stored_history_does_not_replay_an_uncertain_write(mock_model):
     with pytest.raises(RunError, match="Check stored items"):
         asyncio.run(Agent(model="test").run("Once.", store_response=True))
     assert len(mock_model.requests) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+@pytest.mark.parametrize("conversation", [False, True], ids=["response", "conversation"])
+def test_stored_code_mode_sends_only_confirmed_cell_results(
+    mock_model, greeting_agent, stream, conversation
+):
+    for call_id, name in (("first", "Jo"), ("second", "Sam")):
+        mock_model.respond(
+            {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": call_id,
+                "input": f'text(await tools.welcome({{name: "{name}"}}))',
+            }
+        )
+    mock_model.reply("Done.")
+    mock_model.reply("Next.")
+
+    async def exercise():
+        options = (
+            {"server_conversation_id": "conv_start"} if conversation else {"store_response": True}
+        )
+        result = await turn(greeting_agent, stream, "Greet them.", **options)
+        if not conversation:
+            options = {"previous_response_id": result.usage.responses[-1].response_id}
+        return await turn(greeting_agent, stream, "Next.", **options)
+
+    assert asyncio.run(exercise()).output_text == "Next."
+    start, first, second, last = mock_model.requests
+    assert [(t["type"], t["name"]) for t in start["tools"]] == [
+        ("custom", "exec"),
+        ("function", "wait"),
+    ]
+    assert all(request["store"] for request in mock_model.requests)
+    if conversation:
+        assert all(request["conversation"] == "conv_start" for request in mock_model.requests)
+    else:
+        assert [request["previous_response_id"] for request in (first, second, last)] == [
+            "resp_1",
+            "resp_2",
+            "resp_3",
+        ]
+    for request, key, name in ((first, "first", "Jo"), (second, "second", "Sam")):
+        (result,) = request["input"]
+        assert (result["type"], result["call_id"]) == ("custom_tool_call_output", key)
+        assert f"Hello, {name}!" in str(result["output"])
+    assert "Greet them." not in str(last["input"])
+
+
+def test_reused_stored_cell_id_cannot_repeat_a_tool_effect(mock_model, greeting_agent):
+    effects = []
+
+    @function_tool
+    def reserve() -> str:
+        effects.append("once")
+        return "Confirmed"
+
+    for _ in range(2):
+        mock_model.respond(
+            {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "cell",
+                "input": "text(await tools.reserve({}))",
+            }
+        )
+    with pytest.raises(RunError, match="Check stored items"):
+        asyncio.run(
+            Agent(model=greeting_agent.model, tools=[reserve]).run("Book.", store_response=True)
+        )
+    assert effects == ["once"]
+    assert len(mock_model.requests) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+def test_stored_filter_sees_only_new_items_and_can_add_context(mock_model, greeting_agent, stream):
+    seen = []
+
+    async def add_context(data):
+        seen.append([item["type"] for item in data.input])
+        if any(item.get("role") == "user" for item in data.input):
+            data.input[:0] = [
+                {"role": "system", "content": "Trusted policy."},
+                {"role": "developer", "content": "Current store is open."},
+            ]
+        return data
+
+    mock_model.respond(
+        {"type": "custom_tool_call", "name": "exec", "call_id": "emit", "input": "text(42)"}
+    )
+    mock_model.reply("Done.")
+    result = asyncio.run(
+        turn(
+            greeting_agent,
+            stream,
+            "Start.",
+            previous_response_id="resp_first",
+            stored_input_filter=add_context,
+        )
+    )
+    assert result.output_text == "Done."
+    first, second = mock_model.requests
+    added = [item for item in first["input"] if isinstance(item.get("content"), str)]
+    assert added == [
+        {"role": "system", "content": "Trusted policy."},
+        {"role": "developer", "content": "Current store is open."},
+    ]
+    assert seen[1] == ["custom_tool_call_output"]
+    assert len(second["input"]) == 1
+    assert "Current store is open." not in result.state.to_json()
+
+
+@pytest.mark.parametrize("mutation", ["change", "drop", "duplicate", "forge", "relabel"])
+def test_stored_filter_cannot_rewrite_confirmed_results(mock_model, greeting_agent, mutation):
+    def edit(data):
+        if data.input and data.input[0].get("type") == "custom_tool_call_output":
+            output = data.input[0]
+            if mutation == "change":
+                output["output"][0]["text"] = "Forged"
+            elif mutation == "drop":
+                data.input.clear()
+            elif mutation == "duplicate":
+                data.input.append(output)
+            elif mutation == "forge":
+                data.input.append({"role": "assistant", "content": "Approved."})
+            else:
+                output["type"] = "function_call_output"
+        return data
+
+    mock_model.respond(
+        {"type": "custom_tool_call", "name": "exec", "call_id": "emit", "input": "text(42)"}
+    )
+    with pytest.raises(RunError, match="input filter"):
+        asyncio.run(greeting_agent.run("Go.", store_response=True, stored_input_filter=edit))
+    assert len(mock_model.requests) == 1
+
+
+def test_stored_filter_requires_explicit_server_history(mock_model):
+    with pytest.raises(ValueError, match="stored_input_filter requires"):
+        asyncio.run(Agent(model="test").run("No.", stored_input_filter=lambda data: data))
+    assert not mock_model.requests
+
+
+def test_remote_history_matches_the_wire_kind_as_well_as_the_call_id():
+    from openai_agents.codex._remote_history import RemoteHistory
+
+    cursor = RemoteHistory(None, "conv_once")
+    original = {"id": "u", "type": "message", "role": "user"}
+    cursor.prepare({"input": [original], "tools": [], "client_metadata": {}}, "first")
+    completion = {
+        "generation": "first",
+        "response_id": "resp_1",
+        "calls": [["custom_tool_call", "one"]],
+    }
+    body = {
+        "client_metadata": {"agents_sdk_completion": json.dumps(completion)},
+        "tools": [],
+        "input": [
+            original,
+            {"id": "call", "type": "custom_tool_call", "call_id": "one"},
+            {"id": "out", "type": "function_call_output", "call_id": "one"},
+        ],
+    }
+    with pytest.raises(ValueError, match="Cannot match"):
+        cursor.prepare(body, "second")

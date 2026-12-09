@@ -859,6 +859,8 @@ class Engine:
         )
         if self._filter is not None and self._filter.history is not None:
             params["remote_history"] = True
+            # Some models otherwise add collaboration tools when local functions are present.
+            params["subagents"] = False
         opened = await self._request("handoff" if handoff else "open", params)
         if not handoff:
             snapshot: dict[str, Any] = state or {}
@@ -979,8 +981,6 @@ class Engine:
                     del reply
                     continue
                 if reply.get("method") == "callback/request":
-                    if self._filter is not None and self._filter.history is not None:
-                        self._filter.history.reserve_call(reply["params"]["call_id"])
                     control.dispatch(callbacks, reply, self._function_limit)
                     continue
                 if reply.get("method") == "callback/cancel":
