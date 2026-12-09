@@ -1,8 +1,8 @@
 import asyncio
 import os
-import shutil
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -29,12 +29,6 @@ def _choose_port() -> int:
 
 @contextmanager
 def local_sse_server() -> Iterator[str]:
-    if not shutil.which("uv"):
-        raise RuntimeError(
-            "uv is not installed. Please install it: "
-            "https://docs.astral.sh/uv/getting-started/installation/"
-        )
-
     sse_port = _choose_port()
     sse_url = f"http://{SSE_HOST}:{sse_port}/sse"
     server_file = Path(__file__).resolve().parents[1] / "sse_example" / "server.py"
@@ -46,7 +40,7 @@ def local_sse_server() -> Iterator[str]:
     process: subprocess.Popen[Any] | None = None
 
     try:
-        process = subprocess.Popen(["uv", "run", str(server_file)], env=env)
+        process = subprocess.Popen([sys.executable, str(server_file)], env=env)
         time.sleep(3)
         yield sse_url
     finally:

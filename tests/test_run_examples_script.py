@@ -233,6 +233,33 @@ def test_example_command_runs_python_unbuffered(monkeypatch) -> None:
     assert example.command == ["uv", "run", "python", "-u", "-m", "examples.basic.hello_world"]
 
 
+def test_local_mcp_examples_use_v2_without_conflicting_extras(monkeypatch) -> None:
+    monkeypatch.setenv("EXAMPLES_UV_EXTRAS", "blaxel")
+    for module in (
+        "examples.mcp.manager_example.smoke_test",
+        "examples.mcp.sse_example.main",
+        "examples.mcp.sse_remote_example.main",
+        "examples.mcp.streamablehttp_custom_client_example.main",
+        "examples.mcp.streamablehttp_example.main",
+        "examples.sandbox.sandbox_agent_with_tools",
+    ):
+        path = run_examples.ROOT_DIR.joinpath(*module.split(".")).with_suffix(".py")
+        assert run_examples.ExampleScript(path).command == [
+            "uv",
+            "run",
+            "--isolated",
+            "--with",
+            "mcp==2.3.0",
+            "python",
+            "-u",
+            "-m",
+            module,
+        ]
+
+    filesystem = run_examples.ROOT_DIR / "examples/mcp/filesystem_example/main.py"
+    assert run_examples.ExampleScript(filesystem).command[:4] == ["uv", "run", "--extra", "blaxel"]
+
+
 @pytest.mark.parametrize("extras", ["", "litellm"])
 def test_decisions_runner_applies_native_client_override(
     monkeypatch, tmp_path, capsys, extras
