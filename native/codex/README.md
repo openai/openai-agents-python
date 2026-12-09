@@ -1,6 +1,6 @@
 # Install v1 and run a Codex session
 
-The [OpenAI Agents SDK GitHub release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.5) provides platform wheels with the Codex engine. pip installs the matching helper binaries.
+The [OpenAI Agents SDK GitHub release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.6) provides platform wheels with the Codex engine. pip installs the matching helper binaries.
 
 - [Install v1](#install-v1) and [run a first turn](#run-your-first-turn).
 - [Save conversations](#run-and-resume-a-conversation) and [choose an executor](#choose-where-to-run-commands).
@@ -51,7 +51,7 @@ python -I -c "from openai_agents import __version__; print(__version__)"
 python -I -m openai_agents.codex
 ```
 
-The first command prints the SDK version, `1.0.0a5`. The second loads the native extension and prints the Codex version, `0.172.0`. Neither command needs an API key or makes a model request.
+The first command prints the SDK version, `1.0.0a6`. The second loads the native extension and prints the Codex version, `0.173.0`. Neither command needs an API key or makes a model request.
 
 ## Run your first turn
 
@@ -77,11 +77,11 @@ asyncio.run(main())
 
 Expect the name of a neighborhood, such as Alfama. Use [`agent.stream()`](../../docs/v1/streaming.md) for live events or `agent.session()` for follow-up turns.
 
-In alpha.5, custom `instructions` replace the default Codex prompt. Omit `instructions` or pass `None` to keep the default. To append your instructions to the default prompt, set `instructions_mode="codex"`.
+Custom `instructions` replace the default Codex prompt. Omit `instructions` or pass `None` to keep the default. To append your instructions to the default prompt, set `instructions_mode="codex"`.
 
 ### Use your ChatGPT plan
 
-Install a build from this branch in a virtual environment. ChatGPT sign-in is unavailable in alpha.5.
+You can sign in with ChatGPT using the [alpha.6 wheel](#install-from-a-github-release).
 
 If you already signed in to Codex with ChatGPT, reuse that login. Otherwise, sign in through a browser with the CLI included in the SDK. Use Python's isolated mode (`-I`) so Python ignores the current directory and `PYTHONPATH` when it loads the SDK and CLI.
 
@@ -115,10 +115,7 @@ You can also pass `provider=ChatGPTProvider()` to `stream()`. Pass it again when
 
 ### Limit model calls
 
-Codex defaults to 10 model calls per run only in alpha.5. Builds from this
-branch default to `max_turns=None`, so runs have no model call limit, as in
-alpha.4. To remove the limit on alpha.5, pass `max_turns=None` explicitly.
-The Classic runner still defaults to 10.
+In alpha.6, Codex sets no limit on model calls by default (`max_turns=None`). The default in alpha.5 was 10 calls per run. The Classic runner still defaults to 10.
 
 If your app accepts untrusted prompts, set a finite limit. A tool or handoff
 loop can keep incurring charges. For example, to limit a run to 10 model

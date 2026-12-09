@@ -18,7 +18,7 @@ Use `await agent.run(prompt)` for a completed turn or [stream events](streaming.
 
 ## Set the model call limit
 
-Codex defaults to 10 model calls per run only in alpha.5. [Builds from the `v1-alpha` branch](https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#limit-model-calls) restore the alpha.4 behavior. With `max_turns=None` as the default, Codex can make as many model calls as the task needs. The Classic runner still defaults to 10.
+In alpha.6, Codex sets no limit on model calls by default (`max_turns=None`). The default in alpha.5 was 10 calls per run. The Classic runner still defaults to 10.
 
 The meeting example above uses two model calls, even though the first asks for two tools. Handoffs share the limit. Each new `run()` or `stream()` starts with a fresh count.
 
@@ -32,11 +32,11 @@ If the next model call would exceed the limit, the SDK raises `openai_agents.cod
 
 Set `instructions` on `Agent` for guidance across turns. Pass each task to `agent.run()`.
 
-In alpha.5, custom instructions replace the Codex base prompt by default. For example, `instructions="Use metric units."` makes that sentence the base prompt. Omit `instructions` or pass `None` to keep the default prompt. Set `instructions=""` to clear the base prompt.
+Custom instructions replace the Codex base prompt by default. For example, `instructions="Use metric units."` makes that sentence the base prompt. Omit `instructions` or pass `None` to keep the default prompt. Set `instructions=""` to clear the base prompt.
 
 To append instructions to the default prompt, set `instructions_mode="codex"`. In this mode, an empty string keeps the default prompt.
 
-The SDK adapts the [bundled Codex prompts](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/models.json) to start with "You are an AI agent." Codex sends permission and skill instructions separately, even if you replace or clear the base prompt.
+The SDK adapts the [bundled Codex prompts](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/models-manager/models.json) to start with "You are an AI agent." Codex sends permission and skill instructions separately, even if you replace or clear the base prompt.
 
 ## Where code runs
 

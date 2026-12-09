@@ -66,7 +66,7 @@ extra:
   generator: false
   language: en
   alternate: []
-  release_tag: v1.0.0-alpha.5
+  release_tag: v1.0.0-alpha.6
 nav:
   - Get started:
       - Overview: index.md
@@ -84,6 +84,8 @@ nav:
           - Agent and Runner: ref/codex/agent.md
           - Model input: ref/codex/model_input.md
           - Provider: ref/codex/provider.md
+          - Chat Completions: ref/codex/chat_completions.md
+          - WAV input: ref/codex/audio.md
           - Input guardrails: ref/codex/input_guardrail.md
           - Output guardrails: ref/codex/output_guardrail.md
           - Results: ref/codex/result.md

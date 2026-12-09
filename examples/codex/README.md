@@ -1,15 +1,13 @@
 # Codex examples
 
-Install the OpenAI Agents SDK from the [GitHub release wheel](../../docs/v1/quickstart.md), then try a sandbox workflow or [trace a run offline](#application-workflows).
+Follow **Install alpha.6** in the [OpenAI Agents SDK release notes](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.6). Then try a sandbox workflow or [trace a run offline](#application-workflows).
 
 ## Get the examples
 
-The release tag includes the scripts in `examples/codex/`. The wheel does not include this directory.
-
-Keep the quickstart's virtual environment active. Clone the release tag and enter the repository root.
+The SDK wheel omits the `examples/codex/` directory. Keep your [virtual environment](../../docs/v1/quickstart.md#1-choose-a-python-environment) active, clone the release tag, and enter the repository root.
 
 ```sh
-git clone --depth 1 --branch v1.0.0-alpha.5 https://github.com/openai/openai-agents-python.git
+git clone --depth 1 --branch v1.0.0-alpha.6 https://github.com/openai/openai-agents-python.git
 cd openai-agents-python
 ```
 
@@ -21,7 +19,7 @@ To check the import, run [`check_install.py`](check_install.py). It prints the l
 python examples/codex/check_install.py
 ```
 
-Before you run the examples, [check the SDK and Codex versions](../../docs/v1/quickstart.md#3-check-the-installation). Expect SDK `1.0.0a5` and Codex `0.172.0`. These checks work offline.
+Before you run the examples, [check the SDK and Codex versions](../../docs/v1/quickstart.md#3-check-the-installation). Expect SDK `1.0.0a6` and Codex `0.173.0`. These checks work offline.
 
 ## Run a sandbox example
 
@@ -71,7 +69,9 @@ For per-call replay on Temporal 1.28.0, see [Use Codex with existing Temporal ac
 
 ### Diagnose a turn that stops producing events
 
-Use an SDK build that includes `ChatGPTProvider` and a matching example checkout. Run [the turn diagnostics example](diagnose_turn.py) offline first. It calls a read-only fixture tool, checks a structured answer, and prints progress as JSON lines.
+The alpha.6 checkout predates this example. Save [the diagnostics script](https://github.com/openai/openai-agents-python/blob/17a767669be25f935a68bb0481607e5b63e68e18/examples/codex/diagnose_turn.py) as `examples/codex/diagnose_turn.py` in that checkout.
+
+Run the example offline first. It calls a read-only fixture tool, checks a structured answer, and prints progress as JSON lines.
 
 ```sh
 python examples/codex/diagnose_turn.py

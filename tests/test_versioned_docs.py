@@ -148,11 +148,13 @@ def test_v1_install_pages_offer_the_same_verified_wheels() -> None:
 
     def wheels(page: str) -> list[str]:
         markdown = (root / page).read_text(encoding="utf-8")
+        assert "`1.0.0a6`" in markdown
+        assert "`0.173.0`" in markdown
         return re.findall(r'https://[^\s"]+\.whl[^\s"]*', markdown)
 
     expected = wheels("docs/v1/quickstart.md")
     assert len(expected) == len(set(expected)) == 4
-    assert all("/v1.0.0-alpha.5/openai_agents-1.0.0a5-" in url for url in expected)
+    assert all("/v1.0.0-alpha.6/openai_agents-1.0.0a6-" in url for url in expected)
     assert all(re.search(r"#sha256=[a-f0-9]{64}$", url) for url in expected)
     assert wheels("README.md") == expected
     assert wheels("docs/v1/index.md") == expected
@@ -307,15 +309,15 @@ def test_v1_build_reads_python_source_without_importing_it(tmp_path: Path) -> No
     agent = (site / "ref/codex/agent/index.html").read_text()
     assert "Agent from this checkout." in agent
     assert 'href="../../../quickstart/#5-run-the-tutor"' in agent
-    assert 'blob/v1.0.0-alpha.5/src/openai_agents/codex/agent.py"' in agent
+    assert 'blob/v1.0.0-alpha.6/src/openai_agents/codex/agent.py"' in agent
     assert "Download Markdown" not in agent
     # A new module may appear in search before the sidebar lists it.
     new = (site / "ref/codex/new_feature/index.html").read_text()
-    assert "Alpha.5 does not include" in new
+    assert "Alpha.6 does not include" in new
     assert 'blob/v1-alpha/src/openai_agents/codex/new_feature.py"' in new
-    assert 'blob/v1.0.0-alpha.5/src/openai_agents/codex/new_feature.py"' not in new
+    assert 'blob/v1.0.0-alpha.6/src/openai_agents/codex/new_feature.py"' not in new
     testing = (site / "ref/codex/testing/index.html").read_text()
-    assert 'blob/v1.0.0-alpha.5/src/openai_agents/codex/testing.py"' in testing
+    assert 'blob/v1.0.0-alpha.6/src/openai_agents/codex/testing.py"' in testing
     assert 'examples/codex/README.md#keep-a-session-with-one-owner-offline"' in testing
     assert "An authored note with literal <code>{{ example }}</code> text." in testing
     events = (site / "ref/codex/events/index.html").read_text()
