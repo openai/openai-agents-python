@@ -51,7 +51,7 @@ print(result.output_text)
 
 ## Installation
 
-Use standard 64-bit CPython 3.10–3.14. Install the OpenAI Agents SDK from the [GitHub release wheels](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.5), which include the Codex runtime. A plain `pip install openai-agents` can install v0.
+Use standard 64-bit CPython 3.10–3.14. Install the OpenAI Agents SDK from the [alpha.6 release wheels](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.6), which include the Codex runtime. A plain `pip install openai-agents` can install v0.
 
 Open a terminal in a new folder. Choose your platform to create a virtual environment, install the SDK, and check it offline. The macOS wheel requires Apple Silicon.
 
@@ -60,7 +60,7 @@ Open a terminal in a new folder. Choose your platform to create a virtual enviro
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-macosx_11_0_arm64.whl#sha256=a020465f056e8e5fcd31b0d5cf88b5b472c91b6d86344c88ef59b2e0a5f42355"
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-macosx_11_0_arm64.whl#sha256=d5c33cfc5e437daa2b6c14100fdb7404a2d828163615425bbd9c7d4055e4b9bb"
 .venv/bin/python -I -c "from openai_agents import __version__; print(__version__)"
 .venv/bin/python -I -m openai_agents.codex
 ```
@@ -72,7 +72,7 @@ python3 -m venv .venv
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=71a21c645ad38d2604cdc7edf4b23cdd50d93b73e63c4393e541e1d19f925537"
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=413ba61eddf2dc6a1a8162c72f6e9c803ecf93687c5b51f1fda4151856552f8d"
 .venv/bin/python -I -c "from openai_agents import __version__; print(__version__)"
 .venv/bin/python -I -m openai_agents.codex
 ```
@@ -84,7 +84,7 @@ python3 -m venv .venv
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=2126cf2648a3850fc25f65f5fd649dec98f02212dbd8ebd8441d779bc069c604"
+.venv/bin/python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=39eee4ebb696b41abc56a9b642cbeaa2b33988737f792a96879b0beacb8d199f"
 .venv/bin/python -I -c "from openai_agents import __version__; print(__version__)"
 .venv/bin/python -I -m openai_agents.codex
 ```
@@ -96,14 +96,14 @@ python3 -m venv .venv
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-win_amd64.whl#sha256=60b1a0d786c72f73a483e0f4838b3321cd086a4592f4db24e5df86f0bb5a4dbc"
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-win_amd64.whl#sha256=d8aac749b7dd75c0b41b8f599709d0f79b6909b2225a0c28e7cbba4b62aecb99"
 .\.venv\Scripts\python.exe -I -c "from openai_agents import __version__; print(__version__)"
 .\.venv\Scripts\python.exe -I -m openai_agents.codex
 ```
 
 </details>
 
-The last two commands should print `1.0.0a5` for the SDK and `0.172.0` for the Codex runtime. If a command fails, [troubleshoot setup](quickstart.md#troubleshoot-setup) before continuing.
+The last two commands should print `1.0.0a6` for the SDK and `0.173.0` for the Codex runtime. If a command fails, [troubleshoot setup](quickstart.md#troubleshoot-setup) before continuing.
 
 ### Run the example
 
@@ -157,7 +157,7 @@ Run the script with your virtual environment's Python. It sends the prompt and t
 - [Call a specialist agent as a tool](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md#trace-a-reviewed-result-offline).
 - [Choose which MCP tools to expose](https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/tool_access.md#expose-selected-mcp-tools).
 
-In alpha.5, [custom instructions](runtime.md#set-agent-instructions) replace the default Codex prompt. To append your instructions to that prompt, set `instructions_mode="codex"`. See the [Codex API reference](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/) for details.
+[Custom instructions](runtime.md#set-agent-instructions) replace the default Codex prompt. To append your instructions to that prompt, set `instructions_mode="codex"`. See the [Codex API reference](https://openai.github.io/openai-agents-python/beta/v1/ref/codex/) for details.
 
 <a id="choose-an-interface"></a>
 <a id="choose-an-agent-product"></a>

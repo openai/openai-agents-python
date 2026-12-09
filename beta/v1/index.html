@@ -948,6 +948,62 @@
   
   
     <li class="md-nav__item">
+      <a href="ref/codex/chat_completions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat Completions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="ref/codex/audio/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    WAV input
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="ref/codex/input_guardrail/" class="md-nav__link">
         
   
@@ -2154,12 +2210,12 @@
 </span></code></pre></div>
 <p><strong>11:00 UTC</strong> is the only time both people are free. The model gets the times by calling <code>open_slots</code> for each person. <a href="runtime/#one-turn-of-the-agent-loop">See how the agent loop works</a>.</p>
 <h2 id="installation">Installation</h2>
-<p>Use standard 64-bit CPython 3.10–3.14. Install the OpenAI Agents SDK from the <a href="https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.5">GitHub release wheels</a>, which include the Codex runtime. A plain <code>pip install openai-agents</code> can install v0.</p>
+<p>Use standard 64-bit CPython 3.10–3.14. Install the OpenAI Agents SDK from the <a href="https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.6">alpha.6 release wheels</a>, which include the Codex runtime. A plain <code>pip install openai-agents</code> can install v0.</p>
 <p>Open a terminal in a new folder. Choose your platform to create a virtual environment, install the SDK, and check it offline. The macOS wheel requires Apple Silicon.</p>
 <details class="install">
 <summary>macOS 11 or newer (Apple Silicon)</summary>
 <div class="language-sh highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>python3<span class="w"> </span>-m<span class="w"> </span>venv<span class="w"> </span>.venv
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>.venv/bin/python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>--only-binary<span class="o">=</span>:all:<span class="w"> </span><span class="s2">&quot;https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-macosx_11_0_arm64.whl#sha256=a020465f056e8e5fcd31b0d5cf88b5b472c91b6d86344c88ef59b2e0a5f42355&quot;</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>.venv/bin/python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>--only-binary<span class="o">=</span>:all:<span class="w"> </span><span class="s2">&quot;https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-macosx_11_0_arm64.whl#sha256=d5c33cfc5e437daa2b6c14100fdb7404a2d828163615425bbd9c7d4055e4b9bb&quot;</span>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>.venv/bin/python<span class="w"> </span>-I<span class="w"> </span>-c<span class="w"> </span><span class="s2">&quot;from openai_agents import __version__; print(__version__)&quot;</span>
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>.venv/bin/python<span class="w"> </span>-I<span class="w"> </span>-m<span class="w"> </span>openai_agents.codex
 </span></code></pre></div>
@@ -2167,7 +2223,7 @@
 <details class="install">
 <summary>Linux x86-64 (glibc 2.28 or newer)</summary>
 <div class="language-sh highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>python3<span class="w"> </span>-m<span class="w"> </span>venv<span class="w"> </span>.venv
-</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>.venv/bin/python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>--only-binary<span class="o">=</span>:all:<span class="w"> </span><span class="s2">&quot;https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=71a21c645ad38d2604cdc7edf4b23cdd50d93b73e63c4393e541e1d19f925537&quot;</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>.venv/bin/python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>--only-binary<span class="o">=</span>:all:<span class="w"> </span><span class="s2">&quot;https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=413ba61eddf2dc6a1a8162c72f6e9c803ecf93687c5b51f1fda4151856552f8d&quot;</span>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>.venv/bin/python<span class="w"> </span>-I<span class="w"> </span>-c<span class="w"> </span><span class="s2">&quot;from openai_agents import __version__; print(__version__)&quot;</span>
 </span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>.venv/bin/python<span class="w"> </span>-I<span class="w"> </span>-m<span class="w"> </span>openai_agents.codex
 </span></code></pre></div>
@@ -2175,7 +2231,7 @@
 <details class="install">
 <summary>Linux ARM64 (glibc 2.28 or newer)</summary>
 <div class="language-sh highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>python3<span class="w"> </span>-m<span class="w"> </span>venv<span class="w"> </span>.venv
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>.venv/bin/python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>--only-binary<span class="o">=</span>:all:<span class="w"> </span><span class="s2">&quot;https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=2126cf2648a3850fc25f65f5fd649dec98f02212dbd8ebd8441d779bc069c604&quot;</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>.venv/bin/python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>--only-binary<span class="o">=</span>:all:<span class="w"> </span><span class="s2">&quot;https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=39eee4ebb696b41abc56a9b642cbeaa2b33988737f792a96879b0beacb8d199f&quot;</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>.venv/bin/python<span class="w"> </span>-I<span class="w"> </span>-c<span class="w"> </span><span class="s2">&quot;from openai_agents import __version__; print(__version__)&quot;</span>
 </span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>.venv/bin/python<span class="w"> </span>-I<span class="w"> </span>-m<span class="w"> </span>openai_agents.codex
 </span></code></pre></div>
@@ -2183,12 +2239,12 @@
 <details class="install">
 <summary>Windows x64</summary>
 <div class="language-powershell highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">py</span> <span class="p">-</span><span class="n">3</span> <span class="n">-m</span> <span class="n">venv</span> <span class="p">.</span><span class="n">venv</span>
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="p">.\.</span><span class="n">venv</span><span class="p">\</span><span class="n">Scripts</span><span class="p">\</span><span class="n">python</span><span class="p">.</span><span class="n">exe</span> <span class="n">-m</span> <span class="n">pip</span> <span class="n">install</span> <span class="p">-</span><span class="n">-only-binary</span><span class="p">=:</span><span class="n">all</span><span class="p">:</span> <span class="s2">&quot;https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-win_amd64.whl#sha256=60b1a0d786c72f73a483e0f4838b3321cd086a4592f4db24e5df86f0bb5a4dbc&quot;</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="p">.\.</span><span class="n">venv</span><span class="p">\</span><span class="n">Scripts</span><span class="p">\</span><span class="n">python</span><span class="p">.</span><span class="n">exe</span> <span class="n">-m</span> <span class="n">pip</span> <span class="n">install</span> <span class="p">-</span><span class="n">-only-binary</span><span class="p">=:</span><span class="n">all</span><span class="p">:</span> <span class="s2">&quot;https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-win_amd64.whl#sha256=d8aac749b7dd75c0b41b8f599709d0f79b6909b2225a0c28e7cbba4b62aecb99&quot;</span>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="p">.\.</span><span class="n">venv</span><span class="p">\</span><span class="n">Scripts</span><span class="p">\</span><span class="n">python</span><span class="p">.</span><span class="n">exe</span> <span class="n">-I</span> <span class="n">-c</span> <span class="s2">&quot;from openai_agents import __version__; print(__version__)&quot;</span>
 </span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="p">.\.</span><span class="n">venv</span><span class="p">\</span><span class="n">Scripts</span><span class="p">\</span><span class="n">python</span><span class="p">.</span><span class="n">exe</span> <span class="n">-I</span> <span class="n">-m</span> <span class="n">openai_agents</span><span class="p">.</span><span class="n">codex</span>
 </span></code></pre></div>
 </details>
-<p>The last two commands should print <code>1.0.0a5</code> for the SDK and <code>0.172.0</code> for the Codex runtime. If a command fails, <a href="quickstart/#troubleshoot-setup">troubleshoot setup</a> before continuing.</p>
+<p>The last two commands should print <code>1.0.0a6</code> for the SDK and <code>0.173.0</code> for the Codex runtime. If a command fails, <a href="quickstart/#troubleshoot-setup">troubleshoot setup</a> before continuing.</p>
 <h3 id="run-the-example">Run the example</h3>
 <p>Save <a href="#find-a-meeting-time">the example</a> as <code>meeting.py</code> in that folder. In the same terminal, set <code>OPENAI_API_KEY</code> and <code>OPENAI_MODEL</code>.</p>
 <details class="install">
@@ -2228,7 +2284,7 @@
 <li><a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/README.md#trace-a-reviewed-result-offline">Call a specialist agent as a tool</a>.</li>
 <li><a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/examples/codex/tool_access.md#expose-selected-mcp-tools">Choose which MCP tools to expose</a>.</li>
 </ul>
-<p>In alpha.5, <a href="runtime/#set-agent-instructions">custom instructions</a> replace the default Codex prompt. To append your instructions to that prompt, set <code>instructions_mode="codex"</code>. See the <a href="../v1/ref/codex/">Codex API reference</a> for details.</p>
+<p><a href="runtime/#set-agent-instructions">Custom instructions</a> replace the default Codex prompt. To append your instructions to that prompt, set <code>instructions_mode="codex"</code>. See the <a href="../v1/ref/codex/">Codex API reference</a> for details.</p>
 <p><a id="choose-an-interface"></a>
 <a id="choose-an-agent-product"></a></p>
 <h2 id="where-the-agent-runs">Where the agent runs</h2>

@@ -1428,6 +1428,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../chat_completions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat Completions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../audio/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    WAV input
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../input_guardrail/" class="md-nav__link">
         
   
@@ -3109,10 +3165,10 @@
 
 <p><a id="agent"></a></p>
 <blockquote>
-<p>This reference follows <a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/src/openai_agents/codex/agent.py"><code>openai_agents.codex.agent</code></a> on <code>v1-alpha</code>. Check the <a href="https://github.com/openai/openai-agents-python/blob/v1.0.0-alpha.5/src/openai_agents/codex/agent.py">alpha.5 source</a> for released APIs.</p>
+<p>This reference follows <a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/src/openai_agents/codex/agent.py"><code>openai_agents.codex.agent</code></a> on <code>v1-alpha</code>. Check the <a href="https://github.com/openai/openai-agents-python/blob/v1.0.0-alpha.6/src/openai_agents/codex/agent.py">alpha.6 source</a> for released APIs.</p>
 </blockquote>
 <p><a id="openai_agents.codex.agent.Agent.base_instructions"></a></p>
-<p><a href="../../../quickstart/#5-run-the-tutor">Run a history tutor</a> with <a href="../../../../v1/ref/codex/agent/#openai_agents.codex.agent.Agent"><code>Agent</code></a>. In alpha.5, custom <code>instructions</code> replace the Codex base prompt by default. Omit <code>instructions</code> or pass <code>None</code> to keep the base prompt. Set <code>instructions_mode="codex"</code> to append your instructions to the base prompt.</p>
+<p><a href="../../../quickstart/#5-run-the-tutor">Run a history tutor</a> with <a href="../../../../v1/ref/codex/agent/#openai_agents.codex.agent.Agent"><code>Agent</code></a>. Custom <code>instructions</code> replace the Codex base prompt by default. Omit <code>instructions</code> or pass <code>None</code> to keep the base prompt. Set <code>instructions_mode="codex"</code> to append your instructions to the base prompt.</p>
 <p>Use <code>Agent.as_tool()</code> to expose an agent as a function tool. Each call starts a fresh conversation and returns the child agent's final text by default.</p>
 <p>If you previously used <code>base_instructions</code>, <a href="../../../runtime/#set-agent-instructions">pass that prompt as <code>instructions</code></a>. If you supplied both <code>base_instructions</code> and <code>instructions</code>, join the strings with a blank line and put the base prompt first.</p>
 

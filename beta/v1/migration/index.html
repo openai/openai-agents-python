@@ -900,6 +900,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../ref/codex/chat_completions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat Completions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/audio/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    WAV input
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../ref/codex/input_guardrail/" class="md-nav__link">
         
   
@@ -2016,7 +2072,7 @@
 
 <p><a id="compare-v0-and-v1"></a></p>
 <h1 id="migrating-from-v0">Migrating from v0</h1>
-<p>v0 and v1 of the OpenAI Agents SDK use the same <code>openai-agents</code> distribution name. Keep your v0 dependency lock and <a href="../quickstart/">install v1 in a separate environment</a> using a wheel from the <a href="https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.5">GitHub release</a>. The import selects the runtime. The wheel uses <code>openai_agents</code> and has no <code>agents</code> alias.</p>
+<p>v0 and v1 of the OpenAI Agents SDK use the same <code>openai-agents</code> distribution name. Keep your v0 dependency lock and <a href="../quickstart/">install v1 in a separate environment</a> using a wheel from the <a href="https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.6">GitHub release</a>. The import selects the runtime. The wheel uses <code>openai_agents</code> and has no <code>agents</code> alias.</p>
 <p><a id="keep-a-workflow-on-the-python-loop"></a></p>
 <h2 id="keep-an-existing-workflow-on-classic">Keep an existing workflow on Classic</h2>
 <p>Classic keeps the v0 Python loop. To keep using <code>Agent</code>, <code>Runner</code>, and <code>function_tool</code>, update your import.</p>
@@ -2060,7 +2116,7 @@
 <h2 id="port-a-workflow-to-codex">Port a workflow to Codex</h2>
 <p>Work through one workflow at a time.</p>
 <ol>
-<li><strong>Set the model.</strong> Pass a model ID to <code>Agent</code> and omit the deprecated <code>name</code> argument. In alpha.5, custom <a href="../runtime/#set-agent-instructions">instructions</a> replace the Codex base prompt by default. Omit <code>instructions</code> or pass <code>None</code> to keep the base prompt. To append your instructions to it, set <code>instructions_mode="codex"</code>.</li>
+<li><strong>Set the model.</strong> Pass a model ID to <code>Agent</code> and omit the deprecated <code>name</code> argument. Custom <a href="../runtime/#set-agent-instructions">instructions</a> replace the Codex base prompt by default. Omit <code>instructions</code> or pass <code>None</code> to keep the base prompt. To append your instructions to it, set <code>instructions_mode="codex"</code>.</li>
 <li><strong>Run a turn.</strong> Use <code>await agent.run(prompt)</code> and drop the deprecated Codex <code>Runner</code> import. Classic still uses its own <code>Runner</code>.</li>
 <li><strong>Check the output.</strong> Read <code>result.output_text</code>, which returns text or <code>None</code>. For a typed value, <a href="../results/">validate a JSON answer</a> or keep <code>output_type</code> on Classic.</li>
 <li><strong>Register tools.</strong> Import <code>function_tool</code> from <code>openai_agents.codex</code>. Follow the <a href="../tools/">tool and approval example</a> to register functions and check calls.</li>

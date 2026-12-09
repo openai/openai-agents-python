@@ -900,6 +900,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../ref/codex/chat_completions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat Completions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/audio/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    WAV input
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../ref/codex/input_guardrail/" class="md-nav__link">
         
   
@@ -2035,7 +2091,7 @@
 </span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 <p>Run <code>python followup.py</code>. The second answer should identify the fifth century using the first turn's history.</p>
-<p>The <a href="../runtime/#set-the-model-call-limit">model call limit</a> applies to one turn. To use the same 10-call limit as alpha.5, pass <code>max_turns=10</code> each time you call <code>session.run()</code> or <code>session.stream()</code>. To remove the limit on alpha.5, pass <code>max_turns=None</code>.</p>
+<p>In alpha.6, Codex has no default <a href="../runtime/#set-the-model-call-limit">model call limit</a>. To keep the 10-call limit from alpha.5, pass <code>max_turns=10</code> each time you call <code>session.run()</code> or <code>session.stream()</code>. The count resets each turn.</p>
 <h2 id="reopen-a-session-with-sqlite">Reopen a session with SQLite</h2>
 <p>SQLite lets you return to a conversation after the Python process exits. Save this script as <code>saved.py</code> in a private directory. It writes history to <code>tutor.db</code> in the directory where you run it.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
@@ -2069,7 +2125,7 @@
 <li>Run <code>python saved.py</code> again. Paste the ID and ask <strong>What century was that?</strong> Expect the same ID and an answer identifying the fifth century.</li>
 </ol>
 <p>An unknown ID raises <code>SessionNotFound</code>. Check the ID and the database path. In a shared application, check that the caller can access the session before opening it.</p>
-<p>If you upgrade from alpha.3 to alpha.5, stop all workers that share a Codex SQLite database. Back up the database, then upgrade the workers together. The two versions handle SQLite lock files differently. Keep Classic session databases separate.</p>
+<p>Before upgrading to alpha.6, stop all workers that share a Codex SQLite database. Back up the database, then upgrade the workers together. Alpha.6 handles SQLite lock files differently from alpha.3. Keep Classic session databases separate.</p>
 <h2 id="choose-how-to-continue-later">Choose how to continue later</h2>
 <ul>
 <li><strong>Reopen by SDK session ID.</strong> Use <code>storage=</code> as in the SQLite example. Save <code>session.id</code> before the first turn. After a graceful interruption, the SDK can save a checkpoint of the interrupted turn.</li>

@@ -983,6 +983,62 @@
   
   
     <li class="md-nav__item">
+      <a href="../ref/codex/chat_completions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat Completions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ref/codex/audio/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    WAV input
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../ref/codex/input_guardrail/" class="md-nav__link">
         
   
@@ -2193,16 +2249,16 @@
 <p>Use <code>await agent.run(prompt)</code> for a completed turn or <a href="../streaming/">stream events</a> during the turn. <a href="../../v1/ref/codex/result/#openai_agents.codex.result.RunResult"><code>RunResult</code></a> includes the last assistant message's text, if available. It also includes items from the turn, token usage, and a conversation checkpoint.</p>
 <p><a href="https://openai.com/index/unrolling-the-codex-agent-loop/">Unrolling the Codex agent loop</a> explains how the <a href="https://github.com/openai/codex">Codex core</a> manages a turn. <a href="https://openai.com/index/unlocking-the-codex-harness/">Unlocking the Codex harness</a> describes access to that core through the App Server. The Python SDK calls the core in process.</p>
 <h2 id="set-the-model-call-limit">Set the model call limit</h2>
-<p>Codex defaults to 10 model calls per run only in alpha.5. <a href="https://github.com/openai/openai-agents-python/blob/v1-alpha/native/codex/README.md#limit-model-calls">Builds from the <code>v1-alpha</code> branch</a> restore the alpha.4 behavior. With <code>max_turns=None</code> as the default, Codex can make as many model calls as the task needs. The Classic runner still defaults to 10.</p>
+<p>In alpha.6, Codex sets no limit on model calls by default (<code>max_turns=None</code>). The default in alpha.5 was 10 calls per run. The Classic runner still defaults to 10.</p>
 <p>The meeting example above uses two model calls, even though the first asks for two tools. Handoffs share the limit. Each new <code>run()</code> or <code>stream()</code> starts with a fresh count.</p>
 <p>Set <code>max_turns</code> on the agent or session method. For example, <code>await session.run(prompt, max_turns=10)</code> stops before the 11th model call. On alpha.5, pass <code>max_turns=None</code> to remove the limit.</p>
 <p>If your app accepts untrusted prompts, set a finite limit. A tool or handoff loop can keep incurring charges.</p>
 <p>If the next model call would exceed the limit, the SDK raises <code>openai_agents.codex.MaxTurnsExceeded</code> with error code <code>max_turns_exceeded</code>. Completed tools may already have changed files or external systems. Check what they did before repeating the task.</p>
 <h2 id="set-agent-instructions">Set agent instructions</h2>
 <p>Set <code>instructions</code> on <code>Agent</code> for guidance across turns. Pass each task to <code>agent.run()</code>.</p>
-<p>In alpha.5, custom instructions replace the Codex base prompt by default. For example, <code>instructions="Use metric units."</code> makes that sentence the base prompt. Omit <code>instructions</code> or pass <code>None</code> to keep the default prompt. Set <code>instructions=""</code> to clear the base prompt.</p>
+<p>Custom instructions replace the Codex base prompt by default. For example, <code>instructions="Use metric units."</code> makes that sentence the base prompt. Omit <code>instructions</code> or pass <code>None</code> to keep the default prompt. Set <code>instructions=""</code> to clear the base prompt.</p>
 <p>To append instructions to the default prompt, set <code>instructions_mode="codex"</code>. In this mode, an empty string keeps the default prompt.</p>
-<p>The SDK adapts the <a href="https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/models.json">bundled Codex prompts</a> to start with "You are an AI agent." Codex sends permission and skill instructions separately, even if you replace or clear the base prompt.</p>
+<p>The SDK adapts the <a href="https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/models-manager/models.json">bundled Codex prompts</a> to start with "You are an AI agent." Codex sends permission and skill instructions separately, even if you replace or clear the base prompt.</p>
 <h2 id="where-code-runs">Where code runs</h2>
 <p>The release wheel embeds the Rust Codex core in your Python worker. Choose where the agent can run commands and work with files.</p>
 <ul>

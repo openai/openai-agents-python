@@ -26,7 +26,7 @@ asyncio.run(main())
 
 Run `python followup.py`. The second answer should identify the fifth century using the first turn's history.
 
-The [model call limit](runtime.md#set-the-model-call-limit) applies to one turn. To use the same 10-call limit as alpha.5, pass `max_turns=10` each time you call `session.run()` or `session.stream()`. To remove the limit on alpha.5, pass `max_turns=None`.
+In alpha.6, Codex has no default [model call limit](runtime.md#set-the-model-call-limit). To keep the 10-call limit from alpha.5, pass `max_turns=10` each time you call `session.run()` or `session.stream()`. The count resets each turn.
 
 ## Reopen a session with SQLite
 
@@ -66,7 +66,7 @@ Each run makes a billable model request. Run the script twice from the same dire
 
 An unknown ID raises `SessionNotFound`. Check the ID and the database path. In a shared application, check that the caller can access the session before opening it.
 
-If you upgrade from alpha.3 to alpha.5, stop all workers that share a Codex SQLite database. Back up the database, then upgrade the workers together. The two versions handle SQLite lock files differently. Keep Classic session databases separate.
+Before upgrading to alpha.6, stop all workers that share a Codex SQLite database. Back up the database, then upgrade the workers together. Alpha.6 handles SQLite lock files differently from alpha.3. Keep Classic session databases separate.
 
 ## Choose how to continue later
 
