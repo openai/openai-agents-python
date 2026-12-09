@@ -11,6 +11,7 @@ from openai.types.chat.chat_completion_chunk import (
     ChoiceDelta,
     ChoiceDeltaToolCall,
     ChoiceDeltaToolCallFunction,
+    ChoiceLogprobs as _ChoiceLogprobs,
 )
 from openai.types.completion_usage import CompletionUsage
 from openai.types.responses import (
@@ -631,675 +632,21 @@ class ChatCmplStreamHandler:
                 before completion. Enabled for the official OpenAI endpoint only.
             recognize_extended_content_filter: Also recognize colon-suffixed content-filter reasons.
         """
-        usage: CompletionUsage | None = None
-        raw_usage: dict[str, Any] | None = None
-        state = StreamingState()
-        output_layout = _StreamOutputLayout()
-        sequence_number = SequenceNumber()
-
-        def assistant_message(*, completed: bool = False) -> ResponseOutputMessage:
-            message = ResponseOutputMessage(
-                id=FAKE_RESPONSES_ID,
-                content=[],
-                role="assistant",
-                type="message",
-                status="completed" if completed else "in_progress",
-            )
-            if state.provider_data:
-                message.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
-            if completed:
-                # Match the part indexes consumers saw, even when refusal preceded text.
-                parts = [
-                    entry
-                    for entry in (
-                        state.text_content_index_and_output,
-                        state.refusal_content_index_and_output,
-                    )
-                    if entry is not None
-                ]
-                parts.sort(key=lambda entry: entry[0])
-                message.content.extend(part for _, part in parts)
-            return message
-
-        def start_content_part(
-            index: int, part: ResponseOutputText | ResponseOutputRefusal
-        ) -> Iterator[TResponseStreamEvent]:
-            # The first content part opens the message; later parts share that message.
-            if index == 0:
-                yield ResponseOutputItemAddedEvent(
-                    item=assistant_message(),
-                    output_index=output_layout.assistant_message_output_index(state),
-                    type="response.output_item.added",
-                    sequence_number=sequence_number.get_and_increment(),
-                )
-            yield ResponseContentPartAddedEvent(
-                content_index=index,
-                item_id=FAKE_RESPONSES_ID,
-                output_index=output_layout.assistant_message_output_index(state),
-                # Added events retain their empty snapshot while the state accumulates deltas.
-                part=part.model_copy(deep=True),
-                type="response.content_part.added",
-                sequence_number=sequence_number.get_and_increment(),
-            )
-
-        # Some providers (e.g. Anthropic on Amazon Bedrock via LiteLLM) signal a
-        # safety block only through a content-filter finish_reason with an empty
-        # or missing delta and no refusal field. Track its refusal text so we can
-        # synthesize an explicit refusal after the stream if nothing else was emitted.
-        # A completion truncated before any visible token (finish_reason ==
-        # "length") has the same shape; track it too so we can surface a model
-        # behavior error instead of collapsing into an empty turn.
-        content_filter_refusal: str | None = None
-        saw_length = False
-        saw_finish_reason = False
-        async for chunk in stream:
-            if not state.started:
-                state.started = True
-                yield ResponseCreatedEvent(
-                    response=response,
-                    type="response.created",
-                    sequence_number=sequence_number.get_and_increment(),
-                )
-
-            # This is always set by the OpenAI API, but not by others e.g. LiteLLM
-            # Only update when chunk has usage data (not always in the last chunk)
-            if hasattr(chunk, "usage") and chunk.usage is not None:
-                usage = chunk.usage
-                if preserve_raw_usage:
-                    raw_usage = _extract_raw_usage_snapshot(chunk, fallback=chunk.usage)
-
-            if not chunk.choices:
-                continue
-
-            unsupported_choice_indexes = [
-                choice.index for choice in chunk.choices if choice.index != 0
-            ]
-            if len(chunk.choices) > 1 or unsupported_choice_indexes:
-                message = (
-                    "Chat Completions streaming with multiple choices or nonzero choice indexes "
-                    "is not fully supported; only choice index 0 can be processed."
-                )
-                if strict_feature_validation:
-                    raise UserError(message)
-
-                if not state.has_warned_unsupported_choice:
-                    logger.warning(
-                        "%s Ignoring the other choices; enable strict feature validation to "
-                        "raise an error instead.",
-                        message,
-                    )
-                    state.has_warned_unsupported_choice = True
-
-            choice = next((choice for choice in chunk.choices if choice.index == 0), None)
-            if choice is None:
-                continue
-
-            if choice.finish_reason is not None:
-                saw_finish_reason = True
-                if choice.finish_reason == "length":
-                    saw_length = True
-                elif refusal_text := ChatCmplHelpers.content_filter_refusal(
-                    choice.finish_reason,
-                    recognize_extended_content_filter=recognize_extended_content_filter,
-                ):
-                    content_filter_refusal = refusal_text
-
-            if not choice.delta:
-                continue
-
-            # Build provider_data for non-OpenAI Responses API endpoints format
-            if model:
-                state.provider_data["model"] = model
-            elif hasattr(chunk, "model") and chunk.model:
-                state.provider_data["model"] = chunk.model
-
-            if hasattr(chunk, "id") and chunk.id:
-                state.provider_data["response_id"] = chunk.id
-
-            delta = choice.delta
-            choice_logprobs = choice.logprobs
-
-            if getattr(delta, "audio", None):
-                # The sync converter rejects audio output; a silent empty stream would
-                # diverge from that released behavior.
-                raise AgentsException("Audio is not currently supported")
-
-            # Handle thinking blocks from Anthropic (for preserving signatures)
-            has_thinking_block = False
-            if hasattr(delta, "thinking_blocks") and delta.thinking_blocks:
-                for block in delta.thinking_blocks:
-                    if isinstance(block, dict):
-                        has_thinking_block |= state.accumulate_thinking_block(block)
-
-                if has_thinking_block and not state.reasoning_content_index_and_output:
-                    reasoning_item = ResponseReasoningItem(
-                        id=FAKE_RESPONSES_ID,
-                        summary=[],
-                        type="reasoning",
-                    )
-                    if state.provider_data:
-                        reasoning_item.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
-                    state.reasoning_content_index_and_output = (0, reasoning_item)
-                    yield ResponseOutputItemAddedEvent(
-                        item=reasoning_item,
-                        output_index=0,
-                        type="response.output_item.added",
-                        sequence_number=sequence_number.get_and_increment(),
-                    )
-                if has_thinking_block and state.reasoning_content_index_and_output:
-                    cls._discard_plaintext_reasoning_replay_marker(
-                        state.reasoning_content_index_and_output[1]
-                    )
-
-            # Handle reasoning content for reasoning summaries
-            reasoning_content = getattr(delta, "reasoning_content", None)
-            if reasoning_content is not None:
-                if reasoning_content and not state.reasoning_content_index_and_output:
-                    reasoning_item = ResponseReasoningItem(
-                        id=FAKE_RESPONSES_ID,
-                        summary=[],
-                        type="reasoning",
-                    )
-                    if state.provider_data:
-                        reasoning_item.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
-                    state.reasoning_content_index_and_output = (0, reasoning_item)
-                    yield ResponseOutputItemAddedEvent(
-                        item=reasoning_item,
-                        output_index=0,
-                        type="response.output_item.added",
-                        sequence_number=sequence_number.get_and_increment(),
-                    )
-
-                if reasoning_content and state.reasoning_content_index_and_output:
-                    reasoning_item = state.reasoning_content_index_and_output[1]
-                    cls._discard_plaintext_reasoning_replay_marker(reasoning_item)
-                    if state.active_reasoning_summary_index is None:
-                        summary_index = len(reasoning_item.summary)
-                        reasoning_item.summary.append(Summary(text="", type="summary_text"))
-                        state.active_reasoning_summary_index = summary_index
-
-                        yield ResponseReasoningSummaryPartAddedEvent(
-                            item_id=FAKE_RESPONSES_ID,
-                            output_index=0,
-                            summary_index=summary_index,
-                            part=AddedEventPart(text="", type="summary_text"),
-                            type="response.reasoning_summary_part.added",
-                            sequence_number=sequence_number.get_and_increment(),
-                        )
-
-                    summary_index = state.active_reasoning_summary_index
-
-                    yield ResponseReasoningSummaryTextDeltaEvent(
-                        delta=reasoning_content,
-                        item_id=FAKE_RESPONSES_ID,
-                        output_index=0,
-                        summary_index=summary_index,
-                        type="response.reasoning_summary_text.delta",
-                        sequence_number=sequence_number.get_and_increment(),
-                    )
-
-                    current_content = reasoning_item.summary[summary_index]
-                    updated_text = current_content.text + reasoning_content
-                    new_content = Summary(text=updated_text, type="summary_text")
-                    reasoning_item.summary[summary_index] = new_content
-
-            # Handle reasoning content from 3rd party platforms
-            if hasattr(delta, "reasoning"):
-                reasoning_text = delta.reasoning
-                if not isinstance(reasoning_text, str):
-                    reasoning_text = ""
-                if reasoning_text and not state.reasoning_content_index_and_output:
-                    reasoning_item = ResponseReasoningItem(
-                        id=FAKE_RESPONSES_ID,
-                        summary=[],
-                        content=[Content(text="", type="reasoning_text")],
-                        type="reasoning",
-                    )
-                    reasoning_provider_data = state.provider_data.copy()
-                    reasoning_provider_data[_CHAT_COMPLETIONS_REASONING_FIELD_KEY] = "reasoning"
-                    reasoning_item.provider_data = reasoning_provider_data  # type: ignore[attr-defined]
-                    state.reasoning_content_index_and_output = (0, reasoning_item)
-                    yield ResponseOutputItemAddedEvent(
-                        item=reasoning_item,
-                        output_index=0,
-                        type="response.output_item.added",
-                        sequence_number=sequence_number.get_and_increment(),
-                    )
-
-                if reasoning_text and state.reasoning_content_index_and_output:
-                    yield ResponseReasoningTextDeltaEvent(
-                        delta=reasoning_text,
-                        item_id=FAKE_RESPONSES_ID,
-                        output_index=0,
-                        content_index=0,
-                        type="response.reasoning_text.delta",
-                        sequence_number=sequence_number.get_and_increment(),
-                    )
-
-                    # Create a new summary with updated text
-                    if not state.reasoning_content_index_and_output[1].content:
-                        state.reasoning_content_index_and_output[1].content = [
-                            Content(text="", type="reasoning_text")
-                        ]
-                    current_text = state.reasoning_content_index_and_output[1].content[0]
-                    updated_text = current_text.text + reasoning_text
-                    new_text_content = Content(text=updated_text, type="reasoning_text")
-                    state.reasoning_content_index_and_output[1].content[0] = new_text_content
-
-            if (
-                state.reasoning_content_index_and_output
-                and state.active_reasoning_summary_index is not None
-                and not (hasattr(delta, "reasoning_content") and delta.reasoning_content)
-                and (
-                    delta.content is not None
-                    or (hasattr(delta, "refusal") and delta.refusal)
-                    or bool(delta.tool_calls)
-                )
-            ):
-                for event in cls._finish_reasoning_summary_part(state, sequence_number):
-                    yield event
-
-            # Handle regular content
-            if delta.content is not None and not (
-                not state.text_content_index_and_output and delta.content == ""
-            ):
-                # An empty leading content delta ("") is dropped rather than
-                # opening a text content part: materializing an empty part would
-                # add a spurious ResponseOutputText to response.completed. Bedrock
-                # content-filter turns emit exactly this "" warm-up chunk before
-                # the terminal content_filter, so suppressing it here keeps the
-                # synthesized refusal (below) at content index 0 in both the
-                # streamed events and the completed response. Empty deltas after a
-                # text part has already opened keep their existing behavior.
-                if not state.text_content_index_and_output:
-                    content_index = 0
-                    if state.refusal_content_index_and_output:
-                        content_index += 1
-
-                    state.text_content_index_and_output = (
-                        content_index,
-                        ResponseOutputText(
-                            text="",
-                            type="output_text",
-                            annotations=[],
-                            logprobs=[],
-                        ),
-                    )
-                    for event in start_content_part(*state.text_content_index_and_output):
-                        yield event
-                delta_logprobs = (
-                    ChatCmplHelpers.convert_logprobs_for_text_delta(
-                        choice_logprobs.content if choice_logprobs is not None else None
-                    )
-                    or []
-                )
-                output_logprobs = ChatCmplHelpers.convert_logprobs_for_output_text(
-                    choice_logprobs.content if choice_logprobs is not None else None
-                )
-                # Emit the delta for this segment of content
-                yield ResponseTextDeltaEvent(
-                    content_index=state.text_content_index_and_output[0],
-                    delta=delta.content,
-                    item_id=FAKE_RESPONSES_ID,
-                    output_index=output_layout.assistant_message_output_index(state),
-                    type="response.output_text.delta",
-                    sequence_number=sequence_number.get_and_increment(),
-                    logprobs=delta_logprobs,
-                )
-                # Accumulate the text into the response part
-                state.text_content_index_and_output[1].text += delta.content
-                if output_logprobs:
-                    existing_logprobs = state.text_content_index_and_output[1].logprobs
-                    if existing_logprobs is None:
-                        state.text_content_index_and_output[1].logprobs = output_logprobs
-                    else:
-                        # Extend in place to avoid rebuilding the full accumulated list on
-                        # every content delta, which would be O(n^2) over a long stream.
-                        existing_logprobs.extend(output_logprobs)
-
-            # Handle url citations. These can arrive on the delta carrying the cited text
-            # or on a later one, so this sits outside the content branch above.
-            if state.text_content_index_and_output:
-                state.text_content_index_and_output[1].annotations.extend(
-                    ChatCmplHelpers.convert_url_citations(getattr(delta, "annotations", None))
-                )
-
-            # Handle refusals (model declines to answer)
-            # This is always set by the OpenAI API, but not by others e.g. LiteLLM
-            if hasattr(delta, "refusal") and delta.refusal:
-                if not state.refusal_content_index_and_output:
-                    refusal_index = 0
-                    if state.text_content_index_and_output:
-                        refusal_index += 1
-
-                    state.refusal_content_index_and_output = (
-                        refusal_index,
-                        ResponseOutputRefusal(refusal="", type="refusal"),
-                    )
-                    for event in start_content_part(*state.refusal_content_index_and_output):
-                        yield event
-                # Emit the delta for this segment of refusal
-                yield ResponseRefusalDeltaEvent(
-                    content_index=state.refusal_content_index_and_output[0],
-                    delta=delta.refusal,
-                    item_id=FAKE_RESPONSES_ID,
-                    output_index=output_layout.assistant_message_output_index(state),
-                    type="response.refusal.delta",
-                    sequence_number=sequence_number.get_and_increment(),
-                )
-                # Accumulate the refusal string in the output part
-                state.refusal_content_index_and_output[1].refusal += delta.refusal
-
-            # Handle tool calls with real-time streaming support
-            if delta.tool_calls:
-                for tc_delta in delta.tool_calls:
-                    if tc_delta.index in state.ignored_tool_call_indexes:
-                        continue
-
-                    if getattr(tc_delta, "type", None) == "custom":
-                        if strict_feature_validation:
-                            raise UserError(
-                                "Custom tool calls are not supported by the Chat Completions "
-                                "converter"
-                            )
-                        state.ignored_tool_call_indexes.add(tc_delta.index)
-                        continue
-
-                    if tc_delta.index not in state.function_calls:
-                        state.function_calls[tc_delta.index] = ResponseFunctionToolCall(
-                            id=FAKE_RESPONSES_ID,
-                            arguments="",
-                            name="",
-                            type="function_call",
-                            call_id="",
-                        )
-                        state.function_call_streaming[tc_delta.index] = False
-
-                    tc_function = tc_delta.function
-
-                    # Accumulate arguments as they come in
-                    argument_delta = tc_function.arguments if tc_function else None
-                    state.function_calls[tc_delta.index].arguments += argument_delta or ""
-
-                    # Set function name directly (it's correct from the first function call chunk)
-                    if tc_function and tc_function.name:
-                        state.function_calls[tc_delta.index].name = tc_function.name
-
-                    if tc_delta.id:
-                        # Clean up litellm's addition of __thought__ suffix to tool_call.id for
-                        # Gemini models. See: https://github.com/BerriAI/litellm/pull/16895
-                        tool_call_id = ChatCmplHelpers.clean_gemini_tool_call_id(tc_delta.id, model)
-
-                        state.function_calls[tc_delta.index].call_id = tool_call_id
-
-                    # Initialize provider_data for this function call from state.provider_data
-                    if not hasattr(state.function_calls[tc_delta.index], "provider_data"):
-                        if state.provider_data:
-                            state.function_calls[
-                                tc_delta.index
-                            ].provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
-
-                    # Capture provider_specific_fields data from LiteLLM
-                    if (
-                        hasattr(tc_delta, "provider_specific_fields")
-                        and tc_delta.provider_specific_fields
-                    ):
-                        # Handle Gemini thought_signatures
-                        if model and "gemini" in model.lower():
-                            provider_specific_fields = tc_delta.provider_specific_fields
-                            if isinstance(provider_specific_fields, dict):
-                                thought_sig = provider_specific_fields.get("thought_signature")
-                                if thought_sig:
-                                    # Start with state.provider_data, then add thought_signature
-                                    func_provider_data = (
-                                        state.provider_data.copy() if state.provider_data else {}
-                                    )
-                                    func_provider_data["thought_signature"] = thought_sig
-                                    state.function_calls[
-                                        tc_delta.index
-                                    ].provider_data = func_provider_data  # type: ignore[attr-defined]
-
-                    # Capture extra_content data from Google's chatcmpl endpoint
-                    if hasattr(tc_delta, "extra_content") and tc_delta.extra_content:
-                        extra_content = tc_delta.extra_content
-                        if isinstance(extra_content, dict):
-                            google_fields = extra_content.get("google")
-                            if google_fields and isinstance(google_fields, dict):
-                                thought_sig = google_fields.get("thought_signature")
-                                if thought_sig:
-                                    # Start with state.provider_data, then add thought_signature
-                                    func_provider_data = (
-                                        state.provider_data.copy() if state.provider_data else {}
-                                    )
-                                    func_provider_data["thought_signature"] = thought_sig
-                                    state.function_calls[
-                                        tc_delta.index
-                                    ].provider_data = func_provider_data  # type: ignore[attr-defined]
-
-                    function_call = state.function_calls[tc_delta.index]
-
-                    # Start streaming as soon as we have function name and call_id
-                    if (
-                        not state.function_call_streaming[tc_delta.index]
-                        and function_call.name
-                        and function_call.call_id
-                    ):
-                        output_index = output_layout.function_call_output_index(
-                            state, tc_delta.index
-                        )
-
-                        # Flush buffered arguments when the indexed call has both its ID and name.
-                        # Without an index, fragments can belong to different calls.
-                        if tc_delta.index is not None or (tc_delta.id and argument_delta):
-                            argument_delta = function_call.arguments
-
-                        # Mark this function call as streaming.
-                        state.function_call_streaming[tc_delta.index] = True
-
-                        # Send initial function call added event
-                        yield ResponseOutputItemAddedEvent(
-                            item=cls._function_call_item(
-                                state,
-                                function_call,
-                                arguments="",
-                            ),
-                            output_index=output_index,
-                            type="response.output_item.added",
-                            sequence_number=sequence_number.get_and_increment(),
-                        )
-
-                    # Stream arguments if we've started streaming this function call
-                    if state.function_call_streaming.get(tc_delta.index, False) and argument_delta:
-                        output_index = output_layout.function_call_output_index(
-                            state, tc_delta.index
-                        )
-                        yield ResponseFunctionCallArgumentsDeltaEvent(
-                            delta=argument_delta,
-                            item_id=FAKE_RESPONSES_ID,
-                            output_index=output_index,
-                            type="response.function_call_arguments.delta",
-                            sequence_number=sequence_number.get_and_increment(),
-                        )
-
-        # Content-filter refusal with no emitted output: synthesize a refusal so
-        # the completed response carries a ResponseOutputRefusal rather than an
-        # empty turn. Only when nothing else was produced (text / refusal / tool
-        # calls) — a content_filter that still emitted content is left as-is.
-        if (
-            content_filter_refusal is not None
-            and state.text_content_index_and_output is None
-            and state.refusal_content_index_and_output is None
-            and not state.function_calls
-        ):
-            refusal_index = 0
-            refusal_message = content_filter_refusal
-            state.refusal_content_index_and_output = (
-                refusal_index,
-                ResponseOutputRefusal(refusal=refusal_message, type="refusal"),
-            )
-            for event in start_content_part(
-                refusal_index, ResponseOutputRefusal(refusal="", type="refusal")
-            ):
-                yield event
-            yield ResponseRefusalDeltaEvent(
-                content_index=refusal_index,
-                delta=refusal_message,
-                item_id=FAKE_RESPONSES_ID,
-                output_index=output_layout.assistant_message_output_index(state),
-                type="response.refusal.delta",
-                sequence_number=sequence_number.get_and_increment(),
-            )
-
-        if require_finish_reason and not saw_finish_reason:
-            if usage is not None:
-                response.usage = cls._build_response_usage(usage)
-            else:
-                _mark_request_completed_without_usage(response)
-            if preserve_raw_usage and raw_usage is not None:
-                _attach_raw_usage_snapshot(response, raw_usage)
-            raise ModelBehaviorError(
-                "Chat Completions stream ended before receiving a finish_reason for choice 0."
-            )
-
-        # A completion truncated before any visible token (finish_reason ==
-        # "length") is a token- or reasoning-budget exhaustion, not a policy
-        # refusal. Surface it as a model behavior error rather than manufacturing
-        # a refusal that would route through model_refusal handlers. This is an
-        # internal behavior enabled only by OpenAIChatCompletionsModel: the
-        # shared handler also serves LiteLLM and AnyLLM, whose streaming behavior
-        # must remain unchanged.
-        if (
-            saw_length
-            and raise_on_length_truncation
-            and state.text_content_index_and_output is None
-            and state.refusal_content_index_and_output is None
-            and not state.function_calls
-        ):
-            # Preserve the request and any reported token usage on the response
-            # so the caller can attach it to the generation span before the
-            # error propagates.
-            if usage is not None:
-                response.usage = cls._build_response_usage(usage)
-            else:
-                _mark_request_completed_without_usage(response)
-            if preserve_raw_usage and raw_usage is not None:
-                _attach_raw_usage_snapshot(response, raw_usage)
-            error = ModelBehaviorError(
-                "Chat Completions stream terminated with finish_reason='length' "
-                "but produced no assistant text, tool call, or refusal."
-            )
-            if response.usage is not None:
-                error._terminal_usage = _response_usage_to_usage(response.usage)
-            raise error
-
-        cls._finalize_thinking_blocks(state)
-        for event in cls._finish_reasoning_item(state, sequence_number):
-            yield event
-
-        # Preserve the released text-before-refusal order of content-part done events.
-        for indexed_part in (
-            state.text_content_index_and_output,
-            state.refusal_content_index_and_output,
-        ):
-            if indexed_part is not None:
-                yield ResponseContentPartDoneEvent(
-                    content_index=indexed_part[0],
-                    item_id=FAKE_RESPONSES_ID,
-                    output_index=output_layout.assistant_message_output_index(state),
-                    part=indexed_part[1],
-                    type="response.content_part.done",
-                    sequence_number=sequence_number.get_and_increment(),
-                )
-
-        # Send completion events for function calls
-        for index, function_call in state.function_calls.items():
-            if state.function_call_streaming.get(index, False):
-                # Function call was streamed, just send the completion event
-                output_index = output_layout.function_call_output_index(state, index)
-
-                yield ResponseOutputItemDoneEvent(
-                    item=cls._function_call_item(
-                        state,
-                        function_call,
-                        arguments=function_call.arguments,
-                    ),
-                    output_index=output_index,
-                    type="response.output_item.done",
-                    sequence_number=sequence_number.get_and_increment(),
-                )
-            else:
-                # Function call was not streamed (fallback to old behavior)
-                # This handles edge cases where function name never arrived
-                output_index = output_layout.function_call_output_index(state, index)
-                fallback_func_call_item = cls._function_call_item(
-                    state,
-                    function_call,
-                    arguments=function_call.arguments,
-                )
-
-                # Send all events at once (backward compatibility)
-                yield ResponseOutputItemAddedEvent(
-                    item=fallback_func_call_item,
-                    output_index=output_index,
-                    type="response.output_item.added",
-                    sequence_number=sequence_number.get_and_increment(),
-                )
-                yield ResponseFunctionCallArgumentsDeltaEvent(
-                    delta=function_call.arguments,
-                    item_id=FAKE_RESPONSES_ID,
-                    output_index=output_index,
-                    type="response.function_call_arguments.delta",
-                    sequence_number=sequence_number.get_and_increment(),
-                )
-                yield ResponseOutputItemDoneEvent(
-                    item=fallback_func_call_item,
-                    output_index=output_index,
-                    type="response.output_item.done",
-                    sequence_number=sequence_number.get_and_increment(),
-                )
-
-        # Finally, send the Response completed event
-        outputs: list[ResponseOutputItem] = []
-
-        # include Reasoning item if it exists
-        if state.reasoning_content_index_and_output:
-            reasoning_item = state.reasoning_content_index_and_output[1]
-            outputs.append(reasoning_item)
-
-        outputs.extend(output_layout.function_calls_before_message(state))
-
-        # include text or refusal content if they exist
-        if state.text_content_index_and_output or state.refusal_content_index_and_output:
-            assistant_msg = assistant_message(completed=True)
-            outputs.append(assistant_msg)
-
-            # send a ResponseOutputItemDone for the assistant message
-            yield ResponseOutputItemDoneEvent(
-                item=assistant_msg,
-                output_index=output_layout.assistant_message_output_index(state),
-                type="response.output_item.done",
-                sequence_number=sequence_number.get_and_increment(),
-            )
-
-        outputs.extend(output_layout.function_calls_after_message(state))
-
-        final_response = response.model_copy()
-        final_response.output = outputs
-
-        final_response.usage = cls._build_response_usage(usage)
-        if preserve_raw_usage:
-            _attach_raw_usage_snapshot(final_response, raw_usage)
-        if usage is None:
-            # The stream reached a terminal response, so a request was made even though the
-            # provider reported no usage. Record that without inventing a usage payload, so
-            # the raw usage snapshot stays absent and tokens are not reported as real zeros.
-            _mark_request_completed_without_usage(final_response)
-
-        yield ResponseCompletedEvent(
-            response=final_response,
-            type="response.completed",
-            sequence_number=sequence_number.get_and_increment(),
+        owner = _ChatResponseStream(
+            response,
+            model,
+            strict_feature_validation,
+            preserve_raw_usage,
+            raise_on_length_truncation,
+            require_finish_reason,
+            recognize_extended_content_filter,
+            cls,
         )
+        async for chunk in stream:
+            for event in owner.accept(chunk):
+                yield event
+        for event in owner.finish():
+            yield event
 
     @staticmethod
     def _build_response_usage(usage: CompletionUsage | None) -> ResponseUsage | None:
@@ -1322,4 +669,435 @@ class ChatCmplStreamHandler:
                 else 0,
                 cache_write_tokens=_cache_write_tokens(usage.prompt_tokens_details),
             ),
+        )
+
+
+class _ChatResponseStream:
+    """Translate chunks directly into the typed response being exposed to callers.
+
+    One owner records content slots, output positions, reasoning blocks, and tool
+    arguments. The same objects supply deltas, done events, and the final response;
+    provider extensions never pass through an unrelated JSON accumulator.
+    """
+
+    def __init__(
+        self,
+        response: Response,
+        model: str | None,
+        strict_feature_validation: bool,
+        preserve_raw_usage: bool,
+        raise_on_length_truncation: bool,
+        require_finish_reason: bool,
+        recognize_extended_content_filter: bool,
+        handler: type[ChatCmplStreamHandler],
+    ) -> None:
+        self.handler = handler
+        self.response = response
+        self.model = model
+        self.strict = strict_feature_validation
+        self.preserve_raw_usage = preserve_raw_usage
+        self.raise_on_length = raise_on_length_truncation
+        self.require_finish = require_finish_reason
+        self.extended_filter = recognize_extended_content_filter
+        self.state = StreamingState()
+        self.layout = _StreamOutputLayout()
+        self.sequence = SequenceNumber()
+        self.usage: CompletionUsage | None = None
+        self.raw_usage: dict[str, Any] | None = None
+        self.refusal: str | None = None
+        self.saw_length = False
+        self.saw_finish = False
+
+    def message(self, *, completed: bool = False) -> ResponseOutputMessage:
+        message = ResponseOutputMessage(
+            id=FAKE_RESPONSES_ID,
+            content=[],
+            role="assistant",
+            type="message",
+            status="completed" if completed else "in_progress",
+        )
+        if self.state.provider_data:
+            message.provider_data = self.state.provider_data.copy()  # type: ignore[attr-defined]
+        if completed:
+            # Final content keeps the indexes exposed on the wire, even if refusal
+            # preceded text. Done events separately retain their text-first order.
+            parts = [
+                part
+                for part in (
+                    self.state.text_content_index_and_output,
+                    self.state.refusal_content_index_and_output,
+                )
+                if part is not None
+            ]
+            message.content.extend(part for _, part in sorted(parts, key=lambda part: part[0]))
+        return message
+
+    def content_delta(
+        self, text: str, *, refusal: bool = False, logprobs: _ChoiceLogprobs | None = None
+    ) -> Iterator[TResponseStreamEvent]:
+        state = self.state
+        indexed_part = (
+            state.refusal_content_index_and_output
+            if refusal
+            else state.text_content_index_and_output
+        )
+        if indexed_part is None:
+            # Drop a leading empty text delta. Bedrock safety filtering emits this
+            # warm-up chunk; opening it would hide the later synthesized refusal.
+            if not text:
+                return
+            index = int(
+                bool(
+                    state.text_content_index_and_output
+                    if refusal
+                    else state.refusal_content_index_and_output
+                )
+            )
+            part: ResponseOutputText | ResponseOutputRefusal = (
+                ResponseOutputRefusal(refusal="", type="refusal")
+                if refusal
+                else ResponseOutputText(text="", type="output_text", annotations=[], logprobs=[])
+            )
+            if refusal:
+                state.refusal_content_index_and_output = (index, cast(ResponseOutputRefusal, part))
+            else:
+                state.text_content_index_and_output = (index, cast(ResponseOutputText, part))
+            if index == 0:
+                yield ResponseOutputItemAddedEvent(
+                    item=self.message(),
+                    output_index=self.layout.assistant_message_output_index(state),
+                    type="response.output_item.added",
+                    sequence_number=self.sequence.get_and_increment(),
+                )
+            # An added event carries an empty snapshot, not the mutable accumulated part.
+            yield ResponseContentPartAddedEvent(
+                content_index=index,
+                item_id=FAKE_RESPONSES_ID,
+                output_index=self.layout.assistant_message_output_index(state),
+                part=part.model_copy(deep=True),
+                type="response.content_part.added",
+                sequence_number=self.sequence.get_and_increment(),
+            )
+        else:
+            index, part = indexed_part
+        output_index = self.layout.assistant_message_output_index(state)
+        if isinstance(part, ResponseOutputRefusal):
+            yield ResponseRefusalDeltaEvent(
+                content_index=index,
+                delta=text,
+                item_id=FAKE_RESPONSES_ID,
+                output_index=output_index,
+                type="response.refusal.delta",
+                sequence_number=self.sequence.get_and_increment(),
+            )
+            part.refusal += text
+        else:
+            tokens = logprobs.content if logprobs is not None else None
+            yield ResponseTextDeltaEvent(
+                content_index=index,
+                delta=text,
+                item_id=FAKE_RESPONSES_ID,
+                output_index=output_index,
+                type="response.output_text.delta",
+                sequence_number=self.sequence.get_and_increment(),
+                logprobs=ChatCmplHelpers.convert_logprobs_for_text_delta(tokens) or [],
+            )
+            part.text += text
+            if converted := ChatCmplHelpers.convert_logprobs_for_output_text(tokens):
+                # Extend in place rather than copying the entire accumulated list per delta.
+                if part.logprobs is None:
+                    part.logprobs = converted
+                else:
+                    part.logprobs.extend(converted)
+
+    def start_reasoning(self, *, plain_text: bool = False) -> Iterator[TResponseStreamEvent]:
+        if self.state.reasoning_content_index_and_output is not None:
+            return
+        item = ResponseReasoningItem(id=FAKE_RESPONSES_ID, summary=[], type="reasoning")
+        provider_data = self.state.provider_data.copy()
+        if plain_text:
+            item.content = [Content(text="", type="reasoning_text")]
+            provider_data[_CHAT_COMPLETIONS_REASONING_FIELD_KEY] = "reasoning"
+        if provider_data:
+            item.provider_data = provider_data  # type: ignore[attr-defined]
+        self.state.reasoning_content_index_and_output = (0, item)
+        yield ResponseOutputItemAddedEvent(
+            item=item,
+            output_index=0,
+            type="response.output_item.added",
+            sequence_number=self.sequence.get_and_increment(),
+        )
+
+    def reasoning_delta(self, delta: ChoiceDelta) -> Iterator[TResponseStreamEvent]:
+        state = self.state
+        thinking_blocks = getattr(delta, "thinking_blocks", None)
+        has_blocks = False
+        if thinking_blocks:
+            for block in thinking_blocks:
+                if isinstance(block, dict):
+                    has_blocks |= state.accumulate_thinking_block(block)
+        summary = getattr(delta, "reasoning_content", None)
+        if has_blocks or summary:
+            yield from self.start_reasoning()
+            assert state.reasoning_content_index_and_output is not None
+            item = state.reasoning_content_index_and_output[1]
+            self.handler._discard_plaintext_reasoning_replay_marker(item)
+            if summary:
+                if state.active_reasoning_summary_index is None:
+                    state.active_reasoning_summary_index = len(item.summary)
+                    item.summary.append(Summary(text="", type="summary_text"))
+                    yield ResponseReasoningSummaryPartAddedEvent(
+                        item_id=FAKE_RESPONSES_ID,
+                        output_index=0,
+                        summary_index=state.active_reasoning_summary_index,
+                        part=AddedEventPart(text="", type="summary_text"),
+                        type="response.reasoning_summary_part.added",
+                        sequence_number=self.sequence.get_and_increment(),
+                    )
+                index = state.active_reasoning_summary_index
+                yield ResponseReasoningSummaryTextDeltaEvent(
+                    delta=summary,
+                    item_id=FAKE_RESPONSES_ID,
+                    output_index=0,
+                    summary_index=index,
+                    type="response.reasoning_summary_text.delta",
+                    sequence_number=self.sequence.get_and_increment(),
+                )
+                item.summary[index] = Summary(
+                    text=item.summary[index].text + summary, type="summary_text"
+                )
+        reasoning = getattr(delta, "reasoning", None)
+        if isinstance(reasoning, str) and reasoning:
+            yield from self.start_reasoning(plain_text=True)
+            assert state.reasoning_content_index_and_output is not None
+            item = state.reasoning_content_index_and_output[1]
+            yield ResponseReasoningTextDeltaEvent(
+                delta=reasoning,
+                item_id=FAKE_RESPONSES_ID,
+                output_index=0,
+                content_index=0,
+                type="response.reasoning_text.delta",
+                sequence_number=self.sequence.get_and_increment(),
+            )
+            if not item.content:
+                item.content = [Content(text="", type="reasoning_text")]
+            item.content[0] = Content(text=item.content[0].text + reasoning, type="reasoning_text")
+        if not summary and (
+            delta.content is not None or getattr(delta, "refusal", None) or delta.tool_calls
+        ):
+            yield from self.handler._finish_reasoning_summary_part(state, self.sequence)
+
+    def tool_delta(self, delta: ChoiceDeltaToolCall) -> Iterator[TResponseStreamEvent]:
+        state = self.state
+        index = delta.index
+        if index in state.ignored_tool_call_indexes:
+            return
+        if getattr(delta, "type", None) == "custom":
+            if self.strict:
+                raise UserError(
+                    "Custom tool calls are not supported by the Chat Completions converter"
+                )
+            state.ignored_tool_call_indexes.add(index)
+            return
+        if index not in state.function_calls:
+            state.function_calls[index] = ResponseFunctionToolCall(
+                id=FAKE_RESPONSES_ID, arguments="", name="", type="function_call", call_id=""
+            )
+            state.function_call_streaming[index] = False
+        call = state.function_calls[index]
+        function = delta.function
+        arguments = function.arguments if function else None
+        call.arguments += arguments or ""
+        if function and function.name:
+            call.name = function.name
+        if delta.id:
+            # LiteLLM adds a __thought__ suffix for Gemini calls; restore the provider ID.
+            call.call_id = ChatCmplHelpers.clean_gemini_tool_call_id(delta.id, self.model)
+        if not hasattr(call, "provider_data") and state.provider_data:
+            call.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
+        signature = ChatCmplHelpers._tool_call_thought_signature(delta, model=self.model)
+        if signature:
+            call.provider_data = {**state.provider_data, "thought_signature": signature}  # type: ignore[attr-defined]
+        if not state.function_call_streaming[index] and call.name and call.call_id:
+            # Flush buffered arguments only when the indexed call has both ID and name.
+            # Without an index, fragments may belong to different calls.
+            if index is not None or (delta.id and arguments):
+                arguments = call.arguments
+            state.function_call_streaming[index] = True
+            yield ResponseOutputItemAddedEvent(
+                item=self.handler._function_call_item(state, call, arguments=""),
+                output_index=self.layout.function_call_output_index(state, index),
+                type="response.output_item.added",
+                sequence_number=self.sequence.get_and_increment(),
+            )
+        if state.function_call_streaming[index] and arguments:
+            yield ResponseFunctionCallArgumentsDeltaEvent(
+                delta=arguments,
+                item_id=FAKE_RESPONSES_ID,
+                output_index=self.layout.function_call_output_index(state, index),
+                type="response.function_call_arguments.delta",
+                sequence_number=self.sequence.get_and_increment(),
+            )
+
+    def accept(self, chunk: ChatCompletionChunk) -> Iterator[TResponseStreamEvent]:
+        state = self.state
+        if not state.started:
+            state.started = True
+            yield ResponseCreatedEvent(
+                response=self.response,
+                type="response.created",
+                sequence_number=self.sequence.get_and_increment(),
+            )
+        if getattr(chunk, "usage", None) is not None:
+            self.usage = chunk.usage
+            if self.preserve_raw_usage:
+                self.raw_usage = _extract_raw_usage_snapshot(chunk, fallback=chunk.usage)
+        if not chunk.choices:
+            return
+        if len(chunk.choices) > 1 or any(choice.index != 0 for choice in chunk.choices):
+            message = (
+                "Chat Completions streaming with multiple choices or nonzero choice indexes "
+                "is not fully supported; only choice index 0 can be processed."
+            )
+            if self.strict:
+                raise UserError(message)
+            if not state.has_warned_unsupported_choice:
+                logger.warning(
+                    "%s Ignoring the other choices; enable strict feature validation to "
+                    "raise an error instead.",
+                    message,
+                )
+                state.has_warned_unsupported_choice = True
+        choice = next((choice for choice in chunk.choices if choice.index == 0), None)
+        if choice is None:
+            return
+        if choice.finish_reason is not None:
+            self.saw_finish = True
+            self.saw_length |= choice.finish_reason == "length"
+            refusal = ChatCmplHelpers.content_filter_refusal(
+                choice.finish_reason, recognize_extended_content_filter=self.extended_filter
+            )
+            if refusal:
+                self.refusal = refusal
+        delta = choice.delta
+        if not delta:
+            return
+        model = self.model or getattr(chunk, "model", None)
+        if model:
+            state.provider_data["model"] = model
+        if getattr(chunk, "id", None):
+            state.provider_data["response_id"] = chunk.id
+        if getattr(delta, "audio", None):
+            # Match the non-streaming converter instead of returning a silent empty stream.
+            raise AgentsException("Audio is not currently supported")
+        yield from self.reasoning_delta(delta)
+        if delta.content is not None:
+            yield from self.content_delta(delta.content, logprobs=choice.logprobs)
+        if state.text_content_index_and_output:
+            state.text_content_index_and_output[1].annotations.extend(
+                ChatCmplHelpers.convert_url_citations(getattr(delta, "annotations", None))
+            )
+        refusal_delta: str | None = getattr(delta, "refusal", None)
+        if refusal_delta:
+            yield from self.content_delta(refusal_delta, refusal=True)
+        for tool in delta.tool_calls or ():
+            yield from self.tool_delta(tool)
+
+    def finish(self) -> Iterator[TResponseStreamEvent]:
+        state = self.state
+        empty = (
+            state.text_content_index_and_output is None
+            and state.refusal_content_index_and_output is None
+            and not state.function_calls
+        )
+        if self.refusal is not None and empty:
+            yield from self.content_delta(self.refusal, refusal=True)
+            empty = False
+        missing_finish = self.require_finish and not self.saw_finish
+        truncated = self.raise_on_length and self.saw_length and empty
+        if missing_finish or truncated:
+            # Failure still accounts for the completed request and any reported usage.
+            if self.usage is None:
+                _mark_request_completed_without_usage(self.response)
+            else:
+                self.response.usage = self.handler._build_response_usage(self.usage)
+            if self.preserve_raw_usage and self.raw_usage is not None:
+                _attach_raw_usage_snapshot(self.response, self.raw_usage)
+            message = (
+                "Chat Completions stream ended before receiving a finish_reason for choice 0."
+                if missing_finish
+                else "Chat Completions stream terminated with finish_reason='length' "
+                "but produced no assistant text, tool call, or refusal."
+            )
+            error = ModelBehaviorError(message)
+            if not missing_finish and self.response.usage is not None:
+                error._terminal_usage = _response_usage_to_usage(self.response.usage)
+            raise error
+        self.handler._finalize_thinking_blocks(state)
+        yield from self.handler._finish_reasoning_item(state, self.sequence)
+        for indexed_part in (
+            state.text_content_index_and_output,
+            state.refusal_content_index_and_output,
+        ):
+            if indexed_part is not None:
+                index, part = indexed_part
+                yield ResponseContentPartDoneEvent(
+                    content_index=index,
+                    item_id=FAKE_RESPONSES_ID,
+                    output_index=self.layout.assistant_message_output_index(state),
+                    part=part,
+                    type="response.content_part.done",
+                    sequence_number=self.sequence.get_and_increment(),
+                )
+        for index, call in state.function_calls.items():
+            output_index = self.layout.function_call_output_index(state, index)
+            item = self.handler._function_call_item(state, call, arguments=call.arguments)
+            if not state.function_call_streaming.get(index, False):
+                # Missing names retain the released fallback: publish the complete call
+                # and buffered arguments together before the done event.
+                yield ResponseOutputItemAddedEvent(
+                    item=item,
+                    output_index=output_index,
+                    type="response.output_item.added",
+                    sequence_number=self.sequence.get_and_increment(),
+                )
+                yield ResponseFunctionCallArgumentsDeltaEvent(
+                    delta=call.arguments,
+                    item_id=FAKE_RESPONSES_ID,
+                    output_index=output_index,
+                    type="response.function_call_arguments.delta",
+                    sequence_number=self.sequence.get_and_increment(),
+                )
+            yield ResponseOutputItemDoneEvent(
+                item=item,
+                output_index=output_index,
+                type="response.output_item.done",
+                sequence_number=self.sequence.get_and_increment(),
+            )
+        outputs: list[ResponseOutputItem] = []
+        if state.reasoning_content_index_and_output:
+            outputs.append(state.reasoning_content_index_and_output[1])
+        outputs.extend(self.layout.function_calls_before_message(state))
+        if state.text_content_index_and_output or state.refusal_content_index_and_output:
+            assistant_message = self.message(completed=True)
+            outputs.append(assistant_message)
+            yield ResponseOutputItemDoneEvent(
+                item=assistant_message,
+                output_index=self.layout.assistant_message_output_index(state),
+                type="response.output_item.done",
+                sequence_number=self.sequence.get_and_increment(),
+            )
+        outputs.extend(self.layout.function_calls_after_message(state))
+        final = self.response.model_copy()
+        final.output = outputs
+        final.usage = self.handler._build_response_usage(self.usage)
+        if self.preserve_raw_usage:
+            _attach_raw_usage_snapshot(final, self.raw_usage)
+        if self.usage is None:
+            # Do not invent zero-token usage when the provider omitted its payload.
+            _mark_request_completed_without_usage(final)
+        yield ResponseCompletedEvent(
+            response=final,
+            type="response.completed",
+            sequence_number=self.sequence.get_and_increment(),
         )

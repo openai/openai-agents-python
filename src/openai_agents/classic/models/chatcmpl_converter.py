@@ -268,13 +268,9 @@ class Converter:
                     if provider_data:
                         func_provider_data.update(provider_data)
 
-                    # Convert Google's extra_content field data to item's provider_data field
-                    if hasattr(tool_call, "extra_content") and tool_call.extra_content:
-                        google_fields = tool_call.extra_content.get("google")
-                        if google_fields and isinstance(google_fields, dict):
-                            thought_sig = google_fields.get("thought_signature")
-                            if thought_sig:
-                                func_provider_data["thought_signature"] = thought_sig
+                    # Restore Google's native thought signature into SDK provider data.
+                    if signature := ChatCmplHelpers._tool_call_thought_signature(tool_call):
+                        func_provider_data["thought_signature"] = signature
 
                     # Add provider_data if we have any
                     if func_provider_data:
@@ -805,95 +801,75 @@ class Converter:
                     if current_assistant_msg is not None
                     else None
                 )
-                if (
+                can_merge = (
                     current_assistant_msg is not None
                     and current_assistant_msg.get("tool_calls")
                     and "refusal" not in current_assistant_msg
-                    # None is the untouched state; a list means thinking blocks were
-                    # already reconstructed into content parts and text can be appended.
+                    # None is untouched; a list already holds reconstructed thinking
+                    # blocks, which can accept the next text segment.
                     and (pending_content is None or isinstance(pending_content, list))
-                ):
-                    merged_asst = current_assistant_msg
-                    if text_segments:
-                        combined = "\n".join(text_segments)
-                        if isinstance(pending_content, list):
-                            merged_asst["content"] = [
-                                *pending_content,
-                                ChatCompletionContentPartTextParam(text=combined, type="text"),
-                            ]
-                        else:
-                            merged_asst["content"] = combined
-                    if refusal is not None:
-                        merged_asst["refusal"] = refusal
-                    apply_pending_thinking_blocks(merged_asst)
-                    apply_pending_reasoning_content(merged_asst)
-                else:
-                    # A reasoning item can be followed by an assistant message and then
-                    # tool calls in the same turn, so preserve pending reasoning state
-                    # across this flush.
+                )
+                if not can_merge:
+                    # A reasoning item, assistant text and tools may share one turn.
+                    # Keep that pending reasoning across this message boundary.
                     flush_assistant_message(clear_pending_reasoning=False)
-                    new_asst = ChatCompletionAssistantMessageParam(role="assistant")
-                    if refusal is not None:
-                        new_asst["refusal"] = refusal
-
-                    if text_segments:
-                        combined = "\n".join(text_segments)
-                        new_asst["content"] = combined
-
-                    apply_pending_thinking_blocks(new_asst)
-                    new_asst["tool_calls"] = []
-                    apply_pending_reasoning_content(new_asst)
-                    current_assistant_msg = new_asst
+                    current_assistant_msg = ChatCompletionAssistantMessageParam(
+                        role="assistant", tool_calls=[]
+                    )
+                assert current_assistant_msg is not None
+                if refusal is not None:
+                    current_assistant_msg["refusal"] = refusal
+                if text_segments:
+                    combined = "\n".join(text_segments)
+                    current_assistant_msg["content"] = (
+                        [
+                            *pending_content,
+                            ChatCompletionContentPartTextParam(text=combined, type="text"),
+                        ]
+                        if can_merge and isinstance(pending_content, list)
+                        else combined
+                    )
+                apply_pending_thinking_blocks(current_assistant_msg)
+                apply_pending_reasoning_content(current_assistant_msg)
 
             # 4) function/file-search calls => attach to assistant
-            elif file_search := cls.maybe_file_search_call(item):
+            elif (file_search := cls.maybe_file_search_call(item)) or (
+                func_call := cls.maybe_function_tool_call(item)
+            ):
                 asst = ensure_assistant_message()
-                tool_calls = list(asst.get("tool_calls", []))
+                provider_fields = None
+                if file_search:
+                    tool_call_id = file_search["id"]
+                    name = "file_search_call"
+                    arguments = json.dumps(
+                        {
+                            "queries": file_search.get("queries", []),
+                            "status": file_search.get("status"),
+                        }
+                    )
+                else:
+                    assert func_call is not None
+                    tool_call_id = func_call["call_id"]
+                    name = func_call["name"]
+                    arguments = func_call["arguments"] or "{}"
+                    provider_fields = func_call.get("provider_data")
                 new_tool_call = ChatCompletionMessageFunctionToolCallParam(
-                    id=file_search["id"],
+                    id=tool_call_id,
                     type="function",
-                    function={
-                        "name": "file_search_call",
-                        "arguments": json.dumps(
-                            {
-                                "queries": file_search.get("queries", []),
-                                "status": file_search.get("status"),
-                            }
-                        ),
-                    },
+                    function={"name": name, "arguments": arguments},
                 )
-                tool_calls.append(new_tool_call)
-                asst["tool_calls"] = tool_calls
-
-            elif func_call := cls.maybe_function_tool_call(item):
-                asst = ensure_assistant_message()
-
-                tool_calls = list(asst.get("tool_calls", []))
-                arguments = func_call["arguments"] if func_call["arguments"] else "{}"
-                new_tool_call = ChatCompletionMessageFunctionToolCallParam(
-                    id=func_call["call_id"],
-                    type="function",
-                    function={
-                        "name": func_call["name"],
-                        "arguments": arguments,
-                    },
-                )
-
-                # Restore provider_data back to chat completion message for non-OpenAI models
-                if "provider_data" in func_call:
-                    provider_fields = func_call["provider_data"]  # type: ignore[typeddict-item]
-                    if isinstance(provider_fields, dict):
-                        # Restore thought_signature for Gemini in Google's extra_content format
-                        if model and "gemini" in model.lower():
-                            thought_sig = provider_fields.get("thought_signature")
-
-                            if thought_sig:
-                                new_tool_call["extra_content"] = {  # type: ignore[typeddict-unknown-key]
-                                    "google": {"thought_signature": thought_sig}
-                                }
-
-                tool_calls.append(new_tool_call)
-                asst["tool_calls"] = tool_calls
+                # Restore Gemini signatures from the SDK item into Google's native
+                # extra_content field only when replaying to a Gemini model.
+                if (
+                    isinstance(provider_fields, dict)
+                    and model
+                    and "gemini" in model.lower()
+                    and (thought_sig := provider_fields.get("thought_signature"))
+                ):
+                    new_tool_call["extra_content"] = {  # type: ignore[typeddict-unknown-key]
+                        "google": {"thought_signature": thought_sig}
+                    }
+                asst["tool_calls"] = [*asst.get("tool_calls", []), new_tool_call]
             # 5) function call output => tool message
             elif func_output := cls.maybe_function_tool_call_output(item):
                 call_id = func_output.get("call_id")

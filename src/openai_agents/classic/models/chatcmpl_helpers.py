@@ -5,6 +5,10 @@ from contextvars import ContextVar
 from typing import Any
 
 from openai import AsyncOpenAI
+from openai.types.chat import (
+    ChatCompletionMessageFunctionToolCall as _ChatCompletionMessageFunctionToolCall,
+)
+from openai.types.chat.chat_completion_chunk import ChoiceDeltaToolCall as _ChoiceDeltaToolCall
 from openai.types.chat.chat_completion_token_logprob import ChatCompletionTokenLogprob
 from openai.types.responses.response_output_text import (
     Annotation as ResponseOutputTextAnnotation,
@@ -199,3 +203,21 @@ class ChatCmplHelpers:
         if model and "gemini" in model.lower() and "__thought__" in tool_call_id:
             return tool_call_id.split("__thought__")[0]
         return tool_call_id
+
+    @staticmethod
+    def _tool_call_thought_signature(
+        tool: _ChatCompletionMessageFunctionToolCall | _ChoiceDeltaToolCall,
+        *,
+        model: str | None = None,
+    ) -> str | None:
+        """Read native Google metadata and LiteLLM's Gemini projection in wire order."""
+        signature: str | None = None
+        fields = getattr(tool, "provider_specific_fields", None)
+        if model and "gemini" in model.lower() and isinstance(fields, dict):
+            signature = fields.get("thought_signature") or None
+        extra = getattr(tool, "extra_content", None)
+        if isinstance(extra, dict):
+            google = extra.get("google")
+            if isinstance(google, dict) and google.get("thought_signature"):
+                signature = google["thought_signature"]
+        return signature
