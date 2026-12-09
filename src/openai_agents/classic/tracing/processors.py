@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from functools import cached_property
-from typing import Any
+from typing import Any, cast as _cast
 
 import httpx2
 
@@ -350,68 +350,41 @@ class BackendSpanExporter(TracingExporter):
         if not isinstance(span_data, dict):
             return payload_item
 
-        sanitized_span_data = span_data
-        did_mutate = False
-
+        updates: dict[str, Any] = {}
+        generation = span_data.get("type") == "generation"
         # Custom processors can use the offered schemas. Keep the hosted ingest payload compatible.
-        if span_data.get("type") == "generation" and "tools" in span_data:
-            sanitized_span_data = dict(span_data)
-            del sanitized_span_data["tools"]
-            did_mutate = True
-
+        drop_tools = generation and "tools" in span_data
         for field_name in ("input", "output"):
             if field_name not in span_data:
                 continue
             field_value = span_data[field_name]
-            if span_data.get("type") == "generation":
+            if generation:
                 field_value = self._omit_generation_reasoning(field_value)
             sanitized_field = self._truncate_span_field_value(field_value)
-            if sanitized_field is span_data[field_name]:
-                continue
-            if not did_mutate:
-                sanitized_span_data = dict(span_data)
-                did_mutate = True
-            sanitized_span_data[field_name] = sanitized_field
-
-        if span_data.get("type") not in self._OPENAI_TRACING_USAGE_SPAN_TYPES:
-            if "usage" in span_data:
-                if not did_mutate:
-                    sanitized_span_data = dict(span_data)
-                    did_mutate = True
-                sanitized_span_data.pop("usage", None)
-            if not did_mutate:
-                return payload_item
-            sanitized_payload_item = dict(payload_item)
-            sanitized_payload_item["span_data"] = sanitized_span_data
-            return sanitized_payload_item
+            if sanitized_field is not span_data[field_name]:
+                updates[field_name] = sanitized_field
 
         usage = span_data.get("usage")
-        if not isinstance(usage, dict):
-            if not did_mutate:
-                return payload_item
-            sanitized_payload_item = dict(payload_item)
-            sanitized_payload_item["span_data"] = sanitized_span_data
-            return sanitized_payload_item
+        drop_usage = (
+            span_data.get("type") not in self._OPENAI_TRACING_USAGE_SPAN_TYPES
+            and "usage" in span_data
+        )
+        if not drop_usage and isinstance(usage, dict):
+            sanitized_usage = self._sanitize_generation_usage_for_openai_tracing_api(usage)
+            if sanitized_usage is None:
+                drop_usage = True
+            elif sanitized_usage != usage:
+                updates["usage"] = sanitized_usage
 
-        sanitized_usage = self._sanitize_generation_usage_for_openai_tracing_api(usage)
-
-        if sanitized_usage is None:
-            if not did_mutate:
-                sanitized_span_data = dict(span_data)
-                did_mutate = True
-            sanitized_span_data.pop("usage", None)
-        elif sanitized_usage != usage:
-            if not did_mutate:
-                sanitized_span_data = dict(span_data)
-                did_mutate = True
-            sanitized_span_data["usage"] = sanitized_usage
-
-        if not did_mutate:
+        if not updates and not drop_tools and not drop_usage:
             return payload_item
-
-        sanitized_payload_item = dict(payload_item)
-        sanitized_payload_item["span_data"] = sanitized_span_data
-        return sanitized_payload_item
+        sanitized_span_data = dict(span_data)
+        sanitized_span_data.update(updates)
+        if drop_tools:
+            del sanitized_span_data["tools"]
+        if drop_usage:
+            sanitized_span_data.pop("usage", None)
+        return {**payload_item, "span_data": sanitized_span_data}
 
     def _omit_generation_reasoning(self, value: Any) -> Any:
         """Filter SDK generation message shapes without traversing arbitrary user data."""
@@ -522,64 +495,45 @@ class BackendSpanExporter(TracingExporter):
     def _truncate_mapping_for_json_limit(
         self, value: dict[str, Any], max_bytes: int
     ) -> dict[str, Any]:
-        truncated = dict(value)
-        current_size = self._value_json_size_bytes(truncated)
-        # Cache child sizes and preserve insertion order when sizes tie. Updating one
-        # child must not rescan or serialize all its siblings again.
+        return _cast(dict[str, Any], self._truncate_container_for_json_limit(value, max_bytes))
+
+    def _truncate_list_for_json_limit(self, value: list[Any], max_bytes: int) -> list[Any]:
+        return _cast(list[Any], self._truncate_container_for_json_limit(value, max_bytes))
+
+    def _truncate_container_for_json_limit(
+        self, value: dict[str, Any] | list[Any], max_bytes: int
+    ) -> dict[str, Any] | list[Any]:
+        mapping = isinstance(value, dict)
+        # Keep original keys/indices and insertion order in one editable container. This
+        # avoids shifting a list after each removal; ties retain their original order.
+        if isinstance(value, dict):
+            truncated: dict[str | int, Any] = dict[str | int, Any](value.items())
+        else:
+            truncated = dict(enumerate(value))
+        current_size = self._value_json_size_bytes(value)
+        # Cache child sizes. Updating one child must not serialize all its siblings again.
         children = [
             (-self._value_json_size_bytes(child), index, key)
             for index, (key, child) in enumerate(truncated.items())
         ]
         heapq.heapify(children)
-
         while truncated and current_size > max_bytes:
-            negative_size, index, largest_key = heapq.heappop(children)
-            child = truncated[largest_key]
+            negative_size, index, key = heapq.heappop(children)
+            child = truncated[key]
             child_size = -negative_size
             child_budget = max(0, max_bytes - (current_size - child_size))
             truncated_child = self._truncate_json_value_for_limit(child, child_budget)
-
             if truncated_child == child:
-                truncated.pop(largest_key)
-                current_size -= (
-                    self._value_json_size_bytes(largest_key) + 1 + child_size + bool(truncated)
-                )
+                del truncated[key]
+                current_size -= child_size + bool(truncated)
+                if mapping:
+                    current_size -= self._value_json_size_bytes(key) + 1
             else:
-                truncated[largest_key] = truncated_child
+                truncated[key] = truncated_child
                 new_size = self._value_json_size_bytes(truncated_child)
                 current_size += new_size - child_size
-                heapq.heappush(children, (-new_size, index, largest_key))
-
-        return truncated
-
-    def _truncate_list_for_json_limit(self, value: list[Any], max_bytes: int) -> list[Any]:
-        truncated = list(value)
-        current_size = self._value_json_size_bytes(truncated)
-        children = [
-            (-self._value_json_size_bytes(child), index) for index, child in enumerate(truncated)
-        ]
-        heapq.heapify(children)
-        removed: set[int] = set()
-
-        while children and current_size > max_bytes:
-            negative_size, largest_index = heapq.heappop(children)
-            child = truncated[largest_index]
-            child_size = -negative_size
-            child_budget = max(0, max_bytes - (current_size - child_size))
-            truncated_child = self._truncate_json_value_for_limit(child, child_budget)
-
-            if truncated_child == child:
-                # Compact once at the end instead of shifting the remaining list
-                # after each removal. Heap indices retain their original order.
-                removed.add(largest_index)
-                current_size -= child_size + bool(children)
-            else:
-                truncated[largest_index] = truncated_child
-                new_size = self._value_json_size_bytes(truncated_child)
-                current_size += new_size - child_size
-                heapq.heappush(children, (-new_size, largest_index))
-
-        return [child for index, child in enumerate(truncated) if index not in removed]
+                heapq.heappush(children, (-new_size, index, key))
+        return _cast(dict[str, Any], truncated) if mapping else list(truncated.values())
 
     def _truncated_preview(self, value: Any) -> dict[str, Any]:
         type_name = type(value).__name__
@@ -652,40 +606,31 @@ class BackendSpanExporter(TracingExporter):
             return value if math.isfinite(value) else self._UNSERIALIZABLE
         if seen_ids is None:
             seen_ids = set()
-        if isinstance(value, dict):
-            value_id = id(value)
-            if value_id in seen_ids:
-                return self._UNSERIALIZABLE
-            seen_ids.add(value_id)
-            sanitized_dict: dict[str, Any] = {}
-            try:
+        if not isinstance(value, dict | list | tuple):
+            return self._UNSERIALIZABLE
+        value_id = id(value)
+        if value_id in seen_ids:
+            return self._UNSERIALIZABLE
+        seen_ids.add(value_id)
+        try:
+            if isinstance(value, dict):
+                sanitized_dict: dict[str, Any] = {}
                 for key, nested_value in value.items():
                     json_key = self._json_object_key(key)
                     if json_key is None:
                         continue
                     sanitized_nested = self._sanitize_json_compatible_value(nested_value, seen_ids)
-                    if sanitized_nested is self._UNSERIALIZABLE:
-                        continue
-                    sanitized_dict[json_key] = sanitized_nested
-            finally:
-                seen_ids.remove(value_id)
-            return sanitized_dict
-        if isinstance(value, list | tuple):
-            value_id = id(value)
-            if value_id in seen_ids:
-                return self._UNSERIALIZABLE
-            seen_ids.add(value_id)
+                    if sanitized_nested is not self._UNSERIALIZABLE:
+                        sanitized_dict[json_key] = sanitized_nested
+                return sanitized_dict
             sanitized_list: list[Any] = []
-            try:
-                for nested_value in value:
-                    sanitized_nested = self._sanitize_json_compatible_value(nested_value, seen_ids)
-                    if sanitized_nested is self._UNSERIALIZABLE:
-                        continue
+            for nested_value in value:
+                sanitized_nested = self._sanitize_json_compatible_value(nested_value, seen_ids)
+                if sanitized_nested is not self._UNSERIALIZABLE:
                     sanitized_list.append(sanitized_nested)
-            finally:
-                seen_ids.remove(value_id)
             return sanitized_list
-        return self._UNSERIALIZABLE
+        finally:
+            seen_ids.remove(value_id)
 
     def _json_object_key(self, key: Any) -> str | None:
         """Return the key text json.dumps would send for ``key``, or None if it can't send it."""
@@ -893,7 +838,7 @@ class BatchTraceProcessor(TracingProcessor):
 # primitives during module import (important for fork-based process models).
 _global_exporter: BackendSpanExporter | None = None
 _global_processor: BatchTraceProcessor | None = None
-_global_lock = threading.Lock()
+_global_lock = threading.RLock()
 
 
 def default_exporter() -> BackendSpanExporter:
@@ -915,7 +860,6 @@ def default_exporter() -> BackendSpanExporter:
 
 def default_processor() -> BatchTraceProcessor:
     """The default processor, which exports traces and spans to the backend in batches."""
-    global _global_exporter
     global _global_processor
 
     processor = _global_processor
@@ -925,11 +869,7 @@ def default_processor() -> BatchTraceProcessor:
     with _global_lock:
         processor = _global_processor
         if processor is None:
-            exporter = _global_exporter
-            if exporter is None:
-                exporter = BackendSpanExporter()
-                _global_exporter = exporter
-            processor = BatchTraceProcessor(exporter)
+            processor = BatchTraceProcessor(default_exporter())
             _global_processor = processor
 
     return processor

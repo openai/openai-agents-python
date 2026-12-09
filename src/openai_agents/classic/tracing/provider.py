@@ -118,59 +118,47 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
         """
         Called when a trace is started.
         """
-        for processor in self._processors:
-            try:
-                processor.on_trace_start(trace)
-            except Exception as e:
-                log_model_and_tool_action_error(
-                    logger,
-                    "Error in trace processor during on_trace_start",
-                    e,
-                    diagnostic_extra=partial(_processor_diagnostic_extra, processor),
-                )
+        self._dispatch(
+            lambda processor: processor.on_trace_start(trace),
+            "Error in trace processor during on_trace_start",
+        )
 
     def on_trace_end(self, trace: Trace) -> None:
         """
         Called when a trace is finished.
         """
-        for processor in self._processors:
-            try:
-                processor.on_trace_end(trace)
-            except Exception as e:
-                log_model_and_tool_action_error(
-                    logger,
-                    "Error in trace processor during on_trace_end",
-                    e,
-                    diagnostic_extra=partial(_processor_diagnostic_extra, processor),
-                )
+        self._dispatch(
+            lambda processor: processor.on_trace_end(trace),
+            "Error in trace processor during on_trace_end",
+        )
 
     def on_span_start(self, span: Span[Any]) -> None:
         """
         Called when a span is started.
         """
-        for processor in self._processors:
-            try:
-                processor.on_span_start(span)
-            except Exception as e:
-                log_model_and_tool_action_error(
-                    logger,
-                    "Error in trace processor during on_span_start",
-                    e,
-                    diagnostic_extra=partial(_processor_diagnostic_extra, processor),
-                )
+        self._dispatch(
+            lambda processor: processor.on_span_start(span),
+            "Error in trace processor during on_span_start",
+        )
 
     def on_span_end(self, span: Span[Any]) -> None:
         """
         Called when a span is finished.
         """
+        self._dispatch(
+            lambda processor: processor.on_span_end(span),
+            "Error in trace processor during on_span_end",
+        )
+
+    def _dispatch(self, callback: Callable[[TracingProcessor], None], message: str) -> None:
         for processor in self._processors:
             try:
-                processor.on_span_end(span)
-            except Exception as e:
+                callback(processor)
+            except Exception as error:
                 log_model_and_tool_action_error(
                     logger,
-                    "Error in trace processor during on_span_end",
-                    e,
+                    message,
+                    error,
                     diagnostic_extra=partial(_processor_diagnostic_extra, processor),
                 )
 
@@ -207,16 +195,7 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
         """
         Force the processors to flush their buffers.
         """
-        for processor in self._processors:
-            try:
-                processor.force_flush()
-            except Exception as e:
-                log_model_and_tool_action_error(
-                    logger,
-                    "Error flushing trace processor",
-                    e,
-                    diagnostic_extra=partial(_processor_diagnostic_extra, processor),
-                )
+        self._dispatch(lambda processor: processor.force_flush(), "Error flushing trace processor")
 
 
 class TraceProvider(ABC):
@@ -458,10 +437,7 @@ class DefaultTraceProvider(TraceProvider):
                 return NoOpSpan(span_data)
 
             parent_id = current_span.span_id if current_span is not None else None
-            trace_id = current_trace.trace_id
-            tracing_api_key = current_trace.tracing_api_key
-            # Trace is an interface; custom implementations may omit metadata.
-            trace_metadata = getattr(current_trace, "metadata", None)
+            trace_parent: Trace | Span[Any] = current_trace
 
         elif isinstance(parent, Trace):
             if _is_noop_trace(parent):
@@ -470,11 +446,8 @@ class DefaultTraceProvider(TraceProvider):
                 else:
                     logger.debug("Parent %s is no-op, returning NoOpSpan", parent)
                 return NoOpSpan(span_data)
-            trace_id = parent.trace_id
             parent_id = None
-            tracing_api_key = parent.tracing_api_key
-            # Trace is an interface; custom implementations may omit metadata.
-            trace_metadata = getattr(parent, "metadata", None)
+            trace_parent = parent
         elif isinstance(parent, Span):
             if _is_noop_span(parent):
                 if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
@@ -483,9 +456,16 @@ class DefaultTraceProvider(TraceProvider):
                     logger.debug("Parent %s is no-op, returning NoOpSpan", parent)
                 return NoOpSpan(span_data)
             parent_id = parent.span_id
-            trace_id = parent.trace_id
-            tracing_api_key = parent.tracing_api_key
-            trace_metadata = parent.trace_metadata
+            trace_parent = parent
+
+        trace_id = trace_parent.trace_id
+        tracing_api_key = trace_parent.tracing_api_key
+        # Trace is an interface; custom implementations may omit metadata.
+        trace_metadata = (
+            getattr(trace_parent, "metadata", None)
+            if isinstance(trace_parent, Trace)
+            else trace_parent.trace_metadata
+        )
 
         if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
             logger.debug("Creating span with id %s", span_id)
