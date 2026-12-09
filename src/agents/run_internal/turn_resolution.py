@@ -125,7 +125,7 @@ from ..tool import (
     get_function_tool_origin,
 )
 from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
-from ..tracing import AgentSpanData, Span, SpanError, handoff_span
+from ..tracing import AgentSpanData, Span, SpanError, TurnSpanData, get_current_span, handoff_span
 from ..util import _coro, _error_tracing
 from ..util._approvals import evaluate_needs_approval_setting
 from ..util._asyncio_tasks import gather_with_cancel
@@ -4131,11 +4131,21 @@ async def get_single_step_result_from_response(
         pre_step_items,
         validate_invocations=False,
     )
-    skipped_raw_item_ids = _dedupe_processed_response_invocations(
-        processed_response,
-        context_wrapper=context_wrapper,
-        existing_items=pre_step_items,
-    )
+    try:
+        skipped_raw_item_ids = _dedupe_processed_response_invocations(
+            processed_response,
+            context_wrapper=context_wrapper,
+            existing_items=pre_step_items,
+        )
+    except ModelBehaviorError:
+        try:
+            span = get_current_span()
+            if span is not None and isinstance(span.span_data, TurnSpanData) and span.error is None:
+                span.set_error(SpanError(message="Invalid tool call", data={}))
+        except Exception:
+            # Tracing must not replace the invocation-validation error.
+            pass
+        raise
 
     if after_invocation_validation is not None:
         await after_invocation_validation(processed_response)
