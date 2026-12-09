@@ -4,11 +4,11 @@ search:
 ---
 # 빠른 시작
 
-Python SDK의 실시간 에이전트는 WebSocket 전송을 통해 OpenAI Realtime API를 기반으로 구축된 서버 측 저지연 에이전트입니다.
+Python SDK의 실시간 에이전트는 WebSocket 전송을 통해 OpenAI Realtime API를 사용하는 서버 측 저지연 에이전트입니다.
 
 !!! note "Python SDK 범위"
 
-    Python SDK는 브라우저 WebRTC 전송을 제공하지 **않습니다**. 이 페이지에서는 서버 측 WebSocket을 통해 Python으로 관리하는 실시간 세션만 다룹니다. 서버 측 오케스트레이션, 도구, 승인 및 전화 통신 통합에는 이 SDK를 사용하세요. [실시간 전송](transport.md)도 참고하세요.
+    Python SDK는 브라우저 WebRTC 전송을 제공하지 **않습니다**. 이 페이지에서는 서버 측 WebSocket을 통해 Python으로 관리하는 실시간 세션만 다룹니다. 서버 측 오케스트레이션, 도구, 승인, 전화 통신 통합에는 이 SDK를 사용하세요. [실시간 전송](transport.md)도 참조하세요.
 
 ## 사전 요구 사항 {#prerequisites}
 
@@ -45,7 +45,7 @@ agent = RealtimeAgent(
 
 ### 3. 러너 구성 {#3-configure-the-runner}
 
-새 코드에는 중첩된 `audio.input` / `audio.output` 세션 설정 구조를 사용하는 것이 좋습니다. 새 실시간 에이전트에는 `gpt-realtime-2.1`부터 사용하세요.
+새 코드에는 중첩된 `audio.input` / `audio.output` 세션 설정 구조를 사용하는 것이 좋습니다. 새로운 실시간 에이전트에는 `gpt-realtime-2.1`로 시작하세요.
 
 ```python
 runner = RealtimeRunner(
@@ -100,16 +100,16 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-`session.send_message()`는 일반 문자열 또는 구조화된 실시간 메시지를 받습니다. raw 오디오 청크에는 [`session.send_audio()`][agents.realtime.session.RealtimeSession.send_audio]을 사용하세요.
+`session.send_message()`는 일반 문자열 또는 구조화된 실시간 메시지를 받습니다. raw 오디오 청크에는 [`session.send_audio()`][agents.realtime.session.RealtimeSession.send_audio]를 사용하세요.
 
 ## 이 빠른 시작에서 다루지 않는 내용 {#what-this-quickstart-does-not-include}
 
--   마이크 캡처 및 스피커 재생 코드. [`examples/realtime`](https://github.com/openai/openai-agents-python/tree/main/examples/realtime)의 실시간 코드 예제를 참고하세요.
--   SIP / 전화 통신 연결 흐름. [실시간 전송](transport.md) 및 [SIP 섹션](guide.md#sip-and-telephony)을 참고하세요.
+-   마이크 캡처 및 스피커 재생 코드. [`examples/realtime`](https://github.com/openai/openai-agents-python/tree/main/examples/realtime)의 실시간 코드 예제를 참조하세요.
+-   SIP / 전화 통신 연결 흐름. [실시간 전송](transport.md) 및 [SIP 섹션](guide.md#sip-and-telephony)을 참조하세요.
 
 ## 주요 설정 {#key-settings}
 
-기본 세션이 작동한 후 일반적으로 가장 먼저 사용하는 설정은 다음과 같습니다.
+기본 세션이 작동하면 일반적으로 다음 설정을 사용하게 됩니다.
 
 -   `model_name`
 -   `audio.input.format`, `audio.output.format`
@@ -117,14 +117,14 @@ if __name__ == "__main__":
 -   `audio.input.noise_reduction`
 -   자동 턴 감지를 위한 `audio.input.turn_detection`
 -   `audio.output.voice`
--   `tool_choice`, `prompt`, `tracing`
+-   `tool_choice`, `tracing`
 -   `async_tool_calls`, `tool_execution.pre_approval_tool_input_guardrails`, `guardrails_settings.debounce_text_length`, `tool_error_formatter`
 
-`input_audio_format`, `output_audio_format`, `input_audio_transcription`, `turn_detection`와 같은 이전의 플랫 별칭도 계속 작동하지만, 새 코드에는 중첩된 `audio` 설정을 사용하는 것이 좋습니다.
+`input_audio_format`, `output_audio_format`, `input_audio_transcription`, `turn_detection` 같은 이전의 평면 별칭도 계속 작동하지만, 새 코드에는 중첩된 `audio` 설정을 사용하는 것이 좋습니다.
 
 수동 턴 제어에는 [실시간 에이전트 가이드](guide.md#manual-response-control)에 설명된 저수준 `session.update` / `input_audio_buffer.commit` / `response.create` 흐름을 사용하세요.
 
-전체 스키마는 [`RealtimeRunConfig`][agents.realtime.config.RealtimeRunConfig] 및 [`RealtimeSessionModelSettings`][agents.realtime.config.RealtimeSessionModelSettings]을 참고하세요.
+전체 스키마는 [`RealtimeRunConfig`][agents.realtime.config.RealtimeRunConfig] 및 [`RealtimeSessionModelSettings`][agents.realtime.config.RealtimeSessionModelSettings]을 참조하세요.
 
 ## 연결 옵션 {#connection-options}
 
@@ -144,15 +144,15 @@ session = await runner.run(model_config={"api_key": "your-api-key"})
 
 -   `url`: 사용자 지정 WebSocket 엔드포인트
 -   `headers`: 사용자 지정 요청 헤더
--   `call_id`: 기존 실시간 통화에 연결합니다. 이 저장소에 문서화된 연결 흐름은 SIP입니다.
--   `playback_tracker`: 사용자가 실제로 들은 오디오의 양을 보고합니다
+-   `call_id`: 기존 실시간 통화에 연결. 이 저장소에서 문서화된 연결 흐름은 SIP입니다.
+-   `playback_tracker`: 사용자가 실제로 들은 오디오의 양 보고
 
-`headers`을 명시적으로 전달하면 SDK는 `Authorization` 헤더를 자동으로 추가하지 **않습니다**.
+`headers`를 명시적으로 전달하면 SDK는 `Authorization` 헤더를 자동으로 삽입하지 **않습니다**.
 
-Azure OpenAI에 연결할 때는 `model_config["url"]`를 GA Realtime 엔드포인트 URL로 설정하고 헤더를 명시적으로 전달하세요. 실시간 에이전트에는 레거시 베타 경로(`/openai/realtime?api-version=...`)를 사용하지 마세요. 자세한 내용은 [실시간 에이전트 가이드](guide.md#low-level-access-and-custom-endpoints)를 참고하세요.
+Azure OpenAI에 연결할 때는 `model_config["url"]`을 GA Realtime 엔드포인트 URL로 설정하고 헤더를 명시적으로 전달하세요. 실시간 에이전트에서는 기존 베타 경로(`/openai/realtime?api-version=...`)를 사용하지 마세요. 자세한 내용은 [실시간 에이전트 가이드](guide.md#low-level-access-and-custom-endpoints)를 참조하세요.
 
 ## 다음 단계 {#next-steps}
 
--   서버 측 WebSocket과 SIP 중에서 선택하려면 [실시간 전송](transport.md)을 읽어보세요.
--   수명 주기, 구조화된 입력, 승인, 핸드오프, 가드레일 및 저수준 제어에 관한 내용은 [실시간 에이전트 가이드](guide.md)를 읽어보세요.
+-   [실시간 전송](transport.md)을 읽고 서버 측 WebSocket과 SIP 중에서 선택하세요.
+-   수명 주기, 구조화된 입력, 승인, 핸드오프, 가드레일 및 저수준 제어에 관한 내용은 [실시간 에이전트 가이드](guide.md)를 참조하세요.
 -   [`examples/realtime`](https://github.com/openai/openai-agents-python/tree/main/examples/realtime)의 코드 예제를 살펴보세요.
