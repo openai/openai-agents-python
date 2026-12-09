@@ -2,7 +2,7 @@
 Example demonstrating how to use the reasoning content feature with the Runner API.
 
 This example shows how to extract and use reasoning content from responses when using
-the Runner API, which is the most common way users interact with the Agents library.
+the Runner API. A model can return an answer without a summary even when one is requested.
 
 To run this example, you need to:
 1. Set your OPENAI_API_KEY environment variable
@@ -45,11 +45,11 @@ async def main():
 
         reasoning_content = "\n".join(reasoning_parts)
 
-        if not reasoning_content:
-            raise RuntimeError(f"Model {MODEL_NAME} returned no reasoning summary.")
+        if not result.final_output:
+            raise RuntimeError(f"Model {MODEL_NAME} returned no final output.")
 
         print("\n### Reasoning Content:")
-        print(reasoning_content)
+        print(reasoning_content or "No reasoning summary was returned.")
         print("\n### Final Output:")
         print(result.final_output)
 
@@ -66,10 +66,10 @@ async def main():
         saw_output_text_delta = False
         async for event in stream.stream_events():
             if event.type == "raw_response_event":
-                if event.data.type == "response.reasoning_summary_text.delta":
+                if event.data.type == "response.reasoning_summary_text.delta" and event.data.delta:
                     saw_reasoning_summary_delta = True
                     print(f"\033[33m{event.data.delta}\033[0m", end="", flush=True)
-                elif event.data.type == "response.output_text.delta":
+                elif event.data.type == "response.output_text.delta" and event.data.delta:
                     saw_output_text_delta = True
                     if not output_text_already_started:
                         print("\n")
@@ -77,7 +77,7 @@ async def main():
                     print(f"\033[32m{event.data.delta}\033[0m", end="", flush=True)
 
         if not saw_reasoning_summary_delta:
-            raise RuntimeError(f"Model {MODEL_NAME} returned no streaming reasoning summary.")
+            print("\nNo reasoning summary was returned.")
         if not saw_output_text_delta:
             raise RuntimeError(f"Model {MODEL_NAME} returned no streaming output text.")
         print("\n")
