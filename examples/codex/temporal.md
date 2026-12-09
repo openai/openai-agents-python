@@ -73,17 +73,26 @@ OPENAI_AGENTS_DISABLE_TRACING=1 uv run --locked python -I \
 
 The example starts a local Temporal server and a scripted model. The model requests one lookup and then two in parallel. After both servers stop, the replayer checks the history offline. Expect `Replayed three model calls and three tool calls without repeating any.`
 
-## Delegate to a named specialist on v1-alpha
+## Delegate on v1-alpha
 
 These helpers require a wheel built from this checkout.
 
-Add `specialist.as_tool("research", "Check stock.", max_turns=4)` to the manager's tools to wait for a named specialist and receive the child's final text.
+### Choose how to delegate
 
-Each child starts with a fresh conversation and cannot delegate again. A specialist uses its own configuration. Use the default text extractor and omit executors, approval policies and provider overrides.
+| When the manager needs to… | Use | What the manager gets |
+| --- | --- | --- |
+| Wait for a named specialist | Add `specialist.as_tool("research", "Check stock.", max_turns=4)` to its tools | The child's final text |
+| Keep working while a generic child runs | Call `run_with_subagents(manager, prompt, child_tools=shared)` in the workflow | `start_agent(input)` returns an ID. `collect_agent(id)` waits for the text. |
+
+Each child starts with a fresh conversation and cannot delegate again. A specialist uses its own configuration. Use the default text extractor and omit executors, approval policies and provider overrides. A generic child uses the manager's model, instructions and reasoning settings. Pass the same tool objects you gave the manager in `child_tools`. Pass `[]` to grant no tools. Leave out specialists and delegation controls.
+
+By default, up to two generic children run at once and four can start per run. Each gets six model calls. Set `max_active`, `max_children` and `child_max_turns` to change those limits.
 
 A manager can call at most two named specialists in one response, even if they have different names. The adapter rejects a larger batch before any tool runs. Set `max_turns` on `as_tool` to limit each invocation.
 
 The manager's `max_turns` and reported usage cover only its own calls. To track total usage, include the model activities for every child.
+
+Collect a child to receive its result or error. Repeated collection reuses the same outcome. When the manager exits, the helper cancels unfinished children and waits for cleanup. A failed child that the manager never collects does not change the manager's result. Cancellation cannot undo an activity's effects.
 
 ## Limits and upgrades
 
