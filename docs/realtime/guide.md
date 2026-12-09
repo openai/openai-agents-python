@@ -41,7 +41,10 @@ When the Realtime API server closes the default WebSocket connection normally, t
 -   Model choice is configured at the session level, not per agent.
 -   Structured outputs are not supported.
 -   Voice can be configured, but it cannot change after the session has already produced spoken audio.
--   Instructions, function tools, handoffs, hooks, and output guardrails all still work.
+-   Realtime agents support instructions, function tools, handoffs, and output guardrails.
+-   `RealtimeSession` does not call the lifecycle hooks you pass to `RealtimeAgent`. `RealtimeRunner` does not accept run hooks.
+
+To observe model responses, tool calls, and handoffs, iterate over [session events](#events-history-and-interruptions). To decide whether a function tool can run, use [tool approvals](#tool-approvals). The `tool_start` event does not pause execution.
 
 `RealtimeSessionModelSettings` supports both a newer nested `audio` config and older flat aliases. Prefer the nested shape for new code, and start with `gpt-realtime-2.1` for new realtime agents:
 

@@ -77,7 +77,7 @@ class RealtimeAgent(AgentBase, Generic[TContext]):
     """
 
     hooks: RealtimeAgentHooks | None = None
-    """A class that receives callbacks on various lifecycle events for this agent.
+    """`RealtimeSession` does not call these hooks. Use session events to observe the agent.
     """
 
     def __post_init__(self) -> None:
