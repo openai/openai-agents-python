@@ -857,6 +857,7 @@ class _NestedApprovalOwner:
     state: RunState[Any, Agent[Any]]
     item: ToolApprovalItem
     child_result: object
+    enclosing_call_id: str
 
 
 @dataclass
@@ -1176,6 +1177,49 @@ class RunState(Generic[TContext, TAgent]):
             _raise_data_redacted_error(copy_error)
         return interruptions
 
+    def get_blocked_tool_approval_call_id(self, approval_item: ToolApprovalItem) -> str | None:
+        """Return the current run's call ID when a pending approval cannot run again.
+
+        A blocked approval has an invocation marked as executed without a committed output.
+        The marker can precede hooks and input guardrails, so it does not prove that the tool
+        body ran, that an external operation succeeded, or that no side effects occurred.
+        Check the external outcome before retrying or starting a new run.
+
+        For a nested ``Agent.as_tool()`` approval, return the enclosing agent-tool call ID in
+        this state, even when the approval belongs to a deeper child. For a local approval,
+        return its own call ID. Return ``None`` for an unblocked pending approval; this does
+        not guarantee that approving or rejecting it will finish the run.
+
+        This method only reads the current state. It does not approve, reject, execute, or
+        resolve the call. Raise ``UserError`` if the item is no longer pending or its owner
+        cannot be identified uniquely. Pass an item from ``get_interruptions()``.
+        """
+        current_item = self._find_current_approval_item(approval_item)
+        if current_item is None:
+            raise UserError("Cannot inspect tool: the item is not a current pending approval")
+        owner = self._find_nested_approval_owner(current_item, read_only=True)
+        state, item = (owner.state, owner.item) if owner is not None else (self, current_item)
+        identity = tool_invocation_identity_and_scope(
+            item.raw_item,
+            tool_lookup_key=item.tool_lookup_key,
+            tool_name=item.tool_name,
+        )
+        if identity is None or state._context is None:
+            raise UserError("Cannot inspect tool: the pending approval has no invocation identity")
+        invocation_type, call_id, approval_scope, fingerprint = identity
+        record = state._context._tool_invocations.get(call_id)
+        if record is None:
+            return None
+        if (record.invocation_type, record.approval_scope, record.fingerprint) != (
+            invocation_type,
+            approval_scope,
+            fingerprint,
+        ):
+            raise UserError("Cannot inspect tool: the pending approval invocation is ambiguous")
+        if not record.executed or record.completed:
+            return None
+        return owner.enclosing_call_id if owner is not None else call_id
+
     @staticmethod
     def _approval_items_match(
         candidate: ToolApprovalItem,
@@ -1287,12 +1331,14 @@ class RunState(Generic[TContext, TAgent]):
     def _find_nested_approval_owner(
         self,
         approval_item: ToolApprovalItem,
+        *,
+        read_only: bool = False,
     ) -> _NestedApprovalOwner | None:
         """Find the leaf approval and the immediate child result that published it."""
         if self._last_processed_response is None:
             return None
 
-        from .agent_tool_state import peek_agent_tool_run_result
+        from .agent_tool_state import get_agent_tool_resume_state, peek_agent_tool_run_result
         from .run_internal.run_steps import NextStepInterruption
 
         nested_candidates: list[_NestedApprovalOwner] = []
@@ -1305,17 +1351,30 @@ class RunState(Generic[TContext, TAgent]):
             to_state = getattr(pending_result, "to_state", None)
             if not isinstance(interruptions, list) or not callable(to_state):
                 continue
-            nested_state = to_state()
+            if read_only:
+                if not interruptions:
+                    continue
+                nested_state = get_agent_tool_resume_state(pending_result)
+                if isinstance(pending_result, _SerializedAgentToolRunResult):
+                    nested_state = pending_result._state
+                if not isinstance(nested_state, RunState):
+                    raise UserError("Cannot inspect tool: the nested pending state is unavailable")
+            else:
+                nested_state = to_state()
             if not isinstance(nested_state, RunState) or nested_state is self:
                 continue
             for candidate in interruptions:
                 if not isinstance(candidate, ToolApprovalItem):
                     continue
-                recursive_owner = nested_state._find_nested_approval_owner(candidate)
+                recursive_owner = nested_state._find_nested_approval_owner(
+                    candidate, read_only=read_only
+                )
                 leaf_state = recursive_owner.state if recursive_owner is not None else nested_state
                 leaf_item = recursive_owner.item if recursive_owner is not None else candidate
                 nested_candidates.append(
-                    _NestedApprovalOwner(leaf_state, leaf_item, pending_result)
+                    _NestedApprovalOwner(
+                        leaf_state, leaf_item, pending_result, function_run.tool_call.call_id
+                    )
                 )
 
         current_candidates = (
