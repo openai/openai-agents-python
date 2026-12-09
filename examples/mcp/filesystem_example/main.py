@@ -38,6 +38,8 @@ async def main():
 
     async with MCPServerStdio(
         name="Filesystem Server, via npx",
+        # Allow time for npx to install the server on the first run.
+        client_session_timeout_seconds=30,
         params={
             "command": "npx",
             "args": ["-y", "@modelcontextprotocol/server-filesystem", samples_dir],
