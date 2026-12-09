@@ -21,8 +21,11 @@ from agents import (
     TResponseInputItem,
     _debug,
 )
+from agents.decorators import tool
 from agents.run_internal.error_handlers import attach_generic_agent_error
 from agents.testing import ScriptedModel
+from agents.tracing import TurnSpanData
+from agents.tracing.spans import SpanImpl
 
 from .test_responses import (
     get_final_output_message,
@@ -769,3 +772,159 @@ def test_redacted_tracing_never_stringifies_the_exception():
         "message": "Error in agent run",
         "data": {"error": "Error details are redacted."},
     }
+
+
+async def _run_traced_agent(
+    agent: Agent[Any], *, streamed: bool, run_config: RunConfig | None = None
+) -> Any:
+    if streamed:
+        result = Runner.run_streamed(agent, input="test", run_config=run_config)
+        async for _ in result.stream_events():
+            pass
+        return result.final_output
+    return (await Runner.run(agent, input="test", run_config=run_config)).final_output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("reuse_completed_call", [False, True])
+@pytest.mark.parametrize("include_sensitive_data", [False, True])
+async def test_conflicting_tool_call_ids_mark_turn_span(
+    streamed: bool, reuse_completed_call: bool, include_sensitive_data: bool
+):
+    executed: list[int] = []
+
+    @tool
+    def foo(a: int) -> str:
+        executed.append(a)
+        return "ok"
+
+    first_call = get_function_tool_call("foo", json.dumps({"a": 1}), call_id="dup")
+    conflicting_call = get_function_tool_call("foo", json.dumps({"a": 2}), call_id="dup")
+    steps = (
+        [[first_call], [conflicting_call]]
+        if reuse_completed_call
+        else [[first_call, conflicting_call]]
+    )
+    model = ScriptedModel(steps, emit_traces=True)
+    agent = Agent(name="test_agent", model=model, tools=[foo])
+    config = RunConfig(trace_include_sensitive_data=include_sensitive_data)
+
+    with pytest.raises(ModelBehaviorError, match="reused.*tool call ID"):
+        await _run_traced_agent(agent, streamed=streamed, run_config=config)
+
+    assert executed == ([1] if reuse_completed_call else [])
+    assert fetch_span_errors("turn") == [{"message": "Invalid tool call", "data": {}}]
+    assert fetch_span_errors("agent") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize(
+    "config",
+    [RunConfig(tracing_disabled=True), RunConfig(tracing={"include_task_and_turn_spans": False})],
+    ids=["disabled-tracing", "disabled-turn-spans"],
+)
+async def test_conflicting_tool_call_trace_respects_disabled_spans(
+    streamed: bool, config: RunConfig
+):
+    model = ScriptedModel(
+        [
+            [
+                get_function_tool_call("foo", json.dumps({"a": value}), call_id="dup")
+                for value in (1, 2)
+            ]
+        ],
+        emit_traces=True,
+    )
+    agent = Agent(name="test_agent", model=model, tools=[get_function_tool("foo", "ok")])
+    with pytest.raises(ModelBehaviorError, match="reused.*tool call ID"):
+        await _run_traced_agent(agent, streamed=streamed, run_config=config)
+
+    assert fetch_span_errors("turn") == []
+    assert fetch_span_errors("agent") == []
+    if config.tracing_disabled:
+        assert SPAN_PROCESSOR_TESTING.get_ordered_spans() == []
+    else:
+        spans = SPAN_PROCESSOR_TESTING.get_ordered_spans()
+        assert spans
+        assert not any(isinstance(span.span_data, TurnSpanData) for span in spans)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_identical_tool_call_ids_still_run_once(streamed: bool):
+    executed: list[int] = []
+
+    @tool
+    def foo(a: int) -> str:
+        executed.append(a)
+        return "ok"
+
+    model = ScriptedModel(
+        [
+            [get_function_tool_call("foo", json.dumps({"a": 1}), call_id="dup") for _ in range(2)],
+            [get_text_message("done")],
+        ],
+        emit_traces=True,
+    )
+    agent = Agent(name="test_agent", model=model, tools=[foo])
+    assert await _run_traced_agent(agent, streamed=streamed) == "done"
+
+    assert executed == [1]
+    assert fetch_span_errors("turn") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_conflicting_tool_call_keeps_specific_error(streamed: bool):
+    model = ScriptedModel(
+        [
+            [
+                get_function_tool_call("missing", json.dumps({"a": 1}), call_id="dup"),
+                get_function_tool_call("foo", json.dumps({"a": 2}), call_id="dup"),
+            ]
+        ],
+        emit_traces=True,
+    )
+    agent = Agent(name="test_agent", model=model, tools=[get_function_tool("foo", "ok")])
+    config = RunConfig(tool_not_found_behavior="return_error_to_model")
+
+    with pytest.raises(ModelBehaviorError, match="reused.*tool call ID"):
+        await _run_traced_agent(agent, streamed=streamed, run_config=config)
+
+    assert fetch_span_errors("turn") == [
+        {"message": "Tool not found", "data": {"tool_name": "missing"}}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_conflicting_tool_call_keeps_original_error_when_tracer_fails(
+    streamed: bool, monkeypatch: pytest.MonkeyPatch
+):
+    original_set_error = SpanImpl.set_error
+    failed_attachments: list[Any] = []
+
+    def failing_set_error(self: SpanImpl[Any], error: Any) -> None:
+        if isinstance(self.span_data, TurnSpanData):
+            failed_attachments.append(error)
+            raise RuntimeError("synthetic tracing failure")
+        original_set_error(self, error)
+
+    monkeypatch.setattr(SpanImpl, "set_error", failing_set_error)
+    model = ScriptedModel(
+        [
+            [
+                get_function_tool_call("foo", json.dumps({"a": value}), call_id="dup")
+                for value in (1, 2)
+            ]
+        ],
+        emit_traces=True,
+    )
+    agent = Agent(name="test_agent", model=model, tools=[get_function_tool("foo", "ok")])
+
+    with pytest.raises(ModelBehaviorError, match="reused.*tool call ID"):
+        await _run_traced_agent(agent, streamed=streamed)
+
+    assert failed_attachments == [{"message": "Invalid tool call", "data": {}}]
