@@ -64,6 +64,7 @@ from openai_agents.codex.tool import (
     _with_numeric_tuple_items,
 )
 from openai_agents.codex.usage import TokenUsage, Usage
+from openai_agents.codex.version import __version__
 
 if TYPE_CHECKING:
     from openai_agents.codex._filtered_requests import _FilteredRequests
@@ -1271,6 +1272,7 @@ def _prepare_session(
     ):
         raise ValueError("tool_output_token_limit must be a non-negative 64-bit integer")
     params: dict[str, Any] = {
+        "sdk_version": __version__,
         "approval_policy": policy,
         "hooks": _hook_config(agent.hooks),
         "handoff_messages_only": agent.handoff_history == "messages",

@@ -5,6 +5,7 @@ import json
 from collections import deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib.metadata import version
 from threading import Thread
 
 import pytest
@@ -97,6 +98,7 @@ def test_adapter_converts_request_and_terminal_usage(monkeypatch):
         {"role": "user", "content": "Question."},
     ]
     assert headers[0]["authorization"] == "Bearer synthetic-chat-key"
+    assert headers[0]["user-agent"] == f"Agents/Python {version('openai-agents')}"
     assert "openai-organization" not in headers[0]
     assert "openai-project" not in headers[0]
     terminal = events[-1]
