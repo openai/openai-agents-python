@@ -990,6 +990,18 @@ async fn open_inner(
             config.model_provider.clone(),
         );
     }
+    if params.dynamic_tools.iter().any(|spec| {
+        matches!(spec, DynamicToolSpec::Namespace(namespace) if namespace.name == "direct_tools")
+    }) {
+        // Strict third-party mode would undo the direct-only exposure override.
+        ensure!(
+            !config.features.enabled(Feature::CodeModeOnlyStrictThirdPartyTools),
+            "direct_only tools cannot use code_mode_only_strict_3p_tools"
+        );
+        if !config.code_mode.direct_only_tool_namespaces.iter().any(|name| name == "direct_tools") {
+            config.code_mode.direct_only_tool_namespaces.push("direct_tools".into());
+        }
+    }
     let store = Arc::new(InMemoryThreadStore::default());
     let graph = Arc::new(AgentGraph::default());
     let step_tools = step.as_ref().map(|s| s.tools);
@@ -1389,8 +1401,15 @@ fn conversation_tools(
         }
     }
     for spec in functions {
-        if let DynamicToolSpec::Function(function) = spec {
-            allowed.push(ToolName::plain(&function.name));
+        match spec {
+            DynamicToolSpec::Function(function) => allowed.push(ToolName::plain(&function.name)),
+            DynamicToolSpec::Namespace(namespace) => {
+                for tool in &namespace.tools {
+                    let codex_protocol::dynamic_tools::DynamicToolNamespaceTool::Function(function) =
+                        tool;
+                    allowed.push(ToolName::namespaced(&namespace.name, &function.name));
+                }
+            }
         }
     }
     if selected_skills {

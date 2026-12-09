@@ -281,7 +281,12 @@ class _TurnControl:
     ) -> dict[str, Any]:
         call = request.details
         tool = callbacks.functions.get(call["tool"])
-        if call.get("namespace") or tool is None or tool.handler is None:
+        namespace = (
+            "direct_tools"
+            if tool is not None and tool.direct_only and callbacks.agent.tool_mode != "direct"
+            else None
+        )
+        if call.get("namespace") != namespace or tool is None or tool.handler is None:
             raise EngineError(f"Unknown function tool {call['tool']!r}")
 
         hooks = self._hooks
@@ -833,7 +838,9 @@ class Engine:
             or has_agent_providers
             or codex_home is not None
             or (state is not None and "sdk_settings" in state)
-            or any(t._has_policy for t in functions.values())
+            # A routing restriction must survive a plain result.state round trip
+            # without opting that handler into policy timeouts.
+            or any(t.direct_only or t._has_policy for t in functions.values())
         ):
             from openai_agents.codex._settings import settings_for
 
@@ -1165,7 +1172,11 @@ def _add_handoffs(agent: Agent, params: dict[str, Any]) -> dict[str, Agent]:
     from openai_agents.codex.agent import Agent
 
     tools = params["dynamic_tools"]
-    used = {tool["name"] for tool in tools}
+    used = {
+        function["name"]
+        for tool in tools
+        for function in (tool["tools"] if tool["type"] == "namespace" else [tool])
+    }
     targets = {}
     for target in agent.handoffs:
         if (
@@ -1230,6 +1241,8 @@ def _prepare_session(
                 raise ValueError(f"Function tool {tool.name!r} needs a handler")
             if not agent.guardian and tool._mcp_review(False) is not None:
                 raise ValueError(f"MCP tool {tool.name!r} requires Agent(guardian=True)")
+            if tool.direct_only and tool.defer_loading:
+                raise ValueError("direct_only cannot be combined with defer_loading")
             functions[tool.name] = tool
         else:
             raise TypeError(f"Unsupported tool: {type(tool).__name__}")
@@ -1287,11 +1300,32 @@ def _prepare_session(
                 "deferLoading": f.defer_loading,
             }
             for f in functions.values()
+            if not f.direct_only or agent.tool_mode == "direct"
         ],
         "web_search": web_search,
         "skill_options": _skill_options(agent),
         "state": state,
     }
+    direct_tools = [
+        {
+            "type": "function",
+            "name": f.name,
+            "description": f.description,
+            "inputSchema": _model_parameters(f),
+            "deferLoading": False,
+        }
+        for f in functions.values()
+        if f.direct_only and agent.tool_mode != "direct"
+    ]
+    if direct_tools:
+        params["dynamic_tools"].append(
+            {
+                "type": "namespace",
+                "name": "direct_tools",
+                "description": "Functions callable directly outside Code Mode.",
+                "tools": direct_tools,
+            }
+        )
     if servers := _mcp_hook_servers(agent.hooks):
         if not isinstance(environment, LocalEnvironment):
             raise RunError("MCP hooks require a LocalEnvironment", code="invalid_input")
