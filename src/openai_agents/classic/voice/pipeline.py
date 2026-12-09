@@ -70,12 +70,9 @@ class VoicePipeline:
             A `StreamedAudioResult` instance. You can use this object to stream audio events and
             play them out.
         """
-        if isinstance(audio_input, AudioInput):
-            return await self._run_single_turn(audio_input)
-        elif isinstance(audio_input, StreamedAudioInput):
-            return await self._run_multi_turn(audio_input)
-        else:
+        if not isinstance(audio_input, AudioInput | StreamedAudioInput):
             raise UserError(f"Unsupported audio input type: {type(audio_input)}")
+        return await self._run(audio_input)
 
     def _get_tts_model(self) -> TTSModel:
         if not self.tts_model:
@@ -123,111 +120,90 @@ class VoicePipeline:
         ):
             yield
 
-    async def _run_single_turn(self, audio_input: AudioInput) -> StreamedAudioResult:
+    async def _process_turn(self, input_text: str, output: StreamedAudioResult) -> None:
+        async for text_event in self.workflow.run(input_text):
+            await output._add_text(text_event)
+        await output._turn_done()
+
+    async def _run(self, audio_input: AudioInput | StreamedAudioInput) -> StreamedAudioResult:
         output = StreamedAudioResult(self._get_tts_model(), self.config.tts_settings, self.config)
 
-        async def stream_events():
-            # Keep the trace scope active for the entire async processing lifecycle.
+        async def produce() -> None:
+            # One producer owns the trace, workflow turns, transcription session and completion.
             with self._trace_context():
+                session = None
+                primary_exception: BaseException | None = None
+                single_turn = isinstance(audio_input, AudioInput)
                 try:
-                    input_text = await self._process_audio_input(audio_input)
-                    async for text_event in self.workflow.run(input_text):
-                        await output._add_text(text_event)
-                    await output._turn_done()
-                    await output._done()
-                except asyncio.CancelledError:
-                    await output._cancel()
-                    raise
-                except Exception as e:
-                    log_model_and_tool_action_error(logger, "Error processing single voice turn", e)
-                    await output._add_error(e)
-                    raise
-
-        output._set_task(asyncio.create_task(stream_events()))
-        return output
-
-    async def _run_multi_turn(self, audio_input: StreamedAudioInput) -> StreamedAudioResult:
-        output = StreamedAudioResult(self._get_tts_model(), self.config.tts_settings, self.config)
-
-        async def process_turns():
-            # Keep the trace scope active for the full streamed session.
-            with self._trace_context():
-                transcription_session = None
-                try:
-                    primary_exception: BaseException | None = None
                     try:
-                        try:
+                        if isinstance(audio_input, AudioInput):
+                            await self._process_turn(
+                                await self._process_audio_input(audio_input), output
+                            )
+                            await output._done()
+                        else:
                             emitted_intro = False
                             try:
-                                async for intro_text in self.workflow.on_start():
-                                    await output._add_text(intro_text)
+                                async for text in self.workflow.on_start():
+                                    await output._add_text(text)
                                     emitted_intro = True
-                            except Exception as e:
+                            except Exception as error:
                                 log_model_and_tool_action_warning(
-                                    logger, "Voice workflow on_start failed", e
+                                    logger, "Voice workflow on_start failed", error
                                 )
-
                             if emitted_intro:
-                                # Finalize the intro turn as part of startup. Leaving it open would
-                                # hold a greeting with no sentence-final punctuation until the
-                                # session ends, or merge it into the first user turn.
+                                # Flush the greeting before the first user turn.
                                 await output._turn_done()
-
-                            transcription_session = await self._get_stt_model().create_session(
+                            session = await self._get_stt_model().create_session(
                                 audio_input,
                                 self.config.stt_settings,
                                 self.config.trace_include_sensitive_data,
                                 self.config.trace_include_sensitive_audio_data,
                             )
-
-                            async for input_text in transcription_session.transcribe_turns():
-                                result = self.workflow.run(input_text)
-                                async for text_event in result:
-                                    await output._add_text(text_event)
-                                await output._turn_done()
-                        except asyncio.CancelledError as e:
-                            primary_exception = e
-                        except Exception as e:
-                            # Report before closing the session below. A close failure must not
-                            # replace this primary turn error.
-                            log_model_and_tool_action_error(
-                                logger, "Error processing voice turns", e
-                            )
-                            await output._add_error(e)
-                            primary_exception = e
+                            async for text in session.transcribe_turns():
+                                await self._process_turn(text, output)
+                    except asyncio.CancelledError as error:
+                        primary_exception = error
+                    except Exception as error:
+                        # Publish the turn error first so cleanup cannot replace it.
+                        message = (
+                            "Error processing single voice turn"
+                            if single_turn
+                            else "Error processing voice turns"
+                        )
+                        log_model_and_tool_action_error(logger, message, error)
+                        await output._add_error(error)
+                        primary_exception = error
                     finally:
-                        if transcription_session is not None:
-                            close_future = asyncio.gather(
-                                transcription_session.close(), return_exceptions=True
-                            )
+                        if session is not None:
+                            # Finish session close even when cancellation repeats.
+                            close_future = asyncio.gather(session.close(), return_exceptions=True)
                             while True:
                                 try:
-                                    close_result = (await asyncio.shield(close_future))[0]
+                                    close_error = (await asyncio.shield(close_future))[0]
                                     break
-                                except asyncio.CancelledError as e:
+                                except asyncio.CancelledError as error:
                                     if primary_exception is None:
-                                        primary_exception = e
-
-                            if isinstance(close_result, asyncio.CancelledError):
-                                if primary_exception is None:
-                                    primary_exception = close_result
-                            elif isinstance(close_result, Exception):
+                                        primary_exception = error
+                            if isinstance(close_error, Exception):
                                 log_model_and_tool_action_error(
-                                    logger,
-                                    "Error closing voice transcription session",
-                                    close_result,
+                                    logger, "Error closing voice transcription session", close_error
                                 )
                                 if primary_exception is None:
-                                    await output._add_error(close_result)
-                                    primary_exception = close_result
-
+                                    await output._add_error(close_error)
+                                    primary_exception = close_error
+                            elif (
+                                isinstance(close_error, asyncio.CancelledError)
+                                and primary_exception is None
+                            ):
+                                primary_exception = close_error
                     if primary_exception is not None:
                         raise primary_exception
-
-                    await output._done()
+                    if not single_turn:
+                        await output._done()
                 except asyncio.CancelledError:
                     await output._cancel()
                     raise
 
-        output._set_task(asyncio.create_task(process_turns()))
+        output._set_task(asyncio.create_task(produce()))
         return output

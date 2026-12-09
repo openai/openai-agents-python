@@ -8,7 +8,7 @@ import weakref
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
@@ -826,7 +826,7 @@ async def test_voice_pipeline_awaits_task_cleanup_after_tts_failure() -> None:
 async def test_streamed_audio_dispatcher_blocks_until_work_is_available() -> None:
     """The dispatcher must block while idle without losing a pre-wait notification."""
 
-    class PausingEvent(asyncio.Event):
+    class PausingQueue(asyncio.Queue[Any]):
         def __init__(self) -> None:
             super().__init__()
             self.wait_calls = 0
@@ -834,14 +834,14 @@ async def test_streamed_audio_dispatcher_blocks_until_work_is_available() -> Non
             self.second_wait_started = asyncio.Event()
             self.allow_wait = asyncio.Event()
 
-        async def wait(self) -> Literal[True]:
+        async def get(self) -> Any:
             self.wait_calls += 1
             if self.wait_calls == 1:
                 self.wait_started.set()
                 await self.allow_wait.wait()
             elif self.wait_calls == 2:
                 self.second_wait_started.set()
-            return await super().wait()
+            return await super().get()
 
     def split_immediately(text: str) -> tuple[str, str]:
         return text, ""
@@ -852,26 +852,26 @@ async def test_streamed_audio_dispatcher_blocks_until_work_is_available() -> Non
         TTSModelSettings(buffer_size=1, text_splitter=split_immediately),
         VoicePipelineConfig(),
     )
-    dispatcher_event = PausingEvent()
-    result._dispatcher_event = dispatcher_event
+    dispatcher_queue = PausingQueue()
+    result._ordered_tasks = dispatcher_queue
     dispatcher_task = asyncio.create_task(result._dispatch_audio())
     result._dispatcher_task = dispatcher_task
 
     try:
-        await asyncio.wait_for(dispatcher_event.wait_started.wait(), timeout=1.0)
+        await asyncio.wait_for(dispatcher_queue.wait_started.wait(), timeout=1.0)
         for _ in range(10):
             await asyncio.sleep(0)
-        assert dispatcher_event.wait_calls == 1
+        assert dispatcher_queue.wait_calls == 1
         assert not dispatcher_task.done()
 
         await result._add_text("ok")
-        assert dispatcher_event.is_set()
-        dispatcher_event.allow_wait.set()
+        assert dispatcher_queue.qsize() == 1
+        dispatcher_queue.allow_wait.set()
         await result._turn_done()
-        await asyncio.wait_for(dispatcher_event.second_wait_started.wait(), timeout=1.0)
+        await asyncio.wait_for(dispatcher_queue.second_wait_started.wait(), timeout=1.0)
         await result._done()
     finally:
-        dispatcher_event.allow_wait.set()
+        dispatcher_queue.allow_wait.set()
         if not dispatcher_task.done():
             dispatcher_task.cancel()
         await asyncio.gather(dispatcher_task, return_exceptions=True)

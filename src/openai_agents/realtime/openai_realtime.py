@@ -93,7 +93,7 @@ from openai_agents.classic.tool import (
     ensure_function_tool_supports_responses_only_features,
     ensure_tool_choice_supports_backend,
 )
-from openai_agents.classic.util._asyncio_tasks import gather_with_cancel
+from openai_agents.classic.util._asyncio_tasks import gather_with_cancel as gather_with_cancel
 from openai_agents.classic.util._types import MaybeAwaitable
 
 from ..classic import _debug
@@ -104,6 +104,7 @@ from ..classic.tracing import get_trace_provider
 from ..classic.usage import Usage
 from ..version import __version__
 from ._default_tracker import ModelAudioTracker
+from ._settings import _build_model_settings_from_agent
 from ._tool_filtering import filter_enabled_tools, filter_statically_enabled_tools
 from ._tool_validation import validate_realtime_tool_names
 from .agent import RealtimeAgent
@@ -488,49 +489,6 @@ async def _collect_enabled_handoffs(
     agent: RealtimeAgent[Any], context_wrapper: RunContextWrapper[Any]
 ) -> list[Handoff[Any, RealtimeAgent[Any]]]:
     return await collect_enabled_handoffs(agent, context_wrapper)
-
-
-async def _build_model_settings_from_agent(
-    *,
-    agent: RealtimeAgent[Any],
-    context_wrapper: RunContextWrapper[Any],
-    base_settings: RealtimeSessionModelSettings,
-    starting_settings: RealtimeSessionModelSettings | None,
-    run_config: RealtimeRunConfig | None,
-) -> RealtimeSessionModelSettings:
-    updated_settings = base_settings.copy()
-
-    if agent.prompt is not None:
-        updated_settings["prompt"] = agent.prompt
-
-    instructions, tools, handoffs = await gather_with_cancel(
-        agent.get_system_prompt(context_wrapper),
-        agent.get_all_tools(context_wrapper),
-        _collect_enabled_handoffs(agent, context_wrapper),
-    )
-    updated_settings["instructions"] = instructions or ""
-    updated_settings["tools"] = tools or []
-    updated_settings["handoffs"] = handoffs or []
-
-    if starting_settings:
-        updated_settings.update(starting_settings)
-        if "tools" in starting_settings:
-            updated_settings["tools"] = await filter_enabled_tools(
-                updated_settings.get("tools") or [],
-                context_wrapper,
-                agent,
-            )
-        if "handoffs" in starting_settings:
-            updated_settings["handoffs"] = await filter_enabled_handoffs(
-                updated_settings.get("handoffs") or [],
-                context_wrapper,
-                agent,
-            )
-
-    if run_config and run_config.get("tracing_disabled", False):
-        updated_settings["tracing"] = None
-
-    return updated_settings
 
 
 class TransportConfig(TypedDict):

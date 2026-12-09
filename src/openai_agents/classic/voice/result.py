@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import deque
+from collections import deque as deque
 from collections.abc import AsyncIterator, Awaitable
 from typing import Any
 
@@ -58,15 +58,10 @@ class StreamedAudioResult:
         self._turn_text_buffer = ""
         self._queue: asyncio.Queue[VoiceStreamEvent] = asyncio.Queue()
         self._tasks: list[asyncio.Task[Any]] = []
-        self._ordered_tasks: deque[asyncio.Queue[VoiceStreamEvent | None]] = (
-            deque()
-        )  # New: deque to hold local queues for each text segment
-        self._dispatcher_event = asyncio.Event()
-        self._dispatcher_task: asyncio.Task[Any] | None = (
-            None  # Task to dispatch audio chunks in order
+        self._ordered_tasks: asyncio.Queue[asyncio.Queue[VoiceStreamEvent | None] | None] = (
+            asyncio.Queue()
         )
-
-        self._done_processing = False
+        self._dispatcher_task: asyncio.Task[Any] | None = None
         self._buffer_size = tts_settings.buffer_size
         self._started_processing_turn = False
         self._first_byte_received = False
@@ -103,8 +98,7 @@ class StreamedAudioResult:
         await self._queue.put(VoiceStreamEventError(error))
 
     def _enqueue_audio_segment(self, local_queue: asyncio.Queue[VoiceStreamEvent | None]) -> None:
-        self._ordered_tasks.append(local_queue)
-        self._dispatcher_event.set()
+        self._ordered_tasks.put_nowait(local_queue)
 
     def _create_audio_task(
         self,
@@ -276,7 +270,6 @@ class StreamedAudioResult:
             local_queue = asyncio.Queue()
             self._enqueue_audio_segment(local_queue)
             await local_queue.put(VoiceStreamEventLifecycle(event="turn_ended"))
-        self._done_processing = True
         if self._dispatcher_task is None:
             self._dispatcher_task = asyncio.create_task(self._dispatch_audio())
         await asyncio.gather(*self._tasks)
@@ -297,8 +290,9 @@ class StreamedAudioResult:
         self._started_processing_turn = False
 
     async def _done(self):
-        self._completed_session = True
-        self._dispatcher_event.set()
+        if not self._completed_session:
+            self._completed_session = True
+            self._ordered_tasks.put_nowait(None)
         # A session that produced no audio never started the dispatcher, so nothing would put
         # the terminal event on the queue and `stream()` would wait on it forever. Start the
         # dispatcher here so it observes the completed session and emits `session_ended`.
@@ -308,8 +302,9 @@ class StreamedAudioResult:
 
     async def _cancel(self) -> None:
         """Cancel synthesis while preserving ordered terminal delivery."""
-        self._completed_session = True
-        self._dispatcher_event.set()
+        if not self._completed_session:
+            self._completed_session = True
+            self._ordered_tasks.put_nowait(None)
 
         audio_tasks = [
             task for task in self._tasks if task is not self._dispatcher_task and not task.done()
@@ -345,17 +340,12 @@ class StreamedAudioResult:
             return
 
     async def _dispatch_audio(self):
-        # Dispatch audio chunks from each segment in the order they were added
+        # One ordered queue owns both pending segments and session completion.
+        # Queue.get() atomically waits for work, so completion cannot lose a wakeup.
         while True:
-            if len(self._ordered_tasks) == 0:
-                if self._completed_session:
-                    break
-                self._dispatcher_event.clear()
-                # Recheck state after clearing so a notification cannot be lost before waiting.
-                if len(self._ordered_tasks) == 0 and not self._completed_session:
-                    await self._dispatcher_event.wait()
-                continue
-            local_queue = self._ordered_tasks.popleft()
+            local_queue = await self._ordered_tasks.get()
+            if local_queue is None:
+                break
             while True:
                 chunk = await local_queue.get()
                 if chunk is None:

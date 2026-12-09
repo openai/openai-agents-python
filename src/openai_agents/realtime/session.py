@@ -52,6 +52,7 @@ from ..classic.tool_context import ToolContext
 from ..classic.tool_guardrails import ToolInputGuardrailData, ToolOutputGuardrailData
 from ..classic.util._approvals import evaluate_function_tool_approval
 from ..classic.util._asyncio_tasks import gather_with_cancel
+from ._settings import _build_model_settings_from_agent
 from ._tool_filtering import filter_enabled_tools
 from ._tool_validation import validate_realtime_tool_names
 from .agent import RealtimeAgent
@@ -84,6 +85,7 @@ from .items import (
     InputImage,
     InputText,
     RealtimeItem,
+    RealtimeMessageItem as _RealtimeMessageItem,
     UserMessageItem,
 )
 from .model import RealtimeModel, RealtimeModelConfig, RealtimeModelListener
@@ -600,57 +602,9 @@ class RealtimeSession(RealtimeModelListener):
         elif event.type == "item_updated":
             is_new = not any(item.item_id == event.item.item_id for item in self._history)
 
-            # Preserve previously known transcripts when updating existing items.
-            # This prevents transcripts from disappearing when an item is later
-            # retrieved without transcript fields populated.
-            incoming_item = event.item
-            existing_item = next(
-                (i for i in self._history if i.item_id == incoming_item.item_id), None
+            self._history = self._get_new_history(
+                self._history, event.item, transcripts=self._item_transcripts
             )
-
-            if (
-                existing_item is not None
-                and existing_item.type == "message"
-                and incoming_item.type == "message"
-            ):
-                try:
-                    # Merge transcripts for matching content indices
-                    existing_content = existing_item.content
-                    new_content = []
-                    for idx, entry in enumerate(incoming_item.content):
-                        # Only attempt to preserve for audio-like content
-                        if entry.type in ("audio", "input_audio"):
-                            # Use tuple form when checking against multiple classes.
-                            assert isinstance(entry, InputAudio | AssistantAudio)
-                            # Determine if transcript is missing/empty on the incoming entry
-                            entry_transcript = entry.transcript
-                            if not entry_transcript:
-                                preserved: str | None = None
-                                # First prefer any transcript from the existing history item
-                                if idx < len(existing_content):
-                                    this_content = existing_content[idx]
-                                    if isinstance(this_content, AssistantAudio) or isinstance(
-                                        this_content, InputAudio
-                                    ):
-                                        preserved = this_content.transcript
-
-                                # If still missing and this is an assistant item, fall back to
-                                # accumulated transcript deltas tracked during the turn.
-                                if not preserved and incoming_item.role == "assistant":
-                                    preserved = self._item_transcripts.get(incoming_item.item_id)
-
-                                if preserved:
-                                    entry = entry.model_copy(update={"transcript": preserved})
-
-                        new_content.append(entry)
-
-                    if new_content:
-                        incoming_item = incoming_item.model_copy(update={"content": new_content})
-                except Exception as exc:
-                    log_model_action_error(logger, "Error merging transcripts", exc)
-                    pass
-
-            self._history = self._get_new_history(self._history, incoming_item)
             if is_new:
                 new_item = next(
                     item for item in self._history if item.item_id == event.item.item_id
@@ -1599,27 +1553,24 @@ class RealtimeSession(RealtimeModelListener):
         cls,
         old_history: list[RealtimeItem],
         event: RealtimeModelInputAudioTranscriptionCompletedEvent | RealtimeItem,
+        *,
+        transcripts: dict[str, str] | None = None,
     ) -> list[RealtimeItem]:
         if isinstance(event, RealtimeModelInputAudioTranscriptionCompletedEvent):
             new_history: list[RealtimeItem] = []
-            existing_item_found = False
+            found = False
             for item in old_history:
                 if item.item_id == event.item_id and item.type == "message" and item.role == "user":
-                    content: list[InputText | InputAudio] = []
-                    for entry in item.content:
-                        if entry.type == "input_audio":
-                            copied_entry = entry.model_copy(update={"transcript": event.transcript})
-                            content.append(copied_entry)
-                        else:
-                            content.append(entry)  # type: ignore
-                    new_history.append(
-                        item.model_copy(update={"content": content, "status": "completed"})
-                    )
-                    existing_item_found = True
-                else:
-                    new_history.append(item)
-
-            if existing_item_found is False:
+                    content = [
+                        part.model_copy(update={"transcript": event.transcript})
+                        if part.type == "input_audio"
+                        else part
+                        for part in item.content
+                    ]
+                    item = item.model_copy(update={"content": content, "status": "completed"})
+                    found = True
+                new_history.append(item)
+            if not found:
                 new_history.append(
                     UserMessageItem(
                         item_id=event.item_id, content=[InputText(text=event.transcript)]
@@ -1627,149 +1578,126 @@ class RealtimeSession(RealtimeModelListener):
                 )
             return new_history
 
-        # TODO (rm) Add support for audio storage config
-
-        # If the item already exists, update it
         existing_index = next(
             (i for i, item in enumerate(old_history) if item.item_id == event.item_id), None
         )
-        if existing_index is not None:
-            new_history = old_history.copy()
-            if event.type != "message":
-                # Tool calls reuse a single item for the call and its output, so the transport
-                # re-sends the same item_id with status "completed" once the output is known.
-                # Only message items carry content worth merging, so replace anything else.
-                new_history[existing_index] = event
-            elif event.content is not None and len(event.content) > 0:
-                existing_item = old_history[existing_index]
-                if existing_item.type == "message":
-                    # Merge content preserving existing transcript/text when incoming entry is empty
-                    if event.role == "assistant" and existing_item.role == "assistant":
-                        assistant_existing_content = existing_item.content
-                        assistant_incoming = event.content
-                        assistant_new_content: list[AssistantText | AssistantAudio] = []
-                        for idx, ac in enumerate(assistant_incoming):
-                            if idx >= len(assistant_existing_content):
-                                assistant_new_content.append(ac)
-                                continue
-                            assistant_current = assistant_existing_content[idx]
-                            if ac.type == "audio":
-                                if ac.transcript is None:
-                                    assistant_new_content.append(assistant_current)
-                                else:
-                                    assistant_new_content.append(ac)
-                            else:  # text
-                                cur_text = (
-                                    assistant_current.text
-                                    if isinstance(assistant_current, AssistantText)
-                                    else None
-                                )
-                                if cur_text is not None and ac.text is None:
-                                    assistant_new_content.append(assistant_current)
-                                else:
-                                    assistant_new_content.append(ac)
-                        updated_assistant = event.model_copy(
-                            update={"content": assistant_new_content}
-                        )
-                        new_history[existing_index] = updated_assistant
-                    elif event.role == "user" and existing_item.role == "user":
-                        user_existing_content = existing_item.content
-                        user_incoming = event.content
-
-                        # Start from incoming content (prefer latest fields)
-                        user_new_content: list[InputText | InputAudio | InputImage] = list(
-                            user_incoming
-                        )
-
-                        # Merge by type with special handling for images and transcripts
-                        def _image_url_str(val: object) -> str | None:
-                            if isinstance(val, InputImage):
-                                return val.image_url or None
-                            return None
-
-                        # 1) Preserve any existing images that are missing from the incoming payload
-                        incoming_image_urls: set[str] = set()
-                        for part in user_incoming:
-                            if isinstance(part, InputImage):
-                                u = _image_url_str(part)
-                                if u:
-                                    incoming_image_urls.add(u)
-
-                        missing_images: list[InputImage] = []
-                        for part in user_existing_content:
-                            if isinstance(part, InputImage):
-                                u = _image_url_str(part)
-                                if u and u not in incoming_image_urls:
-                                    missing_images.append(part)
-
-                        # Insert missing images at the beginning to keep them visible and stable
-                        if missing_images:
-                            user_new_content = missing_images + user_new_content
-
-                        # 2) For text/audio entries, preserve existing when incoming entry is empty
-                        merged: list[InputText | InputAudio | InputImage] = []
-                        for idx, uc in enumerate(user_new_content):
-                            if uc.type == "input_audio":
-                                # Attempt to preserve transcript if empty
-                                transcript = getattr(uc, "transcript", None)
-                                if transcript is None and idx < len(user_existing_content):
-                                    prev = user_existing_content[idx]
-                                    if isinstance(prev, InputAudio) and prev.transcript is not None:
-                                        uc = uc.model_copy(update={"transcript": prev.transcript})
-                                merged.append(uc)
-                            elif uc.type == "input_text":
-                                text = getattr(uc, "text", None)
-                                if (text is None or text == "") and idx < len(
-                                    user_existing_content
-                                ):
-                                    prev = user_existing_content[idx]
-                                    if isinstance(prev, InputText) and prev.text:
-                                        uc = uc.model_copy(update={"text": prev.text})
-                                merged.append(uc)
-                            else:
-                                merged.append(uc)
-
-                        updated_user = event.model_copy(update={"content": merged})
-                        new_history[existing_index] = updated_user
-                    elif event.role == "system" and existing_item.role == "system":
-                        system_existing_content = existing_item.content
-                        system_incoming = event.content
-                        # Prefer existing non-empty text when incoming is empty
-                        system_new_content: list[InputText] = []
-                        for idx, sc in enumerate(system_incoming):
-                            if idx >= len(system_existing_content):
-                                system_new_content.append(sc)
-                                continue
-                            system_current = system_existing_content[idx]
-                            cur_text = system_current.text
-                            if cur_text is not None and sc.text is None:
-                                system_new_content.append(system_current)
-                            else:
-                                system_new_content.append(sc)
-                        updated_system = event.model_copy(update={"content": system_new_content})
-                        new_history[existing_index] = updated_system
-                    else:
-                        # Role changed or mismatched; just replace
-                        new_history[existing_index] = event
-                else:
-                    # If the existing item is not a message, just replace it.
-                    new_history[existing_index] = event
-            return new_history
-
-        # Otherwise, insert it after the previous_item_id if that is set
-        elif event.previous_item_id:
-            # Insert the new item after the previous item
-            previous_index = next(
-                (i for i, item in enumerate(old_history) if item.item_id == event.previous_item_id),
-                None,
+        if existing_index is None:
+            previous_index = (
+                next(
+                    (
+                        i
+                        for i, item in enumerate(old_history)
+                        if item.item_id == event.previous_item_id
+                    ),
+                    None,
+                )
+                if event.previous_item_id
+                else None
             )
-            if previous_index is not None:
-                new_history = old_history.copy()
-                new_history.insert(previous_index + 1, event)
-                return new_history
+            insertion_index = len(old_history) if previous_index is None else previous_index + 1
+            return old_history[:insertion_index] + [event] + old_history[insertion_index:]
 
-        # Otherwise, add it to the end
-        return old_history + [event]
+        existing = old_history[existing_index]
+        if transcripts is not None and existing.type == "message" and event.type == "message":
+            # Retrieved audio can omit transcripts while carrying newer audio and metadata.
+            # Preserve just the transcript before applying the ordinary content merge below.
+            try:
+                preserved_content = []
+                for index, part in enumerate(event.content):
+                    if part.type in ("audio", "input_audio"):
+                        assert isinstance(part, InputAudio | AssistantAudio)
+                        if not part.transcript:
+                            previous = (
+                                existing.content[index] if index < len(existing.content) else None
+                            )
+                            transcript = (
+                                previous.transcript
+                                if isinstance(previous, InputAudio | AssistantAudio)
+                                else None
+                            )
+                            if not transcript and event.role == "assistant":
+                                transcript = transcripts.get(event.item_id)
+                            if transcript:
+                                part = part.model_copy(update={"transcript": transcript})
+                    preserved_content.append(part)
+                if preserved_content:
+                    event = event.model_copy(update={"content": preserved_content})
+            except Exception as exc:
+                log_model_action_error(logger, "Error merging transcripts", exc)
+
+        new_history = old_history.copy()
+        if event.type == "message":
+            if not event.content:
+                return new_history
+            if existing.type == "message" and existing.role == event.role:
+                event = cls._merge_message_content(existing, event)
+        # Tool calls share one item for the invocation and its completed output.
+        new_history[existing_index] = event
+        return new_history
+
+    @staticmethod
+    def _merge_message_content(
+        existing: _RealtimeMessageItem,
+        incoming: _RealtimeMessageItem,
+    ) -> _RealtimeMessageItem:
+        content: list[InputText | InputAudio | InputImage | AssistantText | AssistantAudio] = list(
+            incoming.content
+        )
+        if incoming.role == "user" and existing.role == "user":
+            # Keep images omitted by a later payload, in their existing order before new content.
+            image_urls = {
+                part.image_url
+                for part in incoming.content
+                if isinstance(part, InputImage) and part.image_url
+            }
+            missing = [
+                part
+                for part in existing.content
+                if isinstance(part, InputImage)
+                and part.image_url
+                and part.image_url not in image_urls
+            ]
+            content = missing + content
+
+        for index, part in enumerate(content):
+            if index >= len(existing.content):
+                continue
+            previous = existing.content[index]
+            if incoming.role == "user":
+                # User updates retain new metadata and copy only missing text or transcript.
+                if (
+                    isinstance(part, InputAudio)
+                    and part.transcript is None
+                    and isinstance(previous, InputAudio)
+                    and previous.transcript is not None
+                ):
+                    content[index] = part.model_copy(update={"transcript": previous.transcript})
+                elif (
+                    isinstance(part, InputText)
+                    and not part.text
+                    and isinstance(previous, InputText)
+                    and previous.text
+                ):
+                    content[index] = part.model_copy(update={"text": previous.text})
+            elif incoming.role == "assistant":
+                # Assistant audio with a missing transcript retains its complete previous part.
+                if isinstance(part, AssistantAudio) and part.transcript is None:
+                    content[index] = previous
+                elif (
+                    isinstance(part, AssistantText)
+                    and part.text is None
+                    and isinstance(previous, AssistantText)
+                    and previous.text is not None
+                ):
+                    content[index] = previous
+            elif (
+                isinstance(part, InputText)
+                and part.text is None
+                and isinstance(previous, InputText)
+                and previous.text is not None
+            ):
+                content[index] = previous
+        return incoming.model_copy(update={"content": content})
 
     async def _run_output_guardrails(
         self,
@@ -2226,44 +2154,18 @@ class RealtimeSession(RealtimeModelListener):
         starting_settings: RealtimeSessionModelSettings | None,
         agent: RealtimeAgent,
     ) -> RealtimeSessionModelSettings:
-        # Start with the merged base settings from run and model configuration.
-        updated_settings = self._base_model_settings.copy()
-
-        if agent.prompt is not None:
-            updated_settings["prompt"] = agent.prompt
-
-        instructions, tools, handoffs = await gather_with_cancel(
-            agent.get_system_prompt(self._context_wrapper),
-            agent.get_all_tools(self._context_wrapper),
-            self._get_handoffs(agent, self._context_wrapper),
+        updated_settings = await _build_model_settings_from_agent(
+            agent=agent,
+            context_wrapper=self._context_wrapper,
+            base_settings=self._base_model_settings,
+            starting_settings=starting_settings,
+            run_config=self._run_config,
+            get_handoffs=self._get_handoffs,
         )
-        updated_settings["instructions"] = instructions or ""
-        updated_settings["tools"] = tools or []
-        updated_settings["handoffs"] = handoffs or []
-
-        # Apply starting settings (from model config) next
-        if starting_settings:
-            updated_settings.update(starting_settings)
-            if "tools" in starting_settings:
-                updated_settings["tools"] = await filter_enabled_tools(
-                    updated_settings.get("tools") or [],
-                    self._context_wrapper,
-                    agent,
-                )
-            if "handoffs" in starting_settings:
-                updated_settings["handoffs"] = await filter_enabled_handoffs(
-                    updated_settings.get("handoffs") or [],
-                    self._context_wrapper,
-                    agent,
-                )
         validate_realtime_tool_names(
             updated_settings.get("tools", []),
             updated_settings.get("handoffs", []),
         )
-
-        disable_tracing = self._run_config.get("tracing_disabled", False)
-        if disable_tracing:
-            updated_settings["tracing"] = None
 
         return updated_settings
 
