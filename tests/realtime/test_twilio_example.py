@@ -368,6 +368,14 @@ async def test_peer_disconnect_does_not_send_another_close(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("close_failure", [False, True])
+# This regression exercises Uvicorn's legacy websockets backend directly.
+@pytest.mark.filterwarnings(
+    "ignore:^websockets[.]legacy is deprecated;:DeprecationWarning:websockets[.]legacy$",
+    "ignore:^websockets[.]server[.]WebSocketServerProtocol is deprecated$:"
+    "DeprecationWarning:uvicorn[.]protocols[.]websockets[.]websockets_impl$",
+    "ignore:^remove second argument of ws_handler$:"
+    "DeprecationWarning:websockets[.]legacy[.]server$",
+)
 async def test_transport_closes_before_disconnect_is_received(
     configured: None, session: FakeSession, monkeypatch: pytest.MonkeyPatch, close_failure: bool
 ) -> None:

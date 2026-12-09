@@ -13,6 +13,8 @@ if sys.version_info < (3, 11):
 
 
 @pytest.mark.asyncio
+# MCP v1 exposes the custom factory through its deprecated transport helper.
+@pytest.mark.filterwarnings("ignore:^Use `streamable_http_client` instead[.]$:DeprecationWarning")
 @pytest.mark.parametrize("kind", ["status", "request", "mixed"])
 async def test_public_client_factory_failures_preserve_released_details(kind: str) -> None:
     # The custom factory has been isolating ordinary HTTPX setup failures without network I/O.
