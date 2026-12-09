@@ -5910,7 +5910,7 @@
 
   
       dataclass
-  " href="../ref/tool/#agents.tool.ApplyPatchTool"><code>ApplyPatchTool</code></a>: implement <a class="autorefs autorefs-internal" title="ApplyPatchEditor" href="../ref/editor/#agents.editor.ApplyPatchEditor"><code>ApplyPatchEditor</code></a> to apply diffs locally.</li>
+  " href="../ref/tool/#agents.tool.ApplyPatchTool"><code>ApplyPatchTool</code></a>: implement <a class="autorefs autorefs-internal" title="ApplyPatchEditor" href="../ref/editor/#agents.editor.ApplyPatchEditor"><code>ApplyPatchEditor</code></a> to apply diffs locally. Use <code>ApplyPatchOperation.call_id</code>, when available, to correlate an editor operation with the enclosing tool call.</li>
 <li>Local shell skills are available with <code>ShellTool(environment={"type": "local", "skills": [...]})</code>.</li>
 </ul>
 <p>Shell action timeouts use positive integer milliseconds for a finite timeout. The SDK treats both <code>0</code> and <code>None</code> as no explicit timeout before calling a local <code>ShellTool</code> executor because zero does not have a portable meaning across executor implementations; other values are rejected before executor invocation. This is specific to the timeout field: <code>max_output_length=0</code> remains a supported request for empty captured output.</p>

@@ -5337,6 +5337,7 @@
 </ol>
 <p>For a runnable test of both decisions with <code>ScriptedModel</code>, see <a href="../testing/#test-tool-approval-and-rejection">Test tool approval and rejection</a>.</p>
 <p>Sticky decisions created with <code>always_approve=True</code> or <code>always_reject=True</code> remain active while the approval-bearing <code>RunContextWrapper</code> is reused, including across separate <code>Runner.run(...)</code> or <code>Runner.run_streamed(...)</code> calls. Passing a plain application context object to a new run creates a fresh wrapper; reusing that object alone does not carry approvals forward. <code>RunState</code> also stores sticky decisions, so they survive <code>state.to_string()</code> / <code>RunState.from_string(...)</code> and <code>state.to_json()</code> / <code>RunState.from_json(...)</code> when you resume the paused run later.</p>
+<p>An explicit decision for a call ID takes precedence over the tool's default. For example, if you reject call A and then approve call B of the same tool with <code>always_approve=True</code>, call A stays rejected. Changing the default again leaves both decisions in place.</p>
 <p>For function tools, sticky decisions are scoped to the agent that requested approval. A different agent's function tool does not inherit a decision merely because the tool has the same name.</p>
 <div class="admonition warning">
 <p class="admonition-title">Persistent shell and file-edit decisions are not agent-scoped</p>
@@ -5540,6 +5541,7 @@
 <p>Serialized run state includes your app context plus SDK-managed runtime metadata such as approvals, usage, serialized <code>tool_input</code>, nested agent-as-tool resumptions, trace metadata, and server-managed conversation settings. If you plan to store or transmit serialized state, treat <code>RunContextWrapper.context</code> as persisted data and avoid placing secrets there unless you intentionally want them to travel with the state.</p>
 <h2 id="versioning-pending-tasks">Versioning pending tasks</h2>
 <p>If approvals may sit for a while, store a version marker for your agent definitions or SDK alongside the serialized state. You can then route deserialization to the matching code path to avoid incompatibilities when models, prompts, or tool definitions change.</p>
+<p>During a rolling upgrade, update the workers that read checkpoints before enabling new writers, or route checkpoints to compatible workers. For example, SDK <code>0.26.2</code> can read schema <code>1.22</code> from <code>0.26.1</code>, but every save with <code>0.26.2</code> writes schema <code>1.26</code>, even when you load and save an older checkpoint without changing any approvals. If you roll back to <code>0.26.1</code>, those workers cannot resume the newly saved checkpoints.</p>
 
 
 

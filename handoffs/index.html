@@ -5386,7 +5386,7 @@
   " href="../ref/handoffs/#agents.handoffs.Handoff.input_filter"><code>input_filter</code></a> takes precedence for that specific handoff.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>Handoffs stay within a single run. Input guardrails still apply only to the first agent in the chain, and output guardrails only to the agent that produces the final output. Use tool guardrails when you need checks around each custom function-tool call inside the workflow.</p>
+<p>Handoffs stay within a single run. By default, input guardrails apply only to the first agent. Set <code>RunConfig(run_handoff_input_guardrails=True)</code> to <a href="../guardrails/#input-guardrails-after-a-handoff">check each destination agent's input</a> before its first model call. Output guardrails apply only to the agent that produces the final output. Use tool guardrails when you need checks around each custom function-tool call inside the workflow.</p>
 </div>
 <p>There are some common patterns (for example removing all tool calls from the history), which are implemented for you in <a class="autorefs autorefs-internal" href="../ref/extensions/handoff_filters/#agents.extensions.handoff_filters"><code>agents.extensions.handoff_filters</code></a></p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">handoff</span>

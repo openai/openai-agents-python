@@ -1067,6 +1067,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#input-guardrails-after-a-handoff" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Input guardrails after a handoff
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5040,6 +5051,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#input-guardrails-after-a-handoff" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Input guardrails after a handoff
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5161,13 +5183,13 @@
 <p>Guardrails enable you to do checks and validations of user input and agent output. For example, imagine you have an agent that uses a very smart (and hence slow/expensive) model to help with customer requests. You wouldn't want malicious users to ask the model to help them with their math homework. So, you can run a guardrail with a fast/cheap model. If the guardrail detects malicious usage, it can immediately raise an error, saving time and money. Blocking execution guarantees that the expensive model does not start; with parallel execution, the expensive model may already have started before the guardrail completes. See "Execution modes" below for details.</p>
 <p>There are two kinds of guardrails:</p>
 <ol>
-<li>Input guardrails run on the initial user input</li>
+<li>Input guardrails check the initial user input and can also check input after a handoff.</li>
 <li>Output guardrails run on the final agent output</li>
 </ol>
 <h2 id="workflow-boundaries">Workflow boundaries</h2>
 <p>Guardrails are attached to agents and tools, but they do not all run at the same points in a workflow:</p>
 <ul>
-<li><strong>Input guardrails</strong> run only for the first agent in the chain.</li>
+<li><strong>Input guardrails</strong> run only for the first agent by default. You can also <a href="#input-guardrails-after-a-handoff">check the destination agent's input after each handoff</a>.</li>
 <li><strong>Output guardrails</strong> run only for the agent that produces the final output.</li>
 <li><strong>Tool guardrails</strong> run on every guarded function-tool invocation, including local MCP tools when their server configures guardrails, with input guardrails before execution and output guardrails after execution.</li>
 </ul>
@@ -5195,12 +5217,8 @@
       instance-attribute
   " href="../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput.tripwire_triggered"><code>.tripwire_triggered</code></a> is true. If true, an <a class="autorefs autorefs-internal" title="InputGuardrailTripwireTriggered" href="../ref/exceptions/#agents.exceptions.InputGuardrailTripwireTriggered"><code>InputGuardrailTripwireTriggered</code></a> exception is raised, so you can appropriately respond to the user or handle the exception.</li>
 </ol>
-<div class="admonition note">
-<p class="admonition-title">Note</p>
-<p>Input guardrails are intended to run on user input, so an agent's guardrails only run if the agent is the <em>first</em> agent. You might wonder, why is the <code>guardrails</code> property on the agent instead of passed to <code>Runner.run</code>? It's because guardrails tend to be related to the actual Agent - you'd run different guardrails for different agents, so colocating the code is useful for readability.</p>
-</div>
 <h3 id="execution-modes">Execution modes</h3>
-<p>Input guardrails support two execution modes:</p>
+<p>For the initial input, guardrails support two execution modes:</p>
 <ul>
 <li>
 <p><strong>Parallel execution</strong> (default, <code>run_in_parallel=True</code>): The guardrail runs concurrently with the agent's execution. This provides the best latency since both start at the same time. However, if the guardrail's tripwire is triggered, the agent may have already consumed tokens and executed tools before being cancelled.</p>
@@ -5210,6 +5228,18 @@
 </li>
 </ul>
 <p>If you pass a <a href="../sessions/">session</a> to the runner, it saves the user input by default even if an input guardrail rejects it. This applies in both modes, with or without streaming. A later run with the same session can send the rejected input to the model. To keep that input out of session history, check it in your app and call the runner only if the check passes.</p>
+<h3 id="input-guardrails-after-a-handoff">Input guardrails after a handoff</h3>
+<p>To check what each destination agent receives, attach <code>input_guardrails</code> to those agents and pass <code>RunConfig(run_handoff_input_guardrails=True)</code> to the runner. After each handoff, the runner waits for the destination agent's checks to pass before making that agent's first model call, even for guardrails configured with <code>run_in_parallel=True</code>. The runner does not repeat <code>RunConfig.input_guardrails</code>.</p>
+<p>A tripwire stops the destination model call. Tools on the source agent, handoff callbacks, and destination setup may already have run.</p>
+<p>With local history, the checks receive the input items after the handoff and model input filters have run. With a fresh <code>auto_previous_response_id=True</code> chain, the checks also include earlier items from the same run, such as tool results already sent to the server. The runner cannot check extra context supplied by a custom model.</p>
+<p>The runner does not fetch server history. A guarded handoff raises <code>UserError</code> if you use <code>conversation_id</code>, supply an initial <code>previous_response_id</code>, or resume server-managed history. Combining this option with server-managed history and <code>call_model_input_filter</code> raises <code>UserError</code> before the run starts. See <a class="autorefs autorefs-internal" title="run_handoff_input_guardrails
+
+
+  
+      class-attribute
+      instance-attribute
+  " href="../ref/run/#agents.run.RunConfig.run_handoff_input_guardrails"><code>RunConfig.run_handoff_input_guardrails</code></a> for other restrictions on input and history.</p>
+<p>For runs that pause for approval, use local history and enable the option from the start and on every resume. If you omit it on resume, the runner raises <code>UserError</code>. Retry the same <code>RunState</code> with the option enabled. A checkpoint taken during a guarded handoff before the destination's first successful model response cannot be resumed.</p>
 <h2 id="output-guardrails">Output guardrails</h2>
 <p>Output guardrails run in 3 steps:</p>
 <ol>

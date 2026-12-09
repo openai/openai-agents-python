@@ -5215,6 +5215,7 @@
 <li><code>input_tokens_details.cache_write_tokens</code></li>
 <li><code>output_tokens_details.reasoning_tokens</code></li>
 </ul>
+<p>A failed model turn can still contribute to these totals. For example, if a streamed turn ends in <code>ModelBehaviorError</code> after the model reports usage for the final attempt, <code>requests</code> includes the runner's retries. Token totals include only reported usage. If an attempt fails without reporting usage, the SDK cannot tell how many tokens it consumed.</p>
 <h2 id="accessing-usage-from-a-run">Accessing usage from a run</h2>
 <p>After <code>Runner.run(...)</code>, access usage via <code>result.context_wrapper.usage</code>.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;What&#39;s the weather in Tokyo?&quot;</span><span class="p">)</span>
