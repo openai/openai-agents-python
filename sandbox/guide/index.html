@@ -5803,7 +5803,7 @@
 <div class="sandbox-harness-image">
 <p><img alt="Sandbox agent harness with compute" src="../../assets/images/harness_with_compute.png" /></p>
 </div>
-<p><code>SandboxAgent</code> is still an <code>Agent</code>. It keeps the usual agent surface such as <code>instructions</code>, <code>prompt</code>, <code>tools</code>, <code>handoffs</code>, <code>mcp_servers</code>, <code>model_settings</code>, <code>output_type</code>, guardrails, and hooks, and it still runs through the normal <code>Runner</code> APIs. What changes is the execution boundary:</p>
+<p><code>SandboxAgent</code> is still an <code>Agent</code>. It keeps the usual agent surface such as <code>instructions</code>, <code>tools</code>, <code>handoffs</code>, <code>mcp_servers</code>, <code>model_settings</code>, <code>output_type</code>, guardrails, and hooks, and it still runs through the normal <code>Runner</code> APIs. What changes is the execution boundary:</p>
 <ul>
 <li><code>SandboxAgent</code> defines the agent itself: the usual agent configuration plus sandbox-specific defaults like <code>default_manifest</code>, <code>base_instructions</code>, <code>run_as</code>, and capabilities such as filesystem tools, shell access, skills, memory, or compaction.</li>
 <li><code>Manifest</code> declares the desired starting contents and layout for a fresh sandbox workspace, including files, repos, mounts, and environment.</li>

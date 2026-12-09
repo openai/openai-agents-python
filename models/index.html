@@ -6134,6 +6134,7 @@
   
       dataclass
   " href="../ref/agent/#agents.agent.Agent"><code>Agent</code></a> does not specify a model, the Agents SDK uses <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a> with <code>reasoning.effort="none"</code> and <code>verbosity="low"</code> by default for cost-sensitive, high-volume agent workflows. Applications that need frontier capability can explicitly set <code>model="gpt-6.2-sol"</code> and choose <code>model_settings</code> that are appropriate for the workload.</p>
+<p>If you used a saved OpenAI prompt to select a model or configure its settings, set <code>Agent.model</code> and <code>Agent.model_settings</code> explicitly. Build the instructions and run input in your application code. See <a href="../agents/#prompt-templates">Migrating from saved prompts</a>.</p>
 <p>If you want to switch to another model like <code>gpt-6.2-sol</code>, there are two ways to configure your agents.</p>
 <h3 id="default-model">Default model</h3>
 <p>First, if you want to consistently use a specific model for all agents that do not set a custom model, set the <code>OPENAI_DEFAULT_MODEL</code> environment variable before running your agents.</p>
@@ -6194,19 +6195,13 @@
   
       dataclass
   " href="../ref/tool/#agents.tool.ComputerTool"><code>ComputerTool</code></a>, the effective model on the actual Responses request determines which computer-tool payload the SDK sends. When the agent does not set <code>model</code>, normal SDK model-selection precedence applies. The built-in SDK default, currently <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a>, supports the GA built-in <code>computer</code> tool. If <code>OPENAI_DEFAULT_MODEL</code> or <code>RunConfig.model</code> overrides that default, select a model that supports computer use. Set <code>model</code> on the agent when you want to choose a different capability and cost profile for the computer-use workload; for example, <code>model="gpt-6.2-sol"</code> selects GPT-6.2 Sol. Explicit <code>computer-use-preview</code> requests keep the older <code>computer_use_preview</code> payload.</p>
-<p>Prompt-managed calls are the main exception. If a prompt template specifies the model and the SDK omits <code>model</code> from the request, the SDK defaults to the preview-compatible computer payload so it does not guess which model the prompt pins. To keep the GA path in that flow, either make a supported GA model such as <code>model="gpt-6.2-sol"</code> explicit on the request or force the GA selector with <code>ModelSettings(tool_choice="computer")</code> or <code>ModelSettings(tool_choice="computer_use")</code>.</p>
 <p>With a registered <a class="autorefs autorefs-internal" title="ComputerTool
 
 
   
       dataclass
   " href="../ref/tool/#agents.tool.ComputerTool"><code>ComputerTool</code></a>, <code>tool_choice="computer"</code>, <code>"computer_use"</code>, and <code>"computer_use_preview"</code> are normalized to the built-in selector that matches the effective request model. If no <code>ComputerTool</code> is registered, those strings continue to behave like ordinary function names.</p>
-<p>Preview-compatible requests must serialize <code>environment</code> and display dimensions up front, so prompt-managed flows that use a <a class="autorefs autorefs-internal" title="ComputerProvider
-
-
-  
-      dataclass
-  " href="../ref/tool/#agents.tool.ComputerProvider"><code>ComputerProvider</code></a> factory should either pass a concrete <code>Computer</code> or <code>AsyncComputer</code> instance or force the GA selector before sending the request. See <a href="../tools/#computertool-and-the-responses-computer-tool">Tools</a> for the full migration details.</p>
+<p>See <a href="../tools/#computertool-and-the-responses-computer-tool">Tools</a> for details on computer tool payloads and provider factories.</p>
 <h4 id="non-gpt-5-models">Non-GPT-5 models</h4>
 <p>For GPT-6.2 Sol, the SDK defaults to low text verbosity and lets the API choose the reasoning effort. Pass <code>ModelSettings(reasoning=Reasoning(effort="low"))</code> to set the effort explicitly. The SDK uses generic <code>ModelSettings</code> for models outside the GPT-5-and-newer reasoning family.</p>
 <h3 id="responses-only-tool-features">Responses-only tool features</h3>
@@ -6747,7 +6742,7 @@ retention control. Do not combine a direct <code>ModelSettings</code> field with
 <h3 id="chat-completions-compatibility-options">Chat Completions compatibility options</h3>
 <p>When you start a Chat Completions run, omit <code>conversation_id</code> and <code>previous_response_id</code> and keep <code>auto_previous_response_id=False</code>. Otherwise, the runner can send a tool result without the matching call. On resume, these defaults leave the settings saved in <code>RunState</code> unchanged.</p>
 <p>To <a href="../running_agents/#choose-a-memory-strategy">keep history across runs</a>, use a session or pass <code>result.to_input_list()</code> with the next user message. If you redact data in <code>call_model_input_filter</code>, check earlier items each time the runner includes them.</p>
-<p>The OpenAI Chat Completions adapter warns when it ignores an explicit conversation ID, response ID, or reusable prompt. It also warns when it replaces a tool result that has no text. Set <code>strict_feature_validation=True</code> to raise an error in these cases. With <code>auto_previous_response_id=True</code> alone, a fresh run has no response ID to validate.</p>
+<p>The OpenAI Chat Completions adapter warns when it ignores an explicit conversation ID, response ID, or legacy <code>prompt</code> configuration. It also warns when it replaces a tool result that has no text. Set <code>strict_feature_validation=True</code> to raise an error in these cases. With <code>auto_previous_response_id=True</code> alone, a fresh run has no response ID to validate.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-19-1"><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">OpenAIProvider</span><span class="p">,</span> <span class="n">RunConfig</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-19-2"><a id="__codelineno-19-2" name="__codelineno-19-2" href="#__codelineno-19-2"></a>
 </span><span id="__span-19-3"><a id="__codelineno-19-3" name="__codelineno-19-3" href="#__codelineno-19-3"></a><span class="n">provider</span> <span class="o">=</span> <span class="n">OpenAIProvider</span><span class="p">(</span>
