@@ -1739,6 +1739,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.RunHooks.on_tool_arguments_delta" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_tool_arguments_delta
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.RunHooks.on_tool_end" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1762,6 +1773,17 @@
         
       </ul>
     </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolArgumentsDelta" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ToolArgumentsDelta
+      
+    </span>
+  </a>
   
 </li>
       
@@ -5090,6 +5112,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#openai_agents.codex.RunHooks.on_tool_arguments_delta" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        on_tool_arguments_delta
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#openai_agents.codex.RunHooks.on_tool_end" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5113,6 +5146,17 @@
         
       </ul>
     </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#openai_agents.codex.ToolArgumentsDelta" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ToolArgumentsDelta
+      
+    </span>
+  </a>
   
 </li>
       
@@ -10183,6 +10227,66 @@ come first. The handler can still reject the call or fail.</p>
 <div class="doc doc-object doc-function">
 
 
+<h3 id="openai_agents.codex.RunHooks.on_tool_arguments_delta" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">on_tool_arguments_delta</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">on_tool_arguments_delta</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">context</span><span class="p">:</span> <span class="n"><span title="typing.Any">Any</span></span><span class="p">,</span> <span class="n">agent</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="Agent
+
+
+  
+      dataclass
+   (openai_agents.codex.agent.Agent)" href="agent/#openai_agents.codex.agent.Agent">Agent</a></span><span class="p">,</span> <span class="n">event</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ToolArgumentsDelta
+
+
+  
+      dataclass
+   (openai_agents.codex.hooks.ToolArgumentsDelta)" href="hooks/#openai_agents.codex.hooks.ToolArgumentsDelta">ToolArgumentsDelta</a></span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Opt into live argument fragments for direct application functions.</p>
+<p>Fragments can contain sensitive, invalid or incomplete JSON. Use them
+for progress only, never to execute tools or authorize side effects.
+The SDK does not synthesize fragments when a provider sends only a
+completed call. Native tools, Code Mode scripts, child generations
+and private Guardian reviews are excluded. Calls to Python functions
+inside a Code Mode script have no model argument fragments.</p>
+<p>This uses the same private HTTP listener and request size limit as
+model hooks. ChatGPT login, output guardrails and structured answers
+cannot expose these live observations. Each retry has a fresh request
+ID, shared with <code>on_model_request</code> and <code>on_model_response</code>.</p>
+<p>Override this method to enable observation::</p>
+<div class="language-text highlight"><pre><span></span><code>class Progress(RunHooks):
+    async def on_tool_arguments_delta(self, context, agent, event):
+        key = (event.request_id, event.item_id)
+        context[key] = context.get(key, &quot;&quot;) + event.delta
+</code></pre></div>
+<p>Awaited callbacks apply backpressure to the provider stream. Raising
+stops the turn. The event is immutable and contains no request headers
+or credentials. Handle any retained argument text as sensitive data.</p>
+
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
 <h3 id="openai_agents.codex.RunHooks.on_tool_end" class="doc doc-heading">
             <span class="doc doc-object-name doc-function-name">on_tool_end</span>
 
@@ -10256,6 +10360,58 @@ end callback. Effects of a completed handler remain if an observer raises.</p>
     </div>
 
 </div>
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+
+
+
+
+
+<div class="doc doc-object doc-class">
+
+
+
+<h2 id="openai_agents.codex.ToolArgumentsDelta" class="doc doc-heading">
+            <span class="doc doc-object-name doc-class-name">ToolArgumentsDelta</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+</h2>
+
+
+    <div class="doc doc-contents ">
+
+
+
+        <p>A provisional argument fragment from one model request attempt.</p>
+<p>Match fragments by <code>request_id</code> and <code>item_id</code>. A retry has a new
+<code>request_id</code>, even if the provider reuses its item or call IDs. For
+Chat Completions, the SDK derives <code>item_id</code> from the output index.
+Discard unfinished attempts. The completed call remains authoritative.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
 
 
 
