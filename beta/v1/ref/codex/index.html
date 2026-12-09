@@ -7777,7 +7777,13 @@ stored records.</p>
 </span><span id="__span-0-25"><a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a>    <span class="n">previous_response_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-26"><a id="__codelineno-0-26" name="__codelineno-0-26" href="#__codelineno-0-26"></a>    <span class="n">server_conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-27"><a id="__codelineno-0-27" name="__codelineno-0-27" href="#__codelineno-0-27"></a>    <span class="n">store_response</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-0-28"><a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
+</span><span id="__span-0-28"><a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a>    <span class="n">stored_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
+
+
+  
+      module-attribute
+   (openai_agents.codex.model_input.ModelInputFilter)" href="model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-29"><a id="__codelineno-0-29" name="__codelineno-0-29" href="#__codelineno-0-29"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="RunResult
 
 
   
@@ -7804,8 +7810,14 @@ and uses standard Responses. The deprecated <code>conversation_id</code> is a ke
 for the local <code>store</code> only.
 Continue with the same conversation ID or the final response ID from
 <code>result.usage.responses[-1].response_id</code>. The local state contains only
-this turn. Use direct function tools without an executor, subagents,
-handoffs, Guardian, output checks, input filters or local storage.
+this turn. You can use function tools in Code Mode or direct mode.
+Omit executors, subagents, handoffs, Guardian, output checks, local
+storage and temporary <code>model_input_filter</code> edits.</p>
+<p>To add trusted context, pass <code>stored_input_filter</code>. It sees only the
+new input for each request. It can add system or developer text
+messages and set instructions or cache options. The provider can
+store these edits. Preserve existing items, including tool results.
+Pass the filter again on each new turn.
 The provider owns the history. Local automatic compaction is disabled,
 so leave <code>auto_compact_token_limit</code> unset. With <code>load_config=True</code>,
 set <code>subagents=False</code> explicitly.
@@ -7923,7 +7935,13 @@ See <code>Agent.session</code> for guardrails and <code>model_input_filter</code
 </span><span id="__span-0-25"><a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a>    <span class="n">previous_response_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-26"><a id="__codelineno-0-26" name="__codelineno-0-26" href="#__codelineno-0-26"></a>    <span class="n">server_conversation_id</span><span class="p">:</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-27"><a id="__codelineno-0-27" name="__codelineno-0-27" href="#__codelineno-0-27"></a>    <span class="n">store_response</span><span class="p">:</span> <span class="n"><span title="bool">bool</span></span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-0-28"><a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
+</span><span id="__span-0-28"><a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a>    <span class="n">stored_input_filter</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="ModelInputFilter
+
+
+  
+      module-attribute
+   (openai_agents.codex.model_input.ModelInputFilter)" href="model_input/#openai_agents.codex.model_input.ModelInputFilter">ModelInputFilter</a></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-29"><a id="__codelineno-0-29" name="__codelineno-0-29" href="#__codelineno-0-29"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="collections.abc.AsyncGenerator">AsyncGenerator</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="RunEvent: TypeAlias = TurnStarted | ItemStarted | ItemCompleted | TextDelta | ReasoningSummaryDelta | CommandOutputDelta | PlanDelta | ResponseCompleted | RunWarning | RunRetrying | HookStarted | HookCompleted | GuardianAssessment | RunResult
 
   
       module-attribute
@@ -7938,7 +7956,8 @@ answer from the final result. <code>output_type</code> works as in <code>run()</
 The stream omits assistant message events and text deltas.
 <code>max_turns</code>, <code>hooks</code>, <code>context</code>, <code>previous_response_id</code> and
 <code>server_conversation_id</code> work as in <code>run()</code>. Use <code>store_response=True</code> to start
-a new chain of stored Responses.</p>
+a new chain of stored Responses. As in <code>run()</code>, the provider can store
+the context you add with <code>stored_input_filter</code>.</p>
 <p>The following arguments are deprecated.</p>
 <ul>
 <li><code>text=</code> → pass the prompt positionally or use <code>input=</code>.</li>
