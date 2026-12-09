@@ -9,6 +9,7 @@ from agents import RunConfig, Runner
 from agents.sandbox import SandboxAgent, SandboxRunConfig
 from agents.sandbox.capabilities import Shell
 from agents.sandbox.sandboxes.docker import DockerSandboxClient
+from agents.sandbox.snapshot import NoopSnapshotSpec
 from agents.testing import ScriptedModel, assistant_message, function_call
 
 from . import ExampleDockerClient, ExampleDockerOptions
@@ -36,7 +37,12 @@ async def run(image: str) -> None:
             "Run the example command.",
             run_config=RunConfig(
                 tracing_disabled=True,
-                sandbox=SandboxRunConfig(client=client, options=ExampleDockerOptions(image=image)),
+                sandbox=SandboxRunConfig(
+                    client=client,
+                    options=ExampleDockerOptions(image=image),
+                    # This one-shot demo never resumes the workspace.
+                    snapshot=NoopSnapshotSpec(),
+                ),
             ),
         )
         model.assert_complete()
