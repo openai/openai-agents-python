@@ -29,7 +29,6 @@ The most common properties of an agent are:
 | --- | --- | --- |
 | `name` | yes | Human-readable agent name. |
 | `instructions` | no | System prompt or dynamic instructions callback. Strongly recommended. See [Dynamic instructions](#dynamic-instructions). |
-| `prompt` | no | OpenAI Responses API prompt configuration. Accepts a static prompt object or a function. See [Prompt templates](#prompt-templates). |
 | `handoff_description` | no | Short description exposed when this agent is offered as a handoff target. |
 | `handoffs` | no | Delegate the conversation to specialist agents. See [handoffs](handoffs.md). |
 | `model` | no | Which LLM to use. See [Models](models/index.md). |
@@ -65,65 +64,15 @@ agent = Agent(
 
 Everything in this section applies to `Agent`. `SandboxAgent` builds on the same ideas, then adds `default_manifest`, `base_instructions`, `capabilities`, and `run_as` for workspace-scoped runs. See [Sandbox agent concepts](sandbox/guide.md).
 
-## Prompt templates
+## Migrating from saved prompts {#prompt-templates}
 
-You can reference a prompt template created in the OpenAI platform by setting `prompt`. This works when OpenAI models are accessed through the Responses API.
+OpenAI stopped supporting saved prompt objects on November 30, 2026. Remove `prompt` from your agent configuration and build the instructions and input in your application code.
 
-To use it, please:
+- Use `Agent.instructions` for trusted instructions. Supply a string or a [function that returns instructions](#dynamic-instructions).
+- Pass the input to `Runner.run()`. Keep user-provided values in user messages. If the saved prompt contained multiple messages, preserve their roles and order in the input list.
+- If the saved prompt specified a model, model settings, or tools, configure them on the agent using `Agent.model`, `Agent.model_settings`, and `Agent.tools`.
 
-1. Go to https://platform.openai.com/playground/prompts
-2. Create a new prompt variable, `poem_style`.
-3. Create a system prompt with the content:
-
-    ```
-    Write a poem in {{poem_style}}
-    ```
-
-4. Run the example with the `--prompt-id` flag.
-
-```python
-from agents import Agent
-
-agent = Agent(
-    name="Prompted assistant",
-    prompt={
-        "id": "pmpt_123",
-        "version": "1",
-        "variables": {"poem_style": "haiku"},
-    },
-)
-```
-
-You can also generate the prompt dynamically at run time:
-
-```python
-from dataclasses import dataclass
-
-from agents import Agent, GenerateDynamicPromptData, Runner
-
-
-@dataclass
-class PromptContext:
-    prompt_id: str
-    poem_style: str
-
-
-async def build_prompt(data: GenerateDynamicPromptData):
-    ctx: PromptContext = data.context.context
-    return {
-        "id": ctx.prompt_id,
-        "version": "1",
-        "variables": {"poem_style": ctx.poem_style},
-    }
-
-
-agent = Agent(name="Prompted assistant", prompt=build_prompt)
-result = await Runner.run(
-    agent,
-    "Say hello",
-    context=PromptContext(prompt_id="pmpt_123", poem_style="limerick"),
-)
-```
+See the [OpenAI migration guide](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object) for steps to recreate and test each prompt version.
 
 ## Context
 
@@ -243,7 +192,9 @@ triage_agent = Agent(
 
 ## Dynamic instructions
 
-In most cases, you can provide instructions when you create the agent. However, you can also provide dynamic instructions via a function. The function will receive the agent and context, and must return the prompt. Both regular and `async` functions are accepted.
+To vary the instructions by run, set `Agent.instructions` to a regular or `async` function. The SDK passes the run context wrapper and the agent to the function, in that order. The function returns the instruction text.
+
+The [dynamic instructions example](https://github.com/openai/openai-agents-python/blob/main/examples/basic/dynamic_system_prompt.py) uses the run context to choose a response style and passes the user's message separately to `Runner.run()`.
 
 ```python
 from agents import Agent, RunContextWrapper

@@ -77,7 +77,6 @@ Useful session-level settings include:
 -   `audio.output.voice`, `audio.output.speed`
 -   `output_modalities`
 -   `tool_choice`
--   `prompt`
 -   `tracing`
 
 Useful run-level settings on `RealtimeRunner(config=...)` include:
