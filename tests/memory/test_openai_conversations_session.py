@@ -271,14 +271,18 @@ class TestOpenAIConversationsSessionBasicOperations:
         assert posted_items == [function_call]
 
     @pytest.mark.asyncio
-    async def test_get_items_zero_limit_returns_empty_without_api_call(self, mock_openai_client):
-        """A zero history limit must not be forwarded to the Conversations API."""
+    @pytest.mark.parametrize(("limit", "default_limit"), [(0, None), (-1, 5), (None, -1)])
+    async def test_get_items_nonpositive_limit_skips_listing(
+        self, mock_openai_client, limit, default_limit
+    ):
         mock_openai_client.conversations.items.list = MagicMock(
-            side_effect=AssertionError("items.list must not receive limit=0")
+            side_effect=AssertionError("A nonpositive limit must skip listing conversation items")
         )
-        session = OpenAIConversationsSession(openai_client=mock_openai_client)
+        session = OpenAIConversationsSession(
+            openai_client=mock_openai_client, session_settings={"limit": default_limit}
+        )
 
-        assert await session.get_items(limit=0) == []
+        assert await session.get_items(limit=limit) == []
 
         mock_openai_client.conversations.create.assert_awaited_once_with(items=[])
         assert session.session_id == "test_conversation_id"
