@@ -3,6 +3,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import HTTPServer
+from importlib.metadata import version
 from threading import Barrier, Thread
 
 import pytest
@@ -16,6 +17,7 @@ from openai_agents.codex import (
     RunError,
     Runner,
     Session,
+    testing,
 )
 from openai_agents.codex.testing import MockModel, _handler
 
@@ -56,6 +58,35 @@ def provider_server(key: str, barrier: Barrier | None = None) -> Iterator[tuple]
             server.shutdown()
             thread.join()
     model.assert_finished()
+
+
+def test_responses_identifies_the_installed_sdk_and_codex_runtime(tmp_path, monkeypatch):
+    # The scripted model records request bodies but not transport headers.
+    received = []
+
+    def capture(model):
+        class Handler(_handler(model)):
+            def parse_request(self):
+                parsed = super().parse_request()
+                if parsed and self.path == "/v1/responses":
+                    received.append(self.headers)
+                return parsed
+
+        return Handler
+
+    monkeypatch.setattr(testing, "_handler", capture)
+    with testing.mock_responses(tmp_path) as model:
+        agent = Agent(model="offline-test")
+        model.reply("Direct.")
+        model.reply("Filtered.")
+        asyncio.run(agent.run("Hello."))
+        asyncio.run(agent.run("Hello.", model_input_filter=lambda data: data))
+
+    assert len(received) >= 2
+    for headers in received:
+        assert headers.get_all("originator") == ["agents_codex_sdk"]
+        (user_agent,) = headers.get_all("User-Agent")
+        assert user_agent.startswith(f"Agents/Python {version('openai-agents')} agents_codex_sdk/")
 
 
 def test_concurrent_providers_keep_their_keys_and_ignore_ambient_routing(mock_model, monkeypatch):

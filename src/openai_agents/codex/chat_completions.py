@@ -46,6 +46,7 @@ async def _stream(
     from openai.types.responses import Response
 
     from openai_agents.classic.models.chatcmpl_converter import Converter
+    from openai_agents.classic.models.chatcmpl_helpers import HEADERS
     from openai_agents.classic.models.chatcmpl_stream_handler import ChatCmplStreamHandler
 
     if request.get("previous_response_id") or request.get("conversation"):
@@ -118,6 +119,7 @@ async def _stream(
         api_key=endpoint.api_key,
         organization=None,
         project=None,
+        default_headers=HEADERS,
         max_retries=0,
         http_client=httpx2.AsyncClient(
             trust_env=endpoint.base_url.lower().startswith("https:"),

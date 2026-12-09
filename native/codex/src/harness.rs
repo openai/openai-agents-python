@@ -114,6 +114,7 @@ impl McpHookServers {
 
 #[derive(Deserialize)]
 struct OpenParams {
+    sdk_version: String,
     model: Option<String>,
     provider: Option<ModelProvider>,
     #[serde(default)]
@@ -984,6 +985,20 @@ async fn open_inner(
             );
             // A WebSocket continuation could reuse an earlier filtered prompt.
             config.model_provider.supports_websockets = false;
+        }
+    }
+    if !params.chatgpt_login {
+        // Lead with the same SDK token as Classic and retain Codex's runtime details.
+        let headers = config.model_provider.http_headers.get_or_insert_default();
+        if !headers
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("user-agent"))
+        {
+            let codex = codex_login::default_client::get_codex_user_agent();
+            headers.insert(
+                "User-Agent".into(),
+                format!("Agents/Python {} {codex}", params.sdk_version).into(),
+            );
         }
         config.model_providers.insert(
             config.model_provider_id.clone(),
