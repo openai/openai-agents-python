@@ -162,7 +162,7 @@ If a server can perform sensitive operations you can require human or programmat
 ```python
 from agents import MCPToolApprovalFunctionResult, MCPToolApprovalRequest
 
-SAFE_TOOLS = {"read_wiki_structure", "read_wiki_contents", "ask_question"}
+SAFE_TOOLS = {"read_wiki_structure", "read_wiki_contents", "ask_wiki_question"}
 
 
 def approve_tool(request: MCPToolApprovalRequest) -> MCPToolApprovalFunctionResult:
