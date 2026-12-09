@@ -32,13 +32,13 @@ If activation fails, stop here. Before installing, run `python -c "import sys; p
 
 ## 2. Install v1
 
-With your [virtual environment](#1-choose-a-python-environment) active, run the command for your platform. Each command verifies the SHA-256 hash of its [GitHub release wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.5). A plain `pip install openai-agents` can select v0.
+With your [virtual environment](#1-choose-a-python-environment) active, run the command for your platform. Each command verifies the SHA-256 hash of its [alpha.6 release wheel](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.6). A plain `pip install openai-agents` can select v0.
 
 <details class="install" markdown="1">
 <summary>macOS 11 or newer (Apple Silicon)</summary>
 
 ```sh
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-macosx_11_0_arm64.whl#sha256=a020465f056e8e5fcd31b0d5cf88b5b472c91b6d86344c88ef59b2e0a5f42355"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-macosx_11_0_arm64.whl#sha256=d5c33cfc5e437daa2b6c14100fdb7404a2d828163615425bbd9c7d4055e4b9bb"
 ```
 
 </details>
@@ -47,7 +47,7 @@ python -m pip install --only-binary=:all: "https://github.com/openai/openai-agen
 <summary>Linux x86-64 (glibc 2.28 or newer)</summary>
 
 ```sh
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=71a21c645ad38d2604cdc7edf4b23cdd50d93b73e63c4393e541e1d19f925537"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=413ba61eddf2dc6a1a8162c72f6e9c803ecf93687c5b51f1fda4151856552f8d"
 ```
 
 </details>
@@ -56,7 +56,7 @@ python -m pip install --only-binary=:all: "https://github.com/openai/openai-agen
 <summary>Linux ARM64 (glibc 2.28 or newer)</summary>
 
 ```sh
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=2126cf2648a3850fc25f65f5fd649dec98f02212dbd8ebd8441d779bc069c604"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-manylinux_2_28_aarch64.whl#sha256=39eee4ebb696b41abc56a9b642cbeaa2b33988737f792a96879b0beacb8d199f"
 ```
 
 </details>
@@ -65,7 +65,7 @@ python -m pip install --only-binary=:all: "https://github.com/openai/openai-agen
 <summary>Windows x64</summary>
 
 ```powershell
-python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.5/openai_agents-1.0.0a5-cp310-abi3-win_amd64.whl#sha256=60b1a0d786c72f73a483e0f4838b3321cd086a4592f4db24e5df86f0bb5a4dbc"
+python -m pip install --only-binary=:all: "https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.6/openai_agents-1.0.0a6-cp310-abi3-win_amd64.whl#sha256=d8aac749b7dd75c0b41b8f599709d0f79b6909b2225a0c28e7cbba4b62aecb99"
 ```
 
 </details>
@@ -79,9 +79,9 @@ python -I -c "from openai_agents import __version__; print(__version__)"
 python -I -m openai_agents.codex
 ```
 
-Expect `1.0.0a5` for the SDK and `0.172.0` for Codex. Different SDK releases can include the same Codex version.
+Expect `1.0.0a6` for the SDK and `0.173.0` for Codex. Different SDK releases can include the same Codex version.
 
-The 10-call default for Codex applies only to alpha.5, the version installed above. For longer tasks, [set a higher limit or pass `max_turns=None`](runtime.md#set-the-model-call-limit).
+In alpha.6, Codex has no default limit on model calls. To keep the [10-call limit from alpha.5](runtime.md#set-the-model-call-limit), pass `max_turns=10` each time you call `run()` or `stream()`.
 
 If either check fails, run `python -m pip show openai-agents` to see the installed version and location. If the SDK version differs, [install the wheel for your platform](#2-install-v1) in the active environment and check again.
 

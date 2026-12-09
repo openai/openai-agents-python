@@ -2,7 +2,7 @@
 
 The OpenAI Agents SDK keeps the `openai-agents` distribution name in v1 and moves imports from `agents` to `openai_agents`. Keep the Python loop with Classic, or port a text workflow to Codex. The wheel has no `agents` alias. Changing imports doesn't migrate code or conversations automatically.
 
-Keep your v0 dependency lock. [Install v1 in a separate virtual environment](docs/v1/quickstart.md) using a wheel from the [GitHub release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.5). The package version is `1.0.0a5` and the embedded Codex version is `0.172.0`. Test one workflow at a time. Classic support during v1.x focuses on major bugs and security fixes. For a shorter overview, see [plan a v1 migration](docs/v1/migration.md).
+Keep your v0 dependency lock. [Install v1 in a separate virtual environment](docs/v1/quickstart.md) using a wheel from the [GitHub release](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.6). The package version is `1.0.0a6` and the embedded Codex version is `0.173.0`. Test one workflow at a time. Classic support during v1.x focuses on major bugs and security fixes. For a shorter overview, see [plan a v1 migration](docs/v1/migration.md).
 
 ## Update existing imports
 
@@ -82,7 +82,7 @@ async def answer(model: str, prompt: str) -> str | None:
 print(asyncio.run(answer(os.environ["OPENAI_MODEL"], "Suggest a walk in Lisbon.")))
 ```
 
-In alpha.5, custom `instructions` replace the Codex base prompt by default. Omit `instructions` or pass `None` to keep the base prompt. If your workflow appends instructions to the base prompt, [set `instructions_mode="codex"`](docs/v1/runtime.md#set-agent-instructions).
+Custom `instructions` replace the Codex base prompt by default. Omit `instructions` or pass `None` to keep the base prompt. If your workflow appends instructions to the base prompt, [set `instructions_mode="codex"`](docs/v1/runtime.md#set-agent-instructions).
 
 `result.output_text` holds the last assistant message's text, or `None` if no text is available. [Check the message's phase](docs/v1/streaming.md#use-the-completed-result) if you need to exclude commentary.
 

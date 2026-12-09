@@ -4,7 +4,7 @@ With Temporal 1.28.0, change one worker import to run Codex and Classic workflow
 
 ## Pin the alpha
 
-Use a fresh environment. Copy your platform's wheel URL, including its `#sha256=` digest, from the [OpenAI Agents SDK installation instructions](../../docs/v1/quickstart.md#2-install-v1). Set `WHEEL_URL` to that URL. Run these commands from the directory containing your application's `pyproject.toml`.
+Use a fresh environment. Under **Install alpha.6** in the [release notes](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.6), copy your platform's wheel URL, including its `#sha256=` digest. Set `WHEEL_URL` to that URL. Run these commands from the directory containing your application's `pyproject.toml`.
 
 ```sh
 uv add --raw "openai-agents @ ${WHEEL_URL:?Set WHEEL_URL to your release wheel URL}" \
@@ -32,7 +32,7 @@ To select **Codex** in a workflow, import `Agent` from `openai_agents` and call 
 
 ## Upgrading from an earlier alpha
 
-For new workflows on alpha.5, custom instructions replace the bundled prompt by default. To append your instructions to the bundled prompt, set `instructions_mode="codex"`. The bundled prompt uses a generic agent identity, so its wording can still change.
+For new workflows, custom instructions replace the bundled prompt by default. To append your instructions to the bundled prompt, set `instructions_mode="codex"`. The bundled prompt uses a generic agent identity, so its wording can still change.
 
 | Intended behavior | Codex agent arguments |
 | --- | --- |
