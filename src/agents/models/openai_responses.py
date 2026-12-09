@@ -51,7 +51,7 @@ from ..computer import AsyncComputer, Computer
 from ..exceptions import ModelBehaviorError, UserError
 from ..handoffs import Handoff
 from ..items import ItemHelpers, ModelResponse, TResponseInputItem
-from ..logger import log_model_action_debug, log_model_action_error, logger
+from ..logger import log_model_action_debug, log_model_and_tool_action_error, logger
 from ..model_settings import MCPToolChoice
 from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest, ModelRetryNormalizedError
 from ..tool import (
@@ -641,7 +641,7 @@ class OpenAIResponsesModel(Model):
                     prompt=prompt,
                 )
 
-                if _debug.DONT_LOG_MODEL_DATA:
+                if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                     logger.debug("LLM responded")
                 else:
                     logger.debug(
@@ -685,10 +685,11 @@ class OpenAIResponsesModel(Model):
                         },
                     )
                 )
-                message = "Error getting response"
-                if not _debug.DONT_LOG_MODEL_DATA:
-                    message = f"{message} (request_id: {getattr(e, 'request_id', None)})"
-                log_model_action_error(logger, message, e)
+                with contextlib.suppress(Exception):
+                    message = "Error getting response"
+                    if not (_debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA):
+                        message = f"{message} (request_id: {getattr(e, 'request_id', None)})"
+                    log_model_and_tool_action_error(logger, message, e)
                 raise
 
         return ModelResponse(
@@ -851,7 +852,8 @@ class OpenAIResponsesModel(Model):
                         },
                     )
                 )
-                log_model_action_error(logger, "Error streaming response", e)
+                with contextlib.suppress(Exception):
+                    log_model_and_tool_action_error(logger, "Error streaming response", e)
                 raise
 
     @overload
@@ -1014,7 +1016,7 @@ class OpenAIResponsesModel(Model):
             include_set.add("message.output_text.logprobs")
         include: list[ResponseIncludable] = list(include_set)
 
-        if _debug.DONT_LOG_MODEL_DATA:
+        if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
             logger.debug("Calling LLM")
         else:
             input_json = json.dumps(

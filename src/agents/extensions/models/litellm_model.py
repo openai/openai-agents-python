@@ -284,7 +284,7 @@ class LitellmModel(Model):
                     first_choice = choice
                     message = choice.message
 
-            if _debug.DONT_LOG_MODEL_DATA:
+            if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                 logger.debug("Received model response")
             else:
                 if message is not None:
@@ -588,7 +588,7 @@ class LitellmModel(Model):
         record_generation_tools(span, tracing, converted_tools)
         parallel_tool_calls = model_settings.parallel_tool_calls if converted_tools else None
 
-        if _debug.DONT_LOG_MODEL_DATA:
+        if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
             logger.debug("Calling LLM")
         else:
             messages_json = json.dumps(

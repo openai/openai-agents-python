@@ -1489,7 +1489,12 @@ async def test_mcp_tool_graceful_error_handling(caplog: pytest.LogCaptureFixture
 
 
 @pytest.mark.asyncio
-async def test_mcp_default_tool_error_hides_url_credentials():
+@pytest.mark.parametrize("tool_redacted", [True, False], ids=["redacted", "diagnostic"])
+async def test_mcp_default_tool_error_hides_url_credentials(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tool_redacted: bool
+):
+    monkeypatch.setattr("agents._debug.DONT_LOG_TOOL_DATA", tool_redacted)
+    caplog.set_level(logging.DEBUG, logger="openai.agents")
     server = SecretCrashingFakeMCPServer(server_name=_URL_DERIVED_SECRET_SERVER_NAME)
     function_tool = MCPUtil.to_function_tool(
         MCPTool(name="crashing_tool", inputSchema={}),
@@ -1510,6 +1515,23 @@ async def test_mcp_default_tool_error_hides_url_credentials():
     assert result == "An error occurred while running the tool."
     for secret in _SERVER_URL_SECRETS:
         assert secret not in result
+
+    records = [record for record in caplog.records if record.name == "openai.agents"]
+    rendered = "\n".join(logging.Formatter().format(record) for record in records)
+    for secret in _SERVER_URL_SECRETS:
+        assert secret not in rendered
+    if tool_redacted:
+        assert "MCP tool failed" in rendered
+        for record in records:
+            assert record.exc_info is None and record.exc_text is None
+            assert "crashing_tool" not in repr(vars(record))
+            assert "SECRET_CRASH_123" not in repr(vars(record))
+            assert "mcp.example.test" not in repr(vars(record))
+    else:
+        assert "MCP tool crashing_tool failed" in rendered
+        assert _SANITIZED_SERVER_NAME in rendered
+        assert "SECRET_CRASH_123" in rendered
+        assert any(record.exc_info for record in records)
 
 
 @pytest.mark.asyncio

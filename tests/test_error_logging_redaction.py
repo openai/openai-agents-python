@@ -20,7 +20,7 @@ from logging.handlers import QueueHandler
 from pathlib import Path
 from queue import SimpleQueue
 from typing import Any, Literal, cast
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -35,6 +35,7 @@ from agents import (
     ModelBehaviorError,
     ModelSettings,
     ModelTracing,
+    OpenAIChatCompletionsModel,
     OpenAIResponsesModel,
     OutputGuardrail,
     RunConfig,
@@ -207,98 +208,166 @@ def _responses_model() -> OpenAIResponsesModel:
     )
 
 
-@pytest.mark.allow_call_model_methods
-@pytest.mark.asyncio
-async def test_get_response_error_redacts_exception_from_logs(monkeypatch) -> None:
-    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", True)
-    model = _responses_model()
-
-    async def raise_fetch(*args, **kwargs):
-        raise ValueError(_SECRET)
-
-    monkeypatch.setattr(model, "_fetch_response", raise_fetch)
-
-    with patch("agents.models.openai_responses.logger") as mock_logger:
-        with trace(workflow_name="test"):
-            with pytest.raises(ValueError):
-                await model.get_response(
-                    "instr",
-                    "input",
-                    ModelSettings(),
-                    [],
-                    None,
-                    [],
-                    ModelTracing.ENABLED,
-                    previous_response_id=None,
-                )
-
-    mock_logger.error.assert_called_once()
-    logged = str(mock_logger.error.call_args)
-    assert _SECRET not in logged
-    assert "ValueError" not in logged
-    assert "Error getting response" in logged
+_PAYLOAD_POLICIES = [
+    pytest.param(True, False, id="model"),
+    pytest.param(False, True, id="tool"),
+    pytest.param(True, True, id="both"),
+    pytest.param(False, False, id="diagnostic"),
+]
 
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-async def test_get_response_error_logs_exception_when_model_data_enabled(monkeypatch) -> None:
-    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", False)
-    model = _responses_model()
+@pytest.mark.parametrize(("model_redacted", "tool_redacted"), _PAYLOAD_POLICIES)
+@pytest.mark.parametrize("adapter", ["responses", "chat", "litellm", "any-chat", "any-responses"])
+async def test_provider_payload_logs_follow_both_policies(
+    monkeypatch, caplog, adapter, model_redacted, tool_redacted
+) -> None:
+    from .models.test_any_llm_model import (
+        FakeAnyLLMProvider,
+        _chat_completion_with_tool_call,
+        _import_any_llm_module,
+        _response,
+    )
 
-    async def raise_fetch(*args, **kwargs):
-        raise ValueError(_SECRET)
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", model_redacted)
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", tool_redacted)
+    caplog.set_level(logging.DEBUG, logger="openai.agents")
+    arguments = '{"city":"private-city"}'
+    response = _response("unused")
+    response.output = [get_function_tool_call("get_weather", arguments)]
+    completion = _chat_completion_with_tool_call(thought_signature="signature")
+    calls = completion.choices[0].message.tool_calls
+    assert calls and calls[0].type == "function"
+    calls[0].function.arguments = arguments
 
-    monkeypatch.setattr(model, "_fetch_response", raise_fetch)
+    # Stub only provider I/O so the adapters still convert and log real wire payloads.
+    model: Any
+    if adapter.startswith("any-"):
+        provider = FakeAnyLLMProvider(
+            supports_responses=adapter == "any-responses",
+            chat_response=completion,
+            responses_response=response,
+        )
+        module, _ = _import_any_llm_module(monkeypatch, provider)
+        model = module.AnyLLMModel(model="openai/fake")
+    elif adapter == "litellm":
+        litellm = pytest.importorskip("litellm")
+        from agents.extensions.models.litellm_model import LitellmModel
 
-    with patch("agents.models.openai_responses.logger") as mock_logger:
-        with trace(workflow_name="test"):
-            with pytest.raises(ValueError):
-                await model.get_response(
-                    "instr",
-                    "input",
-                    ModelSettings(),
-                    [],
-                    None,
-                    [],
-                    ModelTracing.ENABLED,
-                    previous_response_id=None,
-                )
+        model = LitellmModel(model="gpt-4", api_key="test")
+        wire_response = litellm.types.utils.ModelResponse(**completion.model_dump())
+        monkeypatch.setattr(litellm, "acompletion", AsyncMock(return_value=wire_response))
+    elif adapter == "responses":
+        model = _responses_model()
+        monkeypatch.setattr(
+            model._get_client().responses, "create", AsyncMock(return_value=response)
+        )
+    else:
+        client = AsyncOpenAI(api_key="test")
+        model = OpenAIChatCompletionsModel(model="test-model", openai_client=client)
+        monkeypatch.setattr(client.chat.completions, "create", AsyncMock(return_value=completion))
 
-    mock_logger.error.assert_called_once()
-    assert _SECRET in str(mock_logger.error.call_args)
+    history = [
+        {"role": "user", "content": "private-prompt"},
+        {"type": "function_call", "call_id": "previous", "name": "get_weather", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "previous", "output": "private-result"},
+    ]
+    result = await model.get_response(
+        None,
+        history,
+        ModelSettings(),
+        [],
+        None,
+        [],
+        ModelTracing.DISABLED,
+        previous_response_id=None,
+        conversation_id=None,
+        prompt=None,
+    )
+    assert any(getattr(item, "arguments", None) == arguments for item in result.output)
+    records = [r for r in caplog.records if r.name == "openai.agents"]
+    rendered = "\n".join(logging.Formatter().format(r) for r in records)
+    if model_redacted or tool_redacted:
+        assert "private-" not in rendered
+        assert "private-" not in repr([vars(r) for r in records])
+        payload_records = [
+            r
+            for r in records
+            if r.msg in ("Calling LLM", "LLM responded", "Received model response")
+        ]
+        assert len(payload_records) == (1 if adapter == "any-responses" else 2)
+        for record in payload_records:
+            assert not record.args and record.exc_info is None and record.exc_text is None
+    else:
+        assert "private-city" in rendered
+        if adapter != "any-responses":
+            assert "private-result" in rendered and "private-prompt" in rendered
 
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-async def test_stream_response_error_redacts_exception_from_logs(monkeypatch) -> None:
-    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", True)
+@pytest.mark.parametrize(("model_redacted", "tool_redacted"), _PAYLOAD_POLICIES)
+@pytest.mark.parametrize("stream", [False, True], ids=["get", "stream"])
+async def test_responses_error_logs_follow_both_policies(
+    monkeypatch, caplog, stream, model_redacted, tool_redacted
+) -> None:
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", model_redacted)
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", tool_redacted)
+    caplog.set_level(logging.ERROR, logger="openai.agents")
     model = _responses_model()
 
+    class ProviderError(ValueError):
+        @property
+        def request_id(self):
+            if model_redacted or tool_redacted:
+                pytest.fail("Redacted logging read the request ID")
+            return "private-request"
+
+    error = ProviderError("private-payload")
+
     async def raise_fetch(*args, **kwargs):
-        raise ValueError(_SECRET)
+        raise error from ValueError("private-cause")
 
     monkeypatch.setattr(model, "_fetch_response", raise_fetch)
-
-    with patch("agents.models.openai_responses.logger") as mock_logger:
-        with trace(workflow_name="test"):
-            with pytest.raises(ValueError):
-                async for _ in model.stream_response(
-                    "instr",
-                    "input",
-                    ModelSettings(),
-                    [],
-                    None,
-                    [],
-                    ModelTracing.ENABLED,
-                    previous_response_id=None,
-                ):
-                    pass
-
-    mock_logger.error.assert_called_once()
-    logged = str(mock_logger.error.call_args)
-    assert _SECRET not in logged
-    assert "ValueError" not in logged
-    assert "Error streaming response" in logged
+    with trace(workflow_name="test"), pytest.raises(ProviderError) as caught:
+        if stream:
+            async for _ in model.stream_response(
+                "instr",
+                "input",
+                ModelSettings(),
+                [],
+                None,
+                [],
+                ModelTracing.ENABLED,
+                previous_response_id=None,
+            ):
+                pass
+        else:
+            await model.get_response(
+                "instr",
+                "input",
+                ModelSettings(),
+                [],
+                None,
+                [],
+                ModelTracing.ENABLED,
+                previous_response_id=None,
+            )
+    assert caught.value is error
+    message = "Error streaming response" if stream else "Error getting response"
+    (record,) = [r for r in caplog.records if message in r.getMessage()]
+    rendered = logging.Formatter().format(record)
+    if model_redacted or tool_redacted:
+        assert rendered == message and record.args == (message,)
+        assert record.exc_info is None and record.exc_text is None
+        assert all(value is not error for value in vars(record).values())
+        assert "private-" not in repr(vars(record))
+    else:
+        assert record.exc_info is not None and record.exc_info[1] is error
+        assert "private-payload" in rendered and "private-cause" in rendered
+        if not stream:
+            assert "private-request" in rendered
 
 
 def test_log_tool_action_error_redacts_by_default(monkeypatch) -> None:

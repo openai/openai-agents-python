@@ -441,7 +441,7 @@ class AnyLLMModel(Model):
             if getattr(response, "status", None) in {"failed", "incomplete"}:
                 raise response_terminal_failure_error(f"response.{response.status}", response)
 
-            if _debug.DONT_LOG_MODEL_DATA:
+            if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                 logger.debug("LLM responded")
             else:
                 logger.debug(
@@ -649,7 +649,7 @@ class AnyLLMModel(Model):
                 first_choice = response.choices[0]
                 message = first_choice.message
 
-            if _debug.DONT_LOG_MODEL_DATA:
+            if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                 logger.debug("Received model response")
             else:
                 if message is not None:
@@ -912,7 +912,7 @@ class AnyLLMModel(Model):
         record_generation_tools(span, tracing, converted_tools)
         parallel_tool_calls = model_settings.parallel_tool_calls if converted_tools else None
 
-        if _debug.DONT_LOG_MODEL_DATA:
+        if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
             logger.debug("Calling LLM")
         else:
             logger.debug(

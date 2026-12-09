@@ -384,11 +384,59 @@ class TestConnectionLifecycle(TestOpenAIRealtimeWebSocketModel):
         await model.close()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model_redacted", "tool_redacted", "broken_handler"),
+        [
+            pytest.param(True, False, False, id="model"),
+            pytest.param(False, True, False, id="tool"),
+            pytest.param(True, True, False, id="both"),
+            pytest.param(False, False, False, id="diagnostic"),
+            pytest.param(True, True, True, id="broken-handler"),
+        ],
+    )
     async def test_connect_preserves_setup_error_when_websocket_close_fails(
-        self, model, mock_websocket
+        self,
+        model,
+        mock_websocket,
+        monkeypatch,
+        caplog,
+        model_redacted,
+        tool_redacted,
+        broken_handler,
     ):
         """A cleanup failure must not mask the initial session update error."""
-        mock_websocket.close.side_effect = RuntimeError("close failed")
+        monkeypatch.setattr("agents._debug.DONT_LOG_MODEL_DATA", model_redacted)
+        monkeypatch.setattr("agents._debug.DONT_LOG_TOOL_DATA", tool_redacted)
+        caplog.set_level(logging.WARNING, logger="openai.agents")
+        if broken_handler:
+            monkeypatch.setattr(
+                "agents.realtime.openai_realtime.logger.warning",
+                Mock(side_effect=RuntimeError("handler failed")),
+            )
+
+        inspected = []
+
+        class PrivateError(RuntimeError):
+            def __str__(self):
+                inspected.append("formatted")
+                raise AssertionError("Redacted logging inspected the cleanup error")
+
+            __repr__ = __str__
+
+            def __getattribute__(self, name):
+                if name == "__class__":
+                    inspected.append(name)
+                return super().__getattribute__(name)
+
+        error_type = PrivateError if model_redacted and tool_redacted else RuntimeError
+        cleanup_error = error_type("private-close-detail")
+        cleanup_error.__cause__ = ValueError("private-cause-detail")
+
+        # Fail the socket close itself so the real listener teardown and rollback run.
+        async def fail_close():
+            raise cleanup_error
+
+        mock_websocket.close.side_effect = fail_close
         retry_websocket = AsyncMock()
         connections = iter((mock_websocket, retry_websocket))
 
@@ -412,6 +460,22 @@ class TestConnectionLifecycle(TestOpenAIRealtimeWebSocketModel):
 
         assert model._websocket is retry_websocket
         await model.close()
+
+        assert not inspected
+        if broken_handler:
+            return
+        warning = "Failed to clean up after Realtime connection setup failure"
+        (record,) = [r for r in caplog.records if warning in r.getMessage()]
+        rendered = logging.Formatter().format(record)
+        if model_redacted or tool_redacted:
+            assert rendered == warning
+            assert record.exc_info is None and record.exc_text is None
+            assert record.args in ((), (warning,))
+            assert "private-" not in repr(vars(record))
+            assert all(value is not cleanup_error for value in vars(record).values())
+        else:
+            assert record.exc_info is not None and record.exc_info[1] is cleanup_error
+            assert "private-close-detail" in rendered and "private-cause-detail" in rendered
 
     @pytest.mark.asyncio
     async def test_concurrent_connect_is_rejected_before_acquiring_another_websocket(
@@ -586,16 +650,17 @@ class TestEventHandlingRobustness(TestOpenAIRealtimeWebSocketModel):
         assert error_event.type == "error"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "policy", [(True, False), (False, True), (True, True)], ids=["model", "tool", "both"]
+    )
     async def test_handle_invalid_event_schema_redacts_event_from_logs(
-        self, model, monkeypatch, caplog
+        self, model, monkeypatch, caplog, policy
     ):
-        """Invalid event logs omit all event data when model data logging is disabled."""
+        """Invalid event logs omit all event data when either policy redacts data."""
         mock_listener = AsyncMock()
         model.add_listener(mock_listener)
-        monkeypatch.setattr(
-            "agents.realtime.openai_realtime._debug.DONT_LOG_MODEL_DATA",
-            True,
-        )
+        monkeypatch.setattr("agents._debug.DONT_LOG_MODEL_DATA", policy[0])
+        monkeypatch.setattr("agents._debug.DONT_LOG_TOOL_DATA", policy[1])
         caplog.set_level(logging.ERROR, logger="openai.agents")
 
         invalid_event = {
@@ -614,6 +679,7 @@ class TestEventHandlingRobustness(TestOpenAIRealtimeWebSocketModel):
         assert record.args == ()
         assert record.exc_info is None
         assert record.exc_text is None
+        assert "SECRET_" not in repr(vars(record))
         assert invalid_event not in record.__dict__.values()
         rendered = logging.Formatter().format(record)
         assert rendered == "Failed to validate server event"
@@ -629,13 +695,11 @@ class TestEventHandlingRobustness(TestOpenAIRealtimeWebSocketModel):
     async def test_handle_invalid_event_schema_preserves_diagnostics_when_enabled(
         self, model, monkeypatch, caplog
     ):
-        """Invalid event logs retain event data when model data logging is enabled."""
+        """Invalid event logs retain event data when both policies allow data."""
         mock_listener = AsyncMock()
         model.add_listener(mock_listener)
-        monkeypatch.setattr(
-            "agents.realtime.openai_realtime._debug.DONT_LOG_MODEL_DATA",
-            False,
-        )
+        monkeypatch.setattr("agents._debug.DONT_LOG_MODEL_DATA", False)
+        monkeypatch.setattr("agents._debug.DONT_LOG_TOOL_DATA", False)
         caplog.set_level(logging.ERROR, logger="openai.agents")
 
         invalid_event = {
@@ -665,14 +729,15 @@ class TestEventHandlingRobustness(TestOpenAIRealtimeWebSocketModel):
         assert error_event.type == "error"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "policy", [(True, False), (False, True), (True, True)], ids=["model", "tool", "both"]
+    )
     async def test_send_raw_message_conversion_failure_redacts_event_from_logs(
-        self, model, monkeypatch, caplog
+        self, model, monkeypatch, caplog, policy
     ):
         """A raw client message that fails to convert must not leak event data to logs."""
-        monkeypatch.setattr(
-            "agents.realtime.openai_realtime._debug.DONT_LOG_MODEL_DATA",
-            True,
-        )
+        monkeypatch.setattr("agents._debug.DONT_LOG_MODEL_DATA", policy[0])
+        monkeypatch.setattr("agents._debug.DONT_LOG_TOOL_DATA", policy[1])
         caplog.set_level(logging.ERROR, logger="openai.agents")
         raw = RealtimeModelSendRawMessage(
             message={
@@ -691,6 +756,7 @@ class TestEventHandlingRobustness(TestOpenAIRealtimeWebSocketModel):
         assert record.args == ()
         assert record.exc_info is None
         assert record.exc_text is None
+        assert "SECRET_" not in repr(vars(record))
         assert raw not in record.__dict__.values()
         rendered = logging.Formatter().format(record)
         assert rendered == "Failed to convert raw message"
@@ -701,11 +767,9 @@ class TestEventHandlingRobustness(TestOpenAIRealtimeWebSocketModel):
     async def test_send_raw_message_conversion_failure_preserves_diagnostics_when_enabled(
         self, model, monkeypatch, caplog
     ):
-        """A raw conversion failure retains event data when model data logging is enabled."""
-        monkeypatch.setattr(
-            "agents.realtime.openai_realtime._debug.DONT_LOG_MODEL_DATA",
-            False,
-        )
+        """A raw conversion failure retains event data when both policies allow data."""
+        monkeypatch.setattr("agents._debug.DONT_LOG_MODEL_DATA", False)
+        monkeypatch.setattr("agents._debug.DONT_LOG_TOOL_DATA", False)
         caplog.set_level(logging.ERROR, logger="openai.agents")
         raw = RealtimeModelSendRawMessage(
             message={
