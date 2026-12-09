@@ -61,14 +61,16 @@ async def main_stream():
             print(event.data.delta, end="", flush=True)
 
 
-if __name__ == "__main__":
+async def run_examples():
     if is_auto_mode():
-        asyncio.run(main())
+        await main()
         print()
-        asyncio.run(main_stream())
+        await main_stream()
+    elif input_with_fallback("Run in stream mode? (y/n): ", "n") == "y":
+        await main_stream()
     else:
-        is_stream = input_with_fallback("Run in stream mode? (y/n): ", "n")
-        if is_stream == "y":
-            asyncio.run(main_stream())
-        else:
-            asyncio.run(main())
+        await main()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_examples())
