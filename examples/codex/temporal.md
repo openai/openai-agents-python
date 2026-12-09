@@ -114,7 +114,7 @@ Collect a child to receive its result or error. Repeated collection reuses the s
 
 Create a `TemporalToolCatalog` from trusted `activity_as_tool` wrappers. Give each permission set a view name. Register `catalog.browse` once on the worker alongside the business activities. Use the same view definitions and revision in the workflow and worker. Change the revision when bindings change, even if the schemas stay the same.
 
-`catalog.tools(view="store")` returns two tools. Choose the view in application code.
+`catalog.tools(view="store")` returns two tools. Choose the view in application code. Each agent can make one catalog query per model response. If it requests more, the adapter rejects the entire batch before starting any tool.
 
 1. `browse_catalog(source)` schedules the `codex_browse_catalog` activity. A fresh JavaScript process sees the view's names and descriptions through `ALL_TOOLS`. For example, `text(ALL_TOOLS.slice(0, 5).map(t => t.name))` selects the first five. Emit one array of at most 100 unique names. The activity returns their canonical descriptions and argument schemas. It rejects tool calls and notifications.
 2. `invoke_tool(name, arguments_json)` checks the name and JSON arguments, then calls the existing wrapper in the workflow. The registered activity keeps its timeout, queue and retry policy. An agent can invoke **any tool in its view**, even without browsing first. Check current permissions in each business activity before it makes changes.

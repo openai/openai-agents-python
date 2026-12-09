@@ -164,6 +164,7 @@ class TemporalToolCatalog:
                 name="browse_catalog",
                 description=(
                     "Run read-only JavaScript over ALL_TOOLS entries with name and description. "
+                    "Make at most one query per response. "
                     "You must call text() once with an array of names. A bare expression "
                     "produces no output. Use invoke_tool with a returned schema. "
                     "For example, to find stock tools, run "
@@ -171,6 +172,7 @@ class TemporalToolCatalog:
                 ),
                 parameters=_schema("source"),
                 invoke=browse,
+                is_catalog_browse=True,
             ),
             _StepTool(
                 name="invoke_tool",

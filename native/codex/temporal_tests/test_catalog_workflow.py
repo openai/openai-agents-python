@@ -83,6 +83,8 @@ class Discovery:
     @workflow.run
     async def run(self, caller: str) -> str:
         tools = _catalog().tools(view="store")
+        if caller == "multiple queries":
+            tools.append(replace(tools[0], name="another_browse"))
         agent = Agent(model="fixture", tools=tools, max_function_tool_concurrency=1)
         try:
             if caller == "specialist":
@@ -148,6 +150,7 @@ def test_discovery_and_rejections(tmp_path, cli):
             "duplicate": ("stock", '{"sku":"A12","sku":"B34"}'),
             "forged": None,
             "nested": None,
+            "multiple queries": None,
         }
         _CALLS.clear()
         histories = []
@@ -162,7 +165,18 @@ def test_discovery_and_rejections(tmp_path, cli):
                                 _call("start_agent", "start", input="Find A12."),
                                 _call("collect_agent", "collect", id="agent-1"),
                             )
-                        if params:
+                        if case == "multiple queries":
+                            model.respond(
+                                _call(
+                                    "invoke_tool",
+                                    "first",
+                                    name="stock",
+                                    arguments_json='{"sku":"B"}',
+                                ),
+                                _call("browse_catalog", "browse1", source=_QUERY),
+                                _call("another_browse", "browse2", source=_QUERY),
+                            )
+                        elif params:
                             name, args = params
                             model.call("invoke_tool", {"name": name, "arguments_json": args})
                         else:
@@ -176,7 +190,7 @@ def test_discovery_and_rejections(tmp_path, cli):
                             model.reply("done")
                         handle = await env.client.start_workflow(
                             Discovery.run,
-                            case if case in ("specialist", "generic") else "direct",
+                            case,
                             id=case,
                             task_queue="catalog",
                             execution_timeout=timedelta(seconds=30),
@@ -214,6 +228,9 @@ def test_discovery_and_rejections(tmp_path, cli):
                             assert events[1].retry_policy.maximum_attempts == 1
                             assert events[3].retry_policy.maximum_attempts == 3
                             assert events[3].start_to_close_timeout.seconds == 12
+                        elif case == "multiple queries":
+                            assert answer == "invalid_step"
+                            assert [e.activity_type.name for e in events] == ["codex_model"]
                         else:
                             assert answer == ("invalid_step" if params else "query rejected")
                             assert all(e.activity_type.name != "inventory.stock" for e in events)
@@ -294,10 +311,10 @@ class Delegation:
         return result.output_text
 
 
-def _call(name, call_id, **arguments):
+def _call(tool, call_id, **arguments):
     return {
         "type": "function_call",
-        "name": name,
+        "name": tool,
         "call_id": call_id,
         "arguments": json.dumps(arguments),
     }
