@@ -160,6 +160,51 @@ def test_agent_routes_chat_stream_and_resume_without_global_changes(mock_model):
         assert not mock_model.requests
 
 
+def test_argument_hook_distinguishes_interleaved_chat_calls(mock_model):
+    from openai_agents.codex import Agent, RunHooks, function_tool
+
+    observed, executed = [], []
+
+    class Progress(RunHooks):
+        async def on_tool_arguments_delta(self, _context, _agent, event):
+            observed.append(event)
+
+    @function_tool
+    def render(text: str) -> str:
+        executed.append(text)
+        return text
+
+    # The Chat converter reuses a placeholder item ID, even for message events.
+    first, done = completion("Checking.")
+    first["choices"][0]["delta"]["tool_calls"] = [
+        {
+            "index": index,
+            "id": f"call_{text}",
+            "type": "function",
+            "function": {"name": "render", "arguments": '{"text":"'},
+        }
+        for index, text in enumerate(("A", "B"))
+    ]
+    rest = [
+        {"index": index, "function": {"arguments": text + '"}'}}
+        for index, text in ((1, "B"), (0, "A"))
+    ]
+    second = {**first, "choices": [{"index": 0, "delta": {"tool_calls": rest}}]}
+    done["choices"][0]["finish_reason"] = "tool_calls"
+    with chat_server([first, second, done], completion("Done.")) as (provider, requests, _, _):
+        agent = Agent(model="test", tools=[render], tool_mode="direct", subagents=False)
+        result = asyncio.run(agent.run("Render both.", provider=provider, hooks=Progress()))
+    assert result.output_text == "Done."
+    assert len(requests) == 2 and not mock_model.requests
+    assert sorted(executed) == ["A", "B"]
+    assert [event.call_id for event in observed] == ["call_A", "call_B", "call_B", "call_A"]
+    assert len({event.item_id for event in observed}) == 2
+    for text in ("A", "B"):
+        parts = [event for event in observed if event.call_id == f"call_{text}"]
+        assert len({(event.request_id, event.item_id) for event in parts}) == 1
+        assert json.loads("".join(event.delta for event in parts)) == {"text": text}
+
+
 def test_agent_function_round_trip(mock_model):
     from openai_agents.codex import Agent, function_tool
 

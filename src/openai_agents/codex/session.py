@@ -24,7 +24,7 @@ from openai_agents.codex.errors import (
     _validate_max_turns,
 )
 from openai_agents.codex.events import RunEvent, TurnStarted, _drain, _turn_input
-from openai_agents.codex.hooks import ModelRequest, ModelResponse, RunHooks
+from openai_agents.codex.hooks import ModelRequest, ModelResponse, RunHooks, ToolArgumentsDelta
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import _parse_item
 from openai_agents.codex.model_input import ModelInputFilter
@@ -174,6 +174,10 @@ class Session:
         self._observe_responses = (
             hooks is not None and type(hooks).on_model_response is not RunHooks.on_model_response
         )
+        self._observe_arguments = (
+            hooks is not None
+            and type(hooks).on_tool_arguments_delta is not RunHooks.on_tool_arguments_delta
+        )
         self._context = context
         self._provider = _provider(provider)
         self._codex_home = codex_home
@@ -291,6 +295,7 @@ class Session:
                         or self._remote_history is not None
                         or self._observe_requests
                         or self._observe_responses
+                        or self._observe_arguments
                     ):
                         filtered_provider = (
                             agent.provider if agent.provider is not None else self._provider
@@ -298,7 +303,8 @@ class Session:
                         if isinstance(filtered_provider, ChatGPTProvider):
                             raise ValueError(
                                 "ChatGPTProvider does not support model input filters, "
-                                "model request/response hooks, or remote history"
+                                "model request/response hooks, tool argument hooks, "
+                                "or remote history"
                             )
                         from openai_agents.codex._filtered_requests import _FilteredRequests
 
@@ -307,8 +313,14 @@ class Session:
                             filtered_provider,
                         )
                         self._engine._filter.history = self._remote_history
-                        if self._observe_requests or self._observe_responses:
+                        if (
+                            self._observe_requests
+                            or self._observe_responses
+                            or self._observe_arguments
+                        ):
                             self._engine._filter.observe = self._model_request
+                        if self._observe_arguments:
+                            self._engine._filter.observe_arguments = self._tool_arguments_delta
                     callbacks, self._state = await self._engine._open_session(
                         agent,
                         self._environment,
@@ -398,8 +410,10 @@ class Session:
     async def _read_compaction(self, turn: _Turn) -> BaseException | None:
         relay = self._engine._filter
         observe = relay.observe if relay is not None else None
+        observe_arguments = relay.observe_arguments if relay is not None else None
         if relay is not None:
             relay.observe = None
+            relay.observe_arguments = None
         try:
             async with self._lock() as record:
                 if record.state != self._state:
@@ -425,6 +439,7 @@ class Session:
         finally:
             if relay is not None:
                 relay.observe = observe
+                relay.observe_arguments = observe_arguments
             self._turn = None
 
     async def run(
@@ -483,6 +498,8 @@ class Session:
                 raise ValueError("Structured answers cannot cross handoffs. Use Agent.as_tool().")
             turn.output = StructuredOutput(declaration)
         turn.protect_output = self._output_guardrail is not None or turn.output is not None
+        if self._observe_arguments and turn.protect_output:
+            raise ValueError("Live tool argument hooks cannot observe guarded or structured output")
         self._turn = turn
         turn.reader = asyncio.create_task(self._read_turn(turn, prompt, self._callbacks))
         try:
@@ -721,6 +738,30 @@ class Session:
                 turn.control.interrupt()
             if turn.control.stopping:
                 raise asyncio.CancelledError
+
+    async def _tool_arguments_delta(self, event: ToolArgumentsDelta) -> None:
+        turn = self._turn
+        assert turn is not None and self._callbacks is not None and self._hooks is not None
+        if turn.control.stopping:
+            raise asyncio.CancelledError
+        # Only application functions are public. Native and namespaced internal
+        # tools can also produce function-call events in the provider stream.
+        tool = self._callbacks.functions.get(event.name)
+        allowed_namespaces = (
+            ("direct_tools",)
+            if getattr(tool, "direct_only", False) is True
+            and self._callbacks.agent.tool_mode != "direct"
+            else (None, "functions")
+        )
+        if tool is None or event.namespace not in allowed_namespaces:
+            return
+        try:
+            await self._hooks.on_tool_arguments_delta(self._context, self._callbacks.agent, event)
+        except Exception as error:
+            turn.control.failure = error
+            turn.control.interrupt()
+        if turn.control.stopping:
+            raise asyncio.CancelledError
 
     async def _model_response(self, data: dict[str, Any]) -> None:
         turn = self._turn

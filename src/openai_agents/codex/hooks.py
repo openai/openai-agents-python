@@ -61,6 +61,26 @@ class ModelResponse:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ToolArgumentsDelta:
+    """A provisional argument fragment from one model request attempt.
+
+    Match fragments by `request_id` and `item_id`. A retry has a new
+    `request_id`, even if the provider reuses its item or call IDs. For
+    Chat Completions, the SDK derives `item_id` from the output index.
+    Discard unfinished attempts. The completed call remains authoritative.
+    """
+
+    request_id: str
+    thread_id: str
+    turn_id: str
+    item_id: str
+    call_id: str
+    name: str
+    delta: str = field(repr=False)
+    namespace: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
 class ToolInvocation:
     """A local tool call. Match its start and end by thread, turn and call ID."""
 
@@ -159,6 +179,35 @@ class RunHooks:
 
         Approval, input guardrails and argument validation for decorated tools
         come first. The handler can still reject the call or fail.
+        """
+
+    async def on_tool_arguments_delta(
+        self, context: Any, agent: Agent, event: ToolArgumentsDelta
+    ) -> None:
+        """Opt into live argument fragments for direct application functions.
+
+        Fragments can contain sensitive, invalid or incomplete JSON. Use them
+        for progress only, never to execute tools or authorize side effects.
+        The SDK does not synthesize fragments when a provider sends only a
+        completed call. Native tools, Code Mode scripts, child generations
+        and private Guardian reviews are excluded. Calls to Python functions
+        inside a Code Mode script have no model argument fragments.
+
+        This uses the same private HTTP listener and request size limit as
+        model hooks. ChatGPT login, output guardrails and structured answers
+        cannot expose these live observations. Each retry has a fresh request
+        ID, shared with `on_model_request` and `on_model_response`.
+
+        Override this method to enable observation::
+
+            class Progress(RunHooks):
+                async def on_tool_arguments_delta(self, context, agent, event):
+                    key = (event.request_id, event.item_id)
+                    context[key] = context.get(key, "") + event.delta
+
+        Awaited callbacks apply backpressure to the provider stream. Raising
+        stops the turn. The event is immutable and contains no request headers
+        or credentials. Handle any retained argument text as sensitive data.
         """
 
     async def on_tool_end(
