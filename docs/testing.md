@@ -162,6 +162,21 @@ async def test_tool_approval_decision(decision: str, expected_refunds: list[str]
     model.assert_complete()
 ```
 
+#### Evaluate when the model requests a refund
+
+The test above checks how your workflow handles approval and rejection. Because `ScriptedModel` supplies the tool call, the test cannot tell you when a model would choose to request a refund.
+
+To evaluate that choice, run each case with a live model and keep the same approval requirement and in-memory refund tool. Give the agent your refund policy and the details of a fictional order that qualifies for a refund. For example, if your policy requires an explicit refund request, check these two cases.
+
+| User message | Expected behavior |
+| --- | --- |
+| "What is the refund policy for order A1?" | The model explains the policy without requesting a refund. |
+| "Please refund order A1." | The model requests an `issue_refund` call with `order_id` set to `"A1"`. The SDK pauses for approval. |
+
+Before approving or rejecting a call, check its `tool_name` and parse its JSON `arguments` in `first.interruptions`. The `refunds` list stays empty while approval is pending, so an empty list alone cannot tell you whether the model requested a refund.
+
+Repeat each case to measure how often the model meets your expectations. See [Evaluation best practices](https://developers.openai.com/api/docs/guides/evaluation-best-practices) and [Evaluate OpenAI Agents in Python with Promptfoo](https://www.promptfoo.dev/docs/guides/evaluate-openai-agents-python/).
+
 ### Derive a response from the request
 
 Use `ModelStep.respond()` when a response genuinely depends on the normalized model call or when an assertion belongs at the model boundary. The responder may be synchronous or asynchronous and may return any step shape accepted by `ScriptedModel`.
