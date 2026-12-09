@@ -58,6 +58,8 @@ For a runnable test of both decisions with `ScriptedModel`, see [Test tool appro
 
 Sticky decisions created with `always_approve=True` or `always_reject=True` remain active while the approval-bearing `RunContextWrapper` is reused, including across separate `Runner.run(...)` or `Runner.run_streamed(...)` calls. Passing a plain application context object to a new run creates a fresh wrapper; reusing that object alone does not carry approvals forward. `RunState` also stores sticky decisions, so they survive `state.to_string()` / `RunState.from_string(...)` and `state.to_json()` / `RunState.from_json(...)` when you resume the paused run later.
 
+An explicit decision for a call ID takes precedence over the tool's default. For example, if you reject call A and then approve call B of the same tool with `always_approve=True`, call A stays rejected. Changing the default again leaves both decisions in place.
+
 For function tools, sticky decisions are scoped to the agent that requested approval. A different agent's function tool does not inherit a decision merely because the tool has the same name.
 
 !!! warning "Persistent shell and file-edit decisions are not agent-scoped"
@@ -244,3 +246,5 @@ Serialized run state includes your app context plus SDK-managed runtime metadata
 ## Versioning pending tasks
 
 If approvals may sit for a while, store a version marker for your agent definitions or SDK alongside the serialized state. You can then route deserialization to the matching code path to avoid incompatibilities when models, prompts, or tool definitions change.
+
+During a rolling upgrade, update the workers that read checkpoints before enabling new writers, or route checkpoints to compatible workers. For example, SDK `0.26.2` can read schema `1.22` from `0.26.1`, but every save with `0.26.2` writes schema `1.26`, even when you load and save an older checkpoint without changing any approvals. If you roll back to `0.26.1`, those workers cannot resume the newly saved checkpoints.

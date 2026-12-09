@@ -4,14 +4,14 @@ Guardrails enable you to do checks and validations of user input and agent outpu
 
 There are two kinds of guardrails:
 
-1. Input guardrails run on the initial user input
+1. Input guardrails check the initial user input and can also check input after a handoff.
 2. Output guardrails run on the final agent output
 
 ## Workflow boundaries
 
 Guardrails are attached to agents and tools, but they do not all run at the same points in a workflow:
 
--   **Input guardrails** run only for the first agent in the chain.
+-   **Input guardrails** run only for the first agent by default. You can also [check the destination agent's input after each handoff](#input-guardrails-after-a-handoff).
 -   **Output guardrails** run only for the agent that produces the final output.
 -   **Tool guardrails** run on every guarded function-tool invocation, including local MCP tools when their server configures guardrails, with input guardrails before execution and output guardrails after execution.
 
@@ -27,19 +27,27 @@ Input guardrails run in 3 steps:
 2. Next, the guardrail function runs to produce a [`GuardrailFunctionOutput`][agents.guardrail.GuardrailFunctionOutput], which is then wrapped in an [`InputGuardrailResult`][agents.guardrail.InputGuardrailResult]
 3. Finally, we check if [`.tripwire_triggered`][agents.guardrail.GuardrailFunctionOutput.tripwire_triggered] is true. If true, an [`InputGuardrailTripwireTriggered`][agents.exceptions.InputGuardrailTripwireTriggered] exception is raised, so you can appropriately respond to the user or handle the exception.
 
-!!! Note
-
-    Input guardrails are intended to run on user input, so an agent's guardrails only run if the agent is the *first* agent. You might wonder, why is the `guardrails` property on the agent instead of passed to `Runner.run`? It's because guardrails tend to be related to the actual Agent - you'd run different guardrails for different agents, so colocating the code is useful for readability.
-
 ### Execution modes
 
-Input guardrails support two execution modes:
+For the initial input, guardrails support two execution modes:
 
 - **Parallel execution** (default, `run_in_parallel=True`): The guardrail runs concurrently with the agent's execution. This provides the best latency since both start at the same time. However, if the guardrail's tripwire is triggered, the agent may have already consumed tokens and executed tools before being cancelled.
 
 - **Blocking execution** (`run_in_parallel=False`): The guardrail runs and completes *before* the agent starts. If the guardrail tripwire is triggered, the agent never executes, preventing token consumption and tool execution. This is ideal for cost optimization and when you want to avoid potential side effects from tool calls.
 
 If you pass a [session](sessions/index.md) to the runner, it saves the user input by default even if an input guardrail rejects it. This applies in both modes, with or without streaming. A later run with the same session can send the rejected input to the model. To keep that input out of session history, check it in your app and call the runner only if the check passes.
+
+### Input guardrails after a handoff
+
+To check what each destination agent receives, attach `input_guardrails` to those agents and pass `RunConfig(run_handoff_input_guardrails=True)` to the runner. After each handoff, the runner waits for the destination agent's checks to pass before making that agent's first model call, even for guardrails configured with `run_in_parallel=True`. The runner does not repeat `RunConfig.input_guardrails`.
+
+A tripwire stops the destination model call. Tools on the source agent, handoff callbacks, and destination setup may already have run.
+
+With local history, the checks receive the input items after the handoff and model input filters have run. With a fresh `auto_previous_response_id=True` chain, the checks also include earlier items from the same run, such as tool results already sent to the server. The runner cannot check extra context supplied by a custom model.
+
+The runner does not fetch server history. A guarded handoff raises `UserError` if you use `conversation_id`, supply an initial `previous_response_id`, or resume server-managed history. Combining this option with server-managed history and `call_model_input_filter` raises `UserError` before the run starts. See [`RunConfig.run_handoff_input_guardrails`][agents.run.RunConfig.run_handoff_input_guardrails] for other restrictions on input and history.
+
+For runs that pause for approval, use local history and enable the option from the start and on every resume. If you omit it on resume, the runner raises `UserError`. Retry the same `RunState` with the option enabled. A checkpoint taken during a guarded handoff before the destination's first successful model response cannot be resumed.
 
 ## Output guardrails
 

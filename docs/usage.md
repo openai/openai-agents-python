@@ -14,6 +14,8 @@ The Agents SDK automatically tracks token usage for every run. You can access it
   - `input_tokens_details.cache_write_tokens`
   - `output_tokens_details.reasoning_tokens`
 
+A failed model turn can still contribute to these totals. For example, if a streamed turn ends in `ModelBehaviorError` after the model reports usage for the final attempt, `requests` includes the runner's retries. Token totals include only reported usage. If an attempt fails without reporting usage, the SDK cannot tell how many tokens it consumed.
+
 ## Accessing usage from a run
 
 After `Runner.run(...)`, access usage via `result.context_wrapper.usage`.
