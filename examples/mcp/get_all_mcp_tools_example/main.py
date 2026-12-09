@@ -10,7 +10,7 @@ from agents.run_context import RunContextWrapper
 from examples.auto_mode import confirm_with_fallback, is_auto_mode
 
 
-async def list_tools(server: MCPServer, *, convert_to_strict: bool) -> list[Any]:
+async def list_tools(server: MCPServer) -> list[Any]:
     """Fetch all MCP tools from the server."""
 
     run_context: RunContextWrapper[dict[str, str]] = RunContextWrapper(context={})
@@ -18,7 +18,8 @@ async def list_tools(server: MCPServer, *, convert_to_strict: bool) -> list[Any]
 
     return await MCPUtil.get_all_function_tools(
         [server],
-        convert_schemas_to_strict=convert_to_strict,
+        # Strict conversion would require both head and tail, which read_text_file rejects.
+        convert_schemas_to_strict=False,
         run_context=run_context,
         agent=agent,
     )
@@ -75,8 +76,8 @@ async def main():
         with trace(workflow_name="MCP get_all_mcp_tools Example", trace_id=trace_id):
             print(f"View trace: https://platform.openai.com/logs/trace?trace_id={trace_id}\n")
 
-            print("=== Fetching all tools with strict schemas ===")
-            all_tools = await list_tools(server, convert_to_strict=True)
+            print("=== Fetching all filesystem tools ===")
+            all_tools = await list_tools(server)
             print(f"Found {len(all_tools)} tool(s):")
             for tool in all_tools:
                 description = getattr(tool, "description", "") or ""
@@ -93,7 +94,7 @@ async def main():
             )
             message = (
                 f"List files in this allowed directory: {samples_dir}. "
-                "Then read one of those files."
+                "Then use read_text_file to read one of those files in full."
             )
             print(f"\nRunning: {message}\n")
             result = await Runner.run(prefetched_agent, message)
@@ -104,7 +105,7 @@ async def main():
             server.tool_filter = create_static_tool_filter(
                 allowed_tool_names=["read_file", "list_directory"]
             )
-            filtered_tools = await list_tools(server, convert_to_strict=False)
+            filtered_tools = await list_tools(server)
 
             print("\n=== After applying tool filter ===")
             print(f"Found {len(filtered_tools)} tool(s):")
