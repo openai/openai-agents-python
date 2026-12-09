@@ -61,13 +61,36 @@ python examples/codex/resume_after_shutdown.py
 
 ## Application workflows
 
-The two offline scripts work with the release wheel and the matching example checkout.
+The tracing and live-session scripts work with the release wheel and the matching example checkout.
 
 Run each script in a separate process without an API key. Both use `mock_responses`, which changes process-wide settings and serves scripted model responses locally. Don't run it alongside live sessions.
 
 For a shorter exercise, [check a streamed JSON answer offline](../../docs/v1/results.md#try-json-validation-offline).
 
 For per-call replay on Temporal 1.28.0, see [Use Codex with existing Temporal activities](temporal.md).
+
+### Diagnose a turn that stops producing events
+
+Use an SDK build that includes `ChatGPTProvider` and a matching example checkout. Run [the turn diagnostics example](diagnose_turn.py) offline first. It calls a read-only fixture tool, checks a structured answer, and prints progress as JSON lines.
+
+```sh
+python examples/codex/diagnose_turn.py
+```
+
+To test with your existing local Codex ChatGPT login, use the same Codex home that you used to sign in. Choose a model your account can access. This command makes live requests using your plan's access and usage limits.
+
+```sh
+python -I -m openai_agents.codex login
+python examples/codex/diagnose_turn.py --chatgpt --model YOUR_MODEL --timeout 120 --heartbeat 10
+```
+
+The example uses `ChatGPTProvider` without model request or response hooks, which that provider does not support. It prints elapsed time, the last observed event category, time since that event, and an event count. The `deadline_exceeded` field shows whether the local deadline has passed, including during cleanup. The output omits prompts, answers, tool names and arguments, IDs, and exception messages. These rules cover the example's JSON output; other logs and exception tracebacks need separate review before sharing.
+
+The 120-second deadline is an example application policy. Choose your deadline from the latency your application accepts and the time your tools need. `max_turns` limits model calls; it does not limit elapsed time. The example cancels the turn at the deadline and waits for cleanup, which can take longer. It makes no automatic retry. An interrupted tool may already have performed work, so check its outcome before repeating a real request.
+
+The heartbeat shows that Python can still run while it waits. A quiet stream alone does not identify a network, model, approval, or tool failure. Blocking synchronous work can also prevent the heartbeat from running. Give each asynchronous tool client its own timeout and keep blocking work off the event loop. A local deadline cannot force a non-cooperative tool or remote service to stop.
+
+When reporting a stall, include the SDK, Python, OS, and linked Codex versions, the provider, whether the run used tools or structured output, and the reviewed JSON progress output. State whether interruption finished and whether the issue repeats with the fixture example. Exclude credentials and raw conversation state. For span timing, use [the tracing example below](#trace-a-reviewed-result-offline); public events show what Python observed, not every stage inside the model service.
 
 ### Trace a reviewed result offline
 
