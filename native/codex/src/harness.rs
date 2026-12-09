@@ -429,7 +429,16 @@ struct RootRequests {
 
 // A paused Python stream can leave completion events queued while Core starts
 // the next generation. Carry the last confirmed IDs on that request instead.
-type CompletionReceipt = Arc<Mutex<Option<String>>>;
+#[derive(Debug, Default)]
+struct StoredResponses {
+    previous: Option<String>,
+    call_ids: HashSet<String>,
+    duplicate_call: bool,
+}
+
+type CompletionReceipt = Arc<Mutex<StoredResponses>>;
+
+const DUPLICATE_CALL: &str = "Duplicate OpenAI tool call ID. Check stored items before retrying.";
 
 struct Attempt {
     failed: Arc<Mutex<Option<String>>>,
@@ -510,7 +519,7 @@ impl ModelRequestContributor for RootRequests {
             let metadata = input.client_metadata.get_or_insert_default();
             metadata.insert("agents_sdk_generation".into(), generation.clone());
             if let Some(receipt) = &self.remote_history {
-                if let Some(previous) = receipt.lock().unwrap().take() {
+                if let Some(previous) = receipt.lock().unwrap().previous.take() {
                     metadata.insert("agents_sdk_completion".into(), previous);
                 }
                 history = Some((generation.clone(), receipt.clone()));
@@ -531,29 +540,51 @@ impl ModelResponseInterceptor for Attempt {
         let failed = self.failed;
         let history = self.history;
         let mut calls = Vec::new();
-        let stream = stream.inspect(move |event| match event {
-            Ok(ResponseEvent::Created { response_id }) => id.clone_from(response_id),
-            Ok(ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { call_id, .. }))
-                if history.is_some() =>
-            {
-                calls.push(call_id.clone());
-            }
-            Ok(ResponseEvent::Completed { response_id, .. }) => {
-                if let Some((generation, receipt)) = &history {
-                    *receipt.lock().unwrap() = Some(
-                        json!({
-                            "generation": generation, "response_id": response_id, "calls": calls
-                        })
-                        .to_string(),
-                    );
+        let stream = stream.map(move |event| {
+            match &event {
+                Ok(ResponseEvent::Created { response_id }) => id.clone_from(response_id),
+                Ok(ResponseEvent::OutputItemDone(item)) if history.is_some() => {
+                    // Reserve the outer call before Core can run a cell. Its nested
+                    // Python calls have their own IDs and may already have side effects
+                    // by the time the provider finishes streaming this response.
+                    let call = match item {
+                        ResponseItem::FunctionCall { call_id, .. } => {
+                            Some(("function_call", call_id))
+                        }
+                        ResponseItem::CustomToolCall { call_id, .. } => {
+                            Some(("custom_tool_call", call_id))
+                        }
+                        _ => None,
+                    };
+                    if let (Some((_, receipt)), Some((kind, call_id))) = (&history, call) {
+                        let mut stored = receipt.lock().unwrap();
+                        if !stored.call_ids.insert(call_id.clone()) {
+                            stored.duplicate_call = true;
+                            return Err(ModelResponseError::InvalidRequest {
+                                message: DUPLICATE_CALL.into(),
+                            });
+                        }
+                        calls.push((kind, call_id.clone()));
+                    }
                 }
-            }
-            Err(ModelResponseError::CyberPolicy { .. }) => {
-                if let Ok(mut failed) = failed.lock() {
-                    *failed = id.take();
+                Ok(ResponseEvent::Completed { response_id, .. }) => {
+                    if let Some((generation, receipt)) = &history {
+                        receipt.lock().unwrap().previous = Some(
+                            json!({
+                                "generation": generation, "response_id": response_id, "calls": calls
+                            })
+                            .to_string(),
+                        );
+                    }
                 }
+                Err(ModelResponseError::CyberPolicy { .. }) => {
+                    if let Ok(mut failed) = failed.lock() {
+                        *failed = id.take();
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            event
         });
         let Some((generation, output)) = self.observer else {
             return Box::pin(stream);
@@ -1805,6 +1836,14 @@ pub async fn run_turn(
                 children.refresh(stopping).await?;
             }
             EventMsg::Error(error) if root => {
+                if session
+                    .requests
+                    .remote_history
+                    .as_ref()
+                    .is_some_and(|history| history.lock().unwrap().duplicate_call)
+                {
+                    return Err(RunFailure::new("duplicate_tool_call", DUPLICATE_CALL).into());
+                }
                 if matches!(
                     error.codex_error_info,
                     Some(CodexErrorInfo::SessionBudgetExceeded)

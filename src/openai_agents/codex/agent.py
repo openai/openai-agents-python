@@ -603,6 +603,7 @@ class Agent:
         previous_response_id: str | None = None,
         server_conversation_id: str | None = None,
         store_response: bool = False,
+        stored_input_filter: model_input.ModelInputFilter | None = None,
     ) -> RunResult:
         """Run one turn in a fresh session, optionally resuming from a snapshot or stored ID.
 
@@ -624,8 +625,15 @@ class Agent:
         for the local `store` only.
         Continue with the same conversation ID or the final response ID from
         `result.usage.responses[-1].response_id`. The local state contains only
-        this turn. Use direct function tools without an executor, subagents,
-        handoffs, Guardian, output checks, input filters or local storage.
+        this turn. You can use function tools in Code Mode or direct mode.
+        Omit executors, subagents, handoffs, Guardian, output checks, local
+        storage and temporary `model_input_filter` edits.
+
+        To add trusted context, pass `stored_input_filter`. It sees only the
+        new input for each request. It can add system or developer text
+        messages and set instructions or cache options. The provider can
+        store these edits. Preserve existing items, including tool results.
+        Pass the filter again on each new turn.
         The provider owns the history. Local automatic compaction is disabled,
         so leave `auto_compact_token_limit` unset. With `load_config=True`,
         set `subagents=False` explicitly.
@@ -663,6 +671,7 @@ class Agent:
                 )
             options = (
                 model_input_filter,
+                stored_input_filter,
                 workspace,
                 sandbox,
                 state,
@@ -709,6 +718,7 @@ class Agent:
                 previous_response_id=previous_response_id,
                 server_conversation_id=server_conversation_id,
                 store_response=store_response,
+                stored_input_filter=stored_input_filter,
             )
         )
 
@@ -738,6 +748,7 @@ class Agent:
         previous_response_id: str | None = None,
         server_conversation_id: str | None = None,
         store_response: bool = False,
+        stored_input_filter: model_input.ModelInputFilter | None = None,
     ) -> AsyncGenerator[RunEvent, None]:
         """Yield live events, then the result after shutdown and any store commit.
 
@@ -746,7 +757,8 @@ class Agent:
         The stream omits assistant message events and text deltas.
         `max_turns`, `hooks`, `context`, `previous_response_id` and
         `server_conversation_id` work as in `run()`. Use `store_response=True` to start
-        a new chain of stored Responses.
+        a new chain of stored Responses. As in `run()`, the provider can store
+        the context you add with `stored_input_filter`.
 
         The following arguments are deprecated.
 
@@ -791,12 +803,14 @@ class Agent:
                 or sandbox is not None
                 or (environment is not ... and environment is not None)
                 or any(not isinstance(tool, FunctionTool) for tool in self.tools)
-                or (self.tools and self.tool_mode != "direct")
             ):
                 raise ValueError(
-                    "OpenAI history requires direct function tools without an executor, "
+                    "OpenAI history requires function tools without an executor, "
                     "subagents, handoffs or Guardian"
                 )
+            model_input_filter = stored_input_filter
+        elif stored_input_filter is not None:
+            raise ValueError("stored_input_filter requires OpenAI history")
         result = None
         try:
             async with (

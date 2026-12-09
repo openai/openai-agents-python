@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from openai_agents.codex.errors import RunError
-
 _MAX_REQUEST_BYTES = 16 * 1024 * 1024
 
 
@@ -29,24 +27,34 @@ class RemoteHistory:
         self.conversation = server_conversation_id
         self._pending: str | None = None
         self._sent: list[str] = []
-        self._dispatched: set[str] = set()
 
-    def reserve_call(self, call_id: str) -> None:
-        # A tool may start before the provider finishes streaming the response.
-        if call_id in self._dispatched:
-            raise RunError(
-                "Duplicate OpenAI tool call ID. Check stored items before retrying.",
-                code="duplicate_tool_call",
-            )
-        self._dispatched.add(call_id)
+    @staticmethod
+    def validate_edits(original: list[dict[str, Any]], edited: list[dict[str, Any]]) -> None:
+        """Only trusted text messages can accompany the verified input, in its original order."""
+        position = 0
+        for item in edited:
+            if position < len(original) and item == original[position]:
+                position += 1
+            elif not (
+                isinstance(item, dict)
+                and item.keys() <= {"type", "role", "content"}
+                and item.get("type", "message") == "message"
+                and item.get("role") in ("system", "developer")
+                and isinstance(item.get("content"), str)
+            ):
+                raise ValueError(
+                    "stored_input_filter may only add system or developer text messages"
+                )
+        if position != len(original):
+            raise ValueError("stored_input_filter must preserve the original input")
 
     def prepare(self, body: dict[str, Any], generation: str | None) -> None:
         # A lost reply may already have appended to a conversation. Never replay it.
         receipt = body["client_metadata"].pop("agents_sdk_completion", None)
         if not generation or generation == self._pending or bool(receipt) != bool(self._pending):
             raise ValueError("Cannot confirm the previous OpenAI response")
-        if any(tool.get("type") != "function" or tool.get("namespace") for tool in body["tools"]):
-            raise ValueError("OpenAI history supports only direct function tools")
+        if not all(_supported_tool(tool) for tool in body["tools"]):
+            raise ValueError("OpenAI history supports only function tools and Code Mode")
         items = body["input"]
         ids = [item.get("id") for item in items]
         if not all(ids) or ids[: len(self._sent)] != self._sent:
@@ -55,31 +63,31 @@ class RemoteHistory:
             completed = json.loads(receipt)
             if completed["generation"] != self._pending or not completed["response_id"]:
                 raise ValueError("Unmatched OpenAI response")
-            expected = set(completed["calls"])
-            # Responses already stored the model output, including calls. Only their
-            # results are new. Never identify an item by matching user-visible text.
-            delta = items[len(self._sent) :]
-            outputs = [item for item in delta if item["type"] == "function_call_output"]
-            calls = [item for item in delta if item["type"] == "function_call"]
-            # Core can also produce results without invoking a Python callback,
-            # for example when it rejects a malformed call.
-            prior = {
-                item["call_id"]
-                for item in items[: len(self._sent)]
-                if item["type"] == "function_call_output"
-            }
+            expected = {(kind, call_id) for kind, call_id in completed["calls"]}
+            # Responses already stored the model output. Only send the matching
+            # results, even when Core itself rejected a call before dispatch.
+            calls, results = set(), set()
+            outputs = []
+            for item in items[len(self._sent) :]:
+                kind = item["type"]
+                if kind in ("function_call", "custom_tool_call"):
+                    key = (kind, item["call_id"])
+                    if key in calls:
+                        raise ValueError("Repeated stored tool call")
+                    calls.add(key)
+                elif kind in ("function_call_output", "custom_tool_call_output"):
+                    results.add((kind.removesuffix("_output"), item["call_id"]))
+                    outputs.append(item)
+                elif kind != "reasoning" and not (
+                    kind == "message" and item.get("role") == "assistant"
+                ):
+                    raise ValueError("Unexpected stored response item")
             if (
                 not expected
-                or not expected.isdisjoint(prior)
+                or len(expected) != len(completed["calls"])
                 or len(outputs) != len(expected)
-                or len(calls) != len(expected)
-                or {item["call_id"] for item in calls} != expected
-                or {item["call_id"] for item in outputs} != expected
-                or any(
-                    item["type"] not in ("function_call", "function_call_output", "reasoning")
-                    and not (item["type"] == "message" and item.get("role") == "assistant")
-                    for item in delta
-                )
+                or calls != expected
+                or results != expected
             ):
                 raise ValueError("Cannot match stored calls to local tool results")
             if self.conversation is None:
@@ -92,3 +100,15 @@ class RemoteHistory:
             body["conversation"] = self.conversation
         elif self.previous is not None:
             body["previous_response_id"] = self.previous
+
+
+def _supported_tool(tool: dict[str, Any]) -> bool:
+    if tool.get("namespace"):
+        return False
+    if tool.get("type") == "custom":
+        return tool.get("name") == "exec"
+    if tool.get("type") == "namespace":
+        return tool.get("name") == "direct_tools" and all(
+            entry.get("type") == "function" for entry in tool["tools"]
+        )
+    return tool.get("type") == "function"

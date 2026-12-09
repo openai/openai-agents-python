@@ -9,6 +9,7 @@ import os
 import secrets
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
+from copy import deepcopy
 from typing import Any
 from uuid import uuid4
 
@@ -56,6 +57,7 @@ async def _edit(body: dict[str, Any], callback: ModelInputFilter | None) -> Mode
         instructions=instructions,
         prompt_cache_options=body.get("prompt_cache_options"),
     )
+    original = deepcopy(items) if body.get("store") and callback is not None else None
     result = callback(data) if callback is not None else data
     if inspect.isawaitable(result):
         result = await result
@@ -64,6 +66,10 @@ async def _edit(body: dict[str, Any], callback: ModelInputFilter | None) -> Mode
     if result.instructions is not None and not isinstance(result.instructions, str):
         raise TypeError("Expected text or None for instructions")
 
+    if original is not None:
+        # Detach the request from references a filter may retain while hooks run.
+        result = deepcopy(result)
+        RemoteHistory.validate_edits(original, result.input)
     if result.prompt_cache_options is not None:
         body["prompt_cache_options"] = result.prompt_cache_options
     body["input"] = list(result.input)
