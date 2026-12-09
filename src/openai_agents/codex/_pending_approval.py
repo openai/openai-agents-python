@@ -51,6 +51,8 @@ def declaration(tool: FunctionTool, arguments: dict[str, Any] | None = None) -> 
         "policies": {field: getattr(tool, field) is not None for field in _POLICIES},
         "policy_timeout": tool.policy_timeout,
     }
+    if tool.direct_only:
+        result["direct_only"] = True
     if arguments is not None and not _plain_json(arguments):
         # A restarted worker cannot bind the original Python values. Keep this
         # requirement in the declaration so even older readers cannot approve.

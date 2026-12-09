@@ -120,7 +120,18 @@ class FunctionTool:
     worker can only deny the call with `storage.deny_approval()`.
     """
 
+    direct_only: bool = False
+    """Allow direct model calls while excluding this function from Code Mode.
+
+    Code Mode exposes this function in the ``direct_tools`` namespace. Its
+    public name, handler, approvals and guardrails stay the same. This option
+    cannot be combined with ``defer_loading=True``. In global direct mode,
+    the function retains the ordinary function namespace.
+    """
+
     def __post_init__(self) -> None:
+        if self.direct_only and self.defer_loading:
+            raise ValueError("direct_only cannot be combined with defer_loading")
         if self.approval_revision is not None and (
             not isinstance(self.approval_revision, str)
             or not self.approval_revision.strip()
@@ -289,6 +300,7 @@ def function_tool(
     policy_timeout: float | None = None,
     defer_loading: bool = False,
     approval_revision: str | None = None,
+    direct_only: bool = False,
 ) -> FunctionTool: ...
 
 
@@ -305,6 +317,7 @@ def function_tool(
     policy_timeout: float | None = None,
     defer_loading: bool = False,
     approval_revision: str | None = None,
+    direct_only: bool = False,
 ) -> Callable[[_Function], FunctionTool]: ...
 
 
@@ -321,6 +334,7 @@ def function_tool(
     policy_timeout: float | None = None,
     defer_loading: bool = False,
     approval_revision: str | None = None,
+    direct_only: bool = False,
 ) -> FunctionTool | Callable[[_Function], FunctionTool]:
     """Turn a sync or async function into a tool using its signature and docstring.
 
@@ -346,7 +360,10 @@ def function_tool(
             return f"Reserved {count} items."
 
     Set ``defer_loading=True`` to leave the definition out of the initial context.
-    With Code Mode, the model can look it up in ``ALL_TOOLS``.
+    With Code Mode, the model can look it up in ``ALL_TOOLS``. Set
+    ``direct_only=True`` to keep this function outside cells while other
+    functions continue using Code Mode. The model calls it directly in the
+    ``direct_tools`` namespace. It cannot also use ``defer_loading=True``.
     """
 
     def decorate(fn: _Function) -> FunctionTool:
@@ -414,6 +431,7 @@ def function_tool(
             policy_timeout=policy_timeout,
             defer_loading=defer_loading,
             approval_revision=approval_revision,
+            direct_only=direct_only,
         )
 
     return decorate if func is None else decorate(func)

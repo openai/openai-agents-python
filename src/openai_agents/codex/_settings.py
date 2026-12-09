@@ -210,6 +210,8 @@ def _reject_stored_provider(value: object) -> None:
 
 def _policy_fields(tool: FunctionTool, guardian: bool) -> list[str]:
     fields = []
+    if tool.direct_only:
+        fields.append("direct_only")
     if tool._mcp_review(guardian) is not None:
         fields.append("guardian")
     if tool.input_transform is not None:
