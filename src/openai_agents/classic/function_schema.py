@@ -4,6 +4,7 @@ import contextlib
 import inspect
 import logging
 import re
+from collections import OrderedDict as _OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, cast, get_args, get_origin, get_type_hints
@@ -53,40 +54,25 @@ class FuncSchema:
                 function's own keyword-bindable parameters. The schema allows it, but no Python
                 call expresses it.
         """
-        positional_args: list[Any] = []
-        keyword_args: dict[str, Any] = {}
-        seen_var_positional = False
         # Read instance storage first so Pydantic properties such as ``model_extra``
         # and ``model_fields_set`` do not shadow tool parameters of the same name.
         # ``model_dump()`` is unsuitable here because it converts nested models to dicts.
         instance_values = object.__getattribute__(data, "__dict__")
-
-        # Use enumerate() so we can skip the first parameter if it's context.
-        for idx, (name, param) in enumerate(self.signature.parameters.items()):
-            # If the function takes a RunContextWrapper and this is the first parameter, skip it.
-            if self.takes_context and idx == 0:
-                continue
-
+        parameters = list(self.signature.parameters.values())[1 if self.takes_context else 0 :]
+        arguments: _OrderedDict[str, Any] = _OrderedDict()
+        for parameter in parameters:
+            name = parameter.name
             value = instance_values[name] if name in instance_values else getattr(data, name, None)
-            if param.kind == param.VAR_POSITIONAL:
-                # e.g. *args: extend positional args and mark that *args is now seen
-                positional_args.extend(value or [])
-                seen_var_positional = True
-            elif param.kind == param.VAR_KEYWORD:
-                # e.g. **kwargs handling
-                var_keyword_values = value or {}
-                self._raise_on_var_keyword_collisions(name, var_keyword_values)
-                keyword_args.update(var_keyword_values)
-            elif param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD):
-                # Before *args, add to positional args. After *args, add to keyword args.
-                if not seen_var_positional:
-                    positional_args.append(value)
-                else:
-                    keyword_args[name] = value
-            else:
-                # For KEYWORD_ONLY parameters, always use keyword args.
-                keyword_args[name] = value
-        return positional_args, keyword_args
+            if parameter.kind == parameter.VAR_POSITIONAL:
+                value = value or []
+            elif parameter.kind == parameter.VAR_KEYWORD:
+                value = value or {}
+                self._raise_on_var_keyword_collisions(name, value)
+            arguments[name] = value
+        # Python's own binding representation handles positional-only, variadic,
+        # and keyword-only parameters without converting nested validated objects.
+        bound = inspect.BoundArguments(self.signature.replace(parameters=parameters), arguments)
+        return list(bound.args), bound.kwargs
 
     def _raise_on_var_keyword_collisions(
         self, var_keyword_name: str, var_keyword_values: dict[str, Any]
@@ -135,46 +121,28 @@ class FuncDocumentation:
 DocstringStyle = Literal["google", "numpy", "sphinx"]
 
 
-# As of Feb 2025, the automatic style detection in griffe is an Insiders feature. This
-# code approximates it.
+# Griffe chooses the first matching style. Preserve the SDK's scored detection
+# and its sphinx > numpy > google tie order.
 def _detect_docstring_style(doc: str) -> DocstringStyle:
-    scores: dict[DocstringStyle, int] = {"sphinx": 0, "numpy": 0, "google": 0}
-
-    # Sphinx style detection: look for :param, :type, :return:, and :rtype:
-    sphinx_patterns = [r"^:param\s", r"^:type\s", r"^:return:", r"^:rtype:"]
-    for pattern in sphinx_patterns:
-        if re.search(pattern, doc, re.MULTILINE):
-            scores["sphinx"] += 1
-
-    # Numpy style detection: look for headers like 'Parameters', 'Returns', or 'Yields' followed by
-    # a dashed underline
-    numpy_patterns = [
-        r"^Parameters\s*\n\s*-{3,}",
-        r"^Returns\s*\n\s*-{3,}",
-        r"^Yields\s*\n\s*-{3,}",
-    ]
-    for pattern in numpy_patterns:
-        if re.search(pattern, doc, re.MULTILINE):
-            scores["numpy"] += 1
-
-    # Google style detection: look for section headers with a trailing colon
-    google_patterns = [r"^(Args|Arguments):", r"^(Returns):", r"^(Raises):"]
-    for pattern in google_patterns:
-        if re.search(pattern, doc, re.MULTILINE):
-            scores["google"] += 1
-
-    max_score = max(scores.values())
-    if max_score == 0:
-        return "google"
-
-    # Priority order: sphinx > numpy > google in case of tie
-    styles: list[DocstringStyle] = ["sphinx", "numpy", "google"]
-
-    for style in styles:
-        if scores[style] == max_score:
-            return style
-
-    return "google"
+    patterns: dict[DocstringStyle, tuple[str, ...]] = {
+        # Sphinx parameter, type, and return directives.
+        "sphinx": (r"^:param\s", r"^:type\s", r"^:return:", r"^:rtype:"),
+        # NumPy section headers followed by a dashed underline.
+        "numpy": (
+            r"^Parameters\s*\n\s*-{3,}",
+            r"^Returns\s*\n\s*-{3,}",
+            r"^Yields\s*\n\s*-{3,}",
+        ),
+        # Google section headers with a trailing colon.
+        "google": (r"^(Args|Arguments):", r"^(Returns):", r"^(Raises):"),
+    }
+    scores: dict[DocstringStyle, int] = {
+        style: sum(bool(re.search(pattern, doc, re.MULTILINE)) for pattern in expressions)
+        for style, expressions in patterns.items()
+    }
+    # Insertion order preserves sphinx > numpy > google for tied scores.
+    style = max(scores, key=scores.__getitem__)
+    return style if scores[style] else "google"
 
 
 @contextlib.contextmanager
@@ -379,7 +347,6 @@ def _build_function_schema(
 
     type_hints_with_extras = get_type_hints(func, include_extras=True)
     type_hints: dict[str, Any] = {}
-    annotated_param_descs: dict[str, str] = {}
     param_metadata: dict[str, tuple[Any, ...]] = {}
 
     for name, annotation in type_hints_with_extras.items():
@@ -392,10 +359,7 @@ def _build_function_schema(
 
         description = _extract_description_from_metadata(metadata)
         if description is not None:
-            annotated_param_descs[name] = description
-
-    for name, description in annotated_param_descs.items():
-        param_descs.setdefault(name, description)
+            param_descs.setdefault(name, description)
 
     # Ensure name_override takes precedence even if docstring info is disabled.
     func_name = name_override or (doc_info.name if doc_info else func.__name__)
@@ -406,30 +370,20 @@ def _build_function_schema(
     takes_context = False
     filtered_params = []
 
-    if params:
-        first_name, first_param = params[0]
-        # Prefer the evaluated type hint if available
-        ann = type_hints.get(first_name, first_param.annotation)
-        if ann is not inspect._empty:
-            origin = get_origin(ann) or ann
-            if origin is RunContextWrapper or origin is ToolContext:
-                takes_context = True  # Mark that the function takes context
-            else:
-                filtered_params.append((first_name, first_param))
-        else:
-            filtered_params.append((first_name, first_param))
-
-    # For parameters other than the first, raise error if any use RunContextWrapper or ToolContext.
-    for name, param in params[1:]:
+    for index, (name, param) in enumerate(params):
+        # Resolve context annotations before building fields, retaining the
+        # non-first-context error before any Pydantic field processing.
         ann = type_hints.get(name, param.annotation)
-        if ann is not inspect._empty:
-            origin = get_origin(ann) or ann
-            if origin is RunContextWrapper or origin is ToolContext:
+        origin = get_origin(ann) or ann
+        if origin is RunContextWrapper or origin is ToolContext:
+            if index:
                 raise UserError(
                     f"RunContextWrapper/ToolContext param found at non-first position in function"
                     f" {func.__name__}"
                 )
-        filtered_params.append((name, param))
+            takes_context = True
+        else:
+            filtered_params.append((name, param))
 
     # We will collect field definitions for create_model as a dict:
     #   field_name -> (type_annotation, default_value_or_Field(...))
@@ -511,47 +465,28 @@ def _build_function_schema(
             )
 
         else:
-            # Normal parameter
-            if field_info_from_annotated is not None:
-                merged = FieldInfo.merge_field_infos(
-                    field_info_from_annotated,
-                    description=field_description or field_info_from_annotated.description,
+            # Merge descriptions before the assigned default so Pydantic retains
+            # its precedence for Annotated Fields and assignment Fields.
+            merged = field_info_from_annotated or (
+                default
+                if isinstance(default, FieldInfo)
+                else FieldInfo.from_annotation(cast(Any, ann))
+            )
+            merged = FieldInfo.merge_field_infos(
+                merged, description=field_description or merged.description
+            )
+            if default is not inspect._empty and not isinstance(default, FieldInfo):
+                merged = FieldInfo.merge_field_infos(merged, default=default)
+            elif isinstance(default, FieldInfo) and field_info_from_annotated is not None:
+                merged = FieldInfo.from_annotated_attribute(
+                    cast(Any, Annotated[ann, merged]), default
                 )
-                if default is not inspect._empty and not isinstance(default, FieldInfo):
-                    merged = FieldInfo.merge_field_infos(merged, default=default)
-                elif isinstance(default, FieldInfo):
-                    merged = FieldInfo.from_annotated_attribute(
-                        cast(Any, Annotated[ann, merged]), default
+                if not any(isinstance(item, FieldInfo) for item in param_metadata.get(name, ())):
+                    # Without an Annotated Field, the tool description wins.
+                    merged = FieldInfo.merge_field_infos(
+                        merged, description=field_description or default.description
                     )
-                    if not any(
-                        isinstance(item, FieldInfo) for item in param_metadata.get(name, ())
-                    ):
-                        # Without an Annotated Field, descriptions retain the same precedence
-                        # as a plain annotation with a Field default below.
-                        merged = FieldInfo.merge_field_infos(
-                            merged, description=field_description or default.description
-                        )
-                fields[name] = (ann, merged)
-            elif default is inspect._empty:
-                # Required field
-                fields[name] = (
-                    ann,
-                    Field(..., description=field_description),
-                )
-            elif isinstance(default, FieldInfo):
-                # Parameter with a default value that is a Field(...)
-                fields[name] = (
-                    ann,
-                    FieldInfo.merge_field_infos(
-                        default, description=field_description or default.description
-                    ),
-                )
-            else:
-                # Parameter with a default value
-                fields[name] = (
-                    ann,
-                    Field(default=default, description=field_description),
-                )
+            fields[name] = (ann, merged)
 
     # 3. Dynamically build a Pydantic model
     dynamic_model = create_model(

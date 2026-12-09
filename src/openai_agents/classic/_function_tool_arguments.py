@@ -196,7 +196,7 @@ def _is_data_only_schema(schema: Any) -> bool:
         if factory is not None and factory is not list and factory is not dict:
             return False
         try:
-            _project_json(schema.get("default"), set())
+            _json_signature(schema.get("default"), set())
         except (_UninspectableArguments, RecursionError):
             return False
         return _is_data_only_schema(schema["schema"])
@@ -222,45 +222,34 @@ def arguments_unchanged(parsed: BaseModel, raw: dict[str, Any]) -> bool:
             key = alias or name
             if key in projected:
                 return False
-            projected[key] = _project_json(value, set())
-        return _same_json(projected, raw, root=True)
+            projected[key] = _json_signature(value, set())
+        # Only the root parameter bindings ignore key order. Nested signatures
+        # keep insertion order and exact scalar types, including signed zero.
+        return sorted(projected.items()) == sorted(
+            (key, _json_signature(value, set())) for key, value in raw.items()
+        )
     except (_UninspectableArguments, RecursionError):
         return False
 
 
-def _project_json(value: Any, active: set[int]) -> Any:
+def _json_signature(value: Any, active: set[int]) -> Any:
+    """Describe JSON values without serializers or application equality callbacks."""
     if value is None or type(value) in (bool, int, str):
-        return value
+        return type(value), value
     if type(value) is float:
         if not math.isfinite(value):
             raise _UninspectableArguments
-        return value
+        return float, value.hex()
     if id(value) in active:
         raise _UninspectableArguments
     active.add(id(value))
     try:
         if type(value) is list:
-            return [_project_json(item, active) for item in value]
+            return list, tuple(_json_signature(item, active) for item in value)
         if type(value) is dict:
             if any(type(key) is not str for key in value):
                 raise _UninspectableArguments
-            return {key: _project_json(item, active) for key, item in value.items()}
+            return dict, tuple((key, _json_signature(item, active)) for key, item in value.items())
         raise _UninspectableArguments
     finally:
         active.remove(id(value))
-
-
-def _same_json(left: Any, right: Any, *, root: bool = False) -> bool:
-    if type(left) is not type(right):
-        return False
-    if type(left) is dict:
-        if (left.keys() != right.keys()) if root else (list(left) != list(right)):
-            return False
-        return all(_same_json(value, right[key]) for key, value in left.items())
-    if type(left) is list:
-        return len(left) == len(right) and all(
-            _same_json(a, b) for a, b in zip(left, right, strict=False)
-        )
-    if type(left) is float:
-        return bool(left.hex() == right.hex())
-    return bool(left == right)

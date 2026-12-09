@@ -127,30 +127,23 @@ def coerce_thread_event(raw: ThreadEvent | Mapping[str, Any]) -> ThreadEvent:
         error_raw = raw.get("error", {})
         error = _coerce_thread_error(cast(Mapping[str, Any], error_raw))
         return TurnFailedEvent(error=error)
+    item_event_class: type[ItemStartedEvent | ItemUpdatedEvent | ItemCompletedEvent] | None
     if event_type == "item.started":
+        item_event_class = ItemStartedEvent
+    elif event_type == "item.updated":
+        item_event_class = ItemUpdatedEvent
+    elif event_type == "item.completed":
+        item_event_class = ItemCompletedEvent
+    else:
+        item_event_class = None
+    if item_event_class is not None:
         item_raw = raw.get("item")
-        item = (
-            coerce_thread_item(cast(ThreadItem | Mapping[str, Any], item_raw))
+        item = coerce_thread_item(
+            cast(ThreadItem | Mapping[str, Any], item_raw)
             if item_raw is not None
-            else coerce_thread_item({"type": "unknown"})
+            else {"type": "unknown"}
         )
-        return ItemStartedEvent(item=item)
-    if event_type == "item.updated":
-        item_raw = raw.get("item")
-        item = (
-            coerce_thread_item(cast(ThreadItem | Mapping[str, Any], item_raw))
-            if item_raw is not None
-            else coerce_thread_item({"type": "unknown"})
-        )
-        return ItemUpdatedEvent(item=item)
-    if event_type == "item.completed":
-        item_raw = raw.get("item")
-        item = (
-            coerce_thread_item(cast(ThreadItem | Mapping[str, Any], item_raw))
-            if item_raw is not None
-            else coerce_thread_item({"type": "unknown"})
-        )
-        return ItemCompletedEvent(item=item)
+        return item_event_class(item=item)
     if event_type == "error":
         return ThreadErrorEvent(message=cast(str, raw.get("message", "")))
 

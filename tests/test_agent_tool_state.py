@@ -17,19 +17,16 @@ from .test_responses import get_function_tool_call
 def reset_tool_state_globals(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tool_state, "_agent_tool_run_results_by_obj", {})
     monkeypatch.setattr(tool_state, "_agent_tool_run_results_by_signature", {})
-    monkeypatch.setattr(tool_state, "_agent_tool_run_result_signature_by_obj", {})
-    monkeypatch.setattr(tool_state, "_agent_tool_call_refs_by_obj", {})
 
 
 def test_drop_agent_tool_run_result_handles_cleared_globals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tool_state, "_agent_tool_call_refs_by_obj", None)
-    monkeypatch.setattr(tool_state, "_agent_tool_run_result_signature_by_obj", None)
+    monkeypatch.setattr(tool_state, "_agent_tool_run_results_by_obj", None)
     monkeypatch.setattr(tool_state, "_agent_tool_run_results_by_signature", None)
 
     # Should not raise even if globals are cleared during interpreter shutdown.
-    tool_state._drop_agent_tool_run_result(123)
+    tool_state._drop_agent_tool_run_result(("scope", 123))
 
 
 def test_agent_tool_state_scope_helpers_tolerate_missing_or_readonly_contexts() -> None:
@@ -109,13 +106,32 @@ def test_agent_tool_run_result_is_dropped_when_tool_call_is_collected() -> None:
     tool_state.record_agent_tool_run_result(tool_call, cast(Any, object()), scope_id="scope-1")
 
     assert scoped_object in tool_state._agent_tool_run_results_by_obj
-    assert scoped_object in tool_state._agent_tool_run_result_signature_by_obj
-    assert tool_call_obj_id in tool_state._agent_tool_call_refs_by_obj
+    entry = tool_state._agent_tool_run_results_by_obj[scoped_object]
+    assert entry.call() is tool_call
+    assert scoped_object in tool_state._agent_tool_run_results_by_signature[entry.signature]
 
     del tool_call
     gc.collect()
 
     assert tool_call_ref() is None
     assert scoped_object not in tool_state._agent_tool_run_results_by_obj
-    assert scoped_object not in tool_state._agent_tool_run_result_signature_by_obj
-    assert tool_call_obj_id not in tool_state._agent_tool_call_refs_by_obj
+    assert entry.call() is None
+    assert not tool_state._agent_tool_run_results_by_signature
+
+
+def test_collect_nested_call_with_one_consumed_and_two_live_scopes() -> None:
+    call = _function_tool_call("lookup", "{}", call_id="shared")
+    restored = _function_tool_call("lookup", "{}", call_id="shared")
+    results = {scope: cast(Any, object()) for scope in ("one", "two", "three")}
+    for scope, result in results.items():
+        tool_state.record_agent_tool_run_result(call, result, scope_id=scope)
+    assert tool_state.consume_agent_tool_run_result(restored, scope_id="one") is results["one"]
+    for scope in ("two", "three"):
+        assert tool_state.peek_agent_tool_run_result(restored, scope_id=scope) is results[scope]
+
+    del call
+    gc.collect()
+    for scope in ("one", "two", "three"):
+        assert tool_state.peek_agent_tool_run_result(restored, scope_id=scope) is None
+    assert not tool_state._agent_tool_run_results_by_obj
+    assert not tool_state._agent_tool_run_results_by_signature

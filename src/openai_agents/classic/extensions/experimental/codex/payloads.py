@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterable
-from typing import Any, cast
+from collections.abc import Iterable, Mapping as _Mapping
+from typing import Any, TypeVar as _TypeVar, cast
 
 
 class _DictLike:
@@ -29,3 +29,24 @@ class _DictLike:
 
     def _field_names(self) -> list[str]:
         return [field.name for field in dataclasses.fields(cast(Any, self))]
+
+
+_OptionsT = _TypeVar("_OptionsT")
+
+
+def _coerce_options(
+    options: _OptionsT | _Mapping[str, Any] | None,
+    options_type: type[_OptionsT],
+) -> _OptionsT | None:
+    if options is None or isinstance(options, options_type):
+        return options
+    from openai_agents.classic.exceptions import UserError
+
+    name = options_type.__name__
+    if not isinstance(options, _Mapping):
+        raise UserError(f"{name} must be a {name} or a mapping.")
+    allowed = {field.name for field in dataclasses.fields(cast(Any, options_type))}
+    unknown = set(options.keys()) - allowed
+    if unknown:
+        raise UserError(f"Unknown {name} field(s): {sorted(unknown)}")
+    return options_type(**dict(options))

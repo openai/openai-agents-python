@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields as fields
 from typing import Any
 
-from openai_agents.classic.exceptions import UserError
+from openai_agents.classic.exceptions import UserError as UserError
+
+from .payloads import _coerce_options
 
 
 @dataclass(frozen=True)
@@ -24,14 +26,4 @@ class CodexOptions:
 def coerce_codex_options(
     options: CodexOptions | Mapping[str, Any] | None,
 ) -> CodexOptions | None:
-    if options is None or isinstance(options, CodexOptions):
-        return options
-    if not isinstance(options, Mapping):
-        raise UserError("CodexOptions must be a CodexOptions or a mapping.")
-
-    allowed = {field.name for field in fields(CodexOptions)}
-    unknown = set(options.keys()) - allowed
-    if unknown:
-        raise UserError(f"Unknown CodexOptions field(s): {sorted(unknown)}")
-
-    return CodexOptions(**dict(options))
+    return _coerce_options(options, CodexOptions)

@@ -30,8 +30,9 @@ from openai_agents.classic.tool import (
     FunctionTool,
     ToolErrorFunction,
     _build_handled_function_tool_error_handler,
-    _build_wrapped_function_tool,
+    _FailureHandlingFunctionToolInvoker,
     default_tool_error_function,
+    set_function_tool_failure_error_function as _set_function_tool_failure_error_function,
 )
 from openai_agents.classic.tool_context import ToolContext
 from openai_agents.classic.tracing import SpanError, custom_span
@@ -442,20 +443,24 @@ def codex_tool(
             )
             raise
 
-    function_tool = _build_wrapped_function_tool(
-        name=name,
-        description=description,
-        params_json_schema=params_schema,
-        invoke_tool_impl=_on_invoke_tool,
-        on_handled_error=_build_handled_function_tool_error_handler(
-            span_message="Error running Codex tool (non-fatal)",
-            log_label="Codex tool",
-            include_input_json_in_logs=False,
-            include_tool_name_in_log_messages=False,
+    function_tool = _set_function_tool_failure_error_function(
+        FunctionTool(
+            name=name,
+            description=description,
+            params_json_schema=params_schema,
+            on_invoke_tool=_FailureHandlingFunctionToolInvoker(
+                _on_invoke_tool,
+                _build_handled_function_tool_error_handler(
+                    span_message="Error running Codex tool (non-fatal)",
+                    log_label="Codex tool",
+                    include_input_json_in_logs=False,
+                    include_tool_name_in_log_messages=False,
+                ),
+            ),
+            strict_json_schema=True,
+            is_enabled=resolved_options.is_enabled,
         ),
-        failure_error_function=resolved_options.failure_error_function,
-        strict_json_schema=True,
-        is_enabled=resolved_options.is_enabled,
+        resolved_options.failure_error_function,
     )
     # Internal marker used for codex-tool specific runtime validation.
     function_tool._is_codex_tool = True

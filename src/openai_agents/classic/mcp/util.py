@@ -28,8 +28,9 @@ from ..tool import (
     ToolOutputImageDict,
     ToolOutputTextDict,
     _build_handled_function_tool_error_handler,
-    _build_wrapped_function_tool,
+    _FailureHandlingFunctionToolInvoker,
     default_tool_error_function,
+    set_function_tool_failure_error_function as _set_function_tool_failure_error_function,
 )
 from ..tool_context import ToolContext
 from ..tracing import FunctionSpanData, get_current_span, mcp_tools_span
@@ -575,33 +576,33 @@ class MCPUtil:
             bool | Callable[[RunContextWrapper[Any], dict[str, Any], str], Awaitable[bool]]
         ) = server._get_needs_approval_for_tool(tool, agent)
 
-        function_tool = _build_wrapped_function_tool(
-            name=tool_public_name,
-            description=resolve_mcp_tool_description_for_model(tool),
-            params_json_schema=schema,
-            invoke_tool_impl=invoke_func_impl,
-            on_handled_error=_build_handled_function_tool_error_handler(
-                span_message="Error running tool (non-fatal)",
-                log_label="MCP tool",
-            ),
-            failure_error_function=effective_failure_error_function,
-            strict_json_schema=is_strict,
-            tool_input_guardrails=(
-                list(server.tool_input_guardrails)
+        function_tool = _set_function_tool_failure_error_function(
+            FunctionTool(
+                name=tool_public_name,
+                description=resolve_mcp_tool_description_for_model(tool),
+                params_json_schema=schema,
+                on_invoke_tool=_FailureHandlingFunctionToolInvoker(
+                    invoke_func_impl,
+                    _build_handled_function_tool_error_handler(
+                        span_message="Error running tool (non-fatal)",
+                        log_label="MCP tool",
+                    ),
+                ),
+                strict_json_schema=is_strict,
+                tool_input_guardrails=list(server.tool_input_guardrails)
                 if server.tool_input_guardrails is not None
-                else None
-            ),
-            tool_output_guardrails=(
-                list(server.tool_output_guardrails)
+                else None,
+                tool_output_guardrails=list(server.tool_output_guardrails)
                 if server.tool_output_guardrails is not None
-                else None
+                else None,
+                needs_approval=needs_approval,
+                _mcp_title=resolve_mcp_tool_title(tool),
+                _tool_origin=ToolOrigin(
+                    type=ToolOriginType.MCP,
+                    mcp_server_name=get_mcp_server_log_name(server.name),
+                ),
             ),
-            needs_approval=needs_approval,
-            mcp_title=resolve_mcp_tool_title(tool),
-            tool_origin=ToolOrigin(
-                type=ToolOriginType.MCP,
-                mcp_server_name=get_mcp_server_log_name(server.name),
-            ),
+            effective_failure_error_function,
         )
         function_tool._mcp_annotations = copy.deepcopy(tool.annotations)
         function_tool._mcp_tool_binding = (get_mcp_server_log_name(server.name), tool.name, None)

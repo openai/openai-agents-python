@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from functools import partial as _partial
 from typing import Any, TypeGuard, cast
 from urllib.parse import unquote
 
@@ -248,33 +249,20 @@ def _normalize_schema(
     # A reference is productive only after descending into a child value. Aliases and union
     # branches still describe the same value, so keep their paths pending until that descent.
     pending = pending | {path}
-    defs = json_schema.get("$defs")
-    if is_dict(defs):
-        for def_name, def_schema in defs.items():
-            _normalize_schema(
-                def_schema,
-                path=(*path, "$defs", def_name),
-                root=root,
-                budget=budget,
-                depth=next_depth,
-                inside_nested_resource=inside_nested_resource,
-                ancestors=ancestors,
-                pending=pending,
-            )
-
-    definitions = json_schema.get("definitions")
-    if is_dict(definitions):
-        for definition_name, definition_schema in definitions.items():
-            _normalize_schema(
-                definition_schema,
-                path=(*path, "definitions", definition_name),
-                root=root,
-                budget=budget,
-                depth=next_depth,
-                inside_nested_resource=inside_nested_resource,
-                ancestors=ancestors,
-                pending=pending,
-            )
+    normalize = _partial(
+        _normalize_schema,
+        root=root,
+        budget=budget,
+        depth=next_depth,
+        inside_nested_resource=inside_nested_resource,
+        ancestors=ancestors,
+        pending=pending,
+    )
+    for keyword in ("$defs", "definitions"):
+        definitions = json_schema.get(keyword)
+        if is_dict(definitions):
+            for name, definition in definitions.items():
+                normalize(definition, path=(*path, keyword, name))
 
     typ = json_schema.get("type")
     properties = json_schema.get("properties")
@@ -308,14 +296,11 @@ def _normalize_schema(
     if is_dict(properties):
         json_schema["required"] = list(properties.keys())
         json_schema["properties"] = {
-            key: _normalize_schema(
+            key: normalize(
                 prop_schema,
                 path=(*path, "properties", key),
-                root=root,
-                budget=budget,
-                depth=next_depth,
-                inside_nested_resource=inside_nested_resource,
                 ancestors=ancestors | pending,
+                pending=frozenset(),
             )
             for key, prop_schema in properties.items()
         }
@@ -324,29 +309,20 @@ def _normalize_schema(
     # { 'type': 'array', 'items': {...} }
     items = json_schema.get("items")
     if is_dict(items):
-        json_schema["items"] = _normalize_schema(
+        json_schema["items"] = normalize(
             items,
             path=(*path, "items"),
-            root=root,
-            budget=budget,
-            depth=next_depth,
-            inside_nested_resource=inside_nested_resource,
             ancestors=ancestors | pending,
+            pending=frozenset(),
         )
 
     # unions
     any_of = json_schema.get("anyOf")
     if is_list(any_of):
         json_schema["anyOf"] = [
-            _normalize_schema(
+            normalize(
                 variant,
                 path=(*path, "anyOf", str(i)),
-                root=root,
-                budget=budget,
-                depth=next_depth,
-                inside_nested_resource=inside_nested_resource,
-                ancestors=ancestors,
-                pending=pending,
             )
             for i, variant in enumerate(any_of)
         ]
@@ -360,15 +336,9 @@ def _normalize_schema(
         if not is_list(existing_any_of):
             existing_any_of = []
         json_schema["anyOf"] = existing_any_of + [
-            _normalize_schema(
+            normalize(
                 variant,
                 path=(*path, "oneOf", str(i)),
-                root=root,
-                budget=budget,
-                depth=next_depth,
-                inside_nested_resource=inside_nested_resource,
-                ancestors=ancestors,
-                pending=pending,
             )
             for i, variant in enumerate(one_of)
         ]
@@ -388,20 +358,12 @@ def _normalize_schema(
                     raise UserError(_NESTED_RESOURCE_REF_ERROR)
                 budget.spend()
                 strict_entry = _resolve_non_constraining_ref_chain(
-                    root=root,
-                    schema=entry,
-                    budget=budget,
+                    root=root, schema=entry, budget=budget
                 )
             else:
-                strict_entry = _normalize_schema(
+                strict_entry = normalize(
                     entry,
                     path=(*path, "allOf", "0"),
-                    root=root,
-                    budget=budget,
-                    depth=next_depth,
-                    inside_nested_resource=inside_nested_resource,
-                    ancestors=ancestors,
-                    pending=pending,
                 )
             json_schema.pop("allOf")
             if not explicitly_closed:
@@ -410,27 +372,15 @@ def _normalize_schema(
             merged = _merge_single_all_of(entry=strict_entry, parent=json_schema)
             json_schema.clear()
             json_schema.update(merged)
-            return _normalize_schema(
+            return normalize(
                 json_schema,
                 path=path,
-                root=root,
-                budget=budget,
-                depth=next_depth,
-                inside_nested_resource=inside_nested_resource,
-                ancestors=ancestors,
-                pending=pending,
             )
         else:
             json_schema["allOf"] = [
-                _normalize_schema(
+                normalize(
                     entry,
                     path=(*path, "allOf", str(i)),
-                    root=root,
-                    budget=budget,
-                    depth=next_depth,
-                    inside_nested_resource=inside_nested_resource,
-                    ancestors=ancestors,
-                    pending=pending,
                 )
                 for i, entry in enumerate(all_of)
             ]
@@ -468,15 +418,9 @@ def _normalize_schema(
             json_schema.pop("$ref")
             json_schema.update({**resolved, **json_schema})
 
-        return _normalize_schema(
+        return normalize(
             json_schema,
             path=path if recursive else ref_path,
-            root=root,
-            budget=budget,
-            depth=next_depth,
-            inside_nested_resource=inside_nested_resource,
-            ancestors=ancestors,
-            pending=pending,
         )
 
     if budget.reject_open_objects and "$ref" in json_schema:

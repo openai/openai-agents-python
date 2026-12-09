@@ -53,11 +53,12 @@ from .tool import (
     ToolOrigin,
     ToolOriginType,
     _build_handled_function_tool_error_handler,
-    _build_wrapped_function_tool,
+    _FailureHandlingFunctionToolInvoker,
     _log_function_tool_invocation,
     _parse_function_tool_json_input,
     default_tool_error_function,
     prune_orphaned_tool_search_tools,
+    set_function_tool_failure_error_function as _set_function_tool_failure_error_function,
 )
 from .tool_context import ToolContext
 from .util import _transforms
@@ -1145,25 +1146,29 @@ class Agent(AgentBase, Generic[TContext]):
 
             return run_result.final_output
 
-        run_agent_tool = _build_wrapped_function_tool(
-            name=tool_name_resolved,
-            description=tool_description_resolved,
-            params_json_schema=params_schema,
-            invoke_tool_impl=_run_agent_impl,
-            on_handled_error=_build_handled_function_tool_error_handler(
-                span_message="Error running tool (non-fatal)",
-                span_message_for_json_decode_error="Error running tool",
-                log_label="Tool",
+        run_agent_tool = _set_function_tool_failure_error_function(
+            FunctionTool(
+                name=tool_name_resolved,
+                description=tool_description_resolved,
+                params_json_schema=params_schema,
+                on_invoke_tool=_FailureHandlingFunctionToolInvoker(
+                    _run_agent_impl,
+                    _build_handled_function_tool_error_handler(
+                        span_message="Error running tool (non-fatal)",
+                        span_message_for_json_decode_error="Error running tool",
+                        log_label="Tool",
+                    ),
+                ),
+                strict_json_schema=True,
+                is_enabled=is_enabled,
+                needs_approval=needs_approval,
+                _tool_origin=ToolOrigin(
+                    type=ToolOriginType.AGENT_AS_TOOL,
+                    agent_name=self.name,
+                    agent_tool_name=tool_name_resolved,
+                ),
             ),
-            failure_error_function=failure_error_function,
-            strict_json_schema=True,
-            is_enabled=is_enabled,
-            needs_approval=needs_approval,
-            tool_origin=ToolOrigin(
-                type=ToolOriginType.AGENT_AS_TOOL,
-                agent_name=self.name,
-                agent_tool_name=tool_name_resolved,
-            ),
+            failure_error_function,
         )
         run_agent_tool._is_agent_tool = True
         if not tool_name:

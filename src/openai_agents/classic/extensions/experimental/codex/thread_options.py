@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields as fields
 from typing import Any, Literal
 
-from openai_agents.classic.exceptions import UserError
+from openai_agents.classic.exceptions import UserError as UserError
+
+from .payloads import _coerce_options
 
 ApprovalMode = Literal["never", "on-request", "on-failure", "untrusted"]
 SandboxMode = Literal["read-only", "workspace-write", "danger-full-access"]
@@ -39,14 +41,4 @@ class ThreadOptions:
 def coerce_thread_options(
     options: ThreadOptions | Mapping[str, Any] | None,
 ) -> ThreadOptions | None:
-    if options is None or isinstance(options, ThreadOptions):
-        return options
-    if not isinstance(options, Mapping):
-        raise UserError("ThreadOptions must be a ThreadOptions or a mapping.")
-
-    allowed = {field.name for field in fields(ThreadOptions)}
-    unknown = set(options.keys()) - allowed
-    if unknown:
-        raise UserError(f"Unknown ThreadOptions field(s): {sorted(unknown)}")
-
-    return ThreadOptions(**dict(options))
+    return _coerce_options(options, ThreadOptions)

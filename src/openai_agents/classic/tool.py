@@ -678,11 +678,13 @@ class _FailureHandlingFunctionToolInvoker:
         invoke_tool_impl: Callable[[ToolContext[Any], str], Awaitable[Any]],
         on_handled_error: Callable[[FunctionTool, Exception, str, ToolContext[Any]], None],
         *,
-        function_tool: FunctionTool | None = None,
+        sync: bool = False,
     ) -> None:
         self._invoke_tool_impl = invoke_tool_impl
         self._on_handled_error = on_handled_error
-        self._function_tool = function_tool
+        self._function_tool: FunctionTool | None = None
+        if sync:
+            setattr(self, _SYNC_FUNCTION_TOOL_MARKER, True)
 
     def _get_wrapped_callable(self) -> object:
         """Return wrapped-callable metadata from the invocation implementation, if present."""
@@ -697,14 +699,10 @@ class _FailureHandlingFunctionToolInvoker:
     ) -> _FailureHandlingFunctionToolInvoker:
         if self._function_tool is function_tool:
             return self
-        bound_invoker = _FailureHandlingFunctionToolInvoker(
-            self._invoke_tool_impl,
-            self._on_handled_error,
-            function_tool=function_tool,
-        )
-        if getattr(self, _SYNC_FUNCTION_TOOL_MARKER, False):
-            setattr(bound_invoker, _SYNC_FUNCTION_TOOL_MARKER, True)
-        return bound_invoker
+        # Keep the decorator metadata and callbacks, rebinding only the policy owner.
+        bound = copy.copy(self)
+        bound._function_tool = function_tool
+        return bound
 
     def prepare_arguments(self, input: str, tool_name: str) -> PreparedFunctionArguments | None:
         prepare = getattr(self._invoke_tool_impl, "__agents_prepare_arguments__", None)
@@ -744,78 +742,9 @@ def with_function_tool_failure_error_handler(
     ) -> None:
         on_handled_error(function_tool, error, input_json)
 
-    return _with_context_function_tool_failure_error_handler(
+    return _FailureHandlingFunctionToolInvoker(
         invoke_tool_impl,
         _on_handled_error_with_context,
-    )
-
-
-def _with_context_function_tool_failure_error_handler(
-    invoke_tool_impl: Callable[[ToolContext[Any], str], Awaitable[Any]],
-    on_handled_error: Callable[[FunctionTool, Exception, str, ToolContext[Any]], None],
-) -> Callable[[ToolContext[Any], str], Awaitable[Any]]:
-    """Wrap a tool invoker with context-aware handled-error reporting."""
-    return _FailureHandlingFunctionToolInvoker(invoke_tool_impl, on_handled_error)
-
-
-def _build_wrapped_function_tool(
-    *,
-    name: str,
-    description: str,
-    params_json_schema: dict[str, Any],
-    invoke_tool_impl: Callable[[ToolContext[Any], str], Awaitable[Any]],
-    on_handled_error: Callable[[FunctionTool, Exception, str, ToolContext[Any]], None],
-    failure_error_function: ToolErrorFunction | None | object = _UNSET_FAILURE_ERROR_FUNCTION,
-    strict_json_schema: bool = True,
-    is_enabled: bool | Callable[[RunContextWrapper[Any], AgentBase], MaybeAwaitable[bool]] = True,
-    tool_input_guardrails: list[ToolInputGuardrail[Any]] | None = None,
-    tool_output_guardrails: list[ToolOutputGuardrail[Any]] | None = None,
-    needs_approval: (
-        bool | Callable[[RunContextWrapper[Any], dict[str, Any], str], Awaitable[bool]]
-    ) = False,
-    timeout_seconds: float | None = None,
-    timeout_behavior: ToolTimeoutBehavior = "error_as_result",
-    timeout_error_function: ToolErrorFunction | None = None,
-    defer_loading: bool = False,
-    custom_data_extractor: FunctionToolCustomDataExtractor | None = None,
-    allowed_callers: list[ToolCaller] | None = None,
-    output_json_schema: dict[str, Any] | None = None,
-    output_type_adapter: TypeAdapter[Any] | None = None,
-    sync_invoker: bool = False,
-    mcp_title: str | None = None,
-    tool_origin: ToolOrigin | None = None,
-) -> FunctionTool:
-    """Create a FunctionTool with copied-tool-aware failure handling bound in one place."""
-    on_invoke_tool = _with_context_function_tool_failure_error_handler(
-        invoke_tool_impl,
-        on_handled_error,
-    )
-    if sync_invoker:
-        setattr(on_invoke_tool, _SYNC_FUNCTION_TOOL_MARKER, True)
-
-    return set_function_tool_failure_error_function(
-        FunctionTool(
-            name=name,
-            description=description,
-            params_json_schema=params_json_schema,
-            on_invoke_tool=on_invoke_tool,
-            strict_json_schema=strict_json_schema,
-            is_enabled=is_enabled,
-            tool_input_guardrails=tool_input_guardrails,
-            tool_output_guardrails=tool_output_guardrails,
-            needs_approval=needs_approval,
-            timeout_seconds=timeout_seconds,
-            timeout_behavior=timeout_behavior,
-            timeout_error_function=timeout_error_function,
-            defer_loading=defer_loading,
-            custom_data_extractor=custom_data_extractor,
-            allowed_callers=allowed_callers,
-            output_json_schema=output_json_schema,
-            _output_type_adapter=output_type_adapter,
-            _mcp_title=mcp_title,
-            _tool_origin=tool_origin,
-        ),
-        failure_error_function,
     )
 
 
@@ -2888,39 +2817,44 @@ def function_tool(
                     owner=_prepare_arguments, arguments=input, args=[], kwargs={}
                 )
 
+        # Store decorator metadata on the closure. A deep copy of the tool must still
+        # expose the *same* bound method or callable instance that invocation uses.
         cast(Any, _on_invoke_tool_impl).__agents_prepare_arguments__ = _prepare_for_approval
         setattr(
             _on_invoke_tool_impl,
             _FUNCTION_TOOL_WRAPPED_CALLABLE_MARKER,
             original_callable,
         )
-        function_tool = _build_wrapped_function_tool(
-            name=schema.name,
-            description=schema.description or "",
-            params_json_schema=schema.params_json_schema,
-            invoke_tool_impl=_on_invoke_tool_impl,
-            on_handled_error=_build_handled_function_tool_error_handler(
-                span_message="Error running tool (non-fatal)",
-                span_message_for_json_decode_error="Error running tool",
-                log_label="Tool",
+        return set_function_tool_failure_error_function(
+            FunctionTool(
+                name=schema.name,
+                description=schema.description or "",
+                params_json_schema=schema.params_json_schema,
+                on_invoke_tool=_FailureHandlingFunctionToolInvoker(
+                    _on_invoke_tool_impl,
+                    _build_handled_function_tool_error_handler(
+                        span_message="Error running tool (non-fatal)",
+                        span_message_for_json_decode_error="Error running tool",
+                        log_label="Tool",
+                    ),
+                    sync=is_sync_function_tool,
+                ),
+                strict_json_schema=strict_mode,
+                is_enabled=is_enabled,
+                needs_approval=needs_approval,
+                tool_input_guardrails=tool_input_guardrails,
+                tool_output_guardrails=tool_output_guardrails,
+                timeout_seconds=timeout,
+                timeout_behavior=timeout_behavior,
+                timeout_error_function=timeout_error_function,
+                defer_loading=defer_loading,
+                custom_data_extractor=custom_data_extractor,
+                allowed_callers=allowed_callers,
+                output_json_schema=resolved_output_json_schema,
+                _output_type_adapter=output_type_adapter,
             ),
-            failure_error_function=failure_error_function,
-            strict_json_schema=strict_mode,
-            is_enabled=is_enabled,
-            needs_approval=needs_approval,
-            tool_input_guardrails=tool_input_guardrails,
-            tool_output_guardrails=tool_output_guardrails,
-            timeout_seconds=timeout,
-            timeout_behavior=timeout_behavior,
-            timeout_error_function=timeout_error_function,
-            defer_loading=defer_loading,
-            custom_data_extractor=custom_data_extractor,
-            allowed_callers=allowed_callers,
-            output_json_schema=resolved_output_json_schema,
-            output_type_adapter=output_type_adapter,
-            sync_invoker=is_sync_function_tool,
+            failure_error_function,
         )
-        return function_tool
 
     # If func is actually a callable, we were used as @function_tool with no parentheses
     if callable(func):

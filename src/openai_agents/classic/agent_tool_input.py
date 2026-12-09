@@ -131,79 +131,31 @@ def _has_only_input_field(value: dict[str, Any]) -> bool:
 
 
 @dataclass(frozen=True)
-class _SchemaSummaryField:
-    name: str
-    type: str
-    required: bool
-    description: str | None = None
-
-
-@dataclass(frozen=True)
 class _SchemaFieldDescription:
     type: str
     description: str | None = None
 
 
-@dataclass(frozen=True)
-class _SchemaSummary:
-    description: str | None
-    fields: list[_SchemaSummaryField]
-
-
 def _build_schema_summary(parameters: dict[str, Any]) -> str | None:
-    summary = _summarize_json_schema(parameters)
-    if summary is None:
+    if parameters.get("type") != "object":
         return None
-    return _format_schema_summary(summary)
-
-
-def _format_schema_summary(summary: _SchemaSummary) -> str:
-    lines: list[str] = []
-    if summary.description:
-        lines.append(f"Description: {summary.description}")
-    for field in summary.fields:
-        requirement = "required" if field.required else "optional"
-        suffix = f" - {field.description}" if field.description else ""
-        lines.append(f"- {field.name} ({field.type}, {requirement}){suffix}")
-    return "\n".join(lines)
-
-
-def _summarize_json_schema(schema: dict[str, Any]) -> _SchemaSummary | None:
-    if schema.get("type") != "object":
-        return None
-    properties = schema.get("properties")
+    properties = parameters.get("properties")
     if not isinstance(properties, dict):
         return None
-
-    required = schema.get("required", [])
+    required = parameters.get("required", [])
     required_set = set(required) if isinstance(required, list) else set()
-    fields: list[_SchemaSummaryField] = []
-    has_description = False
-
-    description = _read_schema_description(schema)
-    if description:
-        has_description = True
-
+    description = _read_schema_description(parameters)
+    has_description = bool(description)
+    lines = [f"Description: {description}"] if description else []
     for name, field_schema in properties.items():
         field = _describe_json_schema_field(field_schema)
         if field is None:
             return None
-        field_description = field.description
-        fields.append(
-            _SchemaSummaryField(
-                name=name,
-                type=field.type,
-                required=name in required_set,
-                description=field_description,
-            )
-        )
-        if field_description:
-            has_description = True
-
-    if not has_description:
-        return None
-
-    return _SchemaSummary(description=description, fields=fields)
+        requirement = "required" if name in required_set else "optional"
+        suffix = f" - {field.description}" if field.description else ""
+        lines.append(f"- {name} ({field.type}, {requirement}){suffix}")
+        has_description = has_description or bool(field.description)
+    return "\n".join(lines) if has_description else None
 
 
 def _describe_json_schema_field(

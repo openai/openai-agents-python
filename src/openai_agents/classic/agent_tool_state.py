@@ -32,20 +32,18 @@ class _AgentToolResumeCheckpoint:
 
 _AGENT_TOOL_STATE_SCOPE_ATTR = "_agent_tool_state_scope_id"
 
-# Ephemeral maps linking tool call objects to nested agent results within the same run.
-# Store by object identity, and index by a stable signature to avoid call ID collisions.
-_agent_tool_run_results_by_obj: dict[
-    ScopedToolCallObject, RunResult | RunResultStreaming | _AgentToolResumeCheckpoint
-] = {}
-_agent_tool_run_results_by_signature: dict[
-    ScopedToolCallSignature,
-    set[ScopedToolCallObject],
-] = {}
-_agent_tool_run_result_signature_by_obj: dict[
-    ScopedToolCallObject,
-    ScopedToolCallSignature,
-] = {}
-_agent_tool_call_refs_by_obj: dict[int, weakref.ReferenceType[ResponseFunctionToolCall]] = {}
+
+@dataclass
+class _NestedRun:
+    result: RunResult | RunResultStreaming | _AgentToolResumeCheckpoint
+    signature: ScopedToolCallSignature
+    call: weakref.ReferenceType[ResponseFunctionToolCall]
+
+
+# Exact identity always wins. A reconstructed call can use a signature only when
+# it identifies one live result in the requesting run's scope.
+_agent_tool_run_results_by_obj: dict[ScopedToolCallObject, _NestedRun] = {}
+_agent_tool_run_results_by_signature: dict[ScopedToolCallSignature, set[ScopedToolCallObject]] = {}
 
 
 def get_agent_tool_state_scope(context: Any) -> str | None:
@@ -84,62 +82,31 @@ def _tool_call_signature(
     )
 
 
-def _scoped_tool_call_signature(
-    tool_call: ResponseFunctionToolCall, *, scope_id: str | None
-) -> ScopedToolCallSignature:
-    """Build a scope-qualified signature so independently restored states do not collide."""
-    return (scope_id, _tool_call_signature(tool_call))
+def _stored_run_key(
+    tool_call: ResponseFunctionToolCall, scope_id: str | None
+) -> ScopedToolCallObject | None:
+    key = (scope_id, id(tool_call))
+    if key in _agent_tool_run_results_by_obj:
+        return key
+    candidates = _agent_tool_run_results_by_signature.get(
+        (scope_id, _tool_call_signature(tool_call))
+    )
+    return next(iter(candidates)) if candidates and len(candidates) == 1 else None
 
 
-def _index_agent_tool_run_result(
-    tool_call: ResponseFunctionToolCall,
-    scoped_object: ScopedToolCallObject,
-    *,
-    scope_id: str | None,
-) -> None:
-    """Track tool call objects by signature for fallback lookup."""
-    signature = _scoped_tool_call_signature(tool_call, scope_id=scope_id)
-    _agent_tool_run_result_signature_by_obj[scoped_object] = signature
-    _agent_tool_run_results_by_signature.setdefault(signature, set()).add(scoped_object)
-
-
-def _drop_agent_tool_run_result(scoped_object: ScopedToolCallObject | int) -> None:
-    """Remove a tool call object from the fallback index."""
-    signature_by_obj = _agent_tool_run_result_signature_by_obj
-    if not isinstance(signature_by_obj, dict):
-        return
-    if isinstance(scoped_object, int):
-        for candidate in [key for key in signature_by_obj if key[1] == scoped_object]:
-            _drop_agent_tool_run_result(candidate)
-        return
-    signature = signature_by_obj.pop(scoped_object, None)
-    if signature is None:
-        return
-    results_by_signature = _agent_tool_run_results_by_signature
-    if not isinstance(results_by_signature, dict):
-        return
-    candidate_ids = results_by_signature.get(signature)
-    if not candidate_ids:
-        return
-    candidate_ids.discard(scoped_object)
-    if not candidate_ids:
-        results_by_signature.pop(signature, None)
-    if not any(key[1] == scoped_object[1] for key in _agent_tool_run_results_by_obj):
-        _agent_tool_call_refs_by_obj.pop(scoped_object[1], None)
-
-
-def _register_tool_call_ref(tool_call: ResponseFunctionToolCall, tool_call_obj_id: int) -> None:
-    """Tie cached nested run results to the tool call lifetime to avoid leaks."""
-
-    def _on_tool_call_gc(_ref: weakref.ReferenceType[ResponseFunctionToolCall]) -> None:
-        run_results = _agent_tool_run_results_by_obj
-        if isinstance(run_results, dict):
-            scoped_objects = [key for key in run_results if key[1] == tool_call_obj_id]
-            for scoped_object in scoped_objects:
-                run_results.pop(scoped_object, None)
-                _drop_agent_tool_run_result(scoped_object)
-
-    _agent_tool_call_refs_by_obj[tool_call_obj_id] = weakref.ref(tool_call, _on_tool_call_gc)
+def _drop_agent_tool_run_result(key: ScopedToolCallObject) -> _NestedRun | None:
+    # A weakref callback can run while module globals are being torn down.
+    results, index = _agent_tool_run_results_by_obj, _agent_tool_run_results_by_signature
+    if not isinstance(results, dict) or not isinstance(index, dict):
+        return None
+    entry = results.pop(key, None)
+    if entry is not None:
+        candidates = index.get(entry.signature)
+        if candidates:
+            candidates.discard(key)
+            if not candidates:
+                del index[entry.signature]
+    return entry
 
 
 def record_agent_tool_run_result(
@@ -149,11 +116,13 @@ def record_agent_tool_run_result(
     scope_id: str | None = None,
 ) -> None:
     """Store the nested agent run result by tool call identity."""
-    tool_call_obj_id = id(tool_call)
-    scoped_object = (scope_id, tool_call_obj_id)
-    _agent_tool_run_results_by_obj[scoped_object] = run_result
-    _index_agent_tool_run_result(tool_call, scoped_object, scope_id=scope_id)
-    _register_tool_call_ref(tool_call, tool_call_obj_id)
+    key = (scope_id, id(tool_call))
+    signature = (scope_id, _tool_call_signature(tool_call))
+    # Each scoped entry owns its own callback. Releasing one scope cannot remove
+    # the weak reference needed to clean up another scope for the same object.
+    ref = weakref.ref(tool_call, lambda _: _drop_agent_tool_run_result(key))
+    _agent_tool_run_results_by_obj[key] = _NestedRun(run_result, signature, ref)
+    _agent_tool_run_results_by_signature.setdefault(signature, set()).add(key)
 
 
 def record_agent_tool_resume_state(
@@ -211,23 +180,9 @@ def consume_agent_tool_run_result(
     scope_id: str | None = None,
 ) -> RunResult | RunResultStreaming | _AgentToolResumeCheckpoint | None:
     """Return and drop the stored nested agent run result for the given tool call."""
-    scoped_object = (scope_id, id(tool_call))
-    run_result = _agent_tool_run_results_by_obj.pop(scoped_object, None)
-    if run_result is not None:
-        _drop_agent_tool_run_result(scoped_object)
-        return run_result
-
-    signature = _scoped_tool_call_signature(tool_call, scope_id=scope_id)
-    candidate_ids = _agent_tool_run_results_by_signature.get(signature)
-    if not candidate_ids:
-        return None
-    if len(candidate_ids) != 1:
-        return None
-
-    candidate_id = next(iter(candidate_ids))
-    run_result = _agent_tool_run_results_by_obj.pop(candidate_id, None)
-    _drop_agent_tool_run_result(candidate_id)
-    return run_result
+    key = _stored_run_key(tool_call, scope_id)
+    entry = _drop_agent_tool_run_result(key) if key is not None else None
+    return entry.result if entry else None
 
 
 def peek_agent_tool_run_result(
@@ -236,20 +191,9 @@ def peek_agent_tool_run_result(
     scope_id: str | None = None,
 ) -> RunResult | RunResultStreaming | _AgentToolResumeCheckpoint | None:
     """Return the stored nested agent run result without removing it."""
-    scoped_object = (scope_id, id(tool_call))
-    run_result = _agent_tool_run_results_by_obj.get(scoped_object)
-    if run_result is not None:
-        return run_result
-
-    signature = _scoped_tool_call_signature(tool_call, scope_id=scope_id)
-    candidate_ids = _agent_tool_run_results_by_signature.get(signature)
-    if not candidate_ids:
-        return None
-    if len(candidate_ids) != 1:
-        return None
-
-    candidate_id = next(iter(candidate_ids))
-    return _agent_tool_run_results_by_obj.get(candidate_id)
+    key = _stored_run_key(tool_call, scope_id)
+    entry = _agent_tool_run_results_by_obj.get(key) if key is not None else None
+    return entry.result if entry else None
 
 
 def drop_agent_tool_run_result(
@@ -258,19 +202,4 @@ def drop_agent_tool_run_result(
     scope_id: str | None = None,
 ) -> None:
     """Drop the stored nested agent run result, if present."""
-    scoped_object = (scope_id, id(tool_call))
-    run_result = _agent_tool_run_results_by_obj.pop(scoped_object, None)
-    if run_result is not None:
-        _drop_agent_tool_run_result(scoped_object)
-        return
-
-    signature = _scoped_tool_call_signature(tool_call, scope_id=scope_id)
-    candidate_ids = _agent_tool_run_results_by_signature.get(signature)
-    if not candidate_ids:
-        return
-    if len(candidate_ids) != 1:
-        return
-
-    candidate_id = next(iter(candidate_ids))
-    _agent_tool_run_results_by_obj.pop(candidate_id, None)
-    _drop_agent_tool_run_result(candidate_id)
+    consume_agent_tool_run_result(tool_call, scope_id=scope_id)

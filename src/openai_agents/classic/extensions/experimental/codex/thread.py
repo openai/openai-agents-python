@@ -26,15 +26,7 @@ from .output_schema_file import create_output_schema_file
 from .thread_options import ThreadOptions
 from .turn_options import TurnOptions
 
-
-@contextlib.asynccontextmanager
-async def _aclosing(
-    generator: AsyncGenerator[str, None],
-) -> AsyncGenerator[AsyncGenerator[str, None], None]:
-    try:
-        yield generator
-    finally:
-        await generator.aclose()
+_aclosing = contextlib.aclosing
 
 
 class TextInput(TypedDict):
