@@ -81,7 +81,9 @@ Add `specialist.as_tool("research", "Check stock.", max_turns=4)` to the manager
 
 Each child starts with a fresh conversation and cannot delegate again. A specialist uses its own configuration. Use the default text extractor and omit executors, approval policies and provider overrides.
 
-The manager's `max_turns` and reported usage cover only its own calls. Set the specialist's budget on `as_tool` for each invocation.
+A manager can call at most two named specialists in one response, even if they have different names. The adapter rejects a larger batch before any tool runs. Set `max_turns` on `as_tool` to limit each invocation.
+
+The manager's `max_turns` and reported usage cover only its own calls. To track total usage, include the model activities for every child.
 
 ## Limits and upgrades
 

@@ -83,6 +83,8 @@ def use_model_steps(
     to a positive integer to limit them. Results return in model order before the next step.
     Use a manual async Codex FunctionTool, a plain Classic function tool, or
     Agent.as_tool() with a text-only child. The child cannot delegate again.
+    A response can call up to two specialists across all tool names. The
+    manager's usage excludes child calls. Set max_turns on each as_tool binding.
     If a strict Classic call omits a required top-level argument, the model
     gets one chance per turn to correct the batch before any callback runs.
     Tool callbacks replay in the calling context. Schedule side effects as
@@ -467,7 +469,6 @@ def _tool(tool: object, *, allow_delegation: bool = True) -> tuple[_Payload, _In
             if child is None:
                 raise ValueError("Model step agent tools cannot use executors or custom extractors")
             child_settings, _ = _settings(child, allow_delegation=False)
-            child._function_limit(default=None)
             _params(child_settings)
             # The SDK's async binding retains the original argument validator.
             handler = handler.default
@@ -524,9 +525,7 @@ def _tool(tool: object, *, allow_delegation: bool = True) -> tuple[_Payload, _In
     }, invoke_classic
 
 
-def _settings(
-    agent: Agent, *, allow_delegation: bool = True
-) -> tuple[_Payload, dict[str, _Invoke]]:
+def _settings(agent: Agent, *, allow_delegation: bool = True) -> tuple[_Payload, _Invokers]:
     if agent.provider is not None:
         raise ValueError("Model steps do not support agent provider overrides")
     if agent.output_type is not None:
@@ -549,6 +548,7 @@ def _settings(
     if agent.auto_compact_token_limit is not None:
         raise ValueError("Model steps do not support auto_compact_token_limit")
     invokers = {}
+    specialists: set[str] = set()
     tools = []
     for tool in agent.tools:
         spec, invoke = _tool(tool, allow_delegation=allow_delegation)
@@ -556,6 +556,8 @@ def _settings(
         if not name or name in invokers:
             raise ValueError("Empty or duplicate workflow tool name")
         invokers[name] = invoke
+        if type(tool) is FunctionTool and type(tool.handler) is _AgentToolHandler:
+            specialists.add(name)
         tools.append(spec)
     settings: _Payload = {
         "model": agent.model,
@@ -570,7 +572,7 @@ def _settings(
         settings["prompt_cache_key"] = agent.prompt_cache_key
     if agent.prompt_cache_ttl is not None:
         settings["prompt_cache_ttl"] = agent.prompt_cache_ttl
-    return settings, invokers
+    return settings, _Invokers(invokers, agent._function_limit(default=None), specialists)
 
 
 def _params(settings: _Payload) -> _Payload:
@@ -621,12 +623,15 @@ class _Invokers:
 
     functions: dict[str, _Invoke]
     limit: int | None
+    specialists: set[str]
 
 
 async def _invoke_batch(calls: list[_Payload], invokers: _Invokers) -> list[_Payload]:
     # Check the whole batch before starting any workflow callbacks.
     if not calls or any(call["name"] not in invokers.functions for call in calls):
         raise RunError("Unexpected workflow tool", code="invalid_step")
+    if invokers.specialists and sum(call["name"] in invokers.specialists for call in calls) > 2:
+        raise RunError("At most two specialist calls per response", code="invalid_step")
 
     async def invoke(call: _Payload) -> _Payload:
         try:
@@ -668,8 +673,7 @@ async def _invoke_batch(calls: list[_Payload], invokers: _Invokers) -> list[_Pay
 
 async def _run(execute: _Execute, agent: Agent, prompt: str, max_turns: int | None) -> RunResult:
     try:
-        settings, functions = _settings(agent)
-        invokers = _Invokers(functions, agent._function_limit(default=None))
+        settings, invokers = _settings(agent)
         _params(settings)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Expected a nonempty text prompt")

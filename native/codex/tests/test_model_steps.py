@@ -806,6 +806,38 @@ def test_read_tool_output_with_legacy_step_metadata(attributed):
     assert row["metadata"] == expected
 
 
+@pytest.mark.parametrize("count", [2, 3])
+def test_specialist_limit_spans_aliases_before_any_callback(mock_model, count):
+    effects = []
+
+    async def lookup(args):
+        effects.append(args["key"])
+        return "receipt"
+
+    manager = _agent(lookup)
+    manager.max_function_tool_concurrency = 1
+    child = Agent(model="test")
+    calls = [_call("first")]
+    for name in ("research", "check", "verify")[:count]:
+        manager.tools.append(child.as_tool(name, "Check a record.", max_turns=1))
+        calls.append({**_call(name, name=name), "arguments": json.dumps({"input": name})})
+    mock_model.respond(*calls)
+    with use_model_steps(run_model_step):
+        if count == 3:
+            with pytest.raises(RunError, match="specialist") as error:
+                asyncio.run(manager.run("Check records."))
+            assert error.value.code == "invalid_step"
+            assert effects == [] and len(mock_model.requests) == 1
+        else:
+            for _ in range(count):
+                mock_model.reply("Checked.")
+            mock_model.reply("Done.")
+            result = asyncio.run(manager.run("Check records."))
+            assert result.output_text == "Done."
+            assert len(result.usage.responses) == 2
+            assert effects == ["first"] and len(mock_model.requests) == 4
+
+
 def test_bound_specialist_replays_independent_conversations(mock_model):
     recorded = []
 
