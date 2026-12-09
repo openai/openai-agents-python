@@ -4,13 +4,14 @@ import asyncio
 import gc
 import json
 import threading
-from collections.abc import Iterable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterable, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import pytest_asyncio
 from openai.types.responses.response_output_message_param import ResponseOutputMessageParam
 from openai.types.responses.response_output_text_param import ResponseOutputTextParam
 from openai.types.responses.response_reasoning_item_param import (
@@ -70,16 +71,24 @@ def _item_ids(items: Sequence[TResponseInputItem]) -> list[str]:
     return result
 
 
+@pytest_asyncio.fixture(loop_scope="function")
+async def cleanup() -> AsyncIterator[AsyncExitStack]:
+    """Dispose test-owned engines before the test's event loop closes."""
+    async with AsyncExitStack() as stack:
+        yield stack
+
+
 @pytest.fixture
 def agent() -> Agent:
     """Fixture for a basic agent with a scripted model."""
     return Agent(name="test", model=ScriptedModel())
 
 
-async def test_sqlalchemy_session_direct_ops(agent: Agent):
+async def test_sqlalchemy_session_direct_ops(cleanup: AsyncExitStack, agent: Agent):
     """Test direct database operations of SQLAlchemySession."""
     session_id = "direct_ops_test"
     session = SQLAlchemySession.from_url(session_id, url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
 
     # 1. Add items
     items: list[TResponseInputItem] = [
@@ -108,9 +117,10 @@ async def test_sqlalchemy_session_direct_ops(agent: Agent):
     assert len(retrieved_after_clear) == 0
 
 
-async def test_sqlalchemy_session_defaults_to_escaped_non_ascii_storage():
+async def test_sqlalchemy_session_defaults_to_escaped_non_ascii_storage(cleanup: AsyncExitStack):
     """Default storage keeps the historical escaped non-ASCII JSON representation."""
     session = SQLAlchemySession.from_url("default_ascii_storage", url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
     item: TResponseInputItem = {"role": "user", "content": "café"}
 
     await session.add_items([item])
@@ -128,7 +138,7 @@ async def test_sqlalchemy_session_defaults_to_escaped_non_ascii_storage():
     assert await session.get_items() == [item]
 
 
-async def test_sqlalchemy_session_can_store_non_ascii_without_escaping():
+async def test_sqlalchemy_session_can_store_non_ascii_without_escaping(cleanup: AsyncExitStack):
     """ensure_ascii=False stores multilingual content readably while preserving round-trip data."""
     session = SQLAlchemySession.from_url(
         "non_ascii_storage",
@@ -136,6 +146,7 @@ async def test_sqlalchemy_session_can_store_non_ascii_without_escaping():
         create_tables=True,
         ensure_ascii=False,
     )
+    cleanup.push_async_callback(session.engine.dispose)
     item: TResponseInputItem = {"role": "user", "content": "café"}
 
     await session.add_items([item])
@@ -153,10 +164,11 @@ async def test_sqlalchemy_session_can_store_non_ascii_without_escaping():
     assert await session.get_items() == [item]
 
 
-async def test_runner_integration(agent: Agent):
+async def test_runner_integration(cleanup: AsyncExitStack, agent: Agent):
     """Test that SQLAlchemySession works correctly with the agent Runner."""
     session_id = "runner_integration_test"
     session = SQLAlchemySession.from_url(session_id, url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
 
     # First turn
     assert isinstance(agent.model, ScriptedModel)
@@ -179,13 +191,15 @@ async def test_runner_integration(agent: Agent):
     assert any("Golden Gate Bridge" in str(item.get("content", "")) for item in last_input)
 
 
-async def test_session_isolation(agent: Agent):
+async def test_session_isolation(cleanup: AsyncExitStack, agent: Agent):
     """Test that different session IDs result in isolated conversation histories."""
     session_id_1 = "session_1"
     session1 = SQLAlchemySession.from_url(session_id_1, url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session1.engine.dispose)
 
     session_id_2 = "session_2"
     session2 = SQLAlchemySession.from_url(session_id_2, url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session2.engine.dispose)
 
     # Interact with session 1
     assert isinstance(agent.model, ScriptedModel)
@@ -203,10 +217,11 @@ async def test_session_isolation(agent: Agent):
     assert "dogs" not in result.final_output.lower()
 
 
-async def test_get_items_with_limit(agent: Agent):
+async def test_get_items_with_limit(cleanup: AsyncExitStack, agent: Agent):
     """Test the limit parameter in get_items."""
     session_id = "limit_test"
     session = SQLAlchemySession.from_url(session_id, url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
 
     items: list[TResponseInputItem] = [
         {"role": "user", "content": "1"},
@@ -231,9 +246,10 @@ async def test_get_items_with_limit(agent: Agent):
     assert len(more_than_all) == 4
 
 
-async def test_pop_from_empty_session():
+async def test_pop_from_empty_session(cleanup: AsyncExitStack):
     """Test that pop_item returns None on an empty session."""
     session = SQLAlchemySession.from_url("empty_session", url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
     popped = await session.pop_item()
     assert popped is None
 
@@ -528,9 +544,10 @@ async def test_mutation_cancellation_waits_for_transaction_exit(
     assert transaction_returned is True
 
 
-async def test_pop_item_skips_corrupt_most_recent():
+async def test_pop_item_skips_corrupt_most_recent(cleanup: AsyncExitStack):
     """pop_item skips corrupt newest rows and returns the next valid item."""
     session = SQLAlchemySession.from_url("pop_corrupt", url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
 
     valid_item: TResponseInputItem = {"role": "user", "content": "valid"}
     await session.add_items([valid_item])
@@ -549,9 +566,10 @@ async def test_pop_item_skips_corrupt_most_recent():
 
 
 @pytest.mark.parametrize("message_data", ["not valid json {{{", "null"], ids=["malformed", "null"])
-async def test_get_items_limit_skips_corrupt_newest_rows(message_data):
+async def test_get_items_limit_skips_corrupt_newest_rows(cleanup: AsyncExitStack, message_data):
     """limit counts valid items, expanding past corrupt newest rows."""
     session = SQLAlchemySession.from_url("limit_corrupt", url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
 
     await session.add_items(
         [
@@ -579,9 +597,10 @@ async def test_get_items_limit_skips_corrupt_newest_rows(message_data):
     assert history == [{"role": "user", "content": "valid 0"}, *limited]
 
 
-async def test_get_items_limit_returns_fewer_when_history_exhausted():
+async def test_get_items_limit_returns_fewer_when_history_exhausted(cleanup: AsyncExitStack):
     """Window expansion stops at the end of history instead of looping."""
     session = SQLAlchemySession.from_url("limit_exhausted", url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
 
     await session.add_items([{"role": "user", "content": "only valid"}])
 
@@ -589,9 +608,10 @@ async def test_get_items_limit_returns_fewer_when_history_exhausted():
     assert [item.get("content") for item in retrieved] == ["only valid"]
 
 
-async def test_pop_item_returns_none_after_dropping_only_corrupt_rows():
+async def test_pop_item_returns_none_after_dropping_only_corrupt_rows(cleanup: AsyncExitStack):
     """pop_item removes corrupt rows and returns None when no valid items remain."""
     session = SQLAlchemySession.from_url("pop_only_corrupt", url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
 
     await session._ensure_tables()
     async with session._session_factory() as sess:
@@ -606,10 +626,11 @@ async def test_pop_item_returns_none_after_dropping_only_corrupt_rows():
     assert await session.get_items() == []
 
 
-async def test_add_empty_items_list():
+async def test_add_empty_items_list(cleanup: AsyncExitStack):
     """Test that adding an empty list of items is a no-op."""
     session_id = "add_empty_test"
     session = SQLAlchemySession.from_url(session_id, url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
 
     initial_items = await session.get_items()
     assert len(initial_items) == 0
@@ -620,7 +641,9 @@ async def test_add_empty_items_list():
     assert len(items_after_add) == 0
 
 
-async def test_add_items_concurrent_first_access_with_create_tables(tmp_path):
+async def test_add_items_concurrent_first_access_with_create_tables(
+    cleanup: AsyncExitStack, tmp_path
+):
     """Concurrent first writes should not race table creation or drop items."""
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'concurrent_first_access.db'}"
     session = SQLAlchemySession.from_url(
@@ -628,6 +651,7 @@ async def test_add_items_concurrent_first_access_with_create_tables(tmp_path):
         url=db_url,
         create_tables=True,
     )
+    cleanup.push_async_callback(session.engine.dispose)
     submitted = [f"msg-{i}" for i in range(25)]
 
     async def worker(content: str) -> None:
@@ -650,7 +674,9 @@ async def test_add_items_concurrent_first_access_with_create_tables(tmp_path):
     assert sorted(stored_contents) == sorted(submitted)
 
 
-async def test_add_items_concurrent_first_write_after_tables_exist(tmp_path):
+async def test_add_items_concurrent_first_write_after_tables_exist(
+    cleanup: AsyncExitStack, tmp_path
+):
     """Concurrent first writes should not race parent session creation."""
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'concurrent_first_write.db'}"
     setup_session = SQLAlchemySession.from_url(
@@ -658,6 +684,7 @@ async def test_add_items_concurrent_first_write_after_tables_exist(tmp_path):
         url=db_url,
         create_tables=True,
     )
+    cleanup.push_async_callback(setup_session.engine.dispose)
     await setup_session.get_items()
 
     session = SQLAlchemySession.from_url(
@@ -665,6 +692,7 @@ async def test_add_items_concurrent_first_write_after_tables_exist(tmp_path):
         url=db_url,
         create_tables=False,
     )
+    cleanup.push_async_callback(session.engine.dispose)
     submitted = [f"msg-{i}" for i in range(25)]
 
     async def worker(content: str) -> None:
@@ -687,7 +715,7 @@ async def test_add_items_concurrent_first_write_after_tables_exist(tmp_path):
     assert sorted(stored_contents) == sorted(submitted)
 
 
-async def test_add_items_waits_for_transient_sqlite_write_lock(tmp_path):
+async def test_add_items_waits_for_transient_sqlite_write_lock(cleanup: AsyncExitStack, tmp_path):
     """SQLite writes should wait briefly for a transient lock instead of failing."""
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'sqlite_write_lock_retry.db'}"
     session = SQLAlchemySession.from_url(
@@ -695,6 +723,7 @@ async def test_add_items_waits_for_transient_sqlite_write_lock(tmp_path):
         url=db_url,
         create_tables=True,
     )
+    cleanup.push_async_callback(session.engine.dispose)
     await session.get_items()
 
     async with session.engine.connect() as conn:
@@ -914,10 +943,11 @@ async def test_create_tables_false_does_not_allocate_shared_init_lock(tmp_path):
         await session.engine.dispose()
 
 
-async def test_get_items_same_timestamp_consistent_order():
+async def test_get_items_same_timestamp_consistent_order(cleanup: AsyncExitStack):
     """Test that items with identical timestamps keep insertion order."""
     session_id = "same_timestamp_test"
     session = SQLAlchemySession.from_url(session_id, url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
 
     older_item = _make_message_item("older_same_ts", "old")
     reasoning_item = _make_reasoning_item("rs_same_ts", "...")
@@ -1022,10 +1052,11 @@ async def test_get_items_same_timestamp_consistent_order():
         session._session_factory = real_factory
 
 
-async def test_pop_item_same_timestamp_returns_latest():
+async def test_pop_item_same_timestamp_returns_latest(cleanup: AsyncExitStack):
     """Test that pop_item returns the newest item when timestamps tie."""
     session_id = "same_timestamp_pop_test"
     session = SQLAlchemySession.from_url(session_id, url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(session.engine.dispose)
 
     reasoning_item = _make_reasoning_item("rs_pop_same_ts", "...")
     message_item = _make_message_item("msg_pop_same_ts", "...")
@@ -1155,7 +1186,7 @@ async def test_session_settings_from_url(use_dictionary: bool):
     assert session.session_settings.limit == 5
 
 
-async def test_get_items_uses_session_settings_limit():
+async def test_get_items_uses_session_settings_limit(cleanup: AsyncExitStack):
     """Test that get_items uses session_settings.limit as default."""
     from agents.memory import SessionSettings
 
@@ -1165,6 +1196,7 @@ async def test_get_items_uses_session_settings_limit():
         create_tables=True,
         session_settings=SessionSettings(limit=3),
     )
+    cleanup.push_async_callback(session.engine.dispose)
 
     # Add 5 items
     items: list[TResponseInputItem] = [
@@ -1181,7 +1213,7 @@ async def test_get_items_uses_session_settings_limit():
     assert retrieved[2].get("content") == "Message 4"
 
 
-async def test_get_items_explicit_limit_overrides_session_settings():
+async def test_get_items_explicit_limit_overrides_session_settings(cleanup: AsyncExitStack):
     """Test that explicit limit parameter overrides session_settings."""
     from agents.memory import SessionSettings
 
@@ -1191,6 +1223,7 @@ async def test_get_items_explicit_limit_overrides_session_settings():
         create_tables=True,
         session_settings=SessionSettings(limit=5),
     )
+    cleanup.push_async_callback(session.engine.dispose)
 
     # Add 10 items
     items: list[TResponseInputItem] = [
@@ -1222,7 +1255,7 @@ async def test_session_settings_resolve():
     assert final_none.limit == 100
 
 
-async def test_runner_with_session_settings_override(agent: Agent):
+async def test_runner_with_session_settings_override(cleanup: AsyncExitStack, agent: Agent):
     """Test that RunConfig can override session's default settings."""
     from agents import RunConfig
     from agents.memory import SessionSettings
@@ -1234,6 +1267,7 @@ async def test_runner_with_session_settings_override(agent: Agent):
         create_tables=True,
         session_settings=SessionSettings(limit=100),
     )
+    cleanup.push_async_callback(session.engine.dispose)
 
     # Add some history
     items: list[TResponseInputItem] = [{"role": "user", "content": f"Turn {i}"} for i in range(10)]
