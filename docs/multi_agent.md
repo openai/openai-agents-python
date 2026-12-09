@@ -36,7 +36,7 @@ This pattern is great when the task is open-ended and you want to rely on the in
 2. Monitor your app and iterate on it. See where things go wrong, and iterate on your prompts.
 3. Allow the agent to introspect and improve. For example, run it in a loop, and let it critique itself; or, provide error messages and let it improve.
 4. Have specialized agents that excel in one task, rather than having a general purpose agent that is expected to be good at anything.
-5. Invest in [evals](https://platform.openai.com/docs/guides/evals). This lets you train your agents to improve and get better at tasks.
+5. [Evaluate your workflow](https://developers.openai.com/api/docs/guides/agent-evals). Add cases that reproduce failures you find in [traces](tracing.md). Run the same cases before and after a change. Check the final answer, which tools the model selected, the arguments it supplied, and which agent received each handoff. For completed handoffs, inspect `HandoffOutputItem.target_agent` in [`result.new_items`](results.md).
 
 If you want the core SDK primitives behind this style of orchestration, start with [tools](tools.md), [handoffs](handoffs.md), and [running agents](running_agents.md).
 

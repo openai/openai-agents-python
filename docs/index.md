@@ -6,7 +6,7 @@ The [OpenAI Agents SDK](https://github.com/openai/openai-agents-python) enables 
 -   **Agents as tools / Handoffs**, which allow agents to delegate to other agents for specific tasks
 -   **Guardrails**, which enable validation of agent inputs and outputs
 
-In combination with Python, these primitives are powerful enough to express complex relationships between tools and agents, and allow you to build real-world applications without a steep learning curve. In addition, the SDK comes with built-in **tracing** that lets you visualize and debug your agentic flows, as well as evaluate them and even fine-tune models for your application.
+In combination with Python, these primitives are powerful enough to express complex relationships between tools and agents, and allow you to build real-world applications without a steep learning curve. Use built-in [tracing](tracing.md) to debug individual runs and turn failures into repeatable [workflow evaluations](https://developers.openai.com/api/docs/guides/agent-evals).
 
 ## Why use the Agents SDK
 
@@ -28,7 +28,7 @@ Here are the main features of the SDK:
 -   **MCP server tool calling**: Built-in integration that exposes remote MCP tools to agents alongside function tools.
 -   **Sessions**: A persistent memory layer for maintaining working context within an agent loop.
 -   **Human in the loop**: Built-in mechanisms for involving humans during agent runs.
--   **Tracing**: Built-in tracing for visualizing, debugging, and monitoring workflows, with support for the OpenAI suite of evaluation, fine-tuning, and distillation tools.
+-   **Tracing**: Inspect model calls, tool calls, guardrails, and handoffs across a workflow.
 
 ## Agents SDK or Responses API?
 
