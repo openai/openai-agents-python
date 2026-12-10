@@ -17,9 +17,10 @@ from typing import Any
 
 from openai_agents import classic
 from openai_agents.codex import RunError
+from openai_agents.experimental._temporal_subagents import run_with_subagents
 from openai_agents.experimental.model_steps import run_model_step, use_model_steps
 
-__all__ = ["OpenAIAgentsPlugin"]
+__all__ = ["OpenAIAgentsPlugin", "TemporalToolCatalog", "run_with_subagents"]
 
 _INSTALL = "Install temporalio[openai-agents,opentelemetry]==1.28.0 with the pinned v1 SDK."
 
@@ -44,6 +45,8 @@ try:
         WorkflowRunner,
     )
     from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
+
+    from openai_agents.experimental._temporal_catalog import TemporalToolCatalog
 except PackageNotFoundError as exc:
     raise ImportError(_INSTALL) from exc
 

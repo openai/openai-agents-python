@@ -806,6 +806,22 @@ def test_read_tool_output_with_legacy_step_metadata(attributed):
     assert row["metadata"] == expected
 
 
+def test_plain_tool_named_browse_catalog_keeps_parallel_calls(mock_model):
+    effects = []
+
+    async def lookup(args):
+        effects.append(args["key"])
+        return args["key"]
+
+    agent = _agent(lookup)
+    agent.tools[0] = replace(agent.tools[0], name="browse_catalog")
+    mock_model.respond(_call("a", name="browse_catalog"), _call("b", name="browse_catalog"))
+    mock_model.reply("Done.")
+    with use_model_steps(run_model_step):
+        assert asyncio.run(agent.run("Check records.")).output_text == "Done."
+    assert sorted(effects) == ["a", "b"]
+
+
 @pytest.mark.parametrize("count", [2, 3])
 def test_specialist_limit_spans_aliases_before_any_callback(mock_model, count):
     effects = []
