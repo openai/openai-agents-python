@@ -67,6 +67,8 @@ async def display_turn(stream, replace_text):
 
 A WebSocket can reconnect without a `RunRetrying` event. The preview may still show a discarded draft. When the turn finishes, the function replaces the entire preview with the last assistant message. It clears the preview if the turn fails, is cancelled, stops early or returns no text.
 
+Handle display errors inside `replace_text`. If `replace_text` raises an exception in the `finally` block, it can hide the original error or cancellation.
+
 If users must see only approved text, skip the preview and [check the completed result](#use-the-completed-result).
 
 ## Use the completed result
