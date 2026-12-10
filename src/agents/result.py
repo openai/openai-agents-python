@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from .sandbox.session.base_sandbox_session import BaseSandboxSession
+    from .tool_context import ToolContext
 
 T = TypeVar("T")
 
@@ -79,6 +80,10 @@ class AgentToolInvocation:
 
     tool_arguments: str
     """The raw JSON arguments for the nested invocation."""
+
+    @classmethod
+    def _from_tool_context(cls, context: ToolContext[Any]) -> AgentToolInvocation:
+        return cls(context.tool_name, context.tool_call_id, context.tool_arguments)
 
 
 def _reconciled_result_owned_item_refs(
@@ -525,6 +530,13 @@ class RunResultBase(abc.ABC):
         )
         return original_items + replay_items
 
+    def _restore_agent_tool_invocation(self, context: ToolContext[Any]) -> None:
+        from .tool_context import ToolContext
+
+        # Keep the plain wrapper restored from JSON. It owns the nested approvals.
+        if not isinstance(self.context_wrapper, ToolContext):
+            self._resumed_agent_tool_invocation = AgentToolInvocation._from_tool_context(context)
+
     @property
     def agent_tool_invocation(self) -> AgentToolInvocation | None:
         """Immutable metadata for results produced by `Agent.as_tool()`.
@@ -533,14 +545,9 @@ class RunResultBase(abc.ABC):
         """
         from .tool_context import ToolContext
 
-        if not isinstance(self.context_wrapper, ToolContext):
-            return None
-
-        return AgentToolInvocation(
-            tool_name=self.context_wrapper.tool_name,
-            tool_call_id=self.context_wrapper.tool_call_id,
-            tool_arguments=self.context_wrapper.tool_arguments,
-        )
+        if isinstance(self.context_wrapper, ToolContext):
+            return AgentToolInvocation._from_tool_context(self.context_wrapper)
+        return getattr(self, "_resumed_agent_tool_invocation", None)
 
     @property
     def last_response_id(self) -> str | None:
