@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
-from typing import Any
+import sys
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, TypeVar
 
 import httpx2
 from openai import AsyncOpenAI, NotGiven, Omit
 
 from .._httpx_compat import is_legacy_httpx_instance
 from ..exceptions import UserError
+
+_T = TypeVar("_T")
 
 
 class _OpenAIWebSocketLoggerAdapter(logging.LoggerAdapter):  # type: ignore[type-arg]
@@ -29,6 +32,89 @@ _OPENAI_WEBSOCKET_LOGGER = _OpenAIWebSocketLoggerAdapter(
 def get_openai_websocket_logger() -> logging.LoggerAdapter[logging.Logger]:
     """Return the logger used for OpenAI WebSocket connections."""
     return _OPENAI_WEBSOCKET_LOGGER
+
+
+def _filter_openai_websocket_handshake_tracebacks(error: BaseException) -> None:
+    """Remove owned handshake prefixes while preserving application tracebacks.
+
+    Stop at the first application frame. Its remaining traceback and existing
+    cause/context belong to that application and must remain intact.
+    """
+    owned_modules = {
+        __name__,
+        "agents.models.openai_responses",
+        "agents.realtime.openai_realtime",
+        "agents.voice.models.openai_stt",
+        "contextlib",
+        "socket",
+        "ssl",
+    }
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        remaining = current.__traceback__
+        while remaining is not None:
+            namespace = remaining.tb_frame.f_globals
+            name = namespace.get("__name__")
+            if type(name) is not str or not (
+                name in owned_modules
+                or name == "websockets"
+                or name.startswith("websockets.")
+                or name == "asyncio"
+                or name.startswith("asyncio.")
+            ):
+                break
+            module = sys.modules.get(name)
+            if module is None or vars(module) is not namespace:
+                break
+            remaining = remaining.tb_next
+        BaseException.with_traceback(current, remaining)
+        if remaining is None:
+            if current.__cause__ is not None:
+                pending.append(current.__cause__)
+            if current.__context__ is not None:
+                pending.append(current.__context__)
+
+
+async def await_openai_websocket_handshake(factory: Callable[[], Awaitable[_T]]) -> _T:
+    """Run connection setup without retaining owned handshake traceback locals."""
+    try:
+        return await factory()
+    except BaseException as error:
+        _filter_openai_websocket_handshake_tracebacks(error)
+        # Explicitly use the filtered traceback on Python 3.10 as well as 3.11+.
+        raise BaseException.with_traceback(error, error.__traceback__)  # noqa: B904
+    finally:
+        del factory
+
+
+class OpenAIWebSocketHandshakeContext:
+    """Keep the existing context-manager lifecycle after an owned handshake."""
+
+    def __init__(self, factory: Callable[[], Any]):
+        self._factory: Callable[[], Any] | None = factory
+        self._manager: Any = None
+
+    async def _enter(self) -> Any:
+        assert self._factory is not None
+        self._manager = self._factory()
+        return await self._manager.__aenter__()
+
+    async def __aenter__(self) -> Any:
+        try:
+            return await await_openai_websocket_handshake(self._enter)
+        except BaseException:
+            self._manager = None
+            raise
+        finally:
+            self._factory = None
+
+    async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> Any:
+        return await self._manager.__aexit__(exc_type, exc, traceback)
 
 
 def _is_openai_omitted_value(value: Any) -> bool:
