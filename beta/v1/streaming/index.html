@@ -559,6 +559,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#replace-the-preview-in-an-app" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Replace the preview in an app
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#use-the-completed-result" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2002,6 +2013,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#replace-the-preview-in-an-app" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Replace the preview in an app
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#use-the-completed-result" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2077,7 +2099,33 @@
 </span><span id="__span-0-23"><a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a><span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 <p>Run <code>python stream.py</code>. The response appears as text updates arrive. The token count follows if the provider reports complete usage.</p>
+<p>If the connection drops, the model may repeat or change its answer on retry. The console prints text from both attempts. In an app that can update text on screen, <a href="#replace-the-preview-in-an-app">replace the preview</a>.</p>
 <p>The loop ignores other events. If you handle <code>RunRetrying</code>, keep reading the same stream. The runtime is already retrying. Wait for the result or <a href="../runtime/#when-a-turn-fails">handle the error</a> before starting another turn.</p>
+<h2 id="replace-the-preview-in-an-app">Replace the preview in an app</h2>
+<p>Create a <code>StreamText</code> for each turn and pass every event to <code>update()</code>. Each string it returns is the entire preview so far. An empty string clears the preview. Only <code>None</code> means the display should stay as it is.</p>
+<p>Add the function below before <code>main()</code>. Supply a synchronous <code>replace_text(text)</code> function that replaces the text of one message in your app. In <code>main()</code>, replace the <code>async with</code> block with <code>result = await display_turn(tutor.stream(question), replace_text)</code>.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai_agents.codex.extensions.output</span><span class="w"> </span><span class="kn">import</span> <span class="n">StreamText</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">display_turn</span><span class="p">(</span><span class="n">stream</span><span class="p">,</span> <span class="n">replace_text</span><span class="p">):</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>    <span class="n">preview</span> <span class="o">=</span> <span class="n">StreamText</span><span class="p">()</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="n">final_text</span> <span class="o">=</span> <span class="s2">&quot;&quot;</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    <span class="k">try</span><span class="p">:</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>        <span class="k">async</span> <span class="k">with</span> <span class="n">stream</span><span class="p">:</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>            <span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">stream</span><span class="p">:</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>                <span class="n">text</span> <span class="o">=</span> <span class="n">preview</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">event</span><span class="p">)</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>                <span class="k">if</span> <span class="n">text</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>                    <span class="n">replace_text</span><span class="p">(</span><span class="n">text</span><span class="p">)</span>
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>            <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">stream</span><span class="o">.</span><span class="n">get_final_result</span><span class="p">()</span>
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>        <span class="k">if</span> <span class="ow">not</span> <span class="n">result</span><span class="o">.</span><span class="n">stopped</span><span class="p">:</span>
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>            <span class="n">final_text</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">output_text</span> <span class="ow">or</span> <span class="s2">&quot;&quot;</span>
+</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>        <span class="k">return</span> <span class="n">result</span>
+</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a>    <span class="k">finally</span><span class="p">:</span>
+</span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a>        <span class="n">replace_text</span><span class="p">(</span><span class="n">final_text</span><span class="p">)</span>
+</span></code></pre></div>
+<p>A WebSocket can reconnect without a <code>RunRetrying</code> event. The preview may still show a discarded draft. When the turn finishes, the function replaces the entire preview with the last assistant message. It clears the preview if the turn fails, is cancelled, stops early or returns no text.</p>
+<p>Handle display errors inside <code>replace_text</code>. If <code>replace_text</code> raises an exception in the <code>finally</code> block, it can hide the original error or cancellation.</p>
+<p>If users must see only approved text, skip the preview and <a href="#use-the-completed-result">check the completed result</a>.</p>
 <h2 id="use-the-completed-result">Use the completed result</h2>
 <p><a href="../../v1/ref/codex/result/#openai_agents.codex.result.RunResult.output_text"><code>result.output_text</code></a> holds the last assistant message's text, or <code>None</code> if no text is available. A turn can end with a message labeled <code>commentary</code>.</p>
 <p><a href="../../v1/ref/codex/stream/#openai_agents.codex.stream.TurnStream.get_final_result"><code>get_final_result()</code></a> consumes any remaining events. If you leave the <code>async with</code> block early, the context manager closes the stream.</p>
