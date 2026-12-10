@@ -310,19 +310,22 @@ class RealtimeSession(RealtimeModelListener):
             initial_model_settings,
         )
 
-        # Add ourselves as a listener only after initial settings have been validated.
-        self._model.add_listener(self)
-
         # Credential callbacks can start nested sessions or shield a child close().
         # Keep enclosing attempts visible to those tasks without retaining sessions.
         self._connect_scope = object()
+        listener_registered = False
         try:
 
             async def connect_model() -> None:
+                nonlocal listener_registered
                 # Eager factories can execute user callbacks before create_task returns.
                 self._connect_task = asyncio.current_task()
                 token = _CONNECT_SCOPES.set((*_CONNECT_SCOPES.get(), self._connect_scope))
                 try:
+                    # Check and register without suspending before connect starts.
+                    self._model._check_connection_available()
+                    self._model.add_listener(self)
+                    listener_registered = True
                     await self._model.connect(model_config)
                 finally:
                     _CONNECT_SCOPES.reset(token)
@@ -352,17 +355,19 @@ class RealtimeSession(RealtimeModelListener):
                         # Finish cleanup despite further cancellation; re-raise the original below.
                         pass
                 self._consume_task_result(close_task)
-            else:
+            elif listener_registered:
                 self._model.remove_listener(self)
             raise
         except BaseException:
-            self._model.remove_listener(self)
+            if listener_registered:
+                self._model.remove_listener(self)
             raise
         else:
             try:
                 self._connect_task.result()
             except BaseException:
-                self._model.remove_listener(self)
+                if listener_registered:
+                    self._model.remove_listener(self)
                 raise
         finally:
             if self._connect_task is not None and self._connect_task.done():

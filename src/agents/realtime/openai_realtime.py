@@ -598,14 +598,17 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
     def _pending_response_create_event_id(self) -> str | None:
         return self._response_create_sequencer.pending_response_create_event_id
 
-    async def connect(self, options: RealtimeModelConfig) -> None:
-        """Establish a connection to the model and keep it alive."""
+    def _check_connection_available(self) -> None:
         if (
             self._connection_attempt_active
             or self._websocket is not None
             or self._websocket_task is not None
         ):
             raise AssertionError("Already connected")
+
+    async def connect(self, options: RealtimeModelConfig) -> None:
+        """Establish a connection to the model and keep it alive."""
+        self._check_connection_available()
         previous_model = self.model
         self._connection_attempt_active = True
 
