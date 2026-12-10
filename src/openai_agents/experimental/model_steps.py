@@ -50,7 +50,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from openai_agents.codex.agent import Agent, Reasoning, _model_steps
+from openai_agents.codex.agent import Agent, Reasoning, _AgentToolHandler, _model_steps
 from openai_agents.codex.engine import Engine, _prepare_session, _receive, _turn_result
 from openai_agents.codex.errors import MaxTurnsExceeded, RunError
 from openai_agents.codex.events import ItemCompleted, ResponseCompleted, _parse_event
@@ -78,10 +78,13 @@ def use_model_steps(
     The deprecated Codex Runner.run delegates to Agent.run. Streaming and session
     methods bypass this scope. Child tasks inherit it. Await them before exiting.
 
-    Use fresh text turns without an executor, policies or subagents. Calls in one model response
-    run concurrently by default. Set `Agent.max_function_tool_concurrency` to a
-    positive integer to limit them. Results return in model order before the next step.
-    Use a manual async Codex FunctionTool or a plain Classic function tool.
+    Use fresh text turns without an executor, policies or native subagents.
+    Calls in one response run concurrently by default. Set `Agent.max_function_tool_concurrency`
+    to a positive integer to limit them. Results return in model order before the next step.
+    Use a manual async Codex FunctionTool, a plain Classic function tool, or
+    Agent.as_tool() with a text-only child. The child cannot delegate again.
+    A response can call up to two specialists across all tool names. The
+    manager's usage excludes child calls. Set max_turns on each as_tool binding.
     If a strict Classic call omits a required top-level argument, the model
     gets one chance per turn to correct the batch before any callback runs.
     Tool callbacks replay in the calling context. Schedule side effects as
@@ -219,6 +222,10 @@ def _restore_item(packed: list[Any], turn: str) -> _Payload:
             turn_id, created = chat
             chat = {"create_time": created, "turn_id": turn_id}
         body = {"type": kind, **dict(zip(_TOOL_FIELDS[kind], values, strict=True)), _CHAT: chat}
+    elif body["type"] == "reasoning" and "content" not in body:
+        # Native history omits empty reasoning content, then writes null on resume.
+        # Match that representation without changing the workflow's original record.
+        body = {**body, "content": None}
     meta = {k: v for k, v in zip(_ORDER, position, strict=True) if v is not None}
     meta["client_authored"] = False
     return {"type": "response_item", "payload": body, "metadata": meta}
@@ -442,30 +449,40 @@ def _assemble(
 _Invoke = Callable[[str, _Payload], Awaitable[Any]]
 
 
-def _tool(tool: object) -> tuple[_Payload, _Invoke]:
+def _tool(tool: object, *, allow_delegation: bool = True) -> tuple[_Payload, _Invoke]:
     if type(tool) is FunctionTool:
         if tool.defer_loading:
             raise ValueError("Model steps do not support defer_loading")
+        if tool.needs_approval or tool._mcp_review(False) is not None or tool._has_policy:
+            raise ValueError("Expected a manual async function tool without policies")
+        spec = {
+            "name": tool.name,
+            "description": tool.description,
+            "type": "function",
+            "inputSchema": tool.parameters,
+        }
         handler = tool.handler
+        if type(handler) is _AgentToolHandler:
+            if not allow_delegation:
+                raise ValueError("Model step children cannot delegate to other agents")
+            child = handler.model_step_agent
+            if child is None:
+                raise ValueError("Model step agent tools cannot use executors or custom extractors")
+            child_settings, _ = _settings(child, allow_delegation=False)
+            _params(child_settings)
+            # The SDK's async binding retains the original argument validator.
+            handler = handler.default
         # A decorated synchronous tool may offload work to an executor during replay.
         if (
             not inspect.iscoroutinefunction(handler)
             or getattr(handler, "_invoke_with_check", None) is not None
-            or tool.needs_approval
-            or tool._mcp_review(False) is not None
-            or tool._has_policy
         ):
             raise ValueError("Expected a manual async function tool without policies")
 
         async def invoke_native(_call_id: str, arguments: _Payload) -> Any:
             return await handler(arguments)
 
-        return {
-            "name": tool.name,
-            "description": tool.description,
-            "type": "function",
-            "inputSchema": tool.parameters,
-        }, invoke_native
+        return spec, invoke_native
 
     # Existing integrations use Classic function tools to schedule their own activities.
     from openai_agents.classic import FunctionTool as ClassicTool
@@ -508,7 +525,7 @@ def _tool(tool: object) -> tuple[_Payload, _Invoke]:
     }, invoke_classic
 
 
-def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
+def _settings(agent: Agent, *, allow_delegation: bool = True) -> tuple[_Payload, _Invokers]:
     if agent.provider is not None:
         raise ValueError("Model steps do not support agent provider overrides")
     if agent.output_type is not None:
@@ -520,6 +537,7 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
         or agent.subagents not in (False, None)
         or agent.subagent_roles
         or agent.hooks
+        or agent.handoffs
         or agent.guardian
         or agent.approval_handler is not None
         or agent.approval_policy not in (None, "never")
@@ -530,13 +548,16 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
     if agent.auto_compact_token_limit is not None:
         raise ValueError("Model steps do not support auto_compact_token_limit")
     invokers = {}
+    specialists: set[str] = set()
     tools = []
     for tool in agent.tools:
-        spec, invoke = _tool(tool)
+        spec, invoke = _tool(tool, allow_delegation=allow_delegation)
         name = spec["name"]
         if not name or name in invokers:
             raise ValueError("Empty or duplicate workflow tool name")
         invokers[name] = invoke
+        if type(tool) is FunctionTool and type(tool.handler) is _AgentToolHandler:
+            specialists.add(name)
         tools.append(spec)
     settings: _Payload = {
         "model": agent.model,
@@ -551,7 +572,7 @@ def _settings(agent: Agent) -> tuple[_Payload, dict[str, _Invoke]]:
         settings["prompt_cache_key"] = agent.prompt_cache_key
     if agent.prompt_cache_ttl is not None:
         settings["prompt_cache_ttl"] = agent.prompt_cache_ttl
-    return settings, invokers
+    return settings, _Invokers(invokers, agent._function_limit(default=None), specialists)
 
 
 def _params(settings: _Payload) -> _Payload:
@@ -602,12 +623,15 @@ class _Invokers:
 
     functions: dict[str, _Invoke]
     limit: int | None
+    specialists: set[str]
 
 
 async def _invoke_batch(calls: list[_Payload], invokers: _Invokers) -> list[_Payload]:
     # Check the whole batch before starting any workflow callbacks.
     if not calls or any(call["name"] not in invokers.functions for call in calls):
         raise RunError("Unexpected workflow tool", code="invalid_step")
+    if invokers.specialists and sum(call["name"] in invokers.specialists for call in calls) > 2:
+        raise RunError("At most two specialist calls per response", code="invalid_step")
 
     async def invoke(call: _Payload) -> _Payload:
         try:
@@ -649,8 +673,7 @@ async def _invoke_batch(calls: list[_Payload], invokers: _Invokers) -> list[_Pay
 
 async def _run(execute: _Execute, agent: Agent, prompt: str, max_turns: int | None) -> RunResult:
     try:
-        settings, functions = _settings(agent)
-        invokers = _Invokers(functions, agent._function_limit(default=None))
+        settings, invokers = _settings(agent)
         _params(settings)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Expected a nonempty text prompt")

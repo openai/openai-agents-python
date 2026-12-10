@@ -486,13 +486,15 @@ def test_call_id_reused_in_later_batch_stops_before_callbacks(mock_model):
     assert seen == ["first"] and len(mock_model.requests) == 2
 
 
-def test_restore_keeps_reasoning_and_resumes_final_state(mock_model):
+@pytest.mark.parametrize("fields", [{}, {"content": []}], ids=["omitted", "empty"])
+def test_restore_keeps_reasoning_and_resumes_final_state(mock_model, fields):
     async def lookup(args):
         return args["key"]
 
     agent = _agent(lookup)
     mock_model.respond(
-        {"type": "reasoning", "summary": [], "encrypted_content": "opaque-fixture"}, _call("first")
+        {"type": "reasoning", "summary": [], "encrypted_content": "opaque-fixture", **fields},
+        _call("first"),
     )
     mock_model.respond(_call("next"))
     mock_model.reply("done")
@@ -802,3 +804,194 @@ def test_read_tool_output_with_legacy_step_metadata(attributed):
     if attributed:
         expected["mcp_attribution"] = {"status": "none"}
     assert row["metadata"] == expected
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_specialist_limit_spans_aliases_before_any_callback(mock_model, count):
+    effects = []
+
+    async def lookup(args):
+        effects.append(args["key"])
+        return "receipt"
+
+    manager = _agent(lookup)
+    manager.max_function_tool_concurrency = 1
+    child = Agent(model="test")
+    calls = [_call("first")]
+    for name in ("research", "check", "verify")[:count]:
+        manager.tools.append(child.as_tool(name, "Check a record.", max_turns=1))
+        calls.append({**_call(name, name=name), "arguments": json.dumps({"input": name})})
+    mock_model.respond(*calls)
+    with use_model_steps(run_model_step):
+        if count == 3:
+            with pytest.raises(RunError, match="specialist") as error:
+                asyncio.run(manager.run("Check records."))
+            assert error.value.code == "invalid_step"
+            assert effects == [] and len(mock_model.requests) == 1
+        else:
+            for _ in range(count):
+                mock_model.reply("Checked.")
+            mock_model.reply("Done.")
+            result = asyncio.run(manager.run("Check records."))
+            assert result.output_text == "Done."
+            assert len(result.usage.responses) == 2
+            assert effects == ["first"] and len(mock_model.requests) == 4
+
+
+def test_bound_specialist_replays_independent_conversations(mock_model):
+    recorded = []
+
+    async def run(replay):
+        history = iter(recorded)
+
+        async def execute(request):
+            if replay:
+                expected, result = next(history)
+                assert request == expected
+                return deepcopy(result)
+            result = await run_model_step(request)
+            recorded.append((deepcopy(request), deepcopy(result)))
+            return result
+
+        child = Agent(model="test", instructions="Specialist instructions.")
+        manager = Agent(model="test", tools=[child.as_tool("research", "Research.", max_turns=4)])
+        with use_model_steps(execute):
+            return await manager.run("Manage both.", max_turns=6)
+
+    mock_model.call("research", {"input": "First private question."})
+    mock_model.reply("First private answer.")
+    mock_model.call("research", {"input": "Second private question."})
+    mock_model.reply("Second private answer.")
+    mock_model.reply("Finished.")
+    result = asyncio.run(run(False))
+    assert asyncio.run(run(True)) == result
+    assert result.output_text == "Finished."
+    assert len(result.usage.responses) == 3
+    assert len(mock_model.requests) == 5
+    assert "First private" not in str(mock_model.requests[3]["input"])
+    assert "Second private question." in str(mock_model.requests[3]["input"])
+    assert "Second private answer." in str(mock_model.requests[4]["input"])
+    assert len({request["prompt_cache_key"] for request in mock_model.requests}) == 3
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "executor",
+        "extractor",
+        "approval",
+        "handoff",
+        "nested",
+        "cycle",
+        "provider",
+        "child_policy",
+        "decorated",
+    ],
+)
+def test_specialist_invalid_settings_fail_before_parent_dispatch(case):
+    from openai_agents.codex import ResponsesProvider
+
+    effects = []
+
+    async def unexpected(*_args):
+        effects.append("called")
+        raise AssertionError("Invalid configuration must not run callbacks or inference")
+
+    child = Agent(model="test")
+    options = {}
+    if case == "executor":
+        options["workspace"] = "."
+    elif case == "extractor":
+        options["custom_output_extractor"] = unexpected
+    elif case == "approval":
+        options["needs_approval"] = unexpected
+    elif case == "handoff":
+        child.handoffs = [Agent(model="test")]
+    elif case == "nested":
+        child.tools = [Agent(model="test").as_tool("nested", "Nested.")]
+    elif case == "cycle":
+        child.tools = [child.as_tool("cycle", "Cycle.")]
+    elif case == "provider":
+        child.provider = ResponsesProvider(base_url="http://127.0.0.1:1/v1", api_key="synthetic")
+    elif case == "child_policy":
+        child.approval_handler = unexpected
+    elif case == "decorated":
+
+        @function_tool
+        async def ordinary() -> str:
+            effects.append("decorated")
+            return "Never."
+
+        child.tools = [ordinary]
+    manager = Agent(model="test", tools=[child.as_tool("research", "Research.", **options)])
+    with use_model_steps(unexpected), pytest.raises(RunError):
+        asyncio.run(manager.run("Manage."))
+    assert effects == []
+
+
+@pytest.mark.parametrize("case", ["limit", "empty", "arguments", "activity"])
+def test_specialist_errors_do_not_resample_parent(mock_model, case):
+    from openai_agents.codex import MaxTurnsExceeded
+
+    async def lookup(_arguments):
+        if case == "activity":
+            raise LookupError("Synthetic activity failure")
+        return "Found."
+
+    tool = FunctionTool(name="lookup", description="Lookup.", parameters={}, handler=lookup)
+    child = Agent(model="test", tools=[tool])
+    manager = Agent(model="test", tools=[child.as_tool("research", "Research.", max_turns=1)])
+    arguments = {"input": "Research."}
+    if case == "arguments":
+        arguments["workspace"] = "untrusted"
+    mock_model.call("research", arguments)
+    if case in ("limit", "activity"):
+        mock_model.call("lookup", {})
+    elif case == "empty":
+        mock_model.reply("")
+    expected = {
+        "limit": MaxTurnsExceeded,
+        "empty": RunError,
+        "arguments": RunError,
+        "activity": LookupError,
+    }[case]
+    with use_model_steps(run_model_step), pytest.raises(expected) as failure:
+        asyncio.run(manager.run("Manage.", max_turns=8))
+    if case == "empty":
+        assert failure.value.code == "unsupported_step"
+    assert len(mock_model.requests) == (1 if case == "arguments" else 2)
+
+
+def test_specialist_cancellation_drains_child_callback(mock_model):
+    # Controlled suspension verifies cleanup while a real nested run remains active.
+    mock_model.call("research", {"input": "Wait for evidence."})
+    mock_model.call("lookup", {})
+
+    async def run():
+        started = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def lookup(_arguments):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cleaned.set()
+
+        tool = FunctionTool(name="lookup", description="Lookup.", parameters={}, handler=lookup)
+        child = Agent(model="test", tools=[tool])
+        manager = Agent(model="test", tools=[child.as_tool("research", "Research.")])
+        with use_model_steps(run_model_step):
+            pending = asyncio.create_task(manager.run("Manage."))
+            try:
+                await started.wait()
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+                assert cleaned.is_set()
+            finally:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(run(), timeout=10))
+    assert len(mock_model.requests) == 2

@@ -43,6 +43,7 @@ class _AgentToolHandler:
     bind: Callable[
         [ResponsesProvider | CallbackProvider | ChatGPTProvider | None, str | None], FunctionTool
     ]
+    model_step_agent: "Agent | None" = field(repr=False)
 
     def __call__(self, arguments: dict[str, Any]) -> str | Awaitable[str]:
         return self.default(arguments)
@@ -414,6 +415,7 @@ class Agent:
         workspace: str | PathLike[str] | None = None,
         sandbox: Sandbox | None = None,
         custom_output_extractor: Callable[[RunResult], str | Awaitable[str]] | None = None,
+        max_turns: int | None = _DEFAULT_MAX_TURNS,
     ) -> FunctionTool:
         """Expose this agent as a returning tool with one string `input` argument.
 
@@ -428,6 +430,8 @@ class Agent:
 
         A trusted output extractor can inspect the completed result and validate its returned text.
 
+        `max_turns` limits each child invocation independently of the caller's budget.
+
         Errors and cancellation follow the function-tool and agent run lifecycle.
 
         The application owns durable nested resume, execution limits, and completion verification.
@@ -435,6 +439,8 @@ class Agent:
         `workspace=path` and `sandbox=box` are deprecated. Use
         `environment=LocalEnvironment(workspace_directory=path)` or `environment=box`.
         """
+
+        _validate_max_turns(max_turns)
 
         def bind(
             provider: ResponsesProvider | CallbackProvider | ChatGPTProvider | None,
@@ -454,6 +460,7 @@ class Agent:
                     sandbox=sandbox,
                     provider=provider,
                     codex_home=codex_home,
+                    max_turns=max_turns,
                 )
                 if custom_output_extractor is not None:
                     output = custom_output_extractor(result)
@@ -461,13 +468,26 @@ class Agent:
                         return await output
                     return output
                 if result.output_text is None:
+                    if _model_steps.get() is not None:
+                        raise RunError(
+                            "Agent tool completed without a final message", code="missing_output"
+                        )
                     raise EngineError("Agent tool completed without a final message")
                 return result.output_text
 
             return run_agent
 
         tool = bind(None)
-        tool.handler = _AgentToolHandler(tool._handler_for_call(None), bind)
+        # Only a plain text child can use the caller's model-step dispatcher.
+        supports_steps = (
+            (environment is ... or environment is None)
+            and workspace is None
+            and sandbox is None
+            and custom_output_extractor is None
+        )
+        tool.handler = _AgentToolHandler(
+            tool._handler_for_call(None), bind, self if supports_steps else None
+        )
         return tool
 
     def _function_limit(self, default: int | None) -> int | None:

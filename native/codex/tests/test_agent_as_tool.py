@@ -498,3 +498,28 @@ def test_child_refusal_without_final_text_fails_without_dispatch_retry(mock_mode
 
     asyncio.run(asyncio.wait_for(run(), timeout=20))
     assert len(mock_model.requests) == 2
+
+
+@pytest.mark.parametrize("limit", [-1, True, 1.5])
+def test_agent_tool_rejects_invalid_turn_limit(limit):
+    with pytest.raises(ValueError, match="max_turns"):
+        Agent(model="fixture").as_tool("specialist", "Answer.", max_turns=limit)
+
+
+def test_agent_tool_turn_limit_is_independent_of_manager(mock_model):
+    from openai_agents.codex import MaxTurnsExceeded, ToolError, function_tool
+
+    @function_tool
+    async def lookup() -> str:
+        return "Evidence."
+
+    mock_model.call("specialist", {"input": "Find evidence."})
+    mock_model.call("lookup", {})
+    child = Agent(model="fixture", tools=[lookup])
+    manager = Agent(
+        model="fixture", tools=[child.as_tool("specialist", "Find evidence.", max_turns=1)]
+    )
+    with pytest.raises(ToolError) as failure:
+        asyncio.run(manager.run("Delegate.", max_turns=8))
+    assert isinstance(failure.value.__cause__, MaxTurnsExceeded)
+    assert len(mock_model.requests) == 2

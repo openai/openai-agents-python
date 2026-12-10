@@ -70,6 +70,11 @@ jobs:
           echo "31705ce8cb83d9144bc798fb0cf60405133b7a52ac970ccc8c6338e2fd1b1b0a  $cli/temporal.tar.gz" | sha256sum --check
           tar -xzf "$cli/temporal.tar.gz" -C "$cli" temporal
           wheel=(dist/*.whl)
-          PATH="$cli:$PATH" uv run --isolated --no-project --with "${wheel[0]}" \
-            --with 'temporalio[openai-agents,opentelemetry]==1.28.0' \
-            python -I examples/codex/temporal_replay.py
+          export PATH="$cli:$PATH"
+          uv venv --python 3.12 "$RUNNER_TEMP/temporal-env"
+          python="$RUNNER_TEMP/temporal-env/bin/python"
+          uv pip install --python "$python" "${wheel[0]}" \
+            'temporalio[openai-agents,opentelemetry]==1.28.0' 'pytest>=9.0.3'
+          uv pip check --python "$python"
+          "$python" -I examples/codex/temporal_replay.py
+          "$python" -I -m pytest native/codex/temporal_tests
