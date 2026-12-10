@@ -2,6 +2,7 @@ import asyncio
 import gc
 import json
 import time
+from typing import Literal
 
 import pytest
 from openai.types.responses import ResponseCompletedEvent
@@ -130,7 +131,9 @@ async def test_cancel_before_streaming(
     model = ScriptedModel()
     agent = Agent(name="Joker", model=model)
     result = Runner.run_streamed(agent, input="Please tell me 5 jokes.")
-    result.cancel()  # Cancel before streaming
+    result.cancel()  # Cancel before streaming.
+    result.cancel(mode="after_turn")
+    result.cancel()
     events = [e async for e in result.stream_events()]
     gc.collect()
 
@@ -337,9 +340,20 @@ async def test_falsy_input_guardrail_exception_is_surfaced_after_stream() -> Non
 
 
 @pytest.mark.asyncio
-async def test_cancel_with_pending_parallel_input_guardrail_finishes_cleanup() -> None:
+@pytest.mark.parametrize(
+    "cancel_sequence",
+    [[], ["immediate"], ["after_turn", "immediate"]],
+    ids=["once", "during-cleanup", "mixed-during-cleanup"],
+)
+@pytest.mark.parametrize("escalate", [False, True], ids=["immediate", "after-turn-first"])
+async def test_cancel_with_pending_parallel_input_guardrail_finishes_cleanup(
+    cancel_sequence: list[Literal["immediate", "after_turn"]],
+    escalate: bool,
+) -> None:
     guardrail_started = asyncio.Event()
     tool_started = asyncio.Event()
+    disposal_started = asyncio.Event()
+    allow_disposal = asyncio.Event()
     disposed: list[FakeComputer] = []
 
     @input_guardrail
@@ -358,10 +372,15 @@ async def test_cancel_with_pending_parallel_input_guardrail_finishes_cleanup() -
     def create_fake_computer(*, run_context) -> FakeComputer:
         return FakeComputer()
 
+    async def dispose(*, run_context, computer: FakeComputer) -> None:
+        disposal_started.set()
+        await allow_disposal.wait()
+        disposed.append(computer)
+
     computer_tool = ComputerTool(
         computer=ComputerProvider[FakeComputer](
             create=create_fake_computer,
-            dispose=lambda *, run_context, computer: disposed.append(computer),
+            dispose=dispose,
         )
     )
     agent = Agent(
@@ -379,13 +398,20 @@ async def test_cancel_with_pending_parallel_input_guardrail_finishes_cleanup() -
     consumer = asyncio.create_task(consume())
     try:
         await asyncio.wait_for(tool_started.wait(), timeout=2)
+        if escalate:
+            result.cancel(mode="after_turn")
         result.cancel()
+        await asyncio.wait_for(disposal_started.wait(), timeout=2)
+        for mode in cancel_sequence:
+            result.cancel(mode=mode)
+        allow_disposal.set()
         await asyncio.wait_for(consumer, timeout=2)
         assert len(disposed) == 1
         events = fetch_events()
         assert events.count("trace_start") == events.count("trace_end") == 1
         assert events.count("span_start") == events.count("span_end")
     finally:
+        allow_disposal.set()
         result.cancel()
         assert result.run_loop_task is not None
         await asyncio.gather(consumer, result.run_loop_task, return_exceptions=True)
