@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import json
 import weakref
@@ -92,6 +93,7 @@ from ..util._json import _to_dump_compatible
 from ..version import __version__
 from ._openai_retry import get_openai_retry_advice
 from ._openai_websocket import (
+    await_openai_websocket_handshake,
     get_openai_websocket_logger,
     merge_openai_client_websocket_headers,
     prepare_openai_client_websocket_base_url,
@@ -1187,7 +1189,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             OpenAIResponsesWebSocketOptions, dict(websocket_options or {})
         )
         self._ws_connection: Any | None = None
-        self._ws_connection_identity: tuple[str, tuple[tuple[str, str], ...]] | None = None
+        self._ws_connection_identity: bytes | None = None
         self._ws_connection_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self._ws_request_lock: asyncio.Lock | None = None
         self._ws_request_lock_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = (
@@ -1352,12 +1354,14 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             prompt=prompt,
         )
 
+        events = self._iter_websocket_response_events(create_kwargs)
+        create_kwargs = {}
         if stream:
-            return self._iter_websocket_response_events(create_kwargs)
+            return events
 
         final_response: Response | None = None
         terminal_event_type: str | None = None
-        async for event in self._iter_websocket_response_events(create_kwargs):
+        async for event in events:
             event_type = getattr(event, "type", None)
             if isinstance(event, ResponseCompletedEvent):
                 final_response = event.response
@@ -1546,6 +1550,9 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                         raise wrapped_disconnect from exc
                     raise
         finally:
+            create_kwargs = {}
+            request_headers = {}
+            ws_url = ""
             request_lock.release()
 
     def _should_wrap_pre_event_websocket_disconnect(self, exc: Exception) -> bool:
@@ -1684,39 +1691,44 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         request_close_generation: int | None = None,
     ) -> Any:
         running_loop = asyncio.get_running_loop()
-        identity = (
-            ws_url,
-            tuple(sorted((str(key).lower(), str(value)) for key, value in headers.items())),
-        )
+        identity = hashlib.sha256(
+            json.dumps(
+                [ws_url, sorted((str(key).lower(), str(value)) for key, value in headers.items())]
+            ).encode()
+        ).digest()
 
-        if (
-            request_close_generation is not None
-            and self._ws_client_close_generation != request_close_generation
-        ):
-            raise _websocket_close_invalidation_error()
-
-        if self._ws_connection is not None and self._ws_connection_identity == identity:
+        try:
             if (
-                self._ws_connection_loop_ref is not None
-                and self._ws_connection_loop_ref() is running_loop
-                and self._is_websocket_connection_reusable(self._ws_connection)
+                request_close_generation is not None
+                and self._ws_client_close_generation != request_close_generation
             ):
-                return self._ws_connection
-        if self._ws_connection is not None:
-            await self._drop_websocket_connection()
-        if (
-            request_close_generation is not None
-            and self._ws_client_close_generation != request_close_generation
-        ):
-            raise _websocket_close_invalidation_error()
-        self._ws_connection = await self._open_websocket_connection(
-            ws_url,
-            headers,
-            connect_timeout=connect_timeout,
-        )
-        self._ws_connection_identity = identity
-        self._ws_connection_loop_ref = weakref.ref(running_loop)
-        return self._ws_connection
+                raise _websocket_close_invalidation_error()
+
+            if self._ws_connection is not None and self._ws_connection_identity == identity:
+                if (
+                    self._ws_connection_loop_ref is not None
+                    and self._ws_connection_loop_ref() is running_loop
+                    and self._is_websocket_connection_reusable(self._ws_connection)
+                ):
+                    return self._ws_connection
+            if self._ws_connection is not None:
+                await self._drop_websocket_connection()
+            if (
+                request_close_generation is not None
+                and self._ws_client_close_generation != request_close_generation
+            ):
+                raise _websocket_close_invalidation_error()
+            self._ws_connection = await self._open_websocket_connection(
+                ws_url,
+                headers,
+                connect_timeout=connect_timeout,
+            )
+            self._ws_connection_identity = identity
+            self._ws_connection_loop_ref = weakref.ref(running_loop)
+            return self._ws_connection
+        finally:
+            headers = {}
+            ws_url = ""
 
     def _is_websocket_connection_reusable(self, connection: Any) -> bool:
         try:
@@ -1840,10 +1852,12 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         if "max_size" in self._websocket_options:
             connect_kwargs["max_size"] = self._websocket_options["max_size"]
 
-        return await connect(
-            ws_url,
-            **connect_kwargs,
-        )
+        try:
+            return await await_openai_websocket_handshake(lambda: connect(ws_url, **connect_kwargs))
+        finally:
+            headers = {}
+            connect_kwargs = {}
+            ws_url = ""
 
 
 @dataclass

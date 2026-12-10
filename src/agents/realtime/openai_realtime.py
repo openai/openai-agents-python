@@ -102,7 +102,10 @@ from agents.util._types import MaybeAwaitable
 from .. import _debug
 from ..exceptions import UserError
 from ..logger import log_model_and_tool_action_warning, logger
-from ..models._openai_websocket import get_openai_websocket_logger
+from ..models._openai_websocket import (
+    await_openai_websocket_handshake,
+    get_openai_websocket_logger,
+)
 from ..run_context import RunContextWrapper, TContext
 from ..tracing import get_trace_provider
 from ..usage import Usage
@@ -671,6 +674,10 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             self.model = previous_model
             raise
         finally:
+            api_key = None
+            headers = {}
+            url = ""
+            options = {}
             self._connection_attempt_active = False
 
     async def _create_websocket_connection(
@@ -706,7 +713,14 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             if "max_size" in transport_config:
                 connect_kwargs["max_size"] = transport_config["max_size"]
 
-        return await websockets.connect(url, **connect_kwargs)
+        try:
+            return await await_openai_websocket_handshake(
+                lambda: websockets.connect(url, **connect_kwargs)
+            )
+        finally:
+            headers = {}
+            connect_kwargs = {}
+            url = ""
 
     async def _send_tracing_config(
         self, tracing_config: RealtimeModelTracingConfig | Literal["auto"] | None

@@ -15,6 +15,7 @@ from ... import _debug
 from ...exceptions import AgentsException, UserError
 from ...logger import logger
 from ...models._openai_websocket import (
+    OpenAIWebSocketHandshakeContext,
     get_openai_websocket_logger,
     merge_openai_client_websocket_headers,
     prepare_openai_client_websocket_base_url,
@@ -433,10 +434,12 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
     async def _process_websocket_connection(self) -> None:
         try:
             await refresh_openai_client_api_key_if_supported(self._client)
-            async with websockets.connect(
-                _prepare_websocket_url(self._client),
-                additional_headers=_prepare_websocket_headers(self._client),
-                logger=get_openai_websocket_logger(),
+            async with OpenAIWebSocketHandshakeContext(
+                lambda: websockets.connect(
+                    _prepare_websocket_url(self._client),
+                    additional_headers=_prepare_websocket_headers(self._client),
+                    logger=get_openai_websocket_logger(),
+                )
             ) as ws:
                 await self._setup_connection(ws)
                 self._process_events_task = asyncio.create_task(self._handle_events())
