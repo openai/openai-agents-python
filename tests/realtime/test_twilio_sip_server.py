@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from openai import APIStatusError
 from websockets.exceptions import ConnectionClosedError
 
@@ -38,6 +38,53 @@ def twilio_server(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     module = importlib.reload(module)
     monkeypatch.setattr(module, "active_call_tasks", {})
     return module
+
+
+def _webhook_request(*chunks: bytes) -> Request:
+    receive = AsyncMock(
+        side_effect=[
+            {"type": "http.request", "body": chunk, "more_body": i < len(chunks)}
+            for i, chunk in enumerate(chunks, 1)
+        ]
+    )
+    return Request({"type": "http", "headers": [(b"x-test", b"kept")]}, receive)
+
+
+@pytest.mark.asyncio
+async def test_webhook_verifies_exact_bytes_at_limit(
+    monkeypatch: pytest.MonkeyPatch, twilio_server: ModuleType
+) -> None:
+    monkeypatch.setattr(twilio_server, "MAX_WEBHOOK_BYTES", 4)
+    unwrap = Mock(return_value=Mock(type="other.event"))
+    twilio_server.client.webhooks.unwrap = unwrap
+    request = _webhook_request(b"{ ", b"}\n")
+
+    response = await twilio_server.openai_webhook(request)
+
+    assert response.status_code == 200
+    unwrap.assert_called_once_with(b"{ }\n", request.headers)
+
+
+@pytest.mark.asyncio
+async def test_webhook_stops_reading_on_overflow_before_verification(
+    monkeypatch: pytest.MonkeyPatch, twilio_server: ModuleType
+) -> None:
+    monkeypatch.setattr(twilio_server, "MAX_WEBHOOK_BYTES", 4)
+    receive = AsyncMock(
+        side_effect=[
+            {"type": "http.request", "body": b"123", "more_body": True},
+            {"type": "http.request", "body": b"45", "more_body": True},
+            AssertionError("The handler should stop reading at the limit."),
+        ]
+    )
+    request = Request({"type": "http", "headers": []}, receive)
+
+    with pytest.raises(HTTPException) as caught:
+        await twilio_server.openai_webhook(request)
+
+    assert caught.value.status_code == 413
+    twilio_server.client.webhooks.unwrap.assert_not_called()
+    twilio_server.client.post.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -240,7 +287,7 @@ async def test_webhook_observes_only_accepted_calls_and_omits_provider_error_det
     event = Mock(type="realtime.call.incoming")
     event.data.call_id = "call-test"
     twilio_server.client.webhooks.unwrap = Mock(return_value=event)
-    request = Mock(body=AsyncMock(return_value=b""), headers={})
+    request = _webhook_request(b"")
     # Exercise webhook task scheduling without connecting an observer to a real call.
     observer = AsyncMock()
     monkeypatch.setattr(twilio_server, "observe_call", observer)
