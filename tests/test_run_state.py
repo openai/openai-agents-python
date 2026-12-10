@@ -7051,18 +7051,22 @@ class TestRunStateSerializationEdgeCases:
                 self.handoff = _Tool("handoff_tool")
                 self.tool_call = {"type": "function_call", "call_id": "handoff-call"}
 
-        class _MCPRequest:
-            def __init__(self):
-                self.request_item = {"type": "mcp_approval_request"}
-
-                class _MCPTool:
-                    def __init__(self):
-                        self.name = "mcp_tool"
-
-                    def to_json(self) -> dict[str, str]:
-                        return {"name": self.name}
-
-                self.mcp_tool = _MCPTool()
+        mcp_request = ToolRunMCPApprovalRequest(
+            request_item=McpApprovalRequest(
+                id="req123",
+                type="mcp_approval_request",
+                name="mcp_tool",
+                server_label="test_server",
+                arguments="{}",
+            ),
+            mcp_tool=HostedMCPTool(
+                tool_config=Mcp(
+                    type="mcp",
+                    server_label="test_server",
+                    server_url="https://test.example/mcp",
+                )
+            ),
+        )
 
         processed_response = ProcessedResponse(
             new_items=[],
@@ -7086,7 +7090,7 @@ class TestRunStateSerializationEdgeCases:
                 [_Action("apply_patch_tool", "apply_patch_tool", "patch-call")],
             ),
             tools_used=[],
-            mcp_approval_requests=cast(list[ToolRunMCPApprovalRequest], [_MCPRequest()]),
+            mcp_approval_requests=[mcp_request],
             interruptions=[],
         )
 
@@ -7104,7 +7108,10 @@ class TestRunStateSerializationEdgeCases:
         assert serialized["functions"][0]["tool"]["name"] == "func_tool"
         assert serialized["functions"][0]["tool_call"]["call_id"] == "func-call"
         assert serialized["handoffs"][0]["handoff"]["tool_name"] == "handoff_tool"
-        assert serialized["mcp_approval_requests"][0]["mcp_tool"]["name"] == "mcp_tool"
+        assert serialized["mcp_approval_requests"][0]["mcp_tool"] == {
+            "name": "hosted_mcp",
+            "server_label": "test_server",
+        }
 
     def test_serialize_tool_action_groups_preserves_synthetic_namespace_for_deferred_tools(self):
         """Deferred top-level function tool calls should keep their synthetic namespace."""
@@ -7440,7 +7447,7 @@ class TestRunStateSerializationEdgeCases:
         mcp_requests = last_processed.get("mcp_approval_requests", [])
         assert len(mcp_requests) == 1
         assert "request_item" in mcp_requests[0]
-        assert mcp_requests[0]["mcp_tool"]["name"] == "mcp_tool"
+        assert mcp_requests[0]["mcp_tool"] == {"name": "hosted_mcp", "server_label": "test_server"}
 
         # Ensure serialization is JSON-friendly for hosted MCP approvals.
         state.to_string()
@@ -11744,6 +11751,8 @@ async def test_hosted_mcp_approval_request_restores_matching_server_tool() -> No
             type="mcp",
             server_label="server-a",
             server_url="https://server-a.example/mcp",
+            authorization="placeholder-authorization",
+            headers={"X-Test": "placeholder-header"},
         )
     )
     server_b = HostedMCPTool(
@@ -11772,7 +11781,11 @@ async def test_hosted_mcp_approval_request_restores_matching_server_tool() -> No
         ]
     )
 
-    restored = await RunState.from_json(agent, state.to_json())
+    serialized = state.to_string()
+    assert "placeholder-authorization" not in serialized
+    assert "placeholder-header" not in serialized
+    assert "https://server-a.example/mcp" not in serialized
+    restored = await RunState.from_string(agent, serialized)
 
     assert restored._last_processed_response is not None
     restored_requests = restored._last_processed_response.mcp_approval_requests
