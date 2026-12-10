@@ -2907,6 +2907,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-plugin-host"
+version = "0.173.0"
+source = "git+https://github.com/openai/codex?tag=rust-v0.173.0#fcff6f6317b59220fa4a928b10c8f75cc706960d"
+dependencies = [
+ "codex-utils-process",
+ "codex-utils-pty",
+ "futures",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "codex-process-hardening"
 version = "0.173.0"
 source = "git+https://github.com/openai/codex?tag=rust-v0.173.0#fcff6f6317b59220fa4a928b10c8f75cc706960d"
@@ -8090,6 +8105,7 @@ dependencies = [
  "codex-history",
  "codex-login",
  "codex-models-manager",
+ "codex-plugin-host",
  "codex-prompts",
  "codex-protocol",
  "codex-skills",

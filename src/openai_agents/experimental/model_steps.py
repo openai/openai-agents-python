@@ -449,8 +449,16 @@ def _assemble(
 _Invoke = Callable[[str, _Payload], Awaitable[Any]]
 
 
+@dataclass(kw_only=True)
+class _StepTool(FunctionTool):
+    """A workflow-only tool that forwards the original call ID to another invoker."""
+
+    invoke: _Invoke
+    is_catalog_browse: bool = False
+
+
 def _tool(tool: object, *, allow_delegation: bool = True) -> tuple[_Payload, _Invoke]:
-    if type(tool) is FunctionTool:
+    if type(tool) is FunctionTool or type(tool) is _StepTool:
         if tool.defer_loading:
             raise ValueError("Model steps do not support defer_loading")
         if tool.needs_approval or tool._mcp_review(False) is not None or tool._has_policy:
@@ -461,6 +469,8 @@ def _tool(tool: object, *, allow_delegation: bool = True) -> tuple[_Payload, _In
             "type": "function",
             "inputSchema": tool.parameters,
         }
+        if type(tool) is _StepTool:
+            return {**spec, "strict": True}, tool.invoke
         handler = tool.handler
         if type(handler) is _AgentToolHandler:
             if not allow_delegation:
@@ -549,6 +559,7 @@ def _settings(agent: Agent, *, allow_delegation: bool = True) -> tuple[_Payload,
         raise ValueError("Model steps do not support auto_compact_token_limit")
     invokers = {}
     specialists: set[str] = set()
+    browsers: set[str] = set()
     tools = []
     for tool in agent.tools:
         spec, invoke = _tool(tool, allow_delegation=allow_delegation)
@@ -558,6 +569,8 @@ def _settings(agent: Agent, *, allow_delegation: bool = True) -> tuple[_Payload,
         invokers[name] = invoke
         if type(tool) is FunctionTool and type(tool.handler) is _AgentToolHandler:
             specialists.add(name)
+        if type(tool) is _StepTool and tool.is_catalog_browse:
+            browsers.add(name)
         tools.append(spec)
     settings: _Payload = {
         "model": agent.model,
@@ -572,7 +585,7 @@ def _settings(agent: Agent, *, allow_delegation: bool = True) -> tuple[_Payload,
         settings["prompt_cache_key"] = agent.prompt_cache_key
     if agent.prompt_cache_ttl is not None:
         settings["prompt_cache_ttl"] = agent.prompt_cache_ttl
-    return settings, _Invokers(invokers, agent._function_limit(default=None), specialists)
+    return settings, _Invokers(invokers, agent._function_limit(default=None), specialists, browsers)
 
 
 def _params(settings: _Payload) -> _Payload:
@@ -624,6 +637,7 @@ class _Invokers:
     functions: dict[str, _Invoke]
     limit: int | None
     specialists: set[str]
+    browsers: set[str]
 
 
 async def _invoke_batch(calls: list[_Payload], invokers: _Invokers) -> list[_Payload]:
@@ -632,6 +646,8 @@ async def _invoke_batch(calls: list[_Payload], invokers: _Invokers) -> list[_Pay
         raise RunError("Unexpected workflow tool", code="invalid_step")
     if invokers.specialists and sum(call["name"] in invokers.specialists for call in calls) > 2:
         raise RunError("At most two specialist calls per response", code="invalid_step")
+    if invokers.browsers and sum(call["name"] in invokers.browsers for call in calls) > 1:
+        raise RunError("At most one catalog query per response", code="invalid_step")
 
     async def invoke(call: _Payload) -> _Payload:
         try:

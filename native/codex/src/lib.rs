@@ -1,5 +1,6 @@
 //! Private PyO3 bridge. Each engine owns its queue, Codex thread tree and scratch directory.
 mod callbacks;
+mod catalog;
 mod children;
 mod events;
 mod graph;
@@ -257,6 +258,7 @@ async fn serve(
                     })
                 }
                 ("model_step", None) => harness::step::run(params, &paths, &mut stopped, &output).await,
+                ("catalog", None) => catalog::run(params, &paths, &mut stopped).await,
                 ("prepare", Some(opened)) => opened.prepare().await,
                 ("import_messages", Some(opened)) => opened.import_messages(params).await,
                 ("compact", Some(opened)) => {
