@@ -1101,12 +1101,15 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             source_audio_items = ((current_item_id, current_item_content_index or 0),)
 
         if current_item_id is None or elapsed_ms is None:
-            logger.debug(
-                "Skipping interrupt. Item id: %s, elapsed ms: %s, content index: %s",
-                current_item_id,
-                elapsed_ms,
-                current_item_content_index,
-            )
+            if _debug.DONT_LOG_MODEL_DATA:
+                logger.debug("Skipping interrupt because playback position is unavailable")
+            else:
+                logger.debug(
+                    "Skipping interrupt. Item id: %a, elapsed ms: %s, content index: %s",
+                    current_item_id[:128] if current_item_id is not None else None,
+                    elapsed_ms,
+                    current_item_content_index,
+                )
         else:
             current_item_content_index = current_item_content_index or 0
             if elapsed_ms >= 0:
@@ -1147,13 +1150,16 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                     except Exception as exc:
                         errors.append(("truncate_audio", exc))
             else:
-                logger.debug(
-                    "Didn't interrupt bc elapsed ms is < 0. Item id: %s, "
-                    "elapsed ms: %s, content index: %s",
-                    current_item_id,
-                    elapsed_ms,
-                    current_item_content_index,
-                )
+                if _debug.DONT_LOG_MODEL_DATA:
+                    logger.debug("Skipping interrupt because elapsed time is negative")
+                else:
+                    logger.debug(
+                        "Didn't interrupt bc elapsed ms is < 0. Item id: %a, "
+                        "elapsed ms: %s, content index: %s",
+                        current_item_id[:128],
+                        elapsed_ms,
+                        current_item_content_index,
+                    )
 
         if current_item_id is not None and elapsed_ms is not None:
             if response_scoped and event.response_id is not None:
@@ -1497,14 +1503,17 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                             playback_item_id, playback_content_index
                         )
                     ):
-                        logger.debug(
-                            "Skipping truncate because playback appears complete. Item id: %s, "
-                            "elapsed ms: %s, content index: %s, audio length ms: %s",
-                            playback_item_id,
-                            effective_elapsed_ms,
-                            playback_content_index,
-                            max_audio_ms,
-                        )
+                        if _debug.DONT_LOG_MODEL_DATA:
+                            logger.debug("Skipping truncate because playback appears complete")
+                        else:
+                            logger.debug(
+                                "Skipping truncate because playback appears complete. Item id: %a, "
+                                "elapsed ms: %s, content index: %s, audio length ms: %s",
+                                playback_item_id[:128],
+                                effective_elapsed_ms,
+                                playback_content_index,
+                                max_audio_ms,
+                            )
                     else:
                         if max_audio_ms is not None:
                             truncated_ms = min(truncated_ms, max_audio_ms)
