@@ -2362,6 +2362,10 @@
 
 
 
+
+
+
+
 <div class="doc doc-object doc-class">
 
 
@@ -2605,7 +2609,8 @@ agent instead. This display check runs after saving and cannot undo tool effects
         <p>Build replaceable display text from one turn's provisional events.</p>
 <p>Pass every event to <code>update</code> and replace the displayed text with each returned snapshot.
 Do not append snapshots.</p>
-<p>Deltas appear immediately; a retry removes unfinished messages, including divergent drafts.
+<p>Deltas appear immediately. A retry or the end of the turn clears unfinished text.
+A new assistant message also clears it because Codex can retry without a notice.
 Completed messages remain, separated by a blank line.</p>
 <p>This display helper leaves source events unchanged and does not validate or accept text.
 Use <code>accept_output</code> when text needs application approval. Create a new instance for each turn.</p>
