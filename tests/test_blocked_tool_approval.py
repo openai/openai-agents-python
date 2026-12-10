@@ -347,3 +347,50 @@ async def test_marker_before_tool_body_is_blocked_without_claiming_body_ran() ->
     assert state.get_blocked_tool_approval_call_id(state.get_interruptions()[0]) == "outer"
     assert starts == []
     assert state.to_json() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [False, True], ids=["live", "restored"])
+async def test_nested_approval_inspection_reuses_descendant_resolution(
+    restore: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A small nested run must not repeatedly rescan the same descendant approval."""
+    starts: list[int] = []
+
+    @function_tool(needs_approval=True)
+    async def work(number: int) -> str:
+        starts.append(number)
+        return str(number)
+
+    parent = Agent(
+        name="leaf",
+        model=_model(
+            *(function_call("work", {"number": i}, call_id=f"work-{i}") for i in range(3))
+        ),
+        tools=[work],
+    )
+    for level in range(4):
+        delegate = parent.as_tool(f"delegate_{level}", "Delegate work.")
+        parent = Agent(
+            name=f"parent_{level}",
+            model=_model(function_call(delegate.name, {"input": "go"}, call_id=f"outer_{level}")),
+            tools=[delegate],
+        )
+    state = (await Runner.run(parent, "go", run_config=RunConfig(tracing_disabled=True))).to_state()
+    if restore:
+        state = await RunState.from_json(parent, state.to_json())
+    item = state.get_interruptions()[0]
+    before = state.to_json()
+    comparisons = 0
+    original_match = RunState._approval_items_match
+
+    def count_matches(*args: Any, **kwargs: Any) -> bool | None:
+        nonlocal comparisons
+        comparisons += 1
+        return original_match(*args, **kwargs)
+
+    monkeypatch.setattr(RunState, "_approval_items_match", staticmethod(count_matches))
+    assert state.get_blocked_tool_approval_call_id(item) is None
+    assert comparisons <= 100
+    assert state.to_json() == before
+    assert starts == []

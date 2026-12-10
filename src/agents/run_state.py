@@ -1333,6 +1333,8 @@ class RunState(Generic[TContext, TAgent]):
         approval_item: ToolApprovalItem,
         *,
         read_only: bool = False,
+        _nested_candidates_cache: dict[int, tuple[RunState[Any, Any], list[_NestedApprovalOwner]]]
+        | None = None,
     ) -> _NestedApprovalOwner | None:
         """Find the leaf approval and the immediate child result that published it."""
         if self._last_processed_response is None:
@@ -1341,41 +1343,56 @@ class RunState(Generic[TContext, TAgent]):
         from .agent_tool_state import get_agent_tool_resume_state, peek_agent_tool_run_result
         from .run_internal.run_steps import NextStepInterruption
 
-        nested_candidates: list[_NestedApprovalOwner] = []
-        for function_run in self._last_processed_response.functions:
-            pending_result = peek_agent_tool_run_result(
-                function_run.tool_call,
-                scope_id=self._agent_tool_state_scope_id,
-            )
-            interruptions = getattr(pending_result, "interruptions", None)
-            to_state = getattr(pending_result, "to_state", None)
-            if not isinstance(interruptions, list) or not callable(to_state):
-                continue
-            if read_only:
-                if not interruptions:
-                    continue
-                nested_state = get_agent_tool_resume_state(pending_result)
-                if isinstance(pending_result, _SerializedAgentToolRunResult):
-                    nested_state = pending_result._state
-                if not isinstance(nested_state, RunState):
-                    raise UserError("Cannot inspect tool: the nested pending state is unavailable")
-            else:
-                nested_state = to_state()
-            if not isinstance(nested_state, RunState) or nested_state is self:
-                continue
-            for candidate in interruptions:
-                if not isinstance(candidate, ToolApprovalItem):
-                    continue
-                recursive_owner = nested_state._find_nested_approval_owner(
-                    candidate, read_only=read_only
+        if _nested_candidates_cache is None:
+            _nested_candidates_cache = {}
+        cached = _nested_candidates_cache.get(id(self))
+        if cached is not None:
+            nested_candidates = cached[1]
+        else:
+            nested_candidates = []
+            for function_run in self._last_processed_response.functions:
+                pending_result = peek_agent_tool_run_result(
+                    function_run.tool_call,
+                    scope_id=self._agent_tool_state_scope_id,
                 )
-                leaf_state = recursive_owner.state if recursive_owner is not None else nested_state
-                leaf_item = recursive_owner.item if recursive_owner is not None else candidate
-                nested_candidates.append(
-                    _NestedApprovalOwner(
-                        leaf_state, leaf_item, pending_result, function_run.tool_call.call_id
+                interruptions = getattr(pending_result, "interruptions", None)
+                to_state = getattr(pending_result, "to_state", None)
+                if not isinstance(interruptions, list) or not callable(to_state):
+                    continue
+                if read_only:
+                    if not interruptions:
+                        continue
+                    nested_state = get_agent_tool_resume_state(pending_result)
+                    if isinstance(pending_result, _SerializedAgentToolRunResult):
+                        nested_state = pending_result._state
+                    if not isinstance(nested_state, RunState):
+                        raise UserError(
+                            "Cannot inspect tool: the nested pending state is unavailable"
+                        )
+                else:
+                    nested_state = to_state()
+                if not isinstance(nested_state, RunState) or nested_state is self:
+                    continue
+                for candidate in interruptions:
+                    if not isinstance(candidate, ToolApprovalItem):
+                        continue
+                    recursive_owner = nested_state._find_nested_approval_owner(
+                        candidate,
+                        read_only=read_only,
+                        _nested_candidates_cache=_nested_candidates_cache,
                     )
-                )
+                    leaf_state = (
+                        recursive_owner.state if recursive_owner is not None else nested_state
+                    )
+                    leaf_item = recursive_owner.item if recursive_owner is not None else candidate
+                    nested_candidates.append(
+                        _NestedApprovalOwner(
+                            leaf_state, leaf_item, pending_result, function_run.tool_call.call_id
+                        )
+                    )
+
+            # Retain the state with the candidates so its object ID cannot be reused.
+            _nested_candidates_cache[id(self)] = (self, nested_candidates)
 
         current_candidates = (
             self._current_step.interruptions
