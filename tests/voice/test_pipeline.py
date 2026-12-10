@@ -1749,6 +1749,160 @@ async def test_voicepipeline_run_multi_turn_split_words() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("turns", [[[""], ["Hello there."]], [["Hi."], [""], ["Hello there."]]])
+async def test_voicepipeline_turn_after_silent_output_has_own_lifecycle(
+    turns: list[list[str]],
+) -> None:
+    # Adapted from @Gaja1595's regression in #6623: queued transcripts must keep separate turns.
+    tts = ScriptedTTSModel([[b"\x01\x00"] for turn in turns if turn != [""]])
+    pipeline = VoicePipeline(
+        workflow=ScriptedVoiceWorkflow(turns),
+        stt_model=ScriptedSTTModel(sessions=[[str(i) for i in range(len(turns))]]),
+        tts_model=tts,
+    )
+    result = await pipeline.run(StreamedAudioInput())
+    events, _ = await asyncio.wait_for(extract_events(result), timeout=5)
+
+    expected: list[str] = []
+    for turn in turns:
+        expected.extend(["turn_started", *(["audio"] if turn != [""] else []), "turn_ended"])
+    assert events == [*expected, "session_ended"]
+    groups = [s for s in fetch_ordered_spans() if s.span_data.type == "speech_group"]
+    assert [s.span_data.input for s in groups] == ["".join(turn) for turn in turns]
+    assert all(s.ended_at is not None for s in groups)
+    tts.assert_complete()
+
+
+@pytest.mark.asyncio
+async def test_voicepipeline_waits_for_flushed_turn_close(monkeypatch) -> None:
+    # Scripted models provide the public pipeline; this gate controls dispatcher completion order.
+    release_dispatcher = asyncio.Event()
+    first_turn_returned = asyncio.Event()
+    second_turn_started = asyncio.Event()
+    original_dispatch = StreamedAudioResult._dispatch_audio
+
+    async def delayed_dispatch(result: StreamedAudioResult) -> None:
+        await release_dispatcher.wait()
+        await original_dispatch(result)
+
+    class Workflow(ScriptedVoiceWorkflow):
+        async def run(self, transcription: str) -> AsyncIterator[str]:
+            if transcription == "two":
+                second_turn_started.set()
+            async for fragment in super().run(transcription):
+                yield fragment
+            first_turn_returned.set()
+
+    monkeypatch.setattr(StreamedAudioResult, "_dispatch_audio", delayed_dispatch)
+    tts = ScriptedTTSModel([[b"\x01\x00"], [b"\x02\x00"]])
+    pipeline = VoicePipeline(
+        workflow=Workflow([["Hi."], ["Hello there."]]),
+        stt_model=ScriptedSTTModel(sessions=[["one", "two"]]),
+        tts_model=tts,
+        config=VoicePipelineConfig(
+            tts_settings=TTSModelSettings(text_splitter=lambda text: (text, ""))
+        ),
+    )
+    result = await pipeline.run(StreamedAudioInput())
+    consumer = asyncio.create_task(extract_events(result))
+    try:
+        await asyncio.wait_for(first_turn_returned.wait(), timeout=5)
+        # A loop callback marks the point after synthesis can finish, without a wall-clock delay.
+        barrier = asyncio.get_running_loop().create_future()
+        asyncio.get_running_loop().call_soon(barrier.set_result, None)
+        await barrier
+        assert not second_turn_started.is_set()
+        release_dispatcher.set()
+        events, audio = await asyncio.wait_for(consumer, timeout=5)
+    finally:
+        release_dispatcher.set()
+        if not consumer.done():
+            consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+
+    assert events == ["turn_started", "audio", "turn_ended"] * 2 + ["session_ended"]
+    assert audio == [b"\x01\x00", b"\x02\x00"]
+    groups = [s for s in fetch_ordered_spans() if s.span_data.type == "speech_group"]
+    assert [s.span_data.input for s in groups] == ["Hi.", "Hello there."]
+    tts.assert_complete()
+
+
+@pytest.mark.asyncio
+async def test_voicepipeline_dispatch_failure_while_closing_silent_turn(monkeypatch) -> None:
+    failure = RuntimeError("dispatcher failed")
+
+    async def fail_dispatch(result: StreamedAudioResult) -> None:
+        raise failure
+
+    monkeypatch.setattr(StreamedAudioResult, "_dispatch_audio", fail_dispatch)
+    pipeline = VoicePipeline(
+        workflow=ScriptedVoiceWorkflow([[""]]),
+        stt_model=ScriptedSTTModel(sessions=[["one"]]),
+        tts_model=ScriptedTTSModel([]),
+    )
+    result = await pipeline.run(StreamedAudioInput())
+    with pytest.raises(RuntimeError) as exc_info:
+        await asyncio.wait_for(extract_events(result), timeout=5)
+    assert exc_info.value is failure
+    assert result.text_generation_task is not None and result.text_generation_task.done()
+    assert result._tracing_span is None
+
+
+@pytest.mark.asyncio
+async def test_voicepipeline_cancellation_while_closing_silent_turn(monkeypatch) -> None:
+    dispatcher_started = asyncio.Event()
+    release_dispatcher = asyncio.Event()
+    original_dispatch = StreamedAudioResult._dispatch_audio
+
+    async def delayed_dispatch(result: StreamedAudioResult) -> None:
+        dispatcher_started.set()
+        await release_dispatcher.wait()
+        await original_dispatch(result)
+
+    monkeypatch.setattr(StreamedAudioResult, "_dispatch_audio", delayed_dispatch)
+    pipeline = VoicePipeline(
+        workflow=ScriptedVoiceWorkflow([[""]]),
+        stt_model=ScriptedSTTModel(sessions=[["one"]]),
+        tts_model=ScriptedTTSModel([]),
+    )
+    result = await pipeline.run(StreamedAudioInput())
+    consumer = asyncio.create_task(extract_events(result))
+    try:
+        await asyncio.wait_for(dispatcher_started.wait(), timeout=5)
+        producer = result.text_generation_task
+        assert producer is not None
+        producer.cancel()
+        release_dispatcher.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(consumer, timeout=5)
+        assert producer.done()
+        assert result._tracing_span is None
+        assert result._terminal_event_enqueued
+    finally:
+        release_dispatcher.set()
+        if not consumer.done():
+            consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_voicepipeline_no_workflow_fragments_completes(streamed: bool) -> None:
+    tts = ScriptedTTSModel([])
+    pipeline = VoicePipeline(
+        workflow=ScriptedVoiceWorkflow([[]]),
+        stt_model=ScriptedSTTModel(transcriptions=["one"], sessions=[["one"]]),
+        tts_model=tts,
+    )
+    audio_input = StreamedAudioInput() if streamed else AudioInput(np.zeros(2, dtype=np.int16))
+    result = await pipeline.run(audio_input)
+    events, audio = await asyncio.wait_for(extract_events(result), timeout=5)
+    assert events == ["session_ended"]
+    assert audio == []
+    tts.assert_complete()
+
+
+@pytest.mark.asyncio
 async def test_voicepipeline_float32() -> None:
     # Single turn. Should produce a single audio output, which is the TTS output for "out_1".
 
