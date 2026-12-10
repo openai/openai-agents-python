@@ -23,11 +23,11 @@ from ..materialization import MaterializationResult
 from ..types import ExecResult, ExposedPortEndpoint, User
 from .base_sandbox_session import BaseSandboxSession
 from .dependencies import Dependencies
-from .events import SandboxSessionFinishEvent, SandboxSessionStartEvent
+from .events import SandboxSessionEvent, SandboxSessionFinishEvent, SandboxSessionStartEvent
 from .manager import Instrumentation
 from .pty_types import PtyExecUpdate
 from .sandbox_session_state import SandboxSessionState
-from .sinks import ChainedSink, SandboxSessionBoundSink
+from .sinks import ChainedSink, SandboxSessionBoundSink, _delivery_session
 from .utils import (
     _best_effort_stream_len,
 )
@@ -298,6 +298,13 @@ class SandboxSession(BaseSandboxSession):
         finally:
             await self._instrumentation.flush()
 
+    async def _emit_event(self, event: SandboxSessionEvent) -> None:
+        token = _delivery_session.set((self._inner, self._instrumentation))
+        try:
+            await self._instrumentation.emit(event)
+        finally:
+            _delivery_session.reset(token)
+
     def _next_seq(self) -> int:
         self._seq += 1
         return self._seq
@@ -311,7 +318,7 @@ class SandboxSession(BaseSandboxSession):
         trace_id: str | None,
         data: dict[str, object] | None = None,
     ) -> None:
-        await self._instrumentation.emit(
+        await self._emit_event(
             SandboxSessionStartEvent(
                 session_id=self.state.session_id,
                 seq=self._next_seq(),
@@ -522,7 +529,7 @@ class SandboxSession(BaseSandboxSession):
         event.stdout_bytes = stdout
         event.stderr_bytes = stderr
 
-        await self._instrumentation.emit(event)
+        await self._emit_event(event)
 
     @instrumented_op("start")
     async def start(self) -> None:

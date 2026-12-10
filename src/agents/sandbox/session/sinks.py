@@ -5,10 +5,13 @@ import asyncio
 import io
 import logging
 from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Literal, NoReturn, Protocol, runtime_checkable
 from urllib.request import Request, urlopen
+from weakref import ReferenceType, ref
 
 from ..errors import WorkspaceArchiveReadError, WorkspaceReadNotFoundError
 from .base_sandbox_session import BaseSandboxSession
@@ -19,6 +22,18 @@ logger = logging.getLogger(__name__)
 
 DeliveryMode = Literal["sync", "async", "best_effort"]
 OnErrorPolicy = Literal["raise", "log", "ignore"]
+
+# Delivery tasks inherit the originating wrapper's session, including background tasks.
+_delivery_session: ContextVar[tuple[BaseSandboxSession, object] | None] = ContextVar(
+    "sandbox_audit_delivery_session", default=None
+)
+
+
+@dataclass
+class _WorkspaceBuffer:
+    relpath: Path
+    data: bytearray = field(default_factory=bytearray)
+    seen: int = 0
 
 
 def _unwrap_session_wrapper(session: BaseSandboxSession) -> BaseSandboxSession:
@@ -84,14 +99,20 @@ class CallbackSink(EventSink):
         self._session = _unwrap_session_wrapper(session)
 
     async def handle(self, event: SandboxSessionEvent) -> None:
-        if self._session is None:
+        delivery = _delivery_session.get()
+        session = delivery[0] if delivery is not None and delivery[1] is self else self._session
+        if session is None:
             raise RuntimeError(
                 "CallbackSink requires a bound session; use SandboxSession / "
                 "a sandbox client with instrumentation (or call bind(session))."
             )
-        out = self._callback(event, self._session)
-        if asyncio.iscoroutine(out):
-            await out
+        token = _delivery_session.set(None)
+        try:
+            out = self._callback(event, session)
+            if asyncio.iscoroutine(out):
+                await out
+        finally:
+            _delivery_session.reset(token)
 
 
 class JsonlOutboxSink(EventSink):
@@ -193,21 +214,23 @@ class WorkspaceJsonlSink(EventSink):
         self.on_error = on_error
         self.payload_policy = payload_policy
         self._session: BaseSandboxSession | None = None
-        self._resolved_workspace_relpath: Path | None = None
-        self._buf = bytearray()
-        self._seen = 0
+        self._buffers: dict[int, tuple[ReferenceType[BaseSandboxSession], _WorkspaceBuffer]] = {}
         self._lock = asyncio.Lock()
         self._flush_every = max(1, int(flush_every))
 
-    def _resolve_relpath(self) -> Path:
-        rel = self.workspace_relpath
+    @property
+    def _buf(self) -> bytearray:
         if self._session is None:
-            return rel
+            return bytearray()
+        return self._buffer_for(self._session).data
+
+    def _resolve_relpath(self, session: BaseSandboxSession) -> Path:
+        rel = self.workspace_relpath
         template = str(rel)
         try:
             rendered = template.format(
-                session_id=self._session.state.session_id,
-                session_id_hex=self._session.state.session_id.hex,
+                session_id=session.state.session_id,
+                session_id_hex=session.state.session_id.hex,
             )
         except Exception:
             # If formatting fails for any reason, fall back to the literal path.
@@ -216,19 +239,36 @@ class WorkspaceJsonlSink(EventSink):
 
     def bind(self, session: BaseSandboxSession) -> None:
         self._session = _unwrap_session_wrapper(session)
-        self._resolved_workspace_relpath = self._resolve_relpath()
+        relpath = self._resolve_relpath(self._session)
+        buffer = self._buffer_for(self._session)
+        buffer.relpath = relpath
         if self.ephemeral:
-            relpath = self._resolved_workspace_relpath or self.workspace_relpath
             self._session.register_persist_workspace_skip_path(relpath)
 
-    def _buffer_event(self, event: SandboxSessionEvent) -> bool:
-        line = event_to_json_line(event).encode("utf-8")
-        if self.max_bytes is not None and len(self._buf) + len(line) > self.max_bytes:
-            self._stop_at_limit()
-        self._buf.extend(line)
-        self._seen += 1
+    def _buffer_for(self, session: BaseSandboxSession) -> _WorkspaceBuffer:
+        key = id(session)
+        entry = self._buffers.get(key)
+        if entry is not None and entry[0]() is session:
+            return entry[1]
+        sink_ref = ref(self)
 
-        if self._seen % self._flush_every == 0:
+        def discard(_session_ref: ReferenceType[BaseSandboxSession]) -> None:
+            sink = sink_ref()
+            if sink is not None:
+                sink._buffers.pop(key, None)
+
+        buffer = _WorkspaceBuffer(self._resolve_relpath(session))
+        self._buffers[key] = (ref(session, discard), buffer)
+        return buffer
+
+    def _buffer_event(self, event: SandboxSessionEvent, buffer: _WorkspaceBuffer) -> bool:
+        line = event_to_json_line(event).encode("utf-8")
+        if self.max_bytes is not None and len(buffer.data) + len(line) > self.max_bytes:
+            self._stop_at_limit()
+        buffer.data.extend(line)
+        buffer.seen += 1
+
+        if buffer.seen % self._flush_every == 0:
             return True
         if event.op == "persist_workspace" and event.phase == "start":
             return True
@@ -241,50 +281,50 @@ class WorkspaceJsonlSink(EventSink):
 
         return False
 
-    async def _can_flush_to_workspace(self) -> bool:
-        if self._session is None:
-            return False
-
+    async def _can_flush_to_workspace(self, session: BaseSandboxSession) -> bool:
         # `SandboxSession.start()` emits the `start` event before the underlying sandbox
         # is fully running, so writes may still fail during early startup or late teardown.
         try:
-            return await self._session.running()
+            return await session.running()
         except Exception:
             return False
 
-    async def _flush_buffer(self) -> None:
-        if self._session is None or not self._buf:
+    async def _flush_buffer(self, session: BaseSandboxSession, buffer: _WorkspaceBuffer) -> None:
+        if not buffer.data:
             return
 
-        relpath = self._resolved_workspace_relpath or self.workspace_relpath
-        existing = await self._read_existing_outbox(relpath)
-        pending = bytes(self._buf)
+        relpath = buffer.relpath
+        existing = await self._read_existing_outbox(relpath, session=session)
+        pending = bytes(buffer.data)
         if self.max_bytes is not None and len(existing) + len(pending) > self.max_bytes:
             self._stop_at_limit()
-        await self._session.write(relpath, io.BytesIO(existing + pending))
-        self._buf.clear()
+        await session.write(relpath, io.BytesIO(existing + pending))
+        buffer.data.clear()
 
     def _stop_at_limit(self) -> NoReturn:
         self._disabled = True
-        self._buf.clear()
+        for _, buffer in self._buffers.values():
+            buffer.data.clear()
         raise RuntimeError(
             f"WorkspaceJsonlSink exceeded max_bytes={self.max_bytes}; delivery stopped. "
             "Use a new outbox and sink, or JsonlOutboxSink/HttpProxySink."
         )
 
-    async def _read_existing_outbox(self, relpath: Path) -> bytes:
-        if self._session is None:
+    async def _read_existing_outbox(
+        self, relpath: Path, *, session: BaseSandboxSession | None = None
+    ) -> bytes:
+        session = session if session is not None else self._session
+        if session is None:
             return b""
-
         try:
             if self.max_bytes is None:
-                existing = await self._session.read(relpath)
+                existing = await session.read(relpath)
                 try:
                     payload = existing.read()
                 finally:
                     existing.close()
                 return payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
-            return await self._session.read_bounded(relpath, max_bytes=self.max_bytes + 1)
+            return await session.read_bounded(relpath, max_bytes=self.max_bytes + 1)
         except (FileNotFoundError, WorkspaceReadNotFoundError):
             return b""
         except WorkspaceArchiveReadError as error:
@@ -295,19 +335,29 @@ class WorkspaceJsonlSink(EventSink):
     async def handle(self, event: SandboxSessionEvent) -> None:
         # If unbound (e.g., audit event emission used without a SandboxSession wrapper),
         # no-op.
-        if self._session is None:
+        delivery = _delivery_session.get()
+        session = delivery[0] if delivery is not None and delivery[1] is self else self._session
+        if session is None:
             return
 
-        async with self._lock:
-            if self._disabled:
-                return
-            if not self._buffer_event(event):
-                return
+        token = _delivery_session.set(None)
+        try:
+            async with self._lock:
+                if self._disabled:
+                    return
+                needs_binding = id(session) not in self._buffers
+                buffer = self._buffer_for(session)
+                if needs_binding and self.ephemeral:
+                    session.register_persist_workspace_skip_path(buffer.relpath)
+                if not self._buffer_event(event, buffer):
+                    return
 
-            if not await self._can_flush_to_workspace():
-                return
+                if not await self._can_flush_to_workspace(session):
+                    return
 
-            await self._flush_buffer()
+                await self._flush_buffer(session, buffer)
+        finally:
+            _delivery_session.reset(token)
 
 
 class HttpProxySink(EventSink):
@@ -380,4 +430,21 @@ class ChainedSink(EventSink):
     async def handle(self, event: SandboxSessionEvent) -> None:
         # Fallback behavior if used directly (without Instrumentation unwrapping).
         for sink in self.sinks:
-            await sink.handle(event)
+            await _handle_sink(self, sink, event)
+
+
+async def _handle_sink(source: object, sink: EventSink, event: SandboxSessionEvent) -> None:
+    # Only the current owner can forward a session. A nested dispatch from another
+    # instrumentation instance or chain keeps its own binding, even in a child task.
+    delivery = _delivery_session.get()
+    token = _delivery_session.set(
+        (delivery[0], sink)
+        if delivery is not None
+        and delivery[1] is source
+        and isinstance(sink, (CallbackSink, WorkspaceJsonlSink, ChainedSink))
+        else None
+    )
+    try:
+        await sink.handle(event)
+    finally:
+        _delivery_session.reset(token)

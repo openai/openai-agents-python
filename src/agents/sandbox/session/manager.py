@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from ...logger import log_tool_action_error
 from ..errors import OpName
 from .events import EventPayloadPolicy, SandboxSessionEvent, SandboxSessionFinishEvent
-from .sinks import ChainedSink, EventSink
+from .sinks import ChainedSink, EventSink, _handle_sink
 from .utils import _safe_decode
 
 logger = logging.getLogger(__name__)
@@ -100,7 +100,7 @@ class Instrumentation:
 
     async def _deliver(self, sink: EventSink, event: SandboxSessionEvent) -> None:
         async def _run() -> None:
-            await sink.handle(event)
+            await _handle_sink(self, sink, event)
 
         if sink.mode == "sync":
             try:
@@ -146,7 +146,7 @@ class Instrumentation:
         await completion here (ignoring sink.mode scheduling).
         """
         try:
-            await sink.handle(event)
+            await _handle_sink(self, sink, event)
         except Exception as exc:
             force_no_raise = sink.mode == "best_effort"
             self._handle_sink_error(sink, event, exc, force_no_raise=force_no_raise)
