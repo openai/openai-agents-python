@@ -568,6 +568,92 @@ async def test_cloudflare_resume_uses_client_timeouts(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("worker_url", ["https://custom.example/worker", "http://localhost:8787"])
+@pytest.mark.parametrize("is_running", [True, False])
+@pytest.mark.parametrize("bind_worker", [True, False])
+async def test_cloudflare_resume_preserves_worker_and_saved_state(
+    monkeypatch: pytest.MonkeyPatch, worker_url: str, is_running: bool, bind_worker: bool
+) -> None:
+    # Provider-wire doubles preserve endpoint selection and cleanup without networking.
+    http = _FakeHttp({"GET /running": _FakeResponse(json_body={"running": is_running})})
+    monkeypatch.delenv("CLOUDFLARE_SANDBOX_API_KEY", raising=False)
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda **kwargs: http)
+
+    async def request_id(*args: object, **kwargs: object) -> str:
+        return "ordinary-session"
+
+    monkeypatch.setattr(CloudflareSandboxClient, "_request_sandbox_id", request_id)
+    original_client = CloudflareSandboxClient()
+    original = await original_client.create(
+        options=CloudflareSandboxClientOptions(worker_url=worker_url)
+    )
+    payload = json.loads(json.dumps(original_client.serialize_session_state(original.state)))
+    client = (
+        CloudflareSandboxClient(resume_worker_url=worker_url + "/")
+        if bind_worker
+        else CloudflareSandboxClient()
+    )
+    state = client.deserialize_session_state(payload)
+    saved = client.serialize_session_state(state)
+
+    resumed = await client.resume(state)
+
+    assert resumed.state is state
+    assert client.serialize_session_state(state) == saved
+    assert http.calls[0]["url"] == worker_url + "/v1/sandbox/ordinary-session/running"
+    if bind_worker:
+        # Current application configuration remains authoritative for the live session.
+        state.worker_url = "https://replacement.example/worker"
+    http.fake_ws = _FakeWebSocket(
+        frames=[_ws_text_frame({"type": "ready"}), _ws_text_frame({"type": "exit", "code": 0})]
+    )
+    await resumed.pty_exec_start("printf", "ordinary", shell=False, yield_time_s=0.01)
+    assert http.ws_connect_calls == [
+        {
+            "url": worker_url.replace("http", "ws", 1)
+            + "/v1/sandbox/ordinary-session/pty?cols=80&rows=24"
+        }
+    ]
+    await resumed.running()
+    await client.delete(resumed)
+    assert all(call["url"].startswith(worker_url + "/") for call in http.calls)
+    assert http.calls[-1]["method"] == "DELETE"
+    assert http.closed
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_resume_worker_mismatch_has_no_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructions: list[object] = []
+
+    def unexpected_http(*args: object, **kwargs: object) -> None:
+        constructions.append((args, kwargs))
+        pytest.fail("Resume must reject before constructing a provider HTTP client")
+
+    monkeypatch.setattr(aiohttp, "ClientSession", unexpected_http)
+    client = CloudflareSandboxClient(resume_worker_url="https://current.example/worker")
+    state = _make_state(worker_url="https://previous.example/worker")
+    state.workspace_root_ready = True
+    before = client.serialize_session_state(state)
+
+    with pytest.raises(ConfigurationError, match="does not match") as exc_info:
+        await client.resume(state)
+
+    assert exc_info.value.error_code is ErrorCode.SANDBOX_CONFIG_INVALID
+    assert exc_info.value.op == "start"
+    assert client.serialize_session_state(state) == before
+    assert constructions == []
+
+
+@pytest.mark.parametrize("worker_url", ["", "/", "///"])
+def test_cloudflare_rejects_empty_resume_worker_url(worker_url: str) -> None:
+    with pytest.raises(ConfigurationError, match="must not be empty") as exc_info:
+        CloudflareSandboxClient(resume_worker_url=worker_url)
+    assert exc_info.value.op == "start"
+
+
+@pytest.mark.asyncio
 async def test_cloudflare_protected_mount_state_drops_identity_before_resume() -> None:
     manifest = Manifest(
         entries={

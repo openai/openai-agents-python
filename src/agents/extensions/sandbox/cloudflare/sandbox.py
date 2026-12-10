@@ -399,6 +399,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
     _http: aiohttp.ClientSession | None
     _exec_timeout_s: float | None
     _request_timeout_s: float | None
+    _resume_worker_url: str | None
     _pty_lock: asyncio.Lock
     _pty_processes: dict[int, _CloudflarePtyProcessEntry]
     _reserved_pty_process_ids: set[int]
@@ -421,6 +422,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
         self._http = http
         self._exec_timeout_s = exec_timeout_s
         self._request_timeout_s = request_timeout_s
+        self._resume_worker_url = None
         self._pty_lock = asyncio.Lock()
         self._pty_processes = {}
         self._reserved_pty_process_ids = set()
@@ -459,19 +461,18 @@ class CloudflareSandboxSession(BaseSandboxSession):
             self._http = aiohttp.ClientSession(headers=headers)
         return self._http
 
-    def _url(self, path: str) -> str:
-        base = self.state.worker_url.rstrip("/")
-        return f"{base}/v1/sandbox/{self.state.sandbox_id}/{path.lstrip('/')}"
+    def _url(self, path: str = "") -> str:
+        base = (self._resume_worker_url or self.state.worker_url).rstrip("/")
+        resource = f"{base}/v1/sandbox/{self.state.sandbox_id}"
+        return f"{resource}/{path.lstrip('/')}" if path else resource
 
     def _ws_pty_url(self, *, cols: int = 80, rows: int = 24) -> str:
-        base = self.state.worker_url.rstrip("/")
-        if base.startswith("https://"):
-            ws_base = f"wss://{base.removeprefix('https://')}"
-        elif base.startswith("http://"):
-            ws_base = f"ws://{base.removeprefix('http://')}"
-        else:
-            ws_base = base
-        return f"{ws_base}/v1/sandbox/{self.state.sandbox_id}/pty?cols={cols}&rows={rows}"
+        url = self._url(f"pty?cols={cols}&rows={rows}")
+        if url.startswith("https://"):
+            return f"wss://{url.removeprefix('https://')}"
+        if url.startswith("http://"):
+            return f"ws://{url.removeprefix('http://')}"
+        return url
 
     def _runtime_helpers(self) -> tuple[RuntimeHelperScript, ...]:
         return (RESOLVE_WORKSPACE_PATH_HELPER,)
@@ -784,7 +785,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
         )
         try:
             http = self._session(allow_terminal=True)
-            url = self.state.worker_url.rstrip("/") + f"/v1/sandbox/{self.state.sandbox_id}"
+            url = self._url()
             async with http.delete(url) as resp:
                 if resp.status < 400 or resp.status == 404:
                     return
@@ -1575,12 +1576,18 @@ class CloudflareSandboxSession(BaseSandboxSession):
 
 
 class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions]):
-    """Cloudflare Sandbox Service backed sandbox client."""
+    """Cloudflare Sandbox Service backed sandbox client.
+
+    ``resume_worker_url`` optionally binds resumed sessions to the current application's
+    worker URL. Saved state must name the same worker, ignoring trailing slashes.
+    Leaving it unset preserves legacy resume behavior, which trusts the saved URL.
+    """
 
     backend_id = "cloudflare"
     _instrumentation: Instrumentation
     _exec_timeout_s: float
     _request_timeout_s: float
+    _resume_worker_url: str | None
 
     def __init__(
         self,
@@ -1589,7 +1596,17 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
         dependencies: Dependencies | None = None,
         exec_timeout_s: float = _DEFAULT_EXEC_TIMEOUT_S,
         request_timeout_s: float = _DEFAULT_REQUEST_TIMEOUT_S,
+        resume_worker_url: str | None = None,
     ) -> None:
+        if resume_worker_url is not None:
+            resume_worker_url = resume_worker_url.rstrip("/")
+        if resume_worker_url == "":
+            raise ConfigurationError(
+                message="CloudflareSandboxClient.resume_worker_url must not be empty",
+                error_code=ErrorCode.SANDBOX_CONFIG_INVALID,
+                op="start",
+                context={"backend": self.backend_id},
+            )
         super().__init__()
         self._instrumentation = (
             instrumentation if instrumentation is not None else Instrumentation()
@@ -1597,6 +1614,7 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
         self._dependencies = dependencies
         self._exec_timeout_s = exec_timeout_s
         self._request_timeout_s = request_timeout_s
+        self._resume_worker_url = resume_worker_url
 
     @redact_mount_error_data
     async def create(
@@ -1667,6 +1685,16 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
             raise TypeError(
                 "CloudflareSandboxClient.resume expects a CloudflareSandboxSessionState"
             )
+        if (
+            self._resume_worker_url is not None
+            and state.worker_url.rstrip("/") != self._resume_worker_url
+        ):
+            raise ConfigurationError(
+                message="Saved Cloudflare worker URL does not match the current resume_worker_url",
+                error_code=ErrorCode.SANDBOX_CONFIG_INVALID,
+                op="start",
+                context={"backend": self.backend_id},
+            )
         state.assert_path_grants_rebound()
         if state.mount_authority_rebound or _manifest_has_configured_mount_authority(
             state.manifest
@@ -1683,6 +1711,7 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
             exec_timeout_s=self._exec_timeout_s,
             request_timeout_s=self._request_timeout_s,
         )
+        inner._resume_worker_url = self._resume_worker_url
         reconnected = await inner.running()
         if not reconnected:
             state.workspace_root_ready = False
