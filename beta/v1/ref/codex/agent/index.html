@@ -4890,7 +4890,8 @@ write prices. This is separate from older models' prompt_cache_retention.</p>
    (openai_agents.codex.result.RunResult)" href="../result/#openai_agents.codex.result.RunResult">RunResult</a></span><span class="p">],</span> <span class="n"><span title="str">str</span></span> <span class="o">|</span> <span class="n"><span title="collections.abc.Awaitable">Awaitable</span></span><span class="p">[</span><span class="n"><span title="str">str</span></span><span class="p">]</span>
 </span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="p">]</span>
 </span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">max_turns</span><span class="p">:</span> <span class="n"><span title="int">int</span></span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n"><span title="openai_agents.codex.errors._DEFAULT_MAX_TURNS">_DEFAULT_MAX_TURNS</span></span><span class="p">,</span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><a class="autorefs autorefs-internal" title="FunctionTool
 
 
   
@@ -4907,6 +4908,7 @@ It inherits the calling session's personal home and uses the environment supplie
 <p>Manager history, executors, and approvals are not inherited or granted by model arguments.</p>
 <p>Return final text by default; a missing final message raises EngineError.</p>
 <p>A trusted output extractor can inspect the completed result and validate its returned text.</p>
+<p><code>max_turns</code> limits each child invocation independently of the caller's budget.</p>
 <p>Errors and cancellation follow the function-tool and agent run lifecycle.</p>
 <p>The application owns durable nested resume, execution limits, and completion verification.</p>
 <p><code>workspace=path</code> and <code>sandbox=box</code> are deprecated. Use
