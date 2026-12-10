@@ -197,6 +197,50 @@ def _symlink_or_skip(path: Path, target: Path, *, target_is_directory: bool = Fa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True], ids=["pinned", "fallback"])
+@pytest.mark.parametrize("entry_type", [LocalFile, LocalDir])
+async def test_local_import_rejects_nonregular_file_on_open(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fallback: bool,
+    entry_type: type[LocalFile] | type[LocalDir],
+) -> None:
+    if not hasattr(os, "O_NONBLOCK"):
+        pytest.skip("Nonblocking file opens are unavailable on this platform.")
+    if not fallback and not (
+        artifacts_module._OPEN_SUPPORTS_DIR_FD and artifacts_module._HAS_O_DIRECTORY
+    ):
+        pytest.skip("Descriptor-relative opens are unavailable on this platform.")
+    if fallback:
+        monkeypatch.setattr(artifacts_module, "_OPEN_SUPPORTS_DIR_FD", False)
+
+    source = tmp_path / "source.txt"
+    source.write_text("ordinary fixture", encoding="utf-8")
+    session = _RecordingSession()
+    original_open = os.open
+
+    def open_source(
+        path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if path == source.name or path == source:
+            # Return a real pipe descriptor without ever waiting for another process in this test.
+            assert flags & os.O_NONBLOCK
+            reader, writer = os.pipe()
+            os.close(writer)
+            return reader
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", open_source)
+    entry = entry_type(src=source if entry_type is LocalFile else tmp_path)
+    with pytest.raises(LocalFileReadError if entry_type is LocalFile else LocalDirReadError) as exc:
+        await entry.apply(session, Path("/workspace/imported"), tmp_path)
+
+    assert exc.value.context["reason"] == "path_changed_during_copy"
+    assert exc.value.context["child"] == source.name
+    assert not session.writes
+
+
+@pytest.mark.asyncio
 async def test_base_sandbox_session_uses_current_working_directory_for_local_file_sources(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
