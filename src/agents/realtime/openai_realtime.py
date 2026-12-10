@@ -102,6 +102,7 @@ from agents.util._types import MaybeAwaitable
 from .. import _debug
 from ..exceptions import UserError
 from ..logger import log_model_and_tool_action_warning, logger
+from ..models._openai_websocket import get_openai_websocket_logger
 from ..run_context import RunContextWrapper, TContext
 from ..tracing import get_trace_provider
 from ..usage import Usage
@@ -691,6 +692,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         connect_kwargs: dict[str, Any] = {
             "user_agent_header": _USER_AGENT,
             "additional_headers": headers,
+            "logger": get_openai_websocket_logger(),
             "max_size": 8 * 1024 * 1024,
         }
 
