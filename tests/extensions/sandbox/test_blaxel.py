@@ -853,6 +853,83 @@ class TestBlaxelSandboxClient:
         assert session is not None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("resume_path", ["reconnect", "recreate", "expired"])
+    @pytest.mark.parametrize(
+        "current_url",
+        [None, "", "https://terminal.example.test/custom/proxy"],
+        ids=["missing-address", "empty-address", "custom-address"],
+    )
+    async def test_resume_uses_current_terminal_address(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        resume_path: str,
+        current_url: str | None,
+    ) -> None:
+        from agents.extensions.sandbox.blaxel import sandbox as mod
+
+        # Provider and WebSocket doubles exercise endpoint selection without network access.
+        monkeypatch.setattr(mod, "_import_blaxel_sdk", lambda: _FakeSandboxInstance)
+        monkeypatch.setattr(mod, "_has_aiohttp", lambda: True)
+        existing = _FakeSandboxInstance(name="resume-sandbox")
+        monkeypatch.setattr(existing.sandbox.metadata, "url", current_url)
+        if resume_path == "reconnect":
+            _FakeSandboxInstance._instances["resume-sandbox"] = existing
+        create = AsyncMock(return_value=existing)
+        monkeypatch.setattr(_FakeSandboxInstance, "create_if_not_exists", create)
+
+        client = mod.BlaxelSandboxClient(token="test-token")
+        saved = _make_state(
+            sandbox_name="resume-sandbox",
+            pause_on_exit=resume_path != "recreate",
+            sandbox_url="https://saved.example.test/old",
+        )
+        state = client.deserialize_session_state(client.serialize_session_state(saved))
+        session = await client.resume(state)
+
+        assert session.state.sandbox_url == (current_url or None)
+        assert session.supports_pty() is bool(current_url)
+        restored = client.deserialize_session_state(client.serialize_session_state(session.state))
+        assert restored.sandbox_url == (current_url or None)
+        assert create.await_count == (0 if resume_path == "reconnect" else 1)
+
+        existing.process.next_result = _FakeExecResult(output="ordinary execution")
+        result = await session.exec("echo", "ordinary execution", shell=False)
+        assert result.exit_code == 0
+        assert result.stdout == b"ordinary execution"
+
+        if current_url:
+            ws = _FakeWS(
+                messages=[
+                    _FakeWSMessage(
+                        _FakeAiohttp.WSMsgType.TEXT,
+                        json.dumps({"type": "output", "data": "current terminal"}),
+                    ),
+                    _FakeWSMessage(_FakeAiohttp.WSMsgType.CLOSE, ""),
+                ]
+            )
+            http_session = _FakeHTTPSession(ws)
+            connect = AsyncMock(wraps=http_session.ws_connect)
+            monkeypatch.setattr(http_session, "ws_connect", connect)
+            aiohttp = _FakeAiohttp(ws)
+            monkeypatch.setattr(aiohttp, "ClientSession", lambda: http_session)
+            monkeypatch.setattr(mod, "_import_aiohttp", lambda: aiohttp)
+            try:
+                update = await session.pty_exec_start("echo", "current terminal")
+                assert update.output == b"current terminal"
+                connect.assert_awaited_once()
+                assert connect.call_args.args[0].startswith(
+                    "wss://terminal.example.test/custom/proxy/terminal/ws?"
+                )
+            finally:
+                await session.pty_terminate_all()
+            assert http_session._closed
+        else:
+            with patch.object(mod, "_import_aiohttp") as import_aiohttp:
+                with pytest.raises(NotImplementedError, match="current Blaxel sandbox URL"):
+                    await session.pty_exec_start("echo", "unavailable terminal")
+                import_aiohttp.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_deserialize_session_state(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from agents.extensions.sandbox.blaxel import sandbox as mod
 

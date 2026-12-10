@@ -808,6 +808,9 @@ class BlaxelSandboxSession(BaseSandboxSession):
         yield_time_s: float | None = None,
         max_output_tokens: int | None = None,
     ) -> PtyExecUpdate:
+        sandbox_url = self.state.sandbox_url
+        if not sandbox_url:
+            raise NotImplementedError("PTY execution requires a current Blaxel sandbox URL")
         aiohttp = _import_aiohttp()
         sanitized = self._prepare_exec_command(*command, shell=shell, user=user)
         cmd_str = shlex.join(str(part) for part in sanitized)
@@ -816,7 +819,7 @@ class BlaxelSandboxSession(BaseSandboxSession):
 
         ws_session_id = f"pty-{uuid.uuid4().hex[:12]}"
         ws_url = _build_ws_url(
-            sandbox_url=self.state.sandbox_url or "",
+            sandbox_url=sandbox_url,
             token=self._token or "",
             session_id=ws_session_id,
             cwd=cwd,
@@ -1208,9 +1211,8 @@ class BlaxelSandboxClient(BaseSandboxClient["BlaxelSandboxClientOptions"]):
             )
             blaxel_sandbox = await SandboxInstance.create_if_not_exists(create_config)
 
-        sandbox_url = _get_sandbox_url(blaxel_sandbox)
-        if sandbox_url:
-            state.sandbox_url = sandbox_url
+        # A saved endpoint is not authoritative for the current provider instance.
+        state.sandbox_url = _get_sandbox_url(blaxel_sandbox)
 
         inner = BlaxelSandboxSession.from_state(state, sandbox=blaxel_sandbox, token=self._token)
         if state.pause_on_exit and reconnected:
