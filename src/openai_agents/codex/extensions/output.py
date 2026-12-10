@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
-from openai_agents.codex.events import ItemCompleted, RunEvent, RunRetrying, TextDelta
+from openai_agents.codex.events import ItemCompleted, ItemStarted, RunEvent, RunRetrying, TextDelta
 from openai_agents.codex.items import MessageItem
 from openai_agents.codex.result import RunResult
 from openai_agents.codex.stream import TurnStream
@@ -89,7 +89,8 @@ class StreamText:
     Pass every event to ``update`` and replace the displayed text with each returned snapshot.
     Do not append snapshots.
 
-    Deltas appear immediately; a retry removes unfinished messages, including divergent drafts.
+    Deltas appear immediately. A retry or the end of the turn clears unfinished text.
+    A new assistant message also clears it because Codex can retry without a notice.
     Completed messages remain, separated by a blank line.
 
     This display helper leaves source events unchanged and does not validate or accept text.
@@ -107,31 +108,29 @@ class StreamText:
         """Return a replacement snapshot when text changes, otherwise None."""
         before = self.text
         if isinstance(event, TextDelta):
-            message = next(
-                (message for message in self._messages if message.item_id == event.item_id),
-                None,
-            )
-            if message is None:
-                message = _DisplayMessage(item_id=event.item_id, text="")
-                self._messages.append(message)
-            message.text += event.delta
+            self._message(event.item_id).text += event.delta
+        elif isinstance(event, ItemStarted) and isinstance(event.item, MessageItem):
+            if event.item.role == "assistant":
+                self._drop_drafts()
         elif isinstance(event, ItemCompleted) and isinstance(event.item, MessageItem):
             if event.item.role != "assistant":
                 return None
-            message = next(
-                (
-                    message
-                    for message in self._messages
-                    if event.item.id is not None and message.item_id == event.item.id
-                ),
-                None,
-            )
-            if message is None:
-                message = _DisplayMessage(item_id=event.item.id, text="")
-                self._messages.append(message)
+            message = self._message(event.item.id)
             message.text = event.item.text
             message.completed = True
-        elif isinstance(event, RunRetrying):
-            self._messages = [message for message in self._messages if message.completed]
+        elif isinstance(event, (RunRetrying, RunResult)):
+            self._drop_drafts()
         after = self.text
         return after if after != before else None
+
+    def _message(self, item_id: str | None) -> _DisplayMessage:
+        for message in self._messages:
+            if item_id is not None and message.item_id == item_id:
+                return message
+        self._drop_drafts()
+        message = _DisplayMessage(item_id=item_id, text="")
+        self._messages.append(message)
+        return message
+
+    def _drop_drafts(self) -> None:
+        self._messages = [message for message in self._messages if message.completed]

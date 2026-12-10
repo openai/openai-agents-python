@@ -2,9 +2,18 @@ import asyncio
 
 import pytest
 
-from openai_agents.codex import Agent, ItemCompleted, RunRetrying, TextDelta
+from openai_agents.codex import (
+    Agent,
+    ConversationState,
+    ItemCompleted,
+    ItemStarted,
+    RunResult,
+    RunRetrying,
+    TextDelta,
+)
 from openai_agents.codex.extensions.output import StreamText
 from openai_agents.codex.items import MessageItem, ToolCallItem
+from openai_agents.codex.usage import Usage
 
 
 def message(text, item_id):
@@ -47,6 +56,42 @@ def test_stream_text_reconciles_completed_text():
     assert display.update(message("Final", "a")) == "Final"
     assert display.update(retry()) is None
     assert display.text == "Final"
+
+
+def test_stream_text_clears_a_draft_when_a_silent_retry_reuses_the_message_id():
+    display = StreamText()
+    started = ItemStarted(item=MessageItem(id="a", raw={}, role="assistant", text=""))
+    assert display.update(started) is None
+    assert display.update(TextDelta(item_id="a", delta="Ticket 42 ")) == "Ticket 42 "
+    assert display.update(started) == ""
+    assert display.update(TextDelta(item_id="a", delta="No ticket")) == "No ticket"
+    assert display.update(message("No ticket was created.", "a")) == "No ticket was created."
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [TextDelta(item_id="c", delta="No ticket"), message("No ticket", "c")],
+    ids=["delta", "completion"],
+)
+def test_stream_text_replaces_a_draft_without_a_start_or_retry_event(replacement):
+    display = StreamText()
+    display.update(message("Checking.", "a"))
+    display.update(TextDelta(item_id="b", delta="Ticket 42 "))
+    assert display.update(replacement) == "Checking.\n\nNo ticket"
+
+
+def test_stream_text_drops_an_abandoned_draft_when_the_turn_ends():
+    display = StreamText()
+    display.update(TextDelta(item_id="a", delta="Ticket 42 "))
+    result = RunResult(
+        turn_id="turn",
+        final_output=None,
+        new_items=[],
+        usage=Usage(responses=[]),
+        state=ConversationState(thread_id="thread"),
+    )
+    assert display.update(result) == ""
+    assert display.update(result) is None
 
 
 @pytest.mark.parametrize("answer", ["Ticket 42 is created.", "No ticket was created."])
