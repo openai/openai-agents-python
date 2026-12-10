@@ -6117,3 +6117,126 @@ async def test_streamed_span_counts_request_before_terminal_event_close() -> Non
     assert len(spans) == 1
     assert spans[0]["span_data"]["usage"]["requests"] == 1  # type: ignore[index]
     assert spans[0]["span_data"]["usage"]["total_tokens"] == 0  # type: ignore[index]
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "websocket"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("disabled_data", [None, "model", "tool"])
+async def test_mcp_diagnostic_redaction_preserves_requests(
+    transport: str,
+    stream: bool,
+    disabled_data: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from agents import HostedMCPTool, _debug
+
+    # These transport doubles preserve provider-wire conversion and actual diagnostic logging.
+    configs: list[dict[str, Any]] = [
+        {
+            "type": "mcp",
+            "server_label": "synthetic_connector",
+            "connector_id": "connector_googlecalendar",
+            "authorization": "synthetic-mcp-authorization",
+            "require_approval": "never",
+        },
+        {
+            "type": "mcp",
+            "server_label": "synthetic_remote",
+            "server_url": "https://example.invalid/mcp",
+            "headers": {
+                "Authorization": "synthetic-mcp-header",
+                "X-Custom": "synthetic-custom-header",
+            },
+            "allowed_tools": ["synthetic_tool"],
+            "require_approval": "always",
+        },
+        {
+            "type": "mcp",
+            "server_label": "synthetic_public",
+            "server_url": "https://example.invalid/public",
+        },
+    ]
+    hosted_tools = [HostedMCPTool(tool_config=cast(Any, config)) for config in configs]
+    tools: list[Tool] = list(hosted_tools)
+
+    @function_tool
+    def ordinary(authorization: str, headers: str) -> str:
+        """Return ordinary fields."""
+        return authorization + headers
+
+    tools.append(ordinary)
+    expected_tools = copy.deepcopy(Converter.convert_tools(tools, []).tools)
+    original_configs = copy.deepcopy(configs)
+    headers = configs[1]["headers"]
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", disabled_data == "model")
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", disabled_data == "tool")
+    caplog.set_level(logging.DEBUG, logger="openai.agents")
+    captured_requests: list[dict[str, Any]] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        payload = json.loads(request.content)
+        captured_requests.append(payload)
+        if payload.get("stream"):
+            event = _response_completed_frame("resp-synthetic", 0)
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=f"event: response.completed\ndata: {event}\n\n",
+            )
+        return httpx2.Response(200, json=get_response_obj([]).model_dump())
+
+    async with AsyncOpenAI(
+        api_key="synthetic-api-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        model = (
+            OpenAIResponsesModel(model="gpt-4", openai_client=client)
+            if transport == "http"
+            else OpenAIResponsesWSModel(model="gpt-4", openai_client=client)
+        )
+        ws = DummyWSConnection([_response_completed_frame("resp-synthetic", 0)])
+
+        async def fake_open(*args: Any, **kwargs: Any) -> DummyWSConnection:
+            return ws
+
+        if transport == "websocket":
+            monkeypatch.setattr(model, "_open_websocket_connection", fake_open)
+        try:
+            kwargs: dict[str, Any] = {
+                "system_instructions": None,
+                "input": "synthetic input",
+                "model_settings": ModelSettings(),
+                "tools": tools,
+                "output_schema": None,
+                "handoffs": [],
+                "tracing": ModelTracing.DISABLED,
+            }
+            if stream:
+                async for _event in model.stream_response(**kwargs):
+                    pass
+            else:
+                await model.get_response(**kwargs)
+        finally:
+            await model.close()
+
+    requests = captured_requests if transport == "http" else ws.sent_messages
+    assert len(requests) == 1
+    assert requests[0]["tools"] == expected_tools
+    assert configs == original_configs
+    assert hosted_tools[1].tool_config["headers"] is headers
+    assert [tool.tool_config for tool in hosted_tools] == original_configs
+    messages = [record.getMessage() for record in caplog.records if record.name == "openai.agents"]
+    calling = next(message for message in messages if message.startswith("Calling LLM"))
+    if disabled_data is not None:
+        assert calling == "Calling LLM"
+    else:
+        diagnostic_tools = json.loads(calling.split("\nTools:\n", 1)[1].split("\nStream:", 1)[0])
+        expected_diagnostic = copy.deepcopy(expected_tools)
+        expected_diagnostic[0]["authorization"] = "[REDACTED]"
+        expected_diagnostic[1]["headers"] = "[REDACTED]"
+        assert diagnostic_tools == expected_diagnostic
+    for label in ("synthetic-mcp-authorization", "synthetic-mcp-header", "synthetic-custom-header"):
+        assert label not in "\n".join(messages)

@@ -185,6 +185,19 @@ def _materialize_responses_tool_params(
     return typed_tools
 
 
+def _tools_for_logging(tools: Sequence[ResponsesToolParam]) -> list[Mapping[str, object]]:
+    """Leave wire payloads intact when redacting hosted MCP credentials for debug logs."""
+    return [
+        {
+            key: "[REDACTED]" if key in {"authorization", "headers"} else value
+            for key, value in tool.items()
+        }
+        if tool.get("type") == "mcp"
+        else tool
+        for tool in tools
+    ]
+
+
 async def _refresh_openai_client_api_key_if_supported(client: Any) -> None:
     """Backward-compatible wrapper around shared WebSocket client credential refresh."""
     await refresh_openai_client_api_key_if_supported(client)
@@ -1027,7 +1040,7 @@ class OpenAIResponsesModel(Model):
                 ensure_ascii=False,
             )
             tools_json = json.dumps(
-                converted_tools_payload,
+                _tools_for_logging(converted_tools_payload),
                 indent=2,
                 ensure_ascii=False,
             )
