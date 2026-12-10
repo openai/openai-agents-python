@@ -1,20 +1,16 @@
 import os
 
 
-def _debug_flag_enabled(flag: str, default: bool = False) -> bool:
-    flag_value = os.getenv(flag)
-    if flag_value is None:
-        return default
-    else:
-        return flag_value == "1" or flag_value.lower() == "true"
+def _should_redact(flag: str) -> bool:
+    return os.getenv(flag, "").lower() not in ("0", "false")
 
 
 def _load_dont_log_model_data() -> bool:
-    return _debug_flag_enabled("OPENAI_AGENTS_DONT_LOG_MODEL_DATA", default=True)
+    return _should_redact("OPENAI_AGENTS_DONT_LOG_MODEL_DATA")
 
 
 def _load_dont_log_tool_data() -> bool:
-    return _debug_flag_enabled("OPENAI_AGENTS_DONT_LOG_TOOL_DATA", default=True)
+    return _should_redact("OPENAI_AGENTS_DONT_LOG_TOOL_DATA")
 
 
 DONT_LOG_MODEL_DATA = _load_dont_log_model_data()
