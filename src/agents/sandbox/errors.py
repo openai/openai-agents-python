@@ -719,7 +719,7 @@ class GitSubpathError(GitArtifactError):
         *,
         repo: str,
         subpath: str,
-        reason: Literal["absolute", "empty", "parent_traversal", "windows_path"],
+        reason: Literal["absolute", "empty", "parent_traversal", "windows_path", "not_directory"],
         context: Mapping[str, object] | None = None,
         cause: BaseException | None = None,
     ) -> None:

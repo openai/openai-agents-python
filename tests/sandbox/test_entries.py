@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import subprocess
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path, PureWindowsPath
 from typing import cast
@@ -53,6 +54,8 @@ class _RecordingSession(BaseSandboxSession):
         _ = timeout
         cmd = tuple(str(part) for part in command)
         self.exec_calls.append(cmd)
+        if cmd[:2] == ("git", "-C") and cmd[3:5] == ("cat-file", "-t"):
+            return ExecResult(stdout=b"tree\n", stderr=b"", exit_code=0)
         return ExecResult(stdout=b"", stderr=b"", exit_code=0)
 
     async def read(self, path: Path, *, user: object = None) -> io.IOBase:
@@ -111,6 +114,12 @@ class _GitFailureSession(_RecordingSession):
             return ExecResult(stdout=b"", stderr=b"clone failed", exit_code=1)
         if self.fail_on == "copy" and cmd[:1] == ("cp",):
             return ExecResult(stdout=b"", stderr=b"copy failed", exit_code=1)
+        if cmd[:2] == ("git", "-C") and cmd[3:5] == ("cat-file", "-t"):
+            return ExecResult(stdout=b"tree\n", stderr=b"", exit_code=0)
+        if self.fail_on == "export_dir" and cmd[:1] == ("mkdir",):
+            return ExecResult(stdout=b"", stderr=b"mkdir failed", exit_code=1)
+        if self.fail_on == "export" and cmd[:2] == ("git", "-C") and "checkout-index" in cmd:
+            return ExecResult(stdout=b"", stderr=b"export failed", exit_code=1)
         return ExecResult(stdout=b"", stderr=b"", exit_code=0)
 
 
@@ -987,7 +996,10 @@ async def test_git_repo_root_subpath_alias_copies_repo_root(subpath: str) -> Non
 
 
 @pytest.mark.asyncio
-async def test_git_repo_copies_to_a_posix_destination_from_a_windows_host() -> None:
+@pytest.mark.parametrize("subpath", [None, "docs/reference"])
+async def test_git_repo_copies_to_a_posix_destination_from_a_windows_host(
+    subpath: str | None,
+) -> None:
     """The copy destination must stay POSIX so the clone lands inside the sandbox.
 
     A Windows host resolves a sandbox destination to a native path, and interpolating that into the
@@ -999,7 +1011,7 @@ async def test_git_repo_copies_to_a_posix_destination_from_a_windows_host() -> N
     the assertion targets one argument inside the clone's fixed multi-command sequence.
     """
     session = _RecordingSession()
-    repo = GitRepo(repo="openai/example", ref="main")
+    repo = GitRepo(repo="openai/example", ref="main", subpath=subpath)
 
     await repo.apply(session, cast(Path, PureWindowsPath("/workspace/repo")), Path("/ignored"))
 
@@ -1020,12 +1032,109 @@ async def test_git_repo_allows_relative_subpath_copy() -> None:
     assert copy_call[4] == "/workspace/repo/"
 
 
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="The local fixture runs POSIX sandbox commands.")
+@pytest.mark.parametrize("subpath", ["docs/reference", "plain.txt", "missing"])
+async def test_git_repo_materializes_selected_git_tree(tmp_path: Path, subpath: str) -> None:
+    """Use local Git because recording commands cannot verify exported bytes or modes."""
+    source = tmp_path / "source"
+    source.mkdir()
+
+    def git(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            ["git", "-C", str(source), *args], capture_output=True, check=True, timeout=10
+        )
+
+    git("init")
+    git("symbolic-ref", "HEAD", "refs/heads/main")
+    nested = source / "docs" / "reference" / "nested"
+    nested.mkdir(parents=True)
+    (source / ".gitattributes").write_bytes(b"*.txt text eol=crlf\n")
+    (nested / "text.txt").write_bytes(b"hello\n")
+    (nested / "run.sh").write_bytes(b"echo hello\n")
+    (source / "plain.txt").write_bytes(b"plain\n")
+    (nested / "alias.txt").symlink_to("text.txt")
+    git("add", ".")
+    git("update-index", "--chmod=+x", "docs/reference/nested/run.sh")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-m",
+        "fixture",
+    )
+
+    class LocalGitSession(_RecordingSession):
+        async def _exec_internal(
+            self, *command: str | Path, timeout: float | None = None
+        ) -> ExecResult:
+            cmd = [str(part) for part in command]
+            self.exec_calls.append(tuple(cmd))
+            if cmd[:2] == ["git", "clone"]:
+                cmd[-2] = str(source)
+            cmd = [
+                part.replace("/tmp/sandbox-git-", f"{tmp_path}/tmp/sandbox-git-").replace(
+                    "/workspace/repo", f"{tmp_path}/workspace/repo"
+                )
+                for part in cmd
+            ]
+            (tmp_path / "tmp").mkdir(exist_ok=True)
+            index_path = None
+            if cmd[:2] == ["git", "-C"] and "checkout-index" in cmd:
+                index_path = next((tmp_path / "tmp").glob("sandbox-git-*/.git/index"))
+                original_index = index_path.read_bytes()
+            result = subprocess.run(cmd, capture_output=True, timeout=timeout or 10)
+            if index_path is not None:
+                assert index_path.read_bytes() == original_index
+                export_root = next(index_path.parent.glob("sandbox-export-*"))
+                assert not (export_root / "plain.txt").exists()
+            return ExecResult(
+                stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode
+            )
+
+    session = LocalGitSession()
+    repo = GitRepo(repo="fixture/local", ref="main", subpath=subpath)
+    if subpath != "docs/reference":
+        with pytest.raises(GitSubpathError) as excinfo:
+            await repo.apply(session, Path("/workspace/repo"), tmp_path)
+        assert excinfo.value.context["reason"] == "not_directory"
+        assert not (tmp_path / "workspace" / "repo").exists()
+        assert list((tmp_path / "tmp").iterdir()) == []
+        return
+
+    await repo.apply(session, Path("/workspace/repo"), tmp_path)
+
+    copied = tmp_path / "workspace" / "repo" / "nested"
+    assert (copied / "text.txt").read_bytes() == b"hello\r\n"
+    assert (copied / "run.sh").read_bytes() == b"echo hello\n"
+    assert (copied / "run.sh").stat().st_mode & 0o111
+    assert (copied / "alias.txt").is_symlink()
+    assert (copied / "alias.txt").readlink() == Path("text.txt")
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
 def _git_temp_cleanup_calls(session: _RecordingSession) -> list[tuple[str, ...]]:
     return [call for call in session.exec_calls if call[:3] == ("rm", "-rf", "--")]
 
 
 def _git_temp_cleanup_call_indices(session: _RecordingSession) -> list[int]:
     return [i for i, call in enumerate(session.exec_calls) if call[:3] == ("rm", "-rf", "--")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on", ["export_dir", "export"])
+async def test_git_repo_cleans_temp_clone_after_subpath_export_failure(fail_on: str) -> None:
+    session = _GitFailureSession(fail_on=fail_on)
+    repo = GitRepo(repo="openai/example", ref="main", subpath="docs/reference")
+
+    with pytest.raises(GitCopyError):
+        await repo.apply(session, Path("/workspace/repo"), Path("/ignored"))
+
+    assert not any(call[:1] == ("cp",) for call in session.exec_calls)
+    assert len(_git_temp_cleanup_calls(session)) == 2
+    assert session.exec_calls[-1] == _git_temp_cleanup_calls(session)[0]
 
 
 @pytest.mark.asyncio

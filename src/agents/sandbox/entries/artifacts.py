@@ -789,7 +789,7 @@ class GitRepo(BaseEntry):
                     context={"repo": self.repo, "subpath": self.subpath},
                 )
 
-            git_src_root = self._git_src_root(tmp_dir, git_subpath)
+            git_src_root = await self._git_src_root(session, tmp_dir, git_subpath, dest)
 
             # Copy into destination in the container.
             await session.mkdir(dest, parents=True)
@@ -842,10 +842,49 @@ class GitRepo(BaseEntry):
 
         return posix_subpath
 
-    def _git_src_root(self, tmp_dir: str, subpath: PurePosixPath | None) -> str:
+    async def _git_src_root(
+        self,
+        session: BaseSandboxSession,
+        tmp_dir: str,
+        subpath: PurePosixPath | None,
+        dest: Path,
+    ) -> str:
         if subpath is None:
             return tmp_dir
-        return f"{tmp_dir}/{subpath.as_posix()}"
+
+        # Resolve the selection through Git objects, which never follow filesystem links.
+        source_type = await session.exec(
+            "git", "-C", tmp_dir, "cat-file", "-t", f"HEAD:{subpath.as_posix()}", shell=False
+        )
+        if not source_type.ok() or source_type.stdout.strip() != b"tree":
+            raise GitSubpathError(
+                repo=self.repo, subpath=subpath.as_posix(), reason="not_directory"
+            )
+
+        # Use a fresh work tree under .git. Starting checkout-index in the selected directory
+        # limits the export to that subtree while preserving its original attribute paths.
+        export_root = f"{tmp_dir}/.git/sandbox-export-{uuid.uuid4().hex}"
+        selected = f"{export_root}/{subpath.as_posix()}"
+        result = await session.exec("mkdir", "-p", "--", selected, shell=False)
+        if result.ok():
+            result = await session.exec(
+                "git",
+                "-C",
+                selected,
+                f"--git-dir={tmp_dir}/.git",
+                f"--work-tree={export_root}",
+                "checkout-index",
+                "--all",
+                shell=False,
+            )
+        if not result.ok():
+            raise GitCopyError(
+                src_root=tmp_dir,
+                dest=dest,
+                stderr=result.stderr.decode("utf-8", errors="replace"),
+                context={"repo": self.repo, "ref": self.ref, "subpath": self.subpath},
+            )
+        return selected
 
     async def _clone_named_ref(
         self,
