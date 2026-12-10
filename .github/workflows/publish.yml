@@ -111,7 +111,13 @@ jobs:
           python-version: "3.14"
       - name: Build package
         working-directory: release-source
-        run: uv build
+        shell: bash
+        run: |
+          uv venv "$RUNNER_TEMP/release-build" --python 3.14
+          uv pip sync --python "$RUNNER_TEMP/release-build/bin/python" \
+            --require-hashes --only-binary :all: .github/release-build-requirements.txt
+          uv pip check --python "$RUNNER_TEMP/release-build/bin/python"
+          uv build --python "$RUNNER_TEMP/release-build/bin/python" --no-build-isolation --offline
       - name: Store distributions
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

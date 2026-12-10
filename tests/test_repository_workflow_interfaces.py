@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -197,8 +198,13 @@ def test_release_build_validates_before_executing_candidate_code(job_name: str) 
     assert build.count("persist-credentials: false") == 2
     assert "fetch-depth: 0" in build
     validation = build.index("python -I control/.github/scripts/verify_release.py")
-    candidate_command = "make sync tests" if job_name == "checks" else "run: uv build"
-    assert validation < build.index(candidate_command)
+    candidate_commands = (
+        ["make sync tests"]
+        if job_name == "checks"
+        else [match.group() for match in re.finditer(r"uv (?:venv|pip|build)\b", build)]
+    )
+    assert candidate_commands
+    assert all(validation < build.index(command) for command in candidate_commands)
     assert ' --tag "$RELEASE_TAG" --expected-sha "$RELEASE_SHA"' in build
     assert "enable-cache: false" in build
 
@@ -216,7 +222,7 @@ def test_release_checks_fail_closed(tmp_path: Path, failed_check: str | None) ->
     check_index = next(i for i, step in enumerate(steps) if step["name"] == "Check release source")
     check = steps[check_index]
     setup_uv = next(step for step in steps[:check_index] if step.get("name") == "Setup uv")
-    package = next(step for step in build["steps"] if step.get("run") == "uv build")
+    package = next(step for step in build["steps"] if step.get("name") == "Build package")
     assert check["working-directory"] == package["working-directory"] == "release-source"
     assert build["needs"] == "checks"
     assert check["shell"] == "bash"
@@ -343,7 +349,72 @@ def test_release_build_is_isolated_from_test_execution() -> None:
                 assert not action.startswith("actions/upload-artifact@")
     build_commands = [step["run"] for step in build["steps"] if "run" in step]
     assert len(build_commands) == 2  # Provenance validation, then packaging; no test execution.
-    assert build_commands[-1] == "uv build"
+    commands = [shlex.split(line) for line in build_commands[-1].replace("\\\n", "").splitlines()]
+    assert [command[:2] for command in commands] == [
+        ["uv", "venv"],
+        ["uv", "pip"],
+        ["uv", "pip"],
+        ["uv", "build"],
+    ]
+    sync, check, package = commands[1:]
+    assert sync[2] == "sync" and "--require-hashes" in sync
+    assert sync[sync.index("--only-binary") + 1] == ":all:"
+    assert sync[-1] == ".github/release-build-requirements.txt"
+    assert check[2] == "check"
+    assert "--no-build-isolation" in package and "--offline" in package
+    assert {command[command.index("--python") + 1] for command in commands[1:]} == {
+        "$RUNNER_TEMP/release-build/bin/python"
+    }
+
+
+def test_release_build_lock_pins_complete_backend_wheel_set() -> None:
+    source = (ROOT / ".github/release-build-requirements.txt").read_text()
+    requirements = [
+        line for line in source.replace("\\\n", "").splitlines() if not line.startswith("#")
+    ]
+    names = set()
+    for requirement in requirements:
+        match = re.fullmatch(r"([a-z-]+)==([0-9.]+)\s+--hash=sha256:([0-9a-f]{64})", requirement)
+        assert match is not None, requirement
+        assert match.group(1) not in names
+        names.add(match.group(1))
+    # Hatchling's unconditional dependency closure on release Python 3.14.
+    assert names == {"hatchling", "packaging", "pathspec", "pluggy", "tomlkit", "trove-classifiers"}
+
+
+@pytest.mark.parametrize("failed_command", ["pip sync", "pip check"])
+def test_release_build_stops_before_packaging_on_invalid_inputs(
+    tmp_path: Path, failed_command: str
+) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("The publish workflow requires Bash.")
+    workflow = yaml.safe_load(PUBLISH_WORKFLOW.read_text())
+    package = next(
+        step for step in workflow["jobs"]["build"]["steps"] if step.get("name") == "Build package"
+    )
+    uv = tmp_path / "uv"
+    uv.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$1 $2" >> "$COMMAND_LOG"\n[ "$1 $2" != "$FAILED_COMMAND" ]\n'
+    )
+    uv.chmod(0o755)
+    log = tmp_path / "commands.log"
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", package["run"]],
+        env={
+            "PATH": str(tmp_path),
+            "RUNNER_TEMP": str(tmp_path),
+            "COMMAND_LOG": str(log),
+            "FAILED_COMMAND": failed_command,
+        },
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode != 0
+    executed = log.read_text().splitlines()
+    assert executed[-1] == failed_command
+    assert not any(command.startswith("build ") for command in executed)
 
 
 def test_pypi_job_only_publishes_the_build_artifact() -> None:
