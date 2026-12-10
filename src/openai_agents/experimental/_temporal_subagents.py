@@ -25,7 +25,7 @@ async def run_with_subagents(
     child_tools: Sequence[Tool | ClassicTool],
     max_active: int = 2,
     max_children: int = 4,
-    child_max_turns: int = 6,
+    child_max_turns: int | None = None,
     max_turns: int | None = None,
 ) -> RunResult:
     """Run a manager with bounded, fresh-text children in a Temporal workflow.
@@ -34,6 +34,8 @@ async def run_with_subagents(
     Children use the manager's model, instructions and reasoning, but receive
     only their own prompt and the explicit identity subset in ``child_tools``.
     Each child applies the manager's function tool concurrency limit independently.
+    By default, children have no model call limit. Set ``child_max_turns`` to a
+    positive integer to cap each child independently of the manager's ``max_turns``.
     They cannot delegate. IDs and completed outcomes belong to this run only.
     Collection returns final text and can be repeated. Child failures surface
     when collected. An uncollected failure does not replace the manager's result.
@@ -53,6 +55,8 @@ async def run_with_subagents(
             ("max_children", max_children),
             ("child_max_turns", child_max_turns),
         ):
+            if name == "child_max_turns" and limit is None:
+                continue
             if type(limit) is not int or limit < 1:
                 raise ValueError(f"{name} must be a positive integer")
         _validate_max_turns(child_max_turns)

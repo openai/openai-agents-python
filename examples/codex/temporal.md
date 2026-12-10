@@ -86,7 +86,9 @@ These helpers require a wheel built from this checkout.
 
 Each child starts with a fresh conversation and cannot delegate again. A specialist uses its own configuration. Use the default text extractor and omit executors, approval policies and provider overrides. A generic child uses the manager's model, instructions and reasoning settings. Pass the same tool objects you gave the manager in `child_tools`. Pass `[]` to grant no tools. Leave out specialists and delegation controls.
 
-By default, up to two generic children run at once and four can start per run. Each gets six model calls. Set `max_active`, `max_children` and `child_max_turns` to change those limits.
+By default, up to two generic children run at once and four can start per run. Set `max_active` and `max_children` to change those limits.
+
+Generic children have no model call limit by default (`child_max_turns=None`). To bound costs, set a positive limit such as `child_max_turns=6`. Each child gets its own limit, independent of the manager's `max_turns`.
 
 Each generic child inherits the manager's `max_function_tool_concurrency` setting. The limit applies to each agent separately. For example, a limit of one lets the manager and a child each run one tool at the same time.
 
