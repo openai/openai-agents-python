@@ -267,6 +267,7 @@ class StreamedAudioResult:
                 self._dispatcher_task = asyncio.create_task(self._dispatch_audio())
 
     async def _turn_done(self):
+        turn_end_queue: asyncio.Queue[VoiceStreamEvent | None] | None = None
         if self._text_buffer:
             local_queue: asyncio.Queue[VoiceStreamEvent | None] = asyncio.Queue()
             self._enqueue_audio_segment(local_queue)
@@ -276,6 +277,7 @@ class StreamedAudioResult:
             local_queue = asyncio.Queue()
             self._enqueue_audio_segment(local_queue)
             await local_queue.put(VoiceStreamEventLifecycle(event="turn_ended"))
+            turn_end_queue = local_queue
         self._done_processing = True
         if self._dispatcher_task is None:
             self._dispatcher_task = asyncio.create_task(self._dispatch_audio())
@@ -283,6 +285,19 @@ class StreamedAudioResult:
         # Release completed tasks and their captured contexts. Keep one so a later
         # silent turn still awaits a nonempty gather (a cancellation point on Python 3.10/3.11).
         del self._tasks[1:]
+        if turn_end_queue is not None:
+            # Without final synthesis, gather can finish before the dispatcher closes the turn.
+            # Also watch the dispatcher so a failure cannot strand the acknowledgement waiter.
+            turn_closed = asyncio.create_task(turn_end_queue.join())
+            try:
+                await asyncio.wait(
+                    (turn_closed, self._dispatcher_task), return_when=asyncio.FIRST_COMPLETED
+                )
+                if self._dispatcher_task.done():
+                    await self._dispatcher_task
+            finally:
+                turn_closed.cancel()
+                await asyncio.gather(turn_closed, return_exceptions=True)
 
     def _finish_turn(self):
         if self._tracing_span is not None:
