@@ -970,8 +970,12 @@ class RunResultStreaming(RunResultBase):
             ```
 
         Note: After calling cancel(), you should continue consuming stream_events()
-        to allow the cancellation to complete properly.
+        to allow the cancellation to complete properly. Once immediate cancellation has
+        been requested, further calls to cancel() have no effect.
         """
+        if self._cancel_mode == "immediate":
+            return
+
         # Store the cancel mode for the background task to check
         self._cancel_mode = mode
 
