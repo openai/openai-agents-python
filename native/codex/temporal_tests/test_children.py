@@ -55,7 +55,7 @@ async def _controlled(monkeypatch, parent, children, **options):
             assert prompt == "manager"
             assert agent is not original
             return await parent({tool.name: tool.handler for tool in agent.tools})
-        assert not agent.tools and max_turns == options.get("child_max_turns", 6)
+        assert not agent.tools and max_turns == options.get("child_max_turns")
         return SimpleNamespace(output_text=await children(prompt))
 
     monkeypatch.setattr(Agent, "run", run)
@@ -89,7 +89,8 @@ def test_controlled_reverse_completion_and_repeated_collection(monkeypatch):
             assert await tools["collect_agent"]({"id": ids[1]}) == "TWO"
             return "parent usage and result"
 
-        assert await _controlled(monkeypatch, parent, child) == "parent usage and result"
+        result = await _controlled(monkeypatch, parent, child, child_max_turns=None)
+        assert result == "parent usage and result"
         assert finished == ["two", "one"]
 
     asyncio.run(scenario())
@@ -216,7 +217,14 @@ def test_controlled_parent_exit_drains_child(monkeypatch, cancel):
 
 
 @pytest.mark.parametrize(
-    "options", [{"max_active": 0}, {"max_children": True}, {"child_max_turns": 0}]
+    "options",
+    [
+        {"max_active": 0},
+        {"max_active": None},
+        {"max_children": True},
+        {"max_children": None},
+        {"child_max_turns": 0},
+    ],
 )
 def test_invalid_configuration_before_inference(options):
     async def scenario():
@@ -243,7 +251,7 @@ def test_controlled_concurrent_parents_isolate_ids_and_results(monkeypatch):
         both_started = asyncio.Event()
 
         async def run(agent, prompt, *, max_turns=None):
-            assert max_turns in (None, 6)
+            assert max_turns is None
             if agent.tools:
                 controls = {tool.name: tool.handler for tool in agent.tools}
                 identifier = await controls["start_agent"]({"input": prompt + " child"})
@@ -367,12 +375,13 @@ class ChildrenWorkflow:
             tools=[*child_tools, _tool("parent_gate", "name", parent_gate)],
             max_function_tool_concurrency=2 if case == "parallel" else 1,
         )
+        limits = {"child_max_turns": 1} if case == "exhaust" else {}
         result = await run_with_subagents(
             manager,
             "Manager task",
             child_tools=child_tools,
-            child_max_turns=1 if case == "exhaust" else 6,
-            max_turns=8,
+            max_turns=3 if case == "unlimited" else 8,
+            **limits,
         )
         return {
             "text": result.output_text,
@@ -460,13 +469,17 @@ def _script(model, case):
             )
         elif case == "retry":
             model.call("lookup", {"idempotency_key": "child-one"})
-        if case in ("serial", "parallel", "retry"):
+        elif case == "unlimited":
+            # The gate and five lookups put the child's final answer on call seven.
+            for i in range(5):
+                model.call("lookup", {"idempotency_key": f"step-{i}"})
+        if case in ("serial", "parallel", "retry", "unlimited"):
             model.reply("Child one result")
             model.reply("Manager collected child one")
 
 
 @pytest.mark.parametrize(
-    "case", ["restart", "early", "cancel", "exhaust", "retry", "serial", "parallel"]
+    "case", ["restart", "early", "cancel", "exhaust", "retry", "serial", "parallel", "unlimited"]
 )
 def test_local_worker_lifecycle_and_replay(tmp_path, case):
     async def scenario():
@@ -575,6 +588,12 @@ def test_local_worker_lifecycle_and_replay(tmp_path, case):
                 and e.activity_task_completed_event_attributes.scheduled_event_id == first
             )
             assert (completed < second) == (case == "serial")
+        elif case == "unlimited":
+            assert result["text"] == "Manager collected child one"
+            assert result["responses"] == 3
+            assert len(model.requests) - result["responses"] == 7
+            assert _attempts == [f"step-{i}" for i in range(5)]
+            assert "Child one result" in str(model.requests[-1]["input"])
         else:
             assert scheduled.count("children.lookup") == (1 if case == "retry" else 0)
 
