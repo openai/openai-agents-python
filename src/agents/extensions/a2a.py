@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 import httpx2
@@ -15,12 +16,21 @@ from pydantic import TypeAdapter
 
 from ..exceptions import AgentsException
 
-__all__ = ["A2AClient", "A2AError"]
+__all__ = ["A2AClient", "A2AError", "A2AMessage", "A2ATask"]
 
 _REQUEST_BYTES = 65_536
 _RESPONSE_BYTES = 1_048_576
 _object: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
+_T = TypeVar("_T")
 _Reason = Literal["request", "authorization", "timeout", "transport", "protocol", "remote"]
+
+
+class A2AMessage(dict[str, Any]):
+    """A direct reply from the peer. Read its content from `message["parts"]`."""
+
+
+class A2ATask(dict[str, Any]):
+    """A remote task. Check `task["status"]["state"]` before using its artifacts."""
 
 
 class A2AError(AgentsException):
@@ -54,7 +64,7 @@ def _identifier(value: Any) -> bool:
     return isinstance(value, str) and bool(value)
 
 
-def _task(value: Any) -> dict[str, Any]:
+def _task(value: Any) -> A2ATask:
     task = _object.validate_python(value)
     status = task.get("status")
     if (
@@ -65,28 +75,66 @@ def _task(value: Any) -> dict[str, Any]:
         or status["state"] == "TASK_STATE_UNSPECIFIED"
     ):
         raise A2AError("protocol")
-    return task
+    return A2ATask(task)
 
 
-def _message_params(text: str, message_id: str, return_immediately: bool) -> dict[str, Any]:
+def _valid_part(part: Any) -> bool:
+    if not isinstance(part, dict):
+        return False
+    fields = {"text", "data", "raw", "url"}.intersection(part)
+    # A data part can contain any JSON value, including null.
+    return len(fields) == 1 and ("data" in fields or isinstance(part[fields.pop()], str))
+
+
+def _message(value: Any) -> A2AMessage:
+    message = _object.validate_python(value)
+    parts = message.get("parts")
+    if (
+        message.get("role") != "ROLE_AGENT"
+        or not _identifier(message.get("messageId"))
+        or not _identifier(message.get("contextId"))
+        or ("taskId" in message and not _identifier(message["taskId"]))
+        or not isinstance(parts, list)
+        or not parts
+        or not all(_valid_part(part) for part in parts)
+    ):
+        raise A2AError("protocol")
+    return A2AMessage(message)
+
+
+def _check_identity(
+    reply: A2AMessage | A2ATask, task_id: str | None, context_id: str | None
+) -> None:
+    # The envelope identifies the reply even when extra payload fields overlap.
+    task_key = "id" if isinstance(reply, A2ATask) else "taskId"
+    if task_id is not None and reply.get(task_key) != task_id:
+        raise A2AError("protocol")
+    if context_id is not None and reply.get("contextId") != context_id:
+        raise A2AError("protocol")
+
+
+def _message_params(
+    text: str, message_id: str, context_id: str | None, return_immediately: bool
+) -> dict[str, Any]:
     if (
         not _identifier(text)
         or not _identifier(message_id)
+        or (context_id is not None and not _identifier(context_id))
         or not isinstance(return_immediately, bool)
-        or len(text) + len(message_id) > _REQUEST_BYTES
+        or len(text) + len(message_id) + len(context_id or "") > _REQUEST_BYTES
     ):
         raise A2AError("request")
-    params: dict[str, Any] = {
-        "message": {
-            "messageId": message_id,
-            "role": "ROLE_USER",
-            "parts": [{"text": text}],
-        },
-        "configuration": {"acceptedOutputModes": ["text/plain"], "historyLength": 0},
+    message: dict[str, Any] = {
+        "messageId": message_id,
+        "role": "ROLE_USER",
+        "parts": [{"text": text}],
     }
+    if context_id is not None:
+        message["contextId"] = context_id
+    configuration: dict[str, Any] = {"acceptedOutputModes": ["text/plain"], "historyLength": 0}
     if return_immediately:
-        params["configuration"]["returnImmediately"] = True
-    return params
+        configuration["returnImmediately"] = True
+    return {"message": message, "configuration": configuration}
 
 
 async def _fetch(url: str, token: Callable[[], str] | None, body: bytes | None = None) -> bytes:
@@ -121,7 +169,7 @@ async def _fetch(url: str, token: Callable[[], str] | None, body: bytes | None =
     return bytes(data)
 
 
-async def _bounded(operation: Awaitable[dict[str, Any]], timeout: float) -> dict[str, Any]:
+async def _bounded(operation: Awaitable[_T], timeout: float) -> _T:
     try:
         return await asyncio.wait_for(operation, timeout)
     except asyncio.CancelledError as exc:
@@ -140,24 +188,27 @@ async def _bounded(operation: Awaitable[dict[str, Any]], timeout: float) -> dict
 
 @dataclass(frozen=True, kw_only=True)
 class A2AClient:
-    """Send text to one A2A peer using its approved RPC URL and Agent Card.
+    """Call one application-approved Agent2Agent (A2A) 1.0 JSON-RPC endpoint.
 
-    Provide either `card_json` as bytes or a same-origin `card_url`.
-    The application sets the destination, credentials, DNS and network policy.
-    Each token provider must check current grants for its own URL without blocking.
+    Set `rpc_url` and either pass the Agent Card as `card_json` bytes or set a
+    same-origin `card_url`. Use HTTPS in production. The application controls DNS,
+    network access and credentials. Each optional bearer token provider must check
+    the current grant for its own URL without blocking.
 
-    The client checks routing, response envelopes and identity fields. It returns
-    dictionaries with the original wire keys, including any task artifacts.
-    Treat peer data as private and untrusted. Select the fields you need before
-    passing a result to a model, trace or session.
+    Each operation has one deadline (`timeout`, in seconds) and never polls or retries.
+    A timeout or local cancellation can leave work running on the peer. Reconcile an
+    uncertain send before trying again, even if you supplied a unique message ID.
 
-    Each operation has one deadline and performs no retries or polling. Supply a unique
-    message ID for each send and reconcile uncertain delivery before trying again.
-    Use a task ID and any context ID only with the client and authenticated owner that
-    received them. The peer must enforce ownership.
+    The client checks routing, reply envelopes and identity fields. Messages and
+    tasks preserve the peer's original dictionary keys. Treat the contents as
+    private, untrusted data. Select what to pass to a model, trace or session.
+    A peer can omit a task's context ID or send an empty string. Use
+    `task.get("contextId") or None` when storing that optional ID.
+    Keep task and context IDs with the authenticated owner and the client that
+    received them. The peer must enforce access to each task and conversation.
 
-    Local cancellation leaves remote work running. Call `cancel_task` to request a stop.
-    Streaming, tenant routing, file transfer and serving are unsupported.
+    The client sends text. It does not serve agents, stream, route by tenant,
+    transfer files or negotiate extensions.
     """
 
     rpc_url: str
@@ -195,30 +246,45 @@ class A2AClient:
         if len(raw) > _RESPONSE_BYTES:
             raise A2AError("protocol")
         card = _object.validate_json(raw)
+        extensions = card.get("capabilities", {}).get("extensions", [])
+        if not isinstance(extensions, list) or any(
+            not isinstance(extension, dict) or extension.get("required", False) is not False
+            for extension in extensions
+        ):
+            raise A2AError("protocol")
         interfaces = card.get("supportedInterfaces")
         if not isinstance(interfaces, list) or not any(
             isinstance(interface, dict)
             and interface.get("url") == self.rpc_url
             and interface.get("protocolBinding") == "JSONRPC"
-            and interface.get("protocolVersion") == "1.0"
-            and not interface.get("tenant")
+            and isinstance(version := interface.get("protocolVersion"), str)
+            and re.fullmatch(r"1\.0(?:\.[0-9]+)?", version)
+            and interface.get("tenant", "") == ""
             for interface in interfaces
         ):
             raise A2AError("protocol")
         return card
 
     async def send_message(
-        self, text: str, *, message_id: str, return_immediately: bool = False
-    ) -> dict[str, Any]:
-        """Send once, returning the message or task payload with its original wire keys.
+        self,
+        text: str,
+        *,
+        message_id: str,
+        context_id: str | None = None,
+        return_immediately: bool = False,
+    ) -> A2AMessage | A2ATask:
+        """Send text once with a fresh message ID.
 
-        Set return_immediately=True to receive a task before processing finishes.
-        By default, the peer waits for a terminal or interrupted state.
+        Omit `context_id` to start a conversation. To start a new turn in a known
+        conversation, use the context ID from an earlier reply to the same user.
+
+        By default the peer waits until the task finishes or needs input or authorization.
+        Set `return_immediately=True` to request a task while work continues. A peer
+        can still return a direct message. Use `isinstance(reply, A2ATask)` to tell
+        which reply you received.
         """
-        return await _bounded(
-            self._exchange("SendMessage", _message_params(text, message_id, return_immediately)),
-            self.timeout,
-        )
+        params = _message_params(text, message_id, context_id, return_immediately)
+        return await _bounded(self._send(params), self.timeout)
 
     async def continue_task(
         self,
@@ -228,93 +294,81 @@ class A2AClient:
         task_id: str,
         context_id: str | None = None,
         return_immediately: bool = False,
-    ) -> dict[str, Any]:
-        """Continue an A2A task that requires input.
+    ) -> A2AMessage | A2ATask:
+        """Answer a task that requested input, using a fresh message ID.
 
-        Supply a fresh message_id and task_id, plus context_id when present, from the same
-        authorized owner. The client checks for TASK_STATE_INPUT_REQUIRED and sends one
-        text message within a shared deadline. The peer enforces ownership and may
-        change state after the check. The reply must match the task and any known context.
-        Set return_immediately=True to receive the updated task before processing finishes.
-
-        The client never retries a send. Use get_task to reconcile an uncertain
-        outcome before sending again.
+        Pass the task ID and its context ID if present. The client checks the current
+        task for `TASK_STATE_INPUT_REQUIRED` before it sends your answer. The peer can
+        change state after the check. As in `send_message`, set `return_immediately=True`
+        to request an early reply.
         """
-        if not _identifier(task_id) or (context_id is not None and not _identifier(context_id)):
-            raise A2AError("request")
-        params = _message_params(text, message_id, return_immediately)
-        params["message"]["taskId"] = task_id
-        if len(task_id) + len(context_id or "") > _REQUEST_BYTES:
-            raise A2AError("request")
+        params = _message_params(text, message_id, context_id, return_immediately)
 
-        async def request() -> dict[str, Any]:
-            task = await self._exchange("GetTask", {"id": task_id, "historyLength": 0})
-            if (
-                task["id"] != task_id
-                or (context_id is not None and task.get("contextId") != context_id)
-                or task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED"
-            ):
+        async def request() -> A2AMessage | A2ATask:
+            task = await self._read_task(task_id, context_id)
+            if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED":
                 raise A2AError("protocol")
-            known_context = context_id or task.get("contextId")
-            if known_context:
-                params["message"]["contextId"] = known_context
-            return await self._exchange("SendMessage", params)
+            params["message"]["taskId"] = task_id
+            if task.get("contextId"):
+                params["message"]["contextId"] = task["contextId"]
+            return await self._send(params)
 
         return await _bounded(request(), self.timeout)
 
-    async def refresh_task(self, task: dict[str, Any]) -> dict[str, Any]:
-        """Read a previously returned task once using the same client and authorized owner."""
-        if not isinstance(task, dict) or "status" not in task:
-            raise A2AError("request")
-        task_id, context_id = task.get("id"), task.get("contextId")
-        del task
-        if not isinstance(task_id, str) or (
-            context_id is not None and not isinstance(context_id, str)
+    async def refresh_task(self, task: dict[str, Any]) -> A2ATask:
+        """Read a task returned by this client once. Use `get_task` for stored IDs."""
+        if (
+            not isinstance(task, dict)
+            or isinstance(task, A2AMessage)
+            or "status" not in task
+            or ("contextId" in task and not isinstance(task["contextId"], str))
         ):
             raise A2AError("request")
-        return await self.get_task(task_id=task_id, context_id=context_id or None)
+        task_id, context_id = task.get("id", ""), task.get("contextId") or None
+        del task
+        return await self.get_task(task_id=task_id, context_id=context_id)
 
-    async def get_task(self, *, task_id: str, context_id: str | None = None) -> dict[str, Any]:
-        """Read once by ID and check the context ID when supplied."""
-        return await self._task_request(task_id, context_id, cancel=False)
+    async def get_task(self, *, task_id: str, context_id: str | None = None) -> A2ATask:
+        """Read a task once. Pass its context ID when available to check the conversation."""
+        return await _bounded(self._read_task(task_id, context_id), self.timeout)
 
-    async def cancel_task(self, *, task_id: str, context_id: str | None = None) -> dict[str, Any]:
-        """Read the task, then request cancellation once within the same deadline.
+    async def cancel_task(self, *, task_id: str, context_id: str | None = None) -> A2ATask:
+        """Check the current task, then ask the peer to stop it within one deadline.
 
-        Check context_id when supplied and preserve any context returned by the read.
-
-        Use an authorized task reference. The peer enforces ownership and may reject
-        cancellation. Inspect the returned status before assuming remote work stopped.
-        If delivery is uncertain, use get_task to reconcile the outcome.
+        Supply its context ID if present. Check the returned status before assuming
+        the task stopped. If delivery is uncertain, use `get_task` to check again.
         """
-        return await self._task_request(task_id, context_id, cancel=True)
 
-    async def _task_request(
-        self, task_id: str, context_id: str | None, *, cancel: bool
-    ) -> dict[str, Any]:
+        async def request() -> A2ATask:
+            task = await self._read_task(task_id, context_id)
+            result = _task(await self._exchange("CancelTask", {"id": task_id}))
+            _check_identity(result, task_id, task.get("contextId") or None)
+            return result
+
+        return await _bounded(request(), self.timeout)
+
+    async def _read_task(self, task_id: str, context_id: str | None) -> A2ATask:
         if (
             not _identifier(task_id)
             or (context_id is not None and not _identifier(context_id))
             or len(task_id) > _REQUEST_BYTES
         ):
             raise A2AError("request")
+        task = _task(await self._exchange("GetTask", {"id": task_id, "historyLength": 0}))
+        _check_identity(task, task_id, context_id)
+        return task
 
-        async def request() -> dict[str, Any]:
-            task = await self._exchange("GetTask", {"id": task_id, "historyLength": 0})
-            if task["id"] != task_id or (
-                context_id is not None and task.get("contextId") != context_id
-            ):
-                raise A2AError("protocol")
-            if cancel:
-                known_context = context_id or task.get("contextId")
-                task = await self._exchange("CancelTask", {"id": task_id})
-                if task["id"] != task_id or (
-                    known_context and task.get("contextId") != known_context
-                ):
-                    raise A2AError("protocol")
-            return task
-
-        return await _bounded(request(), self.timeout)
+    async def _send(self, params: dict[str, Any]) -> A2AMessage | A2ATask:
+        result = await self._exchange("SendMessage", params)
+        if result.keys() == {"task"}:
+            reply: A2AMessage | A2ATask = _task(result["task"])
+        elif result.keys() == {"message"}:
+            reply = _message(result["message"])
+        else:
+            raise A2AError("protocol")
+        sent = params["message"]
+        _check_identity(reply, sent.get("taskId"), sent.get("contextId"))
+        return reply
 
     async def _exchange(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         rpc_id = uuid4().hex
@@ -332,36 +386,4 @@ class A2AClient:
             raise A2AError("protocol")
         if "error" in reply:
             raise A2AError("remote")
-        result = _object.validate_python(reply["result"])
-        if method in {"GetTask", "CancelTask"}:
-            return _task(result)
-        if len(result) != 1:
-            raise A2AError("protocol")
-        if "task" not in result and "message" not in result:
-            raise A2AError("protocol")
-        sent = params["message"]
-        if "taskId" in sent:
-            # The wire envelope determines which ID to check, even with extra fields.
-            payload = _object.validate_python(result.get("task", result.get("message")))
-            key = "id" if "task" in result else "taskId"
-            if payload.get(key) != sent["taskId"] or (
-                "contextId" in sent and payload.get("contextId") != sent["contextId"]
-            ):
-                raise A2AError("protocol")
-        if "task" in result:
-            return _task(result["task"])
-        message = _object.validate_python(result["message"])
-        parts = message.get("parts")
-        if (
-            message.get("role") != "ROLE_AGENT"
-            or not _identifier(message.get("messageId"))
-            or not isinstance(parts, list)
-            or not parts
-            or any(
-                not isinstance(part, dict)
-                or len({"text", "data", "raw", "url"}.intersection(part)) != 1
-                for part in parts
-            )
-        ):
-            raise A2AError("protocol")
-        return message
+        return _object.validate_python(reply["result"])

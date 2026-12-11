@@ -12,8 +12,9 @@ import pytest
 
 from agents import Agent, Runner
 from agents.decorators import tool
-from agents.extensions.a2a import A2AClient, A2AError
+from agents.extensions.a2a import A2AClient, A2AError, A2AMessage, A2ATask
 from agents.testing import ScriptedModel, assistant_message, function_call
+from examples.tools.a2a import local_inventory, run_agent, stock_answer
 
 
 def card(url: str) -> dict[str, Any]:
@@ -83,7 +84,7 @@ class Peer:
             self.task_state = "TASK_STATE_WORKING"
         if "no-context" in self.fault:
             task.pop("contextId")
-            if self.fault == "no-context-empty":
+            if self.fault.endswith("no-context-empty"):
                 task["contextId"] = ""
         if self.fault == "malformed-context":
             task["contextId"] = 17
@@ -119,9 +120,15 @@ class Peer:
                 expected["message"]["taskId"] = "task"
                 if "no-context" not in self.fault:
                     expected["message"]["contextId"] = "context"
-            if body["params"]["configuration"].get("returnImmediately"):
+            elif self.fault.startswith("follow-up"):
+                expected["message"]["contextId"] = "context"
+            if body["params"]["configuration"].get("returnImmediately") is True:
                 expected["configuration"]["returnImmediately"] = True
             assert body["params"] == expected
+            if self.fault == "follow-up-mismatch":
+                task["contextId"] = "foreign"
+            if self.fault == "follow-up-missing":
+                task.pop("contextId")
             result: dict[str, Any] = {"task": task}
             if self.fault == "continue-malformed-after":
                 task["status"] = {}
@@ -140,17 +147,31 @@ class Peer:
                 if self.fault == "continue-message-wrong-task":
                     # Extra peer fields must not change which ID the message binds.
                     result["message"].update(status={}, id="task", taskId="other-task")
-            if self.fault in {"message", "invalid-message"}:
+            if self.fault in {
+                "message",
+                "follow-up-message",
+                "invalid-message",
+                "missing-context",
+                "bad-text",
+                "overlap",
+            }:
                 result = {
                     "message": {
                         "messageId": "reply",
                         "role": "ROLE_AGENT",
+                        "contextId": "context",
                         "parts": [{"text": "yes"}, {"data": {"count": 1}}],
                         "referenceTaskIds": ["earlier"],
                     }
                 }
                 if self.fault == "invalid-message":
                     result["message"]["role"] = "ROLE_USER"
+                if self.fault == "missing-context":
+                    del result["message"]["contextId"]
+                if self.fault == "bad-text":
+                    result["message"]["parts"] = [{"text": 42}]
+                if self.fault == "overlap":
+                    result["message"].update(id="extra", status={"state": "TASK_STATE_WORKING"})
         elif method == "CancelTask":
             assert body["params"] == {"id": "task"}
             task["status"] = {"state": "TASK_STATE_CANCELED"}
@@ -172,6 +193,8 @@ class Peer:
             envelope["error"] = {"code": -32603, "message": "private"}
         if self.fault == "invalid-task":
             task["status"] = {}
+        if self.fault == "null-context":
+            task["contextId"] = None
         return 200, {}, json.dumps(envelope).encode()
 
 
@@ -234,6 +257,7 @@ async def test_discover_send_and_explicit_task_read() -> None:
         endpoint = client(remote)
         assert (await endpoint.discover())["name"] == "synthetic"
         task = await endpoint.send_message("Ready?", message_id="outgoing", return_immediately=True)
+        assert isinstance(task, A2ATask)
         assert task["status"]["state"] == "TASK_STATE_WORKING"
         assert [body["method"] for _, _, body in remote.requests if body] == ["SendMessage"]
         updated = await endpoint.refresh_task(task)
@@ -252,6 +276,67 @@ async def test_discover_send_and_explicit_task_read() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["follow-up", "follow-up-message"])
+async def test_new_turn_in_an_existing_context(fault: str) -> None:
+    with peer(fault) as remote:
+        result = await client(remote).send_message(
+            "Ready?", message_id="outgoing", context_id="context"
+        )
+        assert result["contextId"] == "context"
+        sent = remote.requests[-1][2]["params"]["message"]
+        assert sent["contextId"] == "context"
+        assert "taskId" not in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["follow-up-mismatch", "follow-up-missing"])
+async def test_new_turn_rejects_changed_or_missing_context(fault: str) -> None:
+    with peer(fault) as remote:
+        with pytest.raises(A2AError, match="protocol"):
+            await client(remote).send_message("Ready?", message_id="outgoing", context_id="context")
+        assert [body["method"] for _, _, body in remote.requests if body] == ["SendMessage"]
+
+
+@pytest.mark.asyncio
+async def test_message_with_extra_task_fields_is_still_a_message() -> None:
+    with peer("overlap") as remote:
+        message = await client(remote).send_message("Ready?", message_id="outgoing")
+        assert isinstance(message, A2AMessage)
+        assert message["id"] == "extra"
+        assert message["parts"][0]["text"] == "yes"
+        with pytest.raises(A2AError, match="request"):
+            await client(remote).refresh_task(message)
+        assert len(remote.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_numeric_patch_and_optional_extension_allow_dispatch() -> None:
+    with peer() as remote:
+        value = card(remote.url)
+        value["supportedInterfaces"][0]["protocolVersion"] = "1.0.2"
+        value["capabilities"]["extensions"] = [{"uri": "https://example.org/extra"}]
+        endpoint = A2AClient(rpc_url=remote.url, card_json=json.dumps(value).encode())
+        result = await endpoint.send_message("Ready?", message_id="outgoing")
+        assert result["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert remote.requests[0][1]["A2A-Version"] == "1.0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version, required", [("1.1", False), ("1.0.x", False), ("1.0", True)])
+async def test_incompatible_card_blocks_dispatch(version: str, required: bool) -> None:
+    with peer() as remote:
+        value = card(remote.url)
+        value["supportedInterfaces"][0]["protocolVersion"] = version
+        value["capabilities"]["extensions"] = [
+            {"uri": "https://example.org/extra", "required": required}
+        ]
+        endpoint = A2AClient(rpc_url=remote.url, card_json=json.dumps(value).encode())
+        with pytest.raises(A2AError, match="protocol"):
+            await endpoint.send_message("Ready?", message_id="outgoing")
+        assert remote.requests == []
+
+
+@pytest.mark.asyncio
 async def test_admitted_peers_and_explicit_cancellation_after_restore() -> None:
     with peer() as first, peer("message") as second:
         # Only the two admitted registrations may supply a client.
@@ -260,7 +345,9 @@ async def test_admitted_peers_and_explicit_cancellation_after_restore() -> None:
         approved = {first.url: first, second.url: second}
         admitted = {name: approved[url] for name, url in registry.items() if url in approved}
         assert set(admitted) == {"agent-12", "agent-431"}
-        result = await client(admitted["agent-12"]).send_message("Ready?", message_id="outgoing")
+        result = await client(admitted["agent-12"]).send_message(
+            "Ready?", message_id="outgoing", return_immediately=True
+        )
         record = json.dumps(["agent-12", result["id"], result["contextId"]])
         reply = await client(admitted["agent-431"]).send_message("Ready?", message_id="outgoing")
         assert reply["messageId"] == "reply"
@@ -293,6 +380,7 @@ async def test_cancellation_checks_context_before_and_after_dispatch(
 async def test_direct_message_preserves_peer_fields() -> None:
     with peer("message") as remote:
         message = await client(remote).send_message("Ready?", message_id="outgoing")
+        assert isinstance(message, A2AMessage)
         assert message["parts"] == [{"text": "yes"}, {"data": {"count": 1}}]
         assert message["referenceTaskIds"] == ["earlier"]
         with pytest.raises(A2AError, match="request"):
@@ -322,6 +410,9 @@ async def test_task_identity_and_status(fault: str) -> None:
         ("correlation", "protocol", 2),
         ("both", "protocol", 2),
         ("invalid-message", "protocol", 2),
+        ("missing-context", "protocol", 2),
+        ("bad-text", "protocol", 2),
+        ("null-context", "protocol", 2),
         ("remote", "remote", 2),
         ("unauthorized", "authorization", 1),
     ],
@@ -462,7 +553,7 @@ async def test_continuation_shares_one_deadline() -> None:
 @pytest.mark.parametrize("field", ["text", "message_id", "task_id", "context_id"])
 async def test_continuation_rejects_empty_input_locally(field: str) -> None:
     with peer() as remote:
-        values = {
+        values: dict[str, Any] = {
             "text": "Ready?",
             "message_id": "outgoing",
             "task_id": "task",
@@ -527,7 +618,9 @@ async def test_runner_calls_approved_peer_through_a_function_tool() -> None:
         async def ask_peer(question: str) -> str:
             """Ask the application-approved peer a question."""
             message = await endpoint.send_message(question, message_id="outgoing")
-            return message["parts"][0]["text"]
+            text = message["parts"][0]["text"]
+            assert isinstance(text, str)
+            return text
 
         model = ScriptedModel(
             [
@@ -565,7 +658,9 @@ async def test_runner_propagates_an_uncertain_send_to_the_application() -> None:
         async def ask_peer(question: str) -> str:
             """Ask the application-approved peer a question."""
             message = await endpoint.send_message(question, message_id="outgoing")
-            return message["parts"][0]["text"]
+            text = message["parts"][0]["text"]
+            assert isinstance(text, str)
+            return text
 
         model = ScriptedModel(
             [[function_call("ask_peer", {"question": "Ready?"}, call_id="call_1")]]
@@ -597,6 +692,8 @@ async def test_immediate_send_returns_manageable_long_running_task() -> None:
 async def test_completed_task_without_context_preserves_artifacts() -> None:
     with peer("completed-no-context") as remote:
         task = await client(remote).send_message("Ready?", message_id="outgoing")
+        assert isinstance(task, A2ATask)
+        assert task["status"]["state"] == "TASK_STATE_COMPLETED"
         assert "contextId" not in task
         assert task["artifacts"] == [{"artifactId": "answer", "parts": [{"text": "done"}]}]
 
@@ -676,3 +773,32 @@ async def test_malformed_optional_fields_still_fail() -> None:
                 return_immediately="true",  # type: ignore[arg-type]
             )
         assert remote.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["continue-no-context", "continue-no-context-empty"])
+async def test_blocking_continuation_omits_unknown_context(fault: str) -> None:
+    with peer(fault) as remote:
+        task = await client(remote).continue_task("Ready?", message_id="outgoing", task_id="task")
+        assert isinstance(task, A2ATask)
+        assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert not task.get("contextId")
+        sent = remote.requests[-1][2]["params"]["message"]
+        assert "contextId" not in sent and sent["taskId"] == "task"
+
+
+@pytest.mark.asyncio
+async def test_agent_returns_pending_work_to_the_application() -> None:
+    with local_inventory() as origin:
+        inventory = A2AClient(
+            rpc_url=f"{origin}/a2a",
+            card_url=f"{origin}/.well-known/agent-card.json",
+        )
+        answer, pending = await run_agent(inventory, background=True)
+        assert answer == "The inventory request is pending."
+        (task,) = pending
+        assert task["status"]["state"] == "TASK_STATE_WORKING"
+        assert task["id"] not in answer
+        current = await inventory.refresh_task(task)
+        assert current["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert stock_answer(current) == "7 blue mugs are available."
