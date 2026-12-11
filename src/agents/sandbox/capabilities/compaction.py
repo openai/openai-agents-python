@@ -25,6 +25,18 @@ def _model_context_windows(models: tuple[str, ...], context_window: int) -> dict
 _MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     **_model_context_windows(
         (
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+        ),
+        1_050_000,
+    ),
+    **_model_context_windows(
+        (
             "gpt-5.4",
             "gpt-5.4-2026-03-05",
             "gpt-5.4-pro",

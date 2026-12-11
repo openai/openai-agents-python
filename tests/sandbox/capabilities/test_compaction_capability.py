@@ -5,16 +5,22 @@ from typing import cast
 import pytest
 
 from agents.items import TResponseInputItem
-from agents.sandbox.capabilities import Compaction, StaticCompactionPolicy
+from agents.sandbox.capabilities import (
+    Compaction,
+    CompactionModelInfo,
+    DynamicCompactionPolicy,
+    StaticCompactionPolicy,
+)
 
 
 class TestCompactionCapability:
-    def test_sampling_params_uses_static_threshold(self) -> None:
+    @pytest.mark.parametrize("params", [{}, {"model": "gpt-6.2-sol"}])
+    def test_sampling_params_uses_static_threshold(self, params: dict[str, str]) -> None:
         """Tests compaction emits Responses API context management settings."""
 
         capability = Compaction(policy=StaticCompactionPolicy(threshold=123))
 
-        sampling_params = capability.sampling_params({})
+        sampling_params = capability.sampling_params(params)
 
         assert sampling_params == {
             "context_management": [
@@ -25,6 +31,14 @@ class TestCompactionCapability:
             ]
         }
         assert isinstance(capability.policy, StaticCompactionPolicy)
+
+    def test_sampling_params_uses_explicit_dynamic_policy(self) -> None:
+        policy = DynamicCompactionPolicy(
+            model_info=CompactionModelInfo(context_window=400_000), threshold=0.5
+        )
+        sampling_params = Compaction(policy=policy).sampling_params({"model": "gpt-6.2-sol"})
+
+        assert sampling_params["context_management"][0]["compact_threshold"] == 200_000
 
     def test_sampling_params_infers_hyphenated_model_threshold(self) -> None:
         capability = Compaction()
@@ -40,24 +54,31 @@ class TestCompactionCapability:
             ]
         }
 
-    def test_sampling_params_infers_gpt_5_6_sol_dynamic_threshold(self) -> None:
+    @pytest.mark.parametrize(
+        ("model", "expected_threshold"),
+        [("gpt-5.6-sol", 942_818), ("openai/gpt-6.2-sol", 945_000)],
+    )
+    def test_sampling_params_infers_dynamic_threshold(
+        self, model: str, expected_threshold: int
+    ) -> None:
         capability = Compaction()
 
-        sampling_params = capability.sampling_params({"model": "gpt-5.6-sol"})
+        sampling_params = capability.sampling_params({"model": model})
 
         assert sampling_params == {
             "context_management": [
                 {
                     "type": "compaction",
-                    "compact_threshold": 942_818,
+                    "compact_threshold": expected_threshold,
                 }
             ]
         }
 
-    def test_sampling_params_falls_back_for_unknown_model(self) -> None:
+    @pytest.mark.parametrize("model", ["azure-prod-deployment", "gpt-6.2-unknown"])
+    def test_sampling_params_falls_back_for_unknown_model(self, model: str) -> None:
         capability = Compaction()
 
-        sampling_params = capability.sampling_params({"model": "azure-prod-deployment"})
+        sampling_params = capability.sampling_params({"model": model})
 
         assert sampling_params == {
             "context_management": [
