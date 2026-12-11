@@ -735,7 +735,7 @@ async def test_skill_availability_explicit_user_keeps_released_read_route(provid
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("provider", [p for p in PROVIDERS if p != "blaxel"])
 @pytest.mark.parametrize("size", [32, 33, 100])
 async def test_view_image_bounds_provider_acquisition(
     provider: str, size: int, monkeypatch: pytest.MonkeyPatch
@@ -776,8 +776,6 @@ async def test_view_image_bounds_provider_acquisition(
         inner._ensure_sandbox.return_value.read_file = AsyncMock(side_effect=eager)
     elif provider == "daytona":
         inner._sandbox.fs.download_file = AsyncMock(side_effect=eager)
-    elif provider == "blaxel":
-        inner._sandbox.fs.read_binary = AsyncMock(side_effect=eager)
     else:
         content.read = eager  # type: ignore[attr-defined]
     output = await ViewImageTool(session=SandboxSession(inner)).run(ViewImageArgs(path="image.png"))
@@ -809,19 +807,27 @@ async def test_view_image_preserves_provider_user_check(provider: str, denied: b
         inner.state.manifest = Manifest()
     else:
         inner.state = SimpleNamespace(manifest=Manifest())
+    if provider == "blaxel":
+        inner._sandbox.fs.read_binary = AsyncMock(return_value=data)
     user = User(name="image-reader")
     inner._check_read_with_exec = AsyncMock(
-        side_effect=WorkspaceArchiveReadError(path=Path("image.png")) if denied else None
+        return_value=Path("/workspace/image.png"),
+        side_effect=WorkspaceArchiveReadError(path=Path("image.png")) if denied else None,
     )
     output = await ViewImageTool(session=inner, user=user).run(ViewImageArgs(path="image.png"))
     inner._check_read_with_exec.assert_awaited_once_with(Path("/workspace/image.png"), user=user)
     if denied:
         assert output == "unable to read image at `image.png`: WorkspaceArchiveReadError"
         assert content.offset == 0
+        if provider == "blaxel":
+            inner._sandbox.fs.read_binary.assert_not_awaited()
     else:
         assert isinstance(output, ToolOutputImage)
         assert output.image_url == "data:image/png;base64," + base64.b64encode(data).decode()
-        assert content.closed
+        if provider == "blaxel":
+            inner._sandbox.fs.read_binary.assert_awaited_once_with("/workspace/image.png")
+        else:
+            assert content.closed
 
 
 @pytest.mark.asyncio
@@ -1222,13 +1228,16 @@ async def test_view_image_wrapper_preserves_user_and_instrumentation() -> None:
     assert isinstance(output, ToolOutputImage)
     assert inner.calls[0].kwargs["user"] == "reader"
     assert [(event.op, event.phase) for event in events] == [("read", "start"), ("read", "finish")]
+    assert all(
+        event.data == {"path": str(Path("/workspace/image.png")), "user": "reader"}
+        for event in events
+    )
     assert stream.closed
     inner.assert_complete()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["e2b", "blaxel"])
-async def test_view_image_cancellation_closes_provider_stream(provider: str) -> None:
+async def test_view_image_cancellation_closes_e2b_stream() -> None:
     from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
     from agents.sandbox.manifest import Manifest
 
@@ -1241,7 +1250,7 @@ async def test_view_image_cancellation_closes_provider_stream(provider: str) -> 
             await asyncio.Future()
 
     content = SuspendedContent(b"unused")
-    inner = _session(provider, content)
+    inner = _session("e2b", content)
     inner.state = SimpleNamespace(manifest=Manifest())
     task = asyncio.create_task(ViewImageTool(session=inner).run(ViewImageArgs(path="image.png")))
     try:
@@ -1256,282 +1265,65 @@ async def test_view_image_cancellation_closes_provider_stream(provider: str) -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [32, 100000])
-async def test_view_image_blaxel_retries_partial_download_without_duplicate_bytes(
-    size: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import httpx
-
-    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool, view_image
-    from agents.sandbox.manifest import Manifest
-    from agents.tool import ToolOutputImage
-
-    pytest.importorskip("blaxel.core.sandbox.transient_retry")
-    monkeypatch.setenv("BL_SANDBOX_READ_RETRIES", "1")
-    monkeypatch.setattr(view_image, "_MAX_IMAGE_BYTES", 32)
-
-    class ResetContent(_Content):
-        async def chunks(self, chunk_size: int = 3) -> AsyncIterator[bytes]:
-            yield b"failed attempt bytes"
-            raise httpx.ReadError("Connection reset by peer")
-
-    failed = ResetContent(b"unused")
-    successful = _Content(b"\x89PNG\r\n\x1a\n" + b"x" * (size - 8))
-    session = _session("blaxel", failed)
-    successful.status_code = 200  # type: ignore[attr-defined]
-    stream = MagicMock(side_effect=[failed, successful])
-    session._sandbox.fs.get_client = lambda: SimpleNamespace(stream=stream)
-    session.state = SimpleNamespace(manifest=Manifest())
-    output = await ViewImageTool(session=session).run(ViewImageArgs(path="image.png"))
-    if size == 32:
-        assert isinstance(output, ToolOutputImage)
-        assert output.image_url == (
-            "data:image/png;base64," + base64.b64encode(successful.data).decode()
-        )
-    else:
-        assert output == (
-            "image path `image.png` exceeded the allowed size of 10MB; "
-            "resize or compress the image and try again"
-        )
-        assert successful.offset <= 35
-    assert stream.call_count == 2
-    assert failed.closed and successful.closed
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("retries,attempts", [(0, 1), (1, 2)])
-async def test_blaxel_image_read_honors_provider_retry_budget(
-    retries: int, attempts: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import httpx
-
-    pytest.importorskip("blaxel.core.sandbox.transient_retry")
-    monkeypatch.setenv("BL_SANDBOX_READ_RETRIES", str(retries))
-
-    class ResetContent(_Content):
-        async def chunks(self, chunk_size: int = 3) -> AsyncIterator[bytes]:
-            yield b"partial"
-            raise httpx.ReadError("synthetic-private-response")
-
-    responses = [ResetContent(b"unused") for _ in range(attempts)]
-    session = _session("blaxel", responses[0])
-    for response in responses[1:]:
-        response.status_code = 200  # type: ignore[attr-defined]
-    stream = MagicMock(side_effect=responses)
-    session._sandbox.fs.get_client = lambda: SimpleNamespace(stream=stream)
-    with pytest.raises(WorkspaceArchiveReadError) as caught:
-        await session._read_for_image(Path("image.png"), max_bytes=32)
-    assert stream.call_count == attempts
-    assert all(response.closed for response in responses)
-    assert caught.value.__context__ is None
-    assert "synthetic-private-response" not in repr(vars(caught.value))
-
-
-@pytest.mark.asyncio
-async def test_blaxel_image_read_without_optional_retry_helper(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(sys.modules, "blaxel.core.sandbox.transient_retry", None)
-    content = _Content(b"exact bytes")
-    session = _session("blaxel", content)
-    with await session._read_for_image(Path("image.png"), max_bytes=5) as stream:
-        assert stream.read() == b"exact"
-    assert content.closed
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("destination", ["normal", "explicit", "environment"])
-@pytest.mark.parametrize("custom_auth", [False, True])
-async def test_blaxel_image_read_refreshes_warm_client_headers(
-    destination: str, custom_auth: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import httpx
-
-    from agents.extensions.sandbox.blaxel.sandbox import BlaxelSandboxSession
-
-    fs_module = pytest.importorskip("blaxel.core.sandbox.default.filesystem")
-    action = pytest.importorskip("blaxel.core.sandbox.default.action")
-    settings_module = pytest.importorskip("blaxel.core.common.settings")
-    from blaxel.core.client.models import Metadata, Sandbox, SandboxSpec
-    from blaxel.core.sandbox.types import SandboxConfiguration
-
-    # Synthetic headers only. All requests stay inside the mock transport.
-    global_settings = SimpleNamespace(
-        headers={"Authorization": "synthetic-old-global", "X-Global": "old"},
-        workspace="test",
-        run_url="https://example.invalid",
-        env="test",
-    )
-    for module in (settings_module, fs_module, action):
-        monkeypatch.setattr(module, "settings", global_settings)
-    if destination == "environment":
-        monkeypatch.setenv("BL_SANDBOXES_TEST_URL", "https://environment.invalid")
-    config = SandboxConfiguration(
-        sandbox=Sandbox(
-            metadata=Metadata(name="test", url="https://example.invalid"), spec=SandboxSpec()
-        ),
-        force_url="https://preview.invalid" if destination == "explicit" else None,
-        headers={"X-Session": "old"},
-    )
-    fs = fs_module.SandboxFileSystem(config)
-    client = fs.get_client()
-    requests: list[httpx.Request] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(200, content=b"exact bytes")
-
-    client._transport = httpx.MockTransport(respond)
-    client._mounts = {}
-    global_settings.headers = {"Authorization": "synthetic-new-global", "X-Global": "new"}
-    config.headers = {"X-Session": "new", "X-Blaxel-Preview-Token": "synthetic-preview"}
-    if custom_auth:
-        config.headers["Authorization"] = "synthetic-custom"
-    session = object.__new__(BlaxelSandboxSession)
-    session._sandbox = SimpleNamespace(fs=fs)
-    session._validate_path_access = AsyncMock(return_value=Path("/workspace/image.png"))
-    try:
-        # Public bounded reads keep the released cached-client header policy.
-        assert await session.read_bounded(Path("image.png"), max_bytes=5) == b"exact"
-        assert len(requests) == 1
-        assert requests[0].headers["X-Session"] == "old"
-        if destination == "explicit":
-            assert "Authorization" not in requests[0].headers
-        else:
-            assert requests[0].headers["Authorization"] == "synthetic-old-global"
-        requests.clear()
-        with await session._read_for_image(Path("image.png"), max_bytes=5) as stream:
-            assert stream.read() == b"exact"
-        assert len(requests) == 1
-        request = requests[0]
-        expected_host = {
-            "normal": "example.invalid",
-            "explicit": "preview.invalid",
-            "environment": "environment.invalid",
-        }[destination]
-        assert request.url.host == expected_host
-        assert request.url.path == "/filesystem//workspace/image.png"
-        assert request.headers["X-Session"] == "new"
-        assert request.headers["X-Blaxel-Preview-Token"] == "synthetic-preview"
-        assert request.headers["Accept"] == "application/octet-stream"
-        if custom_auth:
-            assert request.headers["Authorization"] == "synthetic-custom"
-        elif destination == "explicit":
-            assert "Authorization" not in request.headers
-        else:
-            assert request.headers["Authorization"] == "synthetic-new-global"
-        if destination == "explicit":
-            assert "X-Global" not in request.headers
-        else:
-            assert request.headers["X-Global"] == "new"
-    finally:
-        await client.aclose()
-
-
-@pytest.mark.asyncio
-async def test_blaxel_public_bounded_read_keeps_single_attempt(
+async def test_view_image_keeps_blaxel_retry_inside_one_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import httpx
 
-    monkeypatch.setenv("BL_SANDBOX_READ_RETRIES", "1")
-
-    class ResetContent(_Content):
-        async def chunks(self, chunk_size: int = 3) -> AsyncIterator[bytes]:
-            yield b"partial"
-            raise httpx.ReadError("synthetic-private-response")
-
-    failed = ResetContent(b"unused")
-    successful = _Content(b"second attempt")
-    session = _session("blaxel", failed)
-    successful.status_code = 200  # type: ignore[attr-defined]
-    stream = MagicMock(side_effect=[failed, successful])
-    session._sandbox.fs.get_client = lambda: SimpleNamespace(stream=stream)
-    with pytest.raises(WorkspaceArchiveReadError) as caught:
-        await session.read_bounded(Path("out.jsonl"), max_bytes=32)
-    assert stream.call_count == 1
-    assert failed.closed
-    assert caught.value.__context__ is None
-    assert "synthetic-private-response" not in repr(vars(caught.value))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("destination", ["normal", "explicit", "environment"])
-async def test_blaxel_image_retry_pins_request_snapshot(
-    destination: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import httpx
-
-    from agents.extensions.sandbox.blaxel.sandbox import BlaxelSandboxSession
     from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
     from agents.sandbox.manifest import Manifest
+    from agents.sandbox.session.sandbox_session_state import SandboxSessionState
+    from agents.sandbox.snapshot import NoopSnapshot
     from agents.tool import ToolOutputImage
 
-    fs_module = pytest.importorskip("blaxel.core.sandbox.default.filesystem")
-    action = pytest.importorskip("blaxel.core.sandbox.default.action")
-    settings_module = pytest.importorskip("blaxel.core.common.settings")
     pytest.importorskip("blaxel.core.sandbox.transient_retry")
-    from blaxel.core.client.models import Metadata, Sandbox, SandboxSpec
-    from blaxel.core.sandbox.types import SandboxConfiguration
-
+    filesystem = pytest.importorskip("blaxel.core.sandbox.default.filesystem")
     monkeypatch.setenv("BL_SANDBOX_READ_RETRIES", "1")
-    settings = SimpleNamespace(headers={"X-Global": "warm"})
-    for module in (settings_module, fs_module, action):
-        monkeypatch.setattr(module, "settings", settings)
-    if destination == "environment":
-        monkeypatch.setenv("BL_SANDBOXES_TEST_URL", "https://environment.invalid")
-    config = SandboxConfiguration(
-        sandbox=Sandbox(
-            metadata=Metadata(name="test", url="https://example.invalid"), spec=SandboxSpec()
-        ),
-        force_url="https://preview.invalid" if destination == "explicit" else None,
-        headers={"X-Session": "warm"},
-    )
-    filesystem = fs_module.SandboxFileSystem(config)
-    client = filesystem.get_client()
-    settings.headers = {"X-Global": "image-start"}
-    config.headers = {"X-Session": "image-start"}
-    requests: list[httpx.Request] = []
-    payload = b"\x89PNG\r\n\x1a\nexact-image"
+    monkeypatch.setattr(filesystem, "settings", SimpleNamespace(headers={}))
+    data = b"\x89PNG\r\n\x1a\ncomplete"
+    attempts = 0
+
+    class Partial(httpx.AsyncByteStream):
+        closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"partial"
+            raise httpx.ReadError("Connection reset by peer")
+
+    failed_stream = Partial()
 
     def respond(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        if len(requests) == 1:
-            settings.headers = {"X-Global": "later"}
-            config.headers = {"X-Session": "later"}
-            if destination == "explicit":
-                config.force_url = "https://changed.invalid"
-            elif destination == "environment":
-                monkeypatch.setenv("BL_SANDBOXES_TEST_URL", "https://changed.invalid")
-            else:
-                config.sandbox.metadata.url = "https://changed.invalid"
-            raise httpx.ReadError("Connection reset by peer")
-        return httpx.Response(200, content=payload)
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(200, stream=failed_stream)
+        return httpx.Response(200, content=data)
 
-    client._transport = httpx.MockTransport(respond)
-    client._mounts = {}
-    session = object.__new__(BlaxelSandboxSession)
-    session._sandbox = SimpleNamespace(fs=filesystem)
-    session._validate_path_access = AsyncMock(return_value=Path("/workspace/image.png"))
-    session.state = SimpleNamespace(manifest=Manifest())
-    try:
-        output = await ViewImageTool(session=session).run(ViewImageArgs(path="image.png"))
-        assert isinstance(output, ToolOutputImage)
-        assert output.image_url == "data:image/png;base64," + base64.b64encode(payload).decode()
-        assert len(requests) == 2
-        for request in requests:
-            assert (
-                request.url.host
-                == {
-                    "normal": "example.invalid",
-                    "explicit": "preview.invalid",
-                    "environment": "environment.invalid",
-                }[destination]
-            )
-            assert request.headers["X-Session"] == "image-start"
-            if destination == "explicit":
-                assert "X-Global" not in request.headers
-            else:
-                assert request.headers["X-Global"] == "image-start"
-    finally:
-        await client.aclose()
+    inner = _session("blaxel", _Content(data))
+    inner.state = SandboxSessionState(
+        type="test", manifest=Manifest(), snapshot=NoopSnapshot(id="test")
+    )
+    config = SimpleNamespace(force_url="https://example.invalid", headers={})
+    fs = filesystem.SandboxFileSystem(config)
+    inner._sandbox.fs = fs
+    events: list[SandboxSessionEvent] = []
+    wrapper = SandboxSession(
+        inner,
+        instrumentation=Instrumentation(
+            sinks=[CallbackSink(lambda event, _: events.append(event))]
+        ),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(fs, "get_client", lambda: client)
+        output = await ViewImageTool(session=wrapper).run(ViewImageArgs(path="image.png"))
+        assert failed_stream.closed
+    assert isinstance(output, ToolOutputImage)
+    assert output.image_url == "data:image/png;base64," + base64.b64encode(data).decode()
+    assert attempts == 2
+    assert [(event.op, event.phase) for event in events] == [("read", "start"), ("read", "finish")]
+    assert all(
+        event.data == {"path": str(Path("/workspace/image.png")), "user": None} for event in events
+    )

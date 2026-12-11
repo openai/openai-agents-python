@@ -36,7 +36,6 @@ from ....sandbox.errors import (
     ExecTimeoutError,
     ExecTransportError,
     ExposedPortUnavailableError,
-    SandboxError,
     WorkspaceArchiveReadError,
     WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
@@ -508,79 +507,16 @@ class BlaxelSandboxSession(BaseSandboxSession):
                 cause=e,
             ) from e
 
-    async def _read_for_image(
-        self, path: Path, *, max_bytes: int, user: str | User | None = None
-    ) -> io.IOBase:
-        if self.read != BlaxelSandboxSession.read.__get__(self):
-            return await super()._read_for_image(path, max_bytes=max_bytes, user=user)
-        if user is not None:
-            await self._check_read_with_exec(path, user=user)
-        missing = False
-        retryable: bool | None
-        try:
-            workspace_path = await self._validate_path_access(path)
-            filesystem = self._sandbox.fs
-            path_arg = filesystem.format_path(sandbox_path_str(workspace_path))
-            # Like read_binary(), pin the request for this logical image read.
-            url = f"{filesystem.url}/filesystem/{path_arg}"
-            headers = {"Accept": "application/octet-stream"}
-            config = getattr(filesystem, "sandbox_config", None)
-            if config is not None:
-                # Explicit session URLs must not receive global credentials.
-                if config.force_url:
-                    headers = {**config.headers, **headers}
-                else:
-                    from blaxel.core.common.settings import settings
-
-                    headers = {**settings.headers, **config.headers, **headers}
-
-            async def read_once() -> bytes:
-                return await self._read_bounded_stream(
-                    path,
-                    max_bytes=max_bytes,
-                    client=filesystem.get_client(),
-                    url=url,
-                    headers=headers,
-                )
-
-            try:
-                from blaxel.core.sandbox.transient_retry import retry_on_transient_reset_async
-            except ImportError:
-                payload = await read_once()
-            else:
-                payload = await retry_on_transient_reset_async(read_once)
-            return io.BytesIO(payload)
-        except (FileNotFoundError, WorkspaceReadNotFoundError):
-            missing = True
-            retryable = None
-        except SandboxError as error:
-            retryable = error.retryable
-        except Exception:
-            retryable = None
-        # Raise outside handlers so provider responses do not survive in context.
-        if missing:
-            raise WorkspaceReadNotFoundError(path=path)
-        raise WorkspaceArchiveReadError(
-            path=path, context={"reason": "bounded_read_failed"}, retryable=retryable
-        )
-
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         workspace_path = await self._validate_path_access(path)
         filesystem = self._sandbox.fs
         client = filesystem.get_client()
         path_arg = filesystem.format_path(sandbox_path_str(workspace_path))
-        return await self._read_bounded_stream(
-            path,
-            max_bytes=max_bytes,
-            client=client,
-            url=f"{filesystem.url}/filesystem/{path_arg}",
+        async with client.stream(
+            "GET",
+            f"{filesystem.url}/filesystem/{path_arg}",
             headers={"Accept": "application/octet-stream"},
-        )
-
-    async def _read_bounded_stream(
-        self, path: Path, *, max_bytes: int, client: Any, url: str, headers: dict[str, str]
-    ) -> bytes:
-        async with client.stream("GET", url, headers=headers) as response:
+        ) as response:
             if response.status_code == 404:
                 raise WorkspaceReadNotFoundError(path=path)
             if response.status_code != 200:

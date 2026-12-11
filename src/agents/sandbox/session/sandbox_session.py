@@ -696,7 +696,7 @@ class SandboxSession(BaseSandboxSession):
             return await super()._read_for_image(path, max_bytes=max_bytes, user=user)
         return await self._annotate(
             op="read",
-            start_data={**_read_start_data(self, path, user=user), "max_bytes": max_bytes},
+            start_data=_read_start_data(self, path, user=user),
             run=lambda: self._inner._read_for_image(path, max_bytes=max_bytes, user=user),
         )
 
