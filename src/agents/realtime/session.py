@@ -98,6 +98,7 @@ from .model_inputs import (
     RealtimeModelSendToolOutput,
     RealtimeModelSendUserInput,
 )
+from .openai_realtime import OpenAIRealtimeWebSocketModel, _check_native_connection_available
 
 REJECTION_MESSAGE = DEFAULT_APPROVAL_REJECTION_MESSAGE
 
@@ -305,13 +306,11 @@ class RealtimeSession(RealtimeModelListener):
         if self._connect_task is not None:
             raise UserError("Realtime session is already connecting.")
         model_config["initial_model_settings"] = initial_model_settings
-        self._current_dispatch_snapshot = self._dispatch_snapshot_from_settings(
+        previous_dispatch_snapshot = self._current_dispatch_snapshot
+        initial_dispatch_snapshot = self._dispatch_snapshot_from_settings(
             self._current_agent,
             initial_model_settings,
         )
-
-        # Add ourselves as a listener only after initial settings have been validated.
-        self._model.add_listener(self)
 
         # Credential callbacks can start nested sessions or shield a child close().
         # Keep enclosing attempts visible to those tasks without retaining sessions.
@@ -322,8 +321,23 @@ class RealtimeSession(RealtimeModelListener):
                 # Eager factories can execute user callbacks before create_task returns.
                 self._connect_task = asyncio.current_task()
                 token = _CONNECT_SCOPES.set((*_CONNECT_SCOPES.get(), self._connect_scope))
+                listener_registered = False
                 try:
+                    # Check and register without suspending before connect starts.
+                    if OpenAIRealtimeWebSocketModel in type(self._model).__mro__:
+                        _check_native_connection_available(
+                            cast(OpenAIRealtimeWebSocketModel, self._model), model_config
+                        )
+                    # Preserve agent updates completed while the connection task was queued.
+                    if self._current_dispatch_snapshot is previous_dispatch_snapshot:
+                        self._current_dispatch_snapshot = initial_dispatch_snapshot
+                    self._model.add_listener(self)
+                    listener_registered = True
                     await self._model.connect(model_config)
+                except BaseException:
+                    if listener_registered:
+                        self._model.remove_listener(self)
+                    raise
                 finally:
                     _CONNECT_SCOPES.reset(token)
 
@@ -352,18 +366,9 @@ class RealtimeSession(RealtimeModelListener):
                         # Finish cleanup despite further cancellation; re-raise the original below.
                         pass
                 self._consume_task_result(close_task)
-            else:
-                self._model.remove_listener(self)
-            raise
-        except BaseException:
-            self._model.remove_listener(self)
             raise
         else:
-            try:
-                self._connect_task.result()
-            except BaseException:
-                self._model.remove_listener(self)
-                raise
+            self._connect_task.result()
         finally:
             if self._connect_task is not None and self._connect_task.done():
                 self._consume_task_result(self._connect_task)

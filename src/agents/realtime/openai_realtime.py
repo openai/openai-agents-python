@@ -559,6 +559,19 @@ class TransportConfig(TypedDict):
     Set a different byte limit to match application needs, or None to disable the limit."""
 
 
+def _check_native_connection_available(
+    model: OpenAIRealtimeWebSocketModel, options: RealtimeModelConfig
+) -> None:
+    if isinstance(model, OpenAIRealtimeSIPModel) and not options.get("call_id"):
+        raise UserError("OpenAIRealtimeSIPModel requires `call_id` in the model configuration.")
+    if (
+        model._connection_attempt_active
+        or model._websocket is not None
+        or model._websocket_task is not None
+    ):
+        raise AssertionError("Already connected")
+
+
 class OpenAIRealtimeWebSocketModel(RealtimeModel):
     """A model that uses OpenAI's WebSocket API."""
 
@@ -600,12 +613,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def connect(self, options: RealtimeModelConfig) -> None:
         """Establish a connection to the model and keep it alive."""
-        if (
-            self._connection_attempt_active
-            or self._websocket is not None
-            or self._websocket_task is not None
-        ):
-            raise AssertionError("Already connected")
+        _check_native_connection_available(self, options)
         previous_model = self.model
         self._connection_attempt_active = True
 
@@ -2011,10 +2019,6 @@ class OpenAIRealtimeSIPModel(OpenAIRealtimeWebSocketModel):
         return model._get_session_config(merged_settings)
 
     async def connect(self, options: RealtimeModelConfig) -> None:
-        call_id = options.get("call_id")
-        if not call_id:
-            raise UserError("OpenAIRealtimeSIPModel requires `call_id` in the model configuration.")
-
         sip_options = options.copy()
         await super().connect(sip_options)
 
