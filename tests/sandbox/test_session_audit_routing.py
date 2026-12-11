@@ -898,3 +898,139 @@ async def test_custom_chain_failure_restores_dispatch_scope(cancel: bool) -> Non
     await wrapper.write(Path("survivor"), io.BytesIO(b"b"))
     assert len(seen) == 3
     assert all("bytes" not in data and session is origin for data, session in seen[1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("copy_event", [False, True])
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "limited_stdout", "limited_stderr"),
+    [
+        ("masked stdout", "masked stderr", "mas…", "mask…"),
+        ("", None, "", None),
+        (None, "", None, ""),
+    ],
+)
+async def test_custom_chain_preserves_forwarded_output_text(
+    copy_event: bool,
+    stdout: str | None,
+    stderr: str | None,
+    limited_stdout: str | None,
+    limited_stderr: str | None,
+) -> None:
+    from agents.sandbox.session import EventPayloadPolicy, SandboxSessionFinishEvent
+
+    inner = MemorySession()
+
+    async def execute(*args: object, **kwargs: object) -> ExecResult:
+        return ExecResult(stdout=b"original stdout", stderr=b"original stderr", exit_code=0)
+
+    inner.exec = execute  # type: ignore[method-assign]
+    limited: list[SandboxSessionEvent] = []
+    full: list[SandboxSessionEvent] = []
+    ordinary: list[SandboxSessionEvent] = []
+    hidden = WorkspaceJsonlSink(
+        workspace_relpath=Path("hidden.jsonl"),
+        mode="sync",
+        on_error="raise",
+        payload_policy=EventPayloadPolicy(include_exec_output=False),
+    )
+    hidden.bind(inner)
+    limited_sink = CallbackSink(
+        lambda e, s: limited.append(e),
+        payload_policy=EventPayloadPolicy(max_stdout_chars=3, max_stderr_chars=4),
+    )
+    full_sink = CallbackSink(lambda e, s: full.append(e))
+    for sink in (limited_sink, full_sink):
+        sink.bind(inner)
+
+    class ForwardingChain(ChainedSink):
+        async def handle(self, e: SandboxSessionEvent) -> None:
+            await super().handle(e.model_copy(deep=True))
+
+    class EditingChain(ChainedSink):
+        async def handle(self, e: SandboxSessionEvent) -> None:
+            forwarded = e.model_copy(deep=True) if copy_event else e
+            if isinstance(forwarded, SandboxSessionFinishEvent):
+                forwarded.stdout = stdout
+                forwarded.stderr = stderr
+                forwarded.stdout_bytes = b"changed stdout bytes"
+                forwarded.stderr_bytes = b"changed stderr bytes"
+            await super().handle(forwarded)
+
+    custom = EditingChain(ChainedSink(ForwardingChain(limited_sink, full_sink, hidden)))
+    instrumentation = Instrumentation(
+        sinks=[ChainedSink(custom, CallbackSink(lambda e, s: ordinary.append(e)))],
+        payload_policy=EventPayloadPolicy(include_exec_output=True),
+    )
+    wrapped = SandboxSession(inner, instrumentation=instrumentation)
+    await wrapped.exec("synthetic")
+    limited_event, full_event, ordinary_event = limited[-1], full[-1], ordinary[-1]
+    assert isinstance(limited_event, SandboxSessionFinishEvent)
+    assert isinstance(full_event, SandboxSessionFinishEvent)
+    assert isinstance(ordinary_event, SandboxSessionFinishEvent)
+    assert (limited_event.stdout, limited_event.stderr) == (limited_stdout, limited_stderr)
+    assert (full_event.stdout, full_event.stderr) == (stdout, stderr)
+    assert full_event.stdout_bytes == limited_event.stdout_bytes == b"changed stdout bytes"
+    assert full_event.stderr_bytes == limited_event.stderr_bytes == b"changed stderr bytes"
+    assert (ordinary_event.stdout, ordinary_event.stderr) == ("original stdout", "original stderr")
+    assert ordinary_event.stdout_bytes == b"original stdout"
+    records = [json.loads(line) for line in inner.files[Path("hidden.jsonl")].splitlines()]
+    assert records[-1]["stdout"] is None and records[-1]["stderr"] is None
+
+
+@pytest.mark.asyncio
+async def test_custom_chain_keeps_prior_truncation_after_byte_edits() -> None:
+    from agents.sandbox.session import EventPayloadPolicy, SandboxSessionFinishEvent
+
+    inner = MemorySession()
+
+    async def execute(*args: object, **kwargs: object) -> ExecResult:
+        return ExecResult(stdout=b"original stdout", stderr=b"original stderr", exit_code=0)
+
+    inner.exec = execute  # type: ignore[method-assign]
+    full: list[SandboxSessionEvent] = []
+    shorter: list[SandboxSessionEvent] = []
+    ordinary: list[SandboxSessionEvent] = []
+    full_sink = CallbackSink(
+        lambda e, s: full.append(e),
+        payload_policy=EventPayloadPolicy(max_stdout_chars=100, max_stderr_chars=100),
+    )
+    shorter_sink = CallbackSink(
+        lambda e, s: shorter.append(e),
+        payload_policy=EventPayloadPolicy(max_stdout_chars=1, max_stderr_chars=0),
+    )
+    for sink in (full_sink, shorter_sink):
+        sink.bind(inner)
+
+    class ByteEditingChain(ChainedSink):
+        async def handle(self, e: SandboxSessionEvent) -> None:
+            if isinstance(e, SandboxSessionFinishEvent):
+                e.stdout_bytes = b"replacement stdout"
+                e.stderr_bytes = b"replacement stderr"
+            await super().handle(e)
+
+    instrumentation = Instrumentation(
+        sinks=[
+            ChainedSink(
+                ByteEditingChain(full_sink, shorter_sink),
+                CallbackSink(
+                    lambda e, s: ordinary.append(e),
+                    payload_policy=EventPayloadPolicy(max_stdout_chars=7),
+                ),
+            )
+        ],
+        payload_policy=EventPayloadPolicy(
+            include_exec_output=True, max_stdout_chars=3, max_stderr_chars=3
+        ),
+    )
+    wrapped = SandboxSession(inner, instrumentation=instrumentation)
+    await wrapped.exec("synthetic")
+    full_event, shorter_event, ordinary_event = full[-1], shorter[-1], ordinary[-1]
+    assert isinstance(full_event, SandboxSessionFinishEvent)
+    assert isinstance(shorter_event, SandboxSessionFinishEvent)
+    assert isinstance(ordinary_event, SandboxSessionFinishEvent)
+    assert (full_event.stdout, full_event.stderr) == ("ori…", "ori…")
+    assert (shorter_event.stdout, shorter_event.stderr) == ("o…", "…")
+    assert full_event.stdout_bytes == b"replacement stdout"
+    assert full_event.stderr_bytes == b"replacement stderr"
+    assert (ordinary_event.stdout, ordinary_event.stderr) == ("origina…", "ori…")

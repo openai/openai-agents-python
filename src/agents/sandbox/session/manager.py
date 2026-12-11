@@ -51,7 +51,7 @@ class Instrumentation:
     ) -> None:
         for leaf in _iter_sink_leaves(sink):
             policy = self._policy_for(event.op, leaf)
-            per_sink_event = self._apply_policy(event, policy)
+            per_sink_event = self._apply_policy(event, policy, decode_output=source is None)
             # Complete each leaf before starting the next, regardless of mode.
             await self._deliver_chained(leaf, per_sink_event, source=source)
 
@@ -80,7 +80,11 @@ class Instrumentation:
         return {name: getattr(policy, name) for name in policy.model_fields_set}
 
     def _apply_policy(
-        self, event: SandboxSessionEvent, policy: EventPayloadPolicy
+        self,
+        event: SandboxSessionEvent,
+        policy: EventPayloadPolicy,
+        *,
+        decode_output: bool = True,
     ) -> SandboxSessionEvent:
         # Clone per sink so we can redact/augment fields without affecting other sinks.
         out = event.model_copy(deep=True)
@@ -96,11 +100,17 @@ class Instrumentation:
                 out.stderr = None
                 out.stdout_bytes = None
                 out.stderr_bytes = None
-            else:
+            elif decode_output:
                 if out.stdout_bytes is not None:
                     out.stdout = _safe_decode(out.stdout_bytes, max_chars=policy.max_stdout_chars)
                 if out.stderr_bytes is not None:
                     out.stderr = _safe_decode(out.stderr_bytes, max_chars=policy.max_stderr_chars)
+            else:
+                # Custom hooks forward authoritative text, even when bytes still differ.
+                if out.stdout is not None and len(out.stdout) > policy.max_stdout_chars:
+                    out.stdout = out.stdout[: policy.max_stdout_chars] + "…"
+                if out.stderr is not None and len(out.stderr) > policy.max_stderr_chars:
+                    out.stderr = out.stderr[: policy.max_stderr_chars] + "…"
 
         return out
 
