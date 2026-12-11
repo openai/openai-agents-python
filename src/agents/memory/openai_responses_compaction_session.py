@@ -311,9 +311,59 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             # Check before even a default-unlimited candidate read. Time-filtered
             # stores can change during the request despite the wrapper mutation lock.
             await self._get_all_underlying_session_items()
+        snapshot: _CompactionSnapshot | None = None
+        if not is_automatic:
+            if read_snapshot is None:
+                manual_reader = getattr(
+                    type(self.underlying_session), "_get_manual_compaction_snapshot", None
+                )
+                if manual_reader is not None:
+                    read_snapshot = getattr(
+                        self.underlying_session, "_get_manual_compaction_snapshot", None
+                    )
+            if read_snapshot is not None:
+                limit = (
+                    _ALL_SESSION_ITEMS_LIMIT
+                    if self.max_rollback_items is None
+                    else self.max_rollback_items + 1
+                )
+                snapshot = await read_snapshot(limit)
+            if snapshot is not None:
+                if not snapshot.complete:
+                    self._compaction_candidate_items = None
+                    self._session_items = None
+                    logger.warning(
+                        "Skipped compaction because complete stored history could not be "
+                        "captured. Session history was retained."
+                    )
+                    return
+                # Capture storage authority before selecting policy-visible input.
+                # Reuse cached raw output only when it still covers this complete
+                # snapshot; suffix equality cannot establish that for duplicates.
+                if self._session_items is None or _normalize_compaction_session_items(
+                    self._session_items
+                ) != _normalize_compaction_session_items(snapshot.items):
+                    self._compaction_candidate_items = None
+                    self._session_items = None
         compaction_candidate_items, session_items, _ = await self._ensure_compaction_candidates(
             read_items
         )
+        if snapshot is not None:
+            snapshot_items = _normalize_compaction_session_items(snapshot.items)
+            normalized_session_items = _normalize_compaction_session_items(session_items)
+            # Keep the backend's existing retrieval/filtering policy. Its fresh
+            # view must belong to the earlier storage capture; the final raw CAS
+            # rejects writes after that capture, including identical appends.
+            if normalized_session_items and (
+                snapshot_items[-len(normalized_session_items) :] != normalized_session_items
+            ):
+                self._compaction_candidate_items = None
+                self._session_items = None
+                logger.warning(
+                    "Skipped compaction because stored history changed while selecting "
+                    "its input. Session history was retained."
+                )
+                return
 
         force = args.get("force", False) if args else False
         should_compact = force or self.should_trigger_compaction(
@@ -333,7 +383,6 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             )
             return
 
-        snapshot: _CompactionSnapshot | None = None
         suffix_start = 0
         if is_automatic:
             model_exchange: tuple[tuple[str, ...], ReasoningItemIdPolicy | None] = getattr(
@@ -498,6 +547,11 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 self._mutation_generation += 1
                 self._compaction_candidate_items = None
                 self._session_items = None
+            if not is_automatic and read_items is None:
+                # Preserve raw-output continuation after a successful manual call.
+                # The next manual snapshot must verify full coverage before reuse.
+                self._compaction_candidate_items = select_compaction_candidate_items(output_items)
+                self._session_items = output_items
         else:
             # Manual calls and legacy complete snapshots retain whole-history
             # replacement with the existing rollback semantics.

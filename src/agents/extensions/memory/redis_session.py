@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -45,7 +46,7 @@ except ImportError as e:
     )
 
 from ...items import TResponseInputItem
-from ...memory.session import SessionABC
+from ...memory.session import SessionABC, _CompactionSnapshot
 from ...memory.session_settings import (
     SessionSettings,
     coerce_session_settings,
@@ -63,6 +64,8 @@ class _PipelineAttemptOutcome:
     operation_error: BaseException | None
     cleanup_error: BaseException | None
     settled: bool
+    stale: bool = False
+    snapshot: tuple[int, list[Any]] | None = None
 
 
 class _PipelineConnectionPool:
@@ -478,9 +481,14 @@ class RedisSession(SessionABC):
         serialized_items: list[str] | None,
         completion_owned: asyncio.Event,
         replace: bool = False,
+        snapshot_limit: int | None = None,
+        expected_snapshot: tuple[int, list[Any]] | None = None,
+        suffix_count: int | None = None,
     ) -> _PipelineAttemptOutcome:
-        """Run one watched append, replacement, or clear and finish its pipeline."""
+        """Run one watched history operation and finish its pipeline."""
         committed = False
+        stale = False
+        snapshot = None
         retryable_watch_conflict = False
         operation_error: BaseException | None = None
         discard_connection = False
@@ -533,44 +541,70 @@ class RedisSession(SessionABC):
                     if counter_key_type not in ("none", "string"):
                         raise ResponseError("WRONGTYPE session counter key must contain a string")
 
-                if serialized_items is None or self._ttl is None:
-                    now = str(int(time.time()))
-                    expiration_time_ms = None
-                else:
-                    server_seconds, server_microseconds = await pipe.time()
-                    now = str(int(server_seconds))
-                    expiration_time_ms = (
-                        int(server_seconds) * 1000
-                        + int(server_microseconds) // 1000
-                        + self._ttl * 1000
+                if expected_snapshot is not None:
+                    expected_length, expected_rows = expected_snapshot
+                    current_length = await pipe.llen(self._messages_key)
+                    current_rows = (
+                        await pipe.lrange(self._messages_key, -len(expected_rows), -1)
+                        if expected_rows
+                        else []
                     )
-                    min_int64 = -(2**63)
-                    max_int64 = 2**63 - 1
-                    if not min_int64 <= expiration_time_ms <= max_int64:
-                        raise ValueError("ttl is outside Redis's supported expiration range")
+                    stale = current_length != expected_length or current_rows != expected_rows
 
-                pipe.multi()
-                if serialized_items is None or (replace and not serialized_items):
-                    batch_response_index = len(pipe.command_stack)
-                    pipe.delete(*keys)
-                else:
-                    if replace:
+                if snapshot_limit is not None:
+                    pipe.multi()
+                    pipe.llen(self._messages_key)
+                    pipe.lrange(self._messages_key, -snapshot_limit, -1)
+                    pipe.raise_first_error = raise_first_error_and_mark
+                    exec_response_position = len(pipe.command_stack) + 1
+                    pipe.parse_response = parse_response_and_classify
+                    completion_owned.set()
+                    result = await pipe.execute()
+                    snapshot = (int(result[0]), result[1])
+                    committed = True
+                elif not stale:
+                    if serialized_items is None or self._ttl is None:
+                        now = str(int(time.time()))
+                        expiration_time_ms = None
+                    else:
+                        server_seconds, server_microseconds = await pipe.time()
+                        now = str(int(server_seconds))
+                        expiration_time_ms = (
+                            int(server_seconds) * 1000
+                            + int(server_microseconds) // 1000
+                            + self._ttl * 1000
+                        )
+                        min_int64 = -(2**63)
+                        max_int64 = 2**63 - 1
+                        if not min_int64 <= expiration_time_ms <= max_int64:
+                            raise ValueError("ttl is outside Redis's supported expiration range")
+
+                    pipe.multi()
+                    if serialized_items is None or (replace and not serialized_items):
+                        batch_response_index = len(pipe.command_stack)
                         pipe.delete(*keys)
-                    pipe.hset(self._session_key, "session_id", self.session_id)
-                    pipe.hsetnx(self._session_key, "created_at", now)
-                    batch_response_index = len(pipe.command_stack)
-                    pipe.rpush(self._messages_key, *serialized_items)
-                    pipe.hset(self._session_key, "updated_at", now)
-                    if expiration_time_ms is not None:
-                        for key in keys:
-                            pipe.pexpireat(key, expiration_time_ms)
+                    else:
+                        if replace:
+                            pipe.delete(*keys)
+                        elif suffix_count is not None:
+                            batch_response_index = len(pipe.command_stack)
+                            pipe.ltrim(self._messages_key, 0, -suffix_count - 1)
+                        pipe.hset(self._session_key, "session_id", self.session_id)
+                        pipe.hsetnx(self._session_key, "created_at", now)
+                        if serialized_items:
+                            batch_response_index = len(pipe.command_stack)
+                            pipe.rpush(self._messages_key, *serialized_items)
+                        pipe.hset(self._session_key, "updated_at", now)
+                        if expiration_time_ms is not None:
+                            for key in keys:
+                                pipe.pexpireat(key, expiration_time_ms)
 
-                pipe.raise_first_error = raise_first_error_and_mark
-                exec_response_position = len(pipe.command_stack) + 1
-                pipe.parse_response = parse_response_and_classify
-                completion_owned.set()
-                await pipe.execute()
-                committed = True
+                    pipe.raise_first_error = raise_first_error_and_mark
+                    exec_response_position = len(pipe.command_stack) + 1
+                    pipe.parse_response = parse_response_and_classify
+                    completion_owned.set()
+                    await pipe.execute()
+                    committed = True
             except WatchError as exc:
                 operation_error = exc
             except BaseException as exc:
@@ -599,6 +633,8 @@ class RedisSession(SessionABC):
             operation_error=operation_error,
             cleanup_error=cleanup_error,
             settled=settled,
+            stale=stale,
+            snapshot=snapshot,
         )
 
     async def _mutate_items(
@@ -606,8 +642,11 @@ class RedisSession(SessionABC):
         serialized_items: list[str] | None,
         *,
         replace: bool = False,
-    ) -> None:
-        """Atomically append, replace, or clear after validating key types."""
+        snapshot_limit: int | None = None,
+        expected_snapshot: tuple[int, list[Any]] | None = None,
+        suffix_count: int | None = None,
+    ) -> tuple[int, list[Any]] | bool | None:
+        """Atomically read or mutate history after validating key types."""
         if isinstance(self._redis, RedisCluster):
             raise TypeError(
                 "RedisSession does not support transactions with RedisCluster clients. "
@@ -620,7 +659,14 @@ class RedisSession(SessionABC):
             completion_owned = asyncio.Event()
             attempt = asyncio.create_task(
                 self._mutate_items_attempt(
-                    pipe, keys, serialized_items, completion_owned, replace=replace
+                    pipe,
+                    keys,
+                    serialized_items,
+                    completion_owned,
+                    replace=replace,
+                    snapshot_limit=snapshot_limit,
+                    expected_snapshot=expected_snapshot,
+                    suffix_count=suffix_count,
                 )
             )
             outcome, cancellation = await _await_pipeline_attempt(attempt, completion_owned)
@@ -632,16 +678,24 @@ class RedisSession(SessionABC):
             if outcome.committed:
                 if cancellation is not None:
                     raise cancellation
-                return
+                if snapshot_limit is not None:
+                    if outcome.snapshot is None:
+                        if outcome.operation_error is not None:
+                            raise outcome.operation_error
+                        raise RuntimeError("Redis snapshot transaction returned no history")
+                    return outcome.snapshot
+                return True
             if cancellation is not None:
                 raise cancellation
             if outcome.cleanup_error is not None:
                 raise outcome.cleanup_error
+            if outcome.stale:
+                return False
             if outcome.retryable_watch_conflict:
                 continue
             if outcome.operation_error is not None:
                 raise outcome.operation_error
-            return
+            return None
 
     async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
         """Retrieve the conversation history for this session.
@@ -719,6 +773,63 @@ class RedisSession(SessionABC):
                 serialized_items.append(serialized)
 
             await self._mutate_items(serialized_items)
+
+    async def _get_compaction_snapshot(
+        self,
+        limit: int,
+        *,
+        prune_prefix: Callable[[TResponseInputItem], bool] | None = None,
+    ) -> _CompactionSnapshot | None:
+        # Keep subclass transforms and indexes on their existing Session methods.
+        if type(self) is not RedisSession:
+            return None
+        # Redis TTL applies to whole keys. Do not infer authority to prune older
+        # rows from an adapter's logical view; only replace the selected suffix.
+        del prune_prefix
+        async with self._lock:
+            self._check_not_closed()
+            result = await self._mutate_items([], snapshot_limit=limit)
+        assert isinstance(result, tuple)
+        total_length, raw_rows = result
+        complete = total_length == len(raw_rows)
+        try:
+            items = [await self._deserialize_item(row) for row in raw_rows]
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # A snapshot that cannot be verified must not select legacy clear/add.
+            items = []
+            complete = False
+
+        async def replace_suffix(start: int, output: list[TResponseInputItem]) -> bool:
+            if not 0 <= start <= len(raw_rows):
+                return False
+            replace_all = complete and start == 0
+            count = len(raw_rows) - start
+            if not replace_all and count == 0:
+                return False
+            async with self._lock:
+                self._check_not_closed()
+                serialized = [await self._serialize_item(item) for item in output]
+                return bool(
+                    await self._mutate_items(
+                        serialized,
+                        replace=replace_all,
+                        expected_snapshot=result,
+                        suffix_count=None if replace_all else count,
+                    )
+                )
+
+        return _CompactionSnapshot(items, complete, replace_suffix)
+
+    async def _get_manual_compaction_snapshot(
+        self,
+        limit: int,
+        *,
+        prune_prefix: Callable[[TResponseInputItem], bool] | None = None,
+    ) -> _CompactionSnapshot | None:
+        snapshot = await self._get_compaction_snapshot(limit, prune_prefix=prune_prefix)
+        if snapshot is not None and len(snapshot.items) >= limit:
+            raise ValueError("Compaction history exceeds max_rollback_items; history was retained")
+        return snapshot
 
     async def _atomic_replace_items(self, items: list[TResponseInputItem]) -> bool:
         """Replace history in one transaction; return False for subclass-owned storage.

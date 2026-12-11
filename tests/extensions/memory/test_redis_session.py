@@ -3533,9 +3533,13 @@ async def test_compaction_cancel_after_redis_commit_invalidates_cached_history(
         execute = pipe.execute
 
         async def delayed_execute(*args: Any, **kwargs: Any) -> Any:
+            writes_history = any(
+                command[0][0] in ("DEL", "RPUSH", "LTRIM") for command in pipe.command_stack
+            )
             result = await execute(*args, **kwargs)
-            committed.set()
-            await release.wait()
+            if writes_history:
+                committed.set()
+                await release.wait()
             return result
 
         pipe.execute = delayed_execute
@@ -3730,3 +3734,647 @@ async def test_redis_compaction_preserves_encryption_wrapper(encryption_outermos
     finally:
         await backend.clear_session()
         await backend.close()
+
+
+@pytest.mark.parametrize("encryption", ["none", "inside", "outside"])
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_compaction_snapshot_retains_concurrent_duplicate_append(
+    encryption: str, automatic: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+    from agents.memory import OpenAIResponsesCompactionSession
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("snapshot-duplicates", redis_client=client)
+    other = RedisSession("snapshot-duplicates", redis_client=client)
+    key = Fernet.generate_key().decode()
+    writer: Any = other
+    inner: Any = backend
+    if encryption == "inside":
+        inner = EncryptedSession(backend.session_id, backend, key)
+    if encryption != "none":
+        writer = EncryptedSession(other.session_id, other, key)
+    duplicate: TResponseInputItem = {"role": "user", "content": "duplicate"}
+    expected: list[TResponseInputItem] = []
+
+    async def compact(**kwargs: Any) -> Any:
+        nonlocal expected
+        await writer.add_items([duplicate])
+        expected = await writer.get_items()
+        return SimpleNamespace(usage=None, output=[{"role": "user", "content": "summary"}])
+
+    compaction = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        inner,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+        should_trigger_compaction=lambda _: True,
+    )
+    session: Any = compaction
+    if encryption == "outside":
+        session = EncryptedSession(backend.session_id, compaction, key)
+    try:
+        await session.add_items([duplicate, duplicate])
+        if automatic:
+            agent = Agent(name="test", model=ScriptedModel(steps=[[get_text_message("reply")]]))
+            await Runner.run(agent, "next", session=session)
+        else:
+            compaction._deferred_response_id = "pending"
+            await session.run_compaction({"force": True})
+            assert compaction._deferred_response_id == "pending"
+        assert expected
+        assert await writer.get_items() == expected
+        assert compaction._session_items is None
+        assert compaction._compaction_candidate_items is None
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("change", ["expire", "reorder", "pop"])
+async def test_manual_compaction_snapshot_retains_changed_history(change: str) -> None:
+    from types import SimpleNamespace
+
+    from agents.memory import OpenAIResponsesCompactionSession
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("snapshot-stale", redis_client=client, ttl=3600)
+    writer = RedisSession("snapshot-stale", redis_client=client)
+    first: TResponseInputItem = {"role": "user", "content": "first"}
+    second: TResponseInputItem = {"role": "user", "content": "second"}
+    expected: list[TResponseInputItem] = []
+    metadata: Any = None
+    counter: Any = None
+    ttl = -1
+
+    async def compact(**kwargs: Any) -> Any:
+        nonlocal expected, metadata, counter, ttl
+        if change == "expire":
+            # Model expiry using isolated in-memory keys, without a wall-clock wait.
+            await client.delete(backend._session_key, backend._messages_key)
+        elif change == "reorder":
+            await writer.clear_session()
+            await writer.add_items([second, first])
+        else:
+            await writer.pop_item()
+        expected = await writer.get_items()
+        metadata = await client.hgetall(backend._session_key)
+        counter = await client.get(backend._counter_key)
+        ttl = await client.pttl(backend._messages_key)
+        return SimpleNamespace(usage=None, output=[{"role": "user", "content": "summary"}])
+
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        backend,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+    )
+    try:
+        await backend.add_items([first, second])
+        await client.set(backend._counter_key, "10")
+        await session.run_compaction({"force": True})
+        assert await writer.get_items() == expected
+        assert await client.hgetall(backend._session_key) == metadata
+        assert await client.get(backend._counter_key) == counter
+        final_ttl = await client.pttl(backend._messages_key)
+        assert final_ttl == ttl if ttl < 0 else 0 < final_ttl <= ttl
+    finally:
+        await client.aclose()
+
+
+async def test_manual_compaction_snapshot_preserves_default_window() -> None:
+    from types import SimpleNamespace
+
+    from agents.memory import OpenAIResponsesCompactionSession, SessionSettings
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession(
+        "snapshot-window", redis_client=client, session_settings=SessionSettings(limit=1)
+    )
+    first: TResponseInputItem = {"role": "user", "content": "first"}
+    last: TResponseInputItem = {"role": "user", "content": "last"}
+    output: list[TResponseInputItem] = [{"role": "user", "content": "summary"}]
+    compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=output))
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        backend,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+    )
+    try:
+        await backend.add_items([first, last])
+        await session.run_compaction({"force": True})
+        assert compact.call_args.kwargs["input"] == [last]
+        assert await backend.get_items(limit=10) == output
+    finally:
+        await client.aclose()
+
+
+async def test_bounded_snapshot_preserves_prefix_and_rejects_duplicate_append() -> None:
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("snapshot-bounded", redis_client=client, ttl=3600)
+    prefix: TResponseInputItem = {"role": "user", "content": "retained"}
+    duplicate: TResponseInputItem = {"role": "user", "content": "duplicate"}
+    output: list[TResponseInputItem] = [{"role": "user", "content": "summary"}]
+    try:
+        await backend.add_items([prefix, duplicate, duplicate, duplicate])
+        snapshot = await backend._get_compaction_snapshot(2)
+        assert snapshot is not None and not snapshot.complete
+        assert snapshot.items == [duplicate, duplicate]
+        await backend.add_items([duplicate])
+        assert not await snapshot.replace_suffix(1, output)
+        assert await backend.get_items() == [prefix, duplicate, duplicate, duplicate, duplicate]
+        snapshot = await backend._get_compaction_snapshot(2)
+        assert snapshot is not None
+        assert await snapshot.replace_suffix(0, output)
+        assert await backend.get_items() == [prefix, duplicate, duplicate, output[0]]
+        assert 0 < await client.pttl(backend._messages_key) <= 3600000
+    finally:
+        await client.aclose()
+
+
+async def test_compaction_snapshot_rechecks_after_watch_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from agents.memory import OpenAIResponsesCompactionSession
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("snapshot-watch", redis_client=client)
+    writer = RedisSession("snapshot-watch", redis_client=client)
+    original: TResponseInputItem = {"role": "user", "content": "original"}
+    late: TResponseInputItem = {"role": "user", "content": "late"}
+    output: list[TResponseInputItem] = [{"role": "user", "content": "summary"}]
+    compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=output))
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        backend,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+    )
+    pipeline = client.pipeline
+    injected = False
+
+    def conflicting_pipeline(*args: Any, **kwargs: Any) -> Any:
+        pipe = pipeline(*args, **kwargs)
+        execute = pipe.execute
+
+        async def conflicting_execute(*args: Any, **kwargs: Any) -> Any:
+            nonlocal injected
+            if not injected and any(command[0][0] == "DEL" for command in pipe.command_stack):
+                injected = True
+                await writer.add_items([late])
+            return await execute(*args, **kwargs)
+
+        pipe.execute = conflicting_execute
+        return pipe
+
+    try:
+        await backend.add_items([original])
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "pipeline", conflicting_pipeline)
+            await session.run_compaction({"force": True})
+        assert injected
+        assert await writer.get_items() == [original, late]
+        compact.assert_awaited_once()
+    finally:
+        await client.aclose()
+
+
+async def test_manual_compaction_snapshot_retains_unverifiable_rows() -> None:
+    from types import SimpleNamespace
+
+    from agents.memory import OpenAIResponsesCompactionSession
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("snapshot-corrupt", redis_client=client)
+    compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=[]))
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        backend,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+    )
+    try:
+        await backend.add_items([{"role": "user", "content": "valid"}])
+        await client.rpush(backend._messages_key, "synthetic-invalid-json")
+        before = await client.lrange(backend._messages_key, 0, -1)
+        await session.run_compaction({"force": True})
+        assert await client.lrange(backend._messages_key, 0, -1) == before
+        compact.assert_not_awaited()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("empty", [False, True])
+async def test_compaction_snapshot_preserves_replacement_metadata(empty: bool) -> None:
+    from types import SimpleNamespace
+
+    from agents.memory import OpenAIResponsesCompactionSession
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("snapshot-metadata", redis_client=client, ttl=3600)
+    output: list[TResponseInputItem] = [] if empty else [{"role": "user", "content": "summary"}]
+    compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=output))
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        backend,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+    )
+    try:
+        await backend.add_items([{"role": "user", "content": "original"}])
+        await client.hset(backend._session_key, "created_at", "1")
+        await client.set(backend._counter_key, "10")
+        await session.run_compaction({"force": True})
+        assert await backend.get_items() == output
+        assert await client.exists(backend._counter_key) == 0
+        if empty:
+            assert await client.exists(backend._session_key) == 0
+        else:
+            assert await client.hget(backend._session_key, "created_at") != b"1"
+            assert 0 < await client.pttl(backend._messages_key) <= 3600000
+            assert 0 < await client.pttl(backend._session_key) <= 3600000
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("encryption", ["none", "inside", "outside"])
+@pytest.mark.parametrize("capture_order", ["before_append", "after_append"])
+@pytest.mark.parametrize("retrieval_limit", [None, 1])
+async def test_manual_compaction_captures_storage_before_policy_input(
+    monkeypatch: pytest.MonkeyPatch,
+    encryption: str,
+    capture_order: str,
+    retrieval_limit: int | None,
+) -> None:
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+    from agents.memory import OpenAIResponsesCompactionSession, SessionSettings
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession(
+        "manual-capture-order",
+        redis_client=client,
+        session_settings=SessionSettings(limit=retrieval_limit),
+    )
+    other = RedisSession(backend.session_id, redis_client=client)
+    key = Fernet.generate_key().decode()
+    inner: Any = (
+        EncryptedSession(backend.session_id, backend, key) if encryption == "inside" else backend
+    )
+    writer: Any = (
+        other if encryption == "none" else EncryptedSession(backend.session_id, other, key)
+    )
+    duplicate: TResponseInputItem = {"role": "user", "content": "duplicate"}
+    prefix: TResponseInputItem = {"role": "user", "content": "saved prefix"}
+    output: list[TResponseInputItem] = [{"role": "user", "content": "summary"}]
+    compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=output))
+    compaction = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        inner,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+    )
+    session: Any = (
+        EncryptedSession(backend.session_id, compaction, key)
+        if encryption == "outside"
+        else compaction
+    )
+    capture = RedisSession._get_compaction_snapshot
+
+    capture_count = 0
+
+    async def capture_with_append(self: RedisSession, *args: Any, **kwargs: Any) -> Any:
+        nonlocal capture_count
+        capture_count += 1
+        if capture_order == "after_append":
+            await writer.add_items([duplicate])
+        snapshot = await capture(self, *args, **kwargs)
+        if capture_order == "before_append":
+            await writer.add_items([duplicate])
+        return snapshot
+
+    try:
+        history = [duplicate] if retrieval_limit is None else [prefix, duplicate]
+        await session.add_items(history)
+        with monkeypatch.context() as patch:
+            patch.setattr(RedisSession, "_get_compaction_snapshot", capture_with_append)
+            await session.run_compaction({"force": True})
+        assert capture_count == 1
+        if capture_order == "before_append":
+            assert await writer.get_items(limit=100) == [*history, duplicate]
+        else:
+            expected_input = [duplicate, duplicate] if retrieval_limit is None else [duplicate]
+            assert compact.call_args.kwargs["input"] == expected_input
+            # Stable default-limited manual calls keep released full replacement.
+            assert await writer.get_items(limit=100) == output
+    finally:
+        await client.aclose()
+
+
+async def test_manual_compaction_reloads_cached_empty_after_other_writer() -> None:
+    from types import SimpleNamespace
+
+    from agents.memory import OpenAIResponsesCompactionSession
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("manual-cached-empty", redis_client=client)
+    writer = RedisSession(backend.session_id, redis_client=client)
+    current: TResponseInputItem = {"role": "user", "content": "current"}
+    compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=[]))
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        backend,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+    )
+    try:
+        await session.clear_session()
+        await writer.add_items([current])
+        await session.run_compaction({"force": True})
+        assert compact.call_args.kwargs["input"] == [current]
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("encryption", ["none", "inside", "outside"])
+async def test_repeated_manual_compaction_preserves_raw_output_policy(encryption: str) -> None:
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+    from agents.memory import OpenAIResponsesCompactionSession, SessionSettings
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession(
+        "manual-repeat-output", redis_client=client, session_settings=SessionSettings(limit=1)
+    )
+    key = Fernet.generate_key().decode()
+    inner: Any = (
+        EncryptedSession(backend.session_id, backend, key) if encryption == "inside" else backend
+    )
+    raw_summary: TResponseInputItem = cast(
+        TResponseInputItem,
+        {
+            "type": "compaction",
+            "id": "synthetic-compaction",
+            "encrypted_content": "synthetic",
+            "created_by": "server",
+        },
+    )
+    tail: TResponseInputItem = {"role": "assistant", "content": "summary tail"}
+    output = [raw_summary, tail]
+    compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=output))
+    compaction = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        inner,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+    )
+    session: Any = (
+        EncryptedSession(backend.session_id, compaction, key)
+        if encryption == "outside"
+        else compaction
+    )
+    try:
+        await session.add_items([{"role": "user", "content": "first"}])
+        await session.run_compaction({"force": True})
+        await session.run_compaction({"force": True})
+        normalized_summary = {
+            key: value for key, value in raw_summary.items() if key != "created_by"
+        }
+        expected = [normalized_summary, tail] if encryption == "none" else [tail]
+        assert compact.call_args.kwargs["input"] == expected
+        later: TResponseInputItem = {"role": "user", "content": "later"}
+        await session.add_items([later])
+        await session.run_compaction({"force": True})
+        expected = [normalized_summary, tail, later] if encryption == "none" else [later]
+        assert compact.call_args.kwargs["input"] == expected
+    finally:
+        await client.aclose()
+
+
+async def test_manual_snapshot_rechecks_budget_after_prior_budget_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from agents.memory import OpenAIResponsesCompactionSession
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("manual-snapshot-budget", redis_client=client)
+    writer = RedisSession(backend.session_id, redis_client=client)
+    old: TResponseInputItem = {"role": "user", "content": "old"}
+    late: TResponseInputItem = {"role": "user", "content": "late"}
+    compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=[]))
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        backend,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+        max_rollback_items=1,
+    )
+    capture = RedisSession._get_manual_compaction_snapshot
+
+    async def append_then_capture(self: RedisSession, *args: Any, **kwargs: Any) -> Any:
+        await writer.add_items([late])
+        return await capture(self, *args, **kwargs)
+
+    try:
+        await backend.add_items([old])
+        with monkeypatch.context() as patch:
+            patch.setattr(RedisSession, "_get_manual_compaction_snapshot", append_then_capture)
+            with pytest.raises(ValueError, match="exceeds max_rollback_items"):
+                await session.run_compaction({"force": True})
+        compact.assert_not_awaited()
+        assert await writer.get_items() == [old, late]
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "order,scan,budget,expired,live,error",
+    [
+        ("inner", None, 1, 1, 1, None),
+        ("inner", None, 1, 3, 1, None),
+        ("outer", None, 1, 1, 1, "max_rollback_items"),
+        ("outer", None, 1, 3, 1, "max_rollback_items"),
+        ("plain", None, 1, 0, 1, None),
+        ("plain", None, 1, 0, 2, "max_rollback_items"),
+        ("inner", 8, 1, 2, 1, None),
+        ("inner", 8, 1, 2, 2, "max_rollback_items"),
+        ("inner", 3, 1, 2, 1, "max_scan_items"),
+        ("inner", 2, 1, 0, 1, None),
+        ("inner", 2, 1, 0, 2, "max_rollback_items"),
+        ("inner", 3, None, 2, 1, "max_scan_items"),
+        ("inner", 4, None, 2, 1, None),
+        ("inner", 4, 2, 1, 1, None),
+        ("inner", 4, 2, 2, 2, "max_scan_items"),
+        ("inner", 8, 2, 1, 2, None),
+    ],
+)
+async def test_manual_snapshot_preserves_logical_and_raw_budget_policies(
+    monkeypatch: pytest.MonkeyPatch,
+    order: str,
+    scan: int | None,
+    budget: int | None,
+    expired: int,
+    live: int,
+    error: str | None,
+) -> None:
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+    from agents.memory import OpenAIResponsesCompactionSession
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("manual-budget-policy", redis_client=client)
+    key = Fernet.generate_key().decode()
+    clock = [1000]
+    monkeypatch.setattr("cryptography.fernet.time.time", lambda: clock[0])
+    encrypted = EncryptedSession(backend.session_id, backend, key, ttl=10, max_scan_items=scan)
+    writer: Any = (
+        backend if order == "plain" else EncryptedSession(backend.session_id, backend, key, ttl=10)
+    )
+    summary: TResponseInputItem = {"role": "user", "content": "summary"}
+    compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=[summary]))
+    compaction = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        encrypted if order == "inner" else backend,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+        max_rollback_items=budget,
+    )
+    session: Any = (
+        EncryptedSession(backend.session_id, compaction, key, ttl=10)
+        if order == "outer"
+        else compaction
+    )
+    try:
+        await writer.add_items([{"role": "user", "content": "expired"} for _ in range(expired)])
+        clock[0] += 11
+        live_items: list[TResponseInputItem] = [
+            {"role": "user", "content": f"live{index}"} for index in range(live)
+        ]
+        await writer.add_items(live_items)
+        before = await client.lrange(backend._messages_key, 0, -1)
+        raw_read = AsyncMock(wraps=backend.get_items)
+        snapshot_read = AsyncMock(wraps=backend._get_compaction_snapshot)
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "get_items", raw_read)
+            patch.setattr(backend, "_get_compaction_snapshot", snapshot_read)
+            if error is None:
+                await session.run_compaction({"force": True})
+            else:
+                expected_error = RuntimeError if error == "max_scan_items" else ValueError
+                with pytest.raises(expected_error, match=error):
+                    await session.run_compaction({"force": True})
+        if scan is not None:
+            requested = [
+                call.kwargs.get("limit", call.args[0] if call.args else None)
+                for call in raw_read.call_args_list
+            ]
+            assert all(limit is not None and 0 < limit <= scan for limit in requested)
+            assert all(0 < call.args[0] <= scan for call in snapshot_read.call_args_list)
+        if error is None:
+            compact.assert_awaited_once()
+            assert compact.call_args.kwargs["input"] == live_items
+            assert await writer.get_items(limit=100) == [summary]
+            snapshot_read.assert_awaited_once()
+            if order == "inner" and scan is None:
+                assert snapshot_read.call_args.args[0] == cast(int, budget) + 1 + expired
+        else:
+            compact.assert_not_awaited()
+            assert await client.lrange(backend._messages_key, 0, -1) == before
+    finally:
+        await client.aclose()
+
+
+async def test_inner_manual_snapshot_retains_unreadable_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+    from agents.memory import OpenAIResponsesCompactionSession
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("manual-unreadable-budget", redis_client=client)
+    encrypted = EncryptedSession(backend.session_id, backend, Fernet.generate_key().decode())
+    compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=[]))
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        encrypted,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+        max_rollback_items=1,
+    )
+    try:
+        await backend.add_items([{"role": "user", "content": "unreadable legacy row"}])
+        await encrypted.add_items([{"role": "user", "content": "live"}])
+        before = await client.lrange(backend._messages_key, 0, -1)
+        await session.run_compaction({"force": True})
+        compact.assert_not_awaited()
+        assert await client.lrange(backend._messages_key, 0, -1) == before
+    finally:
+        await client.aclose()
+
+
+async def test_inner_logical_snapshot_budget_retains_concurrent_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+    from agents.memory import OpenAIResponsesCompactionSession
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("manual-logical-stale", redis_client=client)
+    encrypted = EncryptedSession(
+        backend.session_id, backend, Fernet.generate_key().decode(), ttl=10
+    )
+    clock = [1000]
+    monkeypatch.setattr("cryptography.fernet.time.time", lambda: clock[0])
+    expected_raw: list[Any] = []
+
+    async def compact(**kwargs: Any) -> Any:
+        nonlocal expected_raw
+        assert kwargs["input"] == [{"role": "user", "content": "live"}]
+        await encrypted.add_items([{"role": "user", "content": "late"}])
+        expected_raw = await client.lrange(backend._messages_key, 0, -1)
+        return SimpleNamespace(usage=None, output=[])
+
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        encrypted,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+        max_rollback_items=1,
+    )
+    try:
+        await encrypted.add_items([{"role": "user", "content": "expired"} for _ in range(3)])
+        clock[0] += 11
+        await encrypted.add_items([{"role": "user", "content": "live"}])
+        await session.run_compaction({"force": True})
+        assert await client.lrange(backend._messages_key, 0, -1) == expected_raw
+        assert await encrypted.get_items(limit=100) == [
+            {"role": "user", "content": "live"},
+            {"role": "user", "content": "late"},
+        ]
+    finally:
+        await client.aclose()

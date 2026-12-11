@@ -215,7 +215,12 @@ class EncryptedSession(SessionABC):
             wrapper=wrapper,
             read_items=lambda limit: self._read_compaction_items(limit, wrapper=wrapper),
             prepare_items=self._encrypt_items,
-            read_snapshot=self._get_compaction_snapshot,
+            read_snapshot=(
+                self._get_compaction_snapshot
+                if wrapper is not None
+                and getattr(wrapper, "_session_compaction_is_automatic", False)
+                else self._get_manual_compaction_snapshot
+            ),
         )
 
     async def _defer_encrypted_compaction(
@@ -232,11 +237,31 @@ class EncryptedSession(SessionABC):
             read_items=lambda limit: self._read_compaction_items(limit, wrapper=wrapper),
         )
 
-    async def _get_compaction_snapshot(self, limit: int) -> _CompactionSnapshot | None:
+    async def _get_manual_compaction_snapshot(self, limit: int) -> _CompactionSnapshot | None:
+        if isinstance(self.underlying_session, OpenAIResponsesCompactionSession):
+            # The outer encryption composition budgets the raw immediate backend.
+            return await self._get_compaction_snapshot(limit, manual=True)
+        if getattr(type(self.underlying_session), "_get_manual_compaction_snapshot", None) is None:
+            return None
+        # The inner composition budgets authenticated live items. Reuse only
+        # overhead already observed by the logical budget read; completeness must
+        # still come from the captured raw snapshot, never from this estimate.
+        raw_limit = limit + self._compaction_read_overhead
+        self._compaction_read_overhead = 0
+        if self.max_scan_items is not None:
+            raw_limit = min(raw_limit, self.max_scan_items)
+        return await self._get_compaction_snapshot(raw_limit, logical_limit=limit)
+
+    async def _get_compaction_snapshot(
+        self, limit: int, *, manual: bool = False, logical_limit: int | None = None
+    ) -> _CompactionSnapshot | None:
         backend: Session = self.underlying_session
         if isinstance(backend, OpenAIResponsesCompactionSession):
             backend = backend.underlying_session
-        reader = getattr(backend, "_get_compaction_snapshot", None)
+        method = "_get_manual_compaction_snapshot" if manual else "_get_compaction_snapshot"
+        if manual and getattr(type(backend), method, None) is None:
+            return None
+        reader = getattr(backend, method, None)
         if reader is None:
             return None
         # Authenticate timestamps before authorizing deletion; InvalidToken alone
@@ -270,6 +295,20 @@ class EncryptedSession(SessionABC):
                 retained_boundary = index + 1
                 items.clear()
                 positions.clear()
+
+        if logical_limit is not None:
+            # Enough authenticated live rows establish overflow even when the
+            # scan window is full. Keep that existing error priority.
+            if len(items) >= logical_limit:
+                raise ValueError(
+                    "Compaction history exceeds max_rollback_items; history was retained"
+                )
+            if self.max_scan_items is not None and len(raw.items) >= self.max_scan_items:
+                raise RuntimeError(
+                    "EncryptedSession max_scan_items exhausted before a complete "
+                    "history result could be established; increase max_scan_items "
+                    "or reduce retained history."
+                )
 
         async def replace_suffix(start: int, output: list[TResponseInputItem]) -> bool:
             # Observed expired rows may be part of the selected raw suffix.
