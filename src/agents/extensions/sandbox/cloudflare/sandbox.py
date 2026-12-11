@@ -28,6 +28,7 @@ from typing import Any, Literal, cast
 from urllib.parse import quote
 
 import aiohttp
+from yarl import URL
 
 from .... import _debug
 from ....logger import log_tool_action_debug
@@ -464,7 +465,43 @@ class CloudflareSandboxSession(BaseSandboxSession):
     def _url(self, path: str = "") -> str:
         base = (self._resume_worker_url or self.state.worker_url).rstrip("/")
         resource = f"{base}/v1/sandbox/{self.state.sandbox_id}"
-        return f"{resource}/{path.lstrip('/')}" if path else resource
+        request_url = f"{resource}/{path.lstrip('/')}" if path else resource
+        if self._resume_worker_url is None:
+            return request_url
+
+        valid = False
+        try:
+            worker = URL(base)
+            sandbox = URL(resource)
+            request = URL(request_url)
+            identity_path = URL.build(path="/" + self.state.sandbox_id).raw_path
+            expected_path = f"{worker.raw_path.rstrip('/')}/v1/sandbox{identity_path}"
+            valid = (
+                worker.scheme in {"http", "https"}
+                and worker.host is not None
+                and not worker.query_string
+                and not worker.fragment
+                and bool(self.state.sandbox_id)
+                and "/" not in self.state.sandbox_id
+                and sandbox.origin() == worker.origin() == request.origin()
+                and not sandbox.query_string
+                and not sandbox.fragment
+                and sandbox.raw_path == expected_path
+                and (
+                    request.raw_path == expected_path
+                    or request.raw_path.startswith(expected_path + "/")
+                )
+            )
+        except ValueError:
+            pass
+        if not valid:
+            raise ConfigurationError(
+                message="Cloudflare resume URL must preserve the configured Worker route",
+                error_code=ErrorCode.SANDBOX_CONFIG_INVALID,
+                op="start",
+                context={"backend": "cloudflare"},
+            )
+        return str(request)
 
     def _ws_pty_url(self, *, cols: int = 80, rows: int = 24) -> str:
         url = self._url(f"pty?cols={cols}&rows={rows}")
@@ -1579,7 +1616,9 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
     """Cloudflare Sandbox Service backed sandbox client.
 
     ``resume_worker_url`` optionally binds resumed sessions to the current application's
-    worker URL. Saved state must name the same worker, ignoring trailing slashes.
+    worker URL. Saved state must name the same worker, ignoring trailing slashes,
+    and its sandbox ID must identify one nonempty URL path segment. The effective
+    request route must stay under the configured Worker's path.
     Leaving it unset preserves legacy resume behavior, which trusts the saved URL.
     """
 
@@ -1712,6 +1751,8 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
             request_timeout_s=self._request_timeout_s,
         )
         inner._resume_worker_url = self._resume_worker_url
+        # Validate saved identity before running() can construct an HTTP client.
+        inner._url()
         reconnected = await inner.running()
         if not reconnected:
             state.workspace_root_ready = False
