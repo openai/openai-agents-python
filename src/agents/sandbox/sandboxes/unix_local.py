@@ -62,6 +62,7 @@ from ..session.pty_types import (
     process_id_to_prune_from_meta,
     resolve_pty_write_yield_time_ms,
 )
+from ..session.runtime_helpers import WORKSPACE_FINGERPRINT_HELPER
 from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
 from ..session.workspace_payloads import coerce_write_payload
 from ..snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
@@ -442,6 +443,15 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         if shell is True:
             shell = ["sh", "-c"]
         return super()._prepare_exec_command(*command, shell=shell, user=user)
+
+    async def _workspace_fingerprint_helper_command(self) -> list[str]:
+        # Execute installed SDK source without a shared on-disk helper.
+        return [
+            "/bin/sh",
+            "-c",
+            WORKSPACE_FINGERPRINT_HELPER.content,
+            "compute_workspace_fingerprint",
+        ]
 
     async def _exec_internal(
         self, *command: str | Path, timeout: float | None = None

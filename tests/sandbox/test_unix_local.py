@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
 import os
 import shlex
 import shutil
@@ -13,7 +14,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Awaitable
-from pathlib import Path
+from pathlib import Path, PurePath
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
@@ -30,6 +31,7 @@ from agents.sandbox import (
 from agents.sandbox.capabilities import Shell
 from agents.sandbox.errors import (
     ApplyPatchDiffError,
+    ExecNonZeroError,
     ExecTimeoutError,
     PtySessionNotFoundError,
     WorkspaceArchiveWriteError,
@@ -43,6 +45,7 @@ from agents.sandbox.sandboxes.unix_local import (
     _UnixPtyProcessEntry,
 )
 from agents.sandbox.session import BaseSandboxSession, CallbackSink, Instrumentation
+from agents.sandbox.session.runtime_helpers import WORKSPACE_FINGERPRINT_HELPER, RuntimeHelperScript
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot, SnapshotBase, SnapshotSpec
 from agents.sandbox.types import ExecResult, User
 from agents.testing import ScriptedModel, assistant_message, function_call
@@ -1959,3 +1962,83 @@ async def test_client_delete_keeps_workspace_removal_off_the_event_loop(
     # session back to the caller.
     assert not workspace.exists()
     assert returned is session
+
+
+class _FingerprintSession(UnixLocalSandboxSession):
+    def __init__(self, workspace: Path, cache: Path) -> None:
+        super().__init__(
+            state=UnixLocalSandboxSessionState(
+                manifest=Manifest(
+                    root=str(workspace),
+                    extra_path_grants=(SandboxPathGrant(path=str(cache.parent)),),
+                ),
+                snapshot=NoopSnapshot(id="noop"),
+            )
+        )
+        self.cache = cache
+
+    def _snapshot_fingerprint_cache_path(self) -> Path:
+        return self.cache
+
+    async def _ensure_runtime_helper_installed(self, helper: RuntimeHelperScript) -> PurePath:
+        raise AssertionError("UnixLocal fingerprinting must not install shared helpers")
+
+
+@pytest.mark.asyncio
+async def test_unix_fingerprint_uses_packaged_source_and_preserves_cache_and_skips(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace with spaces"
+    workspace.mkdir()
+    cache = tmp_path / "cache" / "fingerprint.json"
+    cache.parent.mkdir()
+    durable = workspace / "notes.txt"
+    durable.write_text("saved content")
+    skipped = workspace / "scratch.txt"
+    skipped.write_text("temporary one")
+    session = _FingerprintSession(workspace, cache)
+    session.register_persist_workspace_skip_path("scratch.txt")
+
+    first = await session._compute_and_cache_snapshot_fingerprint(version="test-version")
+    assert first["version"] == "test-version"
+    assert json.loads(cache.read_text()) == first
+    assert await session._read_cached_snapshot_fingerprint() == first
+    skipped.write_text("temporary two")
+    assert await session._compute_and_cache_snapshot_fingerprint(version="test-version") == first
+    durable.write_text("changed saved content")
+    assert await session._compute_and_cache_snapshot_fingerprint(version="test-version") != first
+    assert await session._compute_and_cache_snapshot_fingerprint(version="another-version") != first
+
+
+@pytest.mark.asyncio
+async def test_unix_fingerprint_failure_keeps_internal_diagnostic_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _FingerprintSession(tmp_path, tmp_path / "fingerprint.json")
+
+    async def fail(*command: str | Path, timeout: float | None = None) -> ExecResult:
+        return ExecResult(stdout=b"", stderr=b"synthetic failure", exit_code=1)
+
+    monkeypatch.setattr(session, "_exec_internal", fail)
+    with pytest.raises(ExecNonZeroError) as raised:
+        await session._compute_and_cache_snapshot_fingerprint()
+    assert raised.value.command[0] == "compute_workspace_fingerprint"
+    assert WORKSPACE_FINGERPRINT_HELPER.content not in str(raised.value)
+    assert WORKSPACE_FINGERPRINT_HELPER.content not in repr(raised.value.context)
+
+
+@pytest.mark.asyncio
+async def test_default_fingerprint_helper_keeps_remote_installation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _FingerprintSession(tmp_path, tmp_path / "fingerprint.json")
+    requested: list[RuntimeHelperScript] = []
+
+    async def install(helper: RuntimeHelperScript) -> PurePath:
+        requested.append(helper)
+        return helper.install_path
+
+    monkeypatch.setattr(session, "_ensure_runtime_helper_installed", install)
+    command = await BaseSandboxSession._workspace_fingerprint_helper_command(session)
+    assert requested == [WORKSPACE_FINGERPRINT_HELPER]
+    assert command == [str(WORKSPACE_FINGERPRINT_HELPER.install_path)]
