@@ -502,7 +502,7 @@
   <a href="#prompt-templates" class="md-nav__link">
     <span class="md-ellipsis">
       
-        已保存提示词的迁移
+        已保存提示词迁移
       
     </span>
   </a>
@@ -607,7 +607,7 @@
   <a href="#cloningcopying-agents" class="md-nav__link">
     <span class="md-ellipsis">
       
-        智能体的克隆/复制
+        智能体克隆/复制
       
     </span>
   </a>
@@ -1559,7 +1559,7 @@
   <span class="md-ellipsis">
     
   
-    使用量
+    用量
   
 
     
@@ -1800,7 +1800,7 @@
   <a href="#prompt-templates" class="md-nav__link">
     <span class="md-ellipsis">
       
-        已保存提示词的迁移
+        已保存提示词迁移
       
     </span>
   </a>
@@ -1905,7 +1905,7 @@
   <a href="#cloningcopying-agents" class="md-nav__link">
     <span class="md-ellipsis">
       
-        智能体的克隆/复制
+        智能体克隆/复制
       
     </span>
   </a>
@@ -2003,15 +2003,15 @@
 
 
 <h1 id="_1">智能体</h1>
-<p>智能体是应用中的核心构建块。智能体是一个配置了指令、工具以及可选运行时行为（例如任务转移、安全防护措施和 structured outputs）的大语言模型（LLM）。</p>
-<p>当你需要定义或自定义单个基础 <code>Agent</code>，而不是 <code>SandboxAgent</code> 时，请使用本页面。如果你正在决定多个智能体应如何协作，请阅读<a href="../multi_agent/">智能体编排</a>。如果智能体应在具有清单所定义文件和沙箱原生功能的隔离工作区中运行，请阅读<a href="../sandbox/guide/">沙箱智能体概念</a>。</p>
-<p>对于 OpenAI 模型，SDK 默认使用 Responses API，但此处的区别在于编排：<code>Agent</code> 与 <code>Runner</code> 让 SDK 为你管理轮次、工具、安全防护措施、任务转移和会话。如果你希望自行控制该循环，请改为直接使用 Responses API。</p>
+<p>智能体是应用中的核心构建模块。智能体是一个大语言模型（LLM），配置有指令、工具，以及任务转移、安全防护措施和structured outputs等可选的运行时行为。</p>
+<p>如果你想定义或自定义单个基础 <code>Agent</code>，而不是 <code>SandboxAgent</code>，请使用本页面。如果你正在考虑多个智能体应如何协作，请阅读<a href="../multi_agent/">智能体编排</a>。如果智能体应在隔离的工作区中运行，并使用清单定义的文件和沙箱原生功能，请阅读<a href="../sandbox/guide/">沙箱智能体概念</a>。</p>
+<p>对于OpenAI模型，SDK 默认使用 Responses API，但这里的区别在于编排：通过 <code>Agent</code> 和 <code>Runner</code>，SDK 可以为你管理轮次、工具、安全防护措施、任务转移和会话。如果你想自行管理该循环，请改为直接使用 Responses API。</p>
 <h2 id="choose-the-next-guide">后续指南选择</h2>
-<p>请将本页面用作智能体定义的入口。根据你接下来需要做出的决策，跳转至相应的指南。</p>
+<p>请将本页面用作智能体定义的中心页面。根据接下来需要做出的决策，跳转至相应的相邻指南。</p>
 <table>
 <thead>
 <tr>
-<th>如果你想要……</th>
+<th>如果你想……</th>
 <th>接下来阅读</th>
 </tr>
 </thead>
@@ -2025,7 +2025,7 @@
 <td><a href="../tools/">工具</a></td>
 </tr>
 <tr>
-<td>让智能体针对真实代码仓库、文档包或隔离工作区运行</td>
+<td>让智能体针对真实代码仓库、文档集或隔离工作区运行</td>
 <td><a href="../sandbox_agents/">沙箱智能体快速入门</a></td>
 </tr>
 <tr>
@@ -2038,7 +2038,7 @@
 </tr>
 <tr>
 <td>运行轮次、流式传输事件或管理对话状态</td>
-<td><a href="../running_agents/">运行智能体</a></td>
+<td><a href="../running_agents/">智能体运行</a></td>
 </tr>
 <tr>
 <td>检查最终输出、运行项或可恢复状态</td>
@@ -2064,7 +2064,7 @@
 <tr>
 <td><code>name</code></td>
 <td>是</td>
-<td>便于人类阅读的智能体名称。</td>
+<td>人类可读的智能体名称。</td>
 </tr>
 <tr>
 <td><code>instructions</code></td>
@@ -2074,12 +2074,12 @@
 <tr>
 <td><code>handoff_description</code></td>
 <td>否</td>
-<td>将此智能体作为任务转移目标提供时显示的简短说明。</td>
+<td>当此智能体作为任务转移目标提供时显示的简短说明。</td>
 </tr>
 <tr>
 <td><code>handoffs</code></td>
 <td>否</td>
-<td>将对话委派给专业智能体。请参阅<a href="../handoffs/">任务转移</a>。</td>
+<td>将对话委托给专业智能体。请参阅<a href="../handoffs/">任务转移</a>。</td>
 </tr>
 <tr>
 <td><code>model</code></td>
@@ -2094,32 +2094,32 @@
 <tr>
 <td><code>tools</code></td>
 <td>否</td>
-<td>智能体可以调用的工具。请参阅<a href="../tools/">工具</a>。</td>
+<td>智能体可调用的工具。请参阅<a href="../tools/">工具</a>。</td>
 </tr>
 <tr>
 <td><code>mcp_servers</code></td>
 <td>否</td>
-<td>向智能体提供基于 MCP 的工具的 MCP 服务器。请参阅 <a href="../mcp/">MCP 指南</a>。</td>
+<td>为智能体提供由 MCP 支持的工具的 MCP 服务器。请参阅 <a href="../mcp/">MCP 指南</a>。</td>
 </tr>
 <tr>
 <td><code>mcp_config</code></td>
 <td>否</td>
-<td>精细调整 MCP 工具的准备方式，例如将其模式转换为严格模式，以及设置 MCP 故障的格式。请参阅 <a href="../mcp/#agent-level-mcp-configuration">MCP 指南</a>。</td>
+<td>微调 MCP 工具的准备方式，例如将其架构转换为严格模式，以及设置 MCP 故障的格式。请参阅 <a href="../mcp/#agent-level-mcp-configuration">MCP 指南</a>。</td>
 </tr>
 <tr>
 <td><code>input_guardrails</code></td>
 <td>否</td>
-<td>针对此智能体链中第一条用户输入运行的安全防护措施。请参阅<a href="../guardrails/">安全防护措施</a>。</td>
+<td>此智能体开始运行时检查输入。如需在另一个智能体将任务转移给此智能体时也检查输入，请启用<a href="../guardrails/#input-guardrails-after-a-handoff">任务转移后的输入安全防护措施</a>。</td>
 </tr>
 <tr>
 <td><code>output_guardrails</code></td>
 <td>否</td>
-<td>针对此智能体最终输出运行的安全防护措施。请参阅<a href="../guardrails/">安全防护措施</a>。</td>
+<td>针对此智能体的最终输出运行的安全防护措施。请参阅<a href="../guardrails/">安全防护措施</a>。</td>
 </tr>
 <tr>
 <td><code>output_type</code></td>
 <td>否</td>
-<td>代替纯文本的 structured outputs 类型。请参阅<a href="#output-types">输出类型</a>。</td>
+<td>使用structured outputs类型，而非纯文本。请参阅<a href="#output-types">输出类型</a>。</td>
 </tr>
 <tr>
 <td><code>hooks</code></td>
@@ -2129,7 +2129,7 @@
 <tr>
 <td><code>tool_use_behavior</code></td>
 <td>否</td>
-<td>控制工具结果是返回模型继续循环，还是结束运行。请参阅<a href="#tool-use-behavior">工具使用行为</a>。</td>
+<td>控制工具结果是回传给模型，还是结束运行。请参阅<a href="#tool-use-behavior">工具使用行为</a>。</td>
 </tr>
 <tr>
 <td><code>reset_tool_choice</code></td>
@@ -2155,18 +2155,18 @@
 </span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
 </span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>本节中的所有内容都适用于 <code>Agent</code>。<code>SandboxAgent</code> 建立在相同理念之上，并为限定于工作区的运行添加了 <code>default_manifest</code>、<code>base_instructions</code>、<code>capabilities</code> 和 <code>run_as</code>。请参阅<a href="../sandbox/guide/">沙箱智能体概念</a>。</p>
-<h2 id="prompt-templates">已保存提示词的迁移</h2>
-<p>OpenAI 已于 2026 年 11 月 30 日停止支持已保存提示词对象。请从智能体配置中移除 <code>prompt</code>，并在应用程序代码中构建指令和输入。</p>
+<p>本节中的所有内容都适用于 <code>Agent</code>。<code>SandboxAgent</code> 以相同理念为基础，并进一步添加 <code>default_manifest</code>、<code>base_instructions</code>、<code>capabilities</code> 和 <code>run_as</code>，以支持工作区作用域内的运行。请参阅<a href="../sandbox/guide/">沙箱智能体概念</a>。</p>
+<h2 id="prompt-templates">已保存提示词迁移</h2>
+<p>OpenAI 已于 2026 年 11 月 30 日停止支持已保存的提示词对象。请从智能体配置中移除 <code>prompt</code>，并在应用程序代码中构建指令和输入。</p>
 <ul>
-<li>使用 <code>Agent.instructions</code> 提供可信指令。可提供字符串或<a href="#dynamic-instructions">返回指令的函数</a>。</li>
-<li>将输入传递给 <code>Runner.run()</code>。将用户提供的值保留在用户消息中。如果已保存的提示词包含多条消息，请在输入列表中保留它们的角色和顺序。</li>
-<li>如果已保存的提示词指定了模型、模型设置或工具，请分别使用 <code>Agent.model</code>、<code>Agent.model_settings</code> 和 <code>Agent.tools</code> 在智能体上配置它们。</li>
+<li>对可信指令使用 <code>Agent.instructions</code>。提供字符串或<a href="#dynamic-instructions">返回指令的函数</a>。</li>
+<li>将输入传递给 <code>Runner.run()</code>。将用户提供的值保留在用户消息中。如果已保存的提示词包含多条消息，请在输入列表中保留其角色和顺序。</li>
+<li>如果已保存的提示词指定了模型、模型设置或工具，请分别使用 <code>Agent.model</code>、<code>Agent.model_settings</code> 和 <code>Agent.tools</code> 在智能体上进行配置。</li>
 </ul>
-<p>有关重新创建和测试各提示词版本的步骤，请参阅 <a href="https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object">OpenAI 迁移指南</a>。</p>
+<p>有关重新创建和测试每个提示词版本的步骤，请参阅 <a href="https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object">OpenAI 迁移指南</a>。</p>
 <h2 id="context">上下文</h2>
-<p>智能体在其 <code>context</code> 类型上是泛型的。上下文是一种依赖注入工具：它是由你创建并传递给 <code>Runner.run()</code> 的对象，该对象会传递给每个智能体、工具和任务转移等，并作为智能体运行所需依赖项和状态的集合。你可以使用任何 Python 对象作为上下文。</p>
-<p>请阅读<a href="../context/">上下文指南</a>，了解完整的 <code>RunContextWrapper</code> 接口、共享使用量追踪、嵌套 <code>tool_input</code> 以及序列化注意事项。</p>
+<p>智能体以其 <code>context</code> 类型作为泛型参数。上下文是一种依赖注入工具：它是由你创建并传递给 <code>Runner.run()</code> 的对象，该对象会传递给每个智能体、工具和任务转移等，并作为智能体运行所需依赖项和状态的集合。你可以提供任何 Python 对象作为上下文。</p>
+<p>有关完整的 <code>RunContextWrapper</code> 接口、共享用量追踪、嵌套的 <code>tool_input</code> 和序列化注意事项，请阅读<a href="../context/">上下文指南</a>。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
@@ -2191,7 +2191,7 @@
 </span><span id="__span-1-22"><a id="__codelineno-1-22" name="__codelineno-1-22" href="#__codelineno-1-22"></a><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="output-types">输出类型</h2>
-<p>默认情况下，智能体生成纯文本输出（即 <code>str</code>）。如果你希望智能体生成特定类型的输出，可以使用 <code>output_type</code> 参数。常见选择是使用 <a href="https://docs.pydantic.dev/">Pydantic</a> 对象，但我们支持任何可封装在 Pydantic <a href="https://docs.pydantic.dev/latest/api/type_adapter/">TypeAdapter</a> 中的类型，包括数据类、列表和 TypedDict 等。</p>
+<p>默认情况下，智能体生成纯文本（即 <code>str</code>）输出。如果你希望智能体生成特定类型的输出，可以使用 <code>output_type</code> 参数。常见选择是使用 <a href="https://docs.pydantic.dev/">Pydantic</a> 对象，但我们支持任何可封装在 Pydantic <a href="https://docs.pydantic.dev/latest/api/type_adapter/">TypeAdapter</a> 中的类型，例如数据类、列表和 TypedDict 等。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
@@ -2210,17 +2210,17 @@
 </span></code></pre></div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>传入 <code>output_type</code> 时，即表示让模型使用 <a href="https://platform.openai.com/docs/guides/structured-outputs">structured outputs</a>，而不是常规的纯文本响应。</p>
+<p>当你传入 <code>output_type</code> 时，即表示要求模型使用 <a href="https://platform.openai.com/docs/guides/structured-outputs">structured outputs</a>，而非常规的纯文本响应。</p>
 </div>
 <h2 id="multi-agent-system-design-patterns">多智能体系统设计模式</h2>
-<p>多智能体系统有许多设计方式，但我们经常看到两种广泛适用的模式：</p>
+<p>多智能体系统有多种设计方式，但我们通常会看到两种广泛适用的模式：</p>
 <ol>
 <li>管理器（agents as tools）：由中央管理器/编排器将专业子智能体作为工具调用，并保留对对话的控制权。</li>
 <li>任务转移：对等智能体将控制权转移给专业智能体，由后者接管对话。这是一种去中心化模式。</li>
 </ol>
-<p>有关更多详细信息，请参阅<a href="https://cdn.openai.com/business-guides-and-resources/a-practical-guide-to-building-agents.pdf">智能体构建实用指南</a>。</p>
+<p>有关更多详细信息，请参阅<a href="https://cdn.openai.com/business-guides-and-resources/a-practical-guide-to-building-agents.pdf">构建智能体的实用指南</a>。</p>
 <h3 id="manager-agents-as-tools">管理器（agents as tools）</h3>
-<p><code>customer_facing_agent</code> 负责处理所有用户交互，并调用作为工具公开的专业子智能体。请在<a href="../tools/#agents-as-tools">工具</a>文档中了解更多信息。</p>
+<p><code>customer_facing_agent</code> 负责处理所有用户交互，并调用以工具形式提供的专业子智能体。请在<a href="../tools/#agents-as-tools">工具</a>文档中了解更多信息。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="n">booking_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="o">...</span><span class="p">)</span>
@@ -2245,7 +2245,7 @@
 </span><span id="__span-3-22"><a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="handoffs">任务转移</h3>
-<p>配置的任务转移目标是智能体可以委派任务的子智能体。发生任务转移时，被委派的智能体会接收对话历史记录并接管对话。此模式支持模块化的专业智能体，使其能够擅长单一任务。请在<a href="../handoffs/">任务转移</a>文档中了解更多信息。</p>
+<p>配置的任务转移目标是智能体可将任务委托给的子智能体。发生任务转移时，受委托的智能体会接收对话历史记录并接管对话。此模式支持模块化的专业智能体，使其能够出色地完成单一任务。请在<a href="../handoffs/">任务转移</a>文档中了解更多信息。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">booking_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="o">...</span><span class="p">)</span>
@@ -2262,8 +2262,8 @@
 </span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="dynamic-instructions">动态指令</h2>
-<p>若要让指令随每次运行变化，请将 <code>Agent.instructions</code> 设置为普通函数或 <code>async</code> 函数。SDK 会依次将运行上下文包装器和智能体传递给该函数。该函数返回指令文本。</p>
-<p><a href="https://github.com/openai/openai-agents-python/blob/main/examples/basic/dynamic_system_prompt.py">动态指令代码示例</a>使用运行上下文选择响应风格，并将用户的消息单独传递给 <code>Runner.run()</code>。</p>
+<p>要根据每次运行调整指令，请将 <code>Agent.instructions</code> 设置为普通函数或 <code>async</code> 函数。SDK 会依次将运行上下文包装器和智能体传递给该函数。该函数返回指令文本。</p>
+<p><a href="https://github.com/openai/openai-agents-python/blob/main/examples/basic/dynamic_system_prompt.py">动态指令代码示例</a>使用运行上下文选择响应风格，并将用户消息单独传递给 <code>Runner.run()</code>。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunContextWrapper</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>
@@ -2277,7 +2277,7 @@
 </span><span id="__span-5-11"><a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="lifecycle-events-hooks">生命周期事件（钩子）</h2>
-<p>有时，你需要观察智能体的生命周期。例如，你可能希望在发生特定事件时记录事件日志、预取数据或记录使用量。</p>
+<p>有时，你需要观察智能体的生命周期。例如，你可能希望在特定事件发生时记录事件日志、预取数据或记录用量。</p>
 <p>钩子有两个作用域：</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="RunHooks
@@ -2285,22 +2285,22 @@
 
   
       module-attribute
-  " href="../../ref/lifecycle/#agents.lifecycle.RunHooks"><code>RunHooks</code></a> 观察整个 <code>Runner.run(...)</code> 调用，包括向其他智能体进行的任务转移。</li>
+  " href="../../ref/lifecycle/#agents.lifecycle.RunHooks"><code>RunHooks</code></a> 观察整个 <code>Runner.run(...)</code> 调用，包括向其他智能体的任务转移。</li>
 <li><a class="autorefs autorefs-internal" title="AgentHooks
 
 
   
       module-attribute
-  " href="../../ref/lifecycle/#agents.lifecycle.AgentHooks"><code>AgentHooks</code></a> 通过 <code>agent.hooks</code> 附加到特定智能体实例。</li>
+  " href="../../ref/lifecycle/#agents.lifecycle.AgentHooks"><code>AgentHooks</code></a> 通过 <code>agent.hooks</code> 附加到特定的智能体实例。</li>
 </ul>
-<p>回调上下文也会因事件而异：</p>
+<p>回调上下文也会根据事件而变化：</p>
 <ul>
 <li>智能体开始/结束钩子接收 <a class="autorefs autorefs-internal" title="AgentHookContext
 
 
   
       dataclass
-  " href="../../ref/run_context/#agents.run_context.AgentHookContext"><code>AgentHookContext</code></a>，它会包装原始上下文并携带共享的运行使用量状态。</li>
+  " href="../../ref/run_context/#agents.run_context.AgentHookContext"><code>AgentHookContext</code></a>，它封装你的原始上下文，并携带共享的运行用量状态。</li>
 <li>LLM、工具和任务转移钩子接收 <a class="autorefs autorefs-internal" title="RunContextWrapper
 
 
@@ -2310,12 +2310,12 @@
 </ul>
 <p>典型的钩子触发时机：</p>
 <ul>
-<li><code>on_agent_start</code>：特定智能体开始运行时；<code>on_agent_end</code>：该智能体完成最终输出生成时。</li>
-<li><code>on_llm_start</code> / <code>on_llm_end</code>：分别在每次模型调用前后立即触发。</li>
-<li><code>on_tool_start</code> / <code>on_tool_end</code>：分别在每次本地工具调用前后触发。对于函数工具，钩子 <code>context</code> 通常是 <code>ToolContext</code>，因此你可以检查工具调用元数据，例如 <code>tool_call_id</code>。</li>
+<li><code>on_agent_start</code>：特定智能体开始运行时；<code>on_agent_end</code>：该智能体完成最终输出时。</li>
+<li><code>on_llm_start</code> / <code>on_llm_end</code>：每次模型调用前后。</li>
+<li><code>on_tool_start</code> / <code>on_tool_end</code>：每次本地工具调用前后。对于函数工具，钩子 <code>context</code> 通常是 <code>ToolContext</code>，因此你可以检查 <code>tool_call_id</code> 等工具调用元数据。</li>
 <li><code>on_handoff</code>：控制权从一个智能体转移到另一个智能体时。</li>
 </ul>
-<p>如果希望为整个工作流使用单个观察器，请使用 <code>RunHooks</code>；如果希望将生命周期回调限定于特定智能体，请使用 <code>AgentHooks</code>。</p>
+<p>如果你希望使用单个观察器监控整个工作流，请使用 <code>RunHooks</code>；如果你希望生命周期回调的作用域限定于特定智能体，请使用 <code>AgentHooks</code>。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunHooks</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>
 </span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>
@@ -2336,9 +2336,9 @@
 </span></code></pre></div>
 <p>有关完整的回调接口，请参阅<a href="../ref/lifecycle/">生命周期 API 参考</a>。</p>
 <h2 id="guardrails">安全防护措施</h2>
-<p>安全防护措施允许你在智能体运行的同时，对用户输入并行执行检查/验证，并在智能体生成输出后对其执行检查/验证。例如，你可以筛查用户输入和智能体输出的相关性。请在<a href="../guardrails/">安全防护措施</a>文档中了解更多信息。</p>
-<h2 id="cloningcopying-agents">智能体的克隆/复制</h2>
-<p>通过对智能体使用 <code>clone()</code> 方法，你可以复制一个智能体，并选择性地更改任意属性。</p>
+<p>安全防护措施允许你在智能体运行的同时并行检查/验证用户输入，并在智能体生成输出后检查其输出。例如，你可以筛查用户输入和智能体输出的相关性。请在<a href="../guardrails/">安全防护措施</a>文档中了解更多信息。</p>
+<h2 id="cloningcopying-agents">智能体克隆/复制</h2>
+<p>通过对智能体使用 <code>clone()</code> 方法，你可以复制智能体，并可选择更改任意属性。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">pirate_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
 </span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Pirate&quot;</span><span class="p">,</span>
 </span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Write like a pirate&quot;</span><span class="p">,</span>
@@ -2350,9 +2350,9 @@
 </span><span id="__span-7-9"><a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Write like a robot&quot;</span><span class="p">,</span>
 </span><span id="__span-7-10"><a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a><span class="p">)</span>
 </span></code></pre></div>
-<p><code>clone()</code> 使用 <code>dataclasses.replace</code>，因此执行的是浅复制。对于未被覆盖的列表属性，例如 <code>tools</code>、<code>handoffs</code>、<code>mcp_servers</code>、<code>input_guardrails</code> 或 <code>output_guardrails</code>，其仍与原始智能体持有的列表完全相同。因此，通过任一智能体修改该列表都会影响两个智能体。若要让克隆体拥有独立的列表容器，请传入一个新列表，例如 <code>pirate_agent.clone(tools=[*pirate_agent.tools, extra_tool])</code>。复制到该新列表中的条目仍是相同的工具或任务转移对象，除非你也替换这些条目。</p>
+<p><code>clone()</code> 使用 <code>dataclasses.replace</code>，因此执行的是浅复制。任何未被覆盖的列表属性（例如 <code>tools</code>、<code>handoffs</code>、<code>mcp_servers</code>、<code>input_guardrails</code> 或 <code>output_guardrails</code>）仍然是原始智能体所持有的同一个列表。因此，通过任一智能体修改该列表都会影响两个智能体。若要让克隆体拥有独立的列表容器，请传入一个新列表，例如 <code>pirate_agent.clone(tools=[*pirate_agent.tools, extra_tool])</code>。除非你同时替换其中的条目，否则复制到该新列表中的条目仍然是相同的工具或任务转移对象。</p>
 <h2 id="forcing-tool-use">强制使用工具</h2>
-<p>提供工具列表并不总是意味着 LLM 会使用工具。你可以通过设置 <a class="autorefs autorefs-internal" title="tool_choice
+<p>提供工具列表并不总意味着 LLM 会使用工具。你可以通过设置 <a class="autorefs autorefs-internal" title="tool_choice
 
 
   
@@ -2362,11 +2362,11 @@
 <ol>
 <li><code>auto</code>，允许 LLM 自行决定是否使用工具。</li>
 <li><code>required</code>，要求 LLM 使用工具，并允许其从可用工具中进行选择。</li>
-<li><code>none</code>，要求 LLM <em>不</em> 使用工具。</li>
+<li><code>none</code>，要求 LLM _不_使用工具。</li>
 <li>设置特定字符串，例如 <code>my_tool</code>，要求 LLM 使用该特定工具。</li>
 </ol>
-<p>对于只读请求，仅公开只读工具。例如，如果用户询问工单状态，而仅有的可用工具会添加评论或关闭工单，<code>required</code> 可能导致首次工具调用更改工单。<code>Agent.reset_tool_choice</code> 仅在智能体使用工具后生效。如果模型也应能够在不调用工具的情况下作答，请使用 <code>auto</code>。</p>
-<p>使用 OpenAI Responses 工具搜索时，具名工具选项受到更多限制：不能通过 <code>tool_choice</code> 指定单独的命名空间名称或仅延迟加载的工具，且 <code>tool_choice="tool_search"</code> 无法指定 <a class="autorefs autorefs-internal" title="ToolSearchTool
+<p>对于只读请求，仅提供只读工具。例如，如果用户询问工单状态，而唯一可用的工具只能添加评论或关闭工单，<code>required</code> 可能导致首次工具调用就修改工单。<code>Agent.reset_tool_choice</code> 仅在智能体使用过工具后生效。如果模型也应能够在不调用工具的情况下作答，请使用 <code>auto</code>。</p>
+<p>使用 OpenAI Responses 工具搜索时，具名工具选择受到更多限制：不能通过 <code>tool_choice</code> 指定单独的命名空间名称或仅延迟加载的工具，并且 <code>tool_choice="tool_search"</code> 无法指定 <a class="autorefs autorefs-internal" title="ToolSearchTool
 
 
   
@@ -2413,7 +2413,7 @@
 </span><span id="__span-9-16"><a id="__codelineno-9-16" name="__codelineno-9-16" href="#__codelineno-9-16"></a><span class="p">)</span>
 </span></code></pre></div>
 <ul>
-<li><code>StopAtTools(stop_at_tool_names=[...])</code>：调用任何指定工具时停止，并将其输出用作最终响应。</li>
+<li><code>StopAtTools(stop_at_tool_names=[...])</code>：如果调用了任何指定工具，则停止运行，并将其输出用作最终响应。</li>
 </ul>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.agent</span><span class="w"> </span><span class="kn">import</span> <span class="n">StopAtTools</span>
@@ -2440,7 +2440,7 @@
 </span><span id="__span-10-23"><a id="__codelineno-10-23" name="__codelineno-10-23" href="#__codelineno-10-23"></a><span class="p">)</span>
 </span></code></pre></div>
 <ul>
-<li><code>ToolsToFinalOutputFunction</code>：处理工具结果的自定义函数，用于决定是以最终输出结束运行，还是由 LLM 继续处理。</li>
+<li><code>ToolsToFinalOutputFunction</code>：自定义函数，用于处理工具结果，并决定是以最终输出结束运行，还是继续由 LLM 处理。</li>
 </ul>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">FunctionToolResult</span><span class="p">,</span> <span class="n">RunContextWrapper</span>
 </span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.agent</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolsToFinalOutputResult</span>
@@ -2475,13 +2475,13 @@
 </span></code></pre></div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>为防止无限循环，框架会在工具调用后自动将 <code>tool_choice</code> 重置为“auto”。此行为可通过 <a class="autorefs autorefs-internal" title="reset_tool_choice
+<p>为防止无限循环，框架会在工具调用后自动将 <code>tool_choice</code> 重置为“auto”。可以通过 <a class="autorefs autorefs-internal" title="reset_tool_choice
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/agent/#agents.agent.Agent.reset_tool_choice"><code>agent.reset_tool_choice</code></a> 配置。发生无限循环是因为工具结果会发送给 LLM，而后者又会由于 <code>tool_choice</code> 生成另一次工具调用，如此无限重复。</p>
+  " href="../../ref/agent/#agents.agent.Agent.reset_tool_choice"><code>agent.reset_tool_choice</code></a> 配置此行为。之所以会出现无限循环，是因为工具结果会发送给 LLM，而 LLM 随后会因 <code>tool_choice</code> 再次生成工具调用，如此无限重复。</p>
 </div>
 
 

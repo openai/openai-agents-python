@@ -1417,12 +1417,12 @@
   <a href="#accessing-usage-from-a-run" class="md-nav__link">
     <span class="md-ellipsis">
       
-        실행에서 사용량 접근
+        실행에서 사용량 액세스
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="실행에서 사용량 접근">
+    <nav class="md-nav" aria-label="실행에서 사용량 액세스">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1456,7 +1456,7 @@
   <a href="#preserving-provider-usage-payloads" class="md-nav__link">
     <span class="md-ellipsis">
       
-        제공자 사용량 페이로드 보존
+        공급자 사용량 페이로드 보존
       
     </span>
   </a>
@@ -1467,7 +1467,7 @@
   <a href="#accessing-usage-with-sessions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        세션의 사용량 접근
+        세션의 사용량 액세스
       
     </span>
   </a>
@@ -1489,7 +1489,7 @@
   <a href="#using-usage-in-hooks" class="md-nav__link">
     <span class="md-ellipsis">
       
-        훅의 사용량
+        훅에서 사용량 활용
       
     </span>
   </a>
@@ -1732,12 +1732,12 @@
   <a href="#accessing-usage-from-a-run" class="md-nav__link">
     <span class="md-ellipsis">
       
-        실행에서 사용량 접근
+        실행에서 사용량 액세스
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="실행에서 사용량 접근">
+    <nav class="md-nav" aria-label="실행에서 사용량 액세스">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1771,7 +1771,7 @@
   <a href="#preserving-provider-usage-payloads" class="md-nav__link">
     <span class="md-ellipsis">
       
-        제공자 사용량 페이로드 보존
+        공급자 사용량 페이로드 보존
       
     </span>
   </a>
@@ -1782,7 +1782,7 @@
   <a href="#accessing-usage-with-sessions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        세션의 사용량 접근
+        세션의 사용량 액세스
       
     </span>
   </a>
@@ -1804,7 +1804,7 @@
   <a href="#using-usage-in-hooks" class="md-nav__link">
     <span class="md-ellipsis">
       
-        훅의 사용량
+        훅에서 사용량 활용
       
     </span>
   </a>
@@ -1891,7 +1891,7 @@
 
 
 <h1 id="_1">사용량</h1>
-<p>Agents SDK는 모든 실행의 토큰 사용량을 자동으로 추적합니다. 실행 컨텍스트에서 사용량에 접근하여 비용을 모니터링하고, 한도를 적용하거나, 분석 데이터를 기록할 수 있습니다.</p>
+<p>Agents SDK는 모든 실행의 토큰 사용량을 자동으로 추적합니다. 실행 컨텍스트에서 사용량에 액세스하여 비용을 모니터링하거나, 한도를 적용하거나, 분석 데이터를 기록할 수 있습니다.</p>
 <h2 id="what-is-tracked">추적 항목</h2>
 <ul>
 <li><strong>requests</strong>: 수행된 LLM API 호출 수</li>
@@ -1904,8 +1904,9 @@
 <li><code>input_tokens_details.cache_write_tokens</code></li>
 <li><code>output_tokens_details.reasoning_tokens</code></li>
 </ul>
-<h2 id="accessing-usage-from-a-run">실행에서 사용량 접근</h2>
-<p><code>Runner.run(...)</code> 이후에는 <code>result.context_wrapper.usage</code>를 통해 사용량에 접근합니다.</p>
+<p>실패한 모델 턴도 이러한 합계에 포함될 수 있습니다. 예를 들어 모델이 최종 시도의 사용량을 보고한 후 스트리밍된 턴이 <code>ModelBehaviorError</code>로 종료되면 <code>requests</code>에는 러너의 재시도가 포함됩니다. 토큰 합계에는 보고된 사용량만 포함됩니다. 사용량을 보고하지 않고 시도가 실패하면 SDK는 소비된 토큰 수를 파악할 수 없습니다.</p>
+<h2 id="accessing-usage-from-a-run">실행에서 사용량 액세스</h2>
+<p><code>Runner.run(...)</code> 이후에는 <code>result.context_wrapper.usage</code>을 통해 사용량에 액세스합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;What&#39;s the weather in Tokyo?&quot;</span><span class="p">)</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="n">usage</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">context_wrapper</span><span class="o">.</span><span class="n">usage</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
@@ -1915,30 +1916,30 @@
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="nb">print</span><span class="p">(</span><span class="s2">&quot;Total tokens:&quot;</span><span class="p">,</span> <span class="n">usage</span><span class="o">.</span><span class="n">total_tokens</span><span class="p">)</span>
 </span></code></pre></div>
 <p>사용량은 도구 호출이나 핸드오프를 생성하는 모델 호출을 포함하여 실행 중 이루어진 모든 모델 호출에 걸쳐 집계됩니다.</p>
-<p><a class="autorefs autorefs-internal" title="OpenAIResponsesCompactionSession" href="../../ref/memory/openai_responses_compaction_session/#agents.memory.openai_responses_compaction_session.OpenAIResponsesCompactionSession"><code>OpenAIResponsesCompactionSession</code></a>가 실행이 완료되기 전에 기록을 자동으로 압축하면 해당 <code>responses.compact</code> 요청에서 보고된 사용량도 동일한 실행의 총사용량에 추가됩니다. 실행 외부에서 수동으로 이루어진 <code>run_compaction()</code> 호출에는 이를 포함하는 실행 컨텍스트가 없으므로, 이전 실행에서 반환된 사용량 객체가 업데이트되지 않습니다. <a href="../sessions/#openai-responses-compaction-sessions">OpenAI Responses 압축 세션</a>을 참고하세요.</p>
+<p><a class="autorefs autorefs-internal" title="OpenAIResponsesCompactionSession" href="../../ref/memory/openai_responses_compaction_session/#agents.memory.openai_responses_compaction_session.OpenAIResponsesCompactionSession"><code>OpenAIResponsesCompactionSession</code></a>이 실행 완료 전에 기록을 자동으로 압축하면 해당 <code>responses.compact</code> 요청에서 보고된 사용량도 같은 실행 합계에 추가됩니다. 실행 외부에서 수동으로 수행한 <code>run_compaction()</code> 호출에는 이를 포함하는 실행 컨텍스트가 없으므로 이전 실행에서 반환된 사용량 객체를 업데이트하지 않습니다. <a href="../sessions/#openai-responses-compaction-sessions">OpenAI Responses 압축 세션</a>을 참고하세요.</p>
 <h3 id="enabling-usage-with-third-party-adapters">서드 파티 어댑터의 사용량 활성화</h3>
-<p>사용량 보고 방식은 서드 파티 어댑터와 제공자 백엔드에 따라 다릅니다. 서드 파티 어댑터를 통해 모델에 접근하고 정확한 <code>result.context_wrapper.usage</code> 값이 필요한 경우:</p>
+<p>사용량 보고 방식은 서드 파티 어댑터와 공급자 백엔드에 따라 다릅니다. 서드 파티 어댑터를 통해 모델에 액세스하며 정확한 <code>result.context_wrapper.usage</code> 값이 필요한 경우 다음 사항을 참고하세요.</p>
 <ul>
-<li><code>AnyLLMModel</code>를 사용할 때는 업스트림 제공자가 사용량을 반환하면 사용량이 자동으로 전파됩니다. Chat Completions 백엔드에서 응답을 스트리밍할 때는 사용량 청크가 생성되도록 <code>ModelSettings(include_usage=True)</code>이 필요할 수 있습니다.</li>
-<li><code>LitellmModel</code>을 사용할 때는 일부 제공자 백엔드가 기본적으로 사용량을 보고하지 않으므로 <code>ModelSettings(include_usage=True)</code>가 필요한 경우가 많습니다.</li>
+<li><code>AnyLLMModel</code>을 사용하면 업스트림 공급자가 사용량을 반환할 때 자동으로 전파됩니다. Chat Completions 백엔드의 응답을 스트리밍하는 경우 사용량 청크를 내보내려면 <code>ModelSettings(include_usage=True)</code>가 필요할 수 있습니다.</li>
+<li><code>LitellmModel</code>을 사용하면 일부 공급자 백엔드는 기본적으로 사용량을 보고하지 않으므로 <code>ModelSettings(include_usage=True)</code>가 필요한 경우가 많습니다.</li>
 </ul>
-<p>Models 가이드의 <a href="../models/#third-party-adapters">서드 파티 어댑터</a> 섹션에서 어댑터별 참고 사항을 검토하고, 배포하려는 정확한 제공자 백엔드에서 사용량 보고를 검증하세요.</p>
+<p>모델 가이드의 <a href="../models/#third-party-adapters">서드 파티 어댑터</a> 섹션에서 어댑터별 참고 사항을 검토하고, 배포하려는 정확한 공급자 백엔드에서 사용량 보고를 검증하세요.</p>
 <h2 id="per-request-usage-tracking">요청별 사용량 추적</h2>
-<p>SDK는 각 API 요청의 사용량을 <code>request_usage_entries</code>에서 자동으로 추적합니다. 이는 상세한 비용 계산과 컨텍스트 창 사용량 모니터링에 유용합니다.</p>
+<p>SDK는 <code>request_usage_entries</code>에서 각 API 요청의 사용량을 자동으로 추적합니다. 이는 세부적인 비용 계산과 컨텍스트 윈도 소비량 모니터링에 유용합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;What&#39;s the weather in Tokyo?&quot;</span><span class="p">)</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">request</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">context_wrapper</span><span class="o">.</span><span class="n">usage</span><span class="o">.</span><span class="n">request_usage_entries</span><span class="p">):</span>
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Request </span><span class="si">{</span><span class="n">i</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">request</span><span class="o">.</span><span class="n">input_tokens</span><span class="si">}</span><span class="s2"> in, </span><span class="si">{</span><span class="n">request</span><span class="o">.</span><span class="n">output_tokens</span><span class="si">}</span><span class="s2"> out&quot;</span><span class="p">)</span>
 </span></code></pre></div>
-<p>SDK가 하나의 <a class="autorefs autorefs-internal" title="Usage" href="../../ref/usage/#agents.usage.Usage"><code>Usage</code></a> 객체를 다른 객체에 집계할 때는 요청별 항목과 중첩된 입력/출력 토큰 세부 정보를 복사합니다. 이후 원본 사용량 객체를 변경해도 집계 객체의 <code>request_usage_entries</code>는 변경되지 않으며, 집계 객체를 변경해도 원본 항목은 변경되지 않습니다.</p>
-<h2 id="preserving-provider-usage-payloads">제공자 사용량 페이로드 보존</h2>
-<p>Agents SDK는 제공자 사용량을 모델 제공자 전반에서 일관된 총사용량을 제공하는 <a class="autorefs autorefs-internal" title="Usage" href="../../ref/usage/#agents.usage.Usage"><code>Usage</code></a> 필드로 정규화합니다. 애플리케이션에서 제공자별 사용량 필드를 유지하거나, 생략된 필드와 제공자가 보고한 0 값을 구분해야 하는 경우 <a class="autorefs autorefs-internal" title="preserve_raw_usage
+<p>SDK가 하나의 <a class="autorefs autorefs-internal" title="Usage" href="../../ref/usage/#agents.usage.Usage"><code>Usage</code></a> 객체를 다른 객체에 집계할 때 요청별 항목과 중첩된 입력 및 출력 토큰 세부 정보를 복사합니다. 이후 원본 사용량 객체를 변경해도 집계 객체의 <code>request_usage_entries</code>은 변경되지 않으며, 집계 객체를 변경해도 원본 항목은 변경되지 않습니다.</p>
+<h2 id="preserving-provider-usage-payloads">공급자 사용량 페이로드 보존</h2>
+<p>Agents SDK는 공급자 사용량을 모델 공급자 전반에서 일관된 합계를 제공하는 <a class="autorefs autorefs-internal" title="Usage" href="../../ref/usage/#agents.usage.Usage"><code>Usage</code></a> 필드로 정규화합니다. 애플리케이션에서 공급자별 사용량 필드를 유지하거나, 생략된 필드와 공급자가 보고한 0을 구분해야 하는 경우 <a class="autorefs autorefs-internal" title="preserve_raw_usage
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/model_settings/#agents.model_settings.ModelSettings.preserve_raw_usage"><code>ModelSettings.preserve_raw_usage</code></a>을 <code>True</code>로 설정하세요.</p>
+  " href="../../ref/model_settings/#agents.model_settings.ModelSettings.preserve_raw_usage"><code>ModelSettings.preserve_raw_usage</code></a>를 <code>True</code>으로 설정합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">ModelSettings</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
@@ -1956,10 +1957,10 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/items/#agents.items.ModelResponse.raw_usage"><code>ModelResponse.raw_usage</code></a> 값을 해당 모델 호출에 대한 제공자 페이로드의 분리된 JSON 호환 스냅샷으로 저장합니다. Agents SDK는 실행 전체의 <code>raw_usage</code>을 집계하지 않습니다. 보존이 비활성화되어 있거나, 제공자가 사용량 페이로드를 반환하지 않거나, 업스트림 어댑터가 이미 원래 필드 존재 여부 정보를 버린 경우 값은 <code>None</code>로 유지됩니다.</p>
-<p><code>preserve_raw_usage</code>는 모델 어댑터에 도달한 사용량 페이로드만 보존하며, 이 설정으로 제공자에 사용량을 요청하지는 않습니다. 스트리밍 Chat Completions 제공자에 명시적인 사용량 요청이 필요한 경우 <code>ModelSettings(include_usage=True)</code>도 설정하세요.</p>
-<p>현재 <code>LitellmModel</code>는 스트리밍 또는 비스트리밍 실행 모두에서 <code>ModelResponse.raw_usage</code>를 채우지 않으므로, 해당 어댑터에서는 <code>preserve_raw_usage=True</code>이 아무런 효과가 없습니다. <code>LitellmModel</code>을 사용할 때는 계속 정규화된 <a class="autorefs autorefs-internal" title="Usage" href="../../ref/usage/#agents.usage.Usage"><code>Usage</code></a> 필드를 사용하세요. 제공자별 필드의 존재 여부를 확인해야 한다면 raw 사용량 보존을 지원하는 어댑터를 선택하세요.</p>
-<h2 id="accessing-usage-with-sessions">세션의 사용량 접근</h2>
+  " href="../../ref/items/#agents.items.ModelResponse.raw_usage"><code>ModelResponse.raw_usage</code></a> 값을 해당 모델 호출에 대한 공급자 페이로드의 분리된 JSON 호환 스냅샷으로 저장합니다. Agents SDK는 실행 전체에서 <code>raw_usage</code>를 집계하지 않습니다. 보존이 비활성화되었거나, 공급자가 사용량 페이로드를 반환하지 않았거나, 업스트림 어댑터가 원래의 필드 존재 여부 정보를 이미 폐기한 경우 이 값은 <code>None</code>으로 유지됩니다.</p>
+<p><code>preserve_raw_usage</code>는 모델 어댑터에 도달한 사용량 페이로드만 보존하며, 이 설정은 공급자에 사용량을 요청하지 않습니다. 스트리밍 Chat Completions 공급자가 명시적인 사용량 요청을 요구하는 경우 <code>ModelSettings(include_usage=True)</code>도 설정합니다.</p>
+<p>현재 <code>LitellmModel</code>은 스트리밍 또는 비스트리밍 실행 모두에서 <code>ModelResponse.raw_usage</code>을 채우지 않으므로 해당 어댑터에서는 <code>preserve_raw_usage=True</code>이 효과가 없습니다. <code>LitellmModel</code>을 사용할 때는 정규화된 <a class="autorefs autorefs-internal" title="Usage" href="../../ref/usage/#agents.usage.Usage"><code>Usage</code></a> 필드를 계속 사용하거나, 공급자별 필드 존재 여부가 필요한 경우 raw 사용량 보존을 지원하는 어댑터를 선택하세요.</p>
+<h2 id="accessing-usage-with-sessions">세션의 사용량 액세스</h2>
 <p><code>Session</code>(예: <code>SQLiteSession</code>)을 사용하면 <code>Runner.run(...)</code>을 호출할 때마다 해당 실행의 사용량이 반환됩니다. 세션은 컨텍스트를 위해 대화 기록을 유지하지만 각 실행의 사용량은 독립적입니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">session</span> <span class="o">=</span> <span class="n">SQLiteSession</span><span class="p">(</span><span class="s2">&quot;my_conversation&quot;</span><span class="p">)</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>
@@ -1969,9 +1970,9 @@
 </span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="n">second</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Can you elaborate?&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span><span class="p">)</span>
 </span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="nb">print</span><span class="p">(</span><span class="n">second</span><span class="o">.</span><span class="n">context_wrapper</span><span class="o">.</span><span class="n">usage</span><span class="o">.</span><span class="n">total_tokens</span><span class="p">)</span>  <span class="c1"># Usage for second run</span>
 </span></code></pre></div>
-<p>세션은 실행 간에 대화 컨텍스트를 보존하지만, 각 <code>Runner.run()</code> 호출에서 반환되는 사용량 지표는 해당 실행만 나타냅니다. 세션에서는 이전 메시지가 각 실행의 입력으로 다시 제공될 수 있으며, 이는 후속 턴의 입력 토큰 수에 영향을 줍니다.</p>
+<p>세션은 실행 사이에 대화 컨텍스트를 보존하지만, 각 <code>Runner.run()</code> 호출이 반환하는 사용량 지표는 해당 실행만 나타냅니다. 세션에서는 이전 메시지가 각 실행의 입력으로 다시 제공될 수 있으며, 이는 후속 턴의 입력 토큰 수에 영향을 줍니다.</p>
 <h2 id="usage-in-runstate-checkpoints">RunState 체크포인트의 사용량</h2>
-<p><a class="autorefs autorefs-internal" title="to_state" href="../../ref/result/#agents.result.RunResult.to_state"><code>RunResult.to_state()</code></a>은 지금까지 누적된 사용량의 독립적인 스냅샷을 캡처합니다. 해당 체크포인트에서 재개된 실행은 캡처된 총사용량으로 시작하고 자체 모델 호출의 사용량을 추가합니다. 재개된 실행은 이러한 새로운 총사용량을 원래 <code>RunResult</code> 또는 해당 결과에서 생성된 다른 체크포인트에 추가하지 않습니다.</p>
+<p><a class="autorefs autorefs-internal" title="to_state" href="../../ref/result/#agents.result.RunResult.to_state"><code>RunResult.to_state()</code></a>는 지금까지 누적된 사용량의 독립적인 스냅샷을 캡처합니다. 해당 체크포인트에서 재개된 실행은 캡처된 합계로 시작하며 자체 모델 호출의 사용량을 추가합니다. 재개된 실행은 이러한 새 합계를 원래 <code>RunResult</code>이나 해당 결과에서 생성된 다른 체크포인트에 추가하지 않습니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">first</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;First request&quot;</span><span class="p">)</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">checkpoint_a</span> <span class="o">=</span> <span class="n">first</span><span class="o">.</span><span class="n">to_state</span><span class="p">()</span>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">checkpoint_b</span> <span class="o">=</span> <span class="n">first</span><span class="o">.</span><span class="n">to_state</span><span class="p">()</span>
@@ -1982,9 +1983,9 @@
 </span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="k">assert</span> <span class="n">resumed_a</span><span class="o">.</span><span class="n">context_wrapper</span><span class="o">.</span><span class="n">usage</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">first</span><span class="o">.</span><span class="n">context_wrapper</span><span class="o">.</span><span class="n">usage</span>
 </span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="k">assert</span> <span class="n">resumed_b</span><span class="o">.</span><span class="n">context_wrapper</span><span class="o">.</span><span class="n">usage</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">resumed_a</span><span class="o">.</span><span class="n">context_wrapper</span><span class="o">.</span><span class="n">usage</span>
 </span></code></pre></div>
-<p>이러한 격리는 <a class="autorefs autorefs-internal" title="Usage" href="../../ref/usage/#agents.usage.Usage"><code>Usage</code></a> 내부의 <code>request_usage_entries</code> 목록에도 적용됩니다. 재개된 중첩 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 실행은 독립적인 최상위 사용량 계산의 예외입니다. 재개 후의 모델 사용량은 중첩 실행에서 이전에 이루어진 모델 호출과 마찬가지로 활성 외부 실행의 사용량에 의도적으로 집계됩니다.</p>
-<h2 id="using-usage-in-hooks">훅의 사용량</h2>
-<p><code>RunHooks</code>을 사용하는 경우 각 훅에 전달되는 <code>context</code> 객체에는 <code>usage</code>이 포함됩니다. 이를 통해 주요 수명 주기 시점의 사용량을 기록할 수 있습니다.</p>
+<p>이러한 격리는 <a class="autorefs autorefs-internal" title="Usage" href="../../ref/usage/#agents.usage.Usage"><code>Usage</code></a> 내부의 <code>request_usage_entries</code> 목록에도 적용됩니다. 재개된 중첩 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 실행은 독립적인 최상위 집계의 예외입니다. 재개 후 발생한 모델 사용량은 중첩 실행의 이전 모델 호출과 마찬가지로 현재 활성 상태인 외부 실행의 사용량에 의도적으로 집계됩니다.</p>
+<h2 id="using-usage-in-hooks">훅에서 사용량 활용</h2>
+<p><code>RunHooks</code>을 사용하는 경우 각 훅에 전달되는 <code>context</code> 객체에는 <code>usage</code>가 포함됩니다. 이를 통해 수명 주기의 주요 시점에 사용량을 기록할 수 있습니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">MyHooks</span><span class="p">(</span><span class="n">RunHooks</span><span class="p">):</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">on_agent_end</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">context</span><span class="p">:</span> <span class="n">RunContextWrapper</span><span class="p">,</span> <span class="n">agent</span><span class="p">:</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">output</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>        <span class="n">u</span> <span class="o">=</span> <span class="n">context</span><span class="o">.</span><span class="n">usage</span>
@@ -2000,7 +2001,7 @@
 
   
       dataclass
-  " href="../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a> - 실행 컨텍스트에서 사용량 접근</li>
+  " href="../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a> - 실행 컨텍스트에서 사용량 액세스</li>
 <li><a class="autorefs autorefs-internal" title="RunHooks
 
 

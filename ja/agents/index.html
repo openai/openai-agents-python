@@ -543,7 +543,7 @@
   <a href="#manager-agents-as-tools" class="md-nav__link">
     <span class="md-ellipsis">
       
-        マネージャー (agents as tools)
+        マネージャー（agents as tools）
       
     </span>
   </a>
@@ -570,7 +570,7 @@
   <a href="#dynamic-instructions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        動的指示
+        動的な指示
       
     </span>
   </a>
@@ -581,7 +581,7 @@
   <a href="#lifecycle-events-hooks" class="md-nav__link">
     <span class="md-ellipsis">
       
-        ライフサイクルイベント (フック)
+        ライフサイクルイベント（フック）
       
     </span>
   </a>
@@ -603,7 +603,7 @@
   <a href="#cloningcopying-agents" class="md-nav__link">
     <span class="md-ellipsis">
       
-        エージェントのクローンとコピー
+        エージェントのクローン／コピー
       
     </span>
   </a>
@@ -1330,7 +1330,7 @@
   <span class="md-ellipsis">
     
   
-    ヒューマンインザループ
+    ヒューマン・イン・ザ・ループ
   
 
     
@@ -1841,7 +1841,7 @@
   <a href="#manager-agents-as-tools" class="md-nav__link">
     <span class="md-ellipsis">
       
-        マネージャー (agents as tools)
+        マネージャー（agents as tools）
       
     </span>
   </a>
@@ -1868,7 +1868,7 @@
   <a href="#dynamic-instructions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        動的指示
+        動的な指示
       
     </span>
   </a>
@@ -1879,7 +1879,7 @@
   <a href="#lifecycle-events-hooks" class="md-nav__link">
     <span class="md-ellipsis">
       
-        ライフサイクルイベント (フック)
+        ライフサイクルイベント（フック）
       
     </span>
   </a>
@@ -1901,7 +1901,7 @@
   <a href="#cloningcopying-agents" class="md-nav__link">
     <span class="md-ellipsis">
       
-        エージェントのクローンとコピー
+        エージェントのクローン／コピー
       
     </span>
   </a>
@@ -1999,16 +1999,16 @@
 
 
 <h1 id="_1">エージェント</h1>
-<p>エージェントは、アプリの中核となる構成要素です。エージェントは、指示、ツール、およびハンドオフ、ガードレール、structured outputs などのオプションのランタイム動作を設定した大規模言語モデル (LLM) です。</p>
-<p><code>SandboxAgent</code> ではなく、単一の基本 <code>Agent</code> を定義またはカスタマイズする場合は、このページを使用してください。複数のエージェントをどのように連携させるかを決める場合は、<a href="../multi_agent/">エージェントオーケストレーション</a>を参照してください。マニフェストで定義されたファイルとサンドボックス固有の機能を備えた分離ワークスペース内でエージェントを実行する場合は、<a href="../sandbox/guide/">サンドボックスエージェントの概念</a>を参照してください。</p>
-<p>SDK は、OpenAI モデルに対してデフォルトで Responses API を使用しますが、ここで重要なのはオーケストレーションの違いです。<code>Agent</code> と <code>Runner</code> を使用すると、SDK がターン、ツール、ガードレール、ハンドオフ、セッションを管理します。このループを自分で管理する場合は、代わりに Responses API を直接使用してください。</p>
+<p>エージェントは、アプリの中核となる構成要素です。エージェントとは、指示、ツール、およびハンドオフ、ガードレール、structured outputs などのオプションのランタイム動作を設定した大規模言語モデル（LLM）です。</p>
+<p><code>SandboxAgent</code> ではなく、単一の基本 <code>Agent</code> を定義またはカスタマイズする場合は、このページを参照してください。複数のエージェントをどのように連携させるかを決める場合は、<a href="../multi_agent/">エージェントオーケストレーション</a>を参照してください。マニフェストで定義されたファイルとサンドボックスネイティブの機能を備えた分離ワークスペース内でエージェントを実行する場合は、<a href="../sandbox/guide/">サンドボックスエージェントの概念</a>を参照してください。</p>
+<p>SDK は、OpenAI モデルに対してデフォルトで Responses API を使用しますが、ここで重要なのはオーケストレーションです。<code>Agent</code> と <code>Runner</code> を使用すると、SDK がターン、ツール、ガードレール、ハンドオフ、セッションを管理します。このループを自分で管理する場合は、代わりに Responses API を直接使用してください。</p>
 <h2 id="choose-the-next-guide">次のガイドの選択</h2>
-<p>このページをエージェント定義のハブとして使用してください。次に行う必要がある判断に合った関連ガイドへ進んでください。</p>
+<p>このページをエージェント定義のハブとして使用してください。次に必要な判断に対応するガイドに進みます。</p>
 <table>
 <thead>
 <tr>
 <th>目的</th>
-<th>次に読むガイド</th>
+<th>次に参照するガイド</th>
 </tr>
 </thead>
 <tbody>
@@ -2021,11 +2021,11 @@
 <td><a href="../tools/">ツール</a></td>
 </tr>
 <tr>
-<td>実際のリポジトリ、ドキュメント一式、または分離ワークスペースでエージェントを実行する</td>
+<td>実際のリポジトリ、ドキュメントバンドル、または分離ワークスペースを対象にエージェントを実行する</td>
 <td><a href="../sandbox_agents/">サンドボックスエージェントのクイックスタート</a></td>
 </tr>
 <tr>
-<td>マネージャー方式のオーケストレーションとハンドオフのどちらを使用するか決める</td>
+<td>マネージャー形式のオーケストレーションとハンドオフのどちらを使用するか決める</td>
 <td><a href="../multi_agent/">エージェントオーケストレーション</a></td>
 </tr>
 <tr>
@@ -2033,7 +2033,7 @@
 <td><a href="../handoffs/">ハンドオフ</a></td>
 </tr>
 <tr>
-<td>ターンを実行する、イベントをストリーミングする、または会話状態を管理する</td>
+<td>ターンの実行、イベントのストリーミング、または会話状態の管理を行う</td>
 <td><a href="../running_agents/">エージェントの実行</a></td>
 </tr>
 <tr>
@@ -2041,7 +2041,7 @@
 <td><a href="../results/">実行結果</a></td>
 </tr>
 <tr>
-<td>ローカル依存関係とランタイム状態を共有する</td>
+<td>ローカルの依存関係とランタイム状態を共有する</td>
 <td><a href="../context/">コンテキスト管理</a></td>
 </tr>
 </tbody>
@@ -2060,17 +2060,17 @@
 <tr>
 <td><code>name</code></td>
 <td>はい</td>
-<td>人が判読できるエージェント名です。</td>
+<td>人が読めるエージェント名です。</td>
 </tr>
 <tr>
 <td><code>instructions</code></td>
 <td>いいえ</td>
-<td>システムプロンプトまたは動的指示のコールバックです。使用を強く推奨します。<a href="#dynamic-instructions">動的指示</a>を参照してください。</td>
+<td>システムプロンプトまたは動的な指示のコールバックです。使用を強く推奨します。<a href="#dynamic-instructions">動的な指示</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>handoff_description</code></td>
 <td>いいえ</td>
-<td>このエージェントがハンドオフ先として提示される際に表示される短い説明です。</td>
+<td>このエージェントがハンドオフ先として提示されるときに表示される短い説明です。</td>
 </tr>
 <tr>
 <td><code>handoffs</code></td>
@@ -2095,17 +2095,17 @@
 <tr>
 <td><code>mcp_servers</code></td>
 <td>いいえ</td>
-<td>MCP を利用するツールをエージェントに提供する MCP サーバーです。<a href="../mcp/">MCP ガイド</a>を参照してください。</td>
+<td>MCP ベースのツールをエージェントに提供する MCP サーバーです。<a href="../mcp/">MCP ガイド</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>mcp_config</code></td>
 <td>いいえ</td>
-<td>スキーマの strict モードへの変換や MCP エラーのフォーマットなど、MCP ツールの準備方法を細かく調整します。<a href="../mcp/#agent-level-mcp-configuration">MCP ガイド</a>を参照してください。</td>
+<td>スキーマの strict モードへの変換や MCP エラーの書式設定など、MCP ツールの準備方法を詳細に調整します。<a href="../mcp/#agent-level-mcp-configuration">MCP ガイド</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>input_guardrails</code></td>
 <td>いいえ</td>
-<td>このエージェントチェーンへの最初のユーザー入力に対して実行されるガードレールです。<a href="../guardrails/">ガードレール</a>を参照してください。</td>
+<td>このエージェントが実行を開始するときに入力をチェックします。別のエージェントからこのエージェントへのハンドオフ時にも入力をチェックするには、<a href="../guardrails/#input-guardrails-after-a-handoff">ハンドオフ後の入力ガードレール</a>を有効にします。</td>
 </tr>
 <tr>
 <td><code>output_guardrails</code></td>
@@ -2115,22 +2115,22 @@
 <tr>
 <td><code>output_type</code></td>
 <td>いいえ</td>
-<td>プレーンテキストの代わりに使用する構造化出力型です。<a href="#output-types">出力型</a>を参照してください。</td>
+<td>プレーンテキストの代わりに使用する構造化された出力型です。<a href="#output-types">出力型</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>hooks</code></td>
 <td>いいえ</td>
-<td>エージェント単位のライフサイクルコールバックです。<a href="#lifecycle-events-hooks">ライフサイクルイベント (フック)</a>を参照してください。</td>
+<td>エージェント単位のライフサイクルコールバックです。<a href="#lifecycle-events-hooks">ライフサイクルイベント（フック）</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>tool_use_behavior</code></td>
 <td>いいえ</td>
-<td>ツールの実行結果をモデルに戻すか、実行を終了するかを制御します。<a href="#tool-use-behavior">ツール使用時の動作</a>を参照してください。</td>
+<td>ツールの実行結果をモデルに戻すか、そのまま実行を終了するかを制御します。<a href="#tool-use-behavior">ツール使用時の動作</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>reset_tool_choice</code></td>
 <td>いいえ</td>
-<td>ツール使用ループを防ぐため、ツール呼び出し後に <code>tool_choice</code> をリセットするかどうかを指定します (デフォルト: <code>True</code>)。<a href="#forcing-tool-use">ツール使用の強制</a>を参照してください。</td>
+<td>ツール使用ループを回避するため、ツール呼び出し後に <code>tool_choice</code> をリセットするかどうかを指定します（デフォルト：<code>True</code>）。<a href="#forcing-tool-use">ツール使用の強制</a>を参照してください。</td>
 </tr>
 </tbody>
 </table>
@@ -2151,18 +2151,18 @@
 </span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
 </span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>このセクションのすべての内容は <code>Agent</code> に適用されます。<code>SandboxAgent</code> は同じ考え方を基盤とし、さらにワークスペース単位の実行用に <code>default_manifest</code>、<code>base_instructions</code>、<code>capabilities</code>、<code>run_as</code> を追加します。<a href="../sandbox/guide/">サンドボックスエージェントの概念</a>を参照してください。</p>
+<p>このセクションの内容はすべて <code>Agent</code> に適用されます。<code>SandboxAgent</code> は同じ考え方を基盤とし、ワークスペース単位の実行向けに <code>default_manifest</code>、<code>base_instructions</code>、<code>capabilities</code>、<code>run_as</code> を追加します。<a href="../sandbox/guide/">サンドボックスエージェントの概念</a>を参照してください。</p>
 <h2 id="prompt-templates">保存済みプロンプトからの移行</h2>
 <p>OpenAI は、2026 年 11 月 30 日に保存済みプロンプトオブジェクトのサポートを終了しました。エージェント設定から <code>prompt</code> を削除し、アプリケーションコード内で指示と入力を構築してください。</p>
 <ul>
 <li>信頼できる指示には <code>Agent.instructions</code> を使用します。文字列または<a href="#dynamic-instructions">指示を返す関数</a>を指定してください。</li>
-<li>入力を <code>Runner.run()</code> に渡します。ユーザーが指定した値はユーザーメッセージに保持してください。保存済みプロンプトに複数のメッセージが含まれていた場合は、入力リスト内でそれらのロールと順序を維持してください。</li>
+<li>入力を <code>Runner.run()</code> に渡します。ユーザーが提供した値は、ユーザーメッセージ内に保持してください。保存済みプロンプトに複数のメッセージが含まれていた場合は、入力リスト内でそれらのロールと順序を維持してください。</li>
 <li>保存済みプロンプトでモデル、モデル設定、またはツールが指定されていた場合は、<code>Agent.model</code>、<code>Agent.model_settings</code>、<code>Agent.tools</code> を使用してエージェントに設定してください。</li>
 </ul>
-<p>各プロンプトバージョンを再作成してテストする手順については、<a href="https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object">OpenAI 移行ガイド</a>を参照してください。</p>
+<p>各プロンプトバージョンを再作成してテストする手順については、<a href="https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object">OpenAI の移行ガイド</a>を参照してください。</p>
 <h2 id="context">コンテキスト</h2>
-<p>エージェントは <code>context</code> 型をジェネリック型パラメーターとして持ちます。コンテキストは依存性注入のためのツールです。コンテキストは、作成して <code>Runner.run()</code> に渡すオブジェクトであり、すべてのエージェント、ツール、ハンドオフなどに渡されます。また、エージェント実行における依存関係と状態をまとめて保持します。コンテキストには任意の Python オブジェクトを指定できます。</p>
-<p><code>RunContextWrapper</code> の全機能、共有される使用量の追跡、ネストされた <code>tool_input</code>、シリアライズに関する注意事項については、<a href="../context/">コンテキストガイド</a>を参照してください。</p>
+<p>エージェントは、<code>context</code> 型をジェネリック型パラメーターとして持ちます。コンテキストは依存性注入のためのツールです。コンテキストは、作成して <code>Runner.run()</code> に渡すオブジェクトであり、すべてのエージェント、ツール、ハンドオフなどに渡され、エージェント実行の依存関係と状態をまとめて保持します。任意の Python オブジェクトをコンテキストとして指定できます。</p>
+<p><code>RunContextWrapper</code> の全機能、共有される使用状況の追跡、ネストされた <code>tool_input</code>、シリアライズに関する注意事項については、<a href="../context/">コンテキストガイド</a>を参照してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
@@ -2187,7 +2187,7 @@
 </span><span id="__span-1-22"><a id="__codelineno-1-22" name="__codelineno-1-22" href="#__codelineno-1-22"></a><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="output-types">出力型</h2>
-<p>デフォルトでは、エージェントはプレーンテキスト (つまり <code>str</code>) の出力を生成します。エージェントに特定の型の出力を生成させる場合は、<code>output_type</code> パラメーターを使用できます。一般的には <a href="https://docs.pydantic.dev/">Pydantic</a> オブジェクトを使用しますが、Pydantic の <a href="https://docs.pydantic.dev/latest/api/type_adapter/">TypeAdapter</a> でラップできる任意の型をサポートしています。これには dataclass、リスト、TypedDict などが含まれます。</p>
+<p>デフォルトでは、エージェントはプレーンテキスト（つまり <code>str</code>）の出力を生成します。エージェントに特定の型の出力を生成させる場合は、<code>output_type</code> パラメーターを使用できます。一般的には <a href="https://docs.pydantic.dev/">Pydantic</a> オブジェクトを使用しますが、Pydantic の <a href="https://docs.pydantic.dev/latest/api/type_adapter/">TypeAdapter</a> でラップできる型であれば、dataclass、リスト、TypedDict など、どの型でもサポートされます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
@@ -2206,17 +2206,17 @@
 </span></code></pre></div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p><code>output_type</code> を渡すと、通常のプレーンテキスト応答の代わりに <a href="https://platform.openai.com/docs/guides/structured-outputs">structured outputs</a> を使用するようモデルに指示します。</p>
+<p><code>output_type</code> を渡すと、通常のプレーンテキスト応答ではなく <a href="https://platform.openai.com/docs/guides/structured-outputs">structured outputs</a> を使用するようモデルに指示します。</p>
 </div>
 <h2 id="multi-agent-system-design-patterns">マルチエージェントシステムの設計パターン</h2>
-<p>マルチエージェントシステムにはさまざまな設計方法がありますが、一般的に広く適用できる次の 2 つのパターンがよく使用されます。</p>
+<p>マルチエージェントシステムの設計方法は多数ありますが、一般的に広く適用できる次の 2 つのパターンがよく使用されます。</p>
 <ol>
-<li>マネージャー (agents as tools): 中央のマネージャーまたはオーケストレーターが、専門サブエージェントをツールとして呼び出し、会話の制御を維持します。</li>
-<li>ハンドオフ: 対等なエージェントが、会話を引き継ぐ専門エージェントに制御をハンドオフします。これは分散型の方式です。</li>
+<li>マネージャー（agents as tools）：中央のマネージャー／オーケストレーターが、専門サブエージェントをツールとして呼び出し、会話の制御を維持します。</li>
+<li>ハンドオフ：同等の立場にあるエージェントが、会話を引き継ぐ専門エージェントに制御をハンドオフします。これは分散型のパターンです。</li>
 </ol>
 <p>詳細については、<a href="https://cdn.openai.com/business-guides-and-resources/a-practical-guide-to-building-agents.pdf">エージェント構築の実践ガイド</a>を参照してください。</p>
-<h3 id="manager-agents-as-tools">マネージャー (agents as tools)</h3>
-<p><code>customer_facing_agent</code> は、すべてのユーザー操作を処理し、ツールとして公開された専門サブエージェントを呼び出します。詳細については、<a href="../tools/#agents-as-tools">ツール</a>のドキュメントを参照してください。</p>
+<h3 id="manager-agents-as-tools">マネージャー（agents as tools）</h3>
+<p><code>customer_facing_agent</code> はすべてのユーザー操作を処理し、ツールとして公開された専門サブエージェントを呼び出します。詳細については、<a href="../tools/#agents-as-tools">ツール</a>のドキュメントを参照してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="n">booking_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="o">...</span><span class="p">)</span>
@@ -2241,7 +2241,7 @@
 </span><span id="__span-3-22"><a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="handoffs">ハンドオフ</h3>
-<p>設定されたハンドオフ先は、エージェントが処理を委任できるサブエージェントです。ハンドオフが発生すると、委任先のエージェントが会話履歴を受け取り、会話を引き継ぎます。このパターンにより、単一のタスクに優れた、モジュール式の専門エージェントを実現できます。詳細については、<a href="../handoffs/">ハンドオフ</a>のドキュメントを参照してください。</p>
+<p>設定されたハンドオフ先は、エージェントが処理を委任できるサブエージェントです。ハンドオフが発生すると、委任先のエージェントは会話履歴を受け取り、会話を引き継ぎます。このパターンにより、単一のタスクに特化したモジュール式の専門エージェントを構築できます。詳細については、<a href="../handoffs/">ハンドオフ</a>のドキュメントを参照してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">booking_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="o">...</span><span class="p">)</span>
@@ -2257,9 +2257,9 @@
 </span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a>    <span class="n">handoffs</span><span class="o">=</span><span class="p">[</span><span class="n">booking_agent</span><span class="p">,</span> <span class="n">refund_agent</span><span class="p">],</span>
 </span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="p">)</span>
 </span></code></pre></div>
-<h2 id="dynamic-instructions">動的指示</h2>
-<p>実行ごとに指示を変えるには、<code>Agent.instructions</code> に通常の関数または <code>async</code> 関数を設定します。SDK は、実行コンテキストのラッパーとエージェントをこの順序で関数に渡します。この関数は指示テキストを返します。</p>
-<p><a href="https://github.com/openai/openai-agents-python/blob/main/examples/basic/dynamic_system_prompt.py">動的指示のコード例</a>では、実行コンテキストを使用して応答スタイルを選択し、ユーザーのメッセージを <code>Runner.run()</code> に個別に渡しています。</p>
+<h2 id="dynamic-instructions">動的な指示</h2>
+<p>実行ごとに指示を変えるには、<code>Agent.instructions</code> に通常の関数または <code>async</code> 関数を設定します。SDK は、実行コンテキストラッパーとエージェントをこの順序で関数に渡します。関数は指示テキストを返します。</p>
+<p><a href="https://github.com/openai/openai-agents-python/blob/main/examples/basic/dynamic_system_prompt.py">動的な指示のコード例</a>では、実行コンテキストを使用して応答スタイルを選択し、ユーザーのメッセージを <code>Runner.run()</code> に個別に渡します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunContextWrapper</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>
@@ -2272,8 +2272,8 @@
 </span><span id="__span-5-10"><a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a>    <span class="n">instructions</span><span class="o">=</span><span class="n">dynamic_instructions</span><span class="p">,</span>
 </span><span id="__span-5-11"><a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a><span class="p">)</span>
 </span></code></pre></div>
-<h2 id="lifecycle-events-hooks">ライフサイクルイベント (フック)</h2>
-<p>エージェントのライフサイクルを監視したい場合があります。たとえば、特定のイベントが発生したときに、イベントをログに記録したり、データを事前取得したり、使用量を記録したりできます。</p>
+<h2 id="lifecycle-events-hooks">ライフサイクルイベント（フック）</h2>
+<p>エージェントのライフサイクルを監視したい場合があります。たとえば、特定のイベントが発生したときに、イベントのログ記録、データの事前取得、使用状況の記録を行えます。</p>
 <p>フックには 2 つのスコープがあります。</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="RunHooks
@@ -2281,7 +2281,7 @@
 
   
       module-attribute
-  " href="../../ref/lifecycle/#agents.lifecycle.RunHooks"><code>RunHooks</code></a> は、他のエージェントへのハンドオフを含む、<code>Runner.run(...)</code> の呼び出し全体を監視します。</li>
+  " href="../../ref/lifecycle/#agents.lifecycle.RunHooks"><code>RunHooks</code></a> は、他のエージェントへのハンドオフを含む <code>Runner.run(...)</code> 呼び出し全体を監視します。</li>
 <li><a class="autorefs autorefs-internal" title="AgentHooks
 
 
@@ -2289,15 +2289,15 @@
       module-attribute
   " href="../../ref/lifecycle/#agents.lifecycle.AgentHooks"><code>AgentHooks</code></a> は、<code>agent.hooks</code> を介して特定のエージェントインスタンスに関連付けられます。</li>
 </ul>
-<p>コールバックのコンテキストも、イベントに応じて変わります。</p>
+<p>コールバックのコンテキストも、イベントに応じて異なります。</p>
 <ul>
-<li>エージェントの開始および終了フックは、元のコンテキストをラップし、共有される実行使用量の状態を保持する <a class="autorefs autorefs-internal" title="AgentHookContext
+<li>エージェントの開始／終了フックは、元のコンテキストをラップし、共有される実行使用状況の状態を保持する <a class="autorefs autorefs-internal" title="AgentHookContext
 
 
   
       dataclass
   " href="../../ref/run_context/#agents.run_context.AgentHookContext"><code>AgentHookContext</code></a> を受け取ります。</li>
-<li>LLM、ツール、ハンドオフのフックは <a class="autorefs autorefs-internal" title="RunContextWrapper
+<li>LLM、ツール、ハンドオフの各フックは、<a class="autorefs autorefs-internal" title="RunContextWrapper
 
 
   
@@ -2306,12 +2306,12 @@
 </ul>
 <p>一般的なフックのタイミングは次のとおりです。</p>
 <ul>
-<li><code>on_agent_start</code>: 特定のエージェントが実行を開始するとき。<code>on_agent_end</code>: そのエージェントが最終出力の生成を完了するとき。</li>
-<li><code>on_llm_start</code> / <code>on_llm_end</code>: 各モデル呼び出しの直前と直後。</li>
-<li><code>on_tool_start</code> / <code>on_tool_end</code>: 各ローカルツール呼び出しの前後。関数ツールの場合、フックの <code>context</code> は通常 <code>ToolContext</code> であるため、<code>tool_call_id</code> などのツール呼び出しメタデータを確認できます。</li>
-<li><code>on_handoff</code>: あるエージェントから別のエージェントへ制御が移るとき。</li>
+<li><code>on_agent_start</code>：特定のエージェントが実行を開始するとき。<code>on_agent_end</code>：そのエージェントが最終出力の生成を完了したとき。</li>
+<li><code>on_llm_start</code> / <code>on_llm_end</code>：各モデル呼び出しの直前と直後。</li>
+<li><code>on_tool_start</code> / <code>on_tool_end</code>：各ローカルツール呼び出しの前後。関数ツールの場合、フックの <code>context</code> は通常 <code>ToolContext</code> であるため、<code>tool_call_id</code> などのツール呼び出しメタデータを確認できます。</li>
+<li><code>on_handoff</code>：あるエージェントから別のエージェントに制御が移るとき。</li>
 </ul>
-<p>ワークフロー全体に対して単一のオブザーバーを使用する場合は <code>RunHooks</code> を、特定のエージェントをスコープとするライフサイクルコールバックを使用する場合は <code>AgentHooks</code> を使用してください。</p>
+<p>ワークフロー全体を 1 つのオブザーバーで監視する場合は <code>RunHooks</code> を使用し、特定のエージェントを対象とするライフサイクルコールバックが必要な場合は <code>AgentHooks</code> を使用します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunHooks</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>
 </span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>
@@ -2332,9 +2332,9 @@
 </span></code></pre></div>
 <p>コールバックの全機能については、<a href="../ref/lifecycle/">ライフサイクル API リファレンス</a>を参照してください。</p>
 <h2 id="guardrails">ガードレール</h2>
-<p>ガードレールを使用すると、エージェントの実行と並行してユーザー入力に対するチェックや検証を行い、エージェントの出力が生成された後にその出力をチェックできます。たとえば、ユーザー入力とエージェント出力が関連性のある内容かどうかを確認できます。詳細については、<a href="../guardrails/">ガードレール</a>のドキュメントを参照してください。</p>
-<h2 id="cloningcopying-agents">エージェントのクローンとコピー</h2>
-<p>エージェントの <code>clone()</code> メソッドを使用すると、Agent を複製し、必要に応じて任意のプロパティを変更できます。</p>
+<p>ガードレールを使用すると、エージェントの実行と並行してユーザー入力に対するチェック／検証を行い、生成後のエージェント出力もチェックできます。たとえば、ユーザー入力とエージェント出力が関連性のある内容かどうかを検査できます。詳細については、<a href="../guardrails/">ガードレール</a>のドキュメントを参照してください。</p>
+<h2 id="cloningcopying-agents">エージェントのクローン／コピー</h2>
+<p>エージェントの <code>clone()</code> メソッドを使用すると、エージェントを複製し、必要に応じて任意のプロパティを変更できます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">pirate_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
 </span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Pirate&quot;</span><span class="p">,</span>
 </span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Write like a pirate&quot;</span><span class="p">,</span>
@@ -2346,7 +2346,7 @@
 </span><span id="__span-7-9"><a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Write like a robot&quot;</span><span class="p">,</span>
 </span><span id="__span-7-10"><a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a><span class="p">)</span>
 </span></code></pre></div>
-<p><code>clone()</code> は <code>dataclasses.replace</code> を使用するため、シャローコピーを実行します。<code>tools</code>、<code>handoffs</code>、<code>mcp_servers</code>、<code>input_guardrails</code>、<code>output_guardrails</code> など、オーバーライドしなかったリスト属性は、元のエージェントが保持するものとまったく同じリストのままです。そのため、どちらかのエージェントを介してそのリストを変更すると、両方のエージェントに影響します。クローンに独立したリストコンテナを持たせるには、たとえば <code>pirate_agent.clone(tools=[*pirate_agent.tools, extra_tool])</code> のように新しいリストを渡します。その新しいリストにコピーされた各要素は、それらも置き換えない限り、同じツールオブジェクトまたはハンドオフオブジェクトのままです。</p>
+<p><code>clone()</code> は <code>dataclasses.replace</code> を使用するため、シャローコピーを実行します。<code>tools</code>、<code>handoffs</code>、<code>mcp_servers</code>、<code>input_guardrails</code>、<code>output_guardrails</code> など、上書きしないリスト属性は、元のエージェントが保持するものとまったく同じリストのままです。したがって、どちらかのエージェントを介してそのリストを変更すると、両方のエージェントに影響します。クローンに独立したリストコンテナを持たせるには、たとえば <code>pirate_agent.clone(tools=[*pirate_agent.tools, extra_tool])</code> のように新しいリストを渡します。その新しいリストにコピーされたエントリは、それらのエントリ自体も置き換えない限り、同じツールまたはハンドオフオブジェクトのままです。</p>
 <h2 id="forcing-tool-use">ツール使用の強制</h2>
 <p>ツールのリストを指定しても、LLM が必ずツールを使用するとは限りません。<a class="autorefs autorefs-internal" title="tool_choice
 
@@ -2354,20 +2354,20 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/model_settings/#agents.model_settings.ModelSettings.tool_choice"><code>ModelSettings.tool_choice</code></a> を設定することで、ツールの使用を強制できます。有効な値は次のとおりです。</p>
+  " href="../../ref/model_settings/#agents.model_settings.ModelSettings.tool_choice"><code>ModelSettings.tool_choice</code></a> を設定すると、ツールの使用を強制できます。有効な値は次のとおりです。</p>
 <ol>
-<li><code>auto</code>: LLM がツールを使用するかどうかを判断できます。</li>
-<li><code>required</code>: LLM にツールの使用を要求し、利用可能なツールの中から選択させます。</li>
-<li><code>none</code>: LLM にツールを <em>使用しない</em> ことを要求します。</li>
-<li><code>my_tool</code> などの特定の文字列を設定すると、LLM にその特定のツールの使用を要求します。</li>
+<li><code>auto</code>：LLM がツールを使用するかどうかを判断できます。</li>
+<li><code>required</code>：LLM にツールの使用を必須とし、使用可能なツールの中から選択させます。</li>
+<li><code>none</code>：LLM にツールを <em>使用しない</em> ことを必須とします。</li>
+<li><code>my_tool</code> などの特定の文字列を設定すると、LLM にその特定のツールの使用を必須とします。</li>
 </ol>
-<p>読み取り専用のリクエストには、読み取り専用ツールだけを公開してください。たとえば、ユーザーがチケットのステータスを尋ねており、利用可能なツールがコメントの追加またはチケットのクローズを行うものだけである場合、<code>required</code> によって最初のツール呼び出しでチケットが変更される可能性があります。<code>Agent.reset_tool_choice</code> は、エージェントがツールを使用した後にのみ有効になります。モデルがツールを呼び出さずに回答することも許可する場合は、<code>auto</code> を使用してください。</p>
-<p>OpenAI Responses のツール検索を使用している場合、名前を指定したツール選択にはさらに制限があります。<code>tool_choice</code> では、名前空間名のみを指定したり、遅延読み込み専用ツールを対象にしたりできません。また、<code>tool_choice="tool_search"</code> では <a class="autorefs autorefs-internal" title="ToolSearchTool
+<p>読み取り専用のリクエストでは、読み取り専用ツールだけを公開してください。たとえば、ユーザーがチケットのステータスを尋ねているのに、使用可能なツールがコメントの追加またはチケットのクローズを行うものだけの場合、<code>required</code> によって最初のツール呼び出しでチケットが変更される可能性があります。<code>Agent.reset_tool_choice</code> は、エージェントがツールを使用した後にのみ有効になります。モデルがツールを呼び出さずに回答できる必要もある場合は、<code>auto</code> を使用してください。</p>
+<p>OpenAI Responses のツール検索を使用する場合、名前付きツールの選択にはより多くの制限があります。<code>tool_choice</code> では単独の名前空間名や遅延専用ツールを対象にできず、<code>tool_choice="tool_search"</code> では <a class="autorefs autorefs-internal" title="ToolSearchTool
 
 
   
       dataclass
-  " href="../../ref/tool/#agents.tool.ToolSearchTool"><code>ToolSearchTool</code></a> を対象にできません。このような場合は、<code>auto</code> または <code>required</code> を使用することを推奨します。Responses 固有の制約については、<a href="../tools/#hosted-tool-search">ホスト型ツール検索</a>を参照してください。</p>
+  " href="../../ref/tool/#agents.tool.ToolSearchTool"><code>ToolSearchTool</code></a> を対象にできません。そのような場合は、<code>auto</code> または <code>required</code> を推奨します。Responses 固有の制約については、<a href="../tools/#hosted-tool-search">ホスト型ツール検索</a>を参照してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">ModelSettings</span>
 </span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
 </span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>
@@ -2388,8 +2388,8 @@
 <h2 id="tool-use-behavior">ツール使用時の動作</h2>
 <p><code>Agent</code> 設定の <code>tool_use_behavior</code> パラメーターは、ツール出力の処理方法を制御します。</p>
 <ul>
-<li><code>"run_llm_again"</code>: デフォルトです。ツールが実行され、LLM がその結果を処理して最終応答を生成します。</li>
-<li><code>"stop_on_first_tool"</code>: 最初のツール呼び出しの出力を、追加の LLM 処理を行わずに最終応答として使用します。</li>
+<li><code>"run_llm_again"</code>：デフォルトです。ツールが実行され、LLM がその実行結果を処理して最終応答を生成します。</li>
+<li><code>"stop_on_first_tool"</code>：最初のツール呼び出しの出力が、LLM による追加処理なしで最終応答として使用されます。</li>
 </ul>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
@@ -2409,7 +2409,7 @@
 </span><span id="__span-9-16"><a id="__codelineno-9-16" name="__codelineno-9-16" href="#__codelineno-9-16"></a><span class="p">)</span>
 </span></code></pre></div>
 <ul>
-<li><code>StopAtTools(stop_at_tool_names=[...])</code>: 指定されたツールのいずれかが呼び出された場合に停止し、その出力を最終応答として使用します。</li>
+<li><code>StopAtTools(stop_at_tool_names=[...])</code>：指定したツールのいずれかが呼び出された場合、その出力を最終応答として使用して停止します。</li>
 </ul>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.agent</span><span class="w"> </span><span class="kn">import</span> <span class="n">StopAtTools</span>
@@ -2436,7 +2436,7 @@
 </span><span id="__span-10-23"><a id="__codelineno-10-23" name="__codelineno-10-23" href="#__codelineno-10-23"></a><span class="p">)</span>
 </span></code></pre></div>
 <ul>
-<li><code>ToolsToFinalOutputFunction</code>: ツールの実行結果を処理し、最終出力で実行を終了するか、LLM で処理を続行するかを決定するカスタム関数です。</li>
+<li><code>ToolsToFinalOutputFunction</code>：ツールの実行結果を処理し、最終出力で実行を終了するか、LLM による処理を続行するかを決定するカスタム関数です。</li>
 </ul>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">FunctionToolResult</span><span class="p">,</span> <span class="n">RunContextWrapper</span>
 </span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.agent</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolsToFinalOutputResult</span>
@@ -2471,13 +2471,13 @@
 </span></code></pre></div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>無限ループを防ぐため、フレームワークはツール呼び出し後に <code>tool_choice</code> を自動的に「auto」へリセットします。この動作は <a class="autorefs autorefs-internal" title="reset_tool_choice
+<p>無限ループを防ぐため、フレームワークはツール呼び出し後に <code>tool_choice</code> を自動的に「auto」にリセットします。この動作は <a class="autorefs autorefs-internal" title="reset_tool_choice
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/agent/#agents.agent.Agent.reset_tool_choice"><code>agent.reset_tool_choice</code></a> で設定できます。無限ループが発生する理由は、ツールの実行結果が LLM に送信され、その後 <code>tool_choice</code> によって LLM が別のツール呼び出しを生成し、この処理が際限なく繰り返されるためです。</p>
+  " href="../../ref/agent/#agents.agent.Agent.reset_tool_choice"><code>agent.reset_tool_choice</code></a> で設定できます。無限ループが発生するのは、ツールの実行結果が LLM に送信され、その後 <code>tool_choice</code> によって LLM が別のツール呼び出しを生成し、この処理が延々と繰り返されるためです。</p>
 </div>
 
 
