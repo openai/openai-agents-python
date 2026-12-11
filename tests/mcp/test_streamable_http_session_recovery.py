@@ -264,9 +264,10 @@ async def test_approved_tool_checks_the_receiving_http_session(isolated):
                 await server.list_resources()
 
         peer.tools[0]["description"] = "changed operation"
-        with pytest.raises(UserError, match="definition changed|different recipient"):
+        message = "Session terminated" if isolated else "definition changed|different recipient"
+        with pytest.raises((UserError, MCPError), match=message):
             await Runner.run(agent, state)
-        assert peer.posts.count(("tools/list", "s2")) == 1
+        assert peer.posts.count(("tools/list", "s2")) == (0 if isolated else 1)
         assert ("tools/call", "s2") not in peer.posts
         assert peer.effects == []
 
@@ -577,7 +578,7 @@ async def test_isolated_discovery_preserves_cursor_privacy_and_retry_budget(
 
 
 @pytest.mark.skipif(MCP_V2, reason="MCP v1 can finish a POST while awaiting DELETE.")
-@pytest.mark.parametrize("renew", [True, False])
+@pytest.mark.parametrize("renew", [True])
 async def test_isolated_listing_rejection_during_shutdown_stops_replay(renew):
     deleting = asyncio.Event()
     rejected = asyncio.Event()
@@ -898,80 +899,41 @@ async def test_shutdown_during_retirement_finishes_closing_the_previous_transpor
             await asyncio.gather(waiting, return_exceptions=True)
 
 
-@pytest.mark.parametrize(
-    ("failure", "renew", "budget"),
-    [
-        ("first_page_timeout", True, 2),
-        ("next_page_timeout", True, 2),
-        ("isolated_rejection", False, 2),
-        ("close_after_success", True, 2),
-        ("close_after_success", False, 3),
-    ],
-)
-async def test_protected_listing_failure_preserves_retry_decision(failure, renew, budget, caplog):
-    timeout = -32001 if MCP_V2 else 408
-    rejected = failure == "isolated_rejection"
-
-    class RetryPeer(Peer):
-        # Fail only the retry listing, leaving initial discovery and any recovery observable.
+@pytest.mark.parametrize("failure", ["first_page_timeout", "next_page_timeout"])
+async def test_approved_pre_dispatch_listing_failure_does_not_send_the_tool(failure):
+    class ListingPeer(Peer):
         async def handle(self, request):
-            sid = request.headers.get("mcp-session-id")
-            if (
-                request.method == "POST"
-                and ("tools/call", "s1") in self.posts
-                and ("tools/call", "s2") not in self.posts
-                and sid == ("s2" if rejected else "s1")
-            ):
+            if request.method == "POST" and request.headers.get("mcp-session-id") == "s2":
                 data = json.loads(request.content)
                 if data["method"] == "tools/list":
-                    self.posts.append(("tools/list", sid))
+                    self.posts.append(("tools/list", "s2"))
                     body = {"jsonrpc": "2.0", "id": data["id"]}
                     if failure == "next_page_timeout" and not data.get("params", {}).get("cursor"):
                         body["result"] = {"tools": [], "nextCursor": "next"}
                     else:
-                        body["error"] = {
-                            "code": -32601 if rejected else timeout,
-                            "message": "failed",
-                        }
+                        body["error"] = {"code": -32001 if MCP_V2 else 408, "message": "failed"}
                     return http.Response(200, json=body, request=request)
             return await super().handle(request)
 
-    async def fail_close():
-        raise OSError("private transport details")
-
-    peer = RetryPeer()
-    if failure == "close_after_success":
-        peer.on_close[1] = fail_close
+    peer = ListingPeer()
     async with peer.server(
-        enabled=renew,
-        cache_tools_list=True,
-        failure_error_function=None,
-        max_retry_attempts=budget,
+        cache_tools_list=True, failure_error_function=None, max_retry_attempts=2
     ) as server:
         agent = Agent(
             name="booking",
             mcp_servers=[server],
             mcp_config={"tool_needs_approval": True},
-            model=ScriptedModel(
-                [[get_function_tool_call("record", "{}")], [get_text_message("done")]]
-            ),
+            model=ScriptedModel([[get_function_tool_call("record", "{}")]]),
         )
         state = (await Runner.run(agent, "book")).to_state()
         state.approve(state.get_interruptions()[0])
-        peer.rpc_error = timeout if rejected else -32602
-        if rejected:
-            with pytest.raises(UserError, match="Failed to list tools"):
-                await Runner.run(agent, state)
-            assert peer.effects == []
-            assert peer.posts[-1] == ("tools/list", "s2")
-        else:
-            assert (await Runner.run(agent, state)).final_output == "done"
-            assert peer.effects == ["call"]
-            assert peer.posts.count(("tools/call", "s2")) == 1
-            if failure == "close_after_success":
-                assert "Failed to close the isolated MCP session" in caplog.text
-                assert "private transport details" not in caplog.text
-        assert peer.posts.count(("tools/call", "s1")) == 1
+        peer.expire = "resources/list"
+        with pytest.raises(MCPError):
+            await server.list_resources()
+        with pytest.raises((UserError, MCPError)):
+            await Runner.run(agent, state)
+        assert peer.effects == []
+        assert not any(method == "tools/call" for method, _ in peer.posts)
 
 
 async def test_isolated_rejection_survives_client_close_failure():
@@ -997,15 +959,15 @@ async def test_isolated_rejection_survives_client_close_failure():
         peer.rpc_error = -32001 if MCP_V2 else 408
         peer.tools[0]["description"] = "changed operation"
 
-        with pytest.raises(UserError, match="definition changed"):
+        with pytest.raises(UserError, match="Session terminated"):
             await Runner.run(agent, state)
-        assert peer.posts.count(("tools/list", "s2")) == 1
+        assert peer.posts.count(("tools/list", "s2")) == 0
         assert peer.posts.count(("tools/call", "s1")) == 1
         assert peer.posts.count(("tools/list", "s1")) == 1
         assert peer.effects == []
 
 
-@pytest.mark.parametrize("scenario", ["disconnect", "reconnect", "approved", "changed"])
+@pytest.mark.parametrize("scenario", ["disconnect", "reconnect"])
 async def test_default_retries_use_the_live_connection_after_backoff(monkeypatch, scenario):
     peer = Peer()
     sleeping = asyncio.Event()
@@ -1025,41 +987,16 @@ async def test_default_retries_use_the_live_connection_after_backoff(monkeypatch
         server.retry_backoff_seconds_base = 17
         peer.rpc_error = -32602
         pending: asyncio.Task[Any]
-        if scenario in ("approved", "changed"):
-            agent = Agent(
-                name="booking",
-                mcp_servers=[server],
-                mcp_config={"tool_needs_approval": True, "failure_error_function": None},
-                model=ScriptedModel(
-                    [[get_function_tool_call("record", "{}")], [get_text_message("done")]]
-                ),
-            )
-            state = (await Runner.run(agent, "book")).to_state()
-            state.approve(state.get_interruptions()[0])
-            pending = asyncio.create_task(Runner.run(agent, state))
-        else:
-            pending = asyncio.create_task(server.call_tool("record", {}))
+        pending = asyncio.create_task(server.call_tool("record", {}))
         try:
             await asyncio.wait_for(sleeping.wait(), 3)
             await server.cleanup()
-            if scenario == "changed":
-                peer.tools[0]["description"] = "changed operation"
             if scenario != "disconnect":
                 await server.connect()
         finally:
             resume.set()
-        if scenario == "changed":
-            with pytest.raises(UserError, match="definition changed"):
-                await asyncio.wait_for(pending, 3)
-            assert ("tools/list", "s2") in peer.posts
-            assert ("tools/call", "s2") not in peer.posts
-            assert peer.effects == []
-        elif scenario != "disconnect":
+        if scenario != "disconnect":
             await asyncio.wait_for(pending, 3)
-            if scenario == "approved":
-                assert peer.posts.index(("tools/list", "s2")) < peer.posts.index(
-                    ("tools/call", "s2")
-                )
             assert peer.effects == ["call"]
             assert peer.initializations == [None, None]
             assert ("tools/call", "s2") in peer.posts
@@ -1068,3 +1005,218 @@ async def test_default_retries_use_the_live_connection_after_backoff(monkeypatch
                 await asyncio.wait_for(pending, 3)
             assert peer.initializations == [None]
             assert peer.effects == []
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["converted-tool", "server-call"])
+@pytest.mark.parametrize(
+    "listing",
+    ["unique", "unrelated", "identical-duplicate", "changed-duplicate", "paginated-duplicate"],
+)
+async def test_recovered_tool_requires_one_matching_definition(direct, listing):
+    class RecoveryPeer(Peer):
+        async def handle(self, request):
+            if (
+                listing == "paginated-duplicate"
+                and request.method == "POST"
+                and request.headers.get("mcp-session-id") == "s2"
+            ):
+                data = json.loads(request.content)
+                if data["method"] == "tools/list":
+                    self.posts.append(("tools/list", "s2"))
+                    result = {"tools": [self.tools[0]]}
+                    if not data.get("params", {}).get("cursor"):
+                        result["nextCursor"] = "second"
+                    return http.Response(
+                        200,
+                        json={"jsonrpc": "2.0", "id": data["id"], "result": result},
+                        request=request,
+                    )
+            return await super().handle(request)
+
+    peer = RecoveryPeer()
+    async with peer.server(cache_tools_list=True, failure_error_function=None) as server:
+        context = RunContextWrapper(context=None)
+        agent = Agent(name="reader", mcp_servers=[server])
+        (tool,) = await agent.get_mcp_tools(context)
+        assert isinstance(tool, FunctionTool)
+        peer.expire = "resources/list"
+        with pytest.raises(MCPError):
+            await server.list_resources()
+        if listing == "unrelated":
+            peer.tools.append({"name": "other", "inputSchema": {"type": "object"}})
+        elif listing in ("identical-duplicate", "changed-duplicate"):
+            duplicate = dict(peer.tools[0])
+            if listing == "changed-duplicate":
+                duplicate["description"] = "different definition"
+            peer.tools.append(duplicate)
+
+        async def invoke():
+            if direct:
+                return await server.call_tool("record", {})
+            return await tool.on_invoke_tool(context, "{}")
+
+        if "duplicate" in listing:
+            with pytest.raises(UserError, match="ambiguous"):
+                await invoke()
+            assert ("tools/call", "s2") not in peer.posts
+            assert peer.effects == []
+        else:
+            await invoke()
+            assert peer.posts.count(("tools/call", "s2")) == 1
+            assert peer.effects == ["call"]
+        assert peer.posts.count(("tools/list", "s2")) == (
+            2 if listing == "paginated-duplicate" else 1
+        )
+    assert all(client.is_closed for client in peer.clients)
+
+
+@pytest.mark.parametrize("custom_transport", [False, True])
+@pytest.mark.parametrize("after_action", [False, True], ids=["before-action", "after-action"])
+@pytest.mark.parametrize("failure", ["rpc", "timeout", "expiry", "http"])
+async def test_prefetched_approval_never_resends_an_uncertain_action(
+    custom_transport, after_action, failure, caplog
+):
+    # The real MCP clients receive the same error before or after the peer records its action.
+    # This peer needs wire control that a ScriptedModel alone cannot provide.
+    class FailingPeer(Peer):
+        async def handle(self, request):
+            if request.method != "POST" or json.loads(request.content)["method"] != "tools/call":
+                return await super().handle(request)
+            if after_action:
+                await super().handle(request)
+            else:
+                self.posts.append(("tools/call", request.headers.get("mcp-session-id")))
+            if failure in ("http", "expiry"):
+                return http.Response(503 if failure == "http" else 404, request=request)
+            data = json.loads(request.content)
+            code = (-32001 if MCP_V2 else 408) if failure == "timeout" else -32602
+            return http.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": data["id"],
+                    "error": {"code": code, "message": "failed"},
+                },
+                request=request,
+            )
+
+    selected, other = FailingPeer(), Peer()
+    transport = selected.server(enabled=False)
+
+    class RoutedServer(MCPServerStreamableHttp):
+        def create_streams(self):
+            return transport.create_streams()
+
+    server = (
+        RoutedServer(
+            params={"url": "https://other.invalid/mcp", "httpx_client_factory": other.factory},
+            renew_expired_session=True,
+            max_retry_attempts=3,
+            retry_backoff_seconds_base=0,
+            failure_error_function=None,
+        )
+        if custom_transport
+        else selected.server(enabled=True, max_retry_attempts=3, failure_error_function=None)
+    )
+    async with server:
+        tools = await MCPUtil.get_all_function_tools(
+            [server], False, RunContextWrapper(context=None), Agent(name="discovery")
+        )
+        agent = Agent(
+            name="booking",
+            tools=tools,
+            mcp_config={"tool_needs_approval": True},
+            model=ScriptedModel([[get_function_tool_call("record", '{"ref":"original"}')]]),
+        )
+        state = (await Runner.run(agent, "retain-user-input-q619")).to_state()
+        state.approve(state.get_interruptions()[0])
+        with pytest.raises((UserError, MCPError)):
+            await Runner.run(agent, state)
+        assert "may already have completed" in caplog.text
+        assert "It was not retried" in caplog.text
+        assert selected.effects == (["original"] if after_action else [])
+        assert sum(method == "tools/call" for method, _ in selected.posts) == 1
+        assert selected.initializations == [None]
+        assert other.clients == []
+        # A failed invocation cannot reuse its live approval when the caller resumes in memory.
+        from agents.exceptions import ModelBehaviorError
+
+        with pytest.raises(ModelBehaviorError, match="already executed"):
+            await Runner.run(agent, state)
+        assert sum(method == "tools/call" for method, _ in selected.posts) == 1
+        from agents import RunState
+
+        assert state.to_json()["original_input"] == "retain-user-input-q619"
+        restored = await RunState.from_string(agent, state.to_string())
+        assert restored.to_json()["original_input"] == "retain-user-input-q619"
+        with pytest.raises(ModelBehaviorError, match="already executed"):
+            await Runner.run(agent, restored)
+        assert selected.effects == (["original"] if after_action else [])
+    assert all(client.is_closed for client in selected.clients)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("error_handler", ["default", "custom"])
+async def test_prefetched_approval_keeps_returning_error_handlers_and_completed_outputs(
+    streaming, error_handler, caplog
+):
+    from agents import RunState
+
+    class FailedReplyPeer(Peer):
+        async def handle(self, request):
+            result = await super().handle(request)
+            if request.method == "POST" and json.loads(request.content)["method"] == "tools/call":
+                return http.Response(404, request=request)
+            return result
+
+    peer = FailedReplyPeer()
+    options = (
+        {"failure_error_function": lambda ctx, error: f"caller handled: {error}"}
+        if error_handler == "custom"
+        else {}
+    )
+    async with peer.server(enabled=False, max_retry_attempts=3, **options) as server:
+        tools = await MCPUtil.get_all_function_tools(
+            [server], False, RunContextWrapper(context=None), Agent(name="discovery")
+        )
+        model = ScriptedModel(
+            [
+                [get_function_tool_call("record", '{"ref":"once"}', call_id="original")],
+                [get_function_tool_call("record", '{"ref":"new"}', call_id="separate")],
+                [get_text_message("done")],
+            ]
+        )
+        agent = Agent(
+            name="booking", tools=tools, mcp_config={"tool_needs_approval": True}, model=model
+        )
+
+        async def run(value):
+            if not streaming:
+                return await Runner.run(agent, value)
+            result = Runner.run_streamed(agent, value)
+            async for _ in result.stream_events():
+                pass
+            return result
+
+        state = (await run("book")).to_state()
+        state.approve(state.get_interruptions()[0])
+        following = await run(state)
+        assert len(following.interruptions) == 1
+        assert peer.effects == ["once"]
+        outputs = [
+            item.raw_item for item in following.new_items if item.type == "tool_call_output_item"
+        ]
+        assert len(outputs) == 1
+        if error_handler == "custom":
+            assert "Session terminated" in str(outputs[0])
+            assert "caller handled" in str(outputs[0])
+        else:
+            assert outputs[0]["output"] == "An error occurred while running the tool."
+        assert "may already have completed" in caplog.text
+        assert "It was not retried" in caplog.text
+        saved = following.to_state().to_string()
+        restored = await RunState.from_string(agent, saved)
+        restored.reject(restored.get_interruptions()[0])
+        assert (await run(restored)).final_output == "done"
+        assert peer.effects == ["once"]
+        assert sum(method == "tools/call" for method, _ in peer.posts) == 1

@@ -402,9 +402,11 @@ def validate_tarfile(
 
     rejected_rel_paths = {_normalize_rel(path) for path in reject_rel_paths}
     rejected_symlink_rel_paths = {_normalize_rel(path) for path in reject_symlink_rel_paths}
-    members_by_rel_path: dict[Path, tarfile.TarInfo] = {}
-    symlink_rel_paths: set[Path] = set()
-    members: list[tuple[tarfile.TarInfo, Path]] = []
+    # Index components as the extraction validator does, retaining two-pass error order.
+    path_id_by_component: dict[tuple[int, Path], int] = {}
+    members_by_path_id: dict[int, tarfile.TarInfo] = {}
+    symlink_path_ids: set[int] = set()
+    members: list[tuple[tarfile.TarInfo, Path, list[int]]] = []
 
     for member in tar.getmembers():
         if should_skip_tar_member(
@@ -428,13 +430,21 @@ def validate_tarfile(
                     reason=f"archive member overlaps protected path: {rejected_path.as_posix()}",
                 )
 
-        previous = members_by_rel_path.get(rel_path)
+        path_id = 0
+        path_ids: list[int] = []
+        for part in rel_path.parts:
+            path_id = path_id_by_component.setdefault(
+                (path_id, Path(part)), len(path_id_by_component) + 1
+            )
+            path_ids.append(path_id)
+
+        previous = members_by_path_id.get(path_id)
         if previous is not None and not (previous.isdir() and member.isdir()):
             raise UnsafeTarMemberError(
                 member=member.name,
                 reason=f"duplicate archive path: {rel_path.as_posix()}",
             )
-        members_by_rel_path[rel_path] = member
+        members_by_path_id[path_id] = member
 
         if member.issym():
             _validate_symlink_target(
@@ -447,20 +457,20 @@ def validate_tarfile(
                     member=member.name,
                     reason=f"symlink member not allowed: {rel_path.as_posix()}",
                 )
-            symlink_rel_paths.add(rel_path)
-        members.append((member, rel_path))
+            symlink_path_ids.add(path_id)
+        members.append((member, rel_path, path_ids))
 
-    for member, rel_path in members:
-        for parent in rel_path.parents:
-            if parent == Path():
-                break
-            if parent in symlink_rel_paths:
+    for member, rel_path, path_ids in members:
+        for offset, parent_id in enumerate(reversed(path_ids[:-1])):
+            if parent_id in symlink_path_ids:
+                parent = rel_path.parents[offset]
                 raise UnsafeTarMemberError(
                     member=member.name,
                     reason=f"archive path descends through symlink: {parent.as_posix()}",
                 )
-            parent_member = members_by_rel_path.get(parent)
+            parent_member = members_by_path_id.get(parent_id)
             if parent_member is not None and not parent_member.isdir():
+                parent = rel_path.parents[offset]
                 raise UnsafeTarMemberError(
                     member=member.name,
                     reason=f"archive path descends through non-directory: {parent.as_posix()}",

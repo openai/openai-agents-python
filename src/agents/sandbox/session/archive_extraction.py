@@ -561,8 +561,10 @@ def validate_zipfile(
     *,
     archive_limits: SandboxArchiveLimits | None = None,
 ) -> None:
-    members_by_rel_path: dict[Path, zipfile.ZipInfo] = {}
-    members: list[tuple[zipfile.ZipInfo, Path]] = []
+    # Reuse the TAR validator's component index without changing validation order.
+    path_id_by_component: dict[tuple[int, Path], int] = {}
+    members_by_path_id: dict[int, zipfile.ZipInfo] = {}
+    members: list[tuple[zipfile.ZipInfo, Path, list[int]]] = []
     extracted_bytes = 0
 
     for member in archive.infolist():
@@ -582,21 +584,28 @@ def validate_zipfile(
             archive_limits=archive_limits,
         )
 
-        previous = members_by_rel_path.get(rel_path)
+        path_id = 0
+        path_ids: list[int] = []
+        for part in rel_path.parts:
+            path_id = path_id_by_component.setdefault(
+                (path_id, Path(part)), len(path_id_by_component) + 1
+            )
+            path_ids.append(path_id)
+
+        previous = members_by_path_id.get(path_id)
         if previous is not None and not (previous.is_dir() and member.is_dir()):
             raise UnsafeZipMemberError(
                 member=member.filename,
                 reason=f"duplicate archive path: {rel_path.as_posix()}",
             )
-        members_by_rel_path[rel_path] = member
-        members.append((member, rel_path))
+        members_by_path_id[path_id] = member
+        members.append((member, rel_path, path_ids))
 
-    for member, rel_path in members:
-        for parent in rel_path.parents:
-            if parent == Path():
-                break
-            parent_member = members_by_rel_path.get(parent)
+    for member, rel_path, path_ids in members:
+        for offset, parent_id in enumerate(reversed(path_ids[:-1])):
+            parent_member = members_by_path_id.get(parent_id)
             if parent_member is not None and not parent_member.is_dir():
+                parent = rel_path.parents[offset]
                 raise UnsafeZipMemberError(
                     member=member.filename,
                     reason=f"archive path descends through non-directory: {parent.as_posix()}",

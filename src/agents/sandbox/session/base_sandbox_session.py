@@ -47,6 +47,7 @@ from .dependencies import Dependencies
 from .pty_types import PtyExecUpdate
 from .runtime_helpers import (
     RESOLVE_WORKSPACE_PATH_HELPER,
+    WORKSPACE_FINGERPRINT_HELPER,
     RuntimeHelperScript,
 )
 from .sandbox_session_state import SandboxSessionState
@@ -1513,6 +1514,12 @@ class BaseSandboxSession(abc.ABC):
         """Return whether persistence should fingerprint the workspace before archiving it."""
 
         return True
+
+    async def _workspace_fingerprint_helper_command(self) -> list[str]:
+        """Return the provider command for the packaged fingerprint helper."""
+
+        helper_path = await self._ensure_runtime_helper_installed(WORKSPACE_FINGERPRINT_HELPER)
+        return [str(helper_path)]
 
     async def _compute_and_cache_snapshot_fingerprint(
         self, *, version: str | None = None

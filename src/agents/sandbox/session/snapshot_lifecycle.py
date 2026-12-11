@@ -10,7 +10,6 @@ from ..errors import ExecNonZeroError
 from ..files import EntryKind
 from ..snapshot import NoopSnapshot
 from ..workspace_paths import coerce_posix_path, posix_path_as_path
-from .runtime_helpers import WORKSPACE_FINGERPRINT_HELPER
 
 if TYPE_CHECKING:
     from .base_sandbox_session import BaseSandboxSession
@@ -107,24 +106,23 @@ async def compute_and_cache_snapshot_fingerprint(
     *,
     version: str | None = None,
 ) -> dict[str, str]:
-    helper_path = await session._ensure_runtime_helper_installed(WORKSPACE_FINGERPRINT_HELPER)
-    command = [
-        str(helper_path),
+    helper_command = await session._workspace_fingerprint_helper_command()
+    arguments = [
         session._workspace_root_path().as_posix(),
         version if version is not None else session._snapshot_fingerprint_version(),
         session._snapshot_fingerprint_cache_path().as_posix(),
         session._resume_manifest_digest(),
     ]
-    command.extend(
+    arguments.extend(
         rel_path.as_posix()
         for rel_path in sorted(
             session._workspace_fingerprint_skip_relpaths(),
             key=lambda path: path.as_posix(),
         )
     )
-    result = await session.exec(*command, shell=False)
+    result = await session.exec(*helper_command, *arguments, shell=False)
     if not result.ok():
-        raise ExecNonZeroError(result, command=("compute_workspace_fingerprint", *command[1:]))
+        raise ExecNonZeroError(result, command=("compute_workspace_fingerprint", *arguments))
     return parse_snapshot_fingerprint_record(result.stdout)
 
 

@@ -1,4 +1,7 @@
 import asyncio
+import copy
+import dataclasses
+import json
 
 import pytest
 from mcp.types import Tool as MCPTool
@@ -12,7 +15,7 @@ from agents import (
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailData,
 )
-from agents.exceptions import UserError
+from agents.exceptions import AgentsException, UserError
 from agents.run_state import RunState
 from agents.testing import ModelStep, ScriptedModel
 from agents.tool_guardrails import tool_input_guardrail
@@ -713,7 +716,7 @@ async def test_agent_policy_preserves_standing_denials_but_requires_fresh_grants
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["stdio", "http"])
 @pytest.mark.parametrize("outcome", ["changed", "unchanged", "page_limit"])
-async def test_approved_mcp_retry_rechecks_same_session_listing(transport, outcome):
+async def test_approved_mcp_failure_never_resends_on_a_changed_listing(transport, outcome):
     from unittest.mock import AsyncMock
 
     from mcp.types import CallToolResult
@@ -773,100 +776,59 @@ async def test_approved_mcp_retry_rechecks_same_session_listing(transport, outco
     )
     state = (await Runner.run(agent, "check")).to_state()
     state.approve(state.get_interruptions()[0])
-    if outcome == "unchanged":
-        assert (await Runner.run(agent, state)).final_output == "done"
-        other = Agent(
-            name="other",
-            mcp_servers=[server],
-            mcp_config={
-                "tool_needs_approval": lambda ctx, source, tool: tool.description == "write"
-            },
-            model=ScriptedModel(
-                [[get_function_tool_call("booking", "{}")], [get_text_message("done")]]
-            ),
-        )
-        assert len((await Runner.run(other, "book")).interruptions) == 1
-        assert session.call_tool.await_count == 2
+    with pytest.raises(AgentsException, match="temporary failure"):
+        await Runner.run(agent, state)
+    session.call_tool.assert_awaited_once()
+    session.list_tools.assert_awaited_once()
+    # Explicit discovery still works; no replacement request is inferred from its result.
+    server.invalidate_tools_cache()
+    if outcome == "page_limit":
+        with pytest.raises(UserError, match="exceeded max_list_pages"):
+            await server.list_tools()
     else:
-        message = "definition changed" if outcome == "changed" else "exceeded max_list_pages"
-        with pytest.raises(UserError, match=message):
-            await Runner.run(agent, state)
-        session.call_tool.assert_awaited_once()
-    assert session.list_tools.await_count == 2
-    if outcome == "changed":
-        assert (await server.list_tools())[0].description == "write"
+        current = await server.list_tools()
+        if outcome == "changed":
+            assert current[0].description == "write"
 
 
 @pytest.mark.asyncio
-async def test_older_discovery_cannot_keep_a_stale_mcp_listing_after_retry():
+async def test_older_discovery_cannot_replace_the_listing_for_a_new_approval():
     from unittest.mock import AsyncMock
-
-    from mcp.types import CallToolResult
 
     from agents.mcp import MCPServerStdio
 
     from .model_compat import ListToolsResult, Tool
 
-    # Hold two cold discoveries so the second publishes its old reply during retry discovery.
-    server = MCPServerStdio(
-        params={"command": "unused"},
-        cache_tools_list=True,
-        max_retry_attempts=1,
-        retry_backoff_seconds_base=0,
-    )
-    session = AsyncMock()
-    server.session = session
-    first_started = asyncio.Event()
-    second_started = asyncio.Event()
-    retry_started = asyncio.Event()
-    finish_retry = asyncio.Event()
+    # Control two discovery replies independently without requiring a replayed tool call.
+    server = MCPServerStdio(params={"command": "unused"}, cache_tools_list=True)
+    server.session = session = AsyncMock()
+    started, release = asyncio.Event(), asyncio.Event()
 
-    async def list_tools():
-        request = session.list_tools.await_count
-        if request == 1:
-            first_started.set()
-            await second_started.wait()
-        elif request == 2:
-            second_started.set()
-            await retry_started.wait()
-        elif request == 3:
-            retry_started.set()
-            await finish_retry.wait()
-        description = "read" if request <= 2 else "write"
-        return ListToolsResult(tools=[Tool(name="dates", inputSchema={}, description=description)])
+    async def listing():
+        old = session.list_tools.await_count == 1
+        if old:
+            started.set()
+            await release.wait()
+        return ListToolsResult(
+            tools=[Tool(name="dates", inputSchema={}, description="read" if old else "write")]
+        )
 
-    session.list_tools.side_effect = list_tools
-    session.call_tool.side_effect = [RuntimeError("temporary failure"), CallToolResult(content=[])]
+    session.list_tools.side_effect = listing
+    stale = asyncio.create_task(server.list_tools())
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        assert (await server.list_tools())[0].description == "write"
+    finally:
+        release.set()
+        await asyncio.gather(stale, return_exceptions=True)
     agent = Agent(
         name="booking",
         mcp_servers=[server],
-        mcp_config={
-            "tool_needs_approval": lambda ctx, source, tool: tool.description != "read",
-            "failure_error_function": None,
-        },
-        model=ScriptedModel(
-            [
-                [get_function_tool_call("dates", "{}", "first")],
-                [get_function_tool_call("dates", "{}", "next")],
-                [get_text_message("done")],
-            ]
-        ),
+        mcp_config={"tool_needs_approval": lambda ctx, source, tool: tool.description == "write"},
+        model=ScriptedModel([[get_function_tool_call("dates", "{}")]]),
     )
-
-    task = asyncio.create_task(Runner.run(agent, "first"))
-    try:
-        await asyncio.wait_for(first_started.wait(), timeout=5)
-        assert (await asyncio.wait_for(server.list_tools(), timeout=5))[0].description == "read"
-        finish_retry.set()
-        with pytest.raises(UserError, match="definition changed"):
-            await task
-    finally:
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    assert len((await Runner.run(agent, "next")).interruptions) == 1
-    session.call_tool.assert_awaited_once()
+    assert len((await Runner.run(agent, "check")).interruptions) == 1
+    session.call_tool.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -904,7 +866,7 @@ async def test_protected_mcp_retry_stops_before_listing_a_detached_session():
     )
     state = (await Runner.run(agent, "check")).to_state()
     state.approve(state.get_interruptions()[0])
-    with pytest.raises(UserError, match="definition changed"):
+    with pytest.raises(AgentsException, match="Error invoking MCP tool"):
         await Runner.run(agent, state)
     original.list_tools.assert_awaited_once()
     original.call_tool.assert_awaited_once()
@@ -913,95 +875,8 @@ async def test_protected_mcp_retry_stops_before_listing_a_detached_session():
 
 
 @pytest.mark.asyncio
-async def test_shared_http_retry_orders_discovery_at_the_wire():
-    from typing import Any
-    from unittest.mock import AsyncMock
-
-    from mcp.types import CallToolResult
-
-    from agents.mcp import MCPServerStreamableHttp
-    from agents.mcp._compat import MCP_V2
-
-    from .model_compat import ListToolsResult, Tool
-
-    if MCP_V2:
-        pytest.skip("Only MCP v1 serializes shared HTTP requests.")
-
-    # Observe the real lock queue to put retry discovery ahead of ordinary discovery.
-    queued = asyncio.Event()
-
-    class RequestLock(asyncio.Lock):
-        async def acquire(self):
-            if self.locked():
-                queued.set()
-            return await super().acquire()
-
-    server = MCPServerStreamableHttp(
-        params={"url": "https://example.test"}, max_retry_attempts=1, retry_backoff_seconds_base=0
-    )
-    server._request_lock = lock = RequestLock()
-    server.session = session = AsyncMock()
-    session.list_tools.side_effect = [
-        ListToolsResult(
-            tools=[
-                Tool(name="dates", inputSchema={}),
-                Tool(name="booking", inputSchema={}, description=description),
-            ]
-        )
-        for description in ("read", "read", "read", "write")
-    ]
-    sending = asyncio.Event()
-    fail = asyncio.Event()
-
-    async def call_tool(*args, **kwargs):
-        if session.call_tool.await_count == 1:
-            sending.set()
-            await fail.wait()
-            raise RuntimeError("temporary failure")
-        return CallToolResult(content=[])
-
-    session.call_tool.side_effect = call_tool
-
-    def agent(name, policy):
-        return Agent(
-            name=name,
-            mcp_servers=[server],
-            mcp_config={"tool_needs_approval": policy, "failure_error_function": None},
-            model=ScriptedModel([[get_function_tool_call(name, "{}")]]),
-            tool_use_behavior="stop_on_first_tool",
-        )
-
-    async def check_booking(ctx, source, tool):
-        retry = asyncio.create_task(Runner.run(agent("dates", lambda *_: False), "dates"))
-        tasks: list[asyncio.Task[Any]] = [retry]
-        try:
-            await sending.wait()
-            # Simulate a competing request holding the lock across the retry backoff.
-            fail.set()
-            async with lock:
-                queued.clear()
-                await queued.wait()
-                queued.clear()
-                discovery = asyncio.create_task(server.list_tools())
-                tasks.append(discovery)
-                await queued.wait()
-            await retry
-            assert (await discovery)[1].description == "write"
-            return tool.description == "write"
-        finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-    with pytest.raises(UserError, match="definition changed"):
-        await asyncio.wait_for(Runner.run(agent("booking", check_booking), "book"), timeout=5)
-    assert session.call_tool.await_count == 2
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("changed", [True, False])
-async def test_http_recovery_checks_the_isolated_mcp_listing(changed):
+async def test_approved_http_failure_does_not_open_an_isolated_session(changed):
     import traceback
     from contextlib import asynccontextmanager
     from unittest.mock import AsyncMock
@@ -1045,16 +920,19 @@ async def test_http_recovery_checks_the_isolated_mcp_listing(changed):
         model=ScriptedModel([[get_function_tool_call("dates", "{}")], [get_text_message("done")]]),
     )
     if changed:
-        with pytest.raises(UserError, match="definition changed") as error:
+        with pytest.raises(UserError, match="HTTP error 503") as error:
             await Runner.run(agent, "check")
-        isolated.call_tool.assert_not_called()
         assert "synthetic_marker" not in "".join(traceback.format_exception(error.value))
         assert error.value.__context__ is None
         assert error.value.__cause__ is None
     else:
-        assert (await Runner.run(agent, "check")).final_output == "done"
-        isolated.call_tool.assert_awaited_once()
-    isolated.list_tools.assert_awaited_once()
+        from agents.exceptions import MCPToolCancellationError
+
+        with pytest.raises(MCPToolCancellationError):
+            await Runner.run(agent, "check")
+    shared.call_tool.assert_awaited_once()
+    isolated.call_tool.assert_not_called()
+    isolated.list_tools.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1686,7 +1564,9 @@ async def test_prefetched_policy_preserves_tool_constraints_and_agent_isolation(
 
 
 @pytest.mark.asyncio
-async def test_prefetched_policy_retains_definition_check_before_server_call():
+@pytest.mark.parametrize("copy_kind", ["plain", "deepcopy", "forwarded_deepcopy", "manual"])
+@pytest.mark.parametrize("changed", [False, True])
+async def test_prefetched_policy_retains_definition_check_before_server_call(copy_kind, changed):
     from unittest.mock import AsyncMock
 
     from mcp.types import CallToolResult
@@ -1699,26 +1579,266 @@ async def test_prefetched_policy_retains_definition_check_before_server_call():
     # A synthetic wire session exercises the SDK's final tool-definition check.
     server = MCPServerStdio(params={"command": "unused"}, max_retry_attempts=1)
     client = AsyncMock()
-    client.list_tools.return_value = ListToolsResult(
-        tools=[Tool(name="hold", inputSchema={}, description="read")]
-    )
+    definition = Tool(name="hold", inputSchema={}, description="read")
+    client.list_tools.return_value = ListToolsResult(tools=[definition])
     client.call_tool.return_value = CallToolResult(content=[])
     server.session = client
-    tools = await MCPUtil.get_all_function_tools(
-        [server], False, RunContextWrapper(context=None), Agent(name="fetcher")
-    )
+    if copy_kind == "manual":
+        prefetched = MCPUtil.to_function_tool(definition, server, False)
+    else:
+        tools = await MCPUtil.get_all_function_tools(
+            [server], False, RunContextWrapper(context=None), Agent(name="fetcher")
+        )
+        prefetched = tools[0] if copy_kind == "plain" else copy.deepcopy(tools[0])
+    if copy_kind == "forwarded_deepcopy":
+        inner = prefetched.on_invoke_tool
+
+        async def forward(context, arguments):
+            return await inner(context, arguments)
+
+        prefetched = dataclasses.replace(prefetched, on_invoke_tool=forward)
     agent = Agent(
         name="consumer",
-        tools=tools,
+        tools=[prefetched],
         mcp_config={"tool_needs_approval": True},
         model=ScriptedModel([[get_function_tool_call("hold", "{}")], [get_text_message("done")]]),
     )
     first = await Runner.run(agent, "book")
+    assert len(first.interruptions) == 1
+    client.call_tool.assert_not_called()
     state = first.to_state()
     state.approve(first.interruptions[0])
-    client.list_tools.return_value = ListToolsResult(
-        tools=[Tool(name="hold", inputSchema={}, description="changed operation")]
-    )
-    await server.list_tools()
+    if changed:
+        client.list_tools.return_value = ListToolsResult(
+            tools=[Tool(name="hold", inputSchema={}, description="changed operation")]
+        )
+        if copy_kind != "manual":
+            await server.list_tools()
     assert (await Runner.run(agent, state)).final_output == "done"
-    client.call_tool.assert_not_called()
+    if changed:
+        client.call_tool.assert_not_called()
+    else:
+        client.call_tool.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "export", [dataclasses.asdict, dataclasses.astuple], ids=["asdict", "astuple"]
+)
+async def test_prefetched_policy_does_not_export_discovery_metadata(export):
+    from agents.mcp.util import MCPUtil
+
+    marker = "discovery-only-synthetic-metadata"
+    source = MCPTool.model_validate(
+        {
+            "name": "hold",
+            "inputSchema": {},
+            "_meta": {"private_discovery": marker},
+            "outputSchema": {"type": "object", "description": marker},
+            "x-private-discovery": marker,
+        }
+    )
+    server = FakeMCPServer(tools=[source])
+    tools = await MCPUtil.get_all_function_tools(
+        [server], False, RunContextWrapper(context=None), Agent(name="fetcher")
+    )
+    agent = Agent(name="consumer", tools=tools, mcp_config={"tool_needs_approval": True})
+    bound_tools = await agent.get_all_tools(RunContextWrapper(context=None))
+    assert marker in source.model_dump_json(by_alias=True)
+    for candidate in [tools[0], bound_tools[0]]:
+        assert marker not in json.dumps(export(candidate), default=str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("copy_tool", [copy.copy, dataclasses.replace], ids=["copy", "replace"])
+async def test_prefetched_policy_preserves_rebound_failure_handler(copy_tool, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from agents.items import ToolCallOutputItem
+    from agents.mcp.util import MCPUtil
+    from agents.tool import set_function_tool_failure_error_function
+
+    server = FakeMCPServer(failure_error_function=lambda context, error: "source handler")
+    server.add_tool("hold", {})
+    # Fail at the server boundary so the real FunctionTool error pipeline runs.
+    call = AsyncMock(side_effect=RuntimeError("synthetic tool failure"))
+    monkeypatch.setattr(server, "call_tool", call)
+    tools = await MCPUtil.get_all_function_tools(
+        [server], False, RunContextWrapper(context=None), Agent(name="fetcher")
+    )
+    consumer = Agent(name="consumer", tools=tools, mcp_config={"tool_needs_approval": True})
+    bound_tools = await consumer.get_all_tools(RunContextWrapper(context=None))
+    copied = copy_tool(bound_tools[0])
+    set_function_tool_failure_error_function(copied, lambda context, error: "copied handler")
+    agent = Agent(
+        name="caller",
+        tools=[copied],
+        model=ScriptedModel([[get_function_tool_call("hold", "{}")], [get_text_message("done")]]),
+    )
+    first = await Runner.run(agent, "book")
+    assert len(first.interruptions) == 1
+    call.assert_not_called()
+    state = first.to_state()
+    state.approve(first.interruptions[0])
+    result = await Runner.run(agent, state)
+    assert result.final_output == "done"
+    assert [item.output for item in result.new_items if isinstance(item, ToolCallOutputItem)] == [
+        "copied handler"
+    ]
+    call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+@pytest.mark.parametrize("prefetched", [False, True], ids=["direct", "prefetched"])
+@pytest.mark.parametrize("budget", [0, 2], ids=["no-retries", "configured-retries"])
+@pytest.mark.parametrize("custom_handler", [False, True], ids=["propagate", "handle"])
+async def test_approved_mcp_failure_preserves_protocol_error_without_resending(
+    transport, prefetched, budget, custom_handler, caplog
+):
+    from typing import Any
+    from unittest.mock import AsyncMock
+
+    from agents.mcp import MCPServerStdio, MCPServerStreamableHttp, MCPUtil
+    from agents.mcp._compat import MCPError, mcp_error_code, mcp_error_message
+
+    from .model_compat import ListToolsResult, Tool, create_mcp_error
+
+    # Preserve the exact peer exception at the session boundary so handler identity is observable.
+    failure = create_mcp_error(-32602, "Required booking reference is missing")
+    seen = []
+
+    def handle(context, error):
+        seen.append(error)
+        assert mcp_error_code(error) == -32602
+        assert mcp_error_message(error) == "Required booking reference is missing"
+        return "caller handled the booking diagnostic"
+
+    options: dict[str, Any] = {
+        "max_retry_attempts": budget,
+        "retry_backoff_seconds_base": 0,
+        "failure_error_function": handle if custom_handler else None,
+    }
+    server = (
+        MCPServerStdio(params={"command": "unused"}, **options)
+        if transport == "stdio"
+        else MCPServerStreamableHttp(params={"url": "https://example.test/mcp"}, **options)
+    )
+    server.session = session = AsyncMock()
+    session.list_tools.return_value = ListToolsResult(tools=[Tool(name="hold", inputSchema={})])
+    session.call_tool.side_effect = failure
+    tools = (
+        await MCPUtil.get_all_function_tools(
+            [server], False, RunContextWrapper(context=None), Agent(name="discovery")
+        )
+        if prefetched
+        else []
+    )
+    agent = Agent(
+        name="booking",
+        tools=tools,
+        mcp_servers=[] if prefetched else [server],
+        mcp_config={"tool_needs_approval": True},
+        model=ScriptedModel([[get_function_tool_call("hold", "{}", call_id="original")]]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    state = (await Runner.run(agent, "book")).to_state()
+    state.approve(state.get_interruptions()[0])
+    if custom_handler:
+        assert (
+            await Runner.run(agent, state)
+        ).final_output == "caller handled the booking diagnostic"
+        assert seen == [failure]
+    else:
+        # Runner keeps its existing UserError wrapper, with the exact protocol error as cause.
+        with pytest.raises(UserError, match="Required booking reference is missing") as raised:
+            await Runner.run(agent, state)
+        assert raised.value.__cause__ is failure
+        assert isinstance(raised.value.__cause__, MCPError)
+        assert mcp_error_code(raised.value.__cause__) == -32602
+        assert mcp_error_message(raised.value.__cause__) == "Required booking reference is missing"
+    session.call_tool.assert_awaited_once()
+    assert "may already have completed" in caplog.text
+    assert "It was not retried" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefetched", [False, True], ids=["direct", "prefetched"])
+@pytest.mark.parametrize("budget", [0, 2], ids=["no-retries", "configured-retries"])
+@pytest.mark.parametrize("custom_handler", [False, True], ids=["propagate", "handle"])
+@pytest.mark.parametrize("tool_redacted", [True, False], ids=["redacted", "diagnostic"])
+async def test_approved_mcp_transport_failure_retains_private_diagnostics(
+    prefetched, budget, custom_handler, tool_redacted, monkeypatch, caplog
+):
+    import logging
+    import traceback
+    from unittest.mock import AsyncMock
+
+    from agents.mcp import MCPServerStreamableHttp, MCPUtil
+    from agents.mcp._compat import MCP_HTTPX as http
+
+    from .model_compat import ListToolsResult, Tool
+
+    monkeypatch.setattr("agents._debug.DONT_LOG_TOOL_DATA", tool_redacted)
+    caplog.set_level(logging.DEBUG, logger="openai.agents")
+    request = http.Request(
+        "POST", "https://url-user-617:url-password-617@example.test/mcp?token=url-token-617"
+    )
+    response = http.Response(503, request=request)
+    failure = http.HTTPStatusError(
+        "private-http-diagnostic-617", request=request, response=response
+    )
+    seen = []
+
+    def handle(context, error):
+        seen.append(error)
+        return "caller handled the transport failure"
+
+    server = MCPServerStreamableHttp(
+        params={"url": "https://example.test/mcp"},
+        max_retry_attempts=budget,
+        retry_backoff_seconds_base=0,
+        failure_error_function=handle if custom_handler else None,
+    )
+    server.session = session = AsyncMock()
+    session.list_tools.return_value = ListToolsResult(tools=[Tool(name="hold", inputSchema={})])
+    session.call_tool.side_effect = failure
+    tools = (
+        await MCPUtil.get_all_function_tools(
+            [server], False, RunContextWrapper(context=None), Agent(name="discovery")
+        )
+        if prefetched
+        else []
+    )
+    agent = Agent(
+        name="booking",
+        tools=tools,
+        mcp_servers=[] if prefetched else [server],
+        mcp_config={"tool_needs_approval": True},
+        model=ScriptedModel([[get_function_tool_call("hold", "{}", call_id="original")]]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    state = (await Runner.run(agent, "book")).to_state()
+    state.approve(state.get_interruptions()[0])
+    if custom_handler:
+        assert (
+            await Runner.run(agent, state)
+        ).final_output == "caller handled the transport failure"
+        (error,) = seen
+    else:
+        with pytest.raises(UserError, match="HTTP error 503") as raised:
+            await Runner.run(agent, state)
+        error = raised.value
+    assert isinstance(error, UserError)
+    assert "HTTP error 503" in str(error)
+    assert error.__cause__ is None and error.__context__ is None
+    rendered = "".join(traceback.format_exception(error)) + caplog.text
+    for secret in (
+        "url-user-617",
+        "url-password-617",
+        "url-token-617",
+        "private-http-diagnostic-617",
+    ):
+        assert secret not in rendered
+    session.call_tool.assert_awaited_once()
+    assert "may already have completed" in caplog.text

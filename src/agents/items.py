@@ -55,8 +55,9 @@ from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 from pydantic import BaseModel
 from typing_extensions import assert_never
 
+from . import _debug
 from ._tool_identity import FunctionToolLookupKey, get_function_tool_lookup_key, tool_trace_name
-from .exceptions import AgentsException, ModelBehaviorError, UserError
+from .exceptions import AgentsException, ModelBehaviorError, UserError, _mark_error_data_redacted
 from .logger import logger
 from .tool import (
     ToolOrigin,
@@ -869,16 +870,22 @@ class ItemHelpers:
                     else output_type_adapter.validate_python(output)
                 )
             except pydantic.ValidationError as error:
-                raise UserError(
+                schema_error = UserError(
                     "Function tool output does not match its declared output schema."
-                ) from error
+                )
+                if _debug.DONT_LOG_TOOL_DATA:
+                    _mark_error_data_redacted(schema_error)
+                raise schema_error from error
             dumped_output = output_type_adapter.dump_python(
                 validated_output,
                 mode="json",
                 by_alias=True,
             )
             if not isinstance(dumped_output, Mapping):
-                raise UserError("Function tool output schema requires a JSON object.")
+                schema_error = UserError("Function tool output schema requires a JSON object.")
+                if _debug.DONT_LOG_TOOL_DATA:
+                    _mark_error_data_redacted(schema_error)
+                raise schema_error
             converted_output = json.dumps(
                 dict(dumped_output),
                 ensure_ascii=False,
@@ -889,13 +896,17 @@ class ItemHelpers:
                 try:
                     dumped_output = json.loads(output)
                 except json.JSONDecodeError as error:
-                    raise UserError(
-                        "Function tool output schema requires a JSON object."
-                    ) from error
+                    schema_error = UserError("Function tool output schema requires a JSON object.")
+                    if _debug.DONT_LOG_TOOL_DATA:
+                        _mark_error_data_redacted(schema_error)
+                    raise schema_error from error
             else:
                 dumped_output = _JSON_OUTPUT_ADAPTER.dump_python(output, mode="json")
             if not isinstance(dumped_output, Mapping):
-                raise UserError("Function tool output schema requires a JSON object.")
+                schema_error = UserError("Function tool output schema requires a JSON object.")
+                if _debug.DONT_LOG_TOOL_DATA:
+                    _mark_error_data_redacted(schema_error)
+                raise schema_error
             converted_output = json.dumps(
                 dict(dumped_output),
                 ensure_ascii=False,

@@ -239,3 +239,57 @@ async def test_run_demo_loop_skips_empty_input(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "hello" in output
     assert model.calls[-1].input == [get_text_input_item("Hi")]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["nonstreaming", "streaming"])
+@pytest.mark.asyncio
+async def test_run_demo_loop_displays_controls_without_changing_data(monkeypatch, capsys, stream):
+    # Use inert individual control characters and capture all output before assertions.
+    controls = "".join(chr(value) for value in [*range(9), *range(11, 32), *range(127, 160)])
+    text = "Plain café\n\t" + controls + " end"
+    displayed = (
+        "Plain café\n\t"
+        r"\x00\x01\x02\x03\x04\x05\x06\x07\x08"
+        r"\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17"
+        r"\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f"
+        r"\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f"
+        r"\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f"
+        " end"
+    )
+    observed_context = []
+
+    @tool(needs_approval=True)
+    def read_context(wrapper: RunContextWrapper[str]) -> str:
+        observed_context.append(wrapper.context)
+        return text
+
+    model = ScriptedModel()
+    target = Agent(name=text, model=model, tools=[read_context])
+    source = Agent(
+        name="source", model=model, handoffs=[handoff(target, tool_name_override="transfer")]
+    )
+    model.extend(
+        [
+            [function_call("transfer", {}, call_id="handoff")],
+            [function_call("read_context", {}, call_id="read")],
+            [assistant_message(text)],
+            [assistant_message("Follow up")],
+        ]
+    )
+    inputs = iter([text, "yes", "Thanks", "quit"])
+    monkeypatch.setattr("builtins.input", lambda _: next(inputs))
+
+    await run_demo_loop(source, stream=stream, context=text)
+
+    output = capsys.readouterr().out
+    assert displayed in output
+    assert all(char not in output for char in controls)
+    if stream:
+        assert f"[Agent updated: {displayed}]" in output
+        assert f"[tool output: {displayed}]" in output
+    assert observed_context == [text]
+    assert target.name == text
+    follow_up = model.calls[-1].input
+    assert follow_up[0] == get_text_input_item(text)
+    assert any(item.get("output") == text for item in follow_up)
+    assert assistant_message(text).model_dump(exclude_unset=True) in follow_up

@@ -82,6 +82,7 @@ from .exceptions import (
     ToolTimeoutError,
     UserError,
     _HandoffGuardrailConfigError,
+    _mark_error_data_redacted,
 )
 from .function_schema import (
     DocstringStyle,
@@ -100,7 +101,7 @@ from .util._tool_errors import get_trace_tool_error
 from .util._types import MaybeAwaitable
 
 if TYPE_CHECKING:
-    from mcp.types import Tool as MCPTool, ToolAnnotations
+    from mcp.types import ToolAnnotations
     from typing_extensions import dataclass_transform
 
     from .agent import Agent, AgentBase
@@ -617,9 +618,6 @@ class FunctionTool:
     """Live recipient of a policy-bound tool, separate from the serialized binding."""
 
     _mcp_annotations: ToolAnnotations | None = field(default=None, kw_only=True, repr=False)
-
-    _mcp_tool_definition: MCPTool | None = field(default=None, kw_only=True, repr=False)
-    """Discovery snapshot used to apply a consuming agent's MCP approval policy."""
 
     @property
     def mcp_annotations(self) -> ToolAnnotations | None:
@@ -2005,13 +2003,20 @@ def _parse_function_tool_json_input(*, tool_name: str, input_json: str) -> dict[
             # Raise outside the ``except`` block so the JSONDecodeError, which
             # carries the raw payload in ``.doc``, is not attached as the
             # ``__context__`` of the redacted ModelBehaviorError.
-            raise ModelBehaviorError(base_message)
+            error = ModelBehaviorError(base_message)
+            _mark_error_data_redacted(error)
+            raise error
         detailed_message = f"{base_message}: {input_json}"
         logger.debug(detailed_message)
         raise ModelBehaviorError(detailed_message) from json_decode_error
 
     if not isinstance(parsed, dict):
-        raise ModelBehaviorError(f"Invalid JSON input for tool {tool_name}: expected a JSON object")
+        error = ModelBehaviorError(
+            f"Invalid JSON input for tool {tool_name}: expected a JSON object"
+        )
+        if _debug.DONT_LOG_TOOL_DATA:
+            _mark_error_data_redacted(error)
+        raise error
 
     return parsed
 
@@ -2478,7 +2483,9 @@ def _validate_function_tool_output(
     # attached as the redacted error's ``__cause__``/``__context__`` (mirroring the tool argument
     # validation path above).
     output = None
-    raise UserError(base_message)
+    output_error = UserError(base_message)
+    _mark_error_data_redacted(output_error)
+    raise output_error
 
 
 def _validate_function_tool_callable_annotations(
@@ -2830,7 +2837,9 @@ def function_tool(
                 validation_failed = True
 
             if validation_failed:
-                raise ModelBehaviorError(base_message)
+                error = ModelBehaviorError(base_message)
+                _mark_error_data_redacted(error)
+                raise error
 
             args, kwargs_dict = schema.to_call_args(parsed)
             return PreparedFunctionArguments(
