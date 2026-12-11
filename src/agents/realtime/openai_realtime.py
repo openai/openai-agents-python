@@ -100,7 +100,7 @@ from agents.util._asyncio_tasks import gather_with_cancel
 from agents.util._types import MaybeAwaitable
 
 from .. import _debug
-from ..exceptions import UserError
+from ..exceptions import UserError, _mark_error_data_redacted
 from ..logger import log_model_and_tool_action_warning, logger
 from ..models._openai_websocket import (
     await_openai_websocket_handshake,
@@ -781,6 +781,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                     if _debug.DONT_LOG_MODEL_DATA:
                         # The original error retains the frame in doc and traceback locals.
                         e = json.JSONDecodeError(e.msg, "", 0)
+                        _mark_error_data_redacted(e)
                     await self._emit_event(
                         RealtimeModelExceptionEvent(
                             exception=e, context="Failed to parse WebSocket message as JSON"

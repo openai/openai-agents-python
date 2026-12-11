@@ -623,6 +623,56 @@ class TestEventHandlingRobustness(TestOpenAIRealtimeWebSocketModel):
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("redact_model_data", [True, False], ids=["redacted", "opt-out"])
+    async def test_malformed_frame_after_session_output(
+        self, model, monkeypatch, redact_model_data
+    ):
+        monkeypatch.setattr("agents._debug.DONT_LOG_MODEL_DATA", redact_model_data)
+        session = RealtimeSession(model=model, agent=RealtimeAgent(name="test"), context=None)
+        model.add_listener(session)
+        frame = '{"private_frame": "synthetic", invalid'
+
+        # The real parser and the session iterator each own part of the diagnostic.
+        class FrameWebSocket:
+            async def __aiter__(self):
+                yield frame
+
+            async def close(self, *args, **kwargs):
+                pass
+
+        model._websocket = FrameWebSocket()
+        await session.on_event(
+            RealtimeModelOutputTextDeltaEvent(
+                delta="synthetic_previous_delta", item_id="item", response_id="response"
+            )
+        )
+        events = session.__aiter__()
+        previous = await events.__anext__()
+        assert previous.data.delta == "synthetic_previous_delta"
+        await model._listen_for_messages()
+
+        with pytest.raises(json.JSONDecodeError) as caught:
+            await events.__anext__()
+
+        error = caught.value
+        assert session._closed
+        assert error.doc == ("" if redact_model_data else frame)
+        if redact_model_data:
+            assert error.__cause__ is None
+            assert error.__context__ is None
+            traceback = error.__traceback__
+            while traceback is not None:
+                scope = traceback.tb_frame
+                if scope.f_globals.get("__name__", "").startswith("agents."):
+                    values = scope.f_locals
+                    assert all(
+                        value is not session and value is not previous for value in values.values()
+                    )
+                    assert "synthetic_previous_delta" not in repr(values)
+                    assert "private_frame" not in repr(values)
+                traceback = traceback.tb_next
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("redact_model_data", [True, False], ids=["redacted", "opt-out"])
     @pytest.mark.parametrize("binary_frame", [False, True], ids=["text", "binary"])
     async def test_malformed_frame_diagnostics_respect_model_data_redaction(
         self, model, monkeypatch, redact_model_data, binary_frame
