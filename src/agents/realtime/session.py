@@ -98,7 +98,7 @@ from .model_inputs import (
     RealtimeModelSendToolOutput,
     RealtimeModelSendUserInput,
 )
-from .openai_realtime import OpenAIRealtimeWebSocketModel
+from .openai_realtime import OpenAIRealtimeWebSocketModel, _check_native_connection_available
 
 REJECTION_MESSAGE = DEFAULT_APPROVAL_REJECTION_MESSAGE
 
@@ -306,7 +306,8 @@ class RealtimeSession(RealtimeModelListener):
         if self._connect_task is not None:
             raise UserError("Realtime session is already connecting.")
         model_config["initial_model_settings"] = initial_model_settings
-        self._current_dispatch_snapshot = self._dispatch_snapshot_from_settings(
+        previous_dispatch_snapshot = self._current_dispatch_snapshot
+        initial_dispatch_snapshot = self._dispatch_snapshot_from_settings(
             self._current_agent,
             initial_model_settings,
         )
@@ -323,8 +324,13 @@ class RealtimeSession(RealtimeModelListener):
                 listener_registered = False
                 try:
                     # Check and register without suspending before connect starts.
-                    if isinstance(self._model, OpenAIRealtimeWebSocketModel):
-                        self._model._check_connection_available(model_config)
+                    if OpenAIRealtimeWebSocketModel in type(self._model).__mro__:
+                        _check_native_connection_available(
+                            cast(OpenAIRealtimeWebSocketModel, self._model), model_config
+                        )
+                    # Preserve agent updates completed while the connection task was queued.
+                    if self._current_dispatch_snapshot is previous_dispatch_snapshot:
+                        self._current_dispatch_snapshot = initial_dispatch_snapshot
                     self._model.add_listener(self)
                     listener_registered = True
                     await self._model.connect(model_config)

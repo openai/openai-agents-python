@@ -2,15 +2,20 @@
 
 import asyncio
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, create_autospec
 
 import pytest
 
+from agents.decorators import tool
 from agents.exceptions import UserError
 from agents.realtime import RealtimeAgent, RealtimeRunner
 from agents.realtime.events import RealtimeRawModelEvent
 from agents.realtime.model import RealtimeModel, RealtimeModelConfig, RealtimeModelListener
-from agents.realtime.model_events import RealtimeModelEvent, RealtimeModelOtherEvent
+from agents.realtime.model_events import (
+    RealtimeModelEvent,
+    RealtimeModelOtherEvent,
+    RealtimeModelToolCallEvent,
+)
 from agents.realtime.model_inputs import RealtimeModelSendEvent, RealtimeModelSendUserInput
 from agents.realtime.openai_realtime import OpenAIRealtimeSIPModel, OpenAIRealtimeWebSocketModel
 from agents.realtime.testing import ScriptedRealtimeModel
@@ -99,10 +104,30 @@ async def test_busy_session_never_registers_or_receives_events(busy_phase: str) 
 @pytest.mark.asyncio
 async def test_reentering_connected_session_keeps_its_existing_listener() -> None:
     model = _OfflineModel()
-    runner = RealtimeRunner(RealtimeAgent(name="owner"), model=model)
-    first = await runner.run(model_config={"api_key": "synthetic-key"})
+    calls: list[str] = []
+
+    @tool(name_override="shared_tool")
+    def initial_tool() -> str:
+        calls.append("initial override")
+        return "initial override"
+
+    @tool(name_override="shared_tool")
+    def current_tool() -> str:
+        calls.append("current agent")
+        return "current agent"
+
+    runner = RealtimeRunner(
+        RealtimeAgent(name="owner"), model=model, config={"async_tool_calls": False}
+    )
+    first = await runner.run(
+        model_config={
+            "api_key": "synthetic-key",
+            "initial_model_settings": {"tools": [initial_tool]},
+        }
+    )
     try:
         await first.enter()
+        await first.update_agent(RealtimeAgent(name="current", tools=[current_tool]))
         before = list(model.registered)
         with pytest.raises(AssertionError, match="Already connected"):
             await first.enter()
@@ -114,6 +139,12 @@ async def test_reentering_connected_session_keeps_its_existing_listener() -> Non
         event = first._event_queue.get_nowait()
         assert isinstance(event, RealtimeRawModelEvent)
         assert event.data.data == "still listening"
+        await model._emit_event(
+            RealtimeModelToolCallEvent(
+                name="shared_tool", call_id="after_rejected_entry", arguments="{}"
+            )
+        )
+        assert calls == ["current agent"]
     finally:
         await first.close()
         await asyncio.gather(*model.emissions)
@@ -315,3 +346,95 @@ async def test_failed_entry_releases_listener_before_next_connection_emits() -> 
         assert model.listeners == (second,)
     finally:
         await second.close()
+
+
+@pytest.mark.asyncio
+async def test_custom_entry_preserves_concurrent_agent_update() -> None:
+    model = _InterfaceOnlyModel()
+    calls: list[str] = []
+
+    @tool(name_override="shared_tool")
+    def original_tool() -> str:
+        calls.append("original agent")
+        return "original agent"
+
+    @tool(name_override="shared_tool")
+    def replacement_tool() -> str:
+        calls.append("replacement agent")
+        return "replacement agent"
+
+    runner = RealtimeRunner(
+        RealtimeAgent(name="original", tools=[original_tool]),
+        model=cast(RealtimeModel, model),
+        config={"async_tool_calls": False},
+    )
+    session = await runner.run()
+    entry = asyncio.create_task(session.enter())
+    update = asyncio.create_task(
+        session.update_agent(RealtimeAgent(name="replacement", tools=[replacement_tool]))
+    )
+    try:
+        await asyncio.gather(entry, update)
+        for listener in model.listeners:
+            await listener.on_event(
+                RealtimeModelToolCallEvent(
+                    name="shared_tool", call_id="after_concurrent_update", arguments="{}"
+                )
+            )
+        assert calls == ["replacement agent"]
+    finally:
+        await asyncio.gather(entry, update, return_exceptions=True)
+        await session.close()
+
+
+class _NativePrivateMethodModel(OpenAIRealtimeWebSocketModel):
+    def _check_connection_available(self, options: RealtimeModelConfig) -> None:
+        # This unrelated subclass method must not replace native admission.
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_path", ["session", "direct"])
+async def test_native_subclass_private_method_cannot_replace_busy_guard(entry_path: str) -> None:
+    model = _NativePrivateMethodModel()
+    runner = RealtimeRunner(RealtimeAgent(name="owner"), model=model)
+    connecting = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def first_key() -> str:
+        connecting.set()
+        await finish.wait()
+        raise RuntimeError("First connection stopped before networking.")
+
+    rejected_key = AsyncMock(side_effect=RuntimeError("Rejected credential callback ran."))
+    first = await runner.run(model_config={"api_key": first_key})
+    second = await runner.run(model_config={"api_key": rejected_key})
+    entry = asyncio.create_task(first.enter())
+    try:
+        await asyncio.wait_for(connecting.wait(), 2)
+        with pytest.raises(AssertionError, match="Already connected"):
+            if entry_path == "session":
+                await second.enter()
+            else:
+                await model.connect({"api_key": rejected_key})
+        rejected_key.assert_not_awaited()
+        assert model._listeners == [first]
+    finally:
+        finish.set()
+        await asyncio.gather(entry, return_exceptions=True)
+    assert model._listeners == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_type", [OpenAIRealtimeWebSocketModel, OpenAIRealtimeSIPModel])
+async def test_native_interface_stand_in_does_not_require_transport_state(
+    model_type: type[OpenAIRealtimeWebSocketModel],
+) -> None:
+    # An interface stand-in advertises a native type without acquiring native transport state.
+    model = create_autospec(model_type, instance=True, spec_set=True)
+    runner = RealtimeRunner(RealtimeAgent(name="custom"), model=model)
+    async with await runner.run(model_config={"call_id": "synthetic-call"}) as session:
+        await session.send_message("Hello")
+    model.connect.assert_awaited_once()
+    model.send_event.assert_awaited_once()
+    model.close.assert_awaited_once()
