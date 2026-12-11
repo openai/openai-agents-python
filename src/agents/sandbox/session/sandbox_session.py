@@ -27,7 +27,7 @@ from .events import SandboxSessionEvent, SandboxSessionFinishEvent, SandboxSessi
 from .manager import Instrumentation
 from .pty_types import PtyExecUpdate
 from .sandbox_session_state import SandboxSessionState
-from .sinks import ChainedSink, SandboxSessionBoundSink, _delivery_session
+from .sinks import ChainedSink, SandboxSessionBoundSink, _delivery_session, _iter_sink_leaves
 from .utils import (
     _best_effort_stream_len,
 )
@@ -245,14 +245,11 @@ class SandboxSession(BaseSandboxSession):
     def _bind_session_to_sinks(self) -> None:
         # Bind sinks to the *inner* session to avoid recursive instrumentation loops.
         for sink in self._instrumentation.sinks:
-            sinks: list[object]
-            if isinstance(sink, ChainedSink):
-                sinks = list(sink.sinks)
-            else:
-                sinks = [sink]
-            for s in sinks:
-                if isinstance(s, SandboxSessionBoundSink):
-                    s.bind(self._inner)
+            children = sink.sinks if isinstance(sink, ChainedSink) else [sink]
+            for child in children:
+                for leaf in _iter_sink_leaves(child):
+                    if isinstance(leaf, SandboxSessionBoundSink):
+                        leaf.bind(self._inner)
 
     @property
     def state(self) -> SandboxSessionState:

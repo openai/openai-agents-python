@@ -4,7 +4,7 @@ import abc
 import asyncio
 import io
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +64,14 @@ class EventSink(abc.ABC):
 
     @abc.abstractmethod
     async def handle(self, event: SandboxSessionEvent) -> None: ...
+
+
+_ChainDispatcher = Callable[[EventSink, SandboxSessionEvent], Awaitable[None]]
+
+# Only the current chain may delegate to the instrumentation that delivered it.
+_chain_dispatch: ContextVar[tuple[object, _ChainDispatcher] | None] = ContextVar(
+    "sandbox_audit_chain_dispatch", default=None
+)
 
 
 @runtime_checkable
@@ -194,7 +202,8 @@ class WorkspaceJsonlSink(EventSink):
 
                 Example:
                     Path("logs/events-{session_id}.jsonl")
-            max_bytes: Optional maximum replacement-file and pending-buffer size in bytes.
+            max_bytes: Optional maximum replacement-file size and total pending-buffer
+                size across sessions, in bytes.
                 The default `None` preserves unlimited delivery and whole-file reads.
                 Set a positive budget to bound acquisition of workload-modifiable logs.
                 Exceeding either budget clears pending events
@@ -238,12 +247,14 @@ class WorkspaceJsonlSink(EventSink):
         return Path(rendered)
 
     def bind(self, session: BaseSandboxSession) -> None:
-        self._session = _unwrap_session_wrapper(session)
-        relpath = self._resolve_relpath(self._session)
-        buffer = self._buffer_for(self._session)
-        buffer.relpath = relpath
-        if self.ephemeral:
-            self._session.register_persist_workspace_skip_path(relpath)
+        session = _unwrap_session_wrapper(session)
+        buffer = self._buffer_for(session)
+        relpath = self._resolve_relpath(session)
+        if relpath != buffer.relpath:
+            if self.ephemeral:
+                session.register_persist_workspace_skip_path(relpath)
+            buffer.relpath = relpath
+        self._session = session
 
     def _buffer_for(self, session: BaseSandboxSession) -> _WorkspaceBuffer:
         key = id(session)
@@ -258,13 +269,17 @@ class WorkspaceJsonlSink(EventSink):
                 sink._buffers.pop(key, None)
 
         buffer = _WorkspaceBuffer(self._resolve_relpath(session))
+        if self.ephemeral:
+            session.register_persist_workspace_skip_path(buffer.relpath)
         self._buffers[key] = (ref(session, discard), buffer)
         return buffer
 
     def _buffer_event(self, event: SandboxSessionEvent, buffer: _WorkspaceBuffer) -> bool:
         line = event_to_json_line(event).encode("utf-8")
-        if self.max_bytes is not None and len(buffer.data) + len(line) > self.max_bytes:
-            self._stop_at_limit()
+        if self.max_bytes is not None:
+            pending_bytes = sum(len(pending.data) for _, pending in self._buffers.values())
+            if pending_bytes + len(line) > self.max_bytes:
+                self._stop_at_limit()
         buffer.data.extend(line)
         buffer.seen += 1
 
@@ -345,10 +360,7 @@ class WorkspaceJsonlSink(EventSink):
             async with self._lock:
                 if self._disabled:
                     return
-                needs_binding = id(session) not in self._buffers
                 buffer = self._buffer_for(session)
-                if needs_binding and self.ephemeral:
-                    session.register_persist_workspace_skip_path(buffer.relpath)
                 if not self._buffer_event(event, buffer):
                     return
 
@@ -428,12 +440,22 @@ class ChainedSink(EventSink):
         self.payload_policy = None
 
     async def handle(self, event: SandboxSessionEvent) -> None:
-        # Fallback behavior if used directly (without Instrumentation unwrapping).
+        dispatch = _chain_dispatch.get()
         for sink in self.sinks:
-            await _handle_sink(self, sink, event)
+            if dispatch is not None and dispatch[0] is self:
+                await dispatch[1](sink, event)
+            else:
+                # Direct calls retain their existing forwarding behavior.
+                await _handle_sink(self, sink, event)
 
 
-async def _handle_sink(source: object, sink: EventSink, event: SandboxSessionEvent) -> None:
+async def _handle_sink(
+    source: object,
+    sink: EventSink,
+    event: SandboxSessionEvent,
+    *,
+    dispatch: _ChainDispatcher | None = None,
+) -> None:
     # Only the current owner can forward a session. A nested dispatch from another
     # instrumentation instance or chain keeps its own binding, even in a child task.
     delivery = _delivery_session.get()
@@ -444,7 +466,20 @@ async def _handle_sink(source: object, sink: EventSink, event: SandboxSessionEve
         and isinstance(sink, (CallbackSink, WorkspaceJsonlSink, ChainedSink))
         else None
     )
+    dispatch_token = _chain_dispatch.set(
+        (sink, dispatch) if dispatch is not None and isinstance(sink, ChainedSink) else None
+    )
     try:
         await sink.handle(event)
     finally:
+        _chain_dispatch.reset(dispatch_token)
         _delivery_session.reset(token)
+
+
+def _iter_sink_leaves(sink: EventSink) -> Iterator[EventSink]:
+    # Custom handle overrides remain ordinary sinks and receive a filtered event.
+    if isinstance(sink, ChainedSink) and type(sink).handle is ChainedSink.handle:
+        for inner in sink.sinks:
+            yield from _iter_sink_leaves(inner)
+    else:
+        yield sink

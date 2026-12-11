@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from agents.sandbox.errors import WorkspaceArchiveReadError
 from agents.sandbox.session import (
     CallbackSink,
     ChainedSink,
@@ -462,3 +463,438 @@ async def test_subclass_nested_delivery_uses_the_independent_workspace() -> None
         "chained",
         "task",
     ]
+
+
+@pytest.mark.asyncio
+async def test_nested_chain_applies_policies_at_each_leaf_and_preserves_order() -> None:
+    from agents.sandbox.session import EventPayloadPolicy, SandboxSessionFinishEvent
+
+    inner = MemorySession()
+    seen: list[tuple[str, SandboxSessionEvent, BaseSandboxSession]] = []
+
+    async def capture(name: str, e: SandboxSessionEvent, s: BaseSandboxSession) -> None:
+        await asyncio.sleep(0)
+        seen.append((name, e, s))
+
+    hidden = CallbackSink(lambda e, s: capture("hidden", e, s), mode="best_effort")
+    visible = CallbackSink(
+        lambda e, s: capture("visible", e, s),
+        mode="async",
+        payload_policy=EventPayloadPolicy(include_exec_output=True, max_stdout_chars=3),
+    )
+    metadata = CallbackSink(
+        lambda e, s: capture("metadata", e, s),
+        payload_policy=EventPayloadPolicy(include_write_len=True),
+    )
+    instrumentation = Instrumentation(
+        sinks=[ChainedSink(ChainedSink(hidden, visible), metadata)],
+        payload_policy=EventPayloadPolicy(include_exec_output=True),
+        payload_policy_by_op={
+            "exec": EventPayloadPolicy(include_exec_output=False, include_write_len=False)
+        },
+    )
+    wrapped = SandboxSession(inner, instrumentation=instrumentation)
+    original = SandboxSessionFinishEvent(
+        session_id=inner.state.session_id,
+        seq=1,
+        op="exec",
+        span_id="policy",
+        ok=True,
+        duration_ms=0,
+        stdout_bytes=b"synthetic-output",
+        data={"bytes": 42},
+    )
+
+    # Use the wrapper's public operation emission scope without starting a process.
+    async def execute(*args: object, **kwargs: object) -> ExecResult:
+        return ExecResult(stdout=b"synthetic-output", stderr=b"", exit_code=0)
+
+    inner.exec = execute  # type: ignore[method-assign]
+    await wrapped.exec("synthetic")
+    finishes = [(name, e, s) for name, e, s in seen if e.phase == "finish"]
+    assert [name for name, _, _ in finishes] == ["hidden", "visible", "metadata"]
+    assert all(s is inner for _, _, s in finishes)
+    assert [e.stdout for _, e, _ in finishes] == [None, "syn…", None]
+    seen.clear()
+    await instrumentation.emit(original)
+    assert [name for name, _, _ in seen] == ["hidden", "visible", "metadata"]
+    assert [e.data for _, e, _ in seen] == [{}, {}, {"bytes": 42}]
+    assert original.stdout_bytes == b"synthetic-output" and original.data == {"bytes": 42}
+
+
+@pytest.mark.asyncio
+async def test_nested_chain_uses_each_leaf_error_policy() -> None:
+    inner = MemorySession()
+    seen: list[str] = []
+
+    def fail(e: SandboxSessionEvent, s: BaseSandboxSession) -> None:
+        raise ValueError("synthetic failure")
+
+    ignored = CallbackSink(fail, on_error="ignore")
+    best_effort = CallbackSink(fail, mode="best_effort", on_error="raise")
+    final = CallbackSink(lambda e, s: seen.append("survived"))
+    instrumentation = Instrumentation(sinks=[ChainedSink(ChainedSink(ignored, best_effort), final)])
+    wrapped = SandboxSession(inner, instrumentation=instrumentation)
+    await wrapped.write(Path("synthetic"), io.BytesIO(b"a"))
+    assert seen == ["survived", "survived"]
+
+
+@pytest.mark.asyncio
+async def test_shared_workspace_pending_limit_applies_across_sessions() -> None:
+    from agents.sandbox.session.utils import event_to_json_line
+
+    first, second = MemorySession(), MemorySession()
+    first_event, second_event = event(first, "one"), event(second, "two")
+    budget = max(len(event_to_json_line(e).encode()) for e in (first_event, second_event))
+    sink = WorkspaceJsonlSink(flush_every=100, max_bytes=budget)
+    sink.bind(first)
+    await sink.handle(first_event)
+    sink.bind(second)
+    with pytest.raises(RuntimeError, match="delivery stopped"):
+        await sink.handle(second_event)
+    sink.bind(first)
+    await sink.handle(first_event)
+    assert not sink._buf and not first.files and not second.files
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [False, True])
+async def test_workspace_registration_failure_does_not_publish_state(late: bool) -> None:
+    first, second = MemorySession(), MemorySession()
+    sink = WorkspaceJsonlSink(ephemeral=True, mode="sync", on_error="raise")
+    sink.bind(first)
+    instrumentation = Instrumentation()
+    wrapper = SandboxSession(second, instrumentation=instrumentation)
+    instrumentation.add_sink(sink)
+    original_register = second.register_persist_workspace_skip_path
+    attempts = 0
+
+    def register(path: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ValueError("synthetic registration failure")
+        original_register(path)
+
+    second.register_persist_workspace_skip_path = register  # type: ignore[method-assign]
+    if late:
+        with pytest.raises(RuntimeError, match="sandbox event sink failed"):
+            await wrapper.write(Path("attempt"), io.BytesIO(b"a"))
+    else:
+        with pytest.raises(ValueError, match="registration failure"):
+            sink.bind(second)
+    assert not second.files
+    await sink.handle(event(first, "direct-survives"))
+    assert Path(f"logs/events-{first.state.session_id}.jsonl") in first.files
+    if late:
+        await wrapper.write(Path("retry"), io.BytesIO(b"b"))
+    else:
+        sink.bind(second)
+        await sink.handle(event(second, "retry"))
+    path = Path(f"logs/events-{second.state.session_id}.jsonl")
+    assert attempts == 2
+    assert path in second._persist_workspace_skip_relpaths()
+    assert len(second.files[path].splitlines()) == (2 if late else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_custom_chain_handle_keeps_filtered_view_and_independent_binding(
+    nested: bool,
+) -> None:
+    from agents.sandbox.session import SandboxSessionFinishEvent
+
+    origin, direct = MemorySession(), MemorySession()
+    seen: list[tuple[SandboxSessionEvent, BaseSandboxSession]] = []
+    callback = CallbackSink(lambda e, s: seen.append((e, s)))
+    callback.bind(direct)
+    hooks: list[SandboxSessionEvent] = []
+
+    class CustomChain(ChainedSink):
+        async def handle(self, e: SandboxSessionEvent) -> None:
+            hooks.append(e)
+            await super().handle(e)
+
+    custom = CustomChain(callback)
+    instrumentation = Instrumentation(sinks=[ChainedSink(custom) if nested else custom])
+    SandboxSession(origin, instrumentation=instrumentation)
+    original = SandboxSessionFinishEvent(
+        session_id=origin.state.session_id,
+        seq=1,
+        op="exec",
+        span_id="custom",
+        ok=True,
+        duration_ms=0,
+        stdout_bytes=b"synthetic-private-output",
+    )
+    await instrumentation.emit(original)
+    if nested:
+        assert len(hooks) == 1 and hooks[0].stdout_bytes is None
+        assert len(seen) == 1 and seen[0][0] == hooks[0] and seen[0][1] is direct
+    else:
+        # Released top-level dispatch skips the override and binds its child.
+        assert not hooks
+        assert len(seen) == 1 and seen[0][0].stdout_bytes is None and seen[0][1] is origin
+    assert original.stdout_bytes == b"synthetic-private-output"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["none", "error", "cancel"])
+async def test_workspace_budget_releases_only_flushed_events(failure: str) -> None:
+    from agents.sandbox.session.utils import event_to_json_line
+
+    first, second = MemorySession(), MemorySession()
+    a, b = event(first, "first"), event(second, "other")
+    budget = 2 * max(len(event_to_json_line(e).encode()) for e in (a, b))
+    sink = WorkspaceJsonlSink(max_bytes=budget)
+    sink.bind(first)
+    original_read = first.read
+    entered = asyncio.Event()
+
+    async def fail(path: Path, *, user: str | User | None = None) -> io.IOBase:
+        entered.set()
+        if failure == "cancel":
+            await asyncio.Event().wait()
+        raise OSError("synthetic read failure")
+
+    if failure != "none":
+        first.read = fail  # type: ignore[method-assign]
+        if failure == "cancel":
+            task = asyncio.create_task(sink.handle(a))
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(WorkspaceArchiveReadError):
+                await sink.handle(a)
+        first.read = original_read  # type: ignore[method-assign]
+    await sink.handle(a)
+    path = Path(f"logs/events-{first.state.session_id}.jsonl")
+    assert len(first.files[path].splitlines()) == (1 if failure == "none" else 2)
+    # A full budget is available after flushing; ordinary rebinding discards nothing.
+    sink.bind(second)
+    second.active = False
+    await sink.handle(b)
+    await sink.handle(b)
+    second.active = True
+    sink.bind(first)
+    with pytest.raises(RuntimeError, match="delivery stopped"):
+        await sink.handle(a)
+    assert len(first.files[path].splitlines()) == (1 if failure == "none" else 2)
+    assert not second.files
+
+
+@pytest.mark.asyncio
+async def test_workspace_budget_releases_garbage_collected_session() -> None:
+    import gc
+    import weakref
+
+    from agents.sandbox.session.utils import event_to_json_line
+
+    first, second = MemorySession(), MemorySession()
+    a, b = event(first, "first"), event(second, "other")
+    budget = 2 * max(len(event_to_json_line(e).encode()) for e in (a, b))
+    sink = WorkspaceJsonlSink(max_bytes=budget, flush_every=2)
+    sink.bind(first)
+    await sink.handle(a)
+    sink.bind(second)
+    old = weakref.ref(first)
+    del first
+    gc.collect()
+    assert old() is None
+    await sink.handle(b)
+    await sink.handle(b)
+    path = Path(f"logs/events-{second.state.session_id}.jsonl")
+    assert len(second.files[path].splitlines()) == 2
+
+
+@pytest.mark.asyncio
+async def test_workspace_relpath_change_registers_before_redirecting_pending_events() -> None:
+    inner = MemorySession()
+    old, new = Path("old.jsonl"), Path("new.jsonl")
+    sink = WorkspaceJsonlSink(workspace_relpath=old, ephemeral=True, flush_every=2)
+    sink.bind(inner)
+    await sink.handle(event(inner, "pending"))
+    sink.workspace_relpath = new
+    original_register = inner.register_persist_workspace_skip_path
+
+    def fail(path: Path) -> None:
+        raise ValueError("synthetic registration failure")
+
+    inner.register_persist_workspace_skip_path = fail  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="synthetic"):
+        sink.bind(inner)
+    await sink.handle(event(inner, "old-flush"))
+    assert [json.loads(line)["span_id"] for line in inner.files[old].splitlines()] == [
+        "pending",
+        "old-flush",
+    ]
+    assert new not in inner.files
+    inner.register_persist_workspace_skip_path = original_register  # type: ignore[method-assign]
+    sink.bind(inner)
+    await sink.handle(event(inner, "new-pending"))
+    await sink.handle(event(inner, "new-flush"))
+    assert new in inner._persist_workspace_skip_relpaths()
+    assert [json.loads(line)["span_id"] for line in inner.files[new].splitlines()] == [
+        "new-pending",
+        "new-flush",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("copy_event", [False, True])
+async def test_custom_chain_delegation_honors_leaf_policy_and_hook_edits(
+    nested: bool,
+    copy_event: bool,
+) -> None:
+    from agents.sandbox.session import EventPayloadPolicy, SandboxSessionFinishEvent
+
+    inner = MemorySession()
+    outbox = WorkspaceJsonlSink(
+        workspace_relpath=Path("audit.jsonl"),
+        mode="sync",
+        on_error="raise",
+        payload_policy=EventPayloadPolicy(include_exec_output=False).model_copy(deep=True),
+    )
+    # Nested custom chains did not bind their descendants in the release.
+    if nested:
+        outbox.bind(inner)
+    seen: list[SandboxSessionEvent] = []
+    hooks: list[SandboxSessionEvent] = []
+    callback = CallbackSink(lambda e, s: seen.append(e))
+    callback.bind(inner)
+
+    class CustomChain(ChainedSink):
+        async def handle(self, e: SandboxSessionEvent) -> None:
+            hooks.append(e.model_copy(deep=True))
+            forwarded = e.model_copy(deep=True) if copy_event else e
+            forwarded.data["hook"] = "kept"
+            if isinstance(forwarded, SandboxSessionFinishEvent):
+                forwarded.stderr_bytes = None
+                forwarded.stderr = None
+            await super().handle(forwarded)
+
+    custom = CustomChain(outbox, callback)
+    instrumentation = Instrumentation(
+        sinks=[ChainedSink(custom) if nested else custom],
+        payload_policy=EventPayloadPolicy(include_exec_output=True),
+    )
+    SandboxSession(inner, instrumentation=instrumentation)
+    original = SandboxSessionFinishEvent(
+        session_id=inner.state.session_id,
+        seq=1,
+        op="exec",
+        span_id="custom-policy",
+        ok=True,
+        duration_ms=0,
+        stdout_bytes=b"synthetic-private-stdout",
+        stderr_bytes=b"synthetic-private-stderr",
+    )
+    await instrumentation.emit(original)
+    record = json.loads(inner.files[Path("audit.jsonl")])
+    assert record["stdout"] is None and record["stderr"] is None
+    assert len(seen) == 1
+    assert isinstance(seen[0], SandboxSessionFinishEvent)
+    assert seen[0].stdout == "synthetic-private-stdout"
+    assert seen[0].stderr == (None if nested else "synthetic-private-stderr")
+    assert seen[0].data == ({"hook": "kept"} if nested else {})
+    assert len(hooks) == (1 if nested else 0)
+    assert original.data == {} and original.stderr_bytes == b"synthetic-private-stderr"
+
+
+@pytest.mark.asyncio
+async def test_custom_chain_delegation_keeps_order_leaf_errors_and_independent_dispatch() -> None:
+    from agents.sandbox.session import EventPayloadPolicy
+
+    origin, independent = MemorySession(), MemorySession()
+    order: list[str] = []
+    direct_seen: list[BaseSandboxSession] = []
+    direct = CallbackSink(lambda e, s: direct_seen.append(s))
+    direct.bind(independent)
+    unrelated = ChainedSink(direct)
+
+    def fail(e: SandboxSessionEvent, s: BaseSandboxSession) -> None:
+        order.append("failed")
+        raise ValueError("synthetic failure")
+
+    async def capture(e: SandboxSessionEvent, s: BaseSandboxSession) -> None:
+        await asyncio.sleep(0)
+        order.append("captured")
+        assert s is origin
+        e.data["mutated"] = True
+        await unrelated.handle(e)
+
+    seen: list[dict[str, object]] = []
+    first = CallbackSink(fail, on_error="ignore")
+    second = CallbackSink(capture, mode="best_effort")
+    third = CallbackSink(lambda e, s: seen.append(e.data.copy()), mode="async")
+    for sink in (first, second, third):
+        sink.bind(independent)
+
+    class CustomChain(ChainedSink):
+        async def handle(self, e: SandboxSessionEvent) -> None:
+            order.append("hook")
+            await super().handle(e.model_copy(deep=True))
+
+    custom = CustomChain(first, second, third)
+    instrumentation = Instrumentation(
+        sinks=[ChainedSink(custom)],
+        payload_policy=EventPayloadPolicy(include_write_len=False),
+    )
+    wrapped = SandboxSession(origin, instrumentation=instrumentation)
+    await wrapped.write(Path("synthetic"), io.BytesIO(b"a"))
+    assert order == ["hook", "failed", "captured"] * 2
+    assert direct_seen == [independent, independent]
+    assert all("bytes" not in data and "mutated" not in data for data in seen)
+    # The scoped dispatcher must not remain active for direct users after delivery.
+    with pytest.raises(ValueError, match="synthetic failure"):
+        await custom.handle(event(independent, "direct"))
+    assert order[-2:] == ["hook", "failed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_custom_chain_failure_restores_dispatch_scope(cancel: bool) -> None:
+    from agents.sandbox.session import EventPayloadPolicy
+
+    origin, direct = MemorySession(), MemorySession()
+    entered = asyncio.Event()
+    seen: list[tuple[dict[str, object], BaseSandboxSession]] = []
+    callback = CallbackSink(lambda e, s: seen.append((e.data.copy(), s)))
+    callback.bind(direct)
+
+    class CustomChain(ChainedSink):
+        fail = True
+
+        async def handle(self, e: SandboxSessionEvent) -> None:
+            if self.fail:
+                entered.set()
+                if cancel:
+                    await asyncio.Event().wait()
+                raise ValueError("synthetic hook failure")
+            await super().handle(e)
+
+    custom = CustomChain(callback)
+    instrumentation = Instrumentation(
+        sinks=[ChainedSink(custom)],
+        payload_policy=EventPayloadPolicy(include_write_len=False),
+    )
+    wrapper = SandboxSession(origin, instrumentation=instrumentation)
+    if cancel:
+        task = asyncio.create_task(wrapper.write(Path("attempt"), io.BytesIO(b"a")))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(RuntimeError, match="sandbox event sink failed"):
+            await wrapper.write(Path("attempt"), io.BytesIO(b"a"))
+    custom.fail = False
+    direct_event = event(direct, "direct").model_copy(update={"data": {"bytes": 42}})
+    await custom.handle(direct_event)
+    assert seen == [({"bytes": 42}, direct)]
+    await wrapper.write(Path("survivor"), io.BytesIO(b"b"))
+    assert len(seen) == 3
+    assert all("bytes" not in data and session is origin for data, session in seen[1:])

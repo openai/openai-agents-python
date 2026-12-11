@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from ...logger import log_tool_action_error
 from ..errors import OpName
 from .events import EventPayloadPolicy, SandboxSessionEvent, SandboxSessionFinishEvent
-from .sinks import ChainedSink, EventSink, _handle_sink
+from .sinks import ChainedSink, EventSink, _handle_sink, _iter_sink_leaves
 from .utils import _safe_decode
 
 logger = logging.getLogger(__name__)
@@ -38,16 +38,22 @@ class Instrumentation:
     async def emit(self, event: SandboxSessionEvent) -> None:
         for sink in self._sinks:
             if isinstance(sink, ChainedSink):
+                # Top-level groups have always been unwrapped, including subclasses.
                 for inner in sink.sinks:
-                    policy = self._policy_for(event.op, inner)
-                    per_sink_event = self._apply_policy(event, policy)
-                    # ChainedSink promises in-order delivery; ensure each sink completes
-                    # before moving on, regardless of inner sink.mode.
-                    await self._deliver_chained(inner, per_sink_event)
+                    await self._emit_chained(inner, event)
             else:
                 policy = self._policy_for(event.op, sink)
                 per_sink_event = self._apply_policy(event, policy)
                 await self._deliver(sink, per_sink_event)
+
+    async def _emit_chained(
+        self, sink: EventSink, event: SandboxSessionEvent, *, source: object | None = None
+    ) -> None:
+        for leaf in _iter_sink_leaves(sink):
+            policy = self._policy_for(event.op, leaf)
+            per_sink_event = self._apply_policy(event, policy)
+            # Complete each leaf before starting the next, regardless of mode.
+            await self._deliver_chained(leaf, per_sink_event, source=source)
 
     async def flush(self) -> None:
         pending = tuple(self._tasks)
@@ -137,7 +143,9 @@ class Instrumentation:
         else:
             raise AssertionError(f"unknown sink.mode: {sink.mode!r}")
 
-    async def _deliver_chained(self, sink: EventSink, event: SandboxSessionEvent) -> None:
+    async def _deliver_chained(
+        self, sink: EventSink, event: SandboxSessionEvent, *, source: object | None = None
+    ) -> None:
         """
         Deliver an event to a sink as part of a ChainedSink group.
 
@@ -145,8 +153,13 @@ class Instrumentation:
         observe side effects before earlier sinks complete. To uphold that, we always
         await completion here (ignoring sink.mode scheduling).
         """
+        owner = self if source is None else source
+
+        async def dispatch(child: EventSink, forwarded: SandboxSessionEvent) -> None:
+            await self._emit_chained(child, forwarded, source=sink)
+
         try:
-            await _handle_sink(self, sink, event)
+            await _handle_sink(owner, sink, event, dispatch=dispatch)
         except Exception as exc:
             force_no_raise = sink.mode == "best_effort"
             self._handle_sink_error(sink, event, exc, force_no_raise=force_no_raise)
