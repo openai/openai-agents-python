@@ -778,6 +778,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                     parsed = json.loads(message)
                     await self._handle_ws_event(parsed)
                 except json.JSONDecodeError as e:
+                    if _debug.DONT_LOG_MODEL_DATA:
+                        # The original error retains the frame in doc and traceback locals.
+                        e = json.JSONDecodeError(e.msg, "", 0)
                     await self._emit_event(
                         RealtimeModelExceptionEvent(
                             exception=e, context="Failed to parse WebSocket message as JSON"
