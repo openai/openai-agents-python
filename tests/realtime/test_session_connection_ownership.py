@@ -32,7 +32,7 @@ class _OfflineModel(OpenAIRealtimeWebSocketModel):
             asyncio.create_task(self._emit_event(RealtimeModelOtherEvent(data="admission")))
         )
 
-    async def _create_websocket_connection(self, **kwargs: Any) -> Any:
+    async def _create_websocket_connection(self, *args: Any, **kwargs: Any) -> Any:
         return self.socket
 
     async def _listen_for_messages(self) -> None:
