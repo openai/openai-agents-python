@@ -7,6 +7,7 @@ import json
 import tarfile
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import aiohttp
@@ -759,6 +760,94 @@ async def test_cloudflare_bound_resume_keeps_worker_after_running_wait(
     assert URL(http.ws_connect_calls[0]["url"]).host == "current.example"
     assert URL(http.ws_connect_calls[0]["url"]).raw_path.startswith("/team/worker/v1/sandbox/")
     assert http.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "close_failure"),
+    [
+        ("resume", False),
+        ("running", False),
+        ("exec", False),
+        ("pty", False),
+        ("delete", False),
+        ("resume", True),
+        ("delete", True),
+    ],
+)
+async def test_cloudflare_bound_resume_rejects_redirects_and_releases_response(
+    monkeypatch: pytest.MonkeyPatch, operation: str, close_failure: bool
+) -> None:
+    # Provider-wire doubles invoke aiohttp's redirect hook before any follow-up request.
+    traces: list[aiohttp.TraceConfig] = []
+    redirect = operation == "resume"
+    response_closed = False
+    attempts = 0
+
+    class RedirectResponse(_FakeResponse):
+        def close(self) -> None:
+            nonlocal response_closed
+            response_closed = True
+
+        async def __aenter__(self) -> _FakeResponse:
+            nonlocal attempts
+            if redirect:
+                attempts += 1
+                params = cast(aiohttp.TraceRequestRedirectParams, SimpleNamespace(response=self))
+                await traces[0].on_request_redirect[0](cast(Any, http), object(), params)
+            return self
+
+    class RedirectHttp(_FakeHttp):
+        async def close(self) -> None:
+            await super().close()
+            if close_failure:
+                raise RuntimeError("Synthetic close failure")
+
+        def _record(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            self.calls.append({"method": method, "url": url, **kwargs})
+            return RedirectResponse(json_body={"running": True})
+
+        async def ws_connect(self, url: str, **kwargs: Any) -> _FakeWebSocket:
+            self.ws_connect_calls.append({"url": url, **kwargs})
+            await RedirectResponse().__aenter__()
+            raise AssertionError("A bound redirect must stop before WebSocket setup")
+
+    http = RedirectHttp()
+
+    def make_http(**kwargs: Any) -> RedirectHttp:
+        traces.extend(kwargs["trace_configs"])
+        return http
+
+    monkeypatch.setattr(aiohttp, "ClientSession", make_http)
+    worker = "https://current.example/team/worker"
+    client = CloudflareSandboxClient(resume_worker_url=worker)
+    state = _make_state(worker_url=worker)
+    if operation == "resume":
+        with pytest.raises(ConfigurationError, match="must not redirect"):
+            await client.resume(state)
+        assert http.closed
+    else:
+        resumed = await client.resume(state)
+        redirect = True
+        expected_error = ExecTransportError if operation in {"exec", "pty"} else ConfigurationError
+        try:
+            with pytest.raises(expected_error) as exc_info:
+                if operation == "running":
+                    await resumed.running()
+                elif operation == "exec":
+                    await resumed.exec("printf", "ordinary", shell=False)
+                elif operation == "pty":
+                    await resumed.pty_exec_start("printf", "ordinary", shell=False)
+                else:
+                    await client.delete(resumed)
+            if operation == "delete":
+                assert "must not redirect" in str(exc_info.value)
+                assert http.closed
+        finally:
+            if not http.closed:
+                await resumed._inner._close_http()
+    assert attempts == 1
+    assert response_closed
 
 
 @pytest.mark.asyncio

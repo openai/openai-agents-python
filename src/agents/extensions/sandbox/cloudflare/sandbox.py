@@ -392,6 +392,24 @@ class _CloudflarePtyProcessEntry:
     exit_code: int | None = None
 
 
+class _CloudflareResumeRedirectError(ConfigurationError):
+    """A bound resume request attempted a redirect."""
+
+
+async def _reject_resume_redirect(
+    _session: aiohttp.ClientSession,
+    _context: object,
+    params: aiohttp.TraceRequestRedirectParams,
+) -> None:
+    params.response.close()
+    raise _CloudflareResumeRedirectError(
+        message="Cloudflare requests bound by resume_worker_url must not redirect",
+        error_code=ErrorCode.SANDBOX_CONFIG_INVALID,
+        op="start",
+        context={"backend": "cloudflare"},
+    )
+
+
 class CloudflareSandboxSession(BaseSandboxSession):
     """``BaseSandboxSession`` backed by a Cloudflare Worker over HTTP."""
 
@@ -459,7 +477,12 @@ class CloudflareSandboxSession(BaseSandboxSession):
             headers: dict[str, str] = {}
             if api_key := self._api_key or os.environ.get("CLOUDFLARE_SANDBOX_API_KEY"):
                 headers["Authorization"] = f"Bearer {api_key}"
-            self._http = aiohttp.ClientSession(headers=headers)
+            session_options: dict[str, Any] = {"headers": headers}
+            if self._resume_worker_url is not None:
+                trace = aiohttp.TraceConfig()
+                trace.on_request_redirect.append(_reject_resume_redirect)
+                session_options["trace_configs"] = [trace]
+            self._http = aiohttp.ClientSession(**session_options)
         return self._http
 
     def _url(self, path: str = "") -> str:
@@ -469,7 +492,6 @@ class CloudflareSandboxSession(BaseSandboxSession):
         if self._resume_worker_url is None:
             return request_url
 
-        valid = False
         try:
             worker = URL(base)
             sandbox = URL(resource)
@@ -493,7 +515,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
                 )
             )
         except ValueError:
-            pass
+            valid = False
         if not valid:
             raise ConfigurationError(
                 message="Cloudflare resume URL must preserve the configured Worker route",
@@ -843,6 +865,10 @@ class CloudflareSandboxSession(BaseSandboxSession):
                         "Failed to delete Cloudflare sandbox on shutdown: %s",
                         _cloudflare_http_error_message("DELETE /sandbox", resp.status, detail),
                     )
+        except _CloudflareResumeRedirectError:
+            with suppress(Exception):
+                await self._close_http()
+            raise
         except Exception as exc:
             if self._mount_transition_terminal:
                 if isinstance(exc, WorkspaceStopError):
@@ -1477,6 +1503,8 @@ class CloudflareSandboxSession(BaseSandboxSession):
                     return False
                 data = await resp.json()
                 return bool(data.get("running", False))
+        except _CloudflareResumeRedirectError:
+            raise
         except Exception:
             return False
 
@@ -1618,7 +1646,8 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
     ``resume_worker_url`` optionally binds resumed sessions to the current application's
     worker URL. Saved state must name the same worker, ignoring trailing slashes,
     and its sandbox ID must identify one nonempty URL path segment. The effective
-    request route must stay under the configured Worker's path.
+    request route must stay under the configured Worker's path; bound requests
+    reject redirects.
     Leaving it unset preserves legacy resume behavior, which trusts the saved URL.
     """
 
@@ -1753,7 +1782,12 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
         inner._resume_worker_url = self._resume_worker_url
         # Validate saved identity before running() can construct an HTTP client.
         inner._url()
-        reconnected = await inner.running()
+        try:
+            reconnected = await inner.running()
+        except _CloudflareResumeRedirectError:
+            with suppress(Exception):
+                await inner._close_http()
+            raise
         if not reconnected:
             state.workspace_root_ready = False
         inner._set_start_state_preserved(reconnected)
