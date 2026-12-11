@@ -31,9 +31,9 @@ if TYPE_CHECKING:
     from ..session.base_sandbox_session import BaseSandboxSession
 
 _COMMIT_REF_RE = re.compile(r"[0-9a-fA-F]{7,40}")
+_IS_WINDOWS = os.name == "nt"
 _OPEN_SUPPORTS_DIR_FD = os.open in os.supports_dir_fd
 _HAS_O_DIRECTORY = hasattr(os, "O_DIRECTORY")
-_IS_WINDOWS = os.name == "nt"
 
 
 def _absolute_without_symlink_resolution(path: Path) -> Path:
