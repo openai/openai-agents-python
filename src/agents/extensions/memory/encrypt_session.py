@@ -121,6 +121,14 @@ def _token_bytes(payload: str) -> bytes:
     raise InvalidToken
 
 
+def _scan_exhausted() -> RuntimeError:
+    return RuntimeError(
+        "EncryptedSession max_scan_items exhausted before a complete "
+        "history result could be established; increase max_scan_items "
+        "or reduce retained history."
+    )
+
+
 class EncryptedSession(SessionABC):
     """Encrypted wrapper for Session implementations with TTL-based expiration.
 
@@ -278,7 +286,25 @@ class EncryptedSession(SessionABC):
             except (InvalidToken, TypeError):
                 return False
 
-        raw: _CompactionSnapshot | None = await reader(limit, prune_prefix=is_expired)
+        raw: _CompactionSnapshot | None
+        if manual and self.max_scan_items is not None:
+            requested = resolve_session_limit(None, self.session_settings)
+            if requested is not None and requested < 0:
+                raise ValueError("limit must be non-negative when max_scan_items is set")
+            raw = await reader(limit, prune_prefix=is_expired, scan_limit=self.max_scan_items)
+            if raw is not None and len(raw.items) >= self.max_scan_items:
+                if requested is None or requested > self.max_scan_items:
+                    raise _scan_exhausted()
+                if not raw.complete:
+                    # A limited read can succeed on a larger store. Check its
+                    # scan budget before loading the complete rollback history.
+                    # Only the subsequent snapshot and fresh policy read may
+                    # authorize replacement, never this preliminary view.
+                    if requested > 0:
+                        await self.get_items()
+                    raw = await reader(limit, prune_prefix=is_expired)
+        else:
+            raw = await reader(limit, prune_prefix=is_expired)
         if raw is None:
             return None
         items: list[TResponseInputItem] = []
@@ -304,11 +330,7 @@ class EncryptedSession(SessionABC):
                     "Compaction history exceeds max_rollback_items; history was retained"
                 )
             if self.max_scan_items is not None and len(raw.items) >= self.max_scan_items:
-                raise RuntimeError(
-                    "EncryptedSession max_scan_items exhausted before a complete "
-                    "history result could be established; increase max_scan_items "
-                    "or reduce retained history."
-                )
+                raise _scan_exhausted()
 
         async def replace_suffix(start: int, output: list[TResponseInputItem]) -> bool:
             # Observed expired rows may be part of the selected raw suffix.
@@ -436,11 +458,7 @@ class EncryptedSession(SessionABC):
                     remaining -= len(encrypted_items)
                     next_window = min(next_window, remaining)
                     if next_window <= window:
-                        raise RuntimeError(
-                            "EncryptedSession max_scan_items exhausted before a complete "
-                            "history result could be established; increase max_scan_items "
-                            "or reduce retained history."
-                        )
+                        raise _scan_exhausted()
                 window = next_window
 
         reader = self.underlying_session.get_items

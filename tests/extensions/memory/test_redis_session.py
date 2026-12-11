@@ -4163,26 +4163,37 @@ async def test_repeated_manual_compaction_preserves_raw_output_policy(encryption
         await client.aclose()
 
 
+@pytest.mark.parametrize("encrypted", [False, True])
 async def test_manual_snapshot_rechecks_budget_after_prior_budget_read(
     monkeypatch: pytest.MonkeyPatch,
+    encrypted: bool,
 ) -> None:
     from types import SimpleNamespace
 
+    from cryptography.fernet import Fernet
+
+    from agents.extensions.memory.encrypt_session import EncryptedSession
     from agents.memory import OpenAIResponsesCompactionSession
 
     client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
     backend = RedisSession("manual-snapshot-budget", redis_client=client)
-    writer = RedisSession(backend.session_id, redis_client=client)
+    writer: Any = RedisSession(backend.session_id, redis_client=client)
     old: TResponseInputItem = {"role": "user", "content": "old"}
     late: TResponseInputItem = {"role": "user", "content": "late"}
     compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=[]))
-    session = OpenAIResponsesCompactionSession(
+    session: Any = OpenAIResponsesCompactionSession(
         backend.session_id,
         backend,
         client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
         compaction_mode="input",
         max_rollback_items=1,
     )
+    if encrypted:
+        # Only the transaction's row count can establish rollback overflow
+        # when the scan window is smaller than the rollback probe.
+        key = Fernet.generate_key().decode()
+        session = EncryptedSession(backend.session_id, session, key, max_scan_items=1)
+        writer = EncryptedSession(backend.session_id, writer, key)
     capture = RedisSession._get_manual_compaction_snapshot
 
     async def append_then_capture(self: RedisSession, *args: Any, **kwargs: Any) -> Any:
@@ -4190,7 +4201,7 @@ async def test_manual_snapshot_rechecks_budget_after_prior_budget_read(
         return await capture(self, *args, **kwargs)
 
     try:
-        await backend.add_items([old])
+        await writer.add_items([old])
         with monkeypatch.context() as patch:
             patch.setattr(RedisSession, "_get_manual_compaction_snapshot", append_then_capture)
             with pytest.raises(ValueError, match="exceeds max_rollback_items"):
@@ -4297,6 +4308,81 @@ async def test_manual_snapshot_preserves_logical_and_raw_budget_policies(
         else:
             compact.assert_not_awaited()
             assert await client.lrange(backend._messages_key, 0, -1) == before
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "size,limit,budget,expired,error",
+    [
+        (11, None, None, False, "max_scan_items"),
+        (10, None, None, False, "max_scan_items"),
+        (11, 12, None, False, "max_scan_items"),
+        (11, None, 20, False, "max_scan_items"),
+        (11, None, 10, False, "max_rollback_items"),
+        (11, 1, None, True, "max_scan_items"),
+        (11, 1, None, False, None),
+        (11, 10, None, False, None),
+        (9, None, None, False, None),
+    ],
+)
+async def test_outer_encryption_bounds_manual_snapshot_before_scan_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    size: int,
+    limit: int | None,
+    budget: int | None,
+    expired: bool,
+    error: str | None,
+) -> None:
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+    from agents.memory import OpenAIResponsesCompactionSession, SessionSettings
+
+    client = pytest.importorskip("fakeredis.aioredis").FakeRedis()
+    backend = RedisSession("outer-scan", redis_client=client)
+    summary: TResponseInputItem = {"role": "assistant", "content": "summary"}
+    compact = AsyncMock(return_value=SimpleNamespace(usage=None, output=[summary]))
+    compaction = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        backend,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+        max_rollback_items=budget,
+    )
+    key = Fernet.generate_key().decode()
+    clock = [1000]
+    monkeypatch.setattr("cryptography.fernet.time.time", lambda: clock[0])
+    session = EncryptedSession(backend.session_id, compaction, key, ttl=10, max_scan_items=10)
+    session.session_settings = SessionSettings(limit=limit)
+    history: list[TResponseInputItem] = [{"role": "user", "content": str(i)} for i in range(size)]
+    try:
+        await session.add_items(history)
+        if expired:
+            clock[0] += 11
+        before = await client.lrange(backend._messages_key, 0, -1)
+        if error is None:
+            await session.run_compaction({"force": True})
+            assert compact.call_args.kwargs["input"] == (history[-limit:] if limit else history)
+            assert await session.get_items(limit=10) == [summary]
+            return
+
+        snapshot = AsyncMock(wraps=backend._get_compaction_snapshot)
+        decrypt = Mock(wraps=session.cipher.decrypt)
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "_get_compaction_snapshot", snapshot)
+            patch.setattr(session.cipher, "decrypt", decrypt)
+            expected = RuntimeError if error == "max_scan_items" else ValueError
+            with pytest.raises(expected, match=error):
+                await session.run_compaction({"force": True})
+        compact.assert_not_awaited()
+        assert await client.lrange(backend._messages_key, 0, -1) == before
+        if error == "max_scan_items":
+            snapshot.assert_awaited_once()
+            assert snapshot.call_args.args[0] <= 10
+        assert decrypt.call_count <= 10
     finally:
         await client.aclose()
 

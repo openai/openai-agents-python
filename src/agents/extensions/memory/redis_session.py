@@ -779,6 +779,7 @@ class RedisSession(SessionABC):
         limit: int,
         *,
         prune_prefix: Callable[[TResponseInputItem], bool] | None = None,
+        rollback_limit: int | None = None,
     ) -> _CompactionSnapshot | None:
         # Keep subclass transforms and indexes on their existing Session methods.
         if type(self) is not RedisSession:
@@ -791,6 +792,10 @@ class RedisSession(SessionABC):
             result = await self._mutate_items([], snapshot_limit=limit)
         assert isinstance(result, tuple)
         total_length, raw_rows = result
+        # An encrypted scan may read fewer rows than the rollback threshold.
+        # Check the count from the same transaction, including concurrent appends.
+        if rollback_limit is not None and total_length >= rollback_limit:
+            raise ValueError("Compaction history exceeds max_rollback_items; history was retained")
         complete = total_length == len(raw_rows)
         try:
             items = [await self._deserialize_item(row) for row in raw_rows]
@@ -825,11 +830,13 @@ class RedisSession(SessionABC):
         limit: int,
         *,
         prune_prefix: Callable[[TResponseInputItem], bool] | None = None,
+        scan_limit: int | None = None,
     ) -> _CompactionSnapshot | None:
-        snapshot = await self._get_compaction_snapshot(limit, prune_prefix=prune_prefix)
-        if snapshot is not None and len(snapshot.items) >= limit:
-            raise ValueError("Compaction history exceeds max_rollback_items; history was retained")
-        return snapshot
+        return await self._get_compaction_snapshot(
+            limit if scan_limit is None else min(limit, scan_limit),
+            prune_prefix=prune_prefix,
+            rollback_limit=limit,
+        )
 
     async def _atomic_replace_items(self, items: list[TResponseInputItem]) -> bool:
         """Replace history in one transaction; return False for subclass-owned storage.
