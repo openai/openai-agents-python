@@ -1669,6 +1669,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 await fetch_pages() if for_call else await self._run_with_retries(fetch_pages)
             )
         except BaseException as error:
+            if isinstance(error, (KeyboardInterrupt, SystemExit, GeneratorExit)):
+                raise
             if (
                 for_call
                 and isinstance(self, MCPServerStreamableHttp)
