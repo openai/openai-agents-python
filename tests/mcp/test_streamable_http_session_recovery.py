@@ -1068,3 +1068,66 @@ async def test_default_retries_use_the_live_connection_after_backoff(monkeypatch
                 await asyncio.wait_for(pending, 3)
             assert peer.initializations == [None]
             assert peer.effects == []
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["converted-tool", "server-call"])
+@pytest.mark.parametrize(
+    "listing",
+    ["unique", "unrelated", "identical-duplicate", "changed-duplicate", "paginated-duplicate"],
+)
+async def test_recovered_tool_requires_one_matching_definition(direct, listing):
+    class RecoveryPeer(Peer):
+        async def handle(self, request):
+            if (
+                listing == "paginated-duplicate"
+                and request.method == "POST"
+                and request.headers.get("mcp-session-id") == "s2"
+            ):
+                data = json.loads(request.content)
+                if data["method"] == "tools/list":
+                    self.posts.append(("tools/list", "s2"))
+                    result = {"tools": [self.tools[0]]}
+                    if not data.get("params", {}).get("cursor"):
+                        result["nextCursor"] = "second"
+                    return http.Response(
+                        200,
+                        json={"jsonrpc": "2.0", "id": data["id"], "result": result},
+                        request=request,
+                    )
+            return await super().handle(request)
+
+    peer = RecoveryPeer()
+    async with peer.server(cache_tools_list=True, failure_error_function=None) as server:
+        context = RunContextWrapper(context=None)
+        agent = Agent(name="reader", mcp_servers=[server])
+        (tool,) = await agent.get_mcp_tools(context)
+        assert isinstance(tool, FunctionTool)
+        peer.expire = "resources/list"
+        with pytest.raises(MCPError):
+            await server.list_resources()
+        if listing == "unrelated":
+            peer.tools.append({"name": "other", "inputSchema": {"type": "object"}})
+        elif listing in ("identical-duplicate", "changed-duplicate"):
+            duplicate = dict(peer.tools[0])
+            if listing == "changed-duplicate":
+                duplicate["description"] = "different definition"
+            peer.tools.append(duplicate)
+
+        async def invoke():
+            if direct:
+                return await server.call_tool("record", {})
+            return await tool.on_invoke_tool(context, "{}")
+
+        if "duplicate" in listing:
+            with pytest.raises(UserError, match="ambiguous"):
+                await invoke()
+            assert ("tools/call", "s2") not in peer.posts
+            assert peer.effects == []
+        else:
+            await invoke()
+            assert peer.posts.count(("tools/call", "s2")) == 1
+            assert peer.effects == ["call"]
+        assert peer.posts.count(("tools/list", "s2")) == (
+            2 if listing == "paginated-duplicate" else 1
+        )
+    assert all(client.is_closed for client in peer.clients)
