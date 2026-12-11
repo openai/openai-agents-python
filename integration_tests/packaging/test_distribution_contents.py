@@ -25,6 +25,7 @@ def test_wheel_excludes_integration_tests_and_contains_runtime_modules() -> None
     assert "agents/py.typed" in members
     assert "agents/realtime/session.py" in members
     assert "agents/voice/pipeline.py" in members
+    assert "agents/extensions/a2a.py" in members
     assert "agents/extensions/models/any_llm_model.py" in members
     assert "agents/extensions/models/litellm_model.py" in members
     assert "agents/extensions/experimental/hosted_multi_agent/model.py" in members
@@ -105,6 +106,7 @@ def test_installed_distribution_requires_patched_mcp(mcp_version: str, allowed: 
         "agents.tool",
         "agents.tool_guardrails",
         "agents.tracing",
+        "agents.extensions.a2a",
         "agents.extensions.experimental.hosted_multi_agent",
     ],
 )

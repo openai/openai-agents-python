@@ -349,6 +349,10 @@
     }
   },
   "modules": {
+    "agents.extensions.a2a": {
+      "optional_bindings": {},
+      "optional_exports": {}
+    },
     "agents.extensions.memory": {
       "optional_bindings": {
         "AsyncSQLiteSession": "aiosqlite",
