@@ -1365,11 +1365,14 @@ async def start_streaming(
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
             )
-            all_input_guardrails = (
-                starting_agent.input_guardrails + (run_config.input_guardrails or [])
-                if current_turn == 0 and not is_resumed_state
-                else []
-            )
+            if current_turn == 0 and not is_resumed_state:
+                all_input_guardrails = starting_agent.input_guardrails + (
+                    run_config.input_guardrails or []
+                )
+                # Input preparation can change the configured checks before the first turn.
+                streamed_result._initial_input_guardrails_pending = bool(all_input_guardrails)
+            else:
+                all_input_guardrails = []
             sequential_guardrails = [g for g in all_input_guardrails if not g.run_in_parallel]
             parallel_guardrails = [g for g in all_input_guardrails if g.run_in_parallel]
             current_bindings = bind_public_agent(current_agent)
@@ -1386,6 +1389,7 @@ async def start_streaming(
                     context_wrapper,
                     streamed_result,
                     None,
+                    completes_initial_input=not parallel_guardrails,
                 )
                 for result in streamed_result.input_guardrail_results[
                     existing_input_guardrail_count:
@@ -1909,6 +1913,7 @@ async def start_streaming(
                         context_wrapper,
                         streamed_result,
                         current_span,
+                        completes_initial_input=not parallel_guardrails,
                     )
                     for result in streamed_result.input_guardrail_results:
                         if result.output.tripwire_triggered:
@@ -1937,6 +1942,7 @@ async def start_streaming(
                             context_wrapper,
                             streamed_result,
                             current_span,
+                            completes_initial_input=True,
                         )
                     )
                     track_input_guardrail_task(streamed_result._input_guardrails_task)

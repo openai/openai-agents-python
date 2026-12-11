@@ -3,6 +3,7 @@ import copy
 import json
 import sqlite3
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -946,6 +947,101 @@ async def test_redacted_callback_preserves_private_failed_stream_checkpoint(
         assert not any(
             item.get("type") == "function_call_output" for item in failed.to_input_list(mode=mode)
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancel", "exception", "pass"])
+async def test_initial_input_checkpoint_at_tool_approval(outcome: str) -> None:
+    verdict: asyncio.Future[GuardrailFunctionOutput] = asyncio.get_running_loop().create_future()
+    checks: list[str] = []
+    effects: list[str] = []
+
+    @input_guardrail(run_in_parallel=False)
+    async def first_check(ctx: Any, agent: Agent[Any], input: Any) -> GuardrailFunctionOutput:
+        checks.append("blocking")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    @input_guardrail
+    async def last_check(ctx: Any, agent: Agent[Any], input: Any) -> GuardrailFunctionOutput:
+        checks.append("parallel")
+        return await verdict
+
+    @tool(needs_approval=True)
+    def confirm() -> str:
+        effects.append("confirmed")
+        return "ok"
+
+    model = ScriptedModel(
+        [[get_function_tool_call("confirm", "{}", call_id="confirm-1")], [get_text_message("done")]]
+    )
+    agent = Agent(name="agent", model=model, tools=[confirm], input_guardrails=[first_check])
+    config = RunConfig(tracing_disabled=True, input_guardrails=[last_check])
+    result = Runner.run_streamed(agent, "confirm", run_config=config)
+
+    async def wait_for_approval() -> None:
+        while not result.interruptions:
+            await asyncio.sleep(0)
+
+    # Let the SDK publish the approval before the parallel check settles.
+    try:
+        await asyncio.wait_for(wait_for_approval(), timeout=5)
+        if outcome == "exception":
+            verdict.set_exception(RuntimeError("check failed"))
+        elif outcome == "pass":
+            verdict.set_result(GuardrailFunctionOutput(output_info=None, tripwire_triggered=False))
+    finally:
+        if not verdict.done():
+            verdict.cancel()
+        with (
+            pytest.raises(RuntimeError, match="check failed")
+            if outcome == "exception"
+            else nullcontext()
+        ):
+            async for _ in result.stream_events():
+                pass
+
+    assert checks == ["blocking", "parallel"]
+    assert len(result.interruptions) == 1
+    state = result.to_state()
+    state.approve(result.interruptions[0])
+    restored = await RunState.from_json(agent, state.to_json())
+    if outcome != "pass":
+        with pytest.raises(UserError, match="cannot be resumed"):
+            await Runner.run(agent, state, run_config=config)
+        with pytest.raises(UserError, match="cannot be resumed"):
+            await _run_session_resume(agent, restored, None, streamed=True)
+        assert not effects
+        assert len(model.calls) == 1
+    else:
+        resumed = await Runner.run(agent, restored, run_config=config)
+        assert resumed.final_output == "done"
+        assert effects == ["confirmed"]
+    assert checks == ["blocking", "parallel"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["immediate", "after_turn", "tripwire"])
+async def test_initial_input_checkpoint_before_validation(
+    stop: Literal["immediate", "after_turn", "tripwire"],
+) -> None:
+    @input_guardrail(run_in_parallel=False)
+    async def check(ctx: Any, agent: Agent[Any], input: Any) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    model = ScriptedModel([[get_text_message("unexpected")]])
+    agent = Agent(name="agent", model=model, input_guardrails=[check])
+    result = Runner.run_streamed(
+        agent, "original input", run_config=RunConfig(tracing_disabled=True)
+    )
+    if stop != "tripwire":
+        result.cancel(mode=stop)
+    with pytest.raises(InputGuardrailTripwireTriggered) if stop == "tripwire" else nullcontext():
+        async for _ in result.stream_events():
+            pass
+    state = await RunState.from_string(agent, result.to_state().to_string())
+    with pytest.raises(UserError, match="cannot be resumed"):
+        await Runner.run(agent, state, run_config=RunConfig(tracing_disabled=True))
+    assert not model.calls
 
 
 @pytest.mark.asyncio

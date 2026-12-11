@@ -2926,6 +2926,10 @@ class AgentRunner:
                     else copy_input_items(streamed_input)
                 ),
             )
+            # A stream can be cancelled before its background task starts.
+            streamed_result._initial_input_guardrails_pending = not is_resumed_state and bool(
+                starting_agent.input_guardrails or run_config.input_guardrails
+            )
             streamed_result._model_input_items = (
                 list(run_state._generated_items) if run_state is not None else []
             )
