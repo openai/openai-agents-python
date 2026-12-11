@@ -81,6 +81,7 @@ from ._unix_local_files import _UnixLocalFiles
 _USER_FILE_WORKER_SOURCE = inspect.getsource(_unix_local_file_ops)
 _DEFAULT_WORKSPACE_PREFIX = "sandbox-local-"
 _DEFAULT_MANIFEST_ROOT = cast(str, Manifest.model_fields["root"].default)
+_EXEC_CANCEL_GRACE_SECONDS = 1.0
 _PTY_READ_CHUNK_BYTES = 16_384
 _PTY_CHILD_SIGNAL_DEFAULTS = (signal.SIGINT, signal.SIGQUIT)
 _PTY_FD_CLOSE_GRACE_SECONDS = 0.1
@@ -116,6 +117,68 @@ _INCOMPLETE_CREATE_MESSAGE = (
     "contents. Inspect the destination before using update_file or removing it to retry; "
     "retrying Add File without inspection is unsafe."
 )
+
+
+def _stop_cancelled_exec(
+    launch: asyncio.Future[asyncio.subprocess.Process],
+) -> asyncio.subprocess.Process | None:
+    try:
+        proc = launch.result()
+    except (Exception, asyncio.CancelledError):
+        return None
+
+    # A detached process can hold the pipes open long after the leader was reaped.
+    # Check the child without consuming its exit status, even if asyncio's notification is late.
+    with suppress(OSError):
+        if proc.returncode is None and os.getpgid(proc.pid) == proc.pid:
+            if (
+                not hasattr(os, "waitid")
+                or os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+            ):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except PermissionError:
+                    proc.kill()
+
+    # Process.wait() can depend on both pipe readers reaching EOF. Process has no
+    # public API for closing just those readers without signaling the process again.
+    transport: asyncio.SubprocessTransport | None = getattr(proc, "_transport", None)
+    if transport is None:
+        return proc
+    for fd in (1, 2):
+        with suppress(Exception):
+            pipe = transport.get_pipe_transport(fd)
+            if pipe is not None:
+                pipe.close()
+    return proc
+
+
+async def _cancel_exec(launch: asyncio.Task[asyncio.subprocess.Process]) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _EXEC_CANCEL_GRACE_SECONDS
+
+    async def wait_until_deadline(
+        task: asyncio.Task[int] | asyncio.Task[asyncio.subprocess.Process],
+    ) -> None:
+        # asyncio.wait leaves the owned operation intact on repeated cancellation.
+        while not task.done() and loop.time() < deadline:
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({task}, timeout=deadline - loop.time())
+
+    await wait_until_deadline(launch)
+    if not launch.done():
+        launch.add_done_callback(_stop_cancelled_exec)
+        return
+
+    proc = _stop_cancelled_exec(launch)
+    if proc is not None and proc.returncode is None:
+        waiter = asyncio.create_task(proc.wait())
+        try:
+            await wait_until_deadline(waiter)
+            if waiter.done():
+                waiter.result()
+        finally:
+            waiter.cancel()
 
 
 def _mount_path_diagnostic_extra(mount_path: Path) -> dict[str, object]:
@@ -397,8 +460,9 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             env=env,
         )
 
-        try:
-            proc = await asyncio.create_subprocess_exec(
+        # Cancellation during pipe setup must not let asyncio kill just the leader.
+        launch = asyncio.create_task(
+            asyncio.create_subprocess_exec(
                 *exec_command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -406,16 +470,33 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                 env=env,
                 start_new_session=True,
             )
+        )
+        timed_out = False
+        try:
+            proc = await asyncio.shield(launch)
 
-            try:
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            except asyncio.TimeoutError as e:
+            async def communicate() -> tuple[bytes, bytes]:
+                nonlocal timed_out
                 try:
-                    # process tree cleanup
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
-                    pass
-                raise ExecTimeoutError(command=command, timeout_s=timeout, cause=e) from e
+                    return await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                except asyncio.TimeoutError as e:
+                    # Finish timeout handling before a later cancellation can intervene.
+                    timed_out = True
+                    with suppress(Exception):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    raise ExecTimeoutError(command=command, timeout_s=timeout, cause=e) from e
+
+            # Keep repeated cancellation out of wait_for's own cancellation handling.
+            output = asyncio.create_task(communicate())
+            try:
+                stdout, stderr = await asyncio.shield(output)
+            finally:
+                output.cancel()
+        except asyncio.CancelledError:
+            if not timed_out:
+                with suppress(Exception, asyncio.CancelledError):
+                    await _cancel_exec(launch)
+            raise
         except ExecTimeoutError:
             raise
         except Exception as e:
