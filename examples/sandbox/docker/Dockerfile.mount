@@ -32,16 +32,17 @@ RUN set -eux \
         apt-get install -y --no-install-recommends blobfuse2; \
     fi \
     && arch="$(dpkg --print-architecture)" \
+    && mp_version="1.26.0" \
     && case "$arch" in \
-        amd64) mp_arch="x86_64" ;; \
-        arm64) mp_arch="arm64" ;; \
+        amd64) mp_arch="x86_64"; mp_sha256="54e2e3624a883be6d92a1480aa328ecd2d9ab9ff0ee9cdb7f89a873d333838a8" ;; \
+        arm64) mp_arch="arm64"; mp_sha256="854d64721548f347ae3b57bbef62ff10bcdcb01cf42aeecd91380a574e27c9ad" ;; \
         *) echo "unsupported mount-s3 arch: $arch" >&2; exit 1 ;; \
     esac \
-    && url="https://s3.amazonaws.com/mountpoint-s3-release/latest/${mp_arch}/mount-s3.deb" \
-    && wget -O /tmp/mount-s3.deb "$url" \
-    && size="$(stat -c %s /tmp/mount-s3.deb)" \
-    && if [ "$size" -lt 100000 ]; then echo "download too small: $size bytes from $url" >&2; exit 1; fi \
-    && apt-get install -y /tmp/mount-s3.deb || (apt-get -f install -y && apt-get install -y /tmp/mount-s3.deb) \
+    && url="https://s3.amazonaws.com/mountpoint-s3-release/${mp_version}/${mp_arch}/mount-s3-${mp_version}-${mp_arch}.deb" \
+    && curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --output /tmp/mount-s3.deb "$url" \
+    && printf '%s  %s\n' "$mp_sha256" /tmp/mount-s3.deb | sha256sum --check --strict - \
+    && (apt-get install -y /tmp/mount-s3.deb || (apt-get -f install -y && apt-get install -y /tmp/mount-s3.deb)) \
     && mount-s3 --version \
     && arch="$(dpkg --print-architecture)" \
     && case "$arch" in \
