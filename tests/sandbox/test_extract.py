@@ -25,6 +25,7 @@ from agents.sandbox.sandboxes.unix_local import (
 from agents.sandbox.session.archive_extraction import (
     _open_zip_archive,
     validate_tar_archive_for_extraction,
+    validate_zipfile,
     zipfile_compatible_stream,
 )
 from agents.sandbox.session.archive_ops import extract_archive
@@ -175,6 +176,26 @@ def test_tar_validation_hashes_path_components_linearly(
     assert hashed_components <= 8 * (depth + 1)
 
 
+def test_zip_validation_hashes_path_components_linearly(monkeypatch: pytest.MonkeyPatch) -> None:
+    depth = 32
+    data = _zip_bytes(members={"/".join(["dir"] * depth + ["empty.txt"]): b""})
+    hashed_components = 0
+    original_hash = Path.__hash__
+
+    def counting_hash(path: Path) -> int:
+        nonlocal hashed_components
+        hashed_components += len(path.parts)
+        return original_hash(path)
+
+    # Count work on a small valid archive instead of relying on elapsed time.
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "__hash__", counting_hash)
+        with zipfile.ZipFile(data) as archive:
+            validate_zipfile(archive)
+
+    assert hashed_components <= 8 * (depth + 1)
+
+
 async def _assert_extract_rejects_member(
     tmp_path: Path,
     archive_name: str,
@@ -304,6 +325,60 @@ async def test_extract_tar_preserves_path_collision_errors(
     )
     assert not (workspace / "nested").exists()
     assert not (workspace / "file.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_extract_zip_accepts_repeated_and_late_directory_entries(tmp_path: Path) -> None:
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, mode="w") as archive:
+        for name, payload in [
+            ("nested/first.txt", b"first"),
+            ("nested/", b""),
+            ("./nested/", b""),
+            ("nested/second.txt", b"second"),
+        ]:
+            archive.writestr(name, payload)
+    data.seek(0)
+    session = _build_session(tmp_path)
+    await session.start()
+    try:
+        await session.extract("bundle.zip", data)
+    finally:
+        await session.shutdown()
+
+    workspace = Path(session.state.manifest.root)
+    assert (workspace / "nested/first.txt").read_bytes() == b"first"
+    assert (workspace / "nested/second.txt").read_bytes() == b"second"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entries", "expected_member", "expected_reason"),
+    [
+        (
+            {"a/b/child.txt": b"", "a": b"", "a/b": b""},
+            "a/b/child.txt",
+            "archive path descends through non-directory: a/b",
+        ),
+        (
+            {"a/child.txt": b"", "a": b"", "same.txt": b"", "./same.txt": b""},
+            "./same.txt",
+            "duplicate archive path: same.txt",
+        ),
+    ],
+)
+async def test_extract_zip_preserves_validation_error_order(
+    tmp_path: Path, entries: dict[str, bytes], expected_member: str, expected_reason: str
+) -> None:
+    workspace = await _assert_extract_rejects_member(
+        tmp_path,
+        "bundle.zip",
+        _zip_bytes(members=entries),
+        expected_member=expected_member,
+        expected_reason=expected_reason,
+    )
+    assert not (workspace / "a").exists()
+    assert not (workspace / "same.txt").exists()
 
 
 @pytest.mark.asyncio

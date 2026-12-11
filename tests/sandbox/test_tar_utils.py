@@ -80,6 +80,32 @@ def _safe_extract(raw: bytes, root: Path) -> None:
         safe_extract_tarfile(tar, root=root)
 
 
+@pytest.mark.parametrize("tar_format", [tarfile.PAX_FORMAT, tarfile.GNU_FORMAT])
+def test_snapshot_tar_validation_hashes_path_components_linearly(
+    monkeypatch: pytest.MonkeyPatch, tar_format: int
+) -> None:
+    depth = 32
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w", format=tar_format) as archive:
+        archive.addfile(tarfile.TarInfo(name="/".join(["dir"] * depth + ["empty.txt"])))
+    data.seek(0)
+    hashed_components = 0
+    original_hash = Path.__hash__
+
+    def counting_hash(path: Path) -> int:
+        nonlocal hashed_components
+        hashed_components += len(path.parts)
+        return original_hash(path)
+
+    # This validates the snapshot boundary without extracting or stressing the host.
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "__hash__", counting_hash)
+        with tarfile.open(fileobj=data, mode="r:*") as archive:
+            validate_tarfile(archive)
+
+    assert hashed_components <= 8 * (depth + 1)
+
+
 @pytest.mark.parametrize("use_root_fd", [False, True])
 def test_safe_extract_tarfile_windows_platform_compatibility(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_root_fd: bool
@@ -164,6 +190,43 @@ def test_validate_tar_bytes_rejects_member_under_non_directory_member() -> None:
         match="archive path descends through non-directory: nested",
     ):
         validate_tar_bytes(raw)
+
+
+def test_validate_tar_bytes_accepts_repeated_and_late_directory_entries() -> None:
+    raw = _tar_bytes(
+        _file("nested/first.txt", b"first"),
+        _dir("nested"),
+        _dir("./nested/"),
+        _file("nested/second.txt", b"second"),
+        _symlink("nested/link", "first.txt"),
+    )
+
+    validate_tar_bytes(raw, allow_external_symlink_targets=False)
+
+
+@pytest.mark.parametrize(
+    ("members", "expected_member", "expected_reason"),
+    [
+        (
+            (_file("a/b/child.txt"), _file("a"), _symlink("a/b", "sibling")),
+            "a/b/child.txt",
+            "archive path descends through symlink: a/b",
+        ),
+        (
+            (_file("a/child.txt"), _file("a"), _file("same.txt"), _file("./same.txt")),
+            "./same.txt",
+            "duplicate archive path: same.txt",
+        ),
+    ],
+)
+def test_validate_tar_bytes_preserves_validation_error_order(
+    members: tuple[_Member, ...], expected_member: str, expected_reason: str
+) -> None:
+    with pytest.raises(UnsafeTarMemberError) as exc_info:
+        validate_tar_bytes(_tar_bytes(*members))
+
+    assert exc_info.value.member == expected_member
+    assert exc_info.value.reason == expected_reason
 
 
 def test_validate_tar_bytes_rejects_absolute_symlink_target_in_strict_mode() -> None:
