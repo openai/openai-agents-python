@@ -86,6 +86,7 @@ from ..stream_events import (
     RawResponsesStreamEvent,
 )
 from ..tool import (
+    HostedMCPTool,
     ProgrammaticToolCallingTool,
     Tool,
     dispose_resolved_computers,
@@ -2447,6 +2448,13 @@ async def _record_stream_usage_on_error(
         raise
 
 
+def _has_hosted_mcp(tools: list[Tool], items: list[TResponseInputItem]) -> bool:
+    # A forwarded approval can trigger remote work even without a tool definition on this turn.
+    return any(isinstance(tool, HostedMCPTool) for tool in tools) or any(
+        isinstance(item, Mapping) and item.get("type") == "mcp_approval_response" for item in items
+    )
+
+
 def _prepare_request_input(
     items: list[TResponseInputItem],
     settings: ModelSettings,
@@ -2794,6 +2802,7 @@ async def run_single_turn_streamed(
         timeout=model_settings.timeout,
         failed_retry_attempts_out=stream_failed_retry_attempts,
         reported_usage=reported_usage,
+        has_hosted_mcp=_has_hosted_mcp(all_tools, filtered.input),
         replay_unsafe_request=any(
             isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
         ),
@@ -3262,6 +3271,7 @@ async def get_new_response(
             previous_response_id=previous_response_id,
             conversation_id=conversation_id,
             timeout=model_settings.timeout,
+            has_hosted_mcp=_has_hosted_mcp(all_tools, filtered.input),
             replay_unsafe_request=any(
                 isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
             ),

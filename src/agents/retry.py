@@ -111,6 +111,8 @@ class ModelRetryAdviceRequest:
     stream: bool
     previous_response_id: str | None = None
     conversation_id: str | None = None
+    has_hosted_mcp: bool = False
+    """Whether the request offers a hosted MCP tool or forwards an MCP approval response."""
 
 
 @dataclass

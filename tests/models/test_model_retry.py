@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextvars import ContextVar
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import httpx2
 import pytest
-from openai import APIConnectionError, APIStatusError, AsyncOpenAI, BadRequestError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, BadRequestError
 from openai.types.responses import ResponseFunctionCallArgumentsDeltaEvent, ResponseTextDeltaEvent
+from openai.types.responses.response_output_item import McpApprovalRequest
 from pydantic import ValidationError
 
-from agents import Agent, RunConfig, Runner
+from agents import Agent, HostedMCPTool, RunConfig, Runner
 from agents.exceptions import ModelBehaviorError, ModelTimeoutError
-from agents.items import ModelResponse, TResponseStreamEvent
+from agents.items import ModelResponse, TResponseInputItem, TResponseStreamEvent
 from agents.model_settings import ModelSettings
 from agents.models._openai_retry import get_openai_retry_advice
 from agents.models._retry_runtime import (
@@ -33,6 +35,7 @@ from agents.retry import (
     retry_policy_retries_all_transient_errors,
     retry_policy_retries_safe_transport_errors,
 )
+from agents.run_config import ModelInputData
 from agents.run_internal.model_retry import get_response_with_retry, stream_response_with_retry
 from agents.testing import ModelCall, ModelStep, ScriptedModel
 from agents.usage import Usage
@@ -524,6 +527,227 @@ async def test_programmatic_request_requires_replay_approval_for_runner_retry() 
         )
 
     assert calls == 1
+
+
+def _hosted_mcp_tool(require_approval: Literal["never", "always"] = "never") -> HostedMCPTool:
+    return HostedMCPTool(
+        tool_config={
+            "type": "mcp",
+            "server_label": "server",
+            "server_url": "https://example.invalid/mcp",
+            "require_approval": require_approval,
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "safety,streamed,approve,retry",
+    [
+        pytest.param("unknown", False, False, False, id="unknown"),
+        pytest.param("unknown", True, True, False, id="stream-unknown-with-approval"),
+        pytest.param("unknown", False, True, False, id="unknown-with-approval"),
+        pytest.param("safe", False, False, True, id="safe"),
+        pytest.param("safe", True, False, True, id="stream-safe"),
+        pytest.param("unsafe", False, False, False, id="unsafe"),
+        pytest.param("unsafe", False, True, True, id="approved"),
+        pytest.param("unsafe", True, True, False, id="stream-unsafe-with-approval"),
+    ],
+)
+async def test_hosted_mcp_replay_requires_evidence(
+    streamed: bool, safety: str, approve: bool, retry: bool
+) -> None:
+    error = _connection_error()
+    advice = ModelRetryAdvice(suggested=True, replay_safety=safety)
+    model = ScriptedModel(
+        [ModelStep.raise_error(error, retry_advice=advice), [get_text_message("ok")]]
+    )
+
+    def policy(context: RetryPolicyContext) -> RetryDecision:
+        assert not context.stateful_request
+        return RetryDecision(retry=True, approve_unsafe_replay=approve, delay=0)
+
+    agent = Agent(
+        name="test",
+        model=model,
+        tools=[_hosted_mcp_tool()],
+        model_settings=ModelSettings(retry=ModelRetrySettings(max_retries=1, policy=policy)),
+    )
+
+    async def invoke() -> Any:
+        if streamed:
+            result = Runner.run_streamed(agent, "start")
+            async for _ in result.stream_events():
+                pass
+            return result.final_output
+        return (await Runner.run(agent, "start")).final_output
+
+    if retry:
+        assert await invoke() == "ok"
+        assert len(model.calls) == 2
+    else:
+        with pytest.raises(APIConnectionError) as exc:
+            await invoke()
+        assert exc.value is error
+        assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward", [False, True])
+async def test_hosted_mcp_replay_uses_filtered_approval_input(forward: bool) -> None:
+    approval: TResponseInputItem = {
+        "type": "mcp_approval_response",
+        "approval_request_id": "req",
+        "approve": True,
+    }
+    message: TResponseInputItem = {"role": "user", "content": "next"}
+    model = ScriptedModel([ModelTimeoutError(1), [get_text_message("ok")]])
+    agent = Agent(
+        name="test",
+        model=model,
+        model_settings=ModelSettings(
+            retry=ModelRetrySettings(
+                max_retries=1, policy=retry_policies.network_error(), backoff={"initial_delay": 0}
+            )
+        ),
+    )
+    filtered: list[TResponseInputItem] = [approval] if forward else [message]
+    config = RunConfig(
+        call_model_input_filter=lambda _: ModelInputData(input=filtered, instructions=None)
+    )
+    if forward:
+        with pytest.raises(ModelTimeoutError):
+            await Runner.run(agent, [message], run_config=config)
+        assert len(model.calls) == 1
+    else:
+        assert (await Runner.run(agent, [approval], run_config=config)).final_output == "ok"
+        assert len(model.calls) == 2
+    assert model.calls[0].input == filtered
+
+
+@pytest.mark.asyncio
+async def test_hosted_mcp_approval_resume_does_not_replay_on_conversation_locked() -> None:
+    request = McpApprovalRequest(
+        id="req", type="mcp_approval_request", server_label="server", name="record", arguments="{}"
+    )
+    model = ScriptedModel([[request], _conversation_locked_error(), [get_text_message("ok")]])
+    agent = Agent(name="test", model=model, tools=[_hosted_mcp_tool("always")])
+    paused = await Runner.run(agent, "start", conversation_id="conv")
+    state = paused.to_state()
+    state.approve(paused.interruptions[0])
+
+    with pytest.raises(BadRequestError):
+        await Runner.run(agent, state)
+    assert len(model.calls) == 2
+    assert model.calls[-1].input == [
+        {"type": "mcp_approval_response", "approval_request_id": "req", "approve": True}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("current_header,expected_sends", [(False, 1), (True, 2)])
+async def test_hosted_mcp_resume_uses_only_current_retry_header(
+    current_header: bool, expected_sends: int
+) -> None:
+    # Exercise real HTTP exception chaining when the application resumes inside an except block.
+    approvals: list[list[dict[str, Any]]] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        items = json.loads(request.content)["input"]
+        approvals.append([i for i in items if i.get("type") == "mcp_approval_response"])
+        headers = {"x-should-retry": "true"} if current_header else {}
+        return httpx2.Response(500, headers=headers, json={"error": {"message": "failed"}})
+
+    request = McpApprovalRequest(
+        id="req", type="mcp_approval_request", server_label="server", name="record", arguments="{}"
+    )
+    agent = Agent(
+        name="test",
+        model=ScriptedModel([[request]]),
+        tools=[_hosted_mcp_tool("always")],
+        model_settings=ModelSettings(
+            retry=ModelRetrySettings(
+                max_retries=1,
+                policy=retry_policies.provider_suggested(),
+                backoff={"initial_delay": 0},
+            )
+        ),
+    )
+    paused = await Runner.run(agent, "start")
+    state = paused.to_state()
+    state.approve(paused.interruptions[0])
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
+        client = AsyncOpenAI(api_key="test", http_client=http_client)
+        config = RunConfig(model=OpenAIResponsesModel("test-model", openai_client=client))
+        unrelated = _status_error(503)
+        unrelated.response.headers["x-should-retry"] = "false" if current_header else "true"
+        try:
+            raise unrelated
+        except APIStatusError:
+            with pytest.raises(APIStatusError):
+                await Runner.run(agent, state, run_config=config)
+    assert (
+        approvals
+        == [[{"type": "mcp_approval_response", "approval_request_id": "req", "approve": True}]]
+        * expected_sends
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("failure", ["timeout", "stateful_500", "no_policy"])
+async def test_hosted_mcp_does_not_repeat_http_request(streamed: bool, failure: str) -> None:
+    # Count transport sends because the OpenAI client can retry inside a single model call.
+    sends = 0
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        nonlocal sends
+        sends += 1
+        assert json.loads(request.content)["tools"][0]["type"] == "mcp"
+        if failure == "timeout":
+            raise httpx2.ReadTimeout("timeout", request=request)
+        return httpx2.Response(500, json={"error": {"message": "server error"}})
+
+    retry = ModelRetrySettings(
+        max_retries=1, policy=retry_policies.provider_suggested(), backoff={"initial_delay": 0}
+    )
+    previous_id = "resp_prev" if failure == "stateful_500" else None
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
+        client = AsyncOpenAI(api_key="test", http_client=http_client)
+        agent = Agent(
+            name="test",
+            model=OpenAIResponsesModel("test-model", openai_client=client),
+            tools=[_hosted_mcp_tool()],
+            model_settings=ModelSettings(retry=None if failure == "no_policy" else retry),
+        )
+        with pytest.raises(APITimeoutError if failure == "timeout" else APIStatusError):
+            if streamed:
+                result = Runner.run_streamed(agent, "start", previous_response_id=previous_id)
+                async for _ in result.stream_events():
+                    pass
+            else:
+                await Runner.run(agent, "start", previous_response_id=previous_id)
+    assert sends == 1
+
+
+@pytest.mark.parametrize(
+    "hosted,header,expected", [(False, None, "safe"), (True, None, None), (True, "true", "safe")]
+)
+def test_stateful_http_retry_advice_for_hosted_mcp(
+    hosted: bool, header: str | None, expected: str | None
+) -> None:
+    error = _status_error(500)
+    if header:
+        error.response.headers["x-should-retry"] = header
+    advice = get_openai_retry_advice(
+        ModelRetryAdviceRequest(
+            error=error, attempt=1, stream=False, conversation_id="conv", has_hosted_mcp=hosted
+        )
+    )
+    assert advice is not None and advice.suggested
+    assert advice.replay_safety == expected
 
 
 def test_get_openai_retry_advice_returns_none_for_non_retryable_status() -> None:
