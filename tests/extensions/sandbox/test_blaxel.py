@@ -4243,6 +4243,150 @@ class TestCoerceExecTimeout:
 
 class TestDriveMounts:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["activate", "restore_after_snapshot"])
+    @pytest.mark.parametrize(
+        "options,expected_read_only",
+        [
+            ({}, False),
+            ({"drive_read_only": False}, False),
+            ({"drive_read_only": True}, True),
+            ({"drive_read_only": True, "read_only": False}, True),
+        ],
+    )
+    async def test_drive_mode_survives_manifest_roundtrip(
+        self, operation: str, options: dict[str, bool], expected_read_only: bool
+    ) -> None:
+        from types import SimpleNamespace
+
+        from agents.extensions.sandbox.blaxel.mounts import (
+            BlaxelDriveMount,
+            BlaxelDriveMountStrategy,
+        )
+
+        # This double observes provider mount options, which scripted sessions do not expose.
+        fake = _FakeSandboxInstance()
+        provider_mount = AsyncMock(return_value=SimpleNamespace(success=True))
+        fake.drives.mount = provider_mount  # type: ignore[method-assign]
+        strategy = BlaxelDriveMountStrategy()
+        mount = BlaxelDriveMount(
+            drive_name="test-drive",
+            drive_mount_path="/mnt/data",
+            drive_path="/reports",
+            mount_strategy=strategy,
+            **options,
+        )
+        manifest = Manifest(entries={"data": mount})
+        restored = Manifest.model_validate_json(manifest.model_dump_json()).entries["data"]
+        session = _make_session(fake)
+        if operation == "activate":
+            await strategy.activate(restored, session, Path("/workspace/data"), Path("/workspace"))
+        else:
+            await strategy.restore_after_snapshot(restored, session, Path("/workspace/data"))
+
+        if expected_read_only:
+            provider_mount.assert_awaited_once_with(
+                "test-drive", "/mnt/data", "/reports", read_only=True
+            )
+        else:
+            provider_mount.assert_awaited_once_with("test-drive", "/mnt/data", "/reports")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["activate", "restore_after_snapshot"])
+    @pytest.mark.parametrize("read_only", [None, False, True])
+    async def test_drive_mode_with_legacy_client(
+        self, operation: str, read_only: bool | None
+    ) -> None:
+        from agents.extensions.sandbox.blaxel.mounts import (
+            BlaxelDriveMount,
+            BlaxelDriveMountStrategy,
+        )
+
+        fake = _FakeSandboxInstance()
+        session = _make_session(fake)
+        strategy = BlaxelDriveMountStrategy()
+        options = {} if read_only is None else {"drive_read_only": read_only}
+        mount = BlaxelDriveMount(drive_name="test-drive", mount_strategy=strategy, **options)
+
+        async def attach() -> None:
+            if operation == "activate":
+                await strategy.activate(mount, session, Path("/workspace/data"), Path("/workspace"))
+            else:
+                await strategy.restore_after_snapshot(mount, session, Path("/workspace/data"))
+
+        if read_only:
+            with pytest.raises(MountConfigError, match="drive mount failed"):
+                await attach()
+            assert fake.drives.mount_calls == []
+        else:
+            await attach()
+            assert fake.drives.mount_calls == [("test-drive", "/workspace/data", "/")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["activate", "restore_after_snapshot"])
+    @pytest.mark.parametrize("read_only", [False, True])
+    @pytest.mark.parametrize("as_dict", [False, True])
+    async def test_drive_rejects_provider_failure(
+        self, operation: str, read_only: bool, as_dict: bool
+    ) -> None:
+        from types import SimpleNamespace
+
+        from agents.extensions.sandbox.blaxel.mounts import (
+            BlaxelDriveMount,
+            BlaxelDriveMountStrategy,
+        )
+
+        fake = _FakeSandboxInstance()
+        result = {"success": False} if as_dict else SimpleNamespace(success=False)
+        provider_mount = AsyncMock(return_value=result)
+        fake.drives.mount = provider_mount  # type: ignore[method-assign]
+        session = _make_session(fake)
+        strategy = BlaxelDriveMountStrategy()
+        mount = BlaxelDriveMount(
+            drive_name="test-drive", drive_read_only=read_only, mount_strategy=strategy
+        )
+        with pytest.raises(MountConfigError, match="drive mount failed"):
+            if operation == "activate":
+                await strategy.activate(mount, session, Path("/workspace/data"), Path("/workspace"))
+            else:
+                await strategy.restore_after_snapshot(mount, session, Path("/workspace/data"))
+        provider_mount.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["activate", "restore_after_snapshot"])
+    @pytest.mark.parametrize("response_key", [None, "readOnly", "read_only"])
+    async def test_read_only_drive_rejects_explicit_writable_response(
+        self, operation: str, response_key: str | None
+    ) -> None:
+        from types import SimpleNamespace
+
+        from agents.extensions.sandbox.blaxel.mounts import (
+            BlaxelDriveMount,
+            BlaxelDriveMountStrategy,
+        )
+
+        fake = _FakeSandboxInstance()
+        result = (
+            {"success": True, response_key: False}
+            if response_key
+            else SimpleNamespace(success=True, read_only=False)
+        )
+        provider_mount = AsyncMock(return_value=result)
+        fake.drives.mount = provider_mount  # type: ignore[method-assign]
+        session = _make_session(fake)
+        strategy = BlaxelDriveMountStrategy()
+        mount = BlaxelDriveMount(
+            drive_name="test-drive", drive_read_only=True, mount_strategy=strategy
+        )
+        with pytest.raises(MountConfigError, match="drive mount failed"):
+            if operation == "activate":
+                await strategy.activate(mount, session, Path("/workspace/data"), Path("/workspace"))
+            else:
+                await strategy.restore_after_snapshot(mount, session, Path("/workspace/data"))
+        provider_mount.assert_awaited_once_with(
+            "test-drive", "/workspace/data", "/", read_only=True
+        )
+
+    @pytest.mark.asyncio
     async def test_attach_drive_success(self) -> None:
         from agents.extensions.sandbox.blaxel.mounts import BlaxelDriveMountConfig, _attach_drive
 
