@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from agents.exceptions import UserError
+from agents.realtime.model import RealtimeModelConfig
 from agents.realtime.openai_realtime import OpenAIRealtimeSIPModel
 
 
@@ -54,3 +55,36 @@ async def test_sip_model_requires_call_id() -> None:
 
     with pytest.raises(UserError):
         await model.connect({"api_key": "sk-test", "initial_model_settings": {}})
+
+
+@pytest.mark.asyncio
+async def test_sip_connect_snapshots_options_before_credential_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dummy_ws = _DummyWebSocket()
+    captured: dict[str, object] = {}
+
+    async def fake_connect(url: str, **kwargs):
+        captured["url"] = url
+        captured["headers"] = kwargs["additional_headers"]
+        return dummy_ws
+
+    async def key() -> str:
+        options["url"] = "wss://changed.invalid/realtime"
+        options["headers"] = {"X-Changed": "synthetic"}
+        return "synthetic-key"
+
+    monkeypatch.setattr("agents.realtime.openai_realtime.websockets.connect", fake_connect)
+    options: RealtimeModelConfig = {
+        "call_id": "synthetic-call",
+        "api_key": key,
+        "url": "wss://original.invalid/realtime",
+    }
+    model = OpenAIRealtimeSIPModel()
+    try:
+        await model.connect(options)
+        assert captured["url"] == "wss://original.invalid/realtime"
+        assert captured["headers"] == {"Authorization": "Bearer synthetic-key"}
+        assert options["url"] == "wss://changed.invalid/realtime"
+    finally:
+        await model.close()

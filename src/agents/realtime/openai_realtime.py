@@ -598,7 +598,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
     def _pending_response_create_event_id(self) -> str | None:
         return self._response_create_sequencer.pending_response_create_event_id
 
-    def _check_connection_available(self) -> None:
+    def _check_connection_available(self, options: RealtimeModelConfig) -> None:
         if (
             self._connection_attempt_active
             or self._websocket is not None
@@ -608,7 +608,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def connect(self, options: RealtimeModelConfig) -> None:
         """Establish a connection to the model and keep it alive."""
-        self._check_connection_available()
+        self._check_connection_available(options)
         previous_model = self.model
         self._connection_attempt_active = True
 
@@ -2013,11 +2013,14 @@ class OpenAIRealtimeSIPModel(OpenAIRealtimeWebSocketModel):
         model = OpenAIRealtimeWebSocketModel()
         return model._get_session_config(merged_settings)
 
-    async def connect(self, options: RealtimeModelConfig) -> None:
+    def _check_connection_available(self, options: RealtimeModelConfig) -> None:
         call_id = options.get("call_id")
         if not call_id:
             raise UserError("OpenAIRealtimeSIPModel requires `call_id` in the model configuration.")
 
+        super()._check_connection_available(options)
+
+    async def connect(self, options: RealtimeModelConfig) -> None:
         sip_options = options.copy()
         await super().connect(sip_options)
 

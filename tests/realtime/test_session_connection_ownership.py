@@ -1,16 +1,18 @@
 """Offline checks for listener admission at the native transport's busy boundary."""
 
 import asyncio
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 
+from agents.exceptions import UserError
 from agents.realtime import RealtimeAgent, RealtimeRunner
 from agents.realtime.events import RealtimeRawModelEvent
-from agents.realtime.model import RealtimeModelListener
+from agents.realtime.model import RealtimeModel, RealtimeModelConfig, RealtimeModelListener
 from agents.realtime.model_events import RealtimeModelEvent, RealtimeModelOtherEvent
-from agents.realtime.openai_realtime import OpenAIRealtimeWebSocketModel
+from agents.realtime.model_inputs import RealtimeModelSendEvent, RealtimeModelSendUserInput
+from agents.realtime.openai_realtime import OpenAIRealtimeSIPModel, OpenAIRealtimeWebSocketModel
 from agents.realtime.testing import ScriptedRealtimeModel
 
 
@@ -173,3 +175,143 @@ async def test_custom_model_preserves_events_during_connect_and_reuse() -> None:
         assert model.listeners == (observer,)
     assert observer.on_event.await_count == 2
     assert len(model.connect_calls) == model.close_calls == 2
+
+
+class _InterfaceOnlyModel:
+    # This model deliberately implements only the released public model interface.
+    def __init__(self) -> None:
+        self.listeners: list[RealtimeModelListener] = []
+        self.sent_events: list[RealtimeModelSendEvent] = []
+        self.close_calls = 0
+
+    def add_listener(self, listener: RealtimeModelListener) -> None:
+        self.listeners.append(listener)
+
+    def remove_listener(self, listener: RealtimeModelListener) -> None:
+        self.listeners.remove(listener)
+
+    async def connect(self, options: RealtimeModelConfig) -> None:
+        for listener in self.listeners:
+            await listener.on_event(RealtimeModelOtherEvent(data="custom startup"))
+
+    async def send_event(self, event: RealtimeModelSendEvent) -> None:
+        self.sent_events.append(event)
+
+    async def close(self) -> None:
+        self.close_calls += 1
+
+
+class _RegisteredInterfaceOnlyModel(_InterfaceOnlyModel):
+    pass
+
+
+RealtimeModel.register(_RegisteredInterfaceOnlyModel)
+
+
+class _CustomPrivateMethodModel(_InterfaceOnlyModel):
+    def _check_connection_available(self) -> None:
+        raise AssertionError("The custom model's private method must remain unused.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_type", [_InterfaceOnlyModel, _RegisteredInterfaceOnlyModel, _CustomPrivateMethodModel]
+)
+async def test_custom_model_does_not_require_private_admission_hook(
+    model_type: type[_InterfaceOnlyModel],
+) -> None:
+    model = model_type()
+    observer = AsyncMock(spec=RealtimeModelListener)
+    model.add_listener(observer)
+    runner = RealtimeRunner(RealtimeAgent(name="custom"), model=cast(RealtimeModel, model))
+    for _ in range(2):
+        async with await runner.run() as session:
+            event = await anext(session.__aiter__())
+            assert isinstance(event, RealtimeRawModelEvent)
+            assert event.data.data == "custom startup"
+            await session.send_message("Hello")
+        assert model.listeners == [observer]
+    assert len(model.sent_events) == model.close_calls == 2
+    assert all(isinstance(event, RealtimeModelSendUserInput) for event in model.sent_events)
+    assert observer.on_event.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy_phase", ["connecting", "connected"])
+async def test_busy_sip_session_preserves_missing_call_id_error(
+    monkeypatch: pytest.MonkeyPatch, busy_phase: str
+) -> None:
+    # Native admission and SIP validation must run; only the network boundary is replaced.
+    model = OpenAIRealtimeSIPModel()
+    socket = AsyncMock()
+    socket_closed = asyncio.Event()
+    monkeypatch.setattr(model, "_create_websocket_connection", AsyncMock(return_value=socket))
+    monkeypatch.setattr(model, "_listen_for_messages", socket_closed.wait)
+    monkeypatch.setattr(model, "_update_session_config", AsyncMock())
+    connecting = asyncio.Event()
+    finish_connect = asyncio.Event()
+
+    async def key() -> str:
+        connecting.set()
+        await finish_connect.wait()
+        return "synthetic-key"
+
+    runner = RealtimeRunner(RealtimeAgent(name="SIP"), model=model)
+    first = await runner.run(model_config={"call_id": "synthetic-call", "api_key": key})
+    missing_call_id = await runner.run(model_config={"api_key": "synthetic-key"})
+    valid_busy = await runner.run(
+        model_config={"call_id": "synthetic-call", "api_key": "synthetic-key"}
+    )
+    entry = asyncio.create_task(first.enter())
+    try:
+        await asyncio.wait_for(connecting.wait(), 2)
+        if busy_phase == "connected":
+            finish_connect.set()
+            await asyncio.wait_for(entry, 2)
+        with pytest.raises(UserError, match="requires `call_id`"):
+            await missing_call_id.enter()
+        with pytest.raises(AssertionError, match="Already connected"):
+            await valid_busy.enter()
+        assert model._listeners == [first]
+        assert missing_call_id._event_queue.empty()
+        assert valid_busy._event_queue.empty()
+        finish_connect.set()
+        await asyncio.wait_for(entry, 2)
+        assert model._websocket is socket
+        socket.close.assert_not_awaited()
+    finally:
+        finish_connect.set()
+        await asyncio.gather(entry, return_exceptions=True)
+        await first.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_entry_releases_listener_before_next_connection_emits() -> None:
+    class FailThenConnectModel(ScriptedRealtimeModel):
+        # Controlled immediate failure exposes ordering between two connection tasks.
+        attempts = 0
+
+        async def connect(self, options: RealtimeModelConfig) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise ValueError("first connection failed")
+            await super().connect(options)
+
+    model = FailThenConnectModel(connect_events=[RealtimeModelOtherEvent(data="second startup")])
+    runner = RealtimeRunner(RealtimeAgent(name="custom"), model=model)
+    first = await runner.run()
+    second = await runner.run()
+    try:
+        first_result, second_result = await asyncio.gather(
+            first.enter(), second.enter(), return_exceptions=True
+        )
+        assert isinstance(first_result, ValueError)
+        assert str(first_result) == "first connection failed"
+        assert second_result is second
+        assert first._event_queue.empty()
+        event = await anext(second.__aiter__())
+        assert isinstance(event, RealtimeRawModelEvent)
+        assert event.data.data == "second startup"
+        assert model.listeners == (second,)
+    finally:
+        await second.close()

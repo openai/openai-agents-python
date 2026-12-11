@@ -151,13 +151,6 @@ class RealtimeModelConfig(TypedDict):
 class RealtimeModel(abc.ABC):
     """Interface for connecting to a realtime model and sending/receiving events."""
 
-    def _check_connection_available(self) -> None:
-        """Reject a busy transport before session listener registration, without suspending.
-
-        Custom models retain their existing connect and listener behavior by default.
-        """
-        return None
-
     @abc.abstractmethod
     async def connect(self, options: RealtimeModelConfig) -> None:
         """Establish a connection to the model and keep it alive."""

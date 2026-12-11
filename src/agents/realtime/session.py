@@ -98,6 +98,7 @@ from .model_inputs import (
     RealtimeModelSendToolOutput,
     RealtimeModelSendUserInput,
 )
+from .openai_realtime import OpenAIRealtimeWebSocketModel
 
 REJECTION_MESSAGE = DEFAULT_APPROVAL_REJECTION_MESSAGE
 
@@ -313,20 +314,24 @@ class RealtimeSession(RealtimeModelListener):
         # Credential callbacks can start nested sessions or shield a child close().
         # Keep enclosing attempts visible to those tasks without retaining sessions.
         self._connect_scope = object()
-        listener_registered = False
         try:
 
             async def connect_model() -> None:
-                nonlocal listener_registered
                 # Eager factories can execute user callbacks before create_task returns.
                 self._connect_task = asyncio.current_task()
                 token = _CONNECT_SCOPES.set((*_CONNECT_SCOPES.get(), self._connect_scope))
+                listener_registered = False
                 try:
                     # Check and register without suspending before connect starts.
-                    self._model._check_connection_available()
+                    if isinstance(self._model, OpenAIRealtimeWebSocketModel):
+                        self._model._check_connection_available(model_config)
                     self._model.add_listener(self)
                     listener_registered = True
                     await self._model.connect(model_config)
+                except BaseException:
+                    if listener_registered:
+                        self._model.remove_listener(self)
+                    raise
                 finally:
                     _CONNECT_SCOPES.reset(token)
 
@@ -355,20 +360,9 @@ class RealtimeSession(RealtimeModelListener):
                         # Finish cleanup despite further cancellation; re-raise the original below.
                         pass
                 self._consume_task_result(close_task)
-            elif listener_registered:
-                self._model.remove_listener(self)
-            raise
-        except BaseException:
-            if listener_registered:
-                self._model.remove_listener(self)
             raise
         else:
-            try:
-                self._connect_task.result()
-            except BaseException:
-                if listener_registered:
-                    self._model.remove_listener(self)
-                raise
+            self._connect_task.result()
         finally:
             if self._connect_task is not None and self._connect_task.done():
                 self._consume_task_result(self._connect_task)
