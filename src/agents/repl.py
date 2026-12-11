@@ -14,6 +14,16 @@ from .run_state import RunState
 from .stream_events import AgentUpdatedStreamEvent, RawResponsesStreamEvent, RunItemStreamEvent
 
 
+def _display_text(value: Any) -> str:
+    """Render terminal controls visibly without changing application data."""
+    return "".join(
+        f"\\x{ord(char):02x}"
+        if (ord(char) < 32 and char not in "\t\n") or 127 <= ord(char) <= 159
+        else char
+        for char in str(value)
+    )
+
+
 def _read_input(prompt: str) -> str | None:
     # Keep terminal input on the main thread so Ctrl+C interrupts it immediately.
     try:
@@ -30,14 +40,14 @@ async def _print_stream(result: RunResultStreaming) -> None:
     async for event in result.stream_events():
         if isinstance(event, RawResponsesStreamEvent):
             if isinstance(event.data, ResponseTextDeltaEvent):
-                print(event.data.delta, end="", flush=True)
+                print(_display_text(event.data.delta), end="", flush=True)
         elif isinstance(event, RunItemStreamEvent):
             if event.item.type == "tool_call_item":
                 print("\n[tool called]", flush=True)
             elif event.item.type == "tool_call_output_item":
-                print(f"\n[tool output: {event.item.output}]", flush=True)
+                print(f"\n[tool output: {_display_text(event.item.output)}]", flush=True)
         elif isinstance(event, AgentUpdatedStreamEvent):
-            print(f"\n[Agent updated: {event.new_agent.name}]", flush=True)
+            print(f"\n[Agent updated: {_display_text(event.new_agent.name)}]", flush=True)
     print()
 
 
@@ -88,7 +98,7 @@ async def run_demo_loop(
                     current_agent, run_input, context=run_context, max_turns=max_turns
                 )
                 if result.final_output is not None:
-                    print(result.final_output)
+                    print(_display_text(result.final_output))
 
             if not result.interruptions:
                 break
@@ -104,7 +114,7 @@ async def run_demo_loop(
                     details["namespace"] = item.tool_namespace
                 if (arguments := item.arguments) is not None:
                     details["arguments"] = arguments
-                print(f"\n{item.agent.name!r} requested {item.name!r}: {details!r}")
+                print(_display_text(f"\n{item.agent.name!r} requested {item.name!r}: {details!r}"))
                 answer = _read_input("Approve this tool call? [y/N] ")
                 if answer is None:
                     return
