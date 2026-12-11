@@ -5,7 +5,7 @@ from importlib import import_module
 from importlib.metadata import version
 from typing import Any, cast
 
-from pydantic import AnyUrl
+from pydantic import AnyUrl, JsonValue
 
 from .._httpx_compat import legacy_httpx_types, require_legacy_httpx
 
@@ -111,9 +111,9 @@ def clear_result_next_cursor(result: Any, **updates: Any) -> Any:
     return result.model_copy(update=updates)
 
 
-def result_structured_content(result: Any) -> dict[str, Any] | None:
+def result_structured_content(result: Any) -> JsonValue:
     return cast(
-        dict[str, Any] | None,
+        JsonValue,
         result.structured_content if MCP_V2 else result.structuredContent,
     )
 
