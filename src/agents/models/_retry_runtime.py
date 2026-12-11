@@ -13,13 +13,14 @@ from openai import APIStatusError
 from .._httpx_compat import is_legacy_httpx_instance
 
 
-def iter_error_chain(error: Exception) -> Iterator[Exception]:
+def iter_error_chain(error: Exception, *, include_context: bool = True) -> Iterator[Exception]:
+    """Follow explicit causes and optionally the implicit context of an enclosing handler."""
     current: Exception | None = error
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         yield current
-        next_error = current.__cause__ or current.__context__
+        next_error = current.__cause__ or (current.__context__ if include_context else None)
         current = next_error if isinstance(next_error, Exception) else None
 
 
@@ -49,8 +50,8 @@ def _get_candidate_header(candidate: Exception, key: str) -> str | None:
     return None
 
 
-def get_error_header(error: Exception, key: str) -> str | None:
-    for candidate in iter_error_chain(error):
+def get_error_header(error: Exception, key: str, *, include_context: bool = True) -> str | None:
+    for candidate in iter_error_chain(error, include_context=include_context):
         header_value = _get_candidate_header(candidate, key)
         if header_value is not None:
             return header_value

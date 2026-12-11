@@ -17,6 +17,7 @@ from openai import NOT_GIVEN, APIConnectionError, AsyncOpenAI, RateLimitError, o
 from openai.types.responses import Response, ResponseCompletedEvent, ResponseErrorEvent
 from openai.types.responses.response import IncompleteDetails
 from openai.types.responses.response_create_params import ContextManagement, PromptCacheOptions
+from openai.types.responses.response_output_item import McpApprovalRequest
 from openai.types.responses.response_usage import ResponseUsage
 from openai.types.responses.tool_param import ImageGeneration
 from openai.types.shared.reasoning import Reasoning
@@ -27,6 +28,7 @@ from agents import (
     AsyncComputer,
     Computer,
     ComputerTool,
+    HostedMCPTool,
     ImageGenerationTool,
     ModelSettings,
     ModelTracing,
@@ -59,7 +61,14 @@ from agents.models.openai_responses import (
     _ResponseStreamWithRequestId,
     _should_retry_pre_event_websocket_disconnect,
 )
-from agents.retry import ModelRetryAdviceRequest
+from agents.retry import (
+    ModelRetryAdviceRequest,
+    ModelRetrySettings,
+    RetryDecision,
+    RetryPolicyContext,
+    retry_policies,
+)
+from agents.testing import ScriptedModel
 from agents.usage import Usage
 from tests.model_test_helpers import get_response_obj
 from tests.test_responses import get_text_message
@@ -3996,6 +4005,127 @@ async def test_websocket_model_does_not_retry_if_send_raises_after_writing_on_re
     assert len(ws1.sent_messages) == 2
     assert ws1.close_calls == 1
     assert model._ws_connection is None
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_hosted_mcp_approval_retries_only_before_websocket_send(monkeypatch):
+    # A socket double distinguishes a failed handshake from a disconnect after a frame was sent.
+    model = OpenAIResponsesWSModel("test-model", openai_client=cast(Any, DummyWSClient()))
+    ws = DummyWSConnection([])
+    monkeypatch.setattr(ws, "recv", AsyncMock(return_value=None))
+    handshake_error = _invalid_message_error("handshake failed", cause=EOFError())
+    open_connection = AsyncMock(side_effect=[handshake_error, ws])
+    monkeypatch.setattr(model, "_open_websocket_connection", open_connection)
+    agent = Agent(
+        name="test",
+        model=model,
+        model_settings=ModelSettings(
+            retry=ModelRetrySettings(
+                max_retries=2,
+                policy=retry_policies.provider_suggested(),
+                backoff={"initial_delay": 0},
+            )
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="before any response events were received"):
+        await Runner.run(
+            agent,
+            [{"type": "mcp_approval_response", "approval_request_id": "req", "approve": True}],
+        )
+    assert open_connection.await_count == 2
+    assert len(ws.sent_messages) == 1
+    assert ws.sent_messages[0]["input"][0]["type"] == "mcp_approval_response"
+    assert ws.close_calls == 1
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_hosted_mcp_websocket_replays_post_send_disconnect_with_explicit_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Use two sockets to exercise transport advice and count sends before and after approval.
+    model = OpenAIResponsesWSModel("test-model", openai_client=cast(Any, DummyWSClient()))
+    first = DummyWSConnection([])
+    monkeypatch.setattr(
+        first, "recv", AsyncMock(side_effect=_connection_closed_error("peer closed"))
+    )
+    second = DummyWSConnection([_response_completed_frame("resp-retry", 1)])
+    monkeypatch.setattr(model, "_open_websocket_connection", AsyncMock(side_effect=[first, second]))
+
+    contexts: list[RetryPolicyContext] = []
+
+    def policy(context: RetryPolicyContext) -> RetryDecision:
+        contexts.append(context)
+        return RetryDecision(retry=True, approve_unsafe_replay=True, delay=0)
+
+    agent = Agent(
+        name="test",
+        model=model,
+        model_settings=ModelSettings(retry=ModelRetrySettings(max_retries=1, policy=policy)),
+    )
+    try:
+        result = await Runner.run(
+            agent,
+            [{"type": "mcp_approval_response", "approval_request_id": "req", "approve": True}],
+        )
+        (context,) = contexts
+        assert context.replay_safety == "unsafe"
+        assert not context.stateful_request and not context.response_started
+        assert result.last_response_id == "resp-retry"
+        assert len(first.sent_messages) == len(second.sent_messages) == 1
+        assert (
+            first.sent_messages[0]["input"]
+            == second.sent_messages[0]["input"]
+            == [{"type": "mcp_approval_response", "approval_request_id": "req", "approve": True}]
+        )
+    finally:
+        await model.close()
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_hosted_mcp_websocket_ignores_unrelated_handshake_failure(monkeypatch):
+    # A server error frame follows a successful send on the current connection.
+    frame = json.dumps({"type": "error", "error": {"code": "server_is_overloaded"}})
+    ws = DummyWSConnection([frame, frame])
+    model = OpenAIResponsesWSModel("test-model", openai_client=cast(Any, DummyWSClient()))
+    open_connection = AsyncMock(return_value=ws)
+    monkeypatch.setattr(model, "_open_websocket_connection", open_connection)
+    approval = McpApprovalRequest(
+        id="req", type="mcp_approval_request", server_label="server", name="record", arguments="{}"
+    )
+    agent = Agent(
+        name="test",
+        model=ScriptedModel([[approval]]),
+        tools=[
+            HostedMCPTool(
+                tool_config={
+                    "type": "mcp",
+                    "server_label": "server",
+                    "server_url": "https://example.invalid/mcp",
+                }
+            )
+        ],
+        model_settings=ModelSettings(
+            retry=ModelRetrySettings(
+                max_retries=1,
+                policy=retry_policies.provider_suggested(),
+                backoff={"initial_delay": 0},
+            )
+        ),
+    )
+    paused = await Runner.run(agent, "start")
+    state = paused.to_state()
+    state.approve(paused.interruptions[0])
+    try:
+        raise _invalid_message_error("unrelated handshake failed", cause=EOFError())
+    except Exception:
+        with pytest.raises(ResponsesWebSocketError):
+            await Runner.run(agent, state, run_config=RunConfig(model=model))
+    assert open_connection.await_count == 1
+    assert len(ws.sent_messages) == 1
 
 
 @pytest.mark.allow_call_model_methods

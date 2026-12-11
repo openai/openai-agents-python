@@ -62,7 +62,10 @@ def get_openai_retry_advice(request: ModelRetryAdviceRequest) -> ModelRetryAdvic
 
     normalized = _build_normalized_error(error, retry_after=retry_after)
     stateful_request = _is_stateful_request(request)
-    should_retry_header = _get_header_value(error, "x-should-retry")
+    # An unrelated exception being handled by the caller cannot authorize hosted MCP replay.
+    should_retry_header = _get_header_value(
+        error, "x-should-retry", include_context=not request.has_hosted_mcp
+    )
     if should_retry_header is not None:
         header_value = should_retry_header.lower().strip()
         if header_value == "true":
@@ -98,7 +101,8 @@ def get_openai_retry_advice(request: ModelRetryAdviceRequest) -> ModelRetryAdvic
             reason=str(error),
             normalized=normalized,
         )
-        if stateful_request:
+        # An HTTP status alone cannot establish whether a hosted MCP operation already ran.
+        if stateful_request and not request.has_hosted_mcp:
             advice.replay_safety = "safe"
         return advice
 

@@ -101,6 +101,7 @@ from ._openai_websocket import (
 )
 from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
 from ._retry_runtime import (
+    iter_error_chain,
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
 )
@@ -433,16 +434,6 @@ class ResponsesWebSocketError(RuntimeError):
         return value if isinstance(value, str) else None
 
 
-def _iter_retry_error_chain(error: Exception):
-    current: Exception | None = error
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        yield current
-        next_error = current.__cause__ or current.__context__
-        current = next_error if isinstance(next_error, Exception) else None
-
-
 def _get_wrapped_websocket_replay_safety(error: Exception) -> str | None:
     replay_safety = getattr(error, "_openai_agents_ws_replay_safety", None)
     return replay_safety if replay_safety in {"safe", "unsafe"} else None
@@ -452,10 +443,9 @@ def _mark_websocket_close_invalidation(error: Exception) -> None:
     setattr(error, "_openai_agents_ws_close_invalidated", True)  # noqa: B010
 
 
-def _did_websocket_close_invalidate(error: Exception) -> bool:
+def _did_websocket_close_invalidate(errors: Sequence[Exception]) -> bool:
     return any(
-        getattr(candidate, "_openai_agents_ws_close_invalidated", False)
-        for candidate in _iter_retry_error_chain(error)
+        getattr(candidate, "_openai_agents_ws_close_invalidated", False) for candidate in errors
     )
 
 
@@ -480,16 +470,16 @@ def _is_websocket_disconnect_error(error: Exception) -> bool:
     )
 
 
-def _is_never_sent_websocket_error(error: Exception) -> bool:
-    for candidate in _iter_retry_error_chain(error):
+def _is_never_sent_websocket_error(errors: Sequence[Exception]) -> bool:
+    for candidate in errors:
         if _is_websocket_disconnect_error(candidate):
             if "client closed" not in str(candidate).lower():
                 return True
     return False
 
 
-def _is_ambiguous_websocket_replay_error(error: Exception) -> bool:
-    for candidate in _iter_retry_error_chain(error):
+def _is_ambiguous_websocket_replay_error(errors: Sequence[Exception]) -> bool:
+    for candidate in errors:
         message = str(candidate)
         if message.startswith(
             "Responses websocket connection closed before a terminal response event."
@@ -498,8 +488,8 @@ def _is_ambiguous_websocket_replay_error(error: Exception) -> bool:
     return False
 
 
-def _get_websocket_timeout_phase(error: Exception) -> str | None:
-    for candidate in _iter_retry_error_chain(error):
+def _get_websocket_timeout_phase(errors: Sequence[Exception]) -> str | None:
+    for candidate in errors:
         if not isinstance(candidate, TimeoutError):
             continue
         message = str(candidate)
@@ -1210,7 +1200,8 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         return super()._supports_default_prompt_cache_key()
 
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
-        if _did_websocket_close_invalidate(request.error):
+        errors = tuple(iter_error_chain(request.error, include_context=not request.has_hosted_mcp))
+        if _did_websocket_close_invalidate(errors):
             return ModelRetryAdvice(
                 suggested=False,
                 reason=str(request.error),
@@ -1221,7 +1212,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         wrapped_replay_safety = _get_wrapped_websocket_replay_safety(request.error)
         if wrapped_replay_safety == "unsafe":
             response_started = _did_start_websocket_response(request.error)
-            if stateful_request or response_started:
+            if stateful_request or request.has_hosted_mcp or response_started:
                 return ModelRetryAdvice(
                     suggested=False,
                     replay_safety="unsafe",
@@ -1238,7 +1229,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 replay_safety="safe",
                 reason=str(request.error),
             )
-        if _is_ambiguous_websocket_replay_error(request.error):
+        if _is_ambiguous_websocket_replay_error(errors):
             if stateful_request:
                 return ModelRetryAdvice(
                     suggested=False,
@@ -1249,7 +1240,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 suggested=True,
                 reason=str(request.error),
             )
-        timeout_phase = _get_websocket_timeout_phase(request.error)
+        timeout_phase = _get_websocket_timeout_phase(errors)
         if timeout_phase is not None:
             if timeout_phase in {"request lock wait", "connect"}:
                 return ModelRetryAdvice(
@@ -1267,7 +1258,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 suggested=True,
                 reason=str(request.error),
             )
-        if _is_never_sent_websocket_error(request.error):
+        if _is_never_sent_websocket_error(errors):
             return ModelRetryAdvice(
                 suggested=True,
                 replay_safety="safe",
