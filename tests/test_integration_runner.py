@@ -683,7 +683,7 @@ def test_containers_profile_runs_one_strict_wheel_environment(
         (
             "containers",
             wheel,
-            "dapr,docker",
+            "dapr,docker,mongodb",
             (namespace["TESTCONTAINERS_REQUIREMENT"],),
         )
     ]
