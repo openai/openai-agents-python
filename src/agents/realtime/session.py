@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Sequence
 from contextvars import ContextVar as _ContextVar
 from functools import partial
 from typing import Any, cast
+from weakref import ReferenceType
 
 from pydantic import BaseModel
 from typing_extensions import assert_never
@@ -16,9 +17,12 @@ from .. import _debug
 from .._function_tool_arguments import FunctionToolApproval
 from .._tool_identity import (
     FunctionToolLookupKey,
+    MCPToolBinding,
     get_function_tool_lookup_key,
     get_function_tool_lookup_key_for_tool,
     get_function_tool_namespace,
+    has_mcp_approval_policy,
+    is_same_mcp_server,
 )
 from .._tool_invocation import tool_invocation_identity
 from ..agent import Agent
@@ -181,6 +185,14 @@ class _RealtimeDispatchSnapshot:
     handoffs: tuple[Handoff[Any, RealtimeAgent[Any]], ...]
 
 
+@dataclasses.dataclass(frozen=True)
+class _ToolInvocationRoute:
+    lookup_key: FunctionToolLookupKey | None
+    role: str | None
+    mcp_binding: MCPToolBinding | None
+    mcp_server_ref: ReferenceType[object] | None
+
+
 @dataclasses.dataclass
 class _PendingToolCall:
     tool_call: RealtimeModelToolCallEvent
@@ -258,10 +270,7 @@ class RealtimeSession(RealtimeModelListener):
         self._cleanup_task: asyncio.Task[None] | None = None
         self._stored_exception: BaseException | None = None
         self._pending_tool_calls: dict[str, _PendingToolCall] = {}
-        self._tool_invocation_routes: dict[
-            str,
-            tuple[FunctionToolLookupKey | None, str | None],
-        ] = {}
+        self._tool_invocation_routes: dict[str, _ToolInvocationRoute] = {}
         self._active_tool_invocations: dict[str, tuple[str, str, str]] = {}
         self._pending_tool_outputs: dict[str, _PendingToolOutput] = {}
         self._current_dispatch_snapshot: _RealtimeDispatchSnapshot | None = None
@@ -819,6 +828,8 @@ class RealtimeSession(RealtimeModelListener):
             agent,
             tool_lookup_key=tool_lookup_key,
         )
+        if has_mcp_approval_policy(function_tool._mcp_tool_binding):
+            self._context_wrapper._bind_mcp_request(approval_item)
         approval_status = self._context_wrapper.get_approval_status(
             function_tool.name,
             tool_call.call_id,
@@ -1111,6 +1122,9 @@ class RealtimeSession(RealtimeModelListener):
         if self._closing or self._closed:
             return
 
+        pending = self._pending_tool_calls.get(call_id)
+        if pending is not None and always and pending.approval_item._mcp_request_id is not None:
+            raise UserError("Local MCP tool policies require a per-call decision.")
         pending = self._pending_tool_calls.pop(call_id, None)
         if pending is None:
             return
@@ -1163,6 +1177,9 @@ class RealtimeSession(RealtimeModelListener):
         if self._closing or self._closed:
             return
 
+        pending = self._pending_tool_calls.get(call_id)
+        if pending is not None and always and pending.approval_item._mcp_request_id is not None:
+            raise UserError("Local MCP tool policies require a per-call decision.")
         pending = self._pending_tool_calls.pop(call_id, None)
         if pending is None:
             return
@@ -1210,11 +1227,11 @@ class RealtimeSession(RealtimeModelListener):
         agent = dispatch_snapshot.agent if dispatch_snapshot is not None else agent_snapshot
         agent = agent if agent is not None else self._current_agent
         recorded_route = self._tool_invocation_routes.get(event.call_id)
-        recorded_role = recorded_route[1] if recorded_route is not None else None
+        recorded_role = recorded_route.role if recorded_route is not None else None
         if (
             recorded_route is not None
-            and recorded_route[0] is not None
-            and recorded_route[0][-1] != event.name
+            and recorded_route.lookup_key is not None
+            and recorded_route.lookup_key[-1] != event.name
         ):
             raise ModelBehaviorError(
                 "Model reused a Realtime tool call ID for a different invocation. "
@@ -1244,7 +1261,7 @@ class RealtimeSession(RealtimeModelListener):
             "arguments": event.arguments,
         }
         current_lookup_key = (
-            recorded_route[0]
+            recorded_route.lookup_key
             if recorded_route is not None
             else get_function_tool_lookup_key(event.name, None)
         )
@@ -1317,6 +1334,7 @@ class RealtimeSession(RealtimeModelListener):
                     preliminary_identity=current_identity,
                     tool_lookup_key=approval_item.tool_lookup_key,
                     route_role="function",
+                    function_tool=func_tool,
                 )
                 tool_context = ToolContext.from_agent_context(
                     self._context_wrapper,
@@ -1541,8 +1559,28 @@ class RealtimeSession(RealtimeModelListener):
         preliminary_identity: tuple[str, str, str],
         tool_lookup_key: FunctionToolLookupKey | None,
         route_role: str | None,
+        function_tool: FunctionTool | None = None,
     ) -> None:
         """Atomically replace a provisional Realtime identity with its resolved identity."""
+        # A failed post-approval filter may be followed by redelivery after an agent update.
+        previous = self._tool_invocation_routes.get(call_id)
+        route = _ToolInvocationRoute(
+            tool_lookup_key,
+            route_role,
+            function_tool._mcp_tool_binding if function_tool is not None else None,
+            function_tool._mcp_server_ref if function_tool is not None else None,
+        )
+        if (
+            previous is not None
+            and has_mcp_approval_policy(previous.mcp_binding)
+            and (
+                previous.mcp_binding != route.mcp_binding
+                or not is_same_mcp_server(previous.mcp_server_ref, route.mcp_server_ref)
+            )
+        ):
+            raise UserError(
+                "Cannot retry a local MCP tool call with a different recipient binding."
+            )
         resolved_identity = tool_invocation_identity(
             raw_item,
             tool_lookup_key=tool_lookup_key,
@@ -1565,7 +1603,7 @@ class RealtimeSession(RealtimeModelListener):
         )
         if active_identity is not None:
             self._active_tool_invocations[call_id] = resolved_identity
-        self._tool_invocation_routes[call_id] = (tool_lookup_key, route_role)
+        self._tool_invocation_routes[call_id] = route
 
     def _resolve_tool_dispatch_role(
         self,

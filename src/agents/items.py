@@ -582,6 +582,9 @@ class ToolApprovalItem(RunItemBase[Any]):
     )
     """Canonical function-tool lookup metadata when the approval targets a function tool."""
 
+    _mcp_request_id: str | None = field(default=None, kw_only=True, repr=False)
+    """Live request identity for per-call local MCP decisions, renewed on restore."""
+
     def __post_init__(self) -> None:
         """Populate tool_name from the raw item if not provided."""
         if self.tool_name is None:

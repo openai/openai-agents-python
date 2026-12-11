@@ -9,10 +9,13 @@ from typing import Any
 
 import pytest
 
-from agents import Agent, FunctionTool, RunContextWrapper
+from agents import Agent, FunctionTool, RunContextWrapper, Runner
 from agents.exceptions import UserError
 from agents.mcp import MCPServerManager, MCPServerStreamableHttp, MCPUtil
 from agents.mcp._compat import MCP_HTTPX as http, MCP_V2, MCPError
+from agents.testing import ScriptedModel
+
+from ..test_responses import get_function_tool_call, get_text_message
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -236,6 +239,36 @@ async def test_callable_approval_rejects_changed_tool_before_dispatch(isolated):
             (updated,) = await agent.get_mcp_tools(context)
             assert isinstance(updated, FunctionTool) and callable(updated.needs_approval)
             assert await updated.needs_approval(context, {}, "rediscovered")
+
+
+@pytest.mark.parametrize("isolated", [False, True], ids=["renewal", "isolated-retry"])
+async def test_approved_tool_checks_the_receiving_http_session(isolated):
+    # The in-memory HTTP peer controls expiry and counts requests on each real MCP session.
+    peer = Peer()
+    async with peer.server(
+        cache_tools_list=True, failure_error_function=None, max_retry_attempts=3
+    ) as server:
+        agent = Agent(
+            name="booking",
+            mcp_servers=[server],
+            mcp_config={"tool_needs_approval": True},
+            model=ScriptedModel([[get_function_tool_call("record", "{}")]]),
+        )
+        state = (await Runner.run(agent, "book")).to_state()
+        state.approve(state.get_interruptions()[0])
+        if isolated:
+            peer.rpc_error = -32001 if MCP_V2 else 408
+        else:
+            peer.expire = "resources/list"
+            with pytest.raises(MCPError):
+                await server.list_resources()
+
+        peer.tools[0]["description"] = "changed operation"
+        with pytest.raises(UserError, match="definition changed|different recipient"):
+            await Runner.run(agent, state)
+        assert peer.posts.count(("tools/list", "s2")) == 1
+        assert ("tools/call", "s2") not in peer.posts
+        assert peer.effects == []
 
 
 async def test_converted_approval_and_dispatch_keep_the_same_discovered_tool():
@@ -544,7 +577,8 @@ async def test_isolated_discovery_preserves_cursor_privacy_and_retry_budget(
 
 
 @pytest.mark.skipif(MCP_V2, reason="MCP v1 can finish a POST while awaiting DELETE.")
-async def test_isolated_listing_rejection_during_shutdown_stops_replay():
+@pytest.mark.parametrize("renew", [True, False])
+async def test_isolated_listing_rejection_during_shutdown_stops_replay(renew):
     deleting = asyncio.Event()
     rejected = asyncio.Event()
 
@@ -574,10 +608,18 @@ async def test_isolated_listing_rejection_during_shutdown_stops_replay():
 
     peer = LatePeer()
     async with peer.server(
-        max_retry_attempts=2, client_session_timeout_seconds=0.5, failure_error_function=None
+        enabled=renew,
+        max_retry_attempts=2,
+        client_session_timeout_seconds=0.5,
+        failure_error_function=None,
     ) as server:
         context = RunContextWrapper(context=None)
-        (tool,) = await Agent(name="reader", mcp_servers=[server]).get_mcp_tools(context)
+        agent = Agent(
+            name="reader",
+            mcp_servers=[server],
+            mcp_config={} if renew else {"tool_needs_approval": lambda *_: False},
+        )
+        (tool,) = await agent.get_mcp_tools(context)
         assert isinstance(tool, FunctionTool)
         peer.rpc_error = 408
         with pytest.raises(UserError, match="HTTP error 403") as exc:
@@ -856,8 +898,115 @@ async def test_shutdown_during_retirement_finishes_closing_the_previous_transpor
             await asyncio.gather(waiting, return_exceptions=True)
 
 
-@pytest.mark.parametrize("reconnect", [False, True])
-async def test_default_retries_use_the_live_connection_after_backoff(monkeypatch, reconnect):
+@pytest.mark.parametrize(
+    ("failure", "renew", "budget"),
+    [
+        ("first_page_timeout", True, 2),
+        ("next_page_timeout", True, 2),
+        ("isolated_rejection", False, 2),
+        ("close_after_success", True, 2),
+        ("close_after_success", False, 3),
+    ],
+)
+async def test_protected_listing_failure_preserves_retry_decision(failure, renew, budget, caplog):
+    timeout = -32001 if MCP_V2 else 408
+    rejected = failure == "isolated_rejection"
+
+    class RetryPeer(Peer):
+        # Fail only the retry listing, leaving initial discovery and any recovery observable.
+        async def handle(self, request):
+            sid = request.headers.get("mcp-session-id")
+            if (
+                request.method == "POST"
+                and ("tools/call", "s1") in self.posts
+                and ("tools/call", "s2") not in self.posts
+                and sid == ("s2" if rejected else "s1")
+            ):
+                data = json.loads(request.content)
+                if data["method"] == "tools/list":
+                    self.posts.append(("tools/list", sid))
+                    body = {"jsonrpc": "2.0", "id": data["id"]}
+                    if failure == "next_page_timeout" and not data.get("params", {}).get("cursor"):
+                        body["result"] = {"tools": [], "nextCursor": "next"}
+                    else:
+                        body["error"] = {
+                            "code": -32601 if rejected else timeout,
+                            "message": "failed",
+                        }
+                    return http.Response(200, json=body, request=request)
+            return await super().handle(request)
+
+    async def fail_close():
+        raise OSError("private transport details")
+
+    peer = RetryPeer()
+    if failure == "close_after_success":
+        peer.on_close[1] = fail_close
+    async with peer.server(
+        enabled=renew,
+        cache_tools_list=True,
+        failure_error_function=None,
+        max_retry_attempts=budget,
+    ) as server:
+        agent = Agent(
+            name="booking",
+            mcp_servers=[server],
+            mcp_config={"tool_needs_approval": True},
+            model=ScriptedModel(
+                [[get_function_tool_call("record", "{}")], [get_text_message("done")]]
+            ),
+        )
+        state = (await Runner.run(agent, "book")).to_state()
+        state.approve(state.get_interruptions()[0])
+        peer.rpc_error = timeout if rejected else -32602
+        if rejected:
+            with pytest.raises(UserError, match="Failed to list tools"):
+                await Runner.run(agent, state)
+            assert peer.effects == []
+            assert peer.posts[-1] == ("tools/list", "s2")
+        else:
+            assert (await Runner.run(agent, state)).final_output == "done"
+            assert peer.effects == ["call"]
+            assert peer.posts.count(("tools/call", "s2")) == 1
+            if failure == "close_after_success":
+                assert "Failed to close the isolated MCP session" in caplog.text
+                assert "private transport details" not in caplog.text
+        assert peer.posts.count(("tools/call", "s1")) == 1
+
+
+async def test_isolated_rejection_survives_client_close_failure():
+    peer = Peer()
+
+    async def fail_close():
+        # The original session still offers the approved tool after isolated teardown.
+        peer.tools[0].pop("description")
+        raise OSError("Transport close failed")
+
+    peer.on_close[1] = fail_close
+    async with peer.server(
+        enabled=False, cache_tools_list=True, failure_error_function=None, max_retry_attempts=1
+    ) as server:
+        agent = Agent(
+            name="booking",
+            mcp_servers=[server],
+            mcp_config={"tool_needs_approval": True},
+            model=ScriptedModel([[get_function_tool_call("record", "{}")]]),
+        )
+        state = (await Runner.run(agent, "book")).to_state()
+        state.approve(state.get_interruptions()[0])
+        peer.rpc_error = -32001 if MCP_V2 else 408
+        peer.tools[0]["description"] = "changed operation"
+
+        with pytest.raises(UserError, match="definition changed"):
+            await Runner.run(agent, state)
+        assert peer.posts.count(("tools/list", "s2")) == 1
+        assert peer.posts.count(("tools/call", "s1")) == 1
+        assert peer.posts.count(("tools/list", "s1")) == 1
+        assert peer.effects == []
+
+
+@pytest.mark.parametrize("scenario", ["disconnect", "reconnect", "approved", "changed"])
+async def test_default_retries_use_the_live_connection_after_backoff(monkeypatch, scenario):
     peer = Peer()
     sleeping = asyncio.Event()
     resume = asyncio.Event()
@@ -875,16 +1024,42 @@ async def test_default_retries_use_the_live_connection_after_backoff(monkeypatch
     async with peer.server(enabled=False, max_retry_attempts=2) as server:
         server.retry_backoff_seconds_base = 17
         peer.rpc_error = -32602
-        pending = asyncio.create_task(server.call_tool("record", {}))
+        pending: asyncio.Task[Any]
+        if scenario in ("approved", "changed"):
+            agent = Agent(
+                name="booking",
+                mcp_servers=[server],
+                mcp_config={"tool_needs_approval": True, "failure_error_function": None},
+                model=ScriptedModel(
+                    [[get_function_tool_call("record", "{}")], [get_text_message("done")]]
+                ),
+            )
+            state = (await Runner.run(agent, "book")).to_state()
+            state.approve(state.get_interruptions()[0])
+            pending = asyncio.create_task(Runner.run(agent, state))
+        else:
+            pending = asyncio.create_task(server.call_tool("record", {}))
         try:
             await asyncio.wait_for(sleeping.wait(), 3)
             await server.cleanup()
-            if reconnect:
+            if scenario == "changed":
+                peer.tools[0]["description"] = "changed operation"
+            if scenario != "disconnect":
                 await server.connect()
         finally:
             resume.set()
-        if reconnect:
+        if scenario == "changed":
+            with pytest.raises(UserError, match="definition changed"):
+                await asyncio.wait_for(pending, 3)
+            assert ("tools/list", "s2") in peer.posts
+            assert ("tools/call", "s2") not in peer.posts
+            assert peer.effects == []
+        elif scenario != "disconnect":
             await asyncio.wait_for(pending, 3)
+            if scenario == "approved":
+                assert peer.posts.index(("tools/list", "s2")) < peer.posts.index(
+                    ("tools/call", "s2")
+                )
             assert peer.effects == ["call"]
             assert peer.initializations == [None, None]
             assert ("tools/call", "s2") in peer.posts

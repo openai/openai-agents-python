@@ -45,6 +45,8 @@ from .._tool_identity import (
     get_tool_call_qualified_name,
     get_tool_call_trace_name,
     get_tool_trace_name_for_tool,
+    has_mcp_approval_policy,
+    is_same_mcp_server,
     resolve_tool_name_collisions,
     restore_tool_call_routing_identity,
     should_allow_bare_name_approval_alias,
@@ -58,6 +60,7 @@ from ..agent import Agent, ToolsToFinalOutputResult
 from ..agent_output import AgentOutputSchemaBase
 from ..agent_tool_state import (
     agent_tool_resume_checkpoint_owns_approval,
+    agent_tool_resume_has_mcp_approval,
     drop_agent_tool_run_result,
     get_agent_tool_resume_state,
     get_agent_tool_state_scope,
@@ -1579,6 +1582,8 @@ async def resolve_interrupted_turn(
         except UserError:
             raise
         except Exception:
+            if has_mcp_approval_policy(run.function_tool._mcp_tool_binding):
+                raise
             return pending
 
     try:
@@ -2448,7 +2453,10 @@ async def resolve_interrupted_turn(
     def _pending_nested_result(run: ToolRunFunction) -> Any | None:
         result = _cached_nested_result(run)
         live_state = get_agent_tool_resume_state(result)
-        if isinstance(live_state, RunState) and live_state._has_handoff_guardrail_requirement():
+        if isinstance(live_state, RunState) and (
+            live_state._has_handoff_guardrail_requirement()
+            or agent_tool_resume_has_mcp_approval(result)
+        ):
             return result
         return result if result and getattr(result, "interruptions", None) else None
 
@@ -2537,10 +2545,17 @@ async def resolve_interrupted_turn(
                 and approval_record.tool_origin is not None
                 and approval_record.tool_origin.type == ToolOriginType.MCP
             )
-            # Rejected calls cannot execute. MCP approvals must not authorize a
-            # different MCP recipient or a local replacement's approval policy.
+            # A restored run binds to the server discovered at restore time before fresh approval.
+            changed_server = has_mcp_approval_policy(original_binding) and (
+                stale_function is None
+                or not is_same_mcp_server(
+                    stale_function.function_tool._mcp_server_ref,
+                    current_function.function_tool._mcp_server_ref,
+                )
+            )
+            # Rejected calls cannot execute.
             if approval_status is not False and (
-                missing_mcp_binding or original_binding != current_binding
+                missing_mcp_binding or original_binding != current_binding or changed_server
             ):
                 raise UserError(
                     "Cannot resume a local MCP tool call with a missing or different recipient "

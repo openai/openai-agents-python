@@ -19,7 +19,11 @@ else:
 
 from agents import Agent, RunState, UserError
 from agents.run_context import RunContextWrapper
-from agents.run_state import CURRENT_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS
+from agents.run_state import (
+    CURRENT_SCHEMA_VERSION,
+    MCP_APPROVAL_SCHEMA_VERSION,
+    SUPPORTED_SCHEMA_VERSIONS,
+)
 from agents.sandbox.entries.mounts.patterns import FuseMountConfig
 from integration_tests._contract_state import (
     _deserialize_common_sandbox_session_state,
@@ -197,7 +201,10 @@ async def test_invalid_approval_default_is_absent_from_restore_errors() -> None:
 def test_historical_fixture_corpus_matches_supported_schema_versions() -> None:
     assert SOURCES["baseline"] == "v0.19.4"
     # The current writer can introduce a version before a historical writer exists.
-    assert frozenset(SOURCES["versions"]) | {CURRENT_SCHEMA_VERSION} == SUPPORTED_SCHEMA_VERSIONS
+    assert (
+        frozenset(SOURCES["versions"]) | {CURRENT_SCHEMA_VERSION, MCP_APPROVAL_SCHEMA_VERSION}
+        == SUPPORTED_SCHEMA_VERSIONS
+    )
     assert all(entry["commit"] for entry in SOURCES["versions"].values())
     assert {entry["version"] for entry in SOURCES["features"]} == {
         version for version in SOURCES["versions"] if version not in {"1.0", "1.1"}

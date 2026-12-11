@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     )
 
 from .util import (
+    MCPToolApprovalPolicy,
     MCPToolCustomDataContext,
     MCPToolCustomDataExtractor,
     MCPToolMetaContext,
@@ -52,6 +53,7 @@ __all__ = [
     "MCPServerManager",
     "LocalMCPApprovalCallable",
     "MCPUtil",
+    "MCPToolApprovalPolicy",
     "MCPToolCustomDataContext",
     "MCPToolCustomDataExtractor",
     "MCPToolMetaContext",

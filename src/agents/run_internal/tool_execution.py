@@ -36,6 +36,7 @@ from .._tool_identity import (
     get_tool_approval_item_call_id,
     get_tool_call_namespace,
     get_tool_call_trace_name,
+    has_mcp_approval_policy,
     is_deferred_top_level_function_tool,
     normalize_tool_call_for_function_tool,
     should_allow_bare_name_approval_alias,
@@ -1958,6 +1959,8 @@ class _FunctionToolBatchExecutor:
                 self.available_function_tools,
             ),
         )
+        if has_mcp_approval_policy(func_tool._mcp_tool_binding):
+            self.context_wrapper._bind_mcp_request(current_approval_item)
         approval_status = self.context_wrapper.get_approval_status(
             func_tool.name,
             tool_call.call_id,

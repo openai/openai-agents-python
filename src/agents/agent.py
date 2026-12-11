@@ -36,7 +36,7 @@ from .exceptions import ModelBehaviorError, UserError
 from .guardrail import InputGuardrail, OutputGuardrail
 from .handoffs import Handoff
 from .logger import log_model_and_tool_action_error, logger
-from .mcp import MCPUtil
+from .mcp import MCPToolApprovalPolicy, MCPUtil
 from .model_settings import ModelSettings, _coerce_model_settings, _declared_model_settings_type
 from .models.default_models import (
     get_default_model_settings,
@@ -168,6 +168,20 @@ class MCPConfig(TypedDict):
     include_server_in_tool_names: NotRequired[bool]
     """If True, local MCP tools are exposed with server-prefixed public names to avoid name
     collisions across multiple MCP servers. Defaults to False.
+    """
+
+    tool_needs_approval: NotRequired[MCPToolApprovalPolicy]
+    """Ask before each local MCP call when True, or supply a sync or async callback that
+    returns True to ask. The callback receives the run context, configured server and a copy
+    of the original tool, including its unprefixed name. Only trust annotations from trusted
+    servers. Server-level require_approval still applies and takes precedence when it asks.
+    Omit this option or use False to keep the server policy alone.
+
+    For example, use lambda ctx, server, tool: server is not booking or tool.name != "dates".
+    Approve or reject one call at a time. Upgrade all workers before enabling this option
+    (RunState schema 1.27). Restore with the same policies, accounts and servers. After
+    loading a snapshot, approve pending calls again and resume directly with that state.
+    Direct server calls bypass this policy. Custom servers must check their own tool listing.
     """
 
 

@@ -20,6 +20,7 @@ ScopedToolCallObject = tuple[str | None, int]
 class _AgentToolResumeCheckpoint:
     state: Any
     approval_identities: frozenset[tuple[str, str, str, str]]
+    has_mcp_approval: bool = False
 
     @property
     def interruptions(self) -> list[Any]:
@@ -183,7 +184,14 @@ def record_agent_tool_resume_state(
     )
     record_agent_tool_run_result(
         tool_call,
-        _AgentToolResumeCheckpoint(state, approval_identities),
+        _AgentToolResumeCheckpoint(
+            state,
+            approval_identities,
+            has_mcp_approval=any(
+                getattr(item, "_mcp_request_id", None) is not None
+                for item in resolved_approval_items
+            ),
+        ),
         scope_id=scope_id,
     )
 
@@ -191,6 +199,11 @@ def record_agent_tool_resume_state(
 def get_agent_tool_resume_state(run_result: Any) -> Any | None:
     """Return the live nested RunState stored in an in-flight resume checkpoint."""
     return run_result.state if isinstance(run_result, _AgentToolResumeCheckpoint) else None
+
+
+def agent_tool_resume_has_mcp_approval(run_result: Any) -> bool:
+    """Keep the approval boundary after a nested agent has consumed its last interruption."""
+    return isinstance(run_result, _AgentToolResumeCheckpoint) and run_result.has_mcp_approval
 
 
 def agent_tool_resume_checkpoint_owns_approval(run_result: Any, approval_item: Any) -> bool:
