@@ -262,6 +262,337 @@ async def test_base_sandbox_session_uses_current_working_directory_for_local_fil
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry_type", [LocalFile, LocalDir])
+@pytest.mark.parametrize(
+    "layout",
+    ["outside", "grant_outside", "inside", "granted", "base_alias", "grant_alias", "chained"],
+)
+@pytest.mark.parametrize("native_junction", [False, True], ids=["synthetic", "windows"])
+async def test_local_sources_resolved_directory_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    entry_type: type[LocalFile] | type[LocalDir],
+    layout: str,
+    native_junction: bool,
+) -> None:
+    if native_junction and os.name != "nt":
+        pytest.skip("Native directory junction evidence requires Windows.")
+    # Model junction resolution without symlinks; Linux lstat cannot represent a Windows junction.
+    base = tmp_path / "base"
+    base.mkdir()
+    granted = tmp_path / "granted"
+    granted.mkdir()
+    source = (granted if layout == "grant_outside" else base) / "alias"
+    original_resolve = Path.resolve
+    resolved_source = {
+        "outside": tmp_path / "outside",
+        "grant_outside": tmp_path / "outside",
+        "inside": base / "data",
+        "granted": granted / "data",
+        "base_alias": tmp_path / "actual-base" / "alias",
+        "grant_alias": tmp_path / "actual-grant" / "data",
+        "chained": tmp_path / "outside",
+    }[layout]
+
+    def resolve_alias(path: Path, strict: bool = False) -> Path:
+        if path == source:
+            assert strict
+            return resolved_source
+        if layout == "base_alias" and path == base:
+            return tmp_path / "actual-base"
+        if layout == "grant_alias" and path == granted:
+            return tmp_path / "actual-grant"
+        return original_resolve(path, strict=strict)
+
+    if native_junction:
+
+        def make_junction(link: Path, target: Path) -> None:
+            from importlib import import_module
+
+            import_module("_winapi").CreateJunction(str(target), str(link))
+
+        if layout == "base_alias":
+            base.rmdir()
+            actual_base = tmp_path / "actual-base"
+            actual_base.mkdir()
+            make_junction(base, actual_base)
+        if layout == "grant_alias":
+            granted.rmdir()
+            actual_grant = tmp_path / "actual-grant"
+            actual_grant.mkdir()
+            make_junction(granted, actual_grant)
+        resolved_source.mkdir(parents=True, exist_ok=True)
+        if layout == "chained":
+            intermediate = base / "intermediate"
+            make_junction(intermediate, resolved_source)
+            make_junction(source, intermediate)
+        elif layout != "base_alias":
+            make_junction(source, resolved_source)
+        (resolved_source / "data.txt").write_bytes(b"synthetic data")
+    else:
+        source.mkdir()
+        resolved_source.mkdir(parents=True, exist_ok=True)
+        (source / "data.txt").write_bytes(b"synthetic data")
+        monkeypatch.setattr(Path, "resolve", resolve_alias)
+        monkeypatch.setattr(artifacts_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(artifacts_module, "_OPEN_SUPPORTS_DIR_FD", False)
+    monkeypatch.setattr(artifacts_module, "_HAS_O_DIRECTORY", False)
+    session = _RecordingSession(
+        Manifest(
+            extra_path_grants=(
+                SandboxPathGrant(path="/unavailable", host_path=tmp_path / "missing"),
+                SandboxPathGrant(path="/source", host_path=granted),
+            )
+        )
+    )
+    entry = entry_type(src=source / "data.txt" if entry_type is LocalFile else source)
+    dest = Path("/workspace/copied")
+    if layout in {"outside", "grant_outside", "chained"}:
+        error_type = LocalFileReadError if entry_type is LocalFile else LocalDirReadError
+        with pytest.raises(error_type) as excinfo:
+            await entry.apply(session, dest, base)
+        assert excinfo.value.context["reason"] == "outside_base_dir"
+        assert session.writes == {}
+    else:
+        result = await entry.apply(session, dest, base)
+        copied = dest if entry_type is LocalFile else dest / "data.txt"
+        assert session.writes == {copied: b"synthetic data"}
+        assert result == [
+            MaterializedFile(path=copied, sha256=hashlib.sha256(b"synthetic data").hexdigest())
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_type", [LocalFile, LocalDir])
+@pytest.mark.parametrize("use_grant", [False, True], ids=["base", "grant"])
+@pytest.mark.parametrize("after_open", [False, True], ids=["initial", "after_open"])
+@pytest.mark.parametrize("native_junction", [False, True], ids=["synthetic", "windows"])
+async def test_local_sources_reject_mismatched_directory_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    entry_type: type[LocalFile] | type[LocalDir],
+    use_grant: bool,
+    after_open: bool,
+    native_junction: bool,
+) -> None:
+    if native_junction and os.name != "nt":
+        pytest.skip("Native directory junction evidence requires Windows.")
+    base = tmp_path / "base"
+    base.mkdir()
+    root = tmp_path / "granted" if use_grant else base
+    root.mkdir(exist_ok=True)
+    target = root / "data"
+    target.mkdir()
+    distinct = tmp_path / "distinct"
+    distinct.mkdir()
+    distinct_target = distinct / "data"
+    distinct_target.mkdir()
+    for directory in (target, distinct_target):
+        (directory / "data.txt").write_bytes(b"synthetic data")
+    assert not root.samefile(distinct)
+    source = root / "alias"
+    if native_junction:
+        from importlib import import_module
+
+        import_module("_winapi").CreateJunction(
+            str(target if after_open else distinct_target), str(source)
+        )
+    else:
+        source.mkdir()
+        (source / "data.txt").write_bytes(b"synthetic data")
+    original_resolve = Path.resolve
+    original_relative_to = Path.relative_to
+    original_is_relative_to = Path.is_relative_to
+    original_open = os.open
+    original_hash = artifacts_module._sha256_handle
+    opened: list[int] = []
+    hashes: list[bool] = []
+
+    def resolve_source(path: Path, strict: bool = False) -> Path:
+        if path == source:
+            assert strict
+            if native_junction and (not after_open or not opened):
+                return original_resolve(path, strict=strict)
+            return distinct_target if not after_open or opened else target
+        return original_resolve(path, strict=strict)
+
+    def relative_to_root(path: Path, *other: str | os.PathLike[str], **kwargs: bool) -> Path:
+        # Model a containment match while retaining the actual filesystem identities.
+        if len(other) == 1 and Path(other[0]) == root and original_is_relative_to(path, distinct):
+            return original_relative_to(path, distinct, **kwargs)
+        return original_relative_to(path, *other, **kwargs)
+
+    def is_relative_to_root(path: Path, *other: str | os.PathLike[str]) -> bool:
+        if len(other) == 1 and Path(other[0]) == root and original_is_relative_to(path, distinct):
+            return True
+        return original_is_relative_to(path, *other)
+
+    def track_open(
+        path: str | os.PathLike[str], flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        fd = original_open(path, flags, mode, dir_fd=dir_fd)
+        if Path(path) == source / "data.txt":
+            opened.append(fd)
+        return fd
+
+    def track_hash(handle: io.BufferedReader) -> str:
+        hashes.append(True)
+        return original_hash(handle)
+
+    monkeypatch.setattr(Path, "resolve", resolve_source)
+    monkeypatch.setattr(Path, "relative_to", relative_to_root)
+    monkeypatch.setattr(Path, "is_relative_to", is_relative_to_root)
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(artifacts_module, "_sha256_handle", track_hash)
+    monkeypatch.setattr(artifacts_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(artifacts_module, "_OPEN_SUPPORTS_DIR_FD", False)
+    monkeypatch.setattr(artifacts_module, "_HAS_O_DIRECTORY", False)
+    grants = (SandboxPathGrant(path="/source", host_path=root),) if use_grant else ()
+    entry = entry_type(src=source / "data.txt" if entry_type is LocalFile else source)
+    session = _RecordingSession(Manifest(extra_path_grants=grants))
+    error_type = LocalFileReadError if entry_type is LocalFile else LocalDirReadError
+    with pytest.raises(error_type) as excinfo:
+        await entry.apply(session, Path("/workspace/copied"), base)
+    assert excinfo.value.context["reason"] == "outside_base_dir"
+    assert hashes == []
+    assert session.writes == {}
+    if after_open:
+        assert len(opened) == 1
+        with pytest.raises(OSError):
+            os.fstat(opened[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_type", [LocalFile, LocalDir])
+@pytest.mark.parametrize("identity_failure", ["zero", "unavailable"])
+@pytest.mark.parametrize("allow_grant", [False, True], ids=["base_only", "later_grant"])
+async def test_local_sources_require_available_directory_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    entry_type: type[LocalFile] | type[LocalDir],
+    identity_failure: str,
+    allow_grant: bool,
+) -> None:
+    base = tmp_path / "base"
+    source = base / "source"
+    source.mkdir(parents=True)
+    (source / "data.txt").write_bytes(b"synthetic data")
+    original_stat = Path.stat
+    original_hash = artifacts_module._sha256_handle
+    hashes: list[bool] = []
+
+    def stat_root(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        result = original_stat(path, follow_symlinks=follow_symlinks)
+        if path == base and follow_symlinks:
+            if identity_failure == "unavailable":
+                raise OSError("Directory identity is unavailable.")
+            fields = list(result)
+            fields[1] = 0
+            return os.stat_result(fields)
+        return result
+
+    def track_hash(handle: io.BufferedReader) -> str:
+        hashes.append(True)
+        return original_hash(handle)
+
+    monkeypatch.setattr(Path, "stat", stat_root)
+    monkeypatch.setattr(artifacts_module, "_sha256_handle", track_hash)
+    monkeypatch.setattr(artifacts_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(artifacts_module, "_OPEN_SUPPORTS_DIR_FD", False)
+    monkeypatch.setattr(artifacts_module, "_HAS_O_DIRECTORY", False)
+    grants = (SandboxPathGrant(path="/source", host_path=source),) if allow_grant else ()
+    entry = entry_type(src=source / "data.txt" if entry_type is LocalFile else source)
+    session = _RecordingSession(Manifest(extra_path_grants=grants))
+    dest = Path("/workspace/copied")
+    if allow_grant:
+        await entry.apply(session, dest, base)
+        copied = dest if entry_type is LocalFile else dest / "data.txt"
+        assert session.writes == {copied: b"synthetic data"}
+        assert hashes == [True]
+    else:
+        error_type = LocalFileReadError if entry_type is LocalFile else LocalDirReadError
+        with pytest.raises(error_type) as excinfo:
+            await entry.apply(session, dest, base)
+        assert excinfo.value.context["reason"] == "outside_base_dir"
+        assert hashes == []
+        assert session.writes == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [OSError, RuntimeError, None])
+async def test_fallback_rechecks_nested_windows_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception] | None
+) -> None:
+    source = tmp_path / "source"
+    nested = source / "nested" / "alias"
+    nested.mkdir(parents=True)
+    (nested / "data.txt").write_bytes(b"synthetic data")
+    original_resolve = Path.resolve
+
+    def resolve_alias(path: Path, strict: bool = False) -> Path:
+        if path == nested and strict:
+            if failure is not None:
+                raise failure("unavailable directory")
+            return tmp_path.parent / "outside"
+        return original_resolve(path, strict=strict)
+
+    monkeypatch.setattr(artifacts_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(artifacts_module, "_OPEN_SUPPORTS_DIR_FD", False)
+    monkeypatch.setattr(Path, "resolve", resolve_alias)
+    session = _RecordingSession()
+    with pytest.raises(LocalDirReadError) as err:
+        await LocalDir(src=source).apply(session, Path("/workspace/data"), tmp_path)
+    if failure is not None:
+        assert isinstance(err.value.cause, failure)
+    else:
+        assert err.value.context["reason"] == "outside_base_dir"
+    assert session.writes == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_type", [LocalFile, LocalDir])
+async def test_local_sources_fallback_rechecks_resolved_directory_after_open(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    entry_type: type[LocalFile] | type[LocalDir],
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    source_file = source / "data.txt"
+    source_file.write_bytes(b"synthetic data")
+    opened: list[int] = []
+    original_open = os.open
+    original_resolve = Path.resolve
+
+    def open_then_redirect(path: Path, flags: int) -> int:
+        fd = original_open(path, flags)
+        if path == source_file:
+            opened.append(fd)
+        return fd
+
+    def resolve_alias(path: Path, strict: bool = False) -> Path:
+        if path == source and opened:
+            return tmp_path.parent / "synthetic-outside"
+        return original_resolve(path, strict=strict)
+
+    monkeypatch.setattr(artifacts_module, "_OPEN_SUPPORTS_DIR_FD", False)
+    monkeypatch.setattr(artifacts_module, "_HAS_O_DIRECTORY", False)
+    monkeypatch.setattr(os, "open", open_then_redirect)
+    monkeypatch.setattr(artifacts_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(Path, "resolve", resolve_alias)
+    session = _RecordingSession()
+    entry = entry_type(src=source_file if entry_type is LocalFile else source)
+    error_type = LocalFileReadError if entry_type is LocalFile else LocalDirReadError
+    with pytest.raises(error_type) as excinfo:
+        await entry.apply(session, Path("/workspace/copied"), tmp_path)
+    assert excinfo.value.context["reason"] == "outside_base_dir"
+    assert session.writes == {}
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
+
+
+@pytest.mark.asyncio
 async def test_local_file_rejects_absolute_source_outside_base_dir(tmp_path: Path) -> None:
     base = tmp_path / "base"
     outside = tmp_path / "outside"

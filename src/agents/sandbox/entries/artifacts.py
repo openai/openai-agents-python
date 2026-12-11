@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from ..session.base_sandbox_session import BaseSandboxSession
 
 _COMMIT_REF_RE = re.compile(r"[0-9a-fA-F]{7,40}")
+_IS_WINDOWS = os.name == "nt"
 _OPEN_SUPPORTS_DIR_FD = os.open in os.supports_dir_fd
 _HAS_O_DIRECTORY = hasattr(os, "O_DIRECTORY")
 # Validate the opened file descriptor before waiting for data from a FIFO.
@@ -248,7 +249,41 @@ class LocalDir(BaseEntry):
                         "child": self._local_dir_source_child_label(base_dir, current),
                     },
                 )
+        if _IS_WINDOWS:
+            self._check_windows_source_root(src_input, base_dir, source_grants)
         return src_input
+
+    @staticmethod
+    def _check_windows_source_root(
+        src: Path, base_dir: Path, source_grants: tuple[SandboxPathGrant, ...]
+    ) -> None:
+        # Directory junctions can redirect a source without appearing as symlinks.
+        # Keep the original lexical check and also verify the final directory.
+        try:
+            resolved = src.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise LocalDirReadError(src=src, cause=exc) from exc
+
+        roots: tuple[Path | SandboxPathGrant, ...] = (base_dir, *source_grants)
+        for allowed in roots:
+            try:
+                root = (
+                    allowed if isinstance(allowed, Path) else sandbox_path_grant_host_path(allowed)
+                )
+                resolved_root = root.resolve(strict=True)
+                relative = resolved.relative_to(resolved_root)
+                ancestor = (
+                    resolved if not relative.parts else resolved.parents[len(relative.parts) - 1]
+                )
+                ancestor_stat = ancestor.stat()
+                if ancestor_stat.st_ino and os.path.samestat(ancestor_stat, resolved_root.stat()):
+                    return
+            except (OSError, RuntimeError, ValueError):
+                # An unavailable root cannot authorize this source or invalidate another grant.
+                continue
+        raise LocalDirReadError(
+            src=src, context={"reason": "outside_base_dir", "base_dir": str(base_dir)}
+        )
 
     def _resolved_src_input(
         self,
