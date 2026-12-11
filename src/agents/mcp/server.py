@@ -946,6 +946,12 @@ _MCP_DEFINITION_UNAVAILABLE = (
 )
 
 
+_MCP_TOOL_DELIVERY_UNCERTAIN = (
+    "The approved MCP tool call failed and may already have completed. "
+    "It was not retried. Reconcile the action before making a new request."
+)
+
+
 class _MCPToolDefinitionError(UserError):
     """The listing cannot confirm the approved definition. Stop retrying the call."""
 
@@ -1827,6 +1833,14 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                     session=session,
                 )
 
+            if self._approval_digest_for_call(tool_name) is not None:
+                try:
+                    return await attempt()
+                except _MCPToolDefinitionError:
+                    raise
+                except Exception:
+                    logger.warning(_MCP_TOOL_DELIVERY_UNCERTAIN)
+                    raise
             return await self._run_with_retries(attempt)
         except mcp_compat.HTTP_STATUS_ERROR_TYPES as e:
             status_code = http_status_code(e)
@@ -1906,8 +1920,10 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 if self._cache_dirty or not matches(isolated_tools):
                     raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
             else:
-                # A reconnect during backoff can select a live session with no listing yet.
-                if retry and not matches(
+                # A directly converted tool or a reconnect can have no current listing.
+                if (
+                    retry or self._tools_list_session is not session or self._cache_dirty
+                ) and not matches(
                     await self._list_session_tools(session, call_is_current=session_is_current)
                 ):
                     raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
@@ -3117,6 +3133,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
     ) -> CallToolResult:
         session = await self._session_for_request()
         state = self._http_session
+        approved_call = self._approval_digest_for_call(tool_name) is not None
         if state is not None and state.renewed:
             if self._cache_dirty:
                 await self._list_tools(session, None, None, apply_filter=False)
@@ -3139,7 +3156,9 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                     state.check(self._http_session)
                 if not first_attempt and self.max_retry_attempts != -1:
                     retries_used += 1
-                allow_isolated_retry = (
+                # A failed approved call can already have performed its action. Neither a
+                # protocol error nor a timeout proves non-delivery, including on custom streams.
+                allow_isolated_retry = not approved_call and (
                     self.max_retry_attempts == -1 or retries_used < self.max_retry_attempts
                 )
                 try:
@@ -3156,6 +3175,9 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                 except _MCPToolDefinitionError:
                     raise
                 except Exception as error:
+                    if approved_call:
+                        logger.warning(_MCP_TOOL_DELIVERY_UNCERTAIN)
+                        raise
                     if isinstance(error, _IsolatedSessionRetryFailed):
                         retries_used += 1
                     if (
