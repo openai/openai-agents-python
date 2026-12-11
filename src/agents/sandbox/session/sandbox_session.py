@@ -689,6 +689,17 @@ class SandboxSession(BaseSandboxSession):
     async def read(self, path: Path, *, user: str | User | None = None) -> io.IOBase:
         return await self._read(path, user=user)
 
+    async def _read_for_image(
+        self, path: Path, *, max_bytes: int, user: str | User | None = None
+    ) -> io.IOBase:
+        if self.read != SandboxSession.read.__get__(self):
+            return await super()._read_for_image(path, max_bytes=max_bytes, user=user)
+        return await self._annotate(
+            op="read",
+            start_data={**_read_start_data(self, path, user=user), "max_bytes": max_bytes},
+            run=lambda: self._inner._read_for_image(path, max_bytes=max_bytes, user=user),
+        )
+
     async def read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         return await self._annotate(
             op="read",

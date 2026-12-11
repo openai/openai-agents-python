@@ -17,10 +17,12 @@ import io
 import json
 import logging
 import os
+import re
 import shlex
 import time
 import uuid
 from collections import deque
+from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -81,6 +83,7 @@ from ....sandbox.workspace_paths import coerce_posix_path, posix_path_as_path, s
 _DEFAULT_EXEC_TIMEOUT_S = 30.0
 _DEFAULT_REQUEST_TIMEOUT_S = 120.0
 _MAX_ERROR_BODY_CHARS = 2000
+_SSE_LINE_END = re.compile(rb"\r\n?|\n")
 # Cloudflare documents sandbox HTTP status retry semantics at:
 # https://cloudflare-sandbox-sdk.mintlify.app/advanced/error-handling#http-status-code-semantics
 _CLOUDFLARE_HTTP_STATUS_RETRYABLE: dict[int, bool] = {
@@ -216,67 +219,35 @@ class _ServerSentEvent:
 
 
 class _SSELineDecoder:
-    _buf: bytes
-    _skip_leading_lf: bool
-
     def __init__(self) -> None:
-        self._buf = b""
+        self._buf = bytearray()
         self._skip_leading_lf = False
 
     def decode(self, text: str | bytes) -> list[str]:
         data = text.encode("utf-8") if isinstance(text, str) else text
-        if self._skip_leading_lf and data:
-            # The previous chunk ended on a CR, which already terminated its line. A LF
-            # opening this chunk is the second half of that CRLF, so consume it instead of
-            # reading it as a blank line, which SSE treats as an event dispatch.
-            self._skip_leading_lf = False
-            if data.startswith(b"\n"):
-                data = data[1:]
-        raw = self._buf + data
-        self._buf = b""
+        return list(self.iter_lines(data))
 
-        lines: list[str] = []
-        i = 0
-        length = len(raw)
-        while i < length:
-            cr = raw.find(b"\r", i)
-            lf = raw.find(b"\n", i)
-
-            if cr == -1 and lf == -1:
-                self._buf = raw[i:]
-                break
-
-            if cr != -1 and (lf == -1 or cr < lf):
-                line = raw[i:cr]
-                if cr + 1 < length and raw[cr + 1 : cr + 2] == b"\n":
-                    i = cr + 2
-                elif cr + 1 == length:
-                    # A CR is a complete line ending on its own, so deliver the line now
-                    # rather than waiting to learn whether a LF follows. Only remember that
-                    # a LF opening the next chunk belongs to this CRLF; without that, the
-                    # LF reads as a blank line and dispatches the event early, splitting one
-                    # multi-line event into several.
-                    self._skip_leading_lf = True
-                    lines.append(line.decode("utf-8"))
-                    break
-                else:
-                    i = cr + 1
-                lines.append(line.decode("utf-8"))
-            else:
-                line = raw[i:lf]
-                i = lf + 1
-                lines.append(line.decode("utf-8"))
-
-        return lines
+    def iter_lines(self, data: bytes) -> Iterator[str]:
+        if not data:
+            return
+        # A trailing CR already ended a line. An LF in the next block belongs
+        # to that same terminator, not a new blank line that dispatches an event.
+        start = 1 if self._skip_leading_lf and data.startswith(b"\n") else 0
+        self._skip_leading_lf = data.endswith(b"\r")
+        # Scan only new bytes. A single base64 line can span many transport blocks.
+        for end in _SSE_LINE_END.finditer(data, start):
+            self._buf.extend(data[start : end.start()])
+            line = self._buf.decode("utf-8")
+            self._buf.clear()
+            start = end.end()
+            yield line
+        self._buf.extend(data[start:])
 
     def flush(self) -> list[str]:
         buf = self._buf
-        self._buf = b""
-        # A trailing CR already delivered its line, so there is nothing pending for it here.
+        self._buf = bytearray()
         self._skip_leading_lf = False
-        if not buf:
-            return []
-        return [buf.decode("utf-8")]
+        return [buf.decode("utf-8")] if buf else []
 
 
 class _SSEDecoder:
@@ -334,6 +305,68 @@ class _SSEDecoder:
                 pass
 
         return None
+
+
+@dataclass
+class _StreamedFile:
+    """Decode file events once, including when the response arrives in pieces."""
+
+    data: bytearray = field(default_factory=bytearray)
+    raw: bool = False
+    _lines: _SSELineDecoder = field(default_factory=_SSELineDecoder)
+    _events: _SSEDecoder = field(default_factory=_SSEDecoder)
+    _binary: bool | None = None
+    _saw_chunk: bool = False
+    _complete: bool = False
+
+    def feed(self, block: bytes | None, *, limit: int | None = None) -> bool:
+        """Return true as soon as a complete event proves the byte limit was reached."""
+        if self.raw:
+            return False
+        try:
+            lines = self._lines.flush() if block is None else self._lines.iter_lines(block)
+            return self._consume(lines, limit)
+        except ValueError:
+            # A raw file can start with the same bytes as an event stream.
+            self.raw = True
+            return False
+
+    def _consume(self, lines: Iterable[str], limit: int | None) -> bool:
+        for line in lines:
+            event = self._events.decode(line)
+            if event is None or event.event != "message" or not event.data:
+                continue
+            message = json.loads(event.data)
+            kind = message.get("type")
+            if kind == "metadata":
+                self._binary = bool(message.get("isBinary", False))
+            elif kind == "chunk":
+                if self._binary is None:
+                    raise ValueError("chunk event received before metadata")
+                value = message.get("data", "")
+                chunk = base64.b64decode(value) if self._binary else str(value).encode("utf-8")
+                self._saw_chunk = True
+                if limit is not None:
+                    chunk = chunk[: limit - len(self.data)]
+                self.data.extend(chunk)
+                if limit is not None and len(self.data) == limit:
+                    return True
+            elif kind == "complete":
+                if self._binary is None:
+                    raise ValueError("complete event received before metadata")
+                self._complete = True
+        return False
+
+    def finish(self, raw: bytes | bytearray, *, limit: int | None = None) -> bytes:
+        self.feed(None, limit=limit)
+        if self.raw or self._binary is None or not (self._saw_chunk or self._complete):
+            if limit is not None and len(raw) >= limit:
+                # The framing alone cannot establish the decoded file size.
+                raise ValueError("ambiguous file response exceeds the read limit")
+            return bytes(raw)
+        if not self._complete:
+            raise ValueError("SSE payload ended without complete event")
+        return bytes(self.data)
 
 
 class CloudflareSandboxClientOptions(BaseSandboxClientOptions):
@@ -607,61 +640,9 @@ class CloudflareSandboxSession(BaseSandboxSession):
         if not body.startswith(b"data: {"):
             return body
 
-        try:
-            text = body.decode("utf-8")
-        except UnicodeDecodeError:
-            return body
-
-        line_decoder = _SSELineDecoder()
-        sse_decoder = _SSEDecoder()
-        is_binary = False
-        chunks: list[bytes] = []
-        saw_metadata = False
-        saw_chunk = False
-        saw_complete = False
-
-        def _handle_event_payload(data: str) -> None:
-            nonlocal is_binary, saw_complete, saw_chunk, saw_metadata
-            message = json.loads(data)
-            msg_type = message.get("type")
-            if msg_type == "metadata":
-                is_binary = bool(message.get("isBinary", False))
-                saw_metadata = True
-                return
-            if msg_type == "chunk":
-                if not saw_metadata:
-                    raise ValueError("chunk event received before metadata")
-                chunk = message.get("data", "")
-                if is_binary:
-                    chunks.append(base64.b64decode(chunk))
-                else:
-                    chunks.append(str(chunk).encode("utf-8"))
-                saw_chunk = True
-                return
-            if msg_type == "complete":
-                if not saw_metadata:
-                    raise ValueError("complete event received before metadata")
-                saw_complete = True
-                return
-
-        try:
-            for line in line_decoder.decode(text):
-                event = sse_decoder.decode(line)
-                if event is not None and event.event == "message" and event.data:
-                    _handle_event_payload(event.data)
-
-            for line in line_decoder.flush():
-                event = sse_decoder.decode(line)
-                if event is not None and event.event == "message" and event.data:
-                    _handle_event_payload(event.data)
-        except (ValueError, json.JSONDecodeError):
-            return body
-
-        if not saw_metadata or (not saw_chunk and not saw_complete):
-            return body
-        if not saw_complete:
-            raise ValueError("SSE payload ended without complete event")
-        return b"".join(chunks)
+        payload = _StreamedFile()
+        payload.feed(body)
+        return payload.finish(body)
 
     async def _prepare_backend_workspace(self) -> None:
         try:
@@ -1266,7 +1247,26 @@ class CloudflareSandboxSession(BaseSandboxSession):
         for entry in entries:
             await self._terminate_pty_entry(entry)
 
+    async def _read_for_image(
+        self, path: Path, *, max_bytes: int, user: str | User | None = None
+    ) -> io.IOBase:
+        if self.read != CloudflareSandboxSession.read.__get__(self):
+            return await super()._read_for_image(path, max_bytes=max_bytes, user=user)
+        if user is not None:
+            await self._check_read_with_exec(path, user=user)
+        try:
+            return io.BytesIO(await self._read_prefix(path, max_bytes=max_bytes, image=True))
+        except (WorkspaceReadNotFoundError, FileNotFoundError, WorkspaceArchiveReadError):
+            raise
+        except Exception:
+            # Discard transport exceptions that may retain the provider response.
+            pass
+        raise WorkspaceArchiveReadError(path=path)
+
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
+        return await self._read_prefix(path, max_bytes=max_bytes, image=False)
+
+    async def _read_prefix(self, path: Path, *, max_bytes: int, image: bool) -> bytes:
         workspace_path = await self._validate_path_access(path)
         url_path = quote(sandbox_path_str(workspace_path).lstrip("/"), safe="/")
         async with self._session().get(
@@ -1294,6 +1294,10 @@ class CloudflareSandboxSession(BaseSandboxSession):
                     response.content.iter_chunked(65536), max_bytes - len(prefix)
                 )
             wire_limit = 8 * max_bytes + 65536
+            if image:
+                return await self._read_streamed_image(
+                    response.content, path, prefix, max_bytes, wire_limit
+                )
             body = prefix + await collect_bounded(
                 response.content.iter_chunked(65536), wire_limit + 1 - len(prefix)
             )
@@ -1302,6 +1306,28 @@ class CloudflareSandboxSession(BaseSandboxSession):
                     path=path, context={"reason": "bounded_read_wire_limit"}
                 )
             return self._decode_streamed_payload(body)[:max_bytes]
+
+    @staticmethod
+    async def _read_streamed_image(
+        stream: aiohttp.StreamReader, path: Path, prefix: bytes, max_bytes: int, wire_limit: int
+    ) -> bytes:
+        payload = _StreamedFile()
+        # Bound the raw fallback separately from the encoded response.
+        raw = bytearray(prefix[:max_bytes])
+        payload.feed(prefix, limit=max_bytes)
+        remaining = wire_limit - len(prefix)
+        async for chunk in stream.iter_chunked(65536):
+            raw.extend(chunk[: max_bytes - len(raw)])
+            if payload.feed(chunk[:remaining], limit=max_bytes):
+                return bytes(payload.data)
+            if payload.raw and len(raw) == max_bytes:
+                break
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise WorkspaceArchiveReadError(
+                    path=path, context={"reason": "bounded_read_wire_limit"}
+                )
+        return payload.finish(raw, limit=max_bytes)
 
     async def read(self, path: Path | str, *, user: str | User | None = None) -> io.IOBase:
         if user is not None:

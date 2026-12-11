@@ -1251,6 +1251,15 @@ class VercelSandboxSession(BaseSandboxSession):
             return await super()._read_for_availability(path, user=user)
         return io.BytesIO(await self.read_bounded(path, max_bytes=1))
 
+    async def _read_for_image(
+        self, path: Path, *, max_bytes: int, user: str | User | None = None
+    ) -> io.IOBase:
+        if self.read != VercelSandboxSession.read.__get__(self):
+            return await super()._read_for_image(path, max_bytes=max_bytes, user=user)
+        if user is not None:
+            self._reject_user_arg(op="read", user=user)
+        return io.BytesIO(await self.read_bounded(path, max_bytes=max_bytes))
+
     @redact_mount_error_data
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         async with self._s3_mount_operation():

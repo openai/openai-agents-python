@@ -507,6 +507,15 @@ class BlaxelSandboxSession(BaseSandboxSession):
                 cause=e,
             ) from e
 
+    async def _read_for_image(
+        self, path: Path, *, max_bytes: int, user: str | User | None = None
+    ) -> io.IOBase:
+        if self.read != BlaxelSandboxSession.read.__get__(self):
+            return await super()._read_for_image(path, max_bytes=max_bytes, user=user)
+        if user is not None:
+            await self._check_read_with_exec(path, user=user)
+        return io.BytesIO(await self.read_bounded(path, max_bytes=max_bytes))
+
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         workspace_path = await self._validate_path_access(path)
         filesystem = self._sandbox.fs
