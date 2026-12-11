@@ -767,6 +767,7 @@ class Agent(AgentBase, Generic[TContext]):
 
         @agent_tool_input_guardrails()
         async def _run_agent_impl(context: ToolContext, input_json: str) -> Any:
+            from .result import RunResultBase
             from .run import DEFAULT_MAX_TURNS, Runner
             from .tool_context import ToolContext
 
@@ -1120,6 +1121,8 @@ class Agent(AgentBase, Generic[TContext]):
                 return run_result.final_output
 
             if custom_output_extractor is not None:
+                if resume_state is not None and isinstance(run_result, RunResultBase):
+                    run_result._restore_agent_tool_invocation(nested_context)
                 return await custom_output_extractor(run_result)
 
             if run_result.final_output is not None and (
