@@ -100,7 +100,7 @@ from .util._tool_errors import get_trace_tool_error
 from .util._types import MaybeAwaitable
 
 if TYPE_CHECKING:
-    from mcp.types import ToolAnnotations
+    from mcp.types import Tool as MCPTool, ToolAnnotations
     from typing_extensions import dataclass_transform
 
     from .agent import Agent, AgentBase
@@ -617,6 +617,9 @@ class FunctionTool:
     """Live recipient of a policy-bound tool, separate from the serialized binding."""
 
     _mcp_annotations: ToolAnnotations | None = field(default=None, kw_only=True, repr=False)
+
+    _mcp_tool_definition: MCPTool | None = field(default=None, kw_only=True, repr=False)
+    """Discovery snapshot used to apply a consuming agent's MCP approval policy."""
 
     @property
     def mcp_annotations(self) -> ToolAnnotations | None:

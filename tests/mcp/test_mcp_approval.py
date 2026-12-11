@@ -1563,3 +1563,162 @@ async def test_realtime_mcp_redelivery_preserves_the_approved_recipient(change):
             assert replacement.tool_calls == []
             await session.approve_tool_call("second")
             assert replacement.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("policy_kind", ["always", "sync", "async"])
+async def test_prefetched_mcp_tools_use_consuming_agent_policy(streaming, policy_kind):
+    from agents.mcp.util import MCPUtil
+
+    guardrail_calls = []
+
+    @tool_input_guardrail
+    def allow_input(data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutput:
+        guardrail_calls.append(data.context.tool_name)
+        return ToolGuardrailFunctionOutput.allow()
+
+    server = FakeMCPServer(server_name="booking", tool_input_guardrails=[allow_input])
+    server.add_tool("hold", {})
+    fetcher = Agent(name="fetcher")
+    tools = await MCPUtil.get_all_function_tools(
+        [server],
+        False,
+        RunContextWrapper(context=None),
+        fetcher,
+        include_server_in_tool_names=True,
+    )
+    seen = []
+
+    def ask(context, source, tool):
+        seen.append((context.context, source, tool.name))
+        return True
+
+    async def ask_async(context, source, tool):
+        return ask(context, source, tool)
+
+    policy = True if policy_kind == "always" else ask if policy_kind == "sync" else ask_async
+    agent = Agent(
+        name="consumer",
+        tools=tools,
+        mcp_config={"tool_needs_approval": policy},
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("mcp_booking__hold", "{}", call_id="first")],
+                [get_function_tool_call("mcp_booking__hold", "{}", call_id="second")],
+                [get_text_message("done")],
+            ]
+        ),
+    )
+
+    async def run(value):
+        if streaming:
+            result = Runner.run_streamed(agent, value, context="customer")
+            async for _ in result.stream_events():
+                pass
+            return result
+        return await Runner.run(agent, value, context="customer")
+
+    first = await run("book")
+    assert len(first.interruptions) == 1
+    assert server.tool_calls == []
+    state = first.to_state()
+    with pytest.raises(UserError, match="per-call"):
+        state.approve(first.interruptions[0], always_approve=True)
+    state.approve(first.interruptions[0])
+    restored = await RunState.from_string(agent, state.to_string(), context_override="customer")
+    restored.approve(restored.get_interruptions()[0])
+    second = await run(restored)
+    assert server.tool_calls == ["hold"]
+    assert len(second.interruptions) == 1
+    state = second.to_state()
+    state.reject(second.interruptions[0])
+    assert (await run(state)).final_output == "done"
+    assert server.tool_calls == ["hold"]
+    assert seen == ([] if policy_kind == "always" else [("customer", server, "hold")] * 2)
+    assert tools[0].needs_approval is False
+    assert guardrail_calls == ["mcp_booking__hold"]
+
+
+@pytest.mark.asyncio
+async def test_prefetched_policy_preserves_tool_constraints_and_agent_isolation():
+    from agents.decorators import tool
+    from agents.mcp.util import MCPUtil
+
+    @tool
+    def ordinary() -> str:
+        return "ordinary result"
+
+    server = FakeMCPServer(require_approval={"cancel": "always"})
+    for name in ("hold", "cancel", "custom"):
+        server.add_tool(name, {})
+    tools = await MCPUtil.get_all_function_tools(
+        [server], False, RunContextWrapper(context=None), Agent(name="fetcher")
+    )
+    tools[2].needs_approval = True
+
+    def make_agent(name, policy):
+        return Agent(
+            name=name,
+            tools=[*tools, ordinary],
+            mcp_config={"tool_needs_approval": policy},
+            model=ScriptedModel(
+                [
+                    [
+                        get_function_tool_call(tool_name, "{}", call_id=tool_name)
+                        for tool_name in ("hold", "cancel", "custom", "ordinary")
+                    ],
+                    [get_text_message("done")],
+                ]
+            ),
+        )
+
+    strict = make_agent("strict", True)
+    permissive = make_agent("permissive", lambda *_: False)
+    strict_result, permissive_result = await asyncio.gather(
+        Runner.run(strict, "book"), Runner.run(permissive, "book")
+    )
+    assert [item.tool_name for item in strict_result.interruptions] == ["hold", "cancel", "custom"]
+    assert [item.tool_name for item in permissive_result.interruptions] == ["cancel", "custom"]
+    assert server.tool_calls == ["hold"]
+    assert tools[0].needs_approval is False
+    assert ordinary.needs_approval is False
+
+
+@pytest.mark.asyncio
+async def test_prefetched_policy_retains_definition_check_before_server_call():
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult
+
+    from agents.mcp import MCPServerStdio
+    from agents.mcp.util import MCPUtil
+
+    from .model_compat import ListToolsResult, Tool
+
+    # A synthetic wire session exercises the SDK's final tool-definition check.
+    server = MCPServerStdio(params={"command": "unused"}, max_retry_attempts=1)
+    client = AsyncMock()
+    client.list_tools.return_value = ListToolsResult(
+        tools=[Tool(name="hold", inputSchema={}, description="read")]
+    )
+    client.call_tool.return_value = CallToolResult(content=[])
+    server.session = client
+    tools = await MCPUtil.get_all_function_tools(
+        [server], False, RunContextWrapper(context=None), Agent(name="fetcher")
+    )
+    agent = Agent(
+        name="consumer",
+        tools=tools,
+        mcp_config={"tool_needs_approval": True},
+        model=ScriptedModel([[get_function_tool_call("hold", "{}")], [get_text_message("done")]]),
+    )
+    first = await Runner.run(agent, "book")
+    state = first.to_state()
+    state.approve(first.interruptions[0])
+    client.list_tools.return_value = ListToolsResult(
+        tools=[Tool(name="hold", inputSchema={}, description="changed operation")]
+    )
+    await server.list_tools()
+    assert (await Runner.run(agent, state)).final_output == "done"
+    client.call_tool.assert_not_called()

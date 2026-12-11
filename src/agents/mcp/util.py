@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol, Union
+from typing import TYPE_CHECKING, Any, Protocol, Union, cast
 
 from typing_extensions import NotRequired, TypedDict
 
@@ -88,6 +88,29 @@ def _get_tool_approval_policy(agent: AgentBase | None) -> MCPToolApprovalPolicy:
     if not isinstance(policy, bool) and not callable(policy):
         raise UserError("mcp_config.tool_needs_approval must be a boolean or callable.")
     return policy
+
+
+def _compose_tool_approval_policy(
+    existing: bool | Callable[[RunContextWrapper[Any], dict[str, Any], str], Awaitable[bool]],
+    policy: MCPToolApprovalPolicy,
+    server: MCPServer,
+    tool: MCPTool,
+) -> Callable[[RunContextWrapper[Any], dict[str, Any], str], Awaitable[bool]]:
+    async def check_approval(
+        context: RunContextWrapper[Any], arguments: dict[str, Any], call_id: str
+    ) -> bool:
+        if existing is True or (callable(existing) and await existing(context, arguments, call_id)):
+            return True
+        if isinstance(policy, bool):
+            return policy
+        decision = policy(context, server, tool.model_copy(deep=True))
+        if inspect.isawaitable(decision):
+            decision = await decision
+        if not isinstance(decision, bool):
+            raise UserError("mcp_config.tool_needs_approval must return a boolean.")
+        return decision
+
+    return check_approval
 
 
 def _tool_definition_digest(tool: MCPTool) -> str:
@@ -559,6 +582,40 @@ class MCPUtil:
         return tool_name_overrides
 
     @classmethod
+    def _apply_agent_approval_policy(cls, function_tool: Tool, agent: AgentBase) -> Tool:
+        """Bind a consuming policy without mutating a shared prefetched MCP tool."""
+        if not isinstance(function_tool, FunctionTool):
+            return function_tool
+        tool = function_tool._mcp_tool_definition
+        binding = function_tool._mcp_tool_binding
+        if tool is None or binding is None:
+            return function_tool
+        policy = _get_tool_approval_policy(agent)
+        if policy is False:
+            return function_tool
+        server = function_tool._mcp_server_ref() if function_tool._mcp_server_ref else None
+        if server is None:
+            raise UserError("The prefetched MCP tool's server is no longer available.")
+        server = cast("MCPServer", server)
+        definition_digest = _tool_definition_digest(tool)
+        bound_tool = copy.copy(function_tool)
+        bound_tool.needs_approval = _compose_tool_approval_policy(
+            function_tool.needs_approval, policy, server, tool
+        )
+        bound_tool._mcp_tool_binding = (*binding[:3], definition_digest)
+        invoke = function_tool.on_invoke_tool
+
+        async def invoke_with_policy(context: ToolContext[Any], input_json: str) -> Any:
+            token = _mcp_invocation_tool.set(_MCPInvocationTool(server, tool, definition_digest))
+            try:
+                return await invoke(context, input_json)
+            finally:
+                _mcp_invocation_tool.reset(token)
+
+        bound_tool.on_invoke_tool = invoke_with_policy
+        return bound_tool
+
+    @classmethod
     def to_function_tool(
         cls,
         tool: MCPTool,
@@ -579,12 +636,9 @@ class MCPUtil:
         from ._compat import tool_input_schema
 
         policy = _get_tool_approval_policy(agent)
-        definition_digest = None
-        if policy is not False:
-            tool = tool.model_copy(deep=True)
-            definition_digest = _tool_definition_digest(tool)
-        else:
-            tool = _invocation_tool_snapshot(server, tool) or tool
+        schema = _copy_json_schema(tool_input_schema(tool))
+        tool = tool.model_copy(deep=True)
+        definition_digest = _tool_definition_digest(tool) if policy is not False else None
 
         tool_public_name = tool_name_override or tool.name
         static_meta = cls._extract_static_meta(tool)
@@ -612,7 +666,7 @@ class MCPUtil:
         effective_failure_error_function = server._get_failure_error_function(
             failure_error_function
         )
-        schema, is_strict = _copy_json_schema(tool_input_schema(tool)), False
+        is_strict = False
         input_schema_is_empty = schema == {}
 
         # MCP spec doesn't require the inputSchema to have `properties`, but OpenAI spec does.
@@ -643,25 +697,7 @@ class MCPUtil:
             tool.model_copy(deep=True) if policy is not False else tool, agent
         )
         if policy is not False:
-            server_policy = needs_approval
-
-            async def check_approval(
-                context: RunContextWrapper[Any], arguments: dict[str, Any], call_id: str
-            ) -> bool:
-                if server_policy is True or (
-                    callable(server_policy) and await server_policy(context, arguments, call_id)
-                ):
-                    return True
-                if isinstance(policy, bool):
-                    return policy
-                decision = policy(context, server, tool.model_copy(deep=True))
-                if inspect.isawaitable(decision):
-                    decision = await decision
-                if not isinstance(decision, bool):
-                    raise UserError("mcp_config.tool_needs_approval must return a boolean.")
-                return decision
-
-            needs_approval = check_approval
+            needs_approval = _compose_tool_approval_policy(needs_approval, policy, server, tool)
 
         function_tool = _build_wrapped_function_tool(
             name=tool_public_name,
@@ -691,8 +727,8 @@ class MCPUtil:
                 mcp_server_name=get_mcp_server_log_name(server.name),
             ),
         )
-        if definition_digest is not None:
-            function_tool._mcp_server_ref = weakref.ref(server)
+        function_tool._mcp_server_ref = weakref.ref(server)
+        function_tool._mcp_tool_definition = tool
         function_tool._mcp_annotations = copy.deepcopy(tool.annotations)
         server_name = get_mcp_server_log_name(server.name)
         function_tool._mcp_tool_binding = (
