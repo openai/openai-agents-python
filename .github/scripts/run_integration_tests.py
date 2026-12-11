@@ -508,7 +508,7 @@ def main() -> None:
         python = create_environment(
             "containers",
             wheel,
-            optional_extra="dapr,docker",
+            optional_extra="dapr,docker,mongodb",
             additional_requirements=(TESTCONTAINERS_REQUIREMENT,),
         )
         run_suite(
