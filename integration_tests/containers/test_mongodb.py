@@ -96,7 +96,17 @@ def commands() -> Commands:
 
 @pytest.fixture
 async def db(server: MongoServer, commands: Commands) -> AsyncIterator[AsyncDatabase[Any]]:
-    async with AsyncMongoClient(server.uri, event_listeners=[commands]) as client:
+    client = None
+    try:
+        client = AsyncMongoClient(server.uri, event_listeners=[commands])
+    except Exception:
+        # Construction errors can include the optional connection configuration.
+        pass
+    if client is None:
+        # Leave the handler first so pytest does not retain the driver exception.
+        pytest.fail("MongoDB integration client construction failed", pytrace=False)
+
+    async with client as client:
         database = client[f"agents_it_{uuid.uuid4().hex}"]
         try:
             yield database
