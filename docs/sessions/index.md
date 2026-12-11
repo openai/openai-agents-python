@@ -49,6 +49,12 @@ if result.interruptions:
     result = await Runner.run(agent, state, session=session)
 ```
 
+!!! warning "New messages while approval is pending"
+
+    Wait for the interrupted run to finish before starting another run with the same session. Otherwise, the second run can save messages between a tool call and its result. Chat Completions may reject that history on later turns.
+
+    If the paused run will call the model again, use [`RunState.add_input()`](../results.md#add-input-before-resuming) before resuming to queue the new message for that call. To answer an independent question immediately, use a different session ID.
+
 ## Core session behavior
 
 When session memory is enabled:
