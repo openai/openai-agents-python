@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
+from weakref import ReferenceType
 
 from typing_extensions import Required, TypedDict
 
@@ -24,6 +25,22 @@ HostedMCPApprovalQueryIdentity = tuple[Literal["hosted_mcp_query"], str, str]
 HostedMCPApprovalKey = (
     HostedMCPApprovalIdentity | HostedMCPApprovalCallIdentity | HostedMCPApprovalQueryIdentity
 )
+MCPToolBinding = tuple[str, str, int | None] | tuple[str, str, int | None, str]
+
+
+def has_mcp_approval_policy(binding: MCPToolBinding | None) -> bool:
+    """Only policy-bound recipients carry the discovered definition digest."""
+    return isinstance(binding, tuple) and len(binding) == 4
+
+
+def is_same_mcp_server(
+    original: ReferenceType[object] | None, current: ReferenceType[object] | None
+) -> bool:
+    """Compare live recipients by identity even when server instances compare equal."""
+    server = original() if original is not None else None
+    return server is not None and current is not None and current() is server
+
+
 NamedToolLookupKey = FunctionToolLookupKey | str
 
 

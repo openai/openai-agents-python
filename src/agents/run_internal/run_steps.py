@@ -13,6 +13,7 @@ from openai.types.responses import ResponseComputerToolCall, ResponseFunctionToo
 from openai.types.responses.response_output_item import LocalShellCall, McpApprovalRequest
 
 from .._function_tool_arguments import FunctionToolApproval
+from .._tool_identity import MCPToolBinding
 from ..agent import Agent, ToolsToFinalOutputResult
 from ..guardrail import OutputGuardrailResult
 from ..handoffs import Handoff
@@ -131,9 +132,7 @@ class ProcessedResponse:
         default_factory=list
     )
     custom_tool_calls: list[ToolRunCustom] = dataclasses.field(default_factory=list)
-    mcp_tool_bindings: dict[str, tuple[str, str, int | None]] = dataclasses.field(
-        default_factory=dict
-    )
+    mcp_tool_bindings: dict[str, MCPToolBinding] = dataclasses.field(default_factory=dict)
     # Original invocation recipients, independent of the currently available callables.
     tool_output_guardrail_result_start: int | None = None
     # First checkpointed tool output guardrail result owned by this response.

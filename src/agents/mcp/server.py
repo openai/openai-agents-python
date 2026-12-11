@@ -75,8 +75,10 @@ from .util import (
     ToolFilter,
     ToolFilterContext,
     ToolFilterStatic,
+    _get_tool_approval_policy,
     _invocation_tool_snapshot,
     _mcp_invocation_tool,
+    _tool_definition_digest,
 )
 
 
@@ -130,13 +132,6 @@ streamablehttp_client = vars(_streamable_http_module).get("streamablehttp_client
 
 _SAFE_EXCEPTION_GROUP_MESSAGE = "MCP request failed with additional errors."
 _SAFE_EXCEPTION_MESSAGE = "An additional error occurred during the MCP request."
-
-
-def _tool_definition(tool: MCPTool) -> str:
-    # Ignore object key order but preserve JSON types and absent fields seen by callable policies.
-    return json.dumps(
-        tool.model_dump(mode="json", by_alias=True, exclude_unset=True), sort_keys=True
-    )
 
 
 def _snapshot_tools(tools: list[MCPTool]) -> list[MCPTool]:
@@ -555,6 +550,8 @@ def _require_streamablehttp_client_v1() -> Callable[..., Any]:
 
 
 def _should_retry_in_isolated_session(exc: BaseException) -> bool:
+    if isinstance(exc, _ToolCallListError):
+        return exc.retryable
     if isinstance(exc, asyncio.CancelledError | ClosedResourceError):
         return True
     if is_http_connect_error(exc) or is_http_timeout_error(exc):
@@ -570,8 +567,8 @@ def _should_retry_in_isolated_session(exc: BaseException) -> bool:
     return False
 
 
-class _IsolatedToolListError(UserError):
-    """Carry only the safe diagnostic and retry decision across isolated teardown."""
+class _ToolCallListError(UserError):
+    """Preserve the retry decision without retaining the listing request or cursor."""
 
     def __init__(self, message: str, *, retryable: bool):
         super().__init__(message)
@@ -593,15 +590,6 @@ class _HttpSession:
     def check(self, current: _HttpSession | None) -> None:
         if self is not current or self.expired:
             raise UserError("The MCP session changed before the request could be sent.")
-
-    def stop_retry(self, current: _HttpSession | None, error: Exception) -> bool:
-        if self.expired or self is not current:
-            return True
-        if isinstance(error, _IsolatedSessionRetryFailed):
-            if isinstance(error.__cause__, _IsolatedToolListError):
-                return error.expired or not error.__cause__.retryable
-            return error.expired or isinstance(error.__cause__, UserError)
-        return isinstance(error, UserError)
 
 
 class _SharedSessionRequestNeedsIsolation(Exception):
@@ -953,6 +941,15 @@ class MCPServer(abc.ABC):
         return cast(ToolErrorFunction | None, self._failure_error_function)
 
 
+_MCP_DEFINITION_UNAVAILABLE = (
+    "Local MCP tool definition changed or is unavailable. Rediscover the tools."
+)
+
+
+class _MCPToolDefinitionError(UserError):
+    """The listing cannot confirm the approved definition. Stop retrying the call."""
+
+
 class _MCPServerWithClientSession(MCPServer, abc.ABC):
     """Base class for MCP servers that use a `ClientSession` to communicate with the server."""
 
@@ -1071,6 +1068,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         self._tools_refresh_sequence = 0
         self._tools_last_published_refresh_sequence = 0
         self._tools_list: list[MCPTool] | None = None
+        self._tools_list_session: ClientSession | None = None
 
         self.tool_filter = tool_filter
         self._serialize_session_requests = False
@@ -1116,18 +1114,6 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             return await send()
         async with self._request_lock:
             return await send()
-
-    async def _list_tools_page(
-        self, session: ClientSession, cursor: str | None = None, *, isolated: bool = False
-    ) -> ListToolsResult:
-        async def fetch() -> ListToolsResult:
-            if cursor is None:
-                return await session.list_tools()
-            return await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
-
-        if isolated:
-            return await fetch()
-        return await self._maybe_serialize_request(fetch, session=session)
 
     async def _list_prompts_page(
         self, session: ClientSession, cursor: str | None = None
@@ -1403,6 +1389,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 state.check(self._http_session)
             try:
                 return await func()
+            except _MCPToolDefinitionError:
+                raise
             except Exception:
                 if state is not None and (
                     state.expired or state is not self._http_session or self.session is None
@@ -1623,6 +1611,114 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         if connection_error is not None:
             self._raise_mapped_transport_error(connection_error, connection_cause)
 
+    async def _list_session_tools(
+        self,
+        session: ClientSession,
+        *,
+        call_is_current: Callable[[], bool] | None = None,
+        isolated: _HttpSession | None = None,
+    ) -> list[MCPTool]:
+        """Read a complete listing and publish it only for the current shared session."""
+        for_call = isolated is not None or call_is_current is not None
+        refresh_generation = self._tools_cache_generation
+        refresh_sequence = 0
+        tools: list[MCPTool] = []
+        cursor: str | None = None
+        seen_cursors: set[str | None] = set()
+
+        async def fetch_page() -> ListToolsResult:
+            nonlocal refresh_sequence
+            if cursor is not None:
+                return await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+            # Order shared listings at the first wire request, after any wait for the lock.
+            if isolated is None:
+                self._tools_refresh_sequence += 1
+                refresh_sequence = self._tools_refresh_sequence
+            return await session.list_tools()
+
+        async def fetch_pages() -> Literal["complete", "repeated_cursor", "page_limit", "detached"]:
+            nonlocal cursor
+            while True:
+                if call_is_current is not None and (
+                    not call_is_current() or refresh_generation != self._tools_cache_generation
+                ):
+                    return "detached"
+                if self.max_list_pages is not None and len(seen_cursors) >= self.max_list_pages:
+                    return "page_limit"
+                if isolated is not None:
+                    isolated.list_status = None
+                # Call retries already hold the shared request lock or own an isolated session.
+                result = (
+                    await fetch_page()
+                    if for_call
+                    else await self._maybe_serialize_request(fetch_page, session=session)
+                )
+                tools.extend(result.tools)
+                seen_cursors.add(cursor)
+                next_cursor = result_next_cursor(result)
+                if next_cursor is None:
+                    return "complete"
+                if next_cursor in seen_cursors:
+                    return "repeated_cursor"
+                cursor = next_cursor
+
+        pagination_status: str | None = None
+        pagination_failure: BaseException | None = None
+        try:
+            pagination_status = (
+                await fetch_pages() if for_call else await self._run_with_retries(fetch_pages)
+            )
+        except BaseException as error:
+            if (
+                for_call
+                and isinstance(self, MCPServerStreamableHttp)
+                and isinstance(error, Exception)
+            ):
+                # Classify the original failure before removing any cursor-bearing request data.
+                pagination_failure = self._tool_call_list_error(error)
+            elif cursor is None:
+                raise
+            elif isinstance(error, BaseExceptionGroup):
+                pagination_failure = _credential_safe_exception_group(error)
+            elif isinstance(error, Exception):
+                pagination_failure = self._user_error_for_request_operation("list tools", error)
+            else:
+                pagination_failure = _credential_safe_exception_leaf(error)
+
+        if pagination_failure is not None or pagination_status != "complete":
+            cursor = None
+            seen_cursors.clear()
+            tools.clear()
+            del fetch_pages
+            if pagination_failure is not None:
+                raise pagination_failure from None
+            if pagination_status == "detached":
+                raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE) from None
+            error_type = _MCPToolDefinitionError if for_call else UserError
+            if pagination_status == "page_limit":
+                raise error_type(
+                    "MCP tool listing exceeded max_list_pages. Increase max_list_pages "
+                    "to allow more pages, or check the server pagination."
+                ) from None
+            raise error_type(
+                f"MCP server '{self._error_name}' returned a repeated cursor while listing tools."
+            ) from None
+
+        cursor = None
+        seen_cursors.clear()
+        del fetch_pages
+        if (
+            isolated is None
+            and session is self.session
+            and refresh_generation == self._tools_cache_generation
+            and refresh_sequence > self._tools_last_published_refresh_sequence
+        ):
+            self._tools_list = tools
+            self._tools_list_session = session
+            self._cache_dirty = False
+            self._tools_last_published_refresh_sequence = refresh_sequence
+        return tools
+
     async def list_tools(
         self,
         run_context: RunContextWrapper[Any] | None = None,
@@ -1632,13 +1728,13 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         session = await self._session_for_request()
         return await self._list_tools(session, run_context, agent, apply_filter=True)
 
-    def _isolated_tool_list_error(self, error: Exception) -> _IsolatedToolListError:
+    def _tool_call_list_error(self, error: Exception) -> _ToolCallListError:
         # A continuation request can contain a sensitive cursor even on a credential-free URL.
         http_errors = self._extract_http_errors_from_exception(error)
         diagnostic = self._user_error_for_request_operation(
             "list tools", http_errors[0] if http_errors else error
         )
-        return _IsolatedToolListError(
+        return _ToolCallListError(
             diagnostic.message, retryable=_should_retry_in_isolated_session(error)
         )
 
@@ -1649,99 +1745,22 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         agent: AgentBase | None,
         *,
         apply_filter: bool,
-        isolated: _HttpSession | None = None,
     ) -> list[MCPTool]:
         transport_error: UserError | None = None
         transport_cause: Exception | None = None
         try:
             tools: list[MCPTool]
             if (
-                isolated is None
-                and self.cache_tools_list
+                self.cache_tools_list
                 and not self._cache_dirty
                 and self._tools_list is not None
+                and (
+                    self._tools_list_session is session or _get_tool_approval_policy(agent) is False
+                )
             ):
                 tools = self._tools_list
             else:
-                refresh_generation = self._tools_cache_generation
-                self._tools_refresh_sequence += 1
-                refresh_sequence = self._tools_refresh_sequence
-                tools = []
-                cursor: str | None = None
-                seen_cursors: set[str | None] = set()
-
-                async def fetch_pages() -> Literal["complete", "repeated_cursor", "page_limit"]:
-                    nonlocal cursor
-                    while True:
-                        if (
-                            self.max_list_pages is not None
-                            and len(seen_cursors) >= self.max_list_pages
-                        ):
-                            return "page_limit"
-                        if isolated is not None:
-                            isolated.list_status = None
-                        result = await self._list_tools_page(
-                            session, cursor, isolated=isolated is not None
-                        )
-                        tools.extend(result.tools)
-                        seen_cursors.add(cursor)
-                        next_cursor = result_next_cursor(result)
-                        if next_cursor is None:
-                            return "complete"
-                        if next_cursor in seen_cursors:
-                            return "repeated_cursor"
-                        cursor = next_cursor
-
-                pagination_status: str | None = None
-                pagination_failure: BaseException | None = None
-                try:
-                    pagination_status = (
-                        await fetch_pages()
-                        if isolated is not None
-                        else await self._run_with_retries(fetch_pages)
-                    )
-                except BaseException as error:
-                    if isolated is not None and isinstance(error, Exception):
-                        pagination_failure = self._isolated_tool_list_error(error)
-                    elif cursor is None:
-                        raise
-                    elif isinstance(error, BaseExceptionGroup):
-                        pagination_failure = _credential_safe_exception_group(error)
-                    elif isinstance(error, Exception):
-                        pagination_failure = self._user_error_for_request_operation(
-                            "list tools", error
-                        )
-                    else:
-                        pagination_failure = _credential_safe_exception_leaf(error)
-
-                if pagination_failure is not None or pagination_status != "complete":
-                    cursor = None
-                    seen_cursors.clear()
-                    tools.clear()
-                    del fetch_pages
-                    if pagination_failure is not None:
-                        raise pagination_failure from None
-                    if pagination_status == "page_limit":
-                        raise UserError(
-                            "MCP tool listing exceeded max_list_pages. Increase max_list_pages "
-                            "to allow more pages, or check the server pagination."
-                        ) from None
-                    raise UserError(
-                        f"MCP server '{self._error_name}' returned a repeated cursor while "
-                        "listing tools."
-                    ) from None
-
-                cursor = None
-                seen_cursors.clear()
-                del fetch_pages
-                if (
-                    isolated is None
-                    and refresh_generation == self._tools_cache_generation
-                    and refresh_sequence > self._tools_last_published_refresh_sequence
-                ):
-                    self._tools_list = tools
-                    self._cache_dirty = False
-                    self._tools_last_published_refresh_sequence = refresh_sequence
+                tools = await self._list_session_tools(session)
 
             # Filter tools based on tool_filter
             filtered_tools = tools
@@ -1793,17 +1812,20 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         transport_cause: Exception | None = None
         try:
             self._validate_required_parameters(tool_name=tool_name, arguments=arguments)
-            if meta is None:
-                return await self._run_with_retries(
-                    lambda: self._maybe_serialize_request(
-                        lambda: session.call_tool(tool_name, arguments)
-                    )
+            first_attempt = True
+
+            async def attempt() -> CallToolResult:
+                nonlocal first_attempt
+                retry = not first_attempt
+                first_attempt = False
+                return await self._maybe_serialize_request(
+                    lambda: self._call_tool_with_session(
+                        session, tool_name, arguments, meta, retry=retry
+                    ),
+                    session=session,
                 )
-            return await self._run_with_retries(
-                lambda: self._maybe_serialize_request(
-                    lambda: cast(Any, session).call_tool(tool_name, arguments, meta=meta)
-                )
-            )
+
+            return await self._run_with_retries(attempt)
         except mcp_compat.HTTP_STATUS_ERROR_TYPES as e:
             status_code = http_status_code(e)
             transport_error = UserError(
@@ -1833,6 +1855,78 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
 
         assert transport_error is not None
         self._raise_mapped_transport_error(transport_error, transport_cause)
+
+    def _check_renewed_tool(
+        self, name: str, arguments: dict[str, Any] | None, tools: list[MCPTool] | None
+    ) -> None:
+        current = next((tool for tool in tools or [] if tool.name == name), None)
+        if current is None:
+            raise UserError("Tool is not available in the renewed MCP session.")
+        snapshot = _mcp_invocation_tool.get()
+        if snapshot is not None and snapshot.server is self and snapshot.tool.name == name:
+            digest = snapshot.approval_digest or _tool_definition_digest(snapshot.tool)
+            if digest != _tool_definition_digest(current):
+                raise UserError("Tool definition changed. Rediscover MCP tools.")
+        self._validate_tool_arguments(current, name, arguments)
+
+    def _approval_digest_for_call(self, tool_name: str) -> str | None:
+        invocation = _mcp_invocation_tool.get()
+        if invocation is None or invocation.server is not self or invocation.tool.name != tool_name:
+            return None
+        return invocation.approval_digest
+
+    async def _call_tool_with_session(
+        self,
+        session: ClientSession,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+        meta: dict[str, Any] | None = None,
+        *,
+        retry: bool,
+        isolated_tools: list[MCPTool] | None = None,
+    ) -> CallToolResult:
+        digest = self._approval_digest_for_call(tool_name)
+        if digest is not None:
+
+            def matches(tools: list[MCPTool] | None) -> bool:
+                listed = [tool for tool in tools or [] if tool.name == tool_name]
+                return len(listed) == 1 and _tool_definition_digest(listed[0]) == digest
+
+            def session_is_current() -> bool:
+                return session is self.session and (
+                    self._http_session is None or not self._http_session.expired
+                )
+
+            if isolated_tools is not None:
+                if self._cache_dirty or not matches(isolated_tools):
+                    raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
+            else:
+                # A reconnect during backoff can select a live session with no listing yet.
+                if retry and not matches(
+                    await self._list_session_tools(session, call_is_current=session_is_current)
+                ):
+                    raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
+                if (
+                    not session_is_current()
+                    or self._cache_dirty
+                    or session is not self._tools_list_session
+                    or not matches(self._tools_list)
+                ):
+                    raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
+        if (
+            self._http_session is not None
+            and self._http_session.renewed
+            and session is self.session
+        ):
+            self._check_renewed_tool(
+                tool_name, arguments, None if self._cache_dirty else self._tools_list
+            )
+        if meta is None:
+            return await session.call_tool(tool_name, arguments)
+        return cast(
+            CallToolResult,
+            await cast(Any, session).call_tool(tool_name, arguments, meta=meta),
+        )
 
     def _validate_required_parameters(
         self, tool_name: str, arguments: dict[str, Any] | None
@@ -2106,6 +2200,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                     )
             finally:
                 self.session = None
+                self._tools_list_session = None
                 self._get_session_id = None
                 self._v2_session_id = None
 
@@ -2830,39 +2925,15 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         async with self._client_session_context(read_timeout, streams=streams) as session:
             yield session
 
-    async def _call_tool_with_session(
-        self,
-        session: ClientSession,
-        tool_name: str,
-        arguments: dict[str, Any] | None,
-        meta: dict[str, Any] | None = None,
-    ) -> CallToolResult:
-        if (
-            self._http_session is not None
-            and self._http_session.renewed
-            and session is self.session
-        ):
-            self._check_renewed_tool(
-                tool_name, arguments, None if self._cache_dirty else self._tools_list
-            )
-        if meta is None:
-            return await session.call_tool(tool_name, arguments)
-        return cast(
-            CallToolResult,
-            await cast(Any, session).call_tool(tool_name, arguments, meta=meta),
-        )
-
-    def _check_renewed_tool(
-        self, name: str, arguments: dict[str, Any] | None, tools: list[MCPTool] | None
-    ) -> None:
-        current = next((tool for tool in tools or [] if tool.name == name), None)
-        if current is None:
-            raise UserError("Tool is not available in the renewed MCP session.")
-        snapshot = _mcp_invocation_tool.get()
-        if snapshot is not None and snapshot[0] is self and snapshot[1].name == name:
-            if _tool_definition(snapshot[1]) != _tool_definition(current):
-                raise UserError("Tool definition changed. Rediscover MCP tools.")
-        self._validate_tool_arguments(current, name, arguments)
+    def _stop_tool_retry(self, state: _HttpSession | None, error: Exception) -> bool:
+        if state is not None and (state.expired or state is not self._http_session):
+            return True
+        if isinstance(error, _IsolatedSessionRetryFailed) and error.expired:
+            return True
+        failure = error.__cause__ if isinstance(error, _IsolatedSessionRetryFailed) else error
+        if isinstance(failure, _ToolCallListError):
+            return not failure.retryable
+        return state is not None and isinstance(failure, UserError)
 
     async def _call_tool_with_shared_session(
         self,
@@ -2872,6 +2943,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         meta: dict[str, Any] | None = None,
         *,
         allow_isolated_retry: bool,
+        retry: bool,
     ) -> CallToolResult:
         if state is not None:
             state.check(self._http_session)
@@ -2879,7 +2951,9 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         session = await super()._session_for_request()
         try:
             return await self._maybe_serialize_request(
-                lambda: self._call_tool_with_session(session, tool_name, arguments, meta),
+                lambda: self._call_tool_with_session(
+                    session, tool_name, arguments, meta, retry=retry
+                ),
                 session=session,
             )
         except BaseException as exc:
@@ -2896,6 +2970,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         meta: dict[str, Any] | None = None,
         *,
         allow_isolated_retry: bool,
+        retry: bool,
     ) -> tuple[CallToolResult, bool]:
         state = self._http_session
         request_task = asyncio.create_task(
@@ -2905,15 +2980,25 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                 arguments,
                 meta,
                 allow_isolated_retry=allow_isolated_retry,
+                retry=retry,
             )
         )
         try:
             return await self._wait_for_tool_request(request_task), False
         except _SharedSessionRequestNeedsIsolation:
-            pass
+            # Release the failed request before a retry can raise.
+            del request_task
 
-        attempt = self._call_tool_on_isolated_session(state, tool_name, arguments, meta)
-        if state is not None and not MCP_V2:
+        invocation = _mcp_invocation_tool.get()
+        check_listing = (invocation is not None and invocation.server is self) or (
+            state is not None and state.renewed
+        )
+        # Discovery can finish during teardown even when shared session renewal is disabled.
+        isolated = _HttpSession() if state is not None or check_listing else None
+        attempt = self._call_tool_on_isolated_session(
+            state, tool_name, arguments, meta, isolated=isolated, check_listing=check_listing
+        )
+        if isolated is not None and not MCP_V2:
             # A v1 transport failure can cancel its owning task. Keep the caller
             # outside that task so simultaneous external cancellation always wins.
             return await self._wait_for_tool_request(asyncio.create_task(attempt)), True
@@ -2938,30 +3023,36 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         tool_name: str,
         arguments: dict[str, Any] | None,
         meta: dict[str, Any] | None,
+        *,
+        isolated: _HttpSession | None,
+        check_listing: bool,
     ) -> CallToolResult:
         if state is not None:
             state.check(self._http_session)
-        isolated = _HttpSession() if state is not None else None
         listing_tools = False
         exit_stack = AsyncExitStack()
         try:
             context = (
                 self._isolated_client_session(isolated)
-                if isolated
+                if isolated is not None
                 else self._isolated_client_session()
             )
             session = await exit_stack.enter_async_context(context)
             if state is not None:
                 state.check(self._http_session)
-                if state.renewed or _mcp_invocation_tool.get() is not None:
-                    listing_tools = True
-                    tools = await self._list_tools(
-                        session, None, None, apply_filter=False, isolated=isolated
-                    )
-                    listing_tools = False
+            tools = None
+            if check_listing:
+                # Renewal and per-agent approval must check the same isolated listing.
+                assert isolated is not None
+                listing_tools = True
+                tools = await self._list_session_tools(session, isolated=isolated)
+                listing_tools = False
+                if state is not None:
                     state.check(self._http_session)
                     self._check_renewed_tool(tool_name, arguments, tools)
-            result = await self._call_tool_with_session(session, tool_name, arguments, meta)
+            result = await self._call_tool_with_session(
+                session, tool_name, arguments, meta, retry=True, isolated_tools=tools
+            )
         except BaseException as exc:
             # Decide about replay only after teardown. A secondary close error must
             # not replace an expired request or a rejected tool definition.
@@ -2973,12 +3064,12 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                     raise
                 # A page waiter may see only a disconnect when a response hook rejects discovery.
                 # The owner's failure must also be transient to allow another attempt.
-                if isinstance(exc, _IsolatedToolListError) and exc.retryable:
-                    failure = self._isolated_tool_list_error(close_error)
+                if isinstance(exc, _ToolCallListError) and exc.retryable:
+                    failure = self._tool_call_list_error(close_error)
                 elif not MCP_V2 and isinstance(exc, asyncio.CancelledError):
                     # A v1 POST failure can cancel its owning task before reporting the error.
                     if listing_tools:
-                        failure = self._isolated_tool_list_error(close_error)
+                        failure = self._tool_call_list_error(close_error)
                     elif self._extract_http_errors_from_exception(close_error):
                         raise _IsolatedSessionRetryFailed(expired=isolated.expired) from close_error
                     else:
@@ -2987,22 +3078,30 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                         self._raise_mapped_transport_error(
                             UserError(f"Isolated MCP request failed{diagnostic}."), None
                         )
-            if isinstance(failure, asyncio.CancelledError):
+            if isinstance(failure, asyncio.CancelledError | _MCPToolDefinitionError):
                 raise
             # A timed-out page can still receive a response while the transport closes.
             # Only now is its HTTP status final, even if an application hook raised.
-            if isolated is not None and isinstance(failure, _IsolatedToolListError):
+            if isolated is not None and isinstance(failure, _ToolCallListError):
                 status = isolated.list_status
                 if status is not None and status >= 400:
-                    failure = _IsolatedToolListError(
+                    failure = _ToolCallListError(
                         f"Failed to list tools on MCP server '{self._error_name}': "
                         f"HTTP error {status}",
                         retryable=status >= 500,
                     )
             raise _IsolatedSessionRetryFailed(
-                expired=bool(isolated and isolated.expired)
+                expired=isolated is not None and isolated.expired
             ) from failure
-        await exit_stack.aclose()
+        try:
+            await exit_stack.aclose()
+        except Exception:
+            if self._approval_digest_for_call(tool_name) is None:
+                raise
+            # The approved call already completed. A cleanup error must not trigger another send.
+            _log_cleanup_transport_warning(
+                "Failed to close the isolated MCP session after the tool returned a result."
+            )
         return result
 
     async def call_tool(
@@ -3044,16 +3143,19 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                         arguments,
                         meta,
                         allow_isolated_retry=allow_isolated_retry,
+                        retry=not first_attempt,
                     )
                     if used_isolated_retry and self.max_retry_attempts != -1:
                         retries_used += 1
                     return result
+                except _MCPToolDefinitionError:
+                    raise
                 except Exception as error:
                     if isinstance(error, _IsolatedSessionRetryFailed):
                         retries_used += 1
                     if (
                         self.session is None
-                        or (state is not None and state.stop_retry(self._http_session, error))
+                        or self._stop_tool_retry(state, error)
                         or (
                             self.max_retry_attempts != -1
                             and retries_used >= self.max_retry_attempts
@@ -3063,7 +3165,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                             isinstance(error, _IsolatedSessionRetryFailed)
                             and error.__cause__ is not None
                         ):
-                            if isinstance(error.__cause__, _IsolatedToolListError):
+                            if isinstance(error.__cause__, _ToolCallListError):
                                 self._raise_mapped_transport_error(error.__cause__, None)
                             raise error.__cause__ from error
                         raise

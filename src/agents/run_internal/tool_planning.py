@@ -17,6 +17,7 @@ from .._tool_identity import (
     get_function_tool_lookup_key_for_call,
     get_function_tool_lookup_key_for_tool,
     get_tool_call_namespace,
+    has_mcp_approval_policy,
 )
 from .._tool_invocation import (
     tool_invocation_call_id,
@@ -442,6 +443,7 @@ def _dedupe_processed_response_invocations(
         tool_lookup_key: FunctionToolLookupKey | None = None,
         tool_name: str | None = None,
         invocation_role: str | None = None,
+        mcp_policy: bool = False,
     ) -> bool:
         call_identity = tool_invocation_call_id(raw_item)
         if call_identity is not None and call_identity[1] is None:
@@ -508,6 +510,11 @@ def _dedupe_processed_response_invocations(
                     tool_lookup_key=tool_lookup_key,
                     tool_name=tool_name,
                     invocation_role=invocation_role,
+                    # Even a missing tool can produce an output that completes a call ID.
+                    # Check every fresh function call before checkpointing the response.
+                    fresh_function_mcp_policy=(
+                        mcp_policy if filter_completed and identity[0] == "function_call" else None
+                    ),
                 )
             except ModelBehaviorError:
                 # A completed exact sibling with the same provider ID can predate approval
@@ -532,6 +539,7 @@ def _dedupe_processed_response_invocations(
         if should_keep(
             run.tool_call,
             get_function_tool_lookup_key_for_tool(run.function_tool),
+            mcp_policy=has_mcp_approval_policy(run.function_tool._mcp_tool_binding),
         )
     ]
     processed_response.handoffs = [
@@ -942,6 +950,10 @@ async def _select_function_tool_runs_for_resume(
             continue
 
         current_item = pending_item_builder(run)
+        protected = has_mcp_approval_policy(run.function_tool._mcp_tool_binding)
+        if protected:
+            # An accepted response can be checkpointed before its first approval request.
+            context_wrapper._bind_mcp_request(current_item)
         existing_pending = approval_items_by_call_id.get(call_id)
         approval_status = context_wrapper.get_approval_status(
             run.function_tool.name,
@@ -954,7 +966,7 @@ async def _select_function_tool_runs_for_resume(
 
         requires_approval = True
         run._approval_evaluation = None
-        if approval_status is None:
+        if approval_status is None and not (existing_pending is not None and protected):
             evaluation = await needs_approval_checker(run)
             evaluation.check_invocation(run.function_tool, run.tool_call.arguments)
             run._approval_evaluation = evaluation

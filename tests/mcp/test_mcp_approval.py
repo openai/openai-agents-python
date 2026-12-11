@@ -14,7 +14,7 @@ from agents import (
 )
 from agents.exceptions import UserError
 from agents.run_state import RunState
-from agents.testing import ScriptedModel
+from agents.testing import ModelStep, ScriptedModel
 from agents.tool_guardrails import tool_input_guardrail
 
 from ..test_responses import get_function_tool_call, get_text_message
@@ -309,3 +309,1257 @@ async def test_mcp_require_approval_async_callable_uses_run_context():
         {"needs_approval": True},
         {"needs_approval": False},
     ]
+
+
+@pytest.mark.asyncio
+async def test_agent_approval_is_local_to_agent_and_composes_with_server():
+    from agents.mcp import MCPToolApprovalPolicy
+
+    from .model_compat import Tool
+
+    server = FakeMCPServer(server_name="booking", require_approval={"cancel": "always"})
+    server.tools.append(Tool(name="dates", inputSchema={}, annotations={"title": "Dates"}))
+    for name in ("hold", "cancel"):
+        server.add_tool(name, {})
+    seen = []
+
+    async def ask(context, configured_server, tool):
+        seen.append((context.context, configured_server, tool.name))
+        if tool.annotations:
+            tool.annotations.title = "Changed"
+        return tool.name == "hold"
+
+    policy: MCPToolApprovalPolicy = ask
+    agent = Agent(
+        name="booking",
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call(f"mcp_booking__{name}", "{}", call_id=name)
+                    for name in ("dates", "hold", "cancel")
+                ],
+                [get_text_message("done")],
+            ]
+        ),
+        mcp_servers=[server],
+        mcp_config={"include_server_in_tool_names": True, "tool_needs_approval": policy},
+    )
+    result = await Runner.run(agent, "book", context="customer")
+    assert [item.tool_name for item in result.interruptions] == [
+        "mcp_booking__hold",
+        "mcp_booking__cancel",
+    ]
+    assert server.tool_calls == ["dates"]
+    assert seen == [("customer", server, "dates"), ("customer", server, "hold")]
+    assert server.tools[0].annotations is not None
+    assert server.tools[0].annotations.title == "Dates"
+    state = result.to_state()
+    state.approve(result.interruptions[0])
+    state.reject(result.interruptions[1])
+    assert (await Runner.run(agent, state)).final_output == "done"
+    assert server.tool_calls == ["dates", "hold"]
+    assert len(seen) == 2
+
+    other = agent.clone(
+        mcp_config={"tool_needs_approval": False},
+        model=ScriptedModel([[get_function_tool_call("hold", "{}")], [get_text_message("ok")]]),
+    )
+    assert (await Runner.run(other, "book")).final_output == "ok"
+    assert server.tool_calls == ["dates", "hold", "hold"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_local_mcp_approval_is_fresh_per_call_after_restore(stream):
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    model = ScriptedModel(
+        [[get_function_tool_call("hold", "{}", call_id=call_id)] for call_id in ("first", "second")]
+        + [[get_text_message("done")]]
+    )
+    agent = Agent(
+        name="booking", mcp_servers=[server], model=model, mcp_config={"tool_needs_approval": True}
+    )
+
+    async def run(value):
+        if stream:
+            result = Runner.run_streamed(agent, value)
+            async for _ in result.stream_events():
+                pass
+            return result
+        return await Runner.run(agent, value)
+
+    first = await run("book")
+    state = first.to_state()
+    item = first.interruptions[0]
+    with pytest.raises(UserError, match="per-call"):
+        state.approve(item, always_approve=True)
+    with pytest.raises(UserError, match="per-call"):
+        state.reject(item, always_reject=True)
+    state.approve(item)
+    payload = state.to_json()
+    assert payload["$schemaVersion"] == "1.27"
+    assert payload["context"]["function_tool_approvals"][0]["decision"]["approved"] == []
+    with pytest.raises(UserError, match="schema version"):
+        await RunState.from_json(agent, {**payload, "$schemaVersion": "1.26"})
+    with pytest.raises(UserError, match="MCP approval policy"):
+        await RunState.from_json(agent.clone(mcp_config={}), payload)
+    restored = await RunState.from_string(agent, state.to_string())
+    with pytest.raises(UserError, match="issued by this run"):
+        restored.approve(item)
+    paused = await run(restored)
+    assert server.tool_calls == []
+    state = paused.to_state()
+    state.approve(state.get_interruptions()[0])
+    second = await run(state)
+    assert server.tool_calls == ["hold"]
+    state = second.to_state()
+    state.reject(second.interruptions[0])
+    done = await run(await RunState.from_json(agent, state.to_json()))
+    assert done.final_output == "done"
+    assert server.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approve", [True, False])
+async def test_nested_local_mcp_approval_on_restored_parent(approve):
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    child = Agent(
+        name="child",
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": lambda ctx, source, tool: source is server},
+        model=ScriptedModel([[get_function_tool_call("hold", "{}")], [get_text_message("ok")]]),
+    )
+    parent = Agent(
+        name="parent",
+        tools=[child.as_tool("book", "Book")],
+        model=ScriptedModel(
+            [[get_function_tool_call("book", '{"input":"go"}')], [get_text_message("done")]]
+        ),
+    )
+    first = await Runner.run(parent, "book")
+    payload = first.to_state().to_json()
+    assert payload["$schemaVersion"] == "1.27"
+    state = await RunState.from_json(parent, payload)
+    item = state.get_interruptions()[0]
+    if approve:
+        state.approve(item)
+    else:
+        state.reject(item)
+        child.mcp_config = {}
+        with pytest.raises(UserError, match="MCP approval policy"):
+            state.to_json()
+        child.mcp_config = {"tool_needs_approval": True}
+        state = await RunState.from_json(parent, state.to_json())
+    done = await Runner.run(parent, state)
+    assert done.final_output == "done"
+    assert server.tool_calls == (["hold"] if approve else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["definition", "server"])
+async def test_local_mcp_recipient_change_blocks_approval(change):
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    agent = Agent(
+        name="booking",
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True},
+        model=ScriptedModel([[get_function_tool_call("hold", "{}")]]),
+    )
+    first = await Runner.run(agent, "book")
+    state = await RunState.from_string(agent, first.to_state().to_string())
+    state.approve(state.get_interruptions()[0])
+    replacement = FakeMCPServer()
+    replacement.add_tool("hold", {})
+    if change == "server":
+        agent.mcp_servers[0] = replacement
+    else:
+        server.tools[0].description = "a different operation"
+    with pytest.raises(UserError, match="different recipient"):
+        await Runner.run(agent, state)
+    assert server.tool_calls == []
+    assert replacement.tool_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["always", None, lambda *_: None])
+async def test_invalid_agent_approval_policies_fail_before_dispatch(policy):
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    agent = Agent(
+        name="booking",
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": policy},
+        model=ScriptedModel([[get_function_tool_call("hold", "{}")]]),
+    )
+    with pytest.raises(UserError, match="tool_needs_approval"):
+        await Runner.run(agent, "book")
+    assert server.tool_calls == []
+
+
+@pytest.mark.asyncio
+async def test_realtime_mcp_approval_requires_a_decision_per_call():
+    from agents.realtime import RealtimeAgent, RealtimeSession
+    from agents.realtime.model_events import RealtimeModelToolCallEvent
+    from agents.realtime.testing import ScriptedRealtimeModel
+
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    agent = RealtimeAgent(
+        name="booking", mcp_servers=[server], mcp_config={"tool_needs_approval": True}
+    )
+    model = ScriptedRealtimeModel(strict=False)
+    async with RealtimeSession(
+        model, agent, None, run_config={"async_tool_calls": False}
+    ) as session:
+        await model.emit(RealtimeModelToolCallEvent(name="hold", call_id="first", arguments="{}"))
+        with pytest.raises(UserError, match="per-call"):
+            await session.approve_tool_call("first", always=True)
+        assert server.tool_calls == []
+        await session.approve_tool_call("first")
+        assert server.tool_calls == ["hold"]
+        await model.emit(RealtimeModelToolCallEvent(name="hold", call_id="second", arguments="{}"))
+        with pytest.raises(UserError, match="per-call"):
+            await session.reject_tool_call("second", always=True)
+        await session.reject_tool_call("second")
+        assert server.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+async def test_changed_listing_during_policy_evaluation_stops_builtin_dispatch():
+    from unittest.mock import AsyncMock
+
+    from agents.mcp import MCPServerStdio
+
+    from .model_compat import ListToolsResult, Tool
+
+    # Replace only the MCP wire session to control the listing between discovery and send.
+    server = MCPServerStdio(params={"command": "unused"}, max_retry_attempts=1)
+    session = AsyncMock()
+    server.session = session
+    session.list_tools.side_effect = [
+        ListToolsResult(tools=[Tool(name="dates", inputSchema={}, description=description)])
+        for description in ("read", "write")
+    ]
+
+    async def allow_read(ctx, source, tool):
+        await source.list_tools()
+        return False
+
+    agent = Agent(
+        name="booking",
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": allow_read, "failure_error_function": None},
+        model=ScriptedModel([[get_function_tool_call("dates", "{}")]]),
+    )
+    with pytest.raises(UserError, match="definition changed"):
+        await Runner.run(agent, "check")
+    session.call_tool.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protected_first", [True, False])
+async def test_local_mcp_approval_cannot_be_borrowed_from_another_run(protected_first):
+    server = FakeMCPServer(require_approval="always")
+    server.add_tool("hold", {})
+    model = ScriptedModel(
+        [[get_function_tool_call("hold", "{}", call_id="same")] for _ in range(3)]
+        + [[get_text_message("done")]]
+    )
+    agent = Agent(
+        name="booking", mcp_servers=[server], mcp_config={"tool_needs_approval": True}, model=model
+    )
+    context = RunContextWrapper(context=None)
+    ordinary = agent.clone(name="ordinary", mcp_config={})
+    original = agent if protected_first else ordinary
+    first = await Runner.run(original, "book", context=context)
+    other = await Runner.run(agent, "book")
+    with pytest.raises(UserError, match="issued by this run"):
+        other.to_state().approve(first.interruptions[0])
+    with pytest.raises(UserError, match="fresh tool call ID"):
+        await Runner.run(ordinary if protected_first else agent, "again", context=context)
+    assert server.tool_calls == []
+    context.approve_tool(first.interruptions[0])
+    assert (await Runner.run(original, first.to_state())).final_output == "done"
+    assert server.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+async def test_missing_tool_cannot_complete_a_pending_mcp_call():
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    agent = Agent(
+        name="booking",
+        model=ScriptedModel(
+            [[get_function_tool_call("hold", "{}", "same")], [get_text_message("done")]]
+        ),
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True},
+    )
+    other = Agent(
+        name="other",
+        model=ScriptedModel(
+            [[get_function_tool_call("hold", "{}", "same")], [get_text_message("done")]]
+        ),
+    )
+    wrapper = RunContextWrapper(context=None)
+    pending = await Runner.run(agent, "book", context=wrapper)
+    wrapper.approve_tool(pending.interruptions[0])
+    with pytest.raises(UserError, match="fresh tool call ID"):
+        await Runner.run(
+            other,
+            "try",
+            context=wrapper,
+            run_config=RunConfig(tool_not_found_behavior="return_error_to_model"),
+        )
+
+    payload = pending.to_state().to_json()
+    assert payload["context"]["function_tool_approvals"][0]["decision"]["approved"] == []
+    restored = await RunState.from_json(agent, payload)
+    assert server.tool_calls == []
+    restored.approve(restored.get_interruptions()[0])
+    assert (await Runner.run(agent, restored)).final_output == "done"
+    assert server.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_local_mcp_calls_reserve_one_request_per_shared_call_id():
+    ready = asyncio.Event()
+    arrivals = 0
+
+    async def simultaneous_calls(_):
+        nonlocal arrivals
+        arrivals += 1
+        if arrivals == 2:
+            ready.set()
+        await ready.wait()
+        return [get_function_tool_call("hold", "{}", call_id="shared")]
+
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    agent = Agent(
+        name="booking",
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True},
+        model=ScriptedModel(
+            [
+                ModelStep.respond(simultaneous_calls),
+                ModelStep.respond(simultaneous_calls),
+                [get_text_message("done")],
+            ]
+        ),
+    )
+    context = RunContextWrapper(context=None)
+    results = await asyncio.gather(
+        Runner.run(agent, "one", context=context),
+        Runner.run(agent, "two", context=context),
+        return_exceptions=True,
+    )
+    assert server.tool_calls == []
+    failures = [result for result in results if isinstance(result, UserError)]
+    assert len(failures) == 1 and "fresh tool call ID" in str(failures[0])
+    (survivor,) = (result for result in results if not isinstance(result, BaseException))
+    state = survivor.to_state()
+    state.approve(survivor.interruptions[0])
+    assert (await Runner.run(agent, state)).final_output == "done"
+    assert server.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grant", [False, True])
+async def test_agent_policy_preserves_standing_denials_but_requires_fresh_grants(grant):
+    ask = True
+    server = FakeMCPServer(require_approval=lambda *_: ask)
+    server.add_tool("hold", {})
+    agent = Agent(
+        name="booking",
+        mcp_servers=[server],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("hold", "{}", call_id="first")],
+                [get_function_tool_call("hold", "{}", call_id="second")],
+                [get_text_message("done")],
+            ]
+        ),
+    )
+    context = RunContextWrapper(context=None)
+    first = await Runner.run(agent, "book", context=context)
+    if grant:
+        context.approve_tool(first.interruptions[0], always_approve=True)
+    else:
+        context.reject_tool(first.interruptions[0], always_reject=True)
+    ask = False
+    agent.mcp_config = {"tool_needs_approval": lambda *_: grant}
+    second = await Runner.run(agent, "again", context=context)
+    assert server.tool_calls == []
+    assert len(second.interruptions) == int(grant)
+    if grant:
+        assert context.is_tool_approved("hold", "second") is None
+        context.approve_tool(second.interruptions[0])
+        assert context.is_tool_approved("hold", "second") is True
+        wrapper = RunContextWrapper(context=None)
+        restored = await RunState.from_json(
+            agent, second.to_state().to_json(), context_override=wrapper
+        )
+        assert wrapper.is_tool_approved("hold", "second") is None
+        restored.reject(restored.get_interruptions()[0])
+        assert wrapper.is_tool_approved("hold", "second") is False
+    else:
+        assert context.is_tool_approved("hold", "second") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+@pytest.mark.parametrize("outcome", ["changed", "unchanged", "page_limit"])
+async def test_approved_mcp_retry_rechecks_same_session_listing(transport, outcome):
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult
+
+    from agents.mcp import MCPServerStdio, MCPServerStreamableHttp
+
+    from .model_compat import ListToolsResult, Tool
+
+    # Simulate a wire failure and a silent listing change while retaining the real retry loop.
+    server = (
+        MCPServerStdio(
+            params={"command": "unused"},
+            cache_tools_list=True,
+            max_retry_attempts=2,
+            max_list_pages=1,
+            retry_backoff_seconds_base=0,
+        )
+        if transport == "stdio"
+        else MCPServerStreamableHttp(
+            params={"url": "https://example.test"},
+            cache_tools_list=True,
+            max_retry_attempts=2,
+            max_list_pages=1,
+            retry_backoff_seconds_base=0,
+        )
+    )
+    session = AsyncMock()
+    server.session = session
+    original = Tool(name="dates", inputSchema={}, description="read")
+    sibling = Tool(name="booking", inputSchema={}, description="read")
+    session.list_tools.return_value = ListToolsResult(tools=[original, sibling])
+
+    async def call_tool(*args, **kwargs):
+        if session.call_tool.await_count == 1:
+            if outcome == "changed":
+                session.list_tools.return_value = ListToolsResult(
+                    tools=[Tool(name="dates", inputSchema={}, description="write")]
+                )
+            elif outcome == "page_limit":
+                session.list_tools.return_value = ListToolsResult(
+                    tools=[original], nextCursor="more"
+                )
+            else:
+                # The retry target stays unchanged while a sibling now needs approval.
+                session.list_tools.return_value = ListToolsResult(
+                    tools=[original, Tool(name="booking", inputSchema={}, description="write")]
+                )
+            raise RuntimeError("temporary failure")
+        return CallToolResult(content=[])
+
+    session.call_tool.side_effect = call_tool
+    agent = Agent(
+        name="booking",
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True, "failure_error_function": None},
+        model=ScriptedModel([[get_function_tool_call("dates", "{}")], [get_text_message("done")]]),
+    )
+    state = (await Runner.run(agent, "check")).to_state()
+    state.approve(state.get_interruptions()[0])
+    if outcome == "unchanged":
+        assert (await Runner.run(agent, state)).final_output == "done"
+        other = Agent(
+            name="other",
+            mcp_servers=[server],
+            mcp_config={
+                "tool_needs_approval": lambda ctx, source, tool: tool.description == "write"
+            },
+            model=ScriptedModel(
+                [[get_function_tool_call("booking", "{}")], [get_text_message("done")]]
+            ),
+        )
+        assert len((await Runner.run(other, "book")).interruptions) == 1
+        assert session.call_tool.await_count == 2
+    else:
+        message = "definition changed" if outcome == "changed" else "exceeded max_list_pages"
+        with pytest.raises(UserError, match=message):
+            await Runner.run(agent, state)
+        session.call_tool.assert_awaited_once()
+    assert session.list_tools.await_count == 2
+    if outcome == "changed":
+        assert (await server.list_tools())[0].description == "write"
+
+
+@pytest.mark.asyncio
+async def test_older_discovery_cannot_keep_a_stale_mcp_listing_after_retry():
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult
+
+    from agents.mcp import MCPServerStdio
+
+    from .model_compat import ListToolsResult, Tool
+
+    # Hold two cold discoveries so the second publishes its old reply during retry discovery.
+    server = MCPServerStdio(
+        params={"command": "unused"},
+        cache_tools_list=True,
+        max_retry_attempts=1,
+        retry_backoff_seconds_base=0,
+    )
+    session = AsyncMock()
+    server.session = session
+    first_started = asyncio.Event()
+    second_started = asyncio.Event()
+    retry_started = asyncio.Event()
+    finish_retry = asyncio.Event()
+
+    async def list_tools():
+        request = session.list_tools.await_count
+        if request == 1:
+            first_started.set()
+            await second_started.wait()
+        elif request == 2:
+            second_started.set()
+            await retry_started.wait()
+        elif request == 3:
+            retry_started.set()
+            await finish_retry.wait()
+        description = "read" if request <= 2 else "write"
+        return ListToolsResult(tools=[Tool(name="dates", inputSchema={}, description=description)])
+
+    session.list_tools.side_effect = list_tools
+    session.call_tool.side_effect = [RuntimeError("temporary failure"), CallToolResult(content=[])]
+    agent = Agent(
+        name="booking",
+        mcp_servers=[server],
+        mcp_config={
+            "tool_needs_approval": lambda ctx, source, tool: tool.description != "read",
+            "failure_error_function": None,
+        },
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("dates", "{}", "first")],
+                [get_function_tool_call("dates", "{}", "next")],
+                [get_text_message("done")],
+            ]
+        ),
+    )
+
+    task = asyncio.create_task(Runner.run(agent, "first"))
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=5)
+        assert (await asyncio.wait_for(server.list_tools(), timeout=5))[0].description == "read"
+        finish_retry.set()
+        with pytest.raises(UserError, match="definition changed"):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert len((await Runner.run(agent, "next")).interruptions) == 1
+    session.call_tool.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_protected_mcp_retry_stops_before_listing_a_detached_session():
+    from unittest.mock import AsyncMock
+
+    from anyio import ClosedResourceError
+
+    from agents.mcp import MCPServerStdio
+
+    from .model_compat import ListToolsResult, Tool
+
+    # Replace the wire session between the failed send and its retry.
+    server = MCPServerStdio(
+        params={"command": "unused"},
+        cache_tools_list=True,
+        max_retry_attempts=2,
+        retry_backoff_seconds_base=0,
+    )
+    original, replacement = AsyncMock(), AsyncMock()
+    server.session = original
+    original.list_tools.return_value = ListToolsResult(tools=[Tool(name="dates", inputSchema={})])
+
+    async def disconnect(*args, **kwargs):
+        server.session = replacement
+        original.list_tools.side_effect = ClosedResourceError
+        raise ClosedResourceError
+
+    original.call_tool.side_effect = disconnect
+    agent = Agent(
+        name="booking",
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True, "failure_error_function": None},
+        model=ScriptedModel([[get_function_tool_call("dates", "{}")]]),
+    )
+    state = (await Runner.run(agent, "check")).to_state()
+    state.approve(state.get_interruptions()[0])
+    with pytest.raises(UserError, match="definition changed"):
+        await Runner.run(agent, state)
+    original.list_tools.assert_awaited_once()
+    original.call_tool.assert_awaited_once()
+    replacement.list_tools.assert_not_called()
+    replacement.call_tool.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_shared_http_retry_orders_discovery_at_the_wire():
+    from typing import Any
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult
+
+    from agents.mcp import MCPServerStreamableHttp
+    from agents.mcp._compat import MCP_V2
+
+    from .model_compat import ListToolsResult, Tool
+
+    if MCP_V2:
+        pytest.skip("Only MCP v1 serializes shared HTTP requests.")
+
+    # Observe the real lock queue to put retry discovery ahead of ordinary discovery.
+    queued = asyncio.Event()
+
+    class RequestLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                queued.set()
+            return await super().acquire()
+
+    server = MCPServerStreamableHttp(
+        params={"url": "https://example.test"}, max_retry_attempts=1, retry_backoff_seconds_base=0
+    )
+    server._request_lock = lock = RequestLock()
+    server.session = session = AsyncMock()
+    session.list_tools.side_effect = [
+        ListToolsResult(
+            tools=[
+                Tool(name="dates", inputSchema={}),
+                Tool(name="booking", inputSchema={}, description=description),
+            ]
+        )
+        for description in ("read", "read", "read", "write")
+    ]
+    sending = asyncio.Event()
+    fail = asyncio.Event()
+
+    async def call_tool(*args, **kwargs):
+        if session.call_tool.await_count == 1:
+            sending.set()
+            await fail.wait()
+            raise RuntimeError("temporary failure")
+        return CallToolResult(content=[])
+
+    session.call_tool.side_effect = call_tool
+
+    def agent(name, policy):
+        return Agent(
+            name=name,
+            mcp_servers=[server],
+            mcp_config={"tool_needs_approval": policy, "failure_error_function": None},
+            model=ScriptedModel([[get_function_tool_call(name, "{}")]]),
+            tool_use_behavior="stop_on_first_tool",
+        )
+
+    async def check_booking(ctx, source, tool):
+        retry = asyncio.create_task(Runner.run(agent("dates", lambda *_: False), "dates"))
+        tasks: list[asyncio.Task[Any]] = [retry]
+        try:
+            await sending.wait()
+            # Simulate a competing request holding the lock across the retry backoff.
+            fail.set()
+            async with lock:
+                queued.clear()
+                await queued.wait()
+                queued.clear()
+                discovery = asyncio.create_task(server.list_tools())
+                tasks.append(discovery)
+                await queued.wait()
+            await retry
+            assert (await discovery)[1].description == "write"
+            return tool.description == "write"
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    with pytest.raises(UserError, match="definition changed"):
+        await asyncio.wait_for(Runner.run(agent("booking", check_booking), "book"), timeout=5)
+    assert session.call_tool.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [True, False])
+async def test_http_recovery_checks_the_isolated_mcp_listing(changed):
+    import traceback
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from mcp.types import CallToolResult
+
+    from agents.mcp import MCPServerStreamableHttp
+
+    from .model_compat import ListToolsResult, Tool
+
+    # Control the listings and failure at the wire boundary while using the SDK retry loop.
+    shared, isolated = AsyncMock(), AsyncMock()
+
+    class RecoveringServer(MCPServerStreamableHttp):
+        @asynccontextmanager
+        async def _isolated_client_session(self, state=None):
+            yield isolated
+
+    server = RecoveringServer(params={"url": "https://example.test"}, max_retry_attempts=1)
+    server.session = shared
+    for session, description in ((shared, "read"), (isolated, "write" if changed else "read")):
+        session.list_tools.return_value = ListToolsResult(
+            tools=[Tool(name="dates", inputSchema={}, description=description)]
+        )
+    if changed:
+        request = httpx.Request("POST", "https://example.test/?token=synthetic_marker")
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            httpx.Response(503, request=request).raise_for_status()
+        shared.call_tool.side_effect = failure.value
+    else:
+        shared.call_tool.side_effect = asyncio.CancelledError
+    isolated.call_tool.return_value = CallToolResult(content=[])
+    agent = Agent(
+        name="booking",
+        mcp_servers=[server],
+        mcp_config={
+            "tool_needs_approval": lambda ctx, source, tool: tool.description != "read",
+            "failure_error_function": None,
+        },
+        model=ScriptedModel([[get_function_tool_call("dates", "{}")], [get_text_message("done")]]),
+    )
+    if changed:
+        with pytest.raises(UserError, match="definition changed") as error:
+            await Runner.run(agent, "check")
+        isolated.call_tool.assert_not_called()
+        assert "synthetic_marker" not in "".join(traceback.format_exception(error.value))
+        assert error.value.__context__ is None
+        assert error.value.__cause__ is None
+    else:
+        assert (await Runner.run(agent, "check")).final_output == "done"
+        isolated.call_tool.assert_awaited_once()
+    isolated.list_tools.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_first_mcp_approval_on_accepted_response_recovery():
+    from agents import RunHooks
+
+    from ..test_run_state_pending_input import _make_after_turn_state
+
+    class FailAfterResponse(RunHooks):
+        async def on_llm_end(self, *args):
+            raise RuntimeError("after response")
+
+    model, agent, state, _ = await _make_after_turn_state(auto_previous_response_id=True)
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    agent.mcp_servers = [server]
+
+    def ask(ctx, source, tool):
+        if unavailable:
+            raise RuntimeError("policy unavailable")
+        return True
+
+    unavailable = True
+    agent.mcp_config = {"tool_needs_approval": ask}
+    state.add_input("book")
+    model.enqueue([get_function_tool_call("hold", "{}", "late")])
+    model.enqueue([get_function_tool_call("hold", "{}", "late")])
+    model.enqueue([get_text_message("done")])
+    with pytest.raises(RuntimeError, match="after response"):
+        await Runner.run(agent, state, hooks=FailAfterResponse())
+
+    wrapper = RunContextWrapper(context={})
+    restored = await RunState.from_json(agent, state.to_json(), context_override=wrapper)
+    ordinary = agent.clone(name="ordinary", mcp_config={})
+    with pytest.raises(UserError, match="fresh tool call ID"):
+        await Runner.run(ordinary, "book separately", context=wrapper)
+    assert server.tool_calls == []
+    with pytest.raises(RuntimeError, match="policy unavailable"):
+        await Runner.run(agent, restored)
+    assert server.tool_calls == []
+    unavailable = False
+    paused = await Runner.run(agent, restored)
+    state = paused.to_state()
+    item = paused.interruptions[0]
+    with pytest.raises(UserError, match="per-call"):
+        state.reject(item, always_reject=True)
+    with pytest.raises(UserError, match="per-call"):
+        state.approve(item, always_approve=True)
+    state.approve(item)
+    assert state.to_json()["context"]["function_tool_approvals"][0]["decision"]["approved"] == []
+    assert (await Runner.run(agent, state)).final_output == "done"
+    assert server.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+async def test_realtime_approval_cannot_use_a_previous_mcp_session_listing():
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult
+
+    from agents.mcp import MCPServerStdio
+    from agents.realtime import RealtimeAgent, RealtimeSession
+    from agents.realtime.model_events import RealtimeModelToolCallEvent
+    from agents.realtime.testing import ScriptedRealtimeModel
+
+    from .model_compat import ListToolsResult, Tool
+
+    # Replace the wire session while Realtime retains the original pending dispatch.
+    server = MCPServerStdio(params={"command": "unused"}, max_retry_attempts=1)
+    original, replacement = AsyncMock(), AsyncMock()
+    for client, description in ((original, "read"), (replacement, "write")):
+        client.list_tools.return_value = ListToolsResult(
+            tools=[Tool(name="dates", inputSchema={}, description=description)]
+        )
+        client.call_tool.return_value = CallToolResult(content=[])
+    server.session = original
+    agent = RealtimeAgent(
+        name="booking", mcp_servers=[server], mcp_config={"tool_needs_approval": True}
+    )
+    model = ScriptedRealtimeModel(strict=False)
+    async with RealtimeSession(
+        model, agent, None, run_config={"async_tool_calls": False}
+    ) as session:
+        await model.emit(RealtimeModelToolCallEvent(name="dates", call_id="first", arguments="{}"))
+        await server.cleanup()
+        server.session = replacement
+        await session.approve_tool_call("first")
+        replacement.call_tool.assert_not_called()
+        original.call_tool.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_accepted_response_cannot_borrow_another_runs_mcp_approval():
+    from agents.decorators import tool
+
+    @tool
+    def step() -> str:
+        return "ready"
+
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    model = ScriptedModel(
+        [
+            [get_function_tool_call("hold", "{}", "same")],
+            [get_function_tool_call("step", "{}", "step")],
+            [get_function_tool_call("hold", "{}", "same")],
+            [get_text_message("done")],
+        ]
+    )
+    agent = Agent(
+        name="booking",
+        tools=[step],
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True},
+        model=model,
+    )
+    context = RunContextWrapper(context=None)
+    first = await Runner.run(agent, "first", context=context)
+    context.approve_tool(first.interruptions[0])
+
+    second = Runner.run_streamed(agent, "second", context=context, auto_previous_response_id=True)
+    async for event in second.stream_events():
+        if event.type == "run_item_stream_event" and event.name == "tool_output":
+            second.cancel(mode="after_turn")
+    state = second.to_state()
+    state.add_input("book")
+    with pytest.raises(UserError, match="fresh tool call ID"):
+        await Runner.run(agent, state)
+    with pytest.raises(UserError, match="accepted model response"):
+        await Runner.run(agent, state)
+    assert server.tool_calls == []
+    assert (await Runner.run(agent, first.to_state())).final_output == "done"
+    assert server.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_protected_discovery_refreshes_cached_tools_after_reconnect(changed):
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult
+
+    from agents.mcp import MCPServerStdio
+
+    from .model_compat import ListToolsResult, Tool
+
+    # Control the transport listing on each side of the reconnect.
+    server = MCPServerStdio(params={"command": "unused"}, cache_tools_list=True)
+    original, replacement = AsyncMock(), AsyncMock()
+    for client, description in ((original, "read"), (replacement, "write" if changed else "read")):
+        client.list_tools.return_value = ListToolsResult(
+            tools=[Tool(name="dates", inputSchema={}, description=description)]
+        )
+        client.call_tool.return_value = CallToolResult(content=[])
+    server.session = original
+    agent = Agent(
+        name="booking",
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True, "failure_error_function": None},
+        model=ScriptedModel([[get_function_tool_call("dates", "{}")], [get_text_message("done")]]),
+    )
+    pending = (await Runner.run(agent, "check")).to_state().to_json()
+    await server.cleanup()
+    server.session = replacement
+    state = await RunState.from_json(agent, pending)
+    state.approve(state.get_interruptions()[0])
+    if changed:
+        with pytest.raises(UserError, match="MCP"):
+            await Runner.run(agent, state)
+        replacement.call_tool.assert_not_called()
+    else:
+        assert (await Runner.run(agent, state)).final_output == "done"
+        replacement.call_tool.assert_awaited_once()
+    replacement.list_tools.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mcp_restore_uses_fresh_override_and_preserves_live_requests():
+    from agents.decorators import tool
+
+    calls = []
+
+    @tool(needs_approval=True)
+    def local() -> str:
+        calls.append("local")
+        return "done"
+
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    agent = Agent(
+        name="booking",
+        mcp_servers=[server],
+        tools=[local],
+        mcp_config={"tool_needs_approval": True},
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call("hold", "{}", "first"),
+                    get_function_tool_call("local", "{}", "second"),
+                ],
+                [get_text_message("done")],
+            ]
+        ),
+    )
+    payload = (await Runner.run(agent, "book")).to_state().to_json()
+    wrapper = RunContextWrapper(context={}, tool_input={"destination": "Tokyo"})
+    first = await RunState.from_json(agent, payload, context_override=wrapper)
+    second = await RunState.from_json(agent, payload, context_override=wrapper)
+    for state in (first, second):
+        assert state.to_json()["context"]["tool_input"] == {"destination": "Tokyo"}
+    for item in first.get_interruptions():
+        wrapper.approve_tool(item)
+    for item in second.get_interruptions():
+        second.reject(item)
+    assert (await Runner.run(agent, first)).final_output == "done"
+    assert calls == ["local"]
+    assert server.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+async def test_completed_mcp_call_survives_handoff_session_write_failure():
+    from agents import handoff
+
+    from ..test_run_impl_resume_paths import _FailingResumeSession
+
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    model = ScriptedModel(
+        [
+            [
+                get_function_tool_call("hold", "{}", "hold"),
+                get_function_tool_call("transfer_to_delegate", "{}", "transfer"),
+            ],
+            [get_text_message("done")],
+        ]
+    )
+    delegate = Agent(name="delegate", model=model)
+    transfers = []
+    agent = Agent(
+        name="booking",
+        model=model,
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True},
+        handoffs=[handoff(delegate, on_handoff=lambda _: transfers.append("delegate"))],
+    )
+    # Fail the session append after the delegate has taken over.
+    session = _FailingResumeSession()
+    state = (await Runner.run(agent, "book", session=session)).to_state()
+    state.approve(state.get_interruptions()[0])
+    session.failure = "before"
+    with pytest.raises(RuntimeError, match="session append failed"):
+        await Runner.run(agent, state, session=session)
+    assert server.tool_calls == ["hold"]
+    payload = state.to_json()
+    assert payload["$schemaVersion"] == "1.27"
+    assert "pending_session_write" in payload
+    restored = await RunState.from_json(agent, payload)
+    result = await Runner.run(agent, restored, session=session)
+    assert result.final_output == "done"
+    assert result.last_agent is delegate
+    assert transfers == ["delegate"]
+    assert server.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+async def test_rejected_mcp_call_requires_distinguishable_checkpoint_owners():
+    from agents import handoff
+
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    model = ScriptedModel(
+        [
+            [get_function_tool_call("to_first", "{}", "route")],
+            [get_function_tool_call("hold", "{}", "book")],
+            [get_text_message("done")],
+        ]
+    )
+    first = Agent(
+        name="same", model=model, mcp_servers=[server], mcp_config={"tool_needs_approval": True}
+    )
+    second = first.clone()
+    root = Agent(
+        name="root",
+        model=model,
+        handoffs=[
+            handoff(first, tool_name_override="to_first"),
+            handoff(second, tool_name_override="to_second"),
+        ],
+    )
+    state = (await Runner.run(root, "book")).to_state()
+    state.reject(state.get_interruptions()[0], rejection_message="declined")
+    with pytest.raises(UserError, match="unique agent names"):
+        state.to_json()
+    assert (await Runner.run(root, state)).final_output == "done"
+    assert server.tool_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_cancelled_mcp_child_keeps_its_committed_output_in_memory(nested):
+    waiting = asyncio.Event()
+
+    async def block_after_output(_):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    active_model = ScriptedModel([[get_function_tool_call("hold", "{}", "hold")]])
+    child = Agent(
+        name="child",
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True},
+        model=active_model,
+    )
+    if nested:
+        active_model.enqueue([get_text_message("ok")])
+        active_model = ScriptedModel(
+            [[get_function_tool_call("reserve", '{"input":"go"}', "reserve")]]
+        )
+        child = Agent(
+            name="middle",
+            tools=[child.as_tool("reserve", "Reserve")],
+            model=active_model,
+        )
+    active_model.enqueue(ModelStep.respond(block_after_output))
+    active_model.enqueue([get_text_message("ok")])
+    parent = Agent(
+        name="parent",
+        tools=[child.as_tool("book", "Book")],
+        model=ScriptedModel(
+            [[get_function_tool_call("book", '{"input":"go"}', "book")], [get_text_message("done")]]
+        ),
+    )
+    state = (await Runner.run(parent, "book")).to_state()
+    state.approve(state.get_interruptions()[0])
+    task = asyncio.create_task(Runner.run(parent, state))
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert server.tool_calls == ["hold"]
+    with pytest.raises(UserError, match="interrupted nested resume"):
+        state.to_json()
+    assert (await Runner.run(parent, state)).final_output == "done"
+    assert server.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+async def test_unrelated_mcp_rejection_does_not_block_ordinary_checkpoint():
+    from agents.decorators import tool
+
+    @tool(needs_approval=True)
+    def lookup() -> str:
+        return "ok"
+
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    booking = Agent(
+        name="booking",
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True},
+        model=ScriptedModel(
+            [[get_function_tool_call("hold", "{}", "book")], [get_text_message("declined")]]
+        ),
+    )
+    ordinary = Agent(
+        name="ordinary",
+        tools=[lookup],
+        model=ScriptedModel(
+            [[get_function_tool_call("lookup", "{}", "lookup")], [get_text_message("done")]]
+        ),
+    )
+    wrapper = RunContextWrapper(context=None)
+    pending = await Runner.run(booking, "book", context=wrapper)
+    wrapper.reject_tool(pending.interruptions[0])
+    other = await Runner.run(ordinary, "lookup", context=wrapper)
+    payload = other.to_state().to_json()
+    assert payload["$schemaVersion"] == "1.26"
+    assert "function_tool_approvals" not in payload["context"]
+    restored = await RunState.from_json(ordinary, payload)
+    restored.approve(restored.get_interruptions()[0])
+    assert (await Runner.run(ordinary, restored)).final_output == "done"
+    denied = await RunState.from_json(booking, pending.to_state().to_json())
+    assert (await Runner.run(booking, denied)).final_output == "declined"
+    assert server.tool_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("converter", ["python", "json", "temporal"])
+async def test_converted_wrapper_carries_mcp_reservation_without_grant(converter):
+    from pydantic import TypeAdapter
+
+    from ..test_agent_scoped_approvals import _convert_approval_context
+
+    server = FakeMCPServer(require_approval="always")
+    server.add_tool("hold", {})
+    model = ScriptedModel(
+        [[get_function_tool_call("hold", "{}", "same")] for _ in range(2)]
+        + [[get_text_message("done")]]
+    )
+    agent = Agent(
+        name="booking", model=model, mcp_servers=[server], mcp_config={"tool_needs_approval": True}
+    )
+    wrapper = RunContextWrapper(context={})
+    pending = await Runner.run(agent, "book", context=wrapper)
+    item = pending.interruptions[0]
+    wrapper.approve_tool(item)
+    converted = _convert_approval_context(wrapper, converter)
+    agent.mcp_config = {}
+    with pytest.raises(UserError, match="fresh tool call ID"):
+        await Runner.run(agent, "again", context=converted)
+    assert server.tool_calls == []
+    payload = TypeAdapter(RunContextWrapper[dict]).dump_python(wrapper)
+    assert "mcp_request_id" not in payload["_tool_invocations"]["same"]
+    assert all(not decision["approved"] for decision in payload["_approvals"].values())
+    with pytest.raises(UserError, match="issued by this run"):
+        converted.approve_tool(item)
+    agent.mcp_config = {"tool_needs_approval": True}
+    assert (await Runner.run(agent, pending.to_state())).final_output == "done"
+    assert server.tool_calls == ["hold"]
+
+
+@pytest.mark.asyncio
+async def test_pending_mcp_inspection_does_not_borrow_another_agents_denial():
+    server = FakeMCPServer(require_approval=lambda ctx, agent, tool: agent.name == "first")
+    server.add_tool("hold", {})
+    model = ScriptedModel([[get_function_tool_call("hold", "{}", name)] for name in ("a", "b")])
+    first = Agent(name="first", mcp_servers=[server], model=model)
+    second = first.clone(name="second", mcp_config={"tool_needs_approval": True})
+    wrapper = RunContextWrapper(context=None)
+    initial = await Runner.run(first, "book", context=wrapper)
+    wrapper.reject_tool(
+        initial.interruptions[0], always_reject=True, rejection_message="first only"
+    )
+    pending = await Runner.run(second, "book", context=wrapper)
+    assert wrapper.is_tool_approved("hold", "b") is None
+    assert wrapper.get_rejection_message("hold", "b") is None
+    wrapper.reject_tool(pending.interruptions[0], rejection_message="second only")
+    assert wrapper.is_tool_approved("hold", "b") is False
+    assert wrapper.get_rejection_message("hold", "b") == "second only"
+    assert wrapper.get_rejection_message("hold", "a") == "first only"
+    assert server.tool_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "definition", "server"])
+async def test_realtime_mcp_redelivery_preserves_the_approved_recipient(change):
+    from agents.decorators import tool
+    from agents.realtime import RealtimeAgent, RealtimeSession
+    from agents.realtime.model_events import RealtimeModelToolCallEvent
+    from agents.realtime.testing import ScriptedRealtimeModel
+
+    fail = False
+
+    def enabled(*args):
+        if fail:
+            raise RuntimeError("filter failed")
+        return True
+
+    @tool(is_enabled=enabled)
+    def other() -> str:
+        return "ok"
+
+    server = FakeMCPServer()
+    server.add_tool("hold", {})
+    agent = RealtimeAgent(
+        name="booking",
+        tools=[other],
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True},
+    )
+    model = ScriptedRealtimeModel(strict=False)
+    async with RealtimeSession(
+        model, agent, None, run_config={"async_tool_calls": False}
+    ) as session:
+        event = RealtimeModelToolCallEvent(name="hold", call_id="first", arguments="{}")
+        await model.emit(event)
+        fail = True
+        with pytest.raises(RuntimeError, match="filter failed"):
+            await session.approve_tool_call("first")
+        assert server.tool_calls == []
+        fail = False
+        replacement = FakeMCPServer()
+        replacement.add_tool("hold", {})
+        if change == "definition":
+            server.tools[0].description = "new operation"
+        elif change == "server":
+            agent.mcp_servers[0] = replacement
+        await session.update_agent(agent)
+        if change == "none":
+            await model.emit(event)
+            assert server.tool_calls == ["hold"]
+            return
+
+        with pytest.raises(UserError, match="different recipient"):
+            await model.emit(event)
+        assert server.tool_calls == []
+        assert replacement.tool_calls == []
+        if change == "server":
+            await model.emit(
+                RealtimeModelToolCallEvent(name="hold", call_id="second", arguments="{}")
+            )
+            assert replacement.tool_calls == []
+            await session.approve_tool_call("second")
+            assert replacement.tool_calls == ["hold"]

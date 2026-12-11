@@ -155,6 +155,17 @@ class _ToolInvocationRecord:
     fingerprint: str
     executed: bool = False
     completed: bool = False
+    mcp_protected: bool = False
+
+    def __post_init__(self) -> None:
+        # Context converters carry the reservation, never the live request identity.
+        self.mcp_request_id: str | None = uuid4().hex if self.mcp_protected else None
+
+    def reserve_mcp_request(self) -> str:
+        if self.mcp_request_id is None:
+            self.mcp_protected = True
+            self.mcp_request_id = uuid4().hex
+        return self.mcp_request_id
 
 
 def _normalize_approval_record(value: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -185,6 +196,10 @@ class _ApprovalRecord:
     sticky_rejection_message: str | None = None
     sticky_scope: str | None = None
     default_decision: bool | None = None
+
+    def __post_init__(self) -> None:
+        # Only dataclass fields are transported by Pydantic and Temporal.
+        self.live_mcp_grants: set[str] = set()
 
     @model_validator(mode="before")
     @classmethod
@@ -506,6 +521,13 @@ class RunContextWrapper(Generic[TContext]):
                         self._get_per_call_approval_status_for_record(record, call_id) is None
                     )
                 )
+        if approval_item is None and call_id is not None and self._is_pending_mcp_request(call_id):
+            # Name-only inspection cannot attribute another agent's default to this request.
+            return tuple(
+                record
+                for record in records
+                if self._get_per_call_approval_status_for_record(record, call_id) is not None
+            )
         return tuple(records)
 
     def _get_or_create_approval_entry(
@@ -524,7 +546,11 @@ class RunContextWrapper(Generic[TContext]):
                 )
                 or any(
                     invocation.approval_scope != approval_scope
-                    for decisions in (approval_entry.approved, approval_entry.rejected)
+                    for decisions in (
+                        approval_entry.approved,
+                        approval_entry.rejected,
+                        approval_entry.live_mcp_grants,
+                    )
                     for call_id in decisions
                     if (invocation := self._tool_invocations.get(call_id)) is not None
                 )
@@ -586,6 +612,7 @@ class RunContextWrapper(Generic[TContext]):
         tool_lookup_key: FunctionToolLookupKey | None = None,
         tool_name: str | None = None,
         invocation_role: str | None = None,
+        fresh_function_mcp_policy: bool | None = None,
     ) -> tuple[tuple[str, str], bool, bool] | None:
         """Validate and register one canonical invocation for a provider call ID."""
         call_identity = tool_invocation_call_id(raw_item)
@@ -617,6 +644,7 @@ class RunContextWrapper(Generic[TContext]):
                 invocation_type=invocation_type,
                 approval_scope=approval_scope,
                 fingerprint=fingerprint,
+                mcp_protected=fresh_function_mcp_policy is True,
             )
             self._tool_invocations[call_id] = record
         elif (
@@ -628,6 +656,12 @@ class RunContextWrapper(Generic[TContext]):
                 "Model reused a tool call ID for a different invocation. "
                 "Use a unique call ID for each tool invocation."
             )
+        elif (
+            fresh_function_mcp_policy is not None
+            and not record.completed
+            and (fresh_function_mcp_policy or record.mcp_request_id is not None)
+        ):
+            raise UserError("Local MCP approvals require a fresh tool call ID.")
         if is_restored_unbound:
             return None
         return ((invocation_type, call_id), record.completed, record.executed)
@@ -941,9 +975,8 @@ class RunContextWrapper(Generic[TContext]):
                 return record
         return None
 
-    @classmethod
     def _get_approval_status_for_record(
-        cls,
+        self,
         approval_entry: _ApprovalRecord | None,
         call_id: str,
     ) -> bool | None:
@@ -951,8 +984,16 @@ class RunContextWrapper(Generic[TContext]):
         if approval_entry is None:
             return None
 
-        exact = cls._get_per_call_approval_status_for_record(approval_entry, call_id)
-        return exact if exact is not None else approval_entry.default_decision
+        exact = self._get_per_call_approval_status_for_record(approval_entry, call_id)
+        status = exact if exact is not None else approval_entry.default_decision
+        # Inspection and dispatch honor denials but require a live grant for protected calls.
+        if (
+            status
+            and call_id not in approval_entry.live_mcp_grants
+            and self._is_pending_mcp_request(call_id)
+        ):
+            return None
+        return status
 
     def _get_per_call_approval_status_for_key(
         self,
@@ -971,7 +1012,7 @@ class RunContextWrapper(Generic[TContext]):
         """Return only an exact-call decision from an approval record."""
         if approval_entry is None:
             return None
-        if call_id in approval_entry.approved:
+        if call_id in approval_entry.approved or call_id in approval_entry.live_mcp_grants:
             return True
         if call_id in approval_entry.rejected:
             return False
@@ -979,7 +1020,7 @@ class RunContextWrapper(Generic[TContext]):
 
     @staticmethod
     def _get_rejection_message_for_key(record: _ApprovalRecord, call_id: str) -> str | None:
-        if call_id in record.approved:
+        if call_id in record.approved or call_id in record.live_mcp_grants:
             return None
         if call_id in record.rejected:
             return record.rejection_messages.get(call_id)
@@ -1152,6 +1193,20 @@ class RunContextWrapper(Generic[TContext]):
                     return self._get_rejection_message_for_key(record, call_id)
         return None
 
+    def _is_pending_mcp_request(self, call_id: str) -> bool:
+        record = self._tool_invocations.get(call_id)
+        return record is not None and record.mcp_request_id is not None and not record.completed
+
+    def _bind_mcp_request(self, item: ToolApprovalItem) -> None:
+        """Bind a local MCP request to this invocation, including detached item copies."""
+        status = self._tool_invocation_status(
+            item.raw_item, tool_lookup_key=item.tool_lookup_key, tool_name=item.tool_name
+        )
+        if status is None:
+            raise UserError("Local MCP approval requires a bound tool invocation.")
+        record = self._tool_invocations[status[0][1]]
+        item._mcp_request_id = record.reserve_mcp_request()
+
     def _apply_approval_decision(
         self,
         approval_item: ToolApprovalItem,
@@ -1175,6 +1230,13 @@ class RunContextWrapper(Generic[TContext]):
         else:
             call_id = self._resolve_call_id(approval_item)
             hosted_identity = None
+
+        pending = self._tool_invocations.get(call_id) if call_id else None
+        request_id = pending.mcp_request_id if pending is not None else None
+        if approval_item._mcp_request_id != request_id:
+            raise UserError("Use the local MCP approval request issued by this run.")
+        if request_id is not None and always:
+            raise UserError("Local MCP tool policies require a per-call decision.")
 
         call_identity = tool_invocation_call_id(approval_item.raw_item)
         if call_identity is not None and call_identity[1] is None:
@@ -1282,9 +1344,13 @@ class RunContextWrapper(Generic[TContext]):
             opposite = approval_entry.rejected if approve else approval_entry.approved
             if call_id in opposite:
                 opposite.remove(call_id)
-            target = approval_entry.approved if approve else approval_entry.rejected
-            if call_id not in target:
-                target.append(call_id)
+            if request_id is not None and approve:
+                approval_entry.live_mcp_grants.add(call_id)
+            else:
+                approval_entry.live_mcp_grants.discard(call_id)
+                target = approval_entry.approved if approve else approval_entry.rejected
+                if call_id not in target:
+                    target.append(call_id)
             if rejection_message is not None:
                 approval_entry.rejection_messages[call_id] = rejection_message
             else:

@@ -67,6 +67,7 @@ from ._function_tool_arguments import (
     prepare_strict_json_values as _prepare_strict_json_values,
 )
 from ._tool_identity import (
+    MCPToolBinding,
     get_explicit_function_tool_namespace,
     tool_qualified_name,
     validate_function_tool_fallback_name,
@@ -607,10 +608,13 @@ class FunctionTool:
     _emit_tool_origin: bool = field(default=True, kw_only=True, repr=False)
     """Whether runtime item generation should emit tool origin metadata for this tool."""
 
-    _mcp_tool_binding: tuple[str, str, int | None] | None = field(
-        default=None, kw_only=True, repr=False
+    _mcp_tool_binding: MCPToolBinding | None = field(default=None, kw_only=True, repr=False)
+    """Original MCP server name, raw tool name, server position and optional approval digest."""
+
+    _mcp_server_ref: weakref.ReferenceType[object] | None = field(
+        default=None, kw_only=True, repr=False, compare=False
     )
-    """Original MCP server name, raw tool name, and configured server position for resume."""
+    """Live recipient of a policy-bound tool, separate from the serialized binding."""
 
     _mcp_annotations: ToolAnnotations | None = field(default=None, kw_only=True, repr=False)
 
