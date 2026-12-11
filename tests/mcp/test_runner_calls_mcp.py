@@ -20,12 +20,13 @@ from agents import (
     handoff,
 )
 from agents.exceptions import AgentsException
+from agents.mcp._compat import MCP_V2
 from agents.testing import ScriptedModel
 from agents.tool_guardrails import tool_input_guardrail, tool_output_guardrail
 
 from ..test_responses import get_function_tool_call, get_text_message
 from .helpers import FakeMCPServer
-from .model_compat import Tool as MCPTool
+from .model_compat import CallToolResult, Tool as MCPTool
 
 
 def _model_tool_outputs(model: ScriptedModel) -> list[Any]:
@@ -37,6 +38,32 @@ def _model_tool_outputs(model: ScriptedModel) -> list[Any]:
                 item.get("output") if isinstance(item, dict) else getattr(item, "output", None)
             )
     return values
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not MCP_V2, reason="MCP v1 structured results only support objects")
+@pytest.mark.parametrize(("value", "expected"), [(0, "0"), (0.0, "0.0"), (False, "false")])
+async def test_runner_preserves_falsy_mcp_numeric_and_boolean_results(
+    value: int | float | bool, expected: str
+):
+    # FakeMCPServer normally returns content blocks without a structured result.
+    class ScalarResultServer(FakeMCPServer):
+        async def call_tool(
+            self,
+            tool_name: str,
+            arguments: dict[str, Any] | None,
+            meta: dict[str, Any] | None = None,
+        ) -> CallToolResult:
+            return CallToolResult(content=[], structuredContent=value)
+
+    server = ScalarResultServer()
+    server.add_tool("inventory", {})
+    server.use_structured_content = True
+    model = ScriptedModel([[get_function_tool_call("inventory", "{}")], [get_text_message("done")]])
+
+    await Runner.run(Agent(name="test", model=model, mcp_servers=[server]), "Check inventory")
+
+    assert _model_tool_outputs(model) == [expected]
 
 
 @pytest.mark.asyncio

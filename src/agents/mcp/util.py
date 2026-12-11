@@ -834,7 +834,11 @@ class MCPUtil:
         # the structured payload being invalid for a failed call.
         tool_output: ToolOutput
         structured_content = result_structured_content(result)
-        if server.use_structured_content and structured_content and not result_is_error(result):
+        if (
+            server.use_structured_content
+            and (structured_content or isinstance(structured_content, bool | int | float))
+            and not result_is_error(result)
+        ):
             tool_output = json_dumps(structured_content)
         else:
             tool_output_list: list[ToolOutputItem] = []
