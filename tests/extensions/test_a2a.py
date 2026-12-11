@@ -35,6 +35,7 @@ class Peer:
     def __init__(self, fault: str = "") -> None:
         self.url = ""
         self.fault = fault
+        self.task_state = "TASK_STATE_COMPLETED"
         self.requests: list[tuple[str, dict[str, str], Any]] = []
         self.started = Event()
         self.release = Event()
@@ -65,12 +66,30 @@ class Peer:
             if self.fault in {"hold", "continue-hold"}:
                 self.release.wait(5)
             return 0, {}, b""
+        if self.fault == "long-running" and method == "SendMessage":
+            if not body["params"]["configuration"].get("returnImmediately", False):
+                self.started.set()
+                self.release.wait(5)
         task: dict[str, Any] = {
             "id": "task",
             "contextId": "context",
-            "status": {"state": "TASK_STATE_WORKING"},
+            "status": {"state": self.task_state},
             "metadata": {"private": "preserved"},
         }
+        if self.fault == "long-running" or (
+            method == "SendMessage" and body["params"]["configuration"].get("returnImmediately")
+        ):
+            task["status"]["state"] = "TASK_STATE_WORKING"
+            self.task_state = "TASK_STATE_WORKING"
+        if "no-context" in self.fault:
+            task.pop("contextId")
+            if self.fault == "no-context-empty":
+                task["contextId"] = ""
+        if self.fault == "malformed-context":
+            task["contextId"] = 17
+        if self.fault == "completed-no-context":
+            task["status"]["state"] = "TASK_STATE_COMPLETED"
+            task["artifacts"] = [{"artifactId": "answer", "parts": [{"text": "done"}]}]
         if self.fault.startswith("continue-") and method == "GetTask":
             task["status"]["state"] = "TASK_STATE_INPUT_REQUIRED"
             if self.fault == "continue-terminal":
@@ -97,7 +116,11 @@ class Peer:
                 "configuration": {"acceptedOutputModes": ["text/plain"], "historyLength": 0},
             }
             if self.fault.startswith("continue-"):
-                expected["message"].update(taskId="task", contextId="context")
+                expected["message"]["taskId"] = "task"
+                if "no-context" not in self.fault:
+                    expected["message"]["contextId"] = "context"
+            if body["params"]["configuration"].get("returnImmediately"):
+                expected["configuration"]["returnImmediately"] = True
             assert body["params"] == expected
             result: dict[str, Any] = {"task": task}
             if self.fault == "continue-malformed-after":
@@ -180,6 +203,7 @@ def peer(fault: str = "") -> Iterator[Peer]:
             try:
                 self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError):
+                # Clients may disconnect after cancellation or a timeout.
                 pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -209,7 +233,7 @@ async def test_discover_send_and_explicit_task_read() -> None:
     with peer() as remote:
         endpoint = client(remote)
         assert (await endpoint.discover())["name"] == "synthetic"
-        task = await endpoint.send_message("Ready?", message_id="outgoing")
+        task = await endpoint.send_message("Ready?", message_id="outgoing", return_immediately=True)
         assert task["status"]["state"] == "TASK_STATE_WORKING"
         assert [body["method"] for _, _, body in remote.requests if body] == ["SendMessage"]
         updated = await endpoint.refresh_task(task)
@@ -349,7 +373,11 @@ async def test_lost_reply_does_not_replay_send() -> None:
 async def test_continue_input_required_task(fault: str) -> None:
     with peer(fault) as remote:
         result = await client(remote).continue_task(
-            "Ready?", message_id="outgoing", task_id="task", context_id="context"
+            "Ready?",
+            message_id="outgoing",
+            task_id="task",
+            context_id="context",
+            return_immediately=True,
         )
         assert result["contextId"] == "context"
         if fault == "continue-task":
@@ -548,3 +576,103 @@ async def test_runner_propagates_an_uncertain_send_to_the_application() -> None:
         assert error.value.reason == "transport"
         model.assert_complete()
         assert [body["method"] for _, _, body in remote.requests if body] == ["SendMessage"]
+
+
+@pytest.mark.asyncio
+async def test_immediate_send_returns_manageable_long_running_task() -> None:
+    with peer("long-running") as remote:
+        endpoint = client(remote, timeout=0.2)
+        with pytest.raises(A2AError, match="timeout"):
+            await endpoint.send_message("Ready?", message_id="outgoing")
+        assert remote.started.is_set()
+        task = await endpoint.send_message("Ready?", message_id="outgoing", return_immediately=True)
+        assert task["status"]["state"] == "TASK_STATE_WORKING"
+        assert (await endpoint.refresh_task(task))["id"] == "task"
+        assert (await endpoint.cancel_task(task_id="task", context_id="context"))["status"][
+            "state"
+        ] == "TASK_STATE_CANCELED"
+
+
+@pytest.mark.asyncio
+async def test_completed_task_without_context_preserves_artifacts() -> None:
+    with peer("completed-no-context") as remote:
+        task = await client(remote).send_message("Ready?", message_id="outgoing")
+        assert "contextId" not in task
+        assert task["artifacts"] == [{"artifactId": "answer", "parts": [{"text": "done"}]}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["no-context", "no-context-empty"])
+async def test_task_helpers_without_context(fault: str) -> None:
+    with peer(fault) as remote:
+        endpoint = client(remote)
+        task = await endpoint.send_message("Ready?", message_id="outgoing")
+        assert await endpoint.refresh_task(task) == task
+        assert await endpoint.get_task(task_id="task") == task
+        canceled = await endpoint.cancel_task(task_id="task")
+        assert not canceled.get("contextId")
+        assert canceled["status"]["state"] == "TASK_STATE_CANCELED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context_id", [None, "context"])
+async def test_immediate_continuation_with_optional_context(context_id: str | None) -> None:
+    fault = "continue-no-context" if context_id is None else "continue-task"
+    with peer(fault) as remote:
+        result = await client(remote).continue_task(
+            "Ready?",
+            message_id="outgoing",
+            task_id="task",
+            context_id=context_id,
+            return_immediately=True,
+        )
+        assert result["id"] == "task"
+        assert result["status"]["state"] == "TASK_STATE_WORKING"
+        assert result.get("contextId") == context_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["cancel_task", "continue_task"])
+async def test_task_preflight_retains_discovered_context(operation: str) -> None:
+    fault = "mismatch-on-cancel" if operation == "cancel_task" else "continue-wrong-context-after"
+    with peer(fault) as remote:
+        endpoint = client(remote)
+        with pytest.raises(A2AError, match="protocol"):
+            if operation == "cancel_task":
+                await endpoint.cancel_task(task_id="task")
+            else:
+                await endpoint.continue_task("Ready?", message_id="outgoing", task_id="task")
+        assert [b["method"] for _, _, b in remote.requests if b] == [
+            "GetTask",
+            "CancelTask" if operation == "cancel_task" else "SendMessage",
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["get_task", "cancel_task", "continue_task"])
+async def test_known_context_cannot_disappear(operation: str) -> None:
+    with peer("continue-no-context") as remote:
+        endpoint = client(remote)
+        with pytest.raises(A2AError, match="protocol"):
+            if operation == "continue_task":
+                await endpoint.continue_task(
+                    "Ready?", message_id="outgoing", task_id="task", context_id="context"
+                )
+            else:
+                await getattr(endpoint, operation)(task_id="task", context_id="context")
+        assert [b["method"] for _, _, b in remote.requests if b] == ["GetTask"]
+
+
+@pytest.mark.asyncio
+async def test_malformed_optional_fields_still_fail() -> None:
+    with peer("malformed-context") as remote:
+        with pytest.raises(A2AError, match="protocol"):
+            await client(remote).send_message("Ready?", message_id="outgoing")
+    with peer() as remote:
+        with pytest.raises(A2AError, match="request"):
+            await client(remote).send_message(
+                "Ready?",
+                message_id="outgoing",
+                return_immediately="true",  # type: ignore[arg-type]
+            )
+        assert remote.requests == []

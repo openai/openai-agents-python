@@ -26,7 +26,7 @@ async def run_agent(inventory: A2AClient) -> str:
         """Ask the inventory agent how many units of a product are available."""
         reply = await inventory.send_message(product, message_id=str(uuid4()))
 
-        # This peer sends a text message. A peer doing longer work can return a task instead.
+        # This peer sends a text message. For longer work, set return_immediately=True.
         # Save an unfinished task for this user and call inventory.refresh_task(task) to check it.
         match reply:
             case {
