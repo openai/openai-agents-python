@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import os
 import sys
+from collections.abc import Iterator
 from types import MappingProxyType
 from typing import Any
 
@@ -37,7 +39,28 @@ print(json.dumps({"type": "turn.completed", "usage": {
 
 
 @pytest.fixture
-def local_child(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+def subprocess_loop() -> Iterator[asyncio.AbstractEventLoop]:
+    # Modal installs a selector policy on Windows, which cannot start subprocesses.
+    loop: asyncio.AbstractEventLoop
+    if sys.platform == "win32":
+        loop = asyncio.ProactorEventLoop()
+    else:
+        loop = asyncio.new_event_loop()
+    try:
+        yield loop
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.run_until_complete(loop.shutdown_default_executor())
+        loop.close()
+
+
+@pytest.fixture
+def subprocess_env() -> dict[str, str]:
+    return {}
+
+
+@pytest.fixture
+def local_child(monkeypatch: pytest.MonkeyPatch, subprocess_env: dict[str, str]) -> dict[str, Any]:
     monkeypatch.delenv("CODEX_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("HTTPS_PROXY", "http://host-proxy.invalid:8080")
@@ -52,6 +75,10 @@ def local_child(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def launch(executable: str, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:
         captured["executable"] = executable
         captured["limit"] = kwargs["limit"]
+        subprocess_env.update(kwargs["env"])
+        if sys.platform == "win32":
+            # The Python stand-in needs SystemRoot even when the SDK sends an empty override.
+            kwargs["env"] = {"SystemRoot": os.environ["SystemRoot"], **kwargs["env"]}
         return await real_launch(sys.executable, "-c", _CHILD, *args, **kwargs)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
@@ -73,19 +100,20 @@ async def invoke(options: CodexOptions | dict[str, Any]) -> dict[str, Any]:
     assert isinstance(result, CodexToolResult)
     assert result.thread_id == "synthetic-thread"
     assert context.usage.total_tokens == 5
-    observed = json.loads(result.response)
+    observed: dict[str, Any] = json.loads(result.response)
     assert observed["prompt"] == "synthetic prompt"
     assert observed["args"][-4:] == ["resume", "--", "selected-thread", "-"]
     return observed
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("as_mapping", [False, True], ids=["typed", "mapping"])
 @pytest.mark.parametrize("host_source", ["codex", "openai", "sdk"])
 @pytest.mark.parametrize("empty", [False, True], ids=["custom-env", "empty-env"])
-async def test_explicit_env_excludes_implicit_credentials(
+def test_explicit_env_excludes_implicit_credentials(
     monkeypatch: pytest.MonkeyPatch,
     local_child: dict[str, Any],
+    subprocess_loop: asyncio.AbstractEventLoop,
+    subprocess_env: dict[str, str],
     as_mapping: bool,
     host_source: str,
     empty: bool,
@@ -103,7 +131,7 @@ async def test_explicit_env_excludes_implicit_credentials(
         "codex_subprocess_stream_limit_bytes": 131072,
     }
     options = values if as_mapping else CodexOptions(**values)
-    observed = await invoke(options)
+    observed = subprocess_loop.run_until_complete(invoke(options))
     assert observed["CODEX_API_KEY"] is None
     assert observed["OPENAI_API_KEY"] is None
     assert observed["OPENAI_BASE_URL"] == "https://gateway.invalid"
@@ -112,11 +140,15 @@ async def test_explicit_env_excludes_implicit_credentials(
     assert observed["NO_PROXY"] is None
     assert observed["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] == "codex_sdk_ts"
     assert local_child == {"executable": "/synthetic/codex", "limit": 131072}
+    assert subprocess_env == {
+        **original_env,
+        "OPENAI_BASE_URL": "https://gateway.invalid",
+        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE": "codex_sdk_ts",
+    }
     assert env == original_env
     assert values["env"] == original_env
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("env", "explicit_key", "expected_key"),
     [
@@ -139,9 +171,11 @@ async def test_explicit_env_excludes_implicit_credentials(
     ],
     ids=["child-openai", "child-codex-first", "explicit-first", "migration", "blank-keys"],
 )
-async def test_explicit_credentials_preserve_child_configuration(
+def test_explicit_credentials_preserve_child_configuration(
     monkeypatch: pytest.MonkeyPatch,
     local_child: dict[str, Any],
+    subprocess_loop: asyncio.AbstractEventLoop,
+    subprocess_env: dict[str, str],
     env: dict[str, str],
     explicit_key: str | None,
     expected_key: str,
@@ -155,21 +189,23 @@ async def test_explicit_credentials_preserve_child_configuration(
     }
     original_env = dict(child_env)
     options = CodexOptions("/synthetic/codex", None, explicit_key, child_env)
-    observed = await invoke(options)
+    observed = subprocess_loop.run_until_complete(invoke(options))
     assert observed["CODEX_API_KEY"] == expected_key
     assert observed["OPENAI_API_KEY"] == child_env.get("OPENAI_API_KEY")
     assert observed["HTTPS_PROXY"] == child_env["HTTPS_PROXY"]
     assert observed["NO_PROXY"] == child_env["NO_PROXY"]
     assert observed["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] == "synthetic-originator"
+    assert subprocess_env == {**original_env, "CODEX_API_KEY": expected_key}
     assert child_env == original_env
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("omit_env", [False, True], ids=["none", "omitted"])
 @pytest.mark.parametrize("source", ["codex", "openai", "sdk", "cli-default"])
-async def test_inherited_environment_preserves_auth_and_proxy_defaults(
+def test_inherited_environment_preserves_auth_and_proxy_defaults(
     monkeypatch: pytest.MonkeyPatch,
     local_child: dict[str, Any],
+    subprocess_loop: asyncio.AbstractEventLoop,
+    subprocess_env: dict[str, str],
     omit_env: bool,
     source: str,
 ) -> None:
@@ -182,7 +218,7 @@ async def test_inherited_environment_preserves_auth_and_proxy_defaults(
     values: dict[str, Any] = {"codex_path_override": "/synthetic/codex"}
     if not omit_env:
         values["env"] = None
-    observed = await invoke(values)
+    observed = subprocess_loop.run_until_complete(invoke(values))
     assert (
         observed["CODEX_API_KEY"]
         == {
@@ -197,3 +233,7 @@ async def test_inherited_environment_preserves_auth_and_proxy_defaults(
     assert observed["SYNTHETIC_VALUE"] == "host-value"
     assert observed["OPENAI_BASE_URL"] == "https://host.invalid"
     assert observed["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] == "synthetic-host-originator"
+    assert subprocess_env == {
+        **os.environ,
+        **({"CODEX_API_KEY": observed["CODEX_API_KEY"]} if observed["CODEX_API_KEY"] else {}),
+    }
