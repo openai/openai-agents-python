@@ -18,6 +18,7 @@ from agents import (
     AgentBase,
     AgentHookContext,
     AgentHooks,
+    AgentToolInvocation,
     AgentToolStreamEvent,
     FunctionTool,
     MessageOutputItem,
@@ -1039,6 +1040,64 @@ async def test_agent_as_tool_extractor_can_access_agent_tool_invocation(
 
     assert output == "extracted"
     assert received_tool_call_id == "call_abc_123"
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["non_streamed", "streamed"])
+@pytest.mark.parametrize("approve", [True, False], ids=["approve", "reject"])
+@pytest.mark.asyncio
+async def test_agent_tool_extractor_keeps_invocation_after_json_resume(
+    streamed: bool, approve: bool
+) -> None:
+    calls: list[str] = []
+    invocations: list[AgentToolInvocation | None] = []
+
+    @function_tool(needs_approval=True)
+    def reserve(room: str) -> str:
+        calls.append(room)
+        return "Reserved"
+
+    async def extract(result: RunResult | RunResultStreaming) -> str:
+        invocations.append(result.agent_tool_invocation)
+        return result.final_output
+
+    worker = Agent(
+        name="Worker",
+        model=ScriptedModel([[get_function_tool_call("reserve", '{"room":"Cedar"}', "inner")]]),
+        tools=[reserve],
+        tool_use_behavior="stop_on_first_tool",
+    )
+    delegate = worker.as_tool(
+        "reservations",
+        "Reserve a meeting room",
+        custom_output_extractor=extract,
+        on_stream=(lambda _event: None) if streamed else None,
+    )
+    arguments = '{"input": "Reserve Cedar"}'
+    parent = Agent(
+        name="Parent",
+        model=ScriptedModel([[get_function_tool_call("reservations", arguments, "outer")]]),
+        tools=[delegate],
+        tool_use_behavior="stop_on_first_tool",
+    )
+    paused = await Runner.run(parent, "Book a room")
+    assert not calls and not invocations
+    state = await RunState.from_json(parent, paused.to_state().to_json())
+    (approval,) = state.get_interruptions()
+    if approve:
+        state.approve(approval)
+    else:
+        state.reject(approval, rejection_message="Denied")
+
+    if streamed:
+        result = Runner.run_streamed(parent, state)
+        async for _event in result.stream_events():
+            pass
+    else:
+        result = await Runner.run(parent, state)
+    assert result.agent_tool_invocation is None
+    assert result.final_output == ("Reserved" if approve else "Denied")
+    assert calls == (["Cedar"] if approve else [])
+    assert invocations == [AgentToolInvocation("reservations", "outer", arguments)]
 
 
 @pytest.mark.asyncio
