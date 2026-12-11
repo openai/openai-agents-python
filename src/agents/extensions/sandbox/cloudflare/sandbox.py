@@ -28,6 +28,7 @@ from typing import Any, Literal, cast
 from urllib.parse import quote
 
 import aiohttp
+from yarl import URL
 
 from .... import _debug
 from ....logger import log_tool_action_debug
@@ -391,6 +392,24 @@ class _CloudflarePtyProcessEntry:
     exit_code: int | None = None
 
 
+class _CloudflareResumeRedirectError(ConfigurationError):
+    """A bound resume request attempted a redirect."""
+
+
+async def _reject_resume_redirect(
+    _session: aiohttp.ClientSession,
+    _context: object,
+    params: aiohttp.TraceRequestRedirectParams,
+) -> None:
+    params.response.close()
+    raise _CloudflareResumeRedirectError(
+        message="Cloudflare requests bound by resume_worker_url must not redirect",
+        error_code=ErrorCode.SANDBOX_CONFIG_INVALID,
+        op="start",
+        context={"backend": "cloudflare"},
+    )
+
+
 class CloudflareSandboxSession(BaseSandboxSession):
     """``BaseSandboxSession`` backed by a Cloudflare Worker over HTTP."""
 
@@ -399,6 +418,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
     _http: aiohttp.ClientSession | None
     _exec_timeout_s: float | None
     _request_timeout_s: float | None
+    _resume_worker_url: str | None
     _pty_lock: asyncio.Lock
     _pty_processes: dict[int, _CloudflarePtyProcessEntry]
     _reserved_pty_process_ids: set[int]
@@ -421,6 +441,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
         self._http = http
         self._exec_timeout_s = exec_timeout_s
         self._request_timeout_s = request_timeout_s
+        self._resume_worker_url = None
         self._pty_lock = asyncio.Lock()
         self._pty_processes = {}
         self._reserved_pty_process_ids = set()
@@ -456,22 +477,61 @@ class CloudflareSandboxSession(BaseSandboxSession):
             headers: dict[str, str] = {}
             if api_key := self._api_key or os.environ.get("CLOUDFLARE_SANDBOX_API_KEY"):
                 headers["Authorization"] = f"Bearer {api_key}"
-            self._http = aiohttp.ClientSession(headers=headers)
+            session_options: dict[str, Any] = {"headers": headers}
+            if self._resume_worker_url is not None:
+                trace = aiohttp.TraceConfig()
+                trace.on_request_redirect.append(_reject_resume_redirect)
+                session_options["trace_configs"] = [trace]
+            self._http = aiohttp.ClientSession(**session_options)
         return self._http
 
-    def _url(self, path: str) -> str:
-        base = self.state.worker_url.rstrip("/")
-        return f"{base}/v1/sandbox/{self.state.sandbox_id}/{path.lstrip('/')}"
+    def _url(self, path: str = "") -> str:
+        base = (self._resume_worker_url or self.state.worker_url).rstrip("/")
+        resource = f"{base}/v1/sandbox/{self.state.sandbox_id}"
+        request_url = f"{resource}/{path.lstrip('/')}" if path else resource
+        if self._resume_worker_url is None:
+            return request_url
+
+        try:
+            worker = URL(base)
+            sandbox = URL(resource)
+            request = URL(request_url)
+            identity_path = URL.build(path="/" + self.state.sandbox_id).raw_path
+            expected_path = f"{worker.raw_path.rstrip('/')}/v1/sandbox{identity_path}"
+            valid = (
+                worker.scheme in {"http", "https"}
+                and worker.host is not None
+                and not worker.query_string
+                and not worker.fragment
+                and bool(self.state.sandbox_id)
+                and "/" not in self.state.sandbox_id
+                and sandbox.origin() == worker.origin() == request.origin()
+                and not sandbox.query_string
+                and not sandbox.fragment
+                and sandbox.raw_path == expected_path
+                and (
+                    request.raw_path == expected_path
+                    or request.raw_path.startswith(expected_path + "/")
+                )
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ConfigurationError(
+                message="Cloudflare resume URL must preserve the configured Worker route",
+                error_code=ErrorCode.SANDBOX_CONFIG_INVALID,
+                op="start",
+                context={"backend": "cloudflare"},
+            )
+        return str(request)
 
     def _ws_pty_url(self, *, cols: int = 80, rows: int = 24) -> str:
-        base = self.state.worker_url.rstrip("/")
-        if base.startswith("https://"):
-            ws_base = f"wss://{base.removeprefix('https://')}"
-        elif base.startswith("http://"):
-            ws_base = f"ws://{base.removeprefix('http://')}"
-        else:
-            ws_base = base
-        return f"{ws_base}/v1/sandbox/{self.state.sandbox_id}/pty?cols={cols}&rows={rows}"
+        url = self._url(f"pty?cols={cols}&rows={rows}")
+        if url.startswith("https://"):
+            return f"wss://{url.removeprefix('https://')}"
+        if url.startswith("http://"):
+            return f"ws://{url.removeprefix('http://')}"
+        return url
 
     def _runtime_helpers(self) -> tuple[RuntimeHelperScript, ...]:
         return (RESOLVE_WORKSPACE_PATH_HELPER,)
@@ -784,7 +844,7 @@ class CloudflareSandboxSession(BaseSandboxSession):
         )
         try:
             http = self._session(allow_terminal=True)
-            url = self.state.worker_url.rstrip("/") + f"/v1/sandbox/{self.state.sandbox_id}"
+            url = self._url()
             async with http.delete(url) as resp:
                 if resp.status < 400 or resp.status == 404:
                     return
@@ -805,6 +865,10 @@ class CloudflareSandboxSession(BaseSandboxSession):
                         "Failed to delete Cloudflare sandbox on shutdown: %s",
                         _cloudflare_http_error_message("DELETE /sandbox", resp.status, detail),
                     )
+        except _CloudflareResumeRedirectError:
+            with suppress(Exception):
+                await self._close_http()
+            raise
         except Exception as exc:
             if self._mount_transition_terminal:
                 if isinstance(exc, WorkspaceStopError):
@@ -1439,6 +1503,8 @@ class CloudflareSandboxSession(BaseSandboxSession):
                     return False
                 data = await resp.json()
                 return bool(data.get("running", False))
+        except _CloudflareResumeRedirectError:
+            raise
         except Exception:
             return False
 
@@ -1575,12 +1641,21 @@ class CloudflareSandboxSession(BaseSandboxSession):
 
 
 class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions]):
-    """Cloudflare Sandbox Service backed sandbox client."""
+    """Cloudflare Sandbox Service backed sandbox client.
+
+    ``resume_worker_url`` optionally binds resumed sessions to the current application's
+    worker URL. Saved state must name the same worker, ignoring trailing slashes,
+    and its sandbox ID must identify one nonempty URL path segment. The effective
+    request route must stay under the configured Worker's path; bound requests
+    reject redirects.
+    Leaving it unset preserves legacy resume behavior, which trusts the saved URL.
+    """
 
     backend_id = "cloudflare"
     _instrumentation: Instrumentation
     _exec_timeout_s: float
     _request_timeout_s: float
+    _resume_worker_url: str | None
 
     def __init__(
         self,
@@ -1589,7 +1664,17 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
         dependencies: Dependencies | None = None,
         exec_timeout_s: float = _DEFAULT_EXEC_TIMEOUT_S,
         request_timeout_s: float = _DEFAULT_REQUEST_TIMEOUT_S,
+        resume_worker_url: str | None = None,
     ) -> None:
+        if resume_worker_url is not None:
+            resume_worker_url = resume_worker_url.rstrip("/")
+        if resume_worker_url == "":
+            raise ConfigurationError(
+                message="CloudflareSandboxClient.resume_worker_url must not be empty",
+                error_code=ErrorCode.SANDBOX_CONFIG_INVALID,
+                op="start",
+                context={"backend": self.backend_id},
+            )
         super().__init__()
         self._instrumentation = (
             instrumentation if instrumentation is not None else Instrumentation()
@@ -1597,6 +1682,7 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
         self._dependencies = dependencies
         self._exec_timeout_s = exec_timeout_s
         self._request_timeout_s = request_timeout_s
+        self._resume_worker_url = resume_worker_url
 
     @redact_mount_error_data
     async def create(
@@ -1667,6 +1753,16 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
             raise TypeError(
                 "CloudflareSandboxClient.resume expects a CloudflareSandboxSessionState"
             )
+        if (
+            self._resume_worker_url is not None
+            and state.worker_url.rstrip("/") != self._resume_worker_url
+        ):
+            raise ConfigurationError(
+                message="Saved Cloudflare worker URL does not match the current resume_worker_url",
+                error_code=ErrorCode.SANDBOX_CONFIG_INVALID,
+                op="start",
+                context={"backend": self.backend_id},
+            )
         state.assert_path_grants_rebound()
         if state.mount_authority_rebound or _manifest_has_configured_mount_authority(
             state.manifest
@@ -1683,7 +1779,15 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
             exec_timeout_s=self._exec_timeout_s,
             request_timeout_s=self._request_timeout_s,
         )
-        reconnected = await inner.running()
+        inner._resume_worker_url = self._resume_worker_url
+        # Validate saved identity before running() can construct an HTTP client.
+        inner._url()
+        try:
+            reconnected = await inner.running()
+        except _CloudflareResumeRedirectError:
+            with suppress(Exception):
+                await inner._close_http()
+            raise
         if not reconnected:
             state.workspace_root_ready = False
         inner._set_start_state_preserved(reconnected)

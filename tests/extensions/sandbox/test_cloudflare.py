@@ -7,10 +7,12 @@ import json
 import tarfile
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import aiohttp
 import pytest
+from yarl import URL
 
 from agents.extensions.sandbox.cloudflare import (
     CloudflareBucketMountStrategy,
@@ -565,6 +567,324 @@ async def test_cloudflare_resume_uses_client_timeouts(monkeypatch: pytest.Monkey
     # Timeouts come from the client, not from state.
     assert inner._exec_timeout_s == 11.0
     assert inner._request_timeout_s == 77.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_url", ["https://custom.example/worker", "http://localhost:8787"])
+@pytest.mark.parametrize("is_running", [True, False])
+@pytest.mark.parametrize("bind_worker", [True, False])
+async def test_cloudflare_resume_preserves_worker_and_saved_state(
+    monkeypatch: pytest.MonkeyPatch, worker_url: str, is_running: bool, bind_worker: bool
+) -> None:
+    # Provider-wire doubles preserve endpoint selection and cleanup without networking.
+    http = _FakeHttp({"GET /running": _FakeResponse(json_body={"running": is_running})})
+    monkeypatch.delenv("CLOUDFLARE_SANDBOX_API_KEY", raising=False)
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda **kwargs: http)
+
+    async def request_id(*args: object, **kwargs: object) -> str:
+        return "ordinary-session"
+
+    monkeypatch.setattr(CloudflareSandboxClient, "_request_sandbox_id", request_id)
+    original_client = CloudflareSandboxClient()
+    original = await original_client.create(
+        options=CloudflareSandboxClientOptions(worker_url=worker_url)
+    )
+    payload = json.loads(json.dumps(original_client.serialize_session_state(original.state)))
+    client = (
+        CloudflareSandboxClient(resume_worker_url=worker_url + "/")
+        if bind_worker
+        else CloudflareSandboxClient()
+    )
+    state = client.deserialize_session_state(payload)
+    saved = client.serialize_session_state(state)
+
+    resumed = await client.resume(state)
+
+    assert resumed.state is state
+    assert client.serialize_session_state(state) == saved
+    assert http.calls[0]["url"] == worker_url + "/v1/sandbox/ordinary-session/running"
+    if bind_worker:
+        # Current application configuration remains authoritative for the live session.
+        state.worker_url = "https://replacement.example/worker"
+    http.fake_ws = _FakeWebSocket(
+        frames=[_ws_text_frame({"type": "ready"}), _ws_text_frame({"type": "exit", "code": 0})]
+    )
+    await resumed.pty_exec_start("printf", "ordinary", shell=False, yield_time_s=0.01)
+    assert http.ws_connect_calls == [
+        {
+            "url": worker_url.replace("http", "ws", 1)
+            + "/v1/sandbox/ordinary-session/pty?cols=80&rows=24"
+        }
+    ]
+    await resumed.running()
+    await client.delete(resumed)
+    assert all(call["url"].startswith(worker_url + "/") for call in http.calls)
+    assert http.calls[-1]["method"] == "DELETE"
+    assert http.closed
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_resume_worker_mismatch_has_no_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructions: list[object] = []
+
+    def unexpected_http(*args: object, **kwargs: object) -> None:
+        constructions.append((args, kwargs))
+        pytest.fail("Resume must reject before constructing a provider HTTP client")
+
+    monkeypatch.setattr(aiohttp, "ClientSession", unexpected_http)
+    client = CloudflareSandboxClient(resume_worker_url="https://current.example/worker")
+    state = _make_state(worker_url="https://previous.example/worker")
+    state.workspace_root_ready = True
+    before = client.serialize_session_state(state)
+
+    with pytest.raises(ConfigurationError, match="does not match") as exc_info:
+        await client.resume(state)
+
+    assert exc_info.value.error_code is ErrorCode.SANDBOX_CONFIG_INVALID
+    assert exc_info.value.op == "start"
+    assert client.serialize_session_state(state) == before
+    assert constructions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox_id", ["", "group/session"])
+async def test_cloudflare_bound_resume_rejects_ambiguous_saved_identity_before_http(
+    monkeypatch: pytest.MonkeyPatch, sandbox_id: str
+) -> None:
+    # The transport parses URLs after the adapter chooses a route.
+    http = _FakeHttp({"GET /running": _FakeResponse(json_body={"running": True})})
+    constructions: list[object] = []
+
+    def make_http(**kwargs: object) -> _FakeHttp:
+        constructions.append(kwargs)
+        return http
+
+    monkeypatch.setattr(aiohttp, "ClientSession", make_http)
+    client = CloudflareSandboxClient(resume_worker_url="https://current.example/worker")
+    payload = client.serialize_session_state(
+        _make_state(worker_url="https://current.example/worker")
+    )
+    payload["sandbox_id"] = sandbox_id
+    state = client.deserialize_session_state(json.loads(json.dumps(payload)))
+    before = client.serialize_session_state(state)
+
+    with pytest.raises(ConfigurationError):
+        await client.resume(state)
+
+    assert constructions == []
+    assert http.calls == []
+    assert client.serialize_session_state(state) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sandbox_id", ["session-1_2.3~4", "session café", "session:name", "session@name"]
+)
+async def test_cloudflare_bound_resume_uses_effective_worker_route(
+    monkeypatch: pytest.MonkeyPatch, sandbox_id: str
+) -> None:
+    http = _FakeHttp({"GET /running": _FakeResponse(json_body={"running": True})})
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda **kwargs: http)
+    worker = "https://current.example/team/worker"
+    client = CloudflareSandboxClient(resume_worker_url=worker)
+    state = _make_state(worker_url=worker, sandbox_id=sandbox_id)
+    resumed = await client.resume(state)
+    http.fake_ws = _FakeWebSocket(
+        frames=[_ws_text_frame({"type": "ready"}), _ws_text_frame({"type": "exit", "code": 0})]
+    )
+    await resumed.pty_exec_start("printf", "ordinary", shell=False, yield_time_s=0.01)
+    await resumed.running()
+    await client.delete(resumed)
+
+    expected_id = "session%20caf%C3%A9" if sandbox_id == "session café" else sandbox_id
+    assert [URL(call["url"]).raw_path for call in http.calls] == [
+        f"/team/worker/v1/sandbox/{expected_id}/running",
+        f"/team/worker/v1/sandbox/{expected_id}/running",
+        f"/team/worker/v1/sandbox/{expected_id}",
+    ]
+    websocket = URL(http.ws_connect_calls[0]["url"])
+    assert websocket.scheme == "wss"
+    assert websocket.host == "current.example"
+    assert websocket.raw_path == f"/team/worker/v1/sandbox/{expected_id}/pty"
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_bound_resume_keeps_worker_after_running_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class WaitingResponse(_FakeResponse):
+        async def json(self, *, content_type: str | None = None) -> Any:
+            entered.set()
+            await release.wait()
+            return {"running": True}
+
+    http = _FakeHttp({"GET /running": WaitingResponse()})
+    headers: list[object] = []
+
+    def make_http(**kwargs: object) -> _FakeHttp:
+        headers.append(kwargs["headers"])
+        return http
+
+    monkeypatch.setenv("CLOUDFLARE_SANDBOX_API_KEY", "test-current-key")
+    monkeypatch.setattr(aiohttp, "ClientSession", make_http)
+    worker = "https://current.example/team/worker"
+    client = CloudflareSandboxClient(resume_worker_url=worker)
+    state = _make_state(worker_url=worker)
+    task = asyncio.create_task(client.resume(state))
+    try:
+        await entered.wait()
+        state.worker_url = "https://previous.example/old-worker"
+        release.set()
+        resumed = await task
+        http.fake_ws = _FakeWebSocket(
+            frames=[_ws_text_frame({"type": "ready"}), _ws_text_frame({"type": "exit", "code": 0})]
+        )
+        await resumed.pty_exec_start("printf", "ordinary", shell=False, yield_time_s=0.01)
+        await client.delete(resumed)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert headers == [{"Authorization": "Bearer test-current-key"}]
+    assert all(URL(call["url"]).host == "current.example" for call in http.calls)
+    assert all(
+        URL(call["url"]).raw_path.startswith("/team/worker/v1/sandbox/") for call in http.calls
+    )
+    assert URL(http.ws_connect_calls[0]["url"]).host == "current.example"
+    assert URL(http.ws_connect_calls[0]["url"]).raw_path.startswith("/team/worker/v1/sandbox/")
+    assert http.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "close_failure"),
+    [
+        ("resume", False),
+        ("running", False),
+        ("exec", False),
+        ("pty", False),
+        ("delete", False),
+        ("resume", True),
+        ("delete", True),
+    ],
+)
+async def test_cloudflare_bound_resume_rejects_redirects_and_releases_response(
+    monkeypatch: pytest.MonkeyPatch, operation: str, close_failure: bool
+) -> None:
+    # Provider-wire doubles invoke aiohttp's redirect hook before any follow-up request.
+    traces: list[aiohttp.TraceConfig] = []
+    redirect = operation == "resume"
+    response_closed = False
+    attempts = 0
+
+    class RedirectResponse(_FakeResponse):
+        def close(self) -> None:
+            nonlocal response_closed
+            response_closed = True
+
+        async def __aenter__(self) -> _FakeResponse:
+            nonlocal attempts
+            if redirect:
+                attempts += 1
+                params = cast(aiohttp.TraceRequestRedirectParams, SimpleNamespace(response=self))
+                await traces[0].on_request_redirect[0](cast(Any, http), object(), params)
+            return self
+
+    class RedirectHttp(_FakeHttp):
+        async def close(self) -> None:
+            await super().close()
+            if close_failure:
+                raise RuntimeError("Synthetic close failure")
+
+        def _record(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            self.calls.append({"method": method, "url": url, **kwargs})
+            return RedirectResponse(json_body={"running": True})
+
+        async def ws_connect(self, url: str, **kwargs: Any) -> _FakeWebSocket:
+            self.ws_connect_calls.append({"url": url, **kwargs})
+            await RedirectResponse().__aenter__()
+            raise AssertionError("A bound redirect must stop before WebSocket setup")
+
+    http = RedirectHttp()
+
+    def make_http(**kwargs: Any) -> RedirectHttp:
+        traces.extend(kwargs["trace_configs"])
+        return http
+
+    monkeypatch.setattr(aiohttp, "ClientSession", make_http)
+    worker = "https://current.example/team/worker"
+    client = CloudflareSandboxClient(resume_worker_url=worker)
+    state = _make_state(worker_url=worker)
+    if operation == "resume":
+        with pytest.raises(ConfigurationError, match="must not redirect"):
+            await client.resume(state)
+        assert http.closed
+    else:
+        resumed = await client.resume(state)
+        redirect = True
+        expected_error = ExecTransportError if operation in {"exec", "pty"} else ConfigurationError
+        try:
+            with pytest.raises(expected_error) as exc_info:
+                if operation == "running":
+                    await resumed.running()
+                elif operation == "exec":
+                    await resumed.exec("printf", "ordinary", shell=False)
+                elif operation == "pty":
+                    await resumed.pty_exec_start("printf", "ordinary", shell=False)
+                else:
+                    await client.delete(resumed)
+            if operation == "delete":
+                assert "must not redirect" in str(exc_info.value)
+                assert http.closed
+        finally:
+            if not http.closed:
+                await resumed._inner._close_http()
+    assert attempts == 1
+    assert response_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["running", "pty", "delete"])
+async def test_cloudflare_bound_resume_rechecks_identity_through_lifecycle(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    http = _FakeHttp({"GET /running": _FakeResponse(json_body={"running": True})})
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda **kwargs: http)
+    worker = "https://current.example/team/worker"
+    client = CloudflareSandboxClient(resume_worker_url=worker)
+    state = _make_state(worker_url=worker)
+    resumed = await client.resume(state)
+    state.sandbox_id = "group/session"
+    calls_before = list(http.calls)
+
+    if operation == "delete":
+        # Deletion already treats provider failures as best-effort cleanup.
+        await client.delete(resumed)
+        assert http.closed
+    else:
+        with pytest.raises((ConfigurationError, ExecTransportError)):
+            if operation == "running":
+                await resumed.running()
+            else:
+                await resumed.pty_exec_start("printf", "ordinary", shell=False)
+        await resumed._inner._close_http()
+
+    assert http.calls == calls_before
+    assert http.ws_connect_calls == []
+
+
+@pytest.mark.parametrize("worker_url", ["", "/", "///"])
+def test_cloudflare_rejects_empty_resume_worker_url(worker_url: str) -> None:
+    with pytest.raises(ConfigurationError, match="must not be empty") as exc_info:
+        CloudflareSandboxClient(resume_worker_url=worker_url)
+    assert exc_info.value.op == "start"
 
 
 @pytest.mark.asyncio
