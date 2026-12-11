@@ -893,24 +893,59 @@ class DockerSandboxSession(BaseSandboxSession):
         )
 
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
+        return await self._read_limited(path, max_bytes=max_bytes)
+
+    async def _read_for_image(
+        self, path: Path, *, max_bytes: int, user: str | User | None = None
+    ) -> io.IOBase:
+        if self.read != DockerSandboxSession.read.__get__(self):
+            return await super()._read_for_image(path, max_bytes=max_bytes, user=user)
+        return io.BytesIO(
+            await self._read_limited(path, max_bytes=max_bytes, user=user, image=True)
+        )
+
+    async def _read_limited(
+        self, path: Path, *, max_bytes: int, user: str | User | None = None, image: bool = False
+    ) -> bytes:
         workspace_path = await self._validate_path_access(path)
-        # Docker writes already require POSIX sh and head -c. Restrict this
-        # internal read to image-owned utilities, independent of manifest PATH.
-        result = await self.exec(
+        if image:
+            # Read-only containers can lack head -c. Docker already uses tail at startup.
+            # A suffix is safe only here: it contains the entire accepted file, or enough
+            # bytes to reject it before decoding. Never retry a failed file read.
+            script = (
+                '[ -f "$1" ] || exit 1; '
+                'if [ "$(printf ab | head -c 1 2>/dev/null)" = a ]; then '
+                'head -c "$2" < "$1"; else tail -c "$2" < "$1"; fi'
+            )
+        else:
+            script = '[ -e "$1" ] || exit 44; [ -f "$1" ] || exit 45; head -c "$2" < "$1"'
+        command = (
             "/bin/sh",
             "-c",
-            "PATH=/usr/bin:/bin; export PATH; "
-            '[ -e "$1" ] || exit 44; [ -f "$1" ] || exit 45; head -c "$2" < "$1"',
+            "PATH=/usr/bin:/bin; export PATH; " + script,
             "sh",
             sandbox_path_str(workspace_path),
             str(max_bytes),
-            shell=False,
-            timeout=30.0,
         )
-        if result.exit_code == 44:
-            raise WorkspaceReadNotFoundError(path=path)
-        if not result.ok():
-            raise WorkspaceArchiveReadError(path=path)
+        result = await self.exec(
+            *command,
+            shell=False,
+            timeout=None if image else 30.0,
+            **({"user": user} if user is not None else {}),
+        )
+        if not image:
+            if result.exit_code == 44:
+                raise WorkspaceReadNotFoundError(path=path)
+            if not result.ok():
+                raise WorkspaceArchiveReadError(path=path)
+        elif not result.ok():
+            await self._raise_read_error_from_exec(
+                path=path,
+                workspace_path=workspace_path,
+                command=command,
+                result=result,
+                user=user,
+            )
         return result.stdout
 
     async def read(self, path: Path, *, user: str | User | None = None) -> io.IOBase:

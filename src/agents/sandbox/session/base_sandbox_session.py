@@ -938,6 +938,16 @@ class BaseSandboxSession(abc.ABC):
         """Open the ordinary read route unless a backend supports a compatible prefix."""
         return await self.read(path, user=user)
 
+    async def _read_for_image(
+        self, path: Path, *, max_bytes: int, user: str | User | None = None
+    ) -> io.IOBase:
+        """Open an image stream, preserving custom reads and their user semantics.
+
+        Eager providers can override this hook to bound acquisition. The caller
+        still checks the returned stream for oversize images and closes it.
+        """
+        return await self.read(path, user=user)
+
     async def read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         """Read a prefix of at most ``max_bytes`` bytes.
 

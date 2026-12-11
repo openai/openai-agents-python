@@ -732,3 +732,598 @@ async def test_skill_availability_explicit_user_keeps_released_read_route(provid
             Path("demo/SKILL.md"), user="sandbox-user"
         )
     assert content.offset == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", [p for p in PROVIDERS if p != "blaxel"])
+@pytest.mark.parametrize("size", [32, 33, 100])
+async def test_view_image_bounds_provider_acquisition(
+    provider: str, size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Provider-wire doubles preserve streaming and cleanup that scripted sessions do not model.
+    import agents.sandbox.capabilities.tools.view_image as image_module
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+    from agents.sandbox.session.sandbox_session_state import SandboxSessionState
+    from agents.sandbox.snapshot import NoopSnapshot
+    from agents.tool import ToolOutputImage
+
+    monkeypatch.setattr(image_module, "_MAX_IMAGE_BYTES", 32)
+    data = b"\x89PNG\r\n\x1a\n" + b"x" * (size - 8)
+    content = _Content(data)
+    inner = _session(provider, content)
+    inner.state = SandboxSessionState(
+        type="test", manifest=Manifest(), snapshot=NoopSnapshot(id="test")
+    )
+    if provider == "daytona":
+        from agents.extensions.sandbox.daytona.sandbox import DaytonaSandboxSessionState
+
+        inner.state = DaytonaSandboxSessionState(
+            sandbox_id="test", manifest=Manifest(), snapshot=NoopSnapshot(id="test")
+        )
+
+    async def eager(*args: object, **kwargs: object) -> bytes:
+        content.offset = len(data)
+        return data
+
+    if provider == "e2b":
+
+        async def read_file(*args: object, **kwargs: object) -> object:
+            return content if kwargs.get("format") == "stream" else await eager()
+
+        inner._sandbox.files.read = AsyncMock(side_effect=read_file)
+    elif provider == "vercel":
+        inner._ensure_sandbox.return_value.read_file = AsyncMock(side_effect=eager)
+    elif provider == "daytona":
+        inner._sandbox.fs.download_file = AsyncMock(side_effect=eager)
+    else:
+        content.read = eager  # type: ignore[attr-defined]
+    output = await ViewImageTool(session=SandboxSession(inner)).run(ViewImageArgs(path="image.png"))
+    if size == 32:
+        assert isinstance(output, ToolOutputImage)
+        assert output.image_url == "data:image/png;base64," + base64.b64encode(data).decode()
+    else:
+        assert output == (
+            "image path `image.png` exceeded the allowed size of 10MB; "
+            "resize or compress the image and try again"
+        )
+    assert 0 < content.offset <= 35
+    assert content.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", [p for p in PROVIDERS if p != "vercel"])
+@pytest.mark.parametrize("denied", [False, True])
+async def test_view_image_preserves_provider_user_check(provider: str, denied: bool) -> None:
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+    from agents.sandbox.types import User
+    from agents.tool import ToolOutputImage
+
+    data = b"\x89PNG\r\n\x1a\nimage"
+    content = _Content(data)
+    inner = _session(provider, content)
+    if provider == "daytona":
+        inner.state.manifest = Manifest()
+    else:
+        inner.state = SimpleNamespace(manifest=Manifest())
+    if provider == "blaxel":
+        inner._sandbox.fs.read_binary = AsyncMock(return_value=data)
+    user = User(name="image-reader")
+    inner._check_read_with_exec = AsyncMock(
+        return_value=Path("/workspace/image.png"),
+        side_effect=WorkspaceArchiveReadError(path=Path("image.png")) if denied else None,
+    )
+    output = await ViewImageTool(session=inner, user=user).run(ViewImageArgs(path="image.png"))
+    inner._check_read_with_exec.assert_awaited_once_with(Path("/workspace/image.png"), user=user)
+    if denied:
+        assert output == "unable to read image at `image.png`: WorkspaceArchiveReadError"
+        assert content.offset == 0
+        if provider == "blaxel":
+            inner._sandbox.fs.read_binary.assert_not_awaited()
+    else:
+        assert isinstance(output, ToolOutputImage)
+        assert output.image_url == "data:image/png;base64," + base64.b64encode(data).decode()
+        if provider == "blaxel":
+            inner._sandbox.fs.read_binary.assert_awaited_once_with("/workspace/image.png")
+        else:
+            assert content.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [32, 33, 65536])
+async def test_view_image_cloudflare_encoded_size(
+    size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agents.sandbox.capabilities.tools.view_image as image_module
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+    from agents.tool import ToolOutputImage
+
+    monkeypatch.setattr(image_module, "_MAX_IMAGE_BYTES", 32)
+    data = b"\x89PNG\r\n\x1a\n" + b"x" * (size - 8)
+    chunks = [
+        b'data: {"type":"chunk","data":"' + base64.b64encode(data[i : i + 64]) + b'"}\n\n'
+        for i in range(0, len(data), 64)
+    ]
+    metadata = b'data: {"type":"metadata","isBinary":true}\n\n'
+    wire = metadata + b"".join(chunks) + b'data: {"type":"complete"}\n\n'
+    content = _Content(wire)
+    session = _session("cloudflare", content)
+    session.state = SimpleNamespace(manifest=Manifest())
+    output = await ViewImageTool(session=session).run(ViewImageArgs(path="image.png"))
+    assert content.closed
+    if size == 32:
+        assert isinstance(output, ToolOutputImage)
+        assert output.image_url == "data:image/png;base64," + base64.b64encode(data).decode()
+    else:
+        assert output == (
+            "image path `image.png` exceeded the allowed size of 10MB; "
+            "resize or compress the image and try again"
+        )
+        # The first event proves overflow. The transport returns up to three bytes at once.
+        assert content.offset <= len(metadata) + len(chunks[0]) + 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [True, False])
+async def test_view_image_cloudflare_waits_for_complete_text(
+    complete: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool, view_image
+    from agents.sandbox.manifest import Manifest
+    from agents.tool import ToolOutputImage
+
+    data = "<svg>🌊</svg>".encode()
+    monkeypatch.setattr(view_image, "_MAX_IMAGE_BYTES", len(data))
+    wire = (
+        b'data: {"type":"metadata","isBinary":false}\r\n\r\n'
+        b'data: {"type":"chunk",\r\ndata: "data":"' + data + b'"}\r\n\r\n'
+    )
+    if complete:
+        wire += b'data: {"type":"complete"}\r\n\r\n'
+    content = _Content(wire)
+    session = _session("cloudflare", content)
+    session.state = SimpleNamespace(manifest=Manifest())
+    output = await ViewImageTool(session=session).run(ViewImageArgs(path="image.svg"))
+    if complete:
+        assert isinstance(output, ToolOutputImage)
+        assert output.image_url == "data:image/svg+xml;base64," + base64.b64encode(data).decode()
+    else:
+        assert output == "unable to read image at `image.svg`: WorkspaceArchiveReadError"
+    assert content.closed
+
+
+@pytest.mark.asyncio
+async def test_view_image_cloudflare_keeps_raw_file_with_event_prefix() -> None:
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+
+    content = _Content(b"data: {ordinary text}\n\nmore bytes")
+    session = _session("cloudflare", content)
+    session.state = SimpleNamespace(manifest=Manifest())
+    output = await ViewImageTool(session=session).run(ViewImageArgs(path="image.png"))
+    assert output == "image path `image.png` is not a supported image file"
+    assert content.closed
+
+
+@pytest.mark.asyncio
+async def test_view_image_cloudflare_stops_before_malformed_suffix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool, view_image
+    from agents.sandbox.manifest import Manifest
+
+    class SingleChunk(_Content):
+        async def chunks(self, chunk_size: int = 65536) -> AsyncIterator[bytes]:
+            yield self.data[self.offset :]
+            raise AssertionError("image already exceeded the limit")
+
+    monkeypatch.setattr(view_image, "_MAX_IMAGE_BYTES", 8)
+    content = SingleChunk(
+        b'data: {"type":"metadata","isBinary":false}\n\n'
+        b'data: {"type":"chunk","data":"123456789"}\n\n\xff\n'
+    )
+    session = _session("cloudflare", content)
+    session.state = SimpleNamespace(manifest=Manifest())
+    output = await ViewImageTool(session=session).run(ViewImageArgs(path="image.png"))
+    assert isinstance(output, str) and "exceeded the allowed size" in output
+    assert content.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, retryable", [(403, False), (503, True)])
+async def test_view_image_cloudflare_retains_error_policy(status: int, retryable: bool) -> None:
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+    from agents.sandbox.session.sandbox_session_state import SandboxSessionState
+    from agents.sandbox.snapshot import NoopSnapshot
+
+    content = _Content(b"synthetic-private-response")
+    inner = _session("cloudflare", content, status=status)
+    inner.state = SandboxSessionState(
+        type="test", manifest=Manifest(), snapshot=NoopSnapshot(id="test")
+    )
+    events: list[SandboxSessionEvent] = []
+    wrapper = SandboxSession(
+        inner,
+        instrumentation=Instrumentation(
+            sinks=[CallbackSink(lambda event, _: events.append(event), mode="sync")]
+        ),
+    )
+    output = await ViewImageTool(session=wrapper).run(ViewImageArgs(path="image.png"))
+    assert output == "unable to read image at `image.png`: WorkspaceArchiveReadError"
+    finish = next(event for event in events if event.op == "read" and event.phase == "finish")
+    assert isinstance(finish, SandboxSessionFinishEvent)
+    assert finish.error_retryable is retryable
+    assert "synthetic-private-response" not in finish.model_dump_json()
+    assert content.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spacing", [100, 70000])
+async def test_view_image_does_not_count_framing_as_image_data(
+    spacing: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agents.sandbox.capabilities.tools.view_image as image_module
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+
+    monkeypatch.setattr(image_module, "_MAX_IMAGE_BYTES", 32)
+    wire = b'data: {"type":"metadata","isBinary":true}\n\n' + b":" + b" " * spacing
+    content = _Content(wire)
+    session = _session("cloudflare", content)
+    session.state = SimpleNamespace(manifest=Manifest())
+    output = await ViewImageTool(session=session).run(ViewImageArgs(path="image.png"))
+    assert output == "unable to read image at `image.png`: WorkspaceArchiveReadError"
+    assert content.closed
+    if spacing == 70000:
+        assert content.offset < len(wire)
+
+
+@pytest.mark.asyncio
+async def test_view_image_preserves_vercel_user_rejection() -> None:
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+
+    content = _Content(b"image")
+    inner = _session("vercel", content)
+    inner.state = SimpleNamespace(manifest=Manifest())
+    output = await ViewImageTool(session=inner, user="reader").run(ViewImageArgs(path="image.png"))
+    assert output == "unable to read image at `image.png`: ConfigurationError"
+    assert content.offset == 0
+
+
+@pytest.mark.asyncio
+async def test_view_image_docker_bounds_exec_as_user() -> None:
+    pytest.importorskip("docker")
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+    from agents.sandbox.sandboxes.docker import DockerSandboxSession
+    from agents.sandbox.types import User
+    from agents.tool import ToolOutputImage
+
+    inner = object.__new__(DockerSandboxSession)
+    inner.state = SimpleNamespace(manifest=Manifest())
+    inner._validate_path_access = AsyncMock(return_value=Path("/workspace/image.png"))
+    inner.exec = AsyncMock(
+        return_value=ExecResult(stdout=b"\x89PNG\r\n\x1a\n", stderr=b"", exit_code=0)
+    )
+    user = User(name="reader")
+    output = await ViewImageTool(session=inner, user=user).run(ViewImageArgs(path="image.png"))
+    assert isinstance(output, ToolOutputImage)
+    inner.exec.assert_awaited_once()
+    assert inner.exec.call_args.kwargs["user"] == user
+    # Slow mounts must retain the normal read policy, even for small images.
+    assert inner.exec.call_args.kwargs.get("timeout") is None
+    assert inner.exec.call_args.args[-1] == str(10 * 1024 * 1024 + 1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Runs the Docker shell command locally")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [31, 32, 33, 100])
+async def test_view_image_docker_without_byte_head(
+    size: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    pytest.importorskip("docker")
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool, view_image
+    from agents.sandbox.manifest import Manifest
+    from agents.sandbox.sandboxes.docker import DockerSandboxSession
+    from agents.tool import ToolOutputImage
+
+    monkeypatch.setattr(view_image, "_MAX_IMAGE_BYTES", 32)
+    data = b"\x89PNG\r\n\x1a\n" + bytes(range(size - 8))
+    path = tmp_path / "image with spaces.png"
+    path.write_bytes(data)
+    inner = object.__new__(DockerSandboxSession)
+    inner.state = SimpleNamespace(manifest=Manifest())
+    inner._validate_path_access = AsyncMock(return_value=path)
+
+    async def run(program: str, flag: str, script: str, *args: str, **kwargs: object) -> ExecResult:
+        # Simulate a read-only container whose head rejects the non-POSIX -c option.
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [program, flag, "head() { return 2; }\n" + script, *args],
+            capture_output=True,
+            timeout=5,
+        )
+        assert len(result.stdout) <= 33
+        return ExecResult(stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode)
+
+    inner.exec = AsyncMock(side_effect=run)
+    output = await ViewImageTool(session=inner).run(ViewImageArgs(path="image.png"))
+    if size <= 32:
+        assert isinstance(output, ToolOutputImage)
+        assert output.image_url == "data:image/png;base64," + base64.b64encode(data).decode()
+    else:
+        assert isinstance(output, str) and "exceeded the allowed size" in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_view_image_keeps_custom_provider_read(provider: str) -> None:
+    import io
+
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+    from agents.tool import ToolOutputImage
+
+    content = _Content(b"unused")
+    inner = _session(provider, content)
+    inner.state = SimpleNamespace(manifest=Manifest())
+    stream = io.BytesIO(b"\x89PNG\r\n\x1a\ncustom")
+    inner.read = AsyncMock(return_value=stream)
+    output = await ViewImageTool(session=inner, user="custom-reader").run(
+        ViewImageArgs(path="image.png")
+    )
+    assert isinstance(output, ToolOutputImage)
+    assert (
+        output.image_url
+        == "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\ncustom").decode()
+    )
+    inner.read.assert_awaited_once_with(Path("/workspace/image.png"), user="custom-reader")
+    assert stream.closed
+    assert content.offset == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["small", "exact", "large", "read_error", "cancel", "start_error", "failed", "timeout"]
+)
+async def test_view_image_modal_stream_lifecycle(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("modal")
+    from agents.extensions.sandbox.modal.sandbox import ModalSandboxSession
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool, view_image
+    from agents.sandbox.manifest import Manifest
+    from agents.tool import ToolOutputImage
+
+    monkeypatch.setattr(view_image, "_MAX_IMAGE_BYTES", 32)
+    inner = object.__new__(ModalSandboxSession)
+    inner.state = SimpleNamespace(manifest=Manifest(), timeout=300)
+    path = Path("/workspace/image.png")
+    inner._validate_path_access = AsyncMock(return_value=path)
+    inner._check_read_with_exec = AsyncMock(return_value=path)
+    inner._ensure_sandbox = AsyncMock()
+    data = b"\x89PNG\r\n\x1a\n" + bytes(range({"small": 3, "large": 92}.get(case, 24)))
+    content = _Content(data)
+
+    async def output_stream() -> AsyncIterator[bytes]:
+        try:
+            async for chunk in content:
+                yield chunk
+                if case == "cancel":
+                    raise asyncio.CancelledError
+                if case == "read_error":
+                    raise OSError("private response")
+        finally:
+            content.close()
+
+    status = {"failed": 2, "timeout": -1}.get(case, 0)
+    proc = SimpleNamespace(
+        stdout=output_stream(), wait=SimpleNamespace(aio=AsyncMock(return_value=status))
+    )
+    sandbox = MagicMock()
+    sandbox.open.aio = AsyncMock(side_effect=AssertionError("unexpected persistent handle"))
+    sandbox.exec.aio = AsyncMock(return_value=proc)
+    if case == "start_error":
+        sandbox.exec.aio.side_effect = OSError("lost start acknowledgement")
+    inner._sandbox = sandbox
+    run = ViewImageTool(session=inner, user="reader").run(ViewImageArgs(path="image.png"))
+    if case == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        output = await run
+        if case in ("small", "exact"):
+            assert isinstance(output, ToolOutputImage)
+            assert output.image_url == "data:image/png;base64," + base64.b64encode(data).decode()
+        elif case == "large":
+            assert isinstance(output, str) and "exceeded the allowed size" in output
+            assert content.offset == 33
+            proc.wait.aio.assert_not_awaited()
+        else:
+            assert output == "unable to read image at `image.png`: WorkspaceArchiveReadError"
+    inner._check_read_with_exec.assert_awaited_once_with(path, user="reader")
+    sandbox.open.aio.assert_not_awaited()
+    sandbox.terminate.assert_not_called()
+    # Modal can report a download deadline as EOF even when the command exited 0.
+    call = sandbox.exec.aio.await_args
+    assert call is not None and call.kwargs.get("timeout") is None
+    if case != "start_error":
+        assert content.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["exec", "_exec_internal"])
+async def test_view_image_preserves_modal_execution_override(method: str) -> None:
+    pytest.importorskip("modal")
+    from agents.extensions.sandbox.modal.sandbox import ModalSandboxSession
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+    from agents.tool import ToolOutputImage
+
+    inner = object.__new__(ModalSandboxSession)
+    inner.state = SimpleNamespace(manifest=Manifest())
+    inner._validate_path_access = AsyncMock(return_value=Path("/workspace/image.png"))
+    data = b"\x89PNG\r\n\x1a\ncustom"
+    override = AsyncMock(return_value=ExecResult(stdout=data, stderr=b"", exit_code=0))
+    setattr(inner, method, override)
+    output = await ViewImageTool(session=inner).run(ViewImageArgs(path="image.png"))
+    assert isinstance(output, ToolOutputImage)
+    assert output.image_url == "data:image/png;base64," + base64.b64encode(data).decode()
+    override.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe_exit", [1, 2])
+async def test_view_image_docker_preserves_missing_and_denied_errors(probe_exit: int) -> None:
+    pytest.importorskip("docker")
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+    from agents.sandbox.sandboxes.docker import DockerSandboxSession
+
+    inner = object.__new__(DockerSandboxSession)
+    inner.state = SimpleNamespace(manifest=Manifest())
+    inner._validate_path_access = AsyncMock(return_value=Path("/workspace/image.png"))
+    inner.exec = AsyncMock(
+        side_effect=[
+            ExecResult(stdout=b"", stderr=b"synthetic read failure", exit_code=1),
+            ExecResult(stdout=b"", stderr=b"", exit_code=probe_exit),
+        ]
+    )
+    output = await ViewImageTool(session=inner, user="reader").run(ViewImageArgs(path="image.png"))
+    assert output == (
+        "image path `image.png` was not found"
+        if probe_exit == 1
+        else "unable to read image at `image.png`: WorkspaceArchiveReadError"
+    )
+    assert all(call.kwargs["user"] == "reader" for call in inner.exec.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_view_image_wrapper_preserves_user_and_instrumentation() -> None:
+    import io
+
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.testing import scripted_sandbox_session
+    from agents.tool import ToolOutputImage
+
+    stream = io.BytesIO(b"\x89PNG\r\n\x1a\n")
+    inner = scripted_sandbox_session([{"method": "read", "responder": lambda _: stream}])
+    events: list[SandboxSessionEvent] = []
+    wrapper = SandboxSession(
+        inner,
+        instrumentation=Instrumentation(
+            sinks=[CallbackSink(lambda event, _: events.append(event), mode="sync")],
+        ),
+    )
+    output = await ViewImageTool(session=wrapper, user="reader").run(
+        ViewImageArgs(path="image.png")
+    )
+    assert isinstance(output, ToolOutputImage)
+    assert inner.calls[0].kwargs["user"] == "reader"
+    assert [(event.op, event.phase) for event in events] == [("read", "start"), ("read", "finish")]
+    assert all(
+        event.data == {"path": str(Path("/workspace/image.png")), "user": "reader"}
+        for event in events
+    )
+    assert stream.closed
+    inner.assert_complete()
+
+
+@pytest.mark.asyncio
+async def test_view_image_cancellation_closes_e2b_stream() -> None:
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+
+    started = asyncio.Event()
+
+    class SuspendedContent(_Content):
+        async def chunks(self, chunk_size: int = 3) -> AsyncIterator[bytes]:
+            yield b"\x89PNG\r\n\x1a\n"
+            started.set()
+            await asyncio.Future()
+
+    content = SuspendedContent(b"unused")
+    inner = _session("e2b", content)
+    inner.state = SimpleNamespace(manifest=Manifest())
+    task = asyncio.create_task(ViewImageTool(session=inner).run(ViewImageArgs(path="image.png")))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert content.closed
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_view_image_keeps_blaxel_retry_inside_one_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from agents.sandbox.capabilities.tools import ViewImageArgs, ViewImageTool
+    from agents.sandbox.manifest import Manifest
+    from agents.sandbox.session.sandbox_session_state import SandboxSessionState
+    from agents.sandbox.snapshot import NoopSnapshot
+    from agents.tool import ToolOutputImage
+
+    pytest.importorskip("blaxel.core.sandbox.transient_retry")
+    filesystem = pytest.importorskip("blaxel.core.sandbox.default.filesystem")
+    monkeypatch.setenv("BL_SANDBOX_READ_RETRIES", "1")
+    monkeypatch.setattr(filesystem, "settings", SimpleNamespace(headers={}))
+    data = b"\x89PNG\r\n\x1a\ncomplete"
+    attempts = 0
+
+    class Partial(httpx.AsyncByteStream):
+        closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"partial"
+            raise httpx.ReadError("Connection reset by peer")
+
+    failed_stream = Partial()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(200, stream=failed_stream)
+        return httpx.Response(200, content=data)
+
+    inner = _session("blaxel", _Content(data))
+    inner.state = SandboxSessionState(
+        type="test", manifest=Manifest(), snapshot=NoopSnapshot(id="test")
+    )
+    config = SimpleNamespace(force_url="https://example.invalid", headers={})
+    fs = filesystem.SandboxFileSystem(config)
+    inner._sandbox.fs = fs
+    events: list[SandboxSessionEvent] = []
+    wrapper = SandboxSession(
+        inner,
+        instrumentation=Instrumentation(
+            sinks=[CallbackSink(lambda event, _: events.append(event))]
+        ),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(fs, "get_client", lambda: client)
+        output = await ViewImageTool(session=wrapper).run(ViewImageArgs(path="image.png"))
+        assert failed_stream.closed
+    assert isinstance(output, ToolOutputImage)
+    assert output.image_url == "data:image/png;base64," + base64.b64encode(data).decode()
+    assert attempts == 2
+    assert [(event.op, event.phase) for event in events] == [("read", "start"), ("read", "finish")]
+    assert all(
+        event.data == {"path": str(Path("/workspace/image.png")), "user": None} for event in events
+    )
