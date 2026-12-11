@@ -1861,9 +1861,12 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
     def _check_renewed_tool(
         self, name: str, arguments: dict[str, Any] | None, tools: list[MCPTool] | None
     ) -> None:
-        current = next((tool for tool in tools or [] if tool.name == name), None)
-        if current is None:
+        matching = [tool for tool in tools or [] if tool.name == name]
+        if not matching:
             raise UserError("Tool is not available in the renewed MCP session.")
+        if len(matching) != 1:
+            raise UserError("Tool definition is ambiguous. Rediscover MCP tools.")
+        current = matching[0]
         snapshot = _mcp_invocation_tool.get()
         if snapshot is not None and snapshot.server is self and snapshot.tool.name == name:
             digest = snapshot.approval_digest or _tool_definition_digest(snapshot.tool)
