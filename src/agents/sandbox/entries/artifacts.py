@@ -263,7 +263,13 @@ class LocalDir(BaseEntry):
                 root = (
                     allowed if isinstance(allowed, Path) else sandbox_path_grant_host_path(allowed)
                 )
-                if resolved.is_relative_to(root.resolve(strict=True)):
+                resolved_root = root.resolve(strict=True)
+                relative = resolved.relative_to(resolved_root)
+                ancestor = (
+                    resolved if not relative.parts else resolved.parents[len(relative.parts) - 1]
+                )
+                ancestor_stat = ancestor.stat()
+                if ancestor_stat.st_ino and os.path.samestat(ancestor_stat, resolved_root.stat()):
                     return
             except (OSError, RuntimeError, ValueError):
                 # An unavailable root cannot authorize this source or invalidate another grant.
