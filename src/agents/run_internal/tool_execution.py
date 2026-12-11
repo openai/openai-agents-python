@@ -56,6 +56,7 @@ from ..exceptions import (
     ToolInputGuardrailTripwireTriggered,
     ToolOutputGuardrailTripwireTriggered,
     UserError,
+    _mark_error_data_redacted,
     _mark_tool_local_cancellation,
 )
 from ..items import (
@@ -724,9 +725,15 @@ def _parse_apply_patch_json(payload: str, *, label: str) -> dict[str, Any]:
     try:
         parsed = json.loads(payload or "{}")
     except json.JSONDecodeError as exc:
-        raise ModelBehaviorError(f"Invalid apply_patch {label} JSON: {exc}") from exc
+        error = ModelBehaviorError(f"Invalid apply_patch {label} JSON: {exc}")
+        if _debug.DONT_LOG_TOOL_DATA:
+            _mark_error_data_redacted(error)
+        raise error from exc
     if not isinstance(parsed, Mapping):
-        raise ModelBehaviorError(f"Apply patch {label} must be a JSON object.")
+        error = ModelBehaviorError(f"Apply patch {label} must be a JSON object.")
+        if _debug.DONT_LOG_TOOL_DATA:
+            _mark_error_data_redacted(error)
+        raise error
     return dict(parsed)
 
 
