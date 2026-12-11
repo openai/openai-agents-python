@@ -33,6 +33,13 @@ if TYPE_CHECKING:
 _COMMIT_REF_RE = re.compile(r"[0-9a-fA-F]{7,40}")
 _OPEN_SUPPORTS_DIR_FD = os.open in os.supports_dir_fd
 _HAS_O_DIRECTORY = hasattr(os, "O_DIRECTORY")
+# Validate the opened file descriptor before waiting for data from a FIFO.
+_LOCAL_FILE_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_BINARY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
 
 
 def _absolute_without_symlink_resolution(path: Path) -> Path:
@@ -487,7 +494,6 @@ class LocalDir(BaseEntry):
             | getattr(os, "O_DIRECTORY", 0)
             | getattr(os, "O_NOFOLLOW", 0)
         )
-        file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         dir_fds: list[int] = []
         current_rel = Path()
         try:
@@ -523,7 +529,7 @@ class LocalDir(BaseEntry):
                 current_fd = next_fd
 
             try:
-                leaf_fd = os.open(rel_child.name, file_flags, dir_fd=current_fd)
+                leaf_fd = os.open(rel_child.name, _LOCAL_FILE_OPEN_FLAGS, dir_fd=current_fd)
             except OSError as e:
                 raise self._local_dir_open_error(
                     src_root=src_root,
@@ -693,9 +699,8 @@ class LocalDir(BaseEntry):
                 context={"reason": "path_changed_during_copy", "child": rel_child.as_posix()},
             )
 
-        file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
-            leaf_fd = os.open(src, file_flags)
+            leaf_fd = os.open(src, _LOCAL_FILE_OPEN_FLAGS)
             try:
                 validation_dir._resolve_local_dir_src_root(
                     base_dir,
