@@ -5859,6 +5859,11 @@
 </span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>        <span class="n">state</span><span class="o">.</span><span class="n">approve</span><span class="p">(</span><span class="n">interruption</span><span class="p">)</span>
 </span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="n">state</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span><span class="p">)</span>
 </span></code></pre></div>
+<div class="admonition warning">
+<p class="admonition-title">New messages while approval is pending</p>
+<p>Wait for the interrupted run to finish before starting another run with the same session. Otherwise, the second run can save messages between a tool call and its result. Chat Completions may reject that history on later turns.</p>
+<p>If the paused run will call the model again, use <a href="../results/#add-input-before-resuming"><code>RunState.add_input()</code></a> before resuming to queue the new message for that call. To answer an independent question immediately, use a different session ID.</p>
+</div>
 <h2 id="core-session-behavior">Core session behavior</h2>
 <p>When session memory is enabled:</p>
 <ol>
