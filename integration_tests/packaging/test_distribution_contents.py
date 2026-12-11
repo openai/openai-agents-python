@@ -23,6 +23,9 @@ def test_wheel_excludes_integration_tests_and_contains_runtime_modules() -> None
 
     assert not any(Path(member).parts[0] == "integration_tests" for member in members)
     assert "agents/py.typed" in members
+    assert "agents/extensions/a2a/__init__.py" in members
+    assert "agents/extensions/a2a/client.py" in members
+    assert "agents/extensions/a2a/executor.py" in members
     assert "agents/realtime/session.py" in members
     assert "agents/voice/pipeline.py" in members
     assert "agents/extensions/models/any_llm_model.py" in members
@@ -51,6 +54,7 @@ def test_installed_distribution_advertises_expected_optional_extras() -> None:
     extras = set(distribution.metadata.get_all("Provides-Extra") or [])
 
     assert {
+        "a2a",
         "any-llm",
         "encrypt",
         "litellm",
