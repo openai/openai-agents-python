@@ -578,6 +578,12 @@ class BlaxelDriveMount(Mount):
     Carries the drive configuration fields directly on the mount, following
     the same pattern as ``S3Mount``, ``R2Mount``, and ``GCSMount``.
 
+    Set ``drive_read_only=True`` to request a read-only Drive mount.
+
+    Clients without read-only support reject the request; writable fallback is forbidden.
+
+    Unmarked Drive mounts remain writable.
+
     Usage::
 
         from agents.extensions.sandbox.blaxel import (
@@ -778,7 +784,23 @@ async def _attach_drive(sandbox: Any, config: BlaxelDriveMountConfig) -> None:
     drives = getattr(sandbox, "drives", None)
     if drives is not None and hasattr(drives, "mount"):
         try:
-            await drives.mount(config.drive_name, config.mount_path, config.drive_path)
+            if config.read_only:
+                result = await drives.mount(
+                    config.drive_name, config.mount_path, config.drive_path, read_only=True
+                )
+            else:
+                result = await drives.mount(config.drive_name, config.mount_path, config.drive_path)
+            # Older Drive clients return the response dictionary directly.
+            if isinstance(result, dict):
+                success = result.get("success")
+                read_only = result.get("readOnly", result.get("read_only"))
+            else:
+                success = getattr(result, "success", None)
+                read_only = getattr(result, "read_only", None)
+            if success is False:
+                raise RuntimeError("drive mount API reported failure")
+            if config.read_only and read_only is False:
+                raise RuntimeError("drive mount API reported a writable mount")
         except Exception as e:
             raise MountConfigError(
                 message=f"drive mount failed for {config.drive_name}",
