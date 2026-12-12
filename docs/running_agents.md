@@ -281,7 +281,7 @@ There are four common ways to carry state into the next turn:
 
 | Strategy | Where state lives | Best for | What you pass on the next turn |
 | --- | --- | --- | --- |
-| `result.to_input_list()` | Your app memory | Small chat loops, full manual control, any provider | The list from `result.to_input_list()` plus the next user message |
+| `result.to_input_list()` | Your app memory | Small chat loops where you choose which history to send, with any provider | The list from `result.to_input_list()` plus the next user message |
 | `session` | Your storage plus the SDK | Persistent chat state, resumable runs, custom stores | The same `session` instance or another instance pointed at the same store |
 | `conversation_id` | OpenAI Conversations API | A named server-side conversation you want to share across workers or services | The same `conversation_id` plus only the new user turn |
 | `previous_response_id` | OpenAI Responses API | Lightweight server-managed continuation without creating a conversation resource | `result.last_response_id` plus only the new user turn |
@@ -327,6 +327,20 @@ async def main():
         print(result.final_output)
         # California
 ```
+
+Treat earlier tool calls as a record of what the agent requested. `to_input_list()` can preserve a function call's `id`. If the Responses API has stored that item, it can use the ID to retrieve the original call. Editing `arguments` in your local copy does not update the stored call.
+
+For example, suppose a tool displayed an order form with a quantity of one. The user changed the quantity to three and submitted the form. [Append the new information](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged) as a user message. This example uses the `agent` and `result` from the run that displayed the form.
+
+```python
+from agents import Runner
+
+history = result.to_input_list()
+history.append({"role": "user", "content": "I changed the quantity to 3."})
+result = await Runner.run(agent, history)
+```
+
+With a [session](sessions/index.md), pass just the new message and the same session to the runner.
 
 #### Automatic conversation management with sessions
 
