@@ -444,7 +444,13 @@ class DockerSandboxSession(BaseSandboxSession):
         result = await self.exec(*cmd, shell=False, user=user)
         if not result.ok():
             raise ExecNonZeroError(result, command=cmd)
-        return parse_directory_listing(result.stdout, base=path_arg)
+        entries = parse_directory_listing(result.stdout, base=path_arg)
+        # Windows Path would interpret a literal backslash in one POSIX name
+        # as a separator during snapshot cleanup or export. Reject the listing
+        # before callers can act on any of its entries.
+        if os.name == "nt" and any("\\" in entry.path for entry in entries):
+            raise ValueError("Docker file names with a backslash cannot be used on Windows")
+        return entries
 
     @staticmethod
     def _path_has_nested_skip(path: Path, *, skip_rel_paths: set[Path]) -> bool:

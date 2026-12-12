@@ -1,62 +1,60 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import os
 import shutil
 from pathlib import Path
-from typing import cast
 
 import pytest
 
+from agents.sandbox.config import DEFAULT_PYTHON_SANDBOX_IMAGE
 from agents.sandbox.errors import ExecNonZeroError
-from agents.sandbox.files import EntryKind, FileEntry
+from agents.sandbox.files import EntryKind
 from agents.sandbox.manifest import Manifest
 from agents.sandbox.sandboxes._docker_directory_listing import parse_directory_listing
-from agents.sandbox.sandboxes.docker import DockerSandboxSession
-from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxSessionState
+from agents.sandbox.sandboxes.docker import DockerSandboxSession, DockerSandboxSessionState
 from agents.sandbox.snapshot import NoopSnapshot
-from agents.sandbox.types import ExecResult, User
+from agents.sandbox.types import ExecResult
 from examples.sandbox.tax_prep import _copy_output_dir
-from examples.sandbox.tutorials.vision_website_clone.main import copy_site_output_dir
 
-from ._filesystem_test_session import FilesystemTestSandboxSession
+requires_posix_shell = pytest.mark.skipif(
+    os.name != "posix", reason="Runs local POSIX tools with POSIX file names"
+)
 
 
-class _ProcessListingSession(FilesystemTestSandboxSession):
-    """Run actual listing tools locally instead of requiring a Docker daemon."""
+class _ListingSession(DockerSandboxSession):
+    """Use the real Docker listing, read and exec methods with a local transport."""
 
-    state: UnixLocalSandboxSessionState
+    def __init__(self, root: Path) -> None:
+        super().__init__(
+            docker_client=object(),
+            container=object(),
+            state=DockerSandboxSessionState(
+                manifest=Manifest(root=root.as_posix()),
+                snapshot=NoopSnapshot(id="local-test"),
+                image=DEFAULT_PYTHON_SANDBOX_IMAGE,
+                container_id="container",
+                workspace_root_ready=True,
+            ),
+        )
+        self.transport_calls: list[list[str]] = []
 
-    # Cast at the boundary where this structural double reuses Docker methods.
-    async def ls(self, path: Path | str, *, user: str | User | None = None) -> list[FileEntry]:
-        return await DockerSandboxSession.ls(cast(DockerSandboxSession, self), path, user=user)
+    async def _validate_path_access(self, path: Path | str, *, for_write: bool = False) -> Path:
+        return self.normalize_path(path, for_write=for_write)
 
-    _path_has_nested_skip = staticmethod(DockerSandboxSession._path_has_nested_skip)
-
-    async def _copy_workspace_tree_pruned(
+    async def _exec_run(
         self,
         *,
-        src_dir: Path,
-        dst_dir: Path,
-        rel_dir: Path,
-        skip_rel_paths: set[Path],
-    ) -> None:
-        await DockerSandboxSession._copy_workspace_tree_pruned(
-            cast(DockerSandboxSession, self),
-            src_dir=src_dir,
-            dst_dir=dst_dir,
-            rel_dir=rel_dir,
-            skip_rel_paths=skip_rel_paths,
-        )
-
-    _exec_checked = DockerSandboxSession._exec_checked
-
-    async def _exec_internal(
-        self, *command: str | Path, timeout: float | None = None
+        cmd: list[str],
+        workdir: str | None,
+        user: str | None,
+        timeout: float | None,
+        command_for_errors: tuple[str | Path, ...],
+        kill_on_timeout: bool,
     ) -> ExecResult:
+        self.transport_calls.append(cmd)
         process = await asyncio.create_subprocess_exec(
-            *(str(part) for part in command),
+            *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -64,14 +62,7 @@ class _ProcessListingSession(FilesystemTestSandboxSession):
         return ExecResult(stdout=stdout, stderr=stderr, exit_code=process.returncode or 0)
 
 
-def _session(root: Path) -> _ProcessListingSession:
-    return _ProcessListingSession(
-        UnixLocalSandboxSessionState(
-            manifest=Manifest(root=str(root)), snapshot=NoopSnapshot(id="local-test")
-        )
-    )
-
-
+@requires_posix_shell
 @pytest.mark.asyncio
 async def test_listing_preserves_exact_child_names_and_metadata(tmp_path: Path) -> None:
     names = ["ordinary.txt", ".hidden", " leading space", "tab\tname", "line\nbreak", "a -> b"]
@@ -85,7 +76,7 @@ async def test_listing_preserves_exact_child_names_and_metadata(tmp_path: Path) 
     broken = tmp_path / "broken\nlink"
     broken.symlink_to("missing")
 
-    listing = await _session(tmp_path).ls(tmp_path)
+    listing = await _ListingSession(tmp_path).ls(tmp_path)
     assert [os.fsencode(entry.path) for entry in listing] == sorted(
         os.fsencode(str(path)) for path in tmp_path.iterdir()
     )
@@ -108,9 +99,10 @@ async def test_listing_preserves_exact_child_names_and_metadata(tmp_path: Path) 
     assert entries[str(broken)].kind == EntryKind.SYMLINK
 
 
+@requires_posix_shell
 @pytest.mark.asyncio
 async def test_listing_empty_directory_file_and_missing_path(tmp_path: Path) -> None:
-    session = _session(tmp_path)
+    session = _ListingSession(tmp_path)
     assert await session.ls(tmp_path) == []
     file = tmp_path / "ordinary"
     file.write_bytes(b"content")
@@ -126,6 +118,7 @@ async def test_listing_empty_directory_file_and_missing_path(tmp_path: Path) -> 
         await session.ls(tmp_path / "missing")
 
 
+@requires_posix_shell
 @pytest.mark.asyncio
 @pytest.mark.parametrize("example", ["tax", "website"])
 async def test_example_export_preserves_names_and_payloads(tmp_path: Path, example: str) -> None:
@@ -137,18 +130,20 @@ async def test_example_export_preserves_names_and_payloads(tmp_path: Path, examp
     for name in names:
         (remote / name).write_bytes(b"synthetic output")
     destination = tmp_path / "export"
-    session = _DockerExecListingSession(_session(workspace).state)
-    session.transport_calls = []
+    session = _ListingSession(workspace)
 
     if example == "tax":
         copied = await _copy_output_dir(session=session, destination_root=destination)
     else:
+        from examples.sandbox.tutorials.vision_website_clone.main import copy_site_output_dir
+
         copied = await copy_site_output_dir(session=session, output_dir=destination)
 
     assert set(copied) == {destination / name for name in names}
     assert all(file.read_bytes() == b"synthetic output" for file in copied)
 
 
+@requires_posix_shell
 @pytest.mark.asyncio
 async def test_docker_pruning_uses_exact_names(tmp_path: Path) -> None:
     source = tmp_path / "source"
@@ -159,8 +154,7 @@ async def test_docker_pruning_uses_exact_names(tmp_path: Path) -> None:
     (source / "nested" / "keep\nname").write_bytes(b"keep")
     (source / "nested" / "skip\nname").write_bytes(b"private")
     (source / "keep -> name").write_bytes(b"sibling")
-    session = _DockerExecListingSession(_session(tmp_path).state)
-    session.transport_calls = []
+    session = _ListingSession(tmp_path)
 
     await session._copy_workspace_tree_pruned(
         src_dir=source,
@@ -174,6 +168,7 @@ async def test_docker_pruning_uses_exact_names(tmp_path: Path) -> None:
     assert not (destination / "nested" / "skip\nname").exists()
 
 
+@requires_posix_shell
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tools_kind", ["gnu", "busybox"])
 async def test_listing_with_only_sh_and_ls(
@@ -205,7 +200,7 @@ async def test_listing_with_only_sh_and_ls(
     names.append("broken")
     monkeypatch.setenv("PATH", str(tools))
 
-    entries = await _session(tmp_path).ls(source)
+    entries = await _ListingSession(tmp_path).ls(source)
 
     assert [os.fsencode(entry.path) for entry in entries] == sorted(
         os.fsencode(source / name) for name in names
@@ -216,6 +211,7 @@ async def test_listing_with_only_sh_and_ls(
     )
 
 
+@requires_posix_shell
 @pytest.mark.asyncio
 async def test_listing_preserves_invalid_utf8_bytes(tmp_path: Path) -> None:
     raw_path = os.fsencode(tmp_path) + b"/item-\xff"
@@ -223,7 +219,7 @@ async def test_listing_preserves_invalid_utf8_bytes(tmp_path: Path) -> None:
         stream.write(b"payload")
     (tmp_path / "ordinary").write_bytes(b"ordinary")
 
-    entries = await _session(tmp_path).ls(tmp_path)
+    entries = await _ListingSession(tmp_path).ls(tmp_path)
 
     assert {os.fsencode(entry.path) for entry in entries} == {
         raw_path,
@@ -232,12 +228,13 @@ async def test_listing_preserves_invalid_utf8_bytes(tmp_path: Path) -> None:
     assert Path(os.fsdecode(raw_path)).read_bytes() == b"payload"
 
 
+@requires_posix_shell
 @pytest.mark.asyncio
 async def test_newline_cannot_forge_an_extra_directory_entry(tmp_path: Path) -> None:
     name = "report\n-rw-r--r-- 1 root root 42 Jan 1 00:00 forged"
     (tmp_path / name).write_bytes(b"payload")
 
-    entries = await _session(tmp_path).ls(tmp_path)
+    entries = await _ListingSession(tmp_path).ls(tmp_path)
 
     assert [entry.path for entry in entries] == [str(tmp_path / name)]
     assert entries[0].size == 7
@@ -249,6 +246,7 @@ def test_listing_rejects_incomplete_or_invalid_records(output: bytes) -> None:
         parse_directory_listing(output, base="/workspace")
 
 
+@requires_posix_shell
 @pytest.mark.asyncio
 async def test_listing_unreadable_directory_fails(tmp_path: Path) -> None:
     source = tmp_path / "unreadable"
@@ -259,7 +257,7 @@ async def test_listing_unreadable_directory_fails(tmp_path: Path) -> None:
         if os.access(source, os.R_OK):
             pytest.skip("The current user can read directories without read permission")
         with pytest.raises(ExecNonZeroError):
-            await _session(tmp_path).ls(source)
+            await _ListingSession(tmp_path).ls(source)
     finally:
         source.chmod(0o700)
 
@@ -280,47 +278,13 @@ def test_listing_preserves_device_metadata(metadata: bytes) -> None:
     assert entries[0].permissions.to_mode() == 0o666
 
 
-class _DockerExecListingSession(_ProcessListingSession):
-    """Exercise Docker's exec boundary with a local process transport, without a daemon."""
-
-    async def read(self, path: Path, *, user: str | User | None = None) -> io.IOBase:
-        return await DockerSandboxSession.read(cast(DockerSandboxSession, self), path, user=user)
-
-    async def _exec_internal(
-        self, *command: str | Path, timeout: float | None = None
-    ) -> ExecResult:
-        return await DockerSandboxSession._exec_internal(
-            cast(DockerSandboxSession, self), *command, timeout=timeout
-        )
-
-    _exec_internal_for_user = DockerSandboxSession._exec_internal_for_user
-    _workspace_root_ready = True
-    transport_calls: list[list[str]]
-
-    async def _recover_workspace_root_ready(self, *, timeout: float | None) -> None:
-        pass
-
-    async def _exec_run(
-        self,
-        *,
-        cmd: list[str],
-        workdir: str | None,
-        user: str | None,
-        timeout: float | None,
-        command_for_errors: tuple[str | Path, ...],
-        kill_on_timeout: bool,
-    ) -> ExecResult:
-        self.transport_calls.append(cmd)
-        return await _ProcessListingSession._exec_internal(self, *cmd, timeout=timeout)
-
-
+@requires_posix_shell
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["file", "symlink"])
 async def test_docker_exec_rejects_raw_byte_filename_before_transport(
     tmp_path: Path, kind: str
 ) -> None:
-    session = _DockerExecListingSession(_session(tmp_path).state)
-    session.transport_calls = []
+    session = _ListingSession(tmp_path)
     raw_path = os.fsencode(tmp_path) + b"/item-\xff"
     replacement = tmp_path / "item-\ufffd"
     replacement.write_bytes(b"replacement name")
@@ -410,6 +374,7 @@ def test_listing_root_children_and_byte_aliases_remain_distinct() -> None:
     )
 
 
+@requires_posix_shell
 @pytest.mark.asyncio
 async def test_listing_does_not_follow_child_symlink_metadata(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
@@ -419,43 +384,99 @@ async def test_listing_does_not_follow_child_symlink_metadata(tmp_path: Path) ->
     link = workspace / "link -> name\nline"
     link.symlink_to(external)
 
-    entries = await _session(workspace).ls(workspace)
+    entries = await _ListingSession(workspace).ls(workspace)
 
     assert [entry.path for entry in entries] == [str(link)]
     assert entries[0].kind == EntryKind.SYMLINK
     assert external.read_bytes() == b"synthetic external content"
 
 
+class _RecordedListingSession(_ListingSession):
+    """Feed the Docker transport a synthetic response on any host."""
+
+    def __init__(self, listing: bytes) -> None:
+        super().__init__(Path("/workspace"))
+        self.listing = listing
+
+    async def _exec_run(
+        self,
+        *,
+        cmd: list[str],
+        workdir: str | None,
+        user: str | None,
+        timeout: float | None,
+        command_for_errors: tuple[str | Path, ...],
+        kill_on_timeout: bool,
+    ) -> ExecResult:
+        self.transport_calls.append(cmd)
+        if cmd[0] == "sh":
+            return ExecResult(stdout=self.listing, stderr=b"", exit_code=0)
+        if cmd[0] == "cat":
+            return ExecResult(stdout=b"payload", stderr=b"", exit_code=0)
+        raise AssertionError(f"Unexpected command: {cmd[0]}")
+
+
+@pytest.mark.asyncio
+async def test_export_uses_posix_child_path_on_every_host(tmp_path: Path) -> None:
+    session = _RecordedListingSession(_record("/workspace/output/文書.txt".encode()))
+
+    copied = await _copy_output_dir(session=session, destination_root=tmp_path)
+
+    assert copied == [tmp_path / "文書.txt"]
+    assert copied[0].read_bytes() == b"payload"
+    assert session.transport_calls[0][-1] == "/workspace/output"
+    assert session.transport_calls[1] == ["cat", "--", "/workspace/output/文書.txt"]
+
+
 @pytest.mark.asyncio
 async def test_export_rejects_nonchild_record_before_overwriting_sibling(tmp_path: Path) -> None:
-    workspace = tmp_path / "workspace"
-    output = workspace / "output"
-    output.mkdir(parents=True)
     destination = tmp_path / "export"
     destination.mkdir()
     sibling = destination / "ordinary"
     sibling.write_bytes(b"old sibling")
     outside = tmp_path / "outside"
     outside.write_bytes(b"outside sentinel")
+    session = _RecordedListingSession(_record(b"/workspace/output/ordinary") + _record(b"/outside"))
 
-    class ResponseSession(_ProcessListingSession):
-        async def _exec_internal(
-            self, *command: str | Path, timeout: float | None = None
-        ) -> ExecResult:
-            return ExecResult(
-                stdout=_record(os.fsencode(output / "ordinary")) + _record(os.fsencode(outside)),
-                stderr=b"",
-                exit_code=0,
-            )
-
-    session = ResponseSession(_session(workspace).state)
     with pytest.raises(ValueError, match="not a direct child"):
         await _copy_output_dir(session=session, destination_root=destination)
 
+    assert len(session.transport_calls) == 1
     assert sibling.read_bytes() == b"old sibling"
     assert outside.read_bytes() == b"outside sentinel"
 
 
+@pytest.mark.asyncio
+async def test_raw_name_cannot_reach_docker_transport_on_any_host() -> None:
+    session = _RecordedListingSession(_record(b"/workspace/raw-\xff"))
+    [entry] = await session.ls("/workspace")
+    assert entry.path.encode("utf-8", errors="surrogateescape") == b"/workspace/raw-\xff"
+
+    with pytest.raises(ValueError, match="non-UTF-8"):
+        await session.exec("cat", "--", entry.path, shell=False)
+    assert len(session.transport_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name", [b"a\\b", b"head\n\\..\\..\\victim", b"C:\\dir", b"\\\\host\\share"]
+)
+async def test_listing_never_reinterprets_a_backslash_as_a_separator(name: bytes) -> None:
+    output = _record(b"/workspace/output/ordinary") + _record(b"/workspace/output/" + name)
+    session = _RecordedListingSession(output)
+    if os.name == "nt":
+        with pytest.raises(ValueError, match="backslash"):
+            await session._clear_workspace_dir_on_resume_pruned(
+                current_dir=Path("/workspace/output"),
+                skip_rel_paths={Path("victim"), Path("output/keep")},
+            )
+        assert len(session.transport_calls) == 1
+    else:
+        entries = await session.ls("/workspace/output")
+        assert {Path(entry.path).name for entry in entries} == {"ordinary", name.decode()}
+
+
+@requires_posix_shell
 @pytest.mark.asyncio
 async def test_failed_raw_byte_export_reports_error_with_partial_sibling_update(
     tmp_path: Path,
@@ -475,8 +496,7 @@ async def test_failed_raw_byte_export_reports_error_with_partial_sibling_update(
     untouched.write_bytes(b"keep me")
     replacement = destination / "z-raw-\ufffd"
     replacement.write_bytes(b"existing replacement filename")
-    session = _DockerExecListingSession(_session(workspace).state)
-    session.transport_calls = []
+    session = _ListingSession(workspace)
 
     with pytest.raises(ValueError, match="Docker exec cannot address non-UTF-8 filenames"):
         await _copy_output_dir(session=session, destination_root=destination)
@@ -488,6 +508,7 @@ async def test_failed_raw_byte_export_reports_error_with_partial_sibling_update(
         assert stream.read() == b"raw payload"
 
 
+@requires_posix_shell
 @pytest.mark.asyncio
 async def test_prune_excludes_exact_hidden_and_raw_byte_names_without_alias(tmp_path: Path) -> None:
     source = tmp_path / "source"
@@ -502,8 +523,7 @@ async def test_prune_excludes_exact_hidden_and_raw_byte_names_without_alias(tmp_
     replacement.write_bytes(b"literal replacement name")
     destination = tmp_path / "copy"
     destination.mkdir()
-    session = _DockerExecListingSession(_session(tmp_path).state)
-    session.transport_calls = []
+    session = _ListingSession(tmp_path)
 
     await session._copy_workspace_tree_pruned(
         src_dir=source,
