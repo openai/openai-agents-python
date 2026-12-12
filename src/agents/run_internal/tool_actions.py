@@ -545,6 +545,8 @@ class ShellAction:
                     rejection_message=rejection_message,
                 )
 
+            if call._validate_binding is not None:
+                call._validate_binding()
             context_wrapper._mark_tool_invocation_executed(
                 call.tool_call,
                 tool_name=shell_tool.name,
@@ -557,6 +559,8 @@ class ShellAction:
                     else _coro.noop_coroutine()
                 ),
             )
+            if call._validate_binding is not None:
+                call._validate_binding()
             request = ShellCommandRequest(ctx_wrapper=context_wrapper, data=shell_call)
             status: Literal["completed", "failed"] = "completed"
             output_text = ""
@@ -995,6 +999,8 @@ class ApplyPatchAction:
                     rejection_message=rejection_message,
                 )
 
+            if call._validate_binding is not None:
+                call._validate_binding()
             context_wrapper._mark_tool_invocation_executed(
                 call.tool_call,
                 tool_name=apply_patch_tool.name,
@@ -1008,6 +1014,8 @@ class ApplyPatchAction:
                 ),
             )
 
+            if call._validate_binding is not None:
+                call._validate_binding()
             status: Literal["completed", "failed"] = "completed"
             output_text = ""
 
@@ -1015,6 +1023,8 @@ class ApplyPatchAction:
                 operation_outputs: list[str] = []
                 editor = apply_patch_tool.editor
                 for operation in operations:
+                    if call._validate_binding is not None:
+                        call._validate_binding()
                     if operation.type == "create_file":
                         result = editor.create_file(operation)
                     elif operation.type == "update_file":
@@ -1038,7 +1048,7 @@ class ApplyPatchAction:
                 output_text = "\n".join(operation_outputs)
             except Exception as exc:
                 status = "failed"
-                output_text = format_shell_error(exc)
+                output_text = "\n".join([*operation_outputs, format_shell_error(exc)])
                 trace_error = get_trace_tool_error(
                     trace_include_sensitive_data=config.trace_include_sensitive_data,
                     error_message=output_text,

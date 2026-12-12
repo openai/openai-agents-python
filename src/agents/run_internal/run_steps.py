@@ -6,6 +6,8 @@ These types are not part of the public SDK surface.
 from __future__ import annotations
 
 import dataclasses
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -104,16 +106,74 @@ class ToolRunLocalShellCall:
     local_shell_tool: LocalShellTool
 
 
+@dataclass(frozen=True)
+class _NativeToolBinding:
+    """Transient authority captured before a native call can pause for approval."""
+
+    tool: ShellTool | ApplyPatchTool
+    handler: Any
+    needs_approval: Any
+    on_approval: Any
+    configuration: str
+    name: str
+    output_handler: Any
+
+    @staticmethod
+    def capture(tool: ShellTool | ApplyPatchTool) -> _NativeToolBinding:
+        return _NativeToolBinding(
+            tool=tool,
+            handler=tool.executor if isinstance(tool, ShellTool) else tool.editor,
+            needs_approval=tool.needs_approval,
+            on_approval=tool.on_approval,
+            name=tool.name,
+            configuration=json.dumps(
+                (tool.name, tool.allowed_callers, tool.environment)
+                if isinstance(tool, ShellTool)
+                else (tool.name, tool.allowed_callers),
+                sort_keys=True,
+            ),
+            output_handler=None if isinstance(tool, ShellTool) else tool.custom_data_extractor,
+        )
+
+    def matches(self, tool: ShellTool | ApplyPatchTool | None) -> bool:
+        if tool is None or tool is not self.tool:
+            return False
+        current = self.capture(tool)
+        return (
+            current.handler is self.handler
+            and current.needs_approval is self.needs_approval
+            and current.on_approval is self.on_approval
+            and current.output_handler is self.output_handler
+            and current.configuration == self.configuration
+        )
+
+
 @dataclass
 class ToolRunShellCall:
     tool_call: Any
     shell_tool: ShellTool
+    _binding: _NativeToolBinding = dataclasses.field(init=False, repr=False, compare=False)
+
+    _validate_binding: Callable[[], None] | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        self._binding = _NativeToolBinding.capture(self.shell_tool)
 
 
 @dataclass
 class ToolRunApplyPatchCall:
     tool_call: Any
     apply_patch_tool: ApplyPatchTool
+    _binding: _NativeToolBinding = dataclasses.field(init=False, repr=False, compare=False)
+
+    _validate_binding: Callable[[], None] | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        self._binding = _NativeToolBinding.capture(self.apply_patch_tool)
 
 
 @dataclass
