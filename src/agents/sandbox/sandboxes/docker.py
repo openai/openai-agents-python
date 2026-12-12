@@ -17,7 +17,7 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path, PurePath, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any, Final, Literal, cast
 
 import docker.errors  # type: ignore[import-untyped]
@@ -445,11 +445,19 @@ class DockerSandboxSession(BaseSandboxSession):
         if not result.ok():
             raise ExecNonZeroError(result, command=cmd)
         entries = parse_directory_listing(result.stdout, base=path_arg)
-        # Windows Path would interpret a literal backslash in one POSIX name
-        # as a separator during snapshot cleanup or export. Reject the listing
-        # before callers can act on any of its entries.
-        if os.name == "nt" and any("\\" in entry.path for entry in entries):
-            raise ValueError("Docker file names with a backslash cannot be used on Windows")
+        # Callers join individual names to an export or staging directory.
+        # Windows can split a POSIX name or discard the destination drive.
+        # Reject the whole listing before callers can act on any entry.
+        if os.name == "nt":
+            for entry in entries:
+                if "\\" in entry.path:
+                    raise ValueError("Docker file names with a backslash cannot be used on Windows")
+                if ":" in entry.path and any(
+                    PureWindowsPath(part).drive for part in entry.path.split("/")
+                ):
+                    raise ValueError(
+                        "Docker file names with a drive prefix cannot be used on Windows"
+                    )
         return entries
 
     @staticmethod

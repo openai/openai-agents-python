@@ -18,6 +18,7 @@ from agents.sandbox.entries import Dir, GitRepo, LocalFile
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from examples.sandbox.misc.example_support import export_file_path
 
 DATA_PATH = Path(__file__).resolve().parent / "data"
 W2_PATH = DATA_PATH / "sample_w2.pdf"
@@ -115,15 +116,14 @@ async def _copy_output_dir(
                 continue
 
             relative_path = entry_path.relative_to(remote_output_root)
-            local_path = destination_root / relative_path
-            local_path.parent.mkdir(parents=True, exist_ok=True)
-
             handle = await session.read(entry_path)
             try:
                 payload = handle.read()
             finally:
                 handle.close()
 
+            local_path = export_file_path(destination_root, relative_path)
+            local_path.parent.mkdir(parents=True, exist_ok=True)
             if isinstance(payload, str):
                 local_path.write_text(payload, encoding="utf-8")
             else:

@@ -1,9 +1,40 @@
 from __future__ import annotations
 
+import os
+import stat
+import sys
 from collections.abc import Mapping
+from pathlib import Path
 
 from agents.sandbox import Manifest
 from agents.sandbox.entries import File
+
+
+def export_file_path(output_dir: Path, relative_path: Path) -> Path:
+    """Check a sandbox file's destination just before writing to a trusted host directory."""
+    if relative_path.anchor or not relative_path.parts or ".." in relative_path.parts:
+        raise ValueError("Invalid relative path for export")
+    if os.name == "nt":
+        # A POSIX filename can select a Windows data stream or alias another file.
+        for part in relative_path.parts:
+            if sys.version_info >= (3, 13):
+                reserved = os.path.isreserved(part)
+            else:
+                reserved = ":" in part or part.endswith((" ", ".")) or Path(part).is_reserved()
+            if reserved:
+                raise ValueError("Cannot export a reserved Windows filename")
+
+    target = output_dir / relative_path
+    if not target.resolve().is_relative_to(output_dir.resolve(strict=True)):
+        raise ValueError("Cannot export outside the output directory")
+    try:
+        existing = target.stat()
+    except FileNotFoundError:
+        return target
+    # A hard link can change a second file even when the path resolves inside the root.
+    if not stat.S_ISREG(existing.st_mode) or existing.st_nlink > 1:
+        raise ValueError("Cannot export over a special file or a hard link")
+    return target
 
 
 def text_manifest(files: Mapping[str, str]) -> Manifest:

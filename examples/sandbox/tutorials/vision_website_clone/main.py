@@ -26,6 +26,7 @@ from agents.sandbox.session import BaseSandboxSession
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
+from examples.sandbox.misc.example_support import export_file_path
 from examples.sandbox.tutorials.misc import (
     DEFAULT_SANDBOX_IMAGE,
     console,
@@ -132,15 +133,14 @@ async def copy_site_output_dir(
                 continue
 
             relative_path = entry_path.relative_to(remote_site_dir)
-            local_path = output_dir / relative_path
-            local_path.parent.mkdir(parents=True, exist_ok=True)
-
             handle = await session.read(entry_path)
             try:
                 payload = handle.read()
             finally:
                 handle.close()
 
+            local_path = export_file_path(output_dir, relative_path)
+            local_path.parent.mkdir(parents=True, exist_ok=True)
             if isinstance(payload, str):
                 local_path.write_text(payload, encoding="utf-8")
             else:

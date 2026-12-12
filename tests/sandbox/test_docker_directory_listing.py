@@ -126,10 +126,12 @@ async def test_example_export_preserves_names_and_payloads(tmp_path: Path, examp
     remote = workspace / "output" / ("site" if example == "website" else "")
     remote.mkdir(parents=True)
     (remote / "nested").mkdir()
-    names = ["ordinary.txt", "line\nbreak", "nested/a -> b"]
+    names = ["ordinary.txt", "line\nbreak", "nested/a -> b", "report:14:30"]
     for name in names:
         (remote / name).write_bytes(b"synthetic output")
     destination = tmp_path / "export"
+    destination.mkdir()
+    (destination / "ordinary.txt").write_bytes(b"previous result")
     session = _ListingSession(workspace)
 
     if example == "tax":
@@ -141,6 +143,44 @@ async def test_example_export_preserves_names_and_payloads(tmp_path: Path, examp
 
     assert set(copied) == {destination / name for name in names}
     assert all(file.read_bytes() == b"synthetic output" for file in copied)
+
+
+@requires_posix_shell
+@pytest.mark.asyncio
+@pytest.mark.parametrize("example", ["tax", "website"])
+@pytest.mark.parametrize("link", ["parent", "file", "hardlink"])
+async def test_example_export_preserves_linked_host_files(
+    tmp_path: Path, example: str, link: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    remote = workspace / "output" / ("site" if example == "website" else "")
+    remote.mkdir(parents=True)
+    destination = tmp_path / "export"
+    destination.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    name = "line\nbreak"
+    if link == "parent":
+        (destination / name).symlink_to(outside, target_is_directory=True)
+        (remote / name).mkdir()
+        name = f"{name}/result"
+    sentinel = outside / "result"
+    sentinel.write_bytes(b"original")
+    if link == "file":
+        (destination / name).symlink_to(sentinel)
+    elif link == "hardlink":
+        (destination / name).hardlink_to(sentinel)
+    (remote / name).write_bytes(b"new")
+    session = _ListingSession(workspace)
+
+    with pytest.raises(ValueError, match="export"):
+        if example == "tax":
+            await _copy_output_dir(session=session, destination_root=destination)
+        else:
+            from examples.sandbox.tutorials.vision_website_clone.main import copy_site_output_dir
+
+            await copy_site_output_dir(session=session, output_dir=destination)
+    assert sentinel.read_bytes() == b"original"
 
 
 @requires_posix_shell
@@ -432,6 +472,25 @@ class _RecordedListingSession(_ListingSession):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["::$DATA", ":stream", ".", " "])
+async def test_host_export_preserves_literal_names_or_refuses_windows_aliases(
+    tmp_path: Path, suffix: str
+) -> None:
+    original = tmp_path / "report\u2028"
+    original.write_bytes(b"original")
+    name = original.name + suffix
+    session = _RecordedListingSession(_record(f"/workspace/output/{name}".encode()))
+    if os.name == "nt":
+        with pytest.raises(ValueError, match="export"):
+            await _copy_output_dir(session=session, destination_root=tmp_path)
+    else:
+        copied = await _copy_output_dir(session=session, destination_root=tmp_path)
+        assert copied == [tmp_path / name]
+        assert copied[0].read_bytes() == b"payload"
+    assert original.read_bytes() == b"original"
+
+
+@pytest.mark.asyncio
 async def test_export_uses_posix_child_path_on_every_host(tmp_path: Path) -> None:
     session = _RecordedListingSession(_record("/workspace/output/文書.txt".encode()))
 
@@ -489,6 +548,42 @@ async def test_listing_never_reinterprets_a_backslash_as_a_separator(name: bytes
     else:
         entries = await session.ls("/workspace/output")
         assert {Path(entry.path).name for entry in entries} == {"ordinary", name.decode()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [b"D:other.txt", b"d:", b"C:..", b"D:\nchild"])
+async def test_listing_never_reinterprets_a_name_as_a_drive(name: bytes, tmp_path: Path) -> None:
+    output = _record(b"/workspace/output/ordinary") + _record(b"/workspace/output/" + name)
+    session = _RecordedListingSession(output)
+    if os.name == "nt":
+        with pytest.raises(ValueError, match="drive"):
+            await session._copy_workspace_tree_pruned(
+                src_dir=Path("/workspace/output"),
+                dst_dir=Path("/stage"),
+                rel_dir=Path("output"),
+                skip_rel_paths={Path("output/keep")},
+            )
+        assert [cmd[0] for cmd in session.transport_calls] == ["sh"]
+    else:
+        copied = await _copy_output_dir(session=session, destination_root=tmp_path)
+        assert set(copied) == {tmp_path / "ordinary", tmp_path / name.decode()}
+        assert all(path.read_bytes() == b"payload" for path in copied)
+
+
+@pytest.mark.asyncio
+async def test_listing_checks_drive_components_without_rejecting_timestamps() -> None:
+    base = "/workspace/output/d:folder"
+    entry = f"{base}/data"
+    session = _RecordedListingSession(_record(entry.encode()))
+    if os.name == "nt":
+        with pytest.raises(ValueError, match="drive"):
+            await session.ls(base)
+    else:
+        assert [item.path for item in await session.ls(base)] == [entry]
+
+    timestamp = "/workspace/output/report-14:30"
+    session = _RecordedListingSession(_record(timestamp.encode()))
+    assert [item.path for item in await session.ls("/workspace/output")] == [timestamp]
 
 
 @requires_posix_shell
