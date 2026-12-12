@@ -3,8 +3,7 @@ from typing import Any
 
 import pytest
 
-import agents
-from agents import tracing
+from agents import Agent, Runner, get_trace_processors, remove_trace_processor, tracing
 from agents.tracing import Span, Trace, TracingProcessor
 from agents.tracing.provider import DefaultTraceProvider
 
@@ -50,13 +49,13 @@ def test_snapshot_and_remove_preserve_other_processors(provider: DefaultTracePro
     events: list[tuple[str, str]] = []
     first, owned, last = [Recorder(name, events) for name in ("first", "owned", "last")]
     tracing.set_trace_processors([first, owned, last])
-    snapshot = agents.get_trace_processors()
+    snapshot = get_trace_processors()
     assert isinstance(snapshot, tuple)
     assert snapshot == (first, owned, last)
-    assert agents.get_trace_processors is tracing.get_trace_processors
-    assert agents.remove_trace_processor is tracing.remove_trace_processor
+    assert get_trace_processors is tracing.get_trace_processors
+    assert remove_trace_processor is tracing.remove_trace_processor
 
-    assert agents.remove_trace_processor(owned) is None
+    assert remove_trace_processor(owned) is None
     tracing.remove_trace_processor(owned)
     with tracing.trace("after removal"):
         with tracing.custom_span("sample"):
@@ -156,6 +155,6 @@ async def test_removing_absent_processor_preserves_tool_call_notification(
     model = ScriptedModel(
         [[function_call("lookup", {}, call_id="call_123")], [assistant_message("done")]]
     )
-    result = await agents.Runner.run(agents.Agent(name="test", model=model, tools=[lookup]), "go")
+    result = await Runner.run(Agent(name="test", model=model, tools=[lookup]), "go")
     assert result.final_output == "done"
     assert seen == ["call_123"]
