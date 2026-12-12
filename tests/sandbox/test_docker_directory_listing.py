@@ -240,7 +240,22 @@ async def test_newline_cannot_forge_an_extra_directory_entry(tmp_path: Path) -> 
     assert entries[0].size == 7
 
 
-@pytest.mark.parametrize("output", [b"path", b"path\0", b"path\0invalid\0", b"\0invalid\0"])
+@pytest.mark.parametrize(
+    "output",
+    [
+        b"path",
+        b"path\0",
+        b"path\0invalid\0",
+        b"\0invalid\0",
+        b"0\0",
+        b"129\0",
+        b"1\0/workspace/name\0",
+        b"1\0/workspace/name\0invalid\0",
+        b"1\0/workspace/name\0invalid\n\0",
+        b"2\0/workspace/a\0/workspace/b\0-rw-r--r-- 1 x x 1 Jan 1 00:00 x\n\0",
+        b"1\0/workspace/a\0-rw-r--r-- 1 x x 1 Jan 1 00:00 x\n-rw-r--r-- 1 x x 2 Jan 1 00:00 y\n\0",
+    ],
+)
 def test_listing_rejects_incomplete_or_invalid_records(output: bytes) -> None:
     with pytest.raises(ValueError):
         parse_directory_listing(output, base="/workspace")
@@ -270,7 +285,7 @@ async def test_listing_unreadable_directory_fails(tmp_path: Path) -> None:
     ],
 )
 def test_listing_preserves_device_metadata(metadata: bytes) -> None:
-    entries = parse_directory_listing(b"/dev/device\0" + metadata + b"\0", base="/dev")
+    entries = parse_directory_listing(b"1\0/dev/device\0" + metadata + b"\0", base="/dev")
     assert len(entries) == 1
     assert entries[0].path == "/dev/device"
     assert entries[0].kind == EntryKind.OTHER
@@ -314,7 +329,7 @@ async def test_docker_exec_rejects_raw_byte_filename_before_transport(
 
 
 def _record(path: bytes, *, mode: bytes = b"-rw-r--r--") -> bytes:
-    return path + b"\0" + mode + b" 1 root root 7 Jan 1 00:00 ignored\n\0"
+    return b"1\0" + path + b"\0" + mode + b" 1 root root 7 Jan 1 00:00 ignored\n\0"
 
 
 @pytest.mark.parametrize(
@@ -537,3 +552,51 @@ async def test_prune_excludes_exact_hidden_and_raw_byte_names_without_alias(tmp_
     ) == [b"nested", b"nested/.keep\nname", b"nested/raw-\xef\xbf\xbd"]
     assert (destination / "nested" / ".keep\nname").read_bytes() == b"keep"
     assert (destination / "nested" / replacement.name).read_bytes() == b"literal replacement name"
+
+
+@requires_posix_shell
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tools_kind", ["gnu", "busybox"])
+async def test_listing_batches_metadata_without_using_display_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tools_kind: str
+) -> None:
+    # BusyBox sh can bypass PATH and call its own ls applet directly. Use a
+    # shell that invokes the counting wrapper for both versions of ls.
+    shell = shutil.which("dash") or shutil.which("bash")
+    ls = shutil.which("busybox" if tools_kind == "busybox" else "ls")
+    if not shell or not ls:
+        pytest.skip(f"{tools_kind} tool inventory is unavailable")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "sh").symlink_to(shell)
+    real = tools / "real"
+    real.mkdir()
+    (real / "ls").symlink_to(ls)
+    log = tmp_path / "invocations"
+    wrapper = tools / "ls"
+    wrapper.write_text(
+        '#!/bin/sh\nprintf "call\\n" >> "$LOG"\nexec "$REAL_LS" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("LOG", str(log))
+    monkeypatch.setenv("REAL_LS", str(real / "ls"))
+    monkeypatch.setenv("PATH", str(tools))
+
+    source = tmp_path / "long directory"
+    source.mkdir()
+    names = [f"file-{n:04d}" for n in range(300)]
+    names += ["a\nb", "a\tb", "a?b", ".hidden", "..secret", "-l", "文書", os.fsdecode(b"\xff")]
+    for number, name in enumerate(names):
+        (source / name).write_bytes(b"x" * number)
+    link = source / "a\rlink"
+    link.symlink_to("missing\n-rw-r--r-- 1 x x 99 Jan 1 00:00 extra")
+
+    entries = await _ListingSession(tmp_path).ls(source)
+
+    assert [(entry.path, entry.size) for entry in entries] == sorted(
+        [(str(p), p.lstat().st_size) for p in source.iterdir()],
+        key=lambda pair: os.fsencode(pair[0]),
+    )
+    assert next(e for e in entries if e.path == str(link)).kind == EntryKind.SYMLINK
+    assert len(log.read_text().splitlines()) <= 10
