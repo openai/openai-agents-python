@@ -39,7 +39,7 @@ The runner then runs a loop:
     1. If the runner classifies the LLM's output as final output, the loop ends and we return the result.
     2. If the LLM requests a handoff, we update the current agent and input, and re-run the loop.
     3. If the LLM produces tool calls, we run those tool calls, append the results, and re-run the loop.
-3. If we exceed the `max_turns` passed, we raise a [`MaxTurnsExceeded`][agents.exceptions.MaxTurnsExceeded] exception. Pass `max_turns=None` to disable this turn limit.
+3. If another turn would exceed `max_turns`, the runner raises [`MaxTurnsExceeded`][agents.exceptions.MaxTurnsExceeded]. You can [inspect completed work](#inspect-completed-work-after-a-turn-limit) or pass `max_turns=None` to disable this limit.
 
 !!! note
 
@@ -520,6 +520,29 @@ def run_worker(prompt):
 In an async worker, use `await run_batch(prompts)`. For streaming, finish reading the stream before the client closes.
 
 `RunConfig.model_provider` resolves model names. If you pass an `OpenAIResponsesModel` instance, create it inside the `async with` block and pass it the same client. The provider cannot replace the client on an existing model.
+
+### Inspect completed work after a turn limit
+
+A single model turn can request several tools. The tools can finish even if the agent runs out of turns before it can answer. Check which actions already took place before you retry. For example, a tool might have sent an email even though the agent never confirmed it.
+
+Catch `MaxTurnsExceeded` and inspect the [run details][agents.exceptions.RunErrorDetails] on `exc.run_data`. The `input` field holds the run input. The `new_items` list contains the items the runner collected, including tool calls and their results. This example uses your configured `agent` and collects the outputs in that list.
+
+```python
+from agents import MaxTurnsExceeded, Runner, ToolCallOutputItem
+
+try:
+    result = await Runner.run(agent, "Look up the order status.", max_turns=1)
+except MaxTurnsExceeded as exc:
+    if exc.run_data is None:
+        raise
+    tool_outputs = [
+        item.output for item in exc.run_data.new_items if isinstance(item, ToolCallOutputItem)
+    ]
+```
+
+For a [streaming run](streaming.md), catch the exception around the `async for` loop over `result.stream_events()`. You can also inspect `result.new_items` after the exception. If you use a [session](sessions/index.md), call `await session.get_items()` to read the history it saved. Avoid adding the same items to the session again.
+
+To return a fallback answer when the agent runs out of turns, use a [`"max_turns"` error handler](#error-handlers).
 
 ### Error handlers
 
