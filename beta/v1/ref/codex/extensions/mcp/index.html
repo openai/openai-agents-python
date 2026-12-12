@@ -2386,6 +2386,14 @@
 
 
 
+
+
+
+
+
+
+
+
 <div class="doc doc-object doc-class">
 
 
@@ -2703,19 +2711,23 @@ guardrails still apply to every tool that requires them.</p>
   events carry its JSON text. A transform replaces all content with one
   text block and removes the original structured content.</li>
 <li>The limit counts all characters in the encoded result. Oversized output raises.</li>
+<li>If a tool declares an output schema, the SDK checks the size of a successful
+  result before validating its structured content. With a transform, the raw
+  payload must fit the limit and pass validation before the transform runs.
+  Without a transform, the SDK checks the size of the final encoded result.</li>
 <li>Configure read limits on the transport. It decodes results before this adapter runs.</li>
 <li>The application controls memory use in a custom transform.</li>
 <li>Native failure status is unavailable through the stock text-only function callback.</li>
 </ul>
-</details>        <p>Use a bounded subset of Draft 2020-12 with local, nonrecursive <code>#/$defs/name</code>
+</details>        <p>Input and output schemas use a subset of Draft 2020-12 with local, nonrecursive <code>#/$defs/name</code>
 references. Discovery rejects unsupported keywords, including regular
 expressions and array uniqueness checks. All decoded discovery pages share
 a limit of 2,048 nodes (including keys) and 64 KiB of UTF-8 text. This
 includes hidden tools, cursors and extra fields before filtering or caching.
-Each call's arguments have the same limits.
-Both allow nesting up to 32 levels. An expanded
-schema allows 24 levels and 512 entries (subschemas, enum values and required
-names). The entry count times the argument node count cannot exceed 32,768.</p>
+The same limits apply separately to each call's arguments and to structured
+output with a schema. JSON nesting can reach 32 levels. An expanded schema
+allows 24 levels and 512 entries (subschemas, enum values and required names).
+For each validation, the entry count times the JSON node count cannot exceed 32,768.</p>
 
 
     </div>
