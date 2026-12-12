@@ -6,6 +6,29 @@ To stream, you can call [`Runner.run_streamed()`][agents.run.Runner.run_streamed
 
 Keep consuming `result.stream_events()` until the async iterator finishes. A streaming run is not complete until the iterator ends, and post-processing such as session persistence, approval bookkeeping, or history compaction can finish after the last visible token arrives. When the loop exits, `result.is_complete` reflects the final run state.
 
+## Choose what to show users
+
+A `message_output_created` event means the agent finished one message. The agent can still call a tool and write another message. For example, it might draft a report, save it with a tool, then confirm the save. Both messages appear in the stream. In this example, only the confirmation is the [final output](results.md#final-output).
+
+If your UI needs only the final answer, wait for `result.stream_events()` to finish successfully and check for [pending approvals](#streaming-and-approvals) before reading `result.final_output`. For structured output, select the fields you want to display from the validated object. Text deltas can split a JSON field across events or contain parts of several fields.
+
+Keep SDK events on the server. Raw events can contain fragments of tool arguments, and run items can contain the full arguments or tool results. [Trace settings](tracing.md#sensitive-data) such as `trace_include_sensitive_data=False` leave the event stream unchanged. Even a text delta can repeat private data. Send only content your application has checked for the current user.
+
+For progress updates, build a separate message for the client. If the user can see that a tool ran, report its progress without sending its name, arguments, or output. The following example uses your configured `agent` and your application's async `send_to_client` function.
+
+```python
+from agents import Runner
+
+result = Runner.run_streamed(agent, input="Check the order status.")
+async for event in result.stream_events():
+    if event.type == "run_item_stream_event" and event.name == "tool_output":
+        await send_to_client({"status": "Tool result received"})
+```
+
+If the client disconnects, [stop the run and wait for cleanup](#stop-when-your-event-consumer-exits-early).
+
+To report progress *while* a function tool runs, pass a callback or queue in [local context](context.md#local-context). Have the tool publish updates there and return a single result to the agent. The runner does not turn changes to local context or values yielded by a generator into stream events.
+
 ## Raw response events
 
 [`RawResponsesStreamEvent`][agents.stream_events.RawResponsesStreamEvent] objects wrap raw events passed directly from the LLM. Each object's `data` field contains an OpenAI Responses API event with a type such as `response.created` or `response.output_text.delta`. These events are useful if you want to stream response messages to the user as soon as they are generated.
@@ -72,7 +95,7 @@ If you are manually continuing from [`result.to_input_list(mode="normalized")`][
 
 The background run and the event consumer have separate lifetimes. If your application breaks out of the `async for` loop over events, raises an exception while handling an event, or cancels the consumer while it is handling an event, the run can continue making model and tool calls. Closing the event iterator with `aclose()` alone waits for the run to finish; it does not request cancellation. Cancellation while the consumer is awaiting the next event does request cancellation of the run, so do not rely on where cancellation happens to stop unwanted work.
 
-When one consumer owns the run, explicitly cancel on early exit and wait for cleanup. In this example, `agent` is your agent and `forward(event)` is your application's asynchronous event handler:
+When one consumer owns the run, explicitly cancel on early exit and wait for cleanup. In this example, `agent` is your agent and `handle_event(event)` processes each event on the server.
 
 ```python
 from agents import Runner
@@ -82,7 +105,7 @@ events = result.stream_events()
 exhausted = False
 try:
     async for event in events:
-        await forward(event)
+        await handle_event(event)
     else:
         exhausted = True
 finally:
@@ -126,7 +149,7 @@ When you use hosted tool search, `tool_search_called` is emitted when the model 
 
 With Programmatic Tool Calling, `tool_called` is emitted for the generated `program` and for ordinary program-owned child tool calls. `tool_output` is emitted for child tool outputs and for the `program_output` that matches the generated `program`. Program-owned hosted MCP `mcp_approval_request` and `mcp_list_tools` items are exceptions: they are emitted as `mcp_approval_requested` and `mcp_list_tools`, wrapping [`MCPApprovalRequestItem`][agents.items.MCPApprovalRequestItem] and [`MCPListToolsItem`][agents.items.MCPListToolsItem], respectively. Inspect the raw item's `type` to distinguish the remaining items; program-owned child calls also carry a `caller` whose type is `program` and whose caller ID identifies the parent program.
 
-For example, this will ignore raw events and stream updates to the user.
+This example prints run items and agent changes to the local console for debugging. It skips raw events but still prints tool results and intermediate messages.
 
 ```python
 import asyncio
