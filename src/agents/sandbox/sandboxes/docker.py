@@ -41,6 +41,7 @@ from ..entries import (
 )
 from ..entries.mounts import InContainerMountStrategy
 from ..errors import (
+    ExecNonZeroError,
     ExecTimeoutError,
     ExecTransportError,
     ExposedPortUnavailableError,
@@ -49,6 +50,7 @@ from ..errors import (
     WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
 )
+from ..files import FileEntry
 from ..manifest import Manifest
 from ..session import SandboxSession, SandboxSessionState
 from ..session.base_sandbox_session import BaseSandboxSession
@@ -84,6 +86,7 @@ from ..workspace_paths import (
     sandbox_path_grant_host_path,
     sandbox_path_str,
 )
+from ._docker_directory_listing import LIST_DIRECTORY_SCRIPT, parse_directory_listing
 from .docker_removal import DockerRemovalService
 
 _DOCKER_EXECUTOR: Final = ThreadPoolExecutor(
@@ -429,6 +432,20 @@ class DockerSandboxSession(BaseSandboxSession):
     async def _validate_path_access(self, path: Path | str, *, for_write: bool = False) -> Path:
         return await self._validate_remote_path_access(path, for_write=for_write)
 
+    async def ls(
+        self,
+        path: Path | str,
+        *,
+        user: str | User | None = None,
+    ) -> list[FileEntry]:
+        path = await self._validate_path_access(path)
+        path_arg = sandbox_path_str(path)
+        cmd = ("sh", "-c", LIST_DIRECTORY_SCRIPT, "sh", path_arg)
+        result = await self.exec(*cmd, shell=False, user=user)
+        if not result.ok():
+            raise ExecNonZeroError(result, command=cmd)
+        return parse_directory_listing(result.stdout, base=path_arg)
+
     @staticmethod
     def _path_has_nested_skip(path: Path, *, skip_rel_paths: set[Path]) -> bool:
         return any(path in skip_path.parents for skip_path in skip_rel_paths)
@@ -727,6 +744,15 @@ class DockerSandboxSession(BaseSandboxSession):
         # Use a shared bounded executor so repeated timeouts do not leak one
         # new thread per command.
         cmd: list[str] = [str(c) for c in command]
+        # Docker's JSON transport replaces surrogate code points with U+FFFD.
+        # Reject them before an exec can read or write a different filename.
+        for argument in cmd:
+            try:
+                argument.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError(
+                    "Docker exec cannot address non-UTF-8 filenames or surrogate command arguments"
+                ) from None
         await self._recover_workspace_root_ready(timeout=timeout)
         # The workspace root is created during `apply_manifest()`, so the first
         # bootstrap commands must not force Docker to chdir there yet.
