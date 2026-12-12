@@ -8405,7 +8405,21 @@ Tool, executor, provider and credential settings are rejected.</p>
 
 
 
-        <p>One proposed action. details contains the original Codex request payload.</p>
+        <p>One proposed action for the application to approve or deny.</p>
+<p>For a command launch, check both <code>details["sandbox_permissions"]</code> and
+<code>details["effective_sandbox"]</code>. The former describes the permissions
+Codex requests for this attempt, including any grants from the turn.
+The latter describes the execution policy if you approve it.</p>
+<ul>
+<li><code>workspace-write</code> allows writes in the workspace and permitted temporary paths.</li>
+<li><code>workspace-write-with-additional-permissions</code> also applies <code>additional_permissions</code>.</li>
+<li><code>none</code> and <code>escalated-with-restrictions</code> allow writes outside the workspace.
+  The latter keeps the policy's read restrictions.</li>
+<li><code>external</code> leaves isolation to the executor.</li>
+</ul>
+<p>Review each attempt separately. A retry can reuse the same <code>call_id</code> with
+a new <code>approval_id</code> and broader permissions. The optional <code>reason</code> contains
+the command's justification. Deny any scope you cannot verify.</p>
 
 
 
