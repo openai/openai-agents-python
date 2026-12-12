@@ -47,6 +47,7 @@ def _gateway(url: str, hashed: str, credential: str) -> None:
         os.set_inheritable(source.fileno(), True)
         command = [
             sys.executable,
+            "-I",
             "-m",
             "openai_agents.codex.sandbox._launcher",
             url,
