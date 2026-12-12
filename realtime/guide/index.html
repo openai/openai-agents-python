@@ -5678,6 +5678,7 @@
 <li><code>error</code></li>
 <li><code>raw_model_event</code></li>
 </ul>
+<p>In v0.27.0 and later, <a class="autorefs autorefs-internal" href="../../ref/realtime/events/#agents.realtime.events.RealtimeToolStart"><code>tool_start</code></a> and <a class="autorefs autorefs-internal" href="../../ref/realtime/events/#agents.realtime.events.RealtimeToolEnd"><code>tool_end</code></a> expose optional <code>event.call_id</code>. Use this ID to match events within the same session when both events are present. Calls can share a tool name and arguments and finish in a different order; leave events without an ID unmatched instead of guessing. A rejected call can emit <code>tool_end</code> without <code>tool_start</code>, so an end event alone does not prove execution or success. When serializing events, copy <code>call_id</code> explicitly: <code>dataclasses.asdict()</code> and <code>dataclasses.astuple()</code> omit it.</p>
 <p>The most useful events for UI state are usually <code>history_added</code> and <code>history_updated</code>. They expose the session's local history as <code>RealtimeItem</code> objects, including user messages, assistant messages, and tool calls.</p>
 <h3 id="usage-accounting">Usage accounting</h3>
 <p>When a completed model response includes usage, the SDK's OpenAI <code>RealtimeModel</code> transport emits a <a class="autorefs autorefs-internal" title="RealtimeModelUsageEvent
