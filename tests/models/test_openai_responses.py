@@ -2886,7 +2886,12 @@ async def test_websocket_model_get_response_rejects_failed_terminal_response_pay
     monkeypatch, terminal_event_type: str
 ):
     client = DummyWSClient()
-    ws = DummyWSConnection([_response_event_frame(terminal_event_type, "resp-terminal", 1)])
+    ws = DummyWSConnection(
+        [
+            _response_event_frame(terminal_event_type, "resp-terminal", 1),
+            _response_completed_frame("resp-next", 2),
+        ]
+    )
     model = OpenAIResponsesWSModel(model="gpt-4", openai_client=client)  # type: ignore[arg-type]
 
     async def fake_open(
@@ -2906,6 +2911,105 @@ async def test_websocket_model_get_response_rejects_failed_terminal_response_pay
             handoffs=[],
             tracing=ModelTracing.DISABLED,
         )
+
+    # Terminal failure must release request ownership before the error reaches the caller.
+    assert model._ws_request_lock is not None
+    assert not model._ws_request_lock.locked()
+    assert ws.close_calls == 0
+    next_response = await model.get_response(
+        system_instructions=None,
+        input="next",
+        model_settings=ModelSettings(),
+        tools=[],
+        output_schema=None,
+        handoffs=[],
+        tracing=ModelTracing.DISABLED,
+        previous_response_id="resp-terminal",
+    )
+    assert next_response.response_id == "resp-next"
+    assert ws.sent_messages[-1]["previous_response_id"] == "resp-terminal"
+    assert ws.close_calls == 0
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_close", [False, True], ids=["close-error", "cancellation"])
+async def test_websocket_terminal_failure_cleanup_preserves_primary_outcome(
+    monkeypatch, cancel_during_close: bool
+):
+    from agents.models.openai_responses import response_terminal_failure_error
+
+    client = DummyWSClient()
+    ws = DummyWSConnection([_response_event_frame("response.failed", "resp-terminal", 1)])
+    model = OpenAIResponsesWSModel(model="gpt-4", openai_client=client)  # type: ignore[arg-type]
+    close_started = asyncio.Event()
+    finish_close = asyncio.Event()
+    close_finished = asyncio.Event()
+    selected_errors: list[ModelBehaviorError] = []
+    owned_iterator = model._iter_websocket_response_events
+
+    async def fake_open(
+        ws_url: str, headers: dict[str, str], *, connect_timeout: float | None = None
+    ) -> DummyWSConnection:
+        return ws
+
+    def select_error(*args, **kwargs):
+        error = response_terminal_failure_error(*args, **kwargs)
+        selected_errors.append(error)
+        return error
+
+    # A wrapper preserves the real wire/lock lifecycle while controlling close completion.
+    async def controlled_events(kwargs):
+        events = owned_iterator(kwargs)
+        try:
+            async for event in events:
+                yield event
+        finally:
+            await events.aclose()
+            close_started.set()
+            if cancel_during_close:
+                await finish_close.wait()
+                close_finished.set()
+            else:
+                raise RuntimeError("synthetic close failure")
+
+    monkeypatch.setattr(model, "_open_websocket_connection", fake_open)
+    monkeypatch.setattr(model, "_iter_websocket_response_events", controlled_events)
+    monkeypatch.setattr(
+        "agents.models.openai_responses.response_terminal_failure_error", select_error
+    )
+    request = asyncio.create_task(
+        model.get_response(
+            system_instructions=None,
+            input="hi",
+            model_settings=ModelSettings(),
+            tools=[],
+            output_schema=None,
+            handoffs=[],
+            tracing=ModelTracing.DISABLED,
+        )
+    )
+    try:
+        await asyncio.wait_for(close_started.wait(), timeout=1)
+        if cancel_during_close:
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request, timeout=1)
+            assert not close_finished.is_set()
+            finish_close.set()
+            await asyncio.wait_for(close_finished.wait(), timeout=1)
+        else:
+            with pytest.raises(ModelBehaviorError, match="response.failed") as raised:
+                await request
+            assert raised.value is selected_errors[0]
+        assert model._ws_request_lock is not None
+        assert not model._ws_request_lock.locked()
+        assert ws.close_calls == 0
+    finally:
+        finish_close.set()
+        if not request.done():
+            request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
 
 
 @pytest.mark.allow_call_model_methods
