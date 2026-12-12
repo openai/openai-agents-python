@@ -35,6 +35,10 @@ For the initial input, guardrails support two execution modes:
 
 - **Blocking execution** (`run_in_parallel=False`): The guardrail runs and completes *before* the agent starts. If the guardrail tripwire is triggered, the agent never executes, preventing token consumption and tool execution. This is ideal for cost optimization and when you want to avoid potential side effects from tool calls.
 
+An input guardrail can fail before it returns a verdict. For example, a service the guardrail calls might return HTTP 500. The runner can propagate the client's exception. Catching only `InputGuardrailTripwireTriggered` handles a rejection but misses this error.
+
+For a [streaming run](streaming.md#choose-what-to-show-users), handle errors around the `async for` loop over `result.stream_events()`. With a parallel guardrail, you can receive text before the check fails. Set `run_in_parallel=False` on a check that must pass before the main agent starts. The check itself can still fail.
+
 If you pass a [session](sessions/index.md) to the runner, it saves the user input by default even if an input guardrail rejects it. This applies in both modes, with or without streaming. A later run with the same session can send the rejected input to the model. To keep that input out of session history, check it in your app and call the runner only if the check passes.
 
 ### Input guardrails after a handoff
