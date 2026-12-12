@@ -227,6 +227,8 @@ High-value session events include:
 -   `error`
 -   `raw_model_event`
 
+In v0.27.0 and later, [`tool_start`][agents.realtime.events.RealtimeToolStart] and [`tool_end`][agents.realtime.events.RealtimeToolEnd] expose optional `event.call_id`. Use this ID to match events within the same session when both events are present. Calls can share a tool name and arguments and finish in a different order; leave events without an ID unmatched instead of guessing. A rejected call can emit `tool_end` without `tool_start`, so an end event alone does not prove execution or success. When serializing events, copy `call_id` explicitly: `dataclasses.asdict()` and `dataclasses.astuple()` omit it.
+
 The most useful events for UI state are usually `history_added` and `history_updated`. They expose the session's local history as `RealtimeItem` objects, including user messages, assistant messages, and tool calls.
 
 ### Usage accounting
