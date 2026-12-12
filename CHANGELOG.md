@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.28.0](https://github.com/openai/openai-agents-python/compare/v0.27.0...v0.28.0) (2026-12-12)
+
+
+### Features
+
+* **mcp:** add opt-in renewal for expired Streamable HTTP sessions ([#6658](https://github.com/openai/openai-agents-python/issues/6658)) ([ee04853](https://github.com/openai/openai-agents-python/commit/ee04853937bd969ad25e1139210708e16210287d))
+* **mcp:** support per-agent approval for local MCP tool calls ([#6660](https://github.com/openai/openai-agents-python/issues/6660)) ([fdbea73](https://github.com/openai/openai-agents-python/commit/fdbea736417c32765b7f1b2befbee27602206f15))
+
+
+### Bug Fixes
+
+* **approvals:** recheck shell and patch tools when resuming a run ([#6692](https://github.com/openai/openai-agents-python/issues/6692)) ([f6a4ffb](https://github.com/openai/openai-agents-python/commit/f6a4ffba148ffb5383be51f3e37232db67352e0c))
+* avoid repeated traversal during nested approval lookup ([#6638](https://github.com/openai/openai-agents-python/issues/6638)) ([bb4ab60](https://github.com/openai/openai-agents-python/commit/bb4ab60ede81550084c471cc9e7eefe97d341d36))
+* **ci:** pin the Python release build dependencies ([#6646](https://github.com/openai/openai-agents-python/issues/6646)) ([e246900](https://github.com/openai/openai-agents-python/commit/e2469004f6e722659fe7c315eadd5d690efaa2e7))
+* **codex:** keep host credentials out of explicit tool environments ([#6685](https://github.com/openai/openai-agents-python/issues/6685)) ([b3a6f39](https://github.com/openai/openai-agents-python/commit/b3a6f39247cf00cc2c8103513fe54deed0a98568))
+* **examples:** limit incoming SIP webhook bodies before verification ([#6639](https://github.com/openai/openai-agents-python/issues/6639)) ([750c23c](https://github.com/openai/openai-agents-python/commit/750c23c8442c3f974136137ed9c5fa293c2b1eed))
+* **examples:** verify Mountpoint packages before installation ([#6679](https://github.com/openai/openai-agents-python/issues/6679)) ([3dda7ef](https://github.com/openai/openai-agents-python/commit/3dda7ef40e52afaa0c5a5e74e52c64ef8451feea))
+* honor tool data redaction on validation errors ([#6675](https://github.com/openai/openai-agents-python/issues/6675)) ([5e06dc3](https://github.com/openai/openai-agents-python/commit/5e06dc372fb2086d6bc613052c59da2ac6652444))
+* Keep agent tool metadata when resuming from JSON ([#6648](https://github.com/openai/openai-agents-python/issues/6648)) ([618ae8d](https://github.com/openai/openai-agents-python/commit/618ae8d6701d3f5ded5a75ac24ca32d170c4eda9))
+* **logging:** keep redaction enabled for unrecognized settings ([#6633](https://github.com/openai/openai-agents-python/issues/6633)) ([364f914](https://github.com/openai/openai-agents-python/commit/364f9143e2471b01fd3e25703ac069a334de8ce5))
+* **mcp:** apply agent approval rules to prefetched tools ([#6678](https://github.com/openai/openai-agents-python/issues/6678)) ([87e519d](https://github.com/openai/openai-agents-python/commit/87e519db951839b0fb7e77215201e3adc72da8fe))
+* **mcp:** keep hosted tool configuration out of saved approvals ([#6634](https://github.com/openai/openai-agents-python/issues/6634)) ([031a0ad](https://github.com/openai/openai-agents-python/commit/031a0ad456a6ddbe2fd022131bd76f4476eaa5b4))
+* **mcp:** preserve zero and false in structured tool results ([#6665](https://github.com/openai/openai-agents-python/issues/6665)) ([dd3cd55](https://github.com/openai/openai-agents-python/commit/dd3cd55dd59d562403375559b4b3090ca0d4c1b6))
+* **mcp:** require a unique tool definition during session recovery ([#6676](https://github.com/openai/openai-agents-python/issues/6676)) ([2e98139](https://github.com/openai/openai-agents-python/commit/2e9813914c7b4bdcfa0084fe586d04d868f17c60))
+* Preserve agent tool invocation metadata after JSON resume ([3032ec1](https://github.com/openai/openai-agents-python/commit/3032ec1090dd3224452d5a6e0df014f831e0738d))
+* preserve agent tool invocation metadata after JSON resume ([#6657](https://github.com/openai/openai-agents-python/issues/6657)) ([3032ec1](https://github.com/openai/openai-agents-python/commit/3032ec1090dd3224452d5a6e0df014f831e0738d))
+* **realtime:** check connection availability before adding session listeners ([#6651](https://github.com/openai/openai-agents-python/issues/6651)) ([57b0c61](https://github.com/openai/openai-agents-python/commit/57b0c6189b184ba87cc22d12dab3c574ca77f47e))
+* **realtime:** omit malformed frame contents from redacted errors ([#6674](https://github.com/openai/openai-agents-python/issues/6674)) ([e571a63](https://github.com/openai/openai-agents-python/commit/e571a63c2caff0377e3828757689f9396247ae30))
+* **realtime:** redact and limit item IDs in debug logs ([#6636](https://github.com/openai/openai-agents-python/issues/6636)) ([395ed82](https://github.com/openai/openai-agents-python/commit/395ed82612275deedf48fd6c838abb0029e461e4))
+* **realtime:** redact session context on malformed WebSocket frames ([#6684](https://github.com/openai/openai-agents-python/issues/6684)) ([90af9bc](https://github.com/openai/openai-agents-python/commit/90af9bcf0f1ebdfda365abe4aebaf0dc44308cd3))
+* **realtime:** suppress WebSocket debug data for Realtime and SIP ([#6635](https://github.com/openai/openai-agents-python/issues/6635)) ([9b04f31](https://github.com/openai/openai-agents-python/commit/9b04f31e0d41489eef47434ad6449d7147178d05))
+* recognize GPT-6 context windows in sandbox compaction ([#6661](https://github.com/openai/openai-agents-python/issues/6661)) ([17fb871](https://github.com/openai/openai-agents-python/commit/17fb87139bb8cc54b7eb7c5cdb3935efe8dcad0e))
+* redact hosted MCP credentials in Responses debug logs ([#6650](https://github.com/openai/openai-agents-python/issues/6650)) ([6fec161](https://github.com/openai/openai-agents-python/commit/6fec161ea68d5a97cfaa21ccc4022ab838447529))
+* reject streamed checkpoints with incomplete initial input guardrails ([#6662](https://github.com/openai/openai-agents-python/issues/6662)) ([89032bf](https://github.com/openai/openai-agents-python/commit/89032bf334b6da623c6fee9ac66f2656342d996c))
+* remove temporary WebSocket handshake data from error tracebacks ([#6647](https://github.com/openai/openai-agents-python/issues/6647)) ([2097fa5](https://github.com/openai/openai-agents-python/commit/2097fa54c130a44a57e508289185424e2c27efe3))
+* **repl:** show control characters as text in the demo loop ([#6672](https://github.com/openai/openai-agents-python/issues/6672)) ([12d20b1](https://github.com/openai/openai-agents-python/commit/12d20b1b209e83dfc97873c0b49c273d5c7223f7))
+* require replay safety for hosted MCP requests ([#6663](https://github.com/openai/openai-agents-python/issues/6663)) ([2845df2](https://github.com/openai/openai-agents-python/commit/2845df2c34cf33afbe35e5918b241dd5c2b7c131))
+* **sandbox:** check Windows junction targets before copying files ([#6654](https://github.com/openai/openai-agents-python/issues/6654)) ([fde9e0b](https://github.com/openai/openai-agents-python/commit/fde9e0b2adc6c6d16f7ddf458bd93da4c0a78f6b))
+* **sandbox:** clear setuid and setgid on restored files ([#6690](https://github.com/openai/openai-agents-python/issues/6690)) ([af9f721](https://github.com/openai/openai-agents-python/commit/af9f7219785bd6dd4dcce589b75709c566eb178b))
+* **sandbox:** honor read-only Blaxel Drive mounts ([#6686](https://github.com/openai/openai-agents-python/issues/6686)) ([653e1f6](https://github.com/openai/openai-agents-python/commit/653e1f6f33e843726450c7d51d7265d1c354b879))
+* **sandbox:** refresh the Blaxel terminal URL on resume ([#6652](https://github.com/openai/openai-agents-python/issues/6652)) ([c87d878](https://github.com/openai/openai-agents-python/commit/c87d8789aedf7a8c51ed544c2d20a1d406e648e9))
+* **sandbox:** reject named pipes without blocking local file imports ([#6649](https://github.com/openai/openai-agents-python/issues/6649)) ([b2aa120](https://github.com/openai/openai-agents-python/commit/b2aa1201d09703e6171d0e72a32af5c7accfd65e))
+* **sandbox:** reuse path components during ZIP and snapshot TAR validation ([#6673](https://github.com/openai/openai-agents-python/issues/6673)) ([693a278](https://github.com/openai/openai-agents-python/commit/693a278e5b027ff901f76092e7f1a1f5a620b635))
+* **sandbox:** Stop live UnixLocal process groups on exec cancellation ([#6669](https://github.com/openai/openai-agents-python/issues/6669)) ([53cf966](https://github.com/openai/openai-agents-python/commit/53cf9661ebea8ec2090360ccfe2be361db3d6b43))
+* **sandbox:** use packaged fingerprint code in UnixLocal ([#6677](https://github.com/openai/openai-agents-python/issues/6677)) ([3dc1d83](https://github.com/openai/openai-agents-python/commit/3dc1d83f8525523377bcc9111b7e2eddd10d7d66))
+* **streaming:** Let cleanup finish after repeated cancellation ([#6644](https://github.com/openai/openai-agents-python/issues/6644)) ([31ce7cc](https://github.com/openai/openai-agents-python/commit/31ce7cca873136b501daf02c9e6742076e71fd35))
+* **voice:** Finish silent turns before starting the next transcript ([#6645](https://github.com/openai/openai-agents-python/issues/6645)) ([c03620e](https://github.com/openai/openai-agents-python/commit/c03620e1db9614118d2bc23f1ab53bc22e241d29))
+
 ## [0.27.0](https://github.com/openai/openai-agents-python/compare/v0.26.2...v0.27.0) (2026-12-09)
 
 

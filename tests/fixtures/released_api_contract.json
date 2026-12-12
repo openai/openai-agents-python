@@ -1,6 +1,6 @@
 {
-  "baseline": "v0.27.0",
-  "baseline_commit": "b9a85bfd5a80a91d15704d38d87a596395561963",
+  "baseline": "v0.28.0",
+  "baseline_commit": "e7ecaac5a35e921a06571f3fbe9e3e1e5cd612be",
   "callables": {
     "Agent": {
       "dataclass_fields": [
@@ -2947,6 +2947,15 @@
             "value": null
           },
           "kind": "KEYWORD_ONLY",
+          "name": "_mcp_server_ref"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "KEYWORD_ONLY",
           "name": "_mcp_annotations"
         }
       ]
@@ -5103,6 +5112,15 @@
           },
           "init": true,
           "name": "conversation_id"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.bool",
+            "value": false
+          },
+          "init": true,
+          "name": "has_hosted_mcp"
         }
       ],
       "kind": "class",
@@ -5146,6 +5164,15 @@
           },
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "conversation_id"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.bool",
+            "value": false
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "has_hosted_mcp"
         }
       ]
     },
@@ -10003,6 +10030,19 @@
             }
           ]
         },
+        "get_blocked_tool_approval_call_id": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "approval_item"
+            }
+          ]
+        },
         "get_interruptions": {
           "binding": "instance",
           "execution_kind": "sync",
@@ -11576,6 +11616,15 @@
           },
           "kind": "KEYWORD_ONLY",
           "name": "tool_lookup_key"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "KEYWORD_ONLY",
+          "name": "_mcp_request_id"
         }
       ]
     },
@@ -21660,6 +21709,15 @@
           },
           "kind": "KEYWORD_ONLY",
           "name": "max_list_pages"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.bool",
+            "value": false
+          },
+          "kind": "KEYWORD_ONLY",
+          "name": "renew_expired_session"
         }
       ]
     },
@@ -45483,6 +45541,7 @@
         "MCPServerManager",
         "LocalMCPApprovalCallable",
         "MCPUtil",
+        "MCPToolApprovalPolicy",
         "MCPToolCustomDataContext",
         "MCPToolCustomDataExtractor",
         "MCPToolMetaContext",
