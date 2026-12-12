@@ -565,7 +565,11 @@ If an attempt exceeds the limit, the SDK cancels the attempt and waits for its c
 
 ## Runner-managed retries
 
-Retries are runtime-only and opt in. The SDK does not retry general model requests unless you set `ModelSettings(retry=...)` and your retry policy chooses to retry.
+To let the runner retry a failed model call, set a policy in `ModelSettings(retry=...)`. The policy applies only at runtime. When a [retry is safe](#safety-boundaries), the runner can repeat that call without rerunning tools from earlier turns.
+
+The [OpenAI Python client](https://github.com/openai/openai-python#retries) also retries some HTTP requests by default, including rate limit errors (429). On the first attempt at a stateless model call, the client can retry before the runner sees the error. These requests do not count toward `ModelRetrySettings.max_retries`.
+
+To give the runner sole control over retries for these errors, set `max_retries=0` on the `AsyncOpenAI` or `AsyncAzureOpenAI` client you pass to the model. The example below uses `retry_policies.retry_after()` to respect the server's requested delay and a backoff for responses without a delay.
 
 On the Responses websocket transport, `retry_policies.provider_suggested()` recognizes pre-response overload frames and code-less `server_error` frames as retry suggestions. This does not enable retries by itself: you still need `ModelRetrySettings`, and the normal replay-safety checks still apply. If any response event has already arrived, the SDK does not replay the request.
 
