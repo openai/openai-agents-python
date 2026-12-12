@@ -69,7 +69,11 @@ from ....sandbox.util.retry import (
     iter_exception_chain,
     retry_async,
 )
-from ....sandbox.util.tar_utils import UnsafeTarMemberError, validate_tar_bytes
+from ....sandbox.util.tar_utils import (
+    UnsafeTarMemberError,
+    prepare_tar_bytes_for_hydration,
+    validate_tar_bytes,
+)
 from ....sandbox.workspace_paths import (
     coerce_posix_path,
     posix_path_as_path,
@@ -1194,6 +1198,7 @@ class DaytonaSandboxSession(BaseSandboxSession):
             ) from e
 
         try:
+            payload = prepare_tar_bytes_for_hydration(bytes(payload))
             await self.mkdir(root, parents=True)
             envs = await self._resolved_envs()
             await self._sandbox.fs.upload_file(

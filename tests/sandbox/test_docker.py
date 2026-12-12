@@ -5318,3 +5318,48 @@ async def test_existing_live_session_cleanup_keeps_live_container_target() -> No
     await DockerSandboxClient(docker_client=cast(object, transport)).delete(session)
     assert transport.containers.get_calls == [container.id]
     assert container.remove_calls == [{}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("archived_mode", "expected_mode"),
+    [(0o4755, 0o755), (0o2640, 0o640), (0o660, 0o660)],
+)
+async def test_docker_hydrate_suppresses_regular_file_privilege_bits(
+    tmp_path: Path, archived_mode: int, expected_mode: int
+) -> None:
+    # Inspect inert headers at the provider transport boundary; never execute or extract them.
+    host_root = tmp_path / "container"
+    (host_root / "workspace").mkdir(parents=True)
+    session = _HostBackedDockerSession(host_root=host_root, manifest=Manifest(root="/workspace"))
+    source = io.BytesIO()
+    with tarfile.open(fileobj=source, mode="w") as archive:
+        directory = tarfile.TarInfo("shared")
+        directory.type = tarfile.DIRTYPE
+        directory.mode = 0o3770
+        archive.addfile(directory)
+        member = tarfile.TarInfo("shared/notes.txt")
+        member.mode = archived_mode
+        member.uid = 12345
+        member.gid = 23456
+        member.uname = "synthetic-worker"
+        member.gname = "synthetic-team"
+        member.size = 5
+        archive.addfile(member, io.BytesIO(b"notes"))
+
+    async def inspect_archive(
+        *, cmd: list[str], stream: io.IOBase, error_path: Path, user: object = None
+    ) -> None:
+        assert cmd == ["tar", "-x", "-C", "/workspace"]
+        with tarfile.open(fileobj=stream, mode="r:*") as archive:
+            assert archive.getmember("shared").mode == 0o3770
+            member = archive.getmember("shared/notes.txt")
+            assert member.mode == expected_mode
+            assert (member.uid, member.gid) == (12345, 23456)
+            assert (member.uname, member.gname) == ("synthetic-worker", "synthetic-team")
+            payload = archive.extractfile(member)
+            assert payload is not None
+            assert payload.read() == b"notes"
+
+    session._stream_into_exec = inspect_archive  # type: ignore[method-assign]
+    await session.hydrate_workspace(_RejectUnboundedRead(source.getvalue()))

@@ -86,7 +86,11 @@ from ....sandbox.util.retry import (
     iter_exception_chain,
     retry_async,
 )
-from ....sandbox.util.tar_utils import UnsafeTarMemberError, validate_tar_bytes
+from ....sandbox.util.tar_utils import (
+    UnsafeTarMemberError,
+    prepare_tar_bytes_for_hydration,
+    validate_tar_bytes,
+)
 from ....sandbox.workspace_paths import (
     coerce_posix_path,
     posix_path_as_path,
@@ -2050,7 +2054,7 @@ class ModalSandboxSession(BaseSandboxSession):
             raise WorkspaceArchiveWriteError(path=root, context={"reason": "non_bytes_tar_payload"})
 
         try:
-            # `raw` is handed to `tar xf -` unchanged below, so validation cannot drop
+            # The archive handed to `tar xf -` retains every member, so validation cannot drop
             # a member: whatever it waves through, the extractor writes. Skipping the
             # ephemeral paths would therefore let a member under one of them past
             # member-type and link validation and still create it, so reject them
@@ -2090,6 +2094,7 @@ class ModalSandboxSession(BaseSandboxSession):
                 )
 
         try:
+            raw = prepare_tar_bytes_for_hydration(bytes(raw))
             await asyncio.wait_for(_run_extract(), timeout=60.0)
         except WorkspaceArchiveWriteError:
             raise

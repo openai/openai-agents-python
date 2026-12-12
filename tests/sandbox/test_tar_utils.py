@@ -3,12 +3,15 @@ from __future__ import annotations
 import errno
 import io
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 from typing_extensions import Buffer
@@ -16,6 +19,8 @@ from typing_extensions import Buffer
 from agents.sandbox.util import tar_utils
 from agents.sandbox.util.tar_utils import (
     UnsafeTarMemberError,
+    prepare_tar_bytes_for_hydration,
+    prepare_tar_for_hydration,
     safe_extract_tarfile,
     safe_tar_member_rel_path,
     strip_tar_member_prefix,
@@ -934,3 +939,217 @@ def test_safe_extract_tarfile_keeps_a_partially_written_file_private(
     assert dest.read_bytes() == b"#!/bin/sh\n"
     assert stat.S_IMODE(dest.stat().st_mode) == 0o600
     assert not os.access(dest, os.X_OK)
+
+
+@pytest.mark.parametrize("archive_mode", ["w", "w:gz", "w:bz2", "w:xz"])
+def test_hydration_preserves_archive_bytes_without_regular_privilege_bits(
+    archive_mode: Literal["w", "w:gz", "w:bz2", "w:xz"],
+) -> None:
+    source = io.BytesIO()
+    with tarfile.open(fileobj=source, mode=archive_mode) as archive:
+        directory = _dir("shared").info
+        directory.mode = 0o3770
+        archive.addfile(directory)
+        item = _file("shared/notes.txt", b"notes", mode=0o660)
+        archive.addfile(item.info, io.BytesIO(item.payload))
+    raw = source.getvalue()
+    assert prepare_tar_bytes_for_hydration(raw) is raw
+    source.seek(0)
+    assert prepare_tar_for_hydration(source) is source
+    assert source.read() == raw
+
+
+@pytest.mark.parametrize("archive_mode", ["w", "w:gz", "w:bz2", "w:xz"])
+@pytest.mark.parametrize(
+    ("archived_mode", "expected_mode"),
+    [(0o4755, 0o755), (0o2640, 0o640), (0o7751, 0o1751)],
+)
+def test_hydration_retains_metadata_except_regular_file_privilege_bits(
+    archive_mode: Literal["w", "w:gz", "w:bz2", "w:xz"],
+    archived_mode: int,
+    expected_mode: int,
+) -> None:
+    source = io.BytesIO()
+    with tarfile.open(fileobj=source, mode=archive_mode) as archive:
+        root = _dir(".").info
+        root.mode = 0o3770
+        archive.addfile(root)
+        item = _file("notes.txt", b"synthetic notes", mode=archived_mode)
+        item.info.uid, item.info.gid = 12345, 23456
+        item.info.uname, item.info.gname = "synthetic-worker", "synthetic-team"
+        item.info.mtime = 1234567890.5
+        item.info.pax_headers = {"SCHILY.xattr.user.synthetic": "retained"}
+        archive.addfile(item.info, io.BytesIO(item.payload))
+        group_file = _file("shared.txt", b"group data", mode=0o660)
+        archive.addfile(group_file.info, io.BytesIO(group_file.payload))
+        link = _symlink("link", "notes.txt").info
+        link.mode = 0o777
+        archive.addfile(link)
+    raw = source.getvalue()
+    prepared = prepare_tar_bytes_for_hydration(raw)
+    assert source.getvalue() == raw
+    if archive_mode != "w":
+        assert prepared[:2] == raw[:2]
+    assert prepare_tar_bytes_for_hydration(prepared) is prepared
+    with tarfile.open(fileobj=io.BytesIO(prepared), mode="r:*") as archive:
+        assert [m.name for m in archive.getmembers()] == [".", "notes.txt", "shared.txt", "link"]
+        assert archive.getmember(".").mode == 0o3770
+        member = archive.getmember("notes.txt")
+        assert member.mode == expected_mode
+        assert (member.uid, member.gid) == (12345, 23456)
+        assert (member.uname, member.gname) == ("synthetic-worker", "synthetic-team")
+        assert member.mtime == 1234567890.5
+        assert member.pax_headers["SCHILY.xattr.user.synthetic"] == "retained"
+        payload = archive.extractfile(member)
+        assert payload is not None
+        assert payload.read() == b"synthetic notes"
+        assert archive.getmember("shared.txt").mode == 0o660
+        payload = archive.extractfile("shared.txt")
+        assert payload is not None
+        assert payload.read() == b"group data"
+        assert archive.getmember("link").linkname == "notes.txt"
+        assert archive.getmember("link").mode == 0o777
+
+
+@pytest.mark.parametrize("archive_format", ["gnu", "pax"])
+def test_hydration_rewrite_preserves_sparse_logical_bytes(
+    tmp_path: Path, archive_format: str
+) -> None:
+    # GNU tar supplies a real sparse producer; no archive is extracted or executed.
+    executable = shutil.which("tar")
+    if executable is None or "GNU tar" not in subprocess.check_output(
+        [executable, "--version"], text=True
+    ):
+        pytest.skip("GNU tar is required to produce a sparse archive.")
+    sparse = tmp_path / "sparse.txt"
+    with sparse.open("wb") as data:
+        for index in range(10):
+            data.seek(index * 128 * 1024)
+            data.write(b"inert sparse extent")
+    path = tmp_path / "sparse.tar"
+    subprocess.run(
+        [
+            executable,
+            "--sparse",
+            "--mode=6755",
+            "--format=" + archive_format,
+            "-cf",
+            str(path),
+            "-C",
+            str(tmp_path),
+            "sparse.txt",
+        ],
+        check=True,
+        timeout=10,
+    )
+    with tarfile.open(path, "a") as archive:
+        item = _file("notes.txt", b"inert metadata fixture", mode=0o4755)
+        archive.addfile(item.info, io.BytesIO(item.payload))
+    original = path.read_bytes()
+    prepared = prepare_tar_bytes_for_hydration(original)
+    assert len(prepared) == len(original)
+    with tarfile.open(fileobj=io.BytesIO(prepared), mode="r:*") as archive:
+        assert archive.getmember("sparse.txt").sparse is not None
+        assert archive.getmember("sparse.txt").mode == 0o755
+        payload = archive.extractfile("sparse.txt")
+        assert payload is not None
+        assert payload.read() == sparse.read_bytes()
+        assert archive.getmember("notes.txt").mode == 0o755
+
+
+def test_hydration_rewrite_closes_temporary_output_on_copy_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = io.BytesIO(_tar_bytes(_file("notes.txt", b"notes", mode=0o4755)))
+    output = io.BytesIO()
+    monkeypatch.setattr(tar_utils.tempfile, "TemporaryFile", lambda: output)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("synthetic copy failure")
+
+    monkeypatch.setattr(tar_utils.shutil, "copyfileobj", fail)
+    with pytest.raises(OSError, match="synthetic copy failure"):
+        prepare_tar_for_hydration(source)
+    assert output.closed
+    assert not source.closed
+
+
+@pytest.mark.parametrize("archive_format", [tarfile.PAX_FORMAT, tarfile.GNU_FORMAT])
+def test_hydration_mode_rewrite_handles_extended_headers(archive_format: int) -> None:
+    source = io.BytesIO()
+    name = "long-directory/" * 20 + "notes.txt"
+    with tarfile.open(fileobj=source, mode="w", format=archive_format) as archive:
+        item = _file(name, b"synthetic notes", mode=0o4755)
+        item.info.uname = "synthetic-owner"
+        archive.addfile(item.info, io.BytesIO(item.payload))
+    raw = source.getvalue()
+    prepared = prepare_tar_bytes_for_hydration(raw)
+    assert len(prepared) == len(raw)
+    with tarfile.open(fileobj=io.BytesIO(prepared), mode="r:*") as archive:
+        member = archive.getmember(name)
+        assert member.mode == 0o755
+        assert member.uname == "synthetic-owner"
+        payload = archive.extractfile(member)
+        assert payload is not None
+        assert payload.read() == b"synthetic notes"
+
+
+def test_hydration_changes_only_mode_and_checksum_records() -> None:
+    source = io.BytesIO()
+    with tarfile.open(
+        fileobj=source, mode="w", pax_headers={"comment": "synthetic global"}
+    ) as archive:
+        for name, mode in [("first.txt", 0o4755), ("second.txt", 0o2640)]:
+            item = _file(name, b"synthetic data", mode=mode)
+            archive.addfile(item.info, io.BytesIO(item.payload))
+    original = source.getvalue()
+    prepared = prepare_tar_bytes_for_hydration(original)
+    masked_original = bytearray(original)
+    masked_prepared = bytearray(prepared)
+    with tarfile.open(fileobj=io.BytesIO(original), mode="r:*") as archive:
+        for member in archive.getmembers():
+            header = member.offset_data - tarfile.BLOCKSIZE
+            for start, end in [(100, 108), (148, 156)]:
+                masked_original[header + start : header + end] = b" " * (end - start)
+                masked_prepared[header + start : header + end] = b" " * (end - start)
+    assert masked_original == masked_prepared
+
+
+def test_hydration_mode_is_visible_to_system_tar_without_extraction(tmp_path: Path) -> None:
+    executable = shutil.which("tar")
+    if executable is None:
+        pytest.skip("A system TAR reader is required.")
+    raw = _tar_bytes(_file("notes.txt", b"synthetic notes", mode=0o6755))
+    path = tmp_path / "normalized.tar"
+    path.write_bytes(prepare_tar_bytes_for_hydration(raw))
+    result = subprocess.run(
+        [executable, "-tvf", str(path)], capture_output=True, text=True, check=True, timeout=10
+    )
+    assert result.stdout.startswith("-rwxr-xr-x")
+    assert "notes.txt" in result.stdout
+
+
+@pytest.mark.parametrize("codec_name", ["lzma", "compression.zstd"])
+@pytest.mark.parametrize("mode", [0o660, 0o6755])
+def test_hydration_retains_additional_stdlib_compression(codec_name: str, mode: int) -> None:
+    codec = pytest.importorskip(codec_name)
+    raw_tar = _tar_bytes(_file("notes.txt", b"inert compression fixture", mode=mode))
+    if codec_name == "lzma":
+        raw = codec.compress(raw_tar, format=codec.FORMAT_ALONE)
+    else:
+        # Zstandard readers also accept a leading skippable frame.
+        raw = b"\x50\x2a\x4d\x18\x04\x00\x00\x00skip" + codec.compress(raw_tar)
+    validate_tar_bytes(raw)
+    prepared = prepare_tar_bytes_for_hydration(raw)
+    if mode == 0o660:
+        assert prepared is raw
+    if codec_name == "lzma":
+        decoded = codec.decompress(prepared, format=codec.FORMAT_ALONE)
+    else:
+        decoded = codec.decompress(prepared)
+    with tarfile.open(fileobj=io.BytesIO(decoded), mode="r:") as archive:
+        member = archive.getmember("notes.txt")
+        assert member.mode == (0o755 if mode == 0o6755 else mode)
+        payload = archive.extractfile(member)
+        assert payload is not None
+        assert payload.read() == b"inert compression fixture"

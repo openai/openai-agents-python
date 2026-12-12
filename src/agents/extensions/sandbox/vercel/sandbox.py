@@ -72,7 +72,11 @@ from ....sandbox.util.retry import (
     exception_chain_has_status_code,
     retry_async,
 )
-from ....sandbox.util.tar_utils import UnsafeTarMemberError, validate_tarfile
+from ....sandbox.util.tar_utils import (
+    UnsafeTarMemberError,
+    prepare_tar_bytes_for_hydration,
+    validate_tarfile,
+)
 from ....sandbox.workspace_paths import coerce_posix_path, posix_path_as_path, sandbox_path_str
 from ._network_policy import NetworkPolicy
 from ._provider import DEFAULT_VERCEL_WAIT_FOR_RUNNING_TIMEOUT_S, ProviderSandbox as AsyncSandbox
@@ -1502,6 +1506,7 @@ class VercelSandboxSession(BaseSandboxSession):
         tar_command = ("tar", "xf", archive_path.as_posix(), "-C", root.as_posix())
         try:
             self._validate_tar_bytes(raw, allow_external_symlink_targets=False)
+            raw = prepare_tar_bytes_for_hydration(raw)
             await self.mkdir(root, parents=True)
             await self._write_files_with_retry([{"path": archive_path.as_posix(), "content": raw}])
             result = await self.exec(*tar_command, shell=False)

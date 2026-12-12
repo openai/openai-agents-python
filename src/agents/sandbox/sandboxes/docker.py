@@ -76,7 +76,12 @@ from ..util.retry import (
     exception_chain_has_status_code,
     retry_async,
 )
-from ..util.tar_utils import UnsafeTarMemberError, strip_tar_member_prefix, validate_tarfile
+from ..util.tar_utils import (
+    UnsafeTarMemberError,
+    prepare_tar_for_hydration,
+    strip_tar_member_prefix,
+    validate_tarfile,
+)
 from ..workspace_paths import (
     coerce_posix_path,
     posix_path_as_path,
@@ -1499,6 +1504,7 @@ class DockerSandboxSession(BaseSandboxSession):
                         tar,
                         allow_external_symlink_targets=False,
                     )
+                prepared = prepare_tar_for_hydration(cast(io.IOBase, archive))
             except UnsafeTarMemberError as e:
                 raise WorkspaceArchiveWriteError(
                     path=error_root,
@@ -1508,19 +1514,19 @@ class DockerSandboxSession(BaseSandboxSession):
             except (tarfile.TarError, OSError) as e:
                 raise WorkspaceArchiveWriteError(path=error_root, cause=e) from e
 
-            await self._exec_checked(
-                "mkdir",
-                "-p",
-                root.as_posix(),
-                error_cls=WorkspaceArchiveWriteError,
-                error_path=error_root,
-            )
-            archive.seek(0)
-            await self._stream_into_exec(
-                cmd=["tar", "-x", "-C", root.as_posix()],
-                stream=cast(io.IOBase, archive),
-                error_path=error_root,
-            )
+            with prepared:
+                await self._exec_checked(
+                    "mkdir",
+                    "-p",
+                    root.as_posix(),
+                    error_cls=WorkspaceArchiveWriteError,
+                    error_path=error_root,
+                )
+                await self._stream_into_exec(
+                    cmd=["tar", "-x", "-C", root.as_posix()],
+                    stream=prepared,
+                    error_path=error_root,
+                )
 
     def _schedule_rm_best_effort(self, path: Path) -> None:
         loop = asyncio.get_running_loop()

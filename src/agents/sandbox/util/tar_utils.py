@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import importlib
 import io
 import os
 import shutil
@@ -9,9 +10,9 @@ import sys
 import tarfile
 import tempfile
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
-from typing import cast
+from typing import BinaryIO, cast
 
 
 class UnsafeTarMemberError(ValueError):
@@ -214,6 +215,122 @@ def strip_tar_member_prefix(
     except BaseException:
         out.close()
         raise
+
+
+def prepare_tar_for_hydration(data: io.IOBase) -> io.IOBase:
+    """Suppress regular-file setuid/setgid bits in an already validated, seekable TAR.
+
+    Keep ownership and ordinary modes, including executable and group-write bits.
+    Directory setgid/sticky bits retain their workspace semantics. Archives without
+    regular-file privilege bits are returned unchanged and rewound. Otherwise return
+    a temporary TAR, copying payloads without buffering them in memory. The caller
+    must close the returned stream; the input remains caller-owned.
+    """
+
+    data.seek(0)
+    magic = data.read(6)
+    data.seek(0)
+    with tarfile.open(fileobj=data, mode="r:*") as source:
+        source_stream = cast(BinaryIO, source.fileobj)
+        members = source.getmembers()
+        if not any(member.isreg() and member.mode & 0o6000 for member in members):
+            data.seek(0)
+            return data
+
+        output = tempfile.TemporaryFile()
+        try:
+            # Keep the original archive records, including sparse maps and PAX metadata.
+            # Repacking extractfile() payloads would expand sparse holes on the host.
+            edits: list[tuple[int, bytes]] = []
+            for member in members:
+                if not (member.isreg() and member.mode & 0o6000):
+                    continue
+                offset = member.offset
+                while True:
+                    source_stream.seek(offset)
+                    header = bytearray(source_stream.read(tarfile.BLOCKSIZE))
+                    raw = tarfile.TarInfo.frombuf(bytes(header), source.encoding, source.errors)
+                    if raw.type in {
+                        tarfile.XHDTYPE,
+                        tarfile.XGLTYPE,
+                        tarfile.SOLARIS_XHDTYPE,
+                        tarfile.GNUTYPE_LONGNAME,
+                        tarfile.GNUTYPE_LONGLINK,
+                    }:
+                        # TarInfo.offset includes any preceding extended headers. Skip
+                        # their padded payloads to reach the member's own mode field.
+                        offset += tarfile.BLOCKSIZE * (
+                            1 + (raw.size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE
+                        )
+                        continue
+                    mode_header = tarfile.TarInfo()
+                    mode_header.mode = raw.mode & ~0o6000
+                    header[100:108] = mode_header.tobuf(format=tarfile.GNU_FORMAT)[100:108]
+                    header[148:156] = b" " * 8
+                    header[148:156] = f"{sum(header):06o}\0 ".encode("ascii")
+                    edits.append((offset, bytes(header)))
+                    break
+            source_stream.seek(0)
+            with ExitStack() as stack:
+                sink = cast(BinaryIO, output)
+                # Recompress compressed input directly, without staging an expanded TAR.
+                # Import only the codec already required to read this input.
+                codec_module = type(source.fileobj).__module__
+                if codec_module == "gzip":
+                    import gzip
+
+                    sink = cast(
+                        BinaryIO, stack.enter_context(gzip.GzipFile(fileobj=output, mode="wb"))
+                    )
+                elif codec_module == "bz2":
+                    import bz2
+
+                    sink = cast(BinaryIO, stack.enter_context(bz2.BZ2File(output, mode="w")))
+                elif codec_module == "lzma":
+                    import lzma
+
+                    compression_format = (
+                        lzma.FORMAT_XZ if magic.startswith(b"\xfd7zXZ\x00") else lzma.FORMAT_ALONE
+                    )
+                    sink = cast(
+                        BinaryIO,
+                        stack.enter_context(
+                            lzma.LZMAFile(output, mode="w", format=compression_format)
+                        ),
+                    )
+                elif source.fileobj is not data and sys.version_info >= (3, 14):
+                    # This codec is available to tarfile starting with Python 3.14.
+                    zstd = importlib.import_module("compression.zstd")
+                    if isinstance(source.fileobj, zstd.ZstdFile):
+                        sink = cast(BinaryIO, stack.enter_context(zstd.ZstdFile(output, mode="w")))
+                position = 0
+                for offset, edited_header in edits:
+                    remaining = offset - position
+                    while remaining:
+                        chunk = source_stream.read(min(io.DEFAULT_BUFFER_SIZE, remaining))
+                        if not chunk:
+                            raise tarfile.ReadError("unexpected end of data")
+                        sink.write(chunk)
+                        remaining -= len(chunk)
+                    source_stream.read(tarfile.BLOCKSIZE)
+                    sink.write(edited_header)
+                    position = offset + tarfile.BLOCKSIZE
+                shutil.copyfileobj(source_stream, sink)
+            output.seek(0)
+            return cast(io.IOBase, output)
+        except BaseException:
+            output.close()
+            raise
+
+
+def prepare_tar_bytes_for_hydration(raw: bytes) -> bytes:
+    """Apply the stream hydration mode policy to a provider's validated TAR bytes."""
+
+    with io.BytesIO(raw) as source:
+        with prepare_tar_for_hydration(source) as prepared:
+            if prepared is source:
+                return raw
+            return cast(bytes, prepared.read())
 
 
 def _simple_rebase_components(linkname: str, *, root: str) -> tuple[str, ...] | None:
