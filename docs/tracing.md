@@ -60,9 +60,9 @@ In addition, you can set up [custom trace processors](#custom-tracing-processors
 
 ## Long-running workers and immediate exports
 
-The default [`BatchTraceProcessor`][agents.tracing.processors.BatchTraceProcessor] exports traces in the background every few seconds, or sooner when the in-memory queue reaches its size trigger, and also performs a final flush when the process exits. In long-running workers such as Celery, RQ, Dramatiq, or FastAPI background tasks, this means traces are usually exported automatically without any extra code, but they may not appear in the Traces dashboard immediately after each job finishes.
+The default [`BatchTraceProcessor`][agents.tracing.processors.BatchTraceProcessor] queues a trace when it starts and each span when it ends. It exports batches every few seconds, sooner if the queue reaches its size threshold, and makes a final attempt on normal process exit. A trace can appear in the [Traces dashboard](https://platform.openai.com/traces) before its last span arrives.
 
-If you need an immediate delivery guarantee at the end of a unit of work, call [`flush_traces()`][agents.tracing.flush_traces] after the trace context exits.
+In a long-running worker, you can usually rely on background export. To send buffered data at the end of a job, call [`flush_traces()`][agents.tracing.flush_traces] after the `trace()` block exits. Flushing while an agent is still running leaves its unfinished spans for a later batch.
 
 ```python
 from agents import Runner, flush_traces, trace
@@ -99,7 +99,9 @@ async def run(prompt: str, background_tasks: BackgroundTasks):
     return {"status": "queued"}
 ```
 
-[`flush_traces()`][agents.tracing.flush_traces] blocks until currently buffered traces and spans are exported, so call it after `trace()` closes to avoid flushing a partially built trace. You can skip this call when the default export latency is acceptable.
+With the default processor, `flush_traces()` blocks until the export attempts finish. If the exporter exhausts its retries, it logs an error and drops the batch. The call can return normally even when delivery fails.
+
+If a span is missing, check the SDK logs for export errors or a full queue. An HTTP `204 No Content` response from `/v1/traces/ingest` means the service accepted that batch. The dashboard may take longer to display it. To check whether a tool succeeded, inspect the [tool result](results.md#input-next-turn-history-and-new-items) or the exception from the run.
 
 Disabling tracing prevents the default provider from creating new traces and spans, but it does not discard data that its processors already buffered. [`flush_traces()`][agents.tracing.flush_traces] continues to flush that buffered data after tracing has been disabled through `set_tracing_disabled(True)` or `OPENAI_AGENTS_DISABLE_TRACING=1`.
 
