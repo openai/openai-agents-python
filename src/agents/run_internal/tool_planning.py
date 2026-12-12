@@ -568,12 +568,12 @@ def _dedupe_processed_response_invocations(
     processed_response.shell_calls = [
         run
         for run in processed_response.shell_calls
-        if should_keep(run.tool_call, tool_name=run.shell_tool.name)
+        if should_keep(run.tool_call, tool_name=run._binding.name)
     ]
     processed_response.apply_patch_calls = [
         run
         for run in processed_response.apply_patch_calls
-        if should_keep(run.tool_call, tool_name=run.apply_patch_tool.name)
+        if should_keep(run.tool_call, tool_name=run._binding.name)
     ]
     processed_response.mcp_approval_requests = [
         run for run in processed_response.mcp_approval_requests if should_keep(run.request_item)
