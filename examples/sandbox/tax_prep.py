@@ -18,6 +18,7 @@ from agents.sandbox.entries import Dir, GitRepo, LocalFile
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from examples.sandbox.misc.example_support import write_export_file
 
 DATA_PATH = Path(__file__).resolve().parent / "data"
 W2_PATH = DATA_PATH / "sample_w2.pdf"
@@ -106,6 +107,7 @@ async def _copy_output_dir(
 
     pending_dirs = [remote_output_root]
     copied_files: list[Path] = []
+    written: set[tuple[int, int]] = set()
     while pending_dirs:
         current_dir = pending_dirs.pop()
         for entry in await session.ls(current_dir):
@@ -115,20 +117,15 @@ async def _copy_output_dir(
                 continue
 
             relative_path = entry_path.relative_to(remote_output_root)
-            local_path = destination_root / relative_path
-            local_path.parent.mkdir(parents=True, exist_ok=True)
-
             handle = await session.read(entry_path)
             try:
                 payload = handle.read()
             finally:
                 handle.close()
 
-            if isinstance(payload, str):
-                local_path.write_text(payload, encoding="utf-8")
-            else:
-                local_path.write_bytes(bytes(payload))
-            copied_files.append(local_path)
+            copied_files.append(
+                write_export_file(destination_root, relative_path, payload, written)
+            )
 
     return copied_files
 
@@ -233,7 +230,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--output-dir",
         default="tax-prep-results",
-        help="Local directory where files from sandbox output/ will be copied.",
+        help=(
+            "Use a trusted output directory. Existing files can be replaced. "
+            "If export fails, partial output can remain and the sandbox is still deleted."
+        ),
     )
     parser.add_argument(
         "--skills-repo",

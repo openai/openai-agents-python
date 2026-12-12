@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal, TypeAlias, cast
@@ -44,7 +45,6 @@ from agents.items import (
 )
 from agents.sandbox import Manifest
 from agents.sandbox.sandboxes.docker import DockerSandboxClient, DockerSandboxClientOptions
-from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
 from agents.sandbox.session import BaseSandboxClient, SandboxSession
 from agents.stream_events import (
     AgentUpdatedStreamEvent,
@@ -126,6 +126,11 @@ async def create_sandbox_client_and_session(
             options=DockerSandboxClientOptions(image=image),
         )
         return client, sandbox
+
+    if sys.platform == "win32":
+        raise SystemExit("The Unix-local sandbox is unavailable on Windows. Use --docker.")
+
+    from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
 
     client = UnixLocalSandboxClient()
     sandbox = await client.create(manifest=manifest)
