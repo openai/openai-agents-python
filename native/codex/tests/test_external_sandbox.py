@@ -30,7 +30,7 @@ def test_sandbox_rejects_unknown_isolation():
 
 
 @asynccontextmanager
-async def record_launches(box, *, started=None):
+async def record_launches(box, *, started=None, sandbox_denied=False):
     """Reject launches unless the isolated worker is collecting actual start replies."""
     launches = []
 
@@ -47,6 +47,30 @@ async def record_launches(box, *, started=None):
                     request = json.loads(raw)
                     if request.get("method") == "process/start":
                         launches.append(request["params"])
+                        if sandbox_denied:
+                            # Report a sandbox denial through the executor protocol.
+                            # No process runs, even if Core skips the retry prompt.
+                            process = {"processId": request["params"]["processId"]}
+                            await client.send(json.dumps({"id": request["id"], "result": process}))
+                            await client.send(
+                                json.dumps(
+                                    {
+                                        "method": "process/exited",
+                                        "params": {
+                                            **process,
+                                            "seq": 1,
+                                            "exitCode": 1,
+                                            "sandboxDenied": True,
+                                        },
+                                    }
+                                )
+                            )
+                            await client.send(
+                                json.dumps(
+                                    {"method": "process/closed", "params": {**process, "seq": 2}}
+                                )
+                            )
+                            continue
                         if started is not None:
                             starts.add(request["id"])
                             await executor.send(raw)
@@ -100,6 +124,33 @@ async def external_session(agent, box, launches, model):
         yield session
 
 
+def test_untrusted_command_needs_fresh_approval_to_retry_outside_sandbox(mock_model, workspace):
+    approvals = []
+
+    def review(request):
+        approvals.append(request)
+        return len(approvals) == 1
+
+    async def run():
+        agent = Agent(model="offline-test", approval_policy="untrusted", approval_handler=review)
+        async with local_sandbox(workspace) as executor:
+            async with record_launches(executor, sandbox_denied=True) as (box, launches):
+                mock_model.call("exec_command", {"cmd": "touch marker"}, call_id="write")
+                mock_model.reply("Done.")
+                await agent.run("Create a marker.", environment=box)
+                assert len(launches) == 1
+                assert launches[0]["sandbox"]["permissions"]["type"] == "managed"
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
+    assert [r.call_id for r in approvals] == ["write", "write"]
+    assert approvals[0].details["approval_id"] != approvals[1].details["approval_id"]
+    assert [r.details["sandbox_permissions"] for r in approvals] == [
+        "use_default",
+        "require_escalated",
+    ]
+    assert [r.details["effective_sandbox"] for r in approvals] == ["workspace-write", "none"]
+
+
 def test_external_isolation_comes_from_the_live_binding(mock_model, workspace):
     # The relay preserves native policy decisions while rejecting every process launch.
     async def run():
@@ -145,7 +196,7 @@ def test_external_isolation_keeps_untrusted_command_denial(mock_model, workspace
     approvals = []
 
     def deny(request):
-        approvals.append((request.kind, request.call_id))
+        approvals.append((request.kind, request.call_id, request.details["effective_sandbox"]))
         return False
 
     async def run():
@@ -159,7 +210,7 @@ def test_external_isolation_keeps_untrusted_command_denial(mock_model, workspace
                 assert launches == []
 
     asyncio.run(asyncio.wait_for(run(), timeout=30))
-    assert approvals == [("command", "denied")]
+    assert approvals == [("command", "denied", "external")]
 
 
 async def run_external_command(workspace, model):
