@@ -646,13 +646,14 @@ def _resolve_default_codex_api_key(options: CodexOptions | None) -> str | None:
         return options.api_key
 
     env_override = options.env if options is not None else None
-    if env_override:
+    if env_override is not None:
         env_codex = env_override.get("CODEX_API_KEY")
         if env_codex:
             return env_codex
         env_openai = env_override.get("OPENAI_API_KEY")
         if env_openai:
             return env_openai
+        return None
 
     env_codex = os.environ.get("CODEX_API_KEY")
     if env_codex:
