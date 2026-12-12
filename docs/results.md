@@ -34,7 +34,7 @@ The [`final_output`][agents.result.RunResultBase.final_output] property contains
 
 If [tool use behavior](agents.md#tool-use-behavior) ends the run with a tool result, for example with `stop_on_first_tool`, the SDK skips the model step that parses the answer using `output_type`. For a custom `output_type`, validate the tool result yourself before treating `final_output` as that type.
 
-Output guardrails run before the caller receives the result. If an output guardrail expects a Pydantic model, have the tool return a validated model instance. Check the output type in the guardrail before reading model fields, because tool errors can produce a string instead. `final_output_as()` does not parse or convert the value.
+Output guardrails run before the run finishes. If an output guardrail expects a Pydantic model, have the tool return a validated model instance. Check the output type in the guardrail before reading model fields, because tool errors can produce a string instead. `final_output_as()` does not parse or convert the value.
 
 !!! note
 
