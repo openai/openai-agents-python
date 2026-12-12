@@ -10,8 +10,10 @@ from agents.sandbox import Manifest
 from agents.sandbox.entries import File
 
 
-def export_file_path(output_dir: Path, relative_path: Path) -> Path:
-    """Check a sandbox file's destination just before writing to a trusted host directory."""
+def write_export_file(
+    output_dir: Path, relative_path: Path, payload: bytes | str, written: set[tuple[int, int]]
+) -> Path:
+    """Write to a trusted output directory without replacing another file from this export."""
     if relative_path.anchor or not relative_path.parts or ".." in relative_path.parts:
         raise ValueError("Invalid relative path for export")
     if os.name == "nt":
@@ -25,15 +27,27 @@ def export_file_path(output_dir: Path, relative_path: Path) -> Path:
                 raise ValueError("Cannot export a reserved Windows filename")
 
     target = output_dir / relative_path
-    if not target.resolve().is_relative_to(output_dir.resolve(strict=True)):
+    # Windows path equality ignores case even when the volume distinguishes two directories.
+    root_parts = output_dir.resolve(strict=True).parts
+    if target.resolve().parts[: len(root_parts)] != root_parts:
         raise ValueError("Cannot export outside the output directory")
     try:
         existing = target.stat()
     except FileNotFoundError:
-        return target
-    # A hard link can change a second file even when the path resolves inside the root.
-    if not stat.S_ISREG(existing.st_mode) or existing.st_nlink > 1:
-        raise ValueError("Cannot export over a special file or a hard link")
+        target.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        if not stat.S_ISREG(existing.st_mode) or existing.st_nlink > 1:
+            raise ValueError("Cannot export over a special file or a hard link")
+        # Case aliases, short names and symlinks can reach the same local file.
+        if (existing.st_dev, existing.st_ino) in written:
+            raise ValueError("Cannot export two paths to the same file")
+
+    if isinstance(payload, str):
+        target.write_text(payload, encoding="utf-8")
+    else:
+        target.write_bytes(bytes(payload))
+    saved = target.stat()
+    written.add((saved.st_dev, saved.st_ino))
     return target
 
 

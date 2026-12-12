@@ -452,6 +452,7 @@ class _RecordedListingSession(_ListingSession):
     def __init__(self, listing: bytes) -> None:
         super().__init__(Path("/workspace"))
         self.listing = listing
+        self.payloads: dict[str, bytes] = {}
 
     async def _exec_run(
         self,
@@ -467,8 +468,84 @@ class _RecordedListingSession(_ListingSession):
         if cmd[0] == "sh":
             return ExecResult(stdout=self.listing, stderr=b"", exit_code=0)
         if cmd[0] == "cat":
-            return ExecResult(stdout=b"payload", stderr=b"", exit_code=0)
+            return ExecResult(
+                stdout=self.payloads.get(cmd[-1], b"payload"), stderr=b"", exit_code=0
+            )
         raise AssertionError(f"Unexpected command: {cmd[0]}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("example", ["tax", "website"])
+async def test_export_preserves_distinct_files_or_stops_before_overwriting_an_alias(
+    tmp_path: Path, example: str
+) -> None:
+    from examples.sandbox.tutorials.vision_website_clone.main import copy_site_output_dir
+
+    root = "/workspace/output" if example == "tax" else "/workspace/output/site"
+    first, second = "report\u2028A.txt", "report\u2028a.txt"
+    session = _RecordedListingSession(
+        _record(f"{root}/{first}".encode()) + _record(f"{root}/{second}".encode())
+    )
+    session.payloads = {f"{root}/{first}": b"first", f"{root}/{second}": b"second"}
+    # Probe the destination volume. Windows supports case-sensitive directories, too.
+    (tmp_path / first).write_bytes(b"previous export")
+    aliases = (tmp_path / second).exists()
+
+    async def export() -> list[Path]:
+        if example == "tax":
+            return await _copy_output_dir(session=session, destination_root=tmp_path)
+        return await copy_site_output_dir(session=session, output_dir=tmp_path)
+
+    if aliases:
+        with pytest.raises(ValueError, match="same file"):
+            await export()
+    else:
+        assert await export() == [tmp_path / first, tmp_path / second]
+        assert (tmp_path / second).read_bytes() == b"second"
+    assert (tmp_path / first).read_bytes() == b"first"
+
+
+@requires_posix_shell
+@pytest.mark.asyncio
+async def test_export_cannot_overwrite_a_previous_copy_through_a_directory_link(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    source = workspace / "output"
+    for name in ("first", "second"):
+        (source / name).mkdir(parents=True)
+        (source / name / "result.txt").write_text(name, encoding="utf-8")
+    output = tmp_path / "host"
+    (output / "first").mkdir(parents=True)
+    (output / "second").symlink_to("first", target_is_directory=True)
+
+    with pytest.raises(ValueError, match="same file"):
+        await _copy_output_dir(session=_ListingSession(workspace), destination_root=output)
+    # Directories are visited in reverse listing order.
+    assert (output / "first/result.txt").read_text(encoding="utf-8") == "second"
+
+
+@pytest.mark.asyncio
+async def test_review_artifact_cannot_replace_an_exported_site_file(tmp_path: Path) -> None:
+    from examples.sandbox.tutorials.vision_website_clone.main import (
+        copy_review_artifacts,
+        copy_site_output_dir,
+    )
+
+    site_file = "/workspace/output/site/visual-notes.md"
+    session = _RecordedListingSession(_record(site_file.encode()))
+    session.payloads = {site_file: b"site", "/workspace/output/visual-notes.md": b"review"}
+    written: set[tuple[int, int]] = set()
+    await copy_site_output_dir(session=session, output_dir=tmp_path, written=written)
+
+    with pytest.raises(ValueError, match="same file"):
+        await copy_review_artifacts(
+            session=session,
+            output_dir=tmp_path,
+            written=written,
+            remote_artifacts=(Path("output/visual-notes.md"),),
+        )
+    assert (tmp_path / "visual-notes.md").read_bytes() == b"site"
 
 
 @pytest.mark.asyncio
