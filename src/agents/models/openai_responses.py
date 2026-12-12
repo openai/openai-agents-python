@@ -93,6 +93,7 @@ from ..util._json import _to_dump_compatible
 from ..version import __version__
 from ._openai_retry import get_openai_retry_advice
 from ._openai_websocket import (
+    _filter_openai_websocket_handshake_tracebacks,
     await_openai_websocket_handshake,
     get_openai_websocket_logger,
     merge_openai_client_websocket_headers,
@@ -671,6 +672,9 @@ class OpenAIResponsesModel(Model):
                 ):
                     span_response.span_data._response_id = response.id
             except asyncio.CancelledError:
+                # WebSocket settings can contain handshake credentials; drop our local reference.
+                if isinstance(self, OpenAIResponsesWSModel):
+                    del model_settings
                 record_current_task_model_timeout_on_span(
                     span_response,
                     message="Error getting response",
@@ -678,6 +682,8 @@ class OpenAIResponsesModel(Model):
                 )
                 raise
             except Exception as e:
+                if isinstance(self, OpenAIResponsesWSModel):
+                    del model_settings
                 if isinstance(e, ModelBehaviorError) and e._terminal_usage is not None:
                     span_response.span_data.usage = model_usage_to_span_usage(e._terminal_usage)
                 span_response.set_error(
@@ -840,6 +846,8 @@ class OpenAIResponsesModel(Model):
                     span_response.span_data.response = final_response
                     span_response.span_data.input = input
             except asyncio.CancelledError:
+                if isinstance(self, OpenAIResponsesWSModel):
+                    del model_settings
                 record_current_task_model_timeout_on_span(
                     span_response,
                     message="Error streaming response",
@@ -847,6 +855,8 @@ class OpenAIResponsesModel(Model):
                 )
                 raise
             except Exception as e:
+                if isinstance(self, OpenAIResponsesWSModel):
+                    del model_settings
                 span_response.set_error(
                     SpanError(
                         message="Error streaming response",
@@ -1201,15 +1211,28 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         self._ws_client_close_generation = 0
 
     def _uses_official_openai_endpoint(self) -> bool:
-        base_url = prepare_openai_client_websocket_base_url(
-            self._client,
-            context="Responses websocket",
-        )
+        try:
+            base_url = prepare_openai_client_websocket_base_url(
+                self._client,
+                context="Responses websocket",
+            )
+        except BaseException as error:
+            _filter_openai_websocket_handshake_tracebacks(error, redact_url_errors=True)
+            # Keep the filtered traceback on Python 3.10 as well as 3.11+.
+            raise BaseException.with_traceback(error, error.__traceback__)  # noqa: B904
         return is_official_openai_base_url(base_url, websocket=True)
 
     def _supports_default_prompt_cache_key(self) -> bool:
         if self._client.websocket_base_url is not None:
-            return is_official_openai_base_url(self._client.websocket_base_url, websocket=True)
+            try:
+                return is_official_openai_base_url(self._client.websocket_base_url, websocket=True)
+            except BaseException as error:
+                _filter_openai_websocket_handshake_tracebacks(
+                    error,
+                    redact_url_errors=True,
+                    additional_owned_modules=("agents.models.openai_client_utils",),
+                )
+                raise BaseException.with_traceback(error, error.__traceback__)  # noqa: B904
         return super()._supports_default_prompt_cache_key()
 
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
@@ -1358,6 +1381,8 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             prompt=prompt,
         )
 
+        # No await below needs the caller's settings object.
+        del model_settings
         events = self._iter_websocket_response_events(create_kwargs)
         create_kwargs = {}
         if stream:
@@ -1373,10 +1398,19 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             elif event_type in {"response.incomplete", "response.failed"}:
                 terminal_event_type = cast(str, event_type)
                 terminal_response = getattr(event, "response", None)
-                raise response_terminal_failure_error(
+                terminal_failure_error = response_terminal_failure_error(
                     terminal_event_type,
                     terminal_response if isinstance(terminal_response, Response) else None,
                 )
+
+                # Close the owned iterator without advancing past a failed terminal event.
+                try:
+                    await self._close_stream_allowing_background_completion(events)
+                except Exception as exc:
+                    log_model_action_debug(
+                        logger, "Ignoring stream cleanup error after terminal event", exc
+                    )
+                raise terminal_failure_error
 
         if final_response is None:
             terminal_event_hint = (
@@ -1392,37 +1426,40 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
     async def _iter_websocket_response_events(
         self, create_kwargs: dict[str, Any]
     ) -> AsyncIterator[ResponseStreamEvent]:
-        request_timeout = create_kwargs.get("timeout", omit)
-        if _is_openai_omitted_value(request_timeout):
-            request_timeout = getattr(self._client, "timeout", None)
-        request_timeouts = self._get_websocket_request_timeouts(request_timeout)
-        request_close_generation = self._ws_client_close_generation
         request_lock = self._get_ws_request_lock()
-        if request_timeouts.lock == 0 and not request_lock.locked():
-            # `wait_for(..., timeout=0)` can time out before an uncontended acquire runs.
-            await request_lock.acquire()
-        elif request_timeouts.lock == 0:
-            acquire = asyncio.create_task(request_lock.acquire())
-            try:
-                await self._await_websocket_with_timeout(
-                    acquire, request_timeouts.lock, "request lock wait"
-                )
-            except asyncio.CancelledError:
-                # The waiter may already own the lock when cancellation reaches this request.
-                acquire.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await acquire
-                    request_lock.release()
-                raise
-        else:
-            await self._await_websocket_with_timeout(
-                request_lock.acquire(),
-                request_timeouts.lock,
-                "request lock wait",
-            )
+        lock_acquired = False
         try:
-            request_frame, ws_url, request_headers = await self._prepare_websocket_request(
-                create_kwargs
+            request_timeout = create_kwargs.get("timeout", omit)
+            if _is_openai_omitted_value(request_timeout):
+                request_timeout = getattr(self._client, "timeout", None)
+            request_timeouts = self._get_websocket_request_timeouts(request_timeout)
+            request_close_generation = self._ws_client_close_generation
+            if request_timeouts.lock == 0 and not request_lock.locked():
+                # `wait_for(..., timeout=0)` can time out before an uncontended acquire runs.
+                await request_lock.acquire()
+            elif request_timeouts.lock == 0:
+                acquire = asyncio.create_task(request_lock.acquire())
+                try:
+                    await self._await_websocket_with_timeout(
+                        acquire, request_timeouts.lock, "request lock wait"
+                    )
+                except asyncio.CancelledError:
+                    # The waiter may already own the lock when cancellation reaches this request.
+                    acquire.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await acquire
+                        request_lock.release()
+                    raise
+            else:
+                await self._await_websocket_with_timeout(
+                    request_lock.acquire(),
+                    request_timeouts.lock,
+                    "request lock wait",
+                )
+            lock_acquired = True
+            request_frame, ws_url, request_headers = await await_openai_websocket_handshake(
+                lambda: self._prepare_websocket_request(create_kwargs),
+                redact_url_errors=True,
             )
             retry_pre_event_disconnect = _should_retry_pre_event_websocket_disconnect()
             while True:
@@ -1557,7 +1594,8 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             create_kwargs = {}
             request_headers = {}
             ws_url = ""
-            request_lock.release()
+            if lock_acquired:
+                request_lock.release()
 
     def _should_wrap_pre_event_websocket_disconnect(self, exc: Exception) -> bool:
         if isinstance(exc, UserError):
@@ -1857,7 +1895,9 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             connect_kwargs["max_size"] = self._websocket_options["max_size"]
 
         try:
-            return await await_openai_websocket_handshake(lambda: connect(ws_url, **connect_kwargs))
+            return await await_openai_websocket_handshake(
+                lambda: connect(ws_url, **connect_kwargs), redact_url_errors=True
+            )
         finally:
             headers = {}
             connect_kwargs = {}

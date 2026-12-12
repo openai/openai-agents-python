@@ -358,7 +358,12 @@ async def test_connection_constructor_failure_has_no_owned_authorization_locals(
             )
         else:
             await _call(surface, client, [])
-    assert caught.value.uri.startswith("ftp://example.invalid/")
+    if surface == "responses":
+        assert caught.value.uri == "<redacted endpoint>"
+        assert caught.value.msg == "scheme isn't ws or wss"
+        assert caught.value.args == (caught.value.uri, caught.value.msg)
+    else:
+        assert caught.value.uri.startswith("ftp://example.invalid/")
     _assert_no_owned_handshake_material(caught.value)
 
 

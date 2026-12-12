@@ -14,6 +14,31 @@ from ..exceptions import UserError
 _T = TypeVar("_T")
 
 
+def _redact_owned_url_parser_error(error: BaseException) -> None:
+    """Keep parser exception types and safe reasons without rejected component data."""
+    if isinstance(error, UnicodeDecodeError):
+        error.object = b"<redacted endpoint>"
+        error.args = (error.encoding, error.object, error.start, error.end, error.reason)
+    elif isinstance(error, UnicodeEncodeError):
+        error.object = "<redacted endpoint>"
+        error.args = (error.encoding, error.object, error.start, error.end, error.reason)
+    elif type(error) is httpx2.InvalidURL:
+        # These parsers put the rejected host or port after the reason's colon.
+        error.args = (str(error).split(":", 1)[0],)
+    elif type(error).__module__ == "idna.core":
+        error.args = ("Invalid IDNA hostname",)
+    elif type(error).__module__ == "ipaddress":
+        error.args = ("Invalid IP address",)
+    elif type(error) is ValueError:
+        message = str(error)
+        if message.startswith("netloc ") and message.endswith(
+            " contains invalid characters under NFKC normalization"
+        ):
+            error.args = ("URL netloc contains invalid characters under NFKC normalization",)
+        elif message not in ("Invalid IPv6 URL", "Invalid IPvFuture URL"):
+            error.args = ("Invalid URL component",)
+
+
 class _OpenAIWebSocketLoggerAdapter(logging.LoggerAdapter):  # type: ignore[type-arg]
     """Prevent the WebSocket dependency from logging sensitive connection data."""
 
@@ -34,11 +59,17 @@ def get_openai_websocket_logger() -> logging.LoggerAdapter[logging.Logger]:
     return _OPENAI_WEBSOCKET_LOGGER
 
 
-def _filter_openai_websocket_handshake_tracebacks(error: BaseException) -> None:
+def _filter_openai_websocket_handshake_tracebacks(
+    error: BaseException,
+    *,
+    redact_url_errors: bool = False,
+    additional_owned_modules: tuple[str, ...] = (),
+) -> None:
     """Remove owned handshake prefixes while preserving application tracebacks.
 
     Stop at the first application frame. Its remaining traceback and existing
     cause/context belong to that application and must remain intact.
+    Responses can additionally redact entirely owned URI/parser exception data.
     """
     owned_modules = {
         __name__,
@@ -49,6 +80,14 @@ def _filter_openai_websocket_handshake_tracebacks(error: BaseException) -> None:
         "socket",
         "ssl",
     }
+    parser_modules = {
+        "httpx2._urls",
+        "httpx2._urlparse",
+        "websockets.uri",
+        "urllib.parse",
+        "idna.core",
+        "ipaddress",
+    }
     pending = [error]
     seen: set[int] = set()
     while pending:
@@ -57,11 +96,14 @@ def _filter_openai_websocket_handshake_tracebacks(error: BaseException) -> None:
             continue
         seen.add(id(current))
         remaining = current.__traceback__
+        from_url_parser = False
         while remaining is not None:
             namespace = remaining.tb_frame.f_globals
             name = namespace.get("__name__")
             if type(name) is not str or not (
                 name in owned_modules
+                or name in additional_owned_modules
+                or (redact_url_errors and name in parser_modules)
                 or name == "websockets"
                 or name.startswith("websockets.")
                 or name == "asyncio"
@@ -71,21 +113,32 @@ def _filter_openai_websocket_handshake_tracebacks(error: BaseException) -> None:
             module = sys.modules.get(name)
             if module is None or vars(module) is not namespace:
                 break
+            from_url_parser = from_url_parser or name in parser_modules
             remaining = remaining.tb_next
         BaseException.with_traceback(current, remaining)
         if remaining is None:
+            if redact_url_errors and from_url_parser:
+                _redact_owned_url_parser_error(current)
+            if redact_url_errors and type(current).__module__ == "websockets.exceptions":
+                from websockets.exceptions import InvalidURI
+
+                if type(current) is InvalidURI:
+                    current.uri = "<redacted endpoint>"
+                    current.args = (current.uri, current.msg)
             if current.__cause__ is not None:
                 pending.append(current.__cause__)
             if current.__context__ is not None:
                 pending.append(current.__context__)
 
 
-async def await_openai_websocket_handshake(factory: Callable[[], Awaitable[_T]]) -> _T:
+async def await_openai_websocket_handshake(
+    factory: Callable[[], Awaitable[_T]], *, redact_url_errors: bool = False
+) -> _T:
     """Run connection setup without retaining owned handshake traceback locals."""
     try:
         return await factory()
     except BaseException as error:
-        _filter_openai_websocket_handshake_tracebacks(error)
+        _filter_openai_websocket_handshake_tracebacks(error, redact_url_errors=redact_url_errors)
         # Explicitly use the filtered traceback on Python 3.10 as well as 3.11+.
         raise BaseException.with_traceback(error, error.__traceback__)  # noqa: B904
     finally:
