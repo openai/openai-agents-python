@@ -565,6 +565,10 @@ def test_trace_provider_force_flush_and_shutdown_default_to_noops():
     provider = MinimalProvider()
     provider.force_flush()
     provider.shutdown()
+    with pytest.raises(NotImplementedError, match="processor inspection"):
+        provider.get_processors()
+    with pytest.raises(NotImplementedError, match="processor removal"):
+        provider.remove_processor(mock_processor())
 
 
 def test_get_trace_provider_force_flush_flushes_default_processor(mocked_exporter):

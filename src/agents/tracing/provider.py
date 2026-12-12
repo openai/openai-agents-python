@@ -115,6 +115,17 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
         with self._lock:
             self._processors = tuple(processors)
 
+    def get_processors(self) -> tuple[TracingProcessor, ...]:
+        """Return an immutable snapshot of registered processors."""
+        return self._processors
+
+    def remove_processor(self, processor: TracingProcessor) -> None:
+        """Remove all registrations of this exact processor instance."""
+        with self._lock:
+            remaining = tuple(item for item in self._processors if item is not processor)
+            if len(remaining) != len(self._processors):
+                self._processors = remaining
+
     def on_trace_start(self, trace: Trace) -> None:
         """
         Called when a trace is started.
@@ -259,6 +270,22 @@ class TraceProvider(ABC):
     def set_processors(self, processors: list[TracingProcessor]) -> None:
         """Replace the list of processors with ``processors``."""
 
+    def get_processors(self) -> tuple[TracingProcessor, ...]:
+        """Return a snapshot of registered processors, in registration order.
+
+        Custom providers can override this optional method to support inspection.
+        Existing providers remain usable without implementing it.
+        """
+        raise NotImplementedError("This trace provider does not support processor inspection")
+
+    def remove_processor(self, processor: TracingProcessor) -> None:
+        """Remove all registrations of this exact instance, without shutting it down.
+
+        Custom providers can override this optional method to support removal.
+        Existing providers remain usable without implementing it.
+        """
+        raise NotImplementedError("This trace provider does not support processor removal")
+
     @abstractmethod
     def get_current_trace(self) -> Trace | None:
         """Return the currently active trace, if any."""
@@ -353,6 +380,19 @@ class DefaultTraceProvider(TraceProvider):
         Set the list of processors. This will replace the current list of processors.
         """
         self._multi_processor.set_processors(processors)
+
+    def get_processors(self) -> tuple[TracingProcessor, ...]:
+        """Return a snapshot of registered processors, in registration order."""
+        return self._multi_processor.get_processors()
+
+    def remove_processor(self, processor: TracingProcessor) -> None:
+        """Remove all registrations of this instance without flushing or shutting it down.
+
+        Missing instances are ignored. Remove processors between traces: removal
+        does not wait for callbacks already in progress or balance active traces/spans.
+        The processor's owner remains responsible for its cleanup.
+        """
+        self._multi_processor.remove_processor(processor)
 
     def get_current_trace(self) -> Trace | None:
         """
