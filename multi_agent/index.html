@@ -5125,12 +5125,13 @@
 </tr>
 <tr>
 <td>Handoffs</td>
-<td>A triage agent routes the conversation to a specialist, and that specialist becomes the active agent for the rest of the turn.</td>
+<td>A triage agent routes the conversation to a specialist, and that specialist stays active until another handoff or the end of the run.</td>
 <td>You want the specialist to respond directly, keep prompts focused, or have the handoff switch the active instructions without requiring the manager to narrate the result.</td>
 </tr>
 </tbody>
 </table>
-<p>Use <strong>agents as tools</strong> when a specialist should help with a bounded subtask but should not take over the user-facing conversation. Use <strong>handoffs</strong> when routing itself is part of the workflow and you want the chosen specialist to own the remainder of the current turn.</p>
+<p>Use <strong>agents as tools</strong> when a specialist should help with a bounded subtask but should not take over the user-facing conversation. Use <strong>handoffs</strong> when routing itself is part of the workflow and you want to transfer control of the conversation to the chosen specialist.</p>
+<p>A handoff does not automatically return control to the previous agent. To return control in the same run, register a handoff back and instruct the specialist to request it before producing final output. The <a href="https://github.com/openai/openai-agents-python/blob/main/examples/customer_service/main.py">customer service example</a> registers return handoffs with <code>handoffs.append(...)</code>. Registration makes the handoff available; the model still decides whether to request it. Once an agent produces <a href="../running_agents/#the-agent-loop">final output</a>, the run ends.</p>
 <p>You can also combine the two. A triage agent might hand off to a specialist, and that specialist can still call other agents as tools for narrow subtasks.</p>
 <p>This pattern is great when the task is open-ended and you want to rely on the intelligence of an LLM. The most important tactics here are:</p>
 <ol>
