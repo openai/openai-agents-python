@@ -1558,6 +1558,7 @@ class VercelSandboxClient(BaseSandboxClient[VercelSandboxClientOptions]):
     """Vercel-backed sandbox client."""
 
     backend_id = "vercel"
+    _workspace_log_fields = ("project_id", "team_id", "sandbox_id", "sandbox_name")
     _instrumentation: Instrumentation
     _token: str | None
     _project_id: str | None
@@ -1587,6 +1588,7 @@ class VercelSandboxClient(BaseSandboxClient[VercelSandboxClientOptions]):
         *,
         instrumentation: Instrumentation | None = None,
     ) -> SandboxSession:
+        self._bind_workspace_log(inner)
         return _VercelSandboxSessionWrapper(
             inner,
             instrumentation=instrumentation,

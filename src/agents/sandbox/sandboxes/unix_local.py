@@ -1552,6 +1552,7 @@ class UnixLocalSandboxClient(BaseSandboxClient[UnixLocalSandboxClientOptions | N
     """
 
     backend_id = "unix_local"
+    _workspace_log_fields = ()
     supports_default_options = True
     _instrumentation: Instrumentation
 

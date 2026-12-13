@@ -1684,6 +1684,7 @@ class E2BSandboxSession(BaseSandboxSession):
 
 class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
     backend_id = "e2b"
+    _workspace_log_fields = ("sandbox_id", "sandbox_type")
     _instrumentation: Instrumentation
 
     def __init__(

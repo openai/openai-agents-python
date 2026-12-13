@@ -202,6 +202,7 @@ class BaseSandboxSession(abc.ABC):
     _dependencies: Dependencies | None = None
     _dependencies_closed: bool = False
     _runtime_persist_workspace_skip_relpaths: set[Path] | None = None
+    _workspace_log_scope: tuple[tuple[object, ...], tuple[object, ...]] | None = None
     _pre_stop_hooks: list[Callable[[], Awaitable[None]]] | None = None
     _pre_stop_hooks_ran: bool = False
     _pre_stop_hooks_failed: bool = False

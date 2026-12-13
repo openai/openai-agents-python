@@ -1074,6 +1074,7 @@ class BlaxelSandboxClient(BaseSandboxClient["BlaxelSandboxClientOptions"]):
     """Blaxel sandbox client managing sandbox lifecycle via the Blaxel SDK."""
 
     backend_id = "blaxel"
+    _workspace_log_fields = ("sandbox_name", "sandbox_url")
     _instrumentation: Instrumentation
     _token: str | None
 

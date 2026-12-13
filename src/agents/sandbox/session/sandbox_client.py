@@ -3,6 +3,7 @@ from __future__ import annotations
 import abc
 from collections.abc import Mapping
 from typing import Any, ClassVar, Generic, TypeVar, cast
+from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, ConfigDict, model_serializer
 
@@ -20,6 +21,7 @@ from .sandbox_session import SandboxSession
 from .sandbox_session_state import (
     REDACTED_HOST_PATH_GRANT_PATHS_KEY,
     SandboxSessionState,
+    _WorkspaceLogOwner,
 )
 
 SandboxClientOptionsClass = type["BaseSandboxClientOptions"]
@@ -110,6 +112,25 @@ class BaseSandboxClient(abc.ABC, Generic[ClientOptionsT]):
     backend_id: str
     supports_default_options: bool = False
     _dependencies: Dependencies | None = None
+    _workspace_log_fields: ClassVar[tuple[str, ...]]
+    # A copied client must neither inherit another client's pending logs nor keep them alive.
+    _workspace_log_clients: ClassVar[WeakKeyDictionary[object, _WorkspaceLogOwner]] = (
+        WeakKeyDictionary()
+    )
+
+    def _bind_workspace_log(self, inner: BaseSandboxSession) -> None:
+        # Only a concrete client that declares its destination fields can resume a buffer.
+        # A subclass may use a different transport, even for the same saved IDs.
+        fields = vars(type(self)).get("_workspace_log_fields")
+        if fields is None:
+            return
+        client_owner = self._workspace_log_clients.setdefault(self, _WorkspaceLogOwner())
+        state = inner.state
+        destination = tuple(getattr(state, field) for field in fields)
+        inner._workspace_log_scope = (
+            (client_owner, state._workspace_log_owner),
+            (state.session_id, state.manifest.root, destination),
+        )
 
     def _resolve_dependencies(self) -> Dependencies | None:
         if self._dependencies is None:
@@ -126,6 +147,7 @@ class BaseSandboxClient(abc.ABC, Generic[ClientOptionsT]):
     ) -> SandboxSession:
         # Always return the instrumented wrapper so callers get consistent events and dependency
         # lifecycle handling regardless of which backend created the inner session.
+        self._bind_workspace_log(inner)
         return SandboxSession(
             inner,
             instrumentation=instrumentation,

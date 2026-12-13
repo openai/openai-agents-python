@@ -3,11 +3,16 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import sys
+from copy import copy
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
+from agents.sandbox import LocalSnapshotSpec
 from agents.sandbox.errors import WorkspaceArchiveReadError
+from agents.sandbox.manifest import Manifest
 from agents.sandbox.session import (
     CallbackSink,
     ChainedSink,
@@ -71,6 +76,155 @@ def event(session: BaseSandboxSession, marker: str) -> SandboxSessionStartEvent:
         span_id=marker,
         data={"sentinel": marker},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix local sandbox is Unix-specific")
+@pytest.mark.parametrize("with_snapshot", [False, True])
+async def test_workspace_audit_survives_unix_local_close_and_resume(
+    tmp_path: Path, with_snapshot: bool
+) -> None:
+    from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
+
+    root = tmp_path / "workspace"
+    instrumentation = Instrumentation(sinks=[WorkspaceJsonlSink()])
+    client = UnixLocalSandboxClient(inherit_host_environment=False, instrumentation=instrumentation)
+    first = await client.create(
+        manifest=Manifest(root=str(root)),
+        snapshot=LocalSnapshotSpec(base_path=tmp_path / "snapshots") if with_snapshot else None,
+    )
+    async with first:
+        await first.write(Path("first"), io.BytesIO(b"saved"))
+    assert (root / "first").read_bytes() == b"saved"
+    if with_snapshot:
+        (root / "first").write_bytes(b"changed after snapshot")
+
+    # Closing can leave accepted events buffered while the workspace is stopped.
+    resumed = await client.resume(first.state)
+    assert resumed.state.session_id == first.state.session_id
+    async with resumed:
+        assert (root / "first").read_bytes() == b"saved"
+        await resumed.write(Path("second"), io.BytesIO(b"new"))
+        await resumed.stop()
+        await instrumentation.flush()
+        assert (root / "first").read_bytes() == b"saved"
+        assert (root / "second").read_bytes() == b"new"
+        log = root / "logs" / f"events-{first.state.session_id}.jsonl"
+        records = [json.loads(line) for line in log.read_bytes().splitlines()]
+        assert all(record["session_id"] == str(first.state.session_id) for record in records)
+        assert any(record["op"] == "shutdown" and record["phase"] == "finish" for record in records)
+        for path in ("first", "second"):
+            assert [
+                record["phase"]
+                for record in records
+                if record["op"] == "write" and record["data"].get("path") == path
+            ] == ["start", "finish"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix local sandbox is Unix-specific")
+@pytest.mark.parametrize("change", ["round_trip", "root", "session_id"])
+async def test_pending_audit_requires_the_same_live_local_workspace(
+    tmp_path: Path, change: str
+) -> None:
+    from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
+
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    root = tmp_path / "workspace"
+    first = await client.create(manifest=Manifest(root=str(root)))
+    old, new = Path("old.jsonl"), Path("new.jsonl")
+    sink = WorkspaceJsonlSink(workspace_relpath=old, ephemeral=True)
+    sink.bind(first)
+    await sink.handle(event(first, "pending"))
+    state = first.state
+    if change == "round_trip":
+        other = client.deserialize_session_state(client.serialize_session_state(state))
+        assert other == state
+    elif change == "root":
+        other = state.model_copy(update={"manifest": Manifest(root=str(tmp_path / "other"))})
+    else:
+        other = state.model_copy(update={"session_id": uuid4()})
+
+    async with await client.resume(other) as unrelated:
+        sink.bind(unrelated)
+        await sink.handle(event(unrelated, "unrelated"))
+        log = Path(other.manifest.root) / old
+        assert [json.loads(line)["span_id"] for line in log.read_bytes().splitlines()] == [
+            "unrelated"
+        ]
+
+    # The runtime updates the manifest with a shallow copy of the live state.
+    sink.workspace_relpath = new
+    async with await client.resume(
+        state.model_copy(update={"manifest": state.manifest.model_copy()})
+    ) as resumed:
+        sink.bind(resumed)
+        await sink.handle(event(resumed, "resumed"))
+        assert [json.loads(line)["span_id"] for line in (root / new).read_bytes().splitlines()] == [
+            "pending",
+            "resumed",
+        ]
+        skipped = resumed._inner._persist_workspace_skip_relpaths()
+        assert new in skipped
+        assert old not in skipped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unchanged", "worker_url", "sandbox_id", "client", "copy"])
+async def test_pending_audit_requires_the_same_cloudflare_client_and_destination(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from agents.extensions.sandbox.cloudflare import (
+        CloudflareSandboxClient,
+        CloudflareSandboxSession,
+        CloudflareSandboxSessionState,
+    )
+    from agents.sandbox.snapshot import NoopSnapshot
+
+    async def stopped(self: CloudflareSandboxSession) -> bool:
+        return False
+
+    monkeypatch.setattr(CloudflareSandboxSession, "running", stopped)
+    client = CloudflareSandboxClient()
+    state = CloudflareSandboxSessionState(
+        session_id=uuid4(),
+        manifest=Manifest(),
+        snapshot=NoopSnapshot(id="snapshot"),
+        worker_url="https://worker.example",
+        sandbox_id="sandbox",
+    )
+    first = await client.resume(state)
+    sink = WorkspaceJsonlSink(workspace_relpath=Path("audit.jsonl"))
+    sink.bind(first)
+    await sink.handle(event(first, "pending"))
+
+    async def deliver(session: SandboxSession) -> list[str]:
+        workspace = MemorySession()
+        path = Path("audit.jsonl")
+        workspace.files[path] = b'{"span_id":"persisted"}\n'
+        monkeypatch.setattr(session._inner, "running", workspace.running)
+        monkeypatch.setattr(session._inner, "read", workspace.read)
+        monkeypatch.setattr(session._inner, "write", workspace.write)
+        sink.bind(session)
+        await sink.handle(event(session, "resumed"))
+        await sink.handle(event(session, "again"))
+        return [json.loads(line)["span_id"] for line in workspace.files[path].splitlines()]
+
+    other = state.model_copy(update={"manifest": state.manifest.model_copy()})
+    other_client = client
+    if change == "worker_url":
+        other.worker_url = "https://other-worker.example"
+    elif change == "sandbox_id":
+        other.sandbox_id = "different"
+    elif change == "client":
+        other_client = CloudflareSandboxClient()
+    elif change == "copy":
+        other_client = copy(client)
+    markers = await deliver(await other_client.resume(other))
+    if change != "unchanged":
+        assert markers == ["persisted", "resumed", "again"]
+        markers = await deliver(await client.resume(state))
+    assert markers == ["persisted", "pending", "resumed", "again"]
 
 
 @pytest.mark.asyncio
@@ -466,6 +620,44 @@ async def test_subclass_nested_delivery_uses_the_independent_workspace() -> None
 
 
 @pytest.mark.asyncio
+async def test_nested_chain_setup_preserves_direct_callback_binding() -> None:
+    origin, direct = MemorySession(), MemorySession()
+    bindings: list[BaseSandboxSession] = []
+    seen: list[BaseSandboxSession] = []
+
+    class BoundChain(ChainedSink):
+        def bind(self, session: BaseSandboxSession) -> None:
+            bindings.append(session)
+
+    callback = CallbackSink(lambda e, session: seen.append(session))
+    callback.bind(direct)
+    instrumentation = Instrumentation(sinks=[ChainedSink(BoundChain(callback))])
+    wrapped = SandboxSession(origin, instrumentation=instrumentation)
+    assert bindings == [origin]
+    await wrapped.write(Path("file"), io.BytesIO(b"saved"))
+    await instrumentation.emit(event(direct, "standalone"))
+    assert seen == [origin, origin, direct]
+
+
+@pytest.mark.asyncio
+async def test_nested_workspace_excludes_each_outbox_on_its_own_session() -> None:
+    origin, direct = MemorySession(), MemorySession()
+    path = Path("audit.jsonl")
+    sink = WorkspaceJsonlSink(workspace_relpath=path, ephemeral=True, on_error="raise")
+    sink.bind(direct)
+    instrumentation = Instrumentation(sinks=[ChainedSink(ChainedSink(sink))])
+    wrapped = SandboxSession(origin, instrumentation=instrumentation)
+    await wrapped.write(Path("file"), io.BytesIO(b"saved"))
+    await instrumentation.emit(event(direct, "standalone"))
+    assert origin.files[Path("file")] == b"saved"
+    for session in (origin, direct):
+        assert path in session._persist_workspace_skip_relpaths()
+    records = [json.loads(line) for line in origin.files[path].splitlines()]
+    assert [record["phase"] for record in records] == ["start", "finish"]
+    assert json.loads(direct.files[path])["span_id"] == "standalone"
+
+
+@pytest.mark.asyncio
 async def test_nested_chain_applies_policies_at_each_leaf_and_preserves_order() -> None:
     from agents.sandbox.session import EventPayloadPolicy, SandboxSessionFinishEvent
 
@@ -516,6 +708,9 @@ async def test_nested_chain_applies_policies_at_each_leaf_and_preserves_order() 
     assert all(s is inner for _, _, s in finishes)
     assert [e.stdout for _, e, _ in finishes] == [None, "syn…", None]
     seen.clear()
+    # Standalone emission has no originating wrapper. Callers bind the nested callbacks.
+    hidden.bind(inner)
+    visible.bind(inner)
     await instrumentation.emit(original)
     assert [name for name, _, _ in seen] == ["hidden", "visible", "metadata"]
     assert [e.data for _, e, _ in seen] == [{}, {}, {"bytes": 42}]
@@ -683,6 +878,38 @@ async def test_workspace_budget_releases_only_flushed_events(failure: str) -> No
         await sink.handle(a)
     assert len(first.files[path].splitlines()) == (1 if failure == "none" else 2)
     assert not second.files
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix local sandbox is Unix-specific")
+async def test_workspace_budget_releases_retired_client_with_retained_state(tmp_path: Path) -> None:
+    import gc
+    import weakref
+
+    from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
+    from agents.sandbox.session.utils import event_to_json_line
+
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    first = await client.create(manifest=Manifest(root=str(tmp_path / "first")))
+    state = first.state
+    second = MemorySession()
+    a, b = event(first, "first"), event(second, "other")
+    budget = max(len(event_to_json_line(e).encode()) for e in (a, b))
+    sink = WorkspaceJsonlSink(max_bytes=budget)
+    sink.bind(first)
+    await sink.handle(a)
+    sink.bind(second)
+    # A shallow copy cannot resume the original client's buffered records.
+    other_client = copy(client)
+    old = weakref.ref(client)
+    del first, client
+    gc.collect()
+    assert old() is None
+    assert state.session_id == a.session_id
+    await sink.handle(b)
+    log = second.files[Path(f"logs/events-{second.state.session_id}.jsonl")]
+    assert json.loads(log)["span_id"] == "other"
+    assert (await other_client.resume(state)).state.session_id == state.session_id
 
 
 @pytest.mark.asyncio

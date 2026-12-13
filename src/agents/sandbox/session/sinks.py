@@ -32,8 +32,10 @@ _delivery_session: ContextVar[tuple[BaseSandboxSession, object] | None] = Contex
 @dataclass
 class _WorkspaceBuffer:
     relpath: Path
+    owners: tuple[ReferenceType[object], ...] = ()
     data: bytearray = field(default_factory=bytearray)
     seen: int = 0
+    registered: ReferenceType[BaseSandboxSession] | None = None
 
 
 def _unwrap_session_wrapper(session: BaseSandboxSession) -> BaseSandboxSession:
@@ -223,7 +225,7 @@ class WorkspaceJsonlSink(EventSink):
         self.on_error = on_error
         self.payload_policy = payload_policy
         self._session: BaseSandboxSession | None = None
-        self._buffers: dict[int, tuple[ReferenceType[BaseSandboxSession], _WorkspaceBuffer]] = {}
+        self._buffers: dict[tuple[object, ...], _WorkspaceBuffer] = {}
         self._lock = asyncio.Lock()
         self._flush_every = max(1, int(flush_every))
 
@@ -248,36 +250,47 @@ class WorkspaceJsonlSink(EventSink):
 
     def bind(self, session: BaseSandboxSession) -> None:
         session = _unwrap_session_wrapper(session)
-        buffer = self._buffer_for(session)
-        relpath = self._resolve_relpath(session)
-        if relpath != buffer.relpath:
-            if self.ephemeral:
-                session.register_persist_workspace_skip_path(relpath)
-            buffer.relpath = relpath
+        self._buffer_for(session, rebind=True)
         self._session = session
 
-    def _buffer_for(self, session: BaseSandboxSession) -> _WorkspaceBuffer:
-        key = id(session)
-        entry = self._buffers.get(key)
-        if entry is not None and entry[0]() is session:
-            return entry[1]
+    def _buffer_for(self, session: BaseSandboxSession, *, rebind: bool = False) -> _WorkspaceBuffer:
+        owners, destination = session._workspace_log_scope or ((session,), ())
+        key = (tuple(id(owner) for owner in owners), destination)
+        existing = self._buffers.get(key)
+        if existing is not None and any(owner() is None for owner in existing.owners):
+            existing = None
+        relpath = self._resolve_relpath(session) if existing is None or rebind else existing.relpath
+        buffer = existing or _WorkspaceBuffer(relpath)
+        # A resumed session owns a fresh set of snapshot exclusions.
+        if self.ephemeral and (
+            relpath != buffer.relpath
+            or buffer.registered is None
+            or buffer.registered() is not session
+        ):
+            session.register_persist_workspace_skip_path(relpath)
+            buffer.registered = ref(session)
+        if existing is not None:
+            buffer.relpath = relpath
+            return buffer
         sink_ref = ref(self)
 
-        def discard(_session_ref: ReferenceType[BaseSandboxSession]) -> None:
+        def discard(owner_ref: ReferenceType[object]) -> None:
             sink = sink_ref()
-            if sink is not None:
+            if sink is None:
+                return
+            current = sink._buffers.get(key)
+            if current is not None and any(item is owner_ref for item in current.owners):
                 sink._buffers.pop(key, None)
 
-        buffer = _WorkspaceBuffer(self._resolve_relpath(session))
-        if self.ephemeral:
-            session.register_persist_workspace_skip_path(buffer.relpath)
-        self._buffers[key] = (ref(session, discard), buffer)
+        # No future resume can reach these bytes after either live owner goes away.
+        buffer.owners = tuple(ref(owner, discard) for owner in owners)
+        self._buffers[key] = buffer
         return buffer
 
     def _buffer_event(self, event: SandboxSessionEvent, buffer: _WorkspaceBuffer) -> bool:
         line = event_to_json_line(event).encode("utf-8")
         if self.max_bytes is not None:
-            pending_bytes = sum(len(pending.data) for _, pending in self._buffers.values())
+            pending_bytes = sum(len(pending.data) for pending in self._buffers.values())
             if pending_bytes + len(line) > self.max_bytes:
                 self._stop_at_limit()
         buffer.data.extend(line)
@@ -318,7 +331,7 @@ class WorkspaceJsonlSink(EventSink):
 
     def _stop_at_limit(self) -> NoReturn:
         self._disabled = True
-        for _, buffer in self._buffers.values():
+        for buffer in self._buffers.values():
             buffer.data.clear()
         raise RuntimeError(
             f"WorkspaceJsonlSink exceeded max_bytes={self.max_bytes}; delivery stopped. "

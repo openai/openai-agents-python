@@ -1587,6 +1587,7 @@ class DockerSandboxSession(BaseSandboxSession):
 
 class DockerSandboxClient(BaseSandboxClient[DockerSandboxClientOptions]):
     backend_id = "docker"
+    _workspace_log_fields = ("container_id",)
     docker_client: DockerSDKClient
     _instrumentation: Instrumentation
 

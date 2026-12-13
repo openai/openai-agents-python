@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, cast, get_args, get_origin
 
 from pydantic import (
@@ -27,6 +28,11 @@ SessionStateClass = type["SandboxSessionState"]
 REDACTED_HOST_PATH_GRANT_PATHS_KEY = "__openai_agents_redacted_host_path_grant_paths"
 
 
+@dataclass(frozen=True)
+class _WorkspaceLogOwner:
+    """Shallow manifest updates share this identity without changing state equality."""
+
+
 class SandboxSessionState(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, hide_input_in_errors=True)
     type: str
@@ -42,6 +48,7 @@ class SandboxSessionState(BaseModel):
     _path_grants_require_rebind: tuple[str, ...] = PrivateAttr(default=())
     _mount_authority_redacted: bool = PrivateAttr(default=False)
     _mount_authority_rebound: bool = PrivateAttr(default=False)
+    _workspace_log_owner: _WorkspaceLogOwner = PrivateAttr(default_factory=_WorkspaceLogOwner)
 
     @property
     def path_grants_require_rebind(self) -> tuple[str, ...]:

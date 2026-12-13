@@ -2125,6 +2125,7 @@ class ModalSandboxSession(BaseSandboxSession):
 
 class ModalSandboxClient(BaseSandboxClient[ModalSandboxClientOptions]):
     backend_id = "modal"
+    _workspace_log_fields = ("app_name", "sandbox_id")
     _default_image: ModalImageSelector | None
     _default_sandbox: ModalSandboxSelector | None
     _instrumentation: Instrumentation

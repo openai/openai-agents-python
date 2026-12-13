@@ -1231,6 +1231,7 @@ class DaytonaSandboxClient(BaseSandboxClient[DaytonaSandboxClientOptions]):
     """Daytona sandbox client managing sandbox lifecycle via AsyncDaytona."""
 
     backend_id = "daytona"
+    _workspace_log_fields = ("sandbox_id",)
     _instrumentation: Instrumentation
 
     def __init__(

@@ -1578,6 +1578,7 @@ class CloudflareSandboxClient(BaseSandboxClient[CloudflareSandboxClientOptions])
     """Cloudflare Sandbox Service backed sandbox client."""
 
     backend_id = "cloudflare"
+    _workspace_log_fields = ("worker_url", "sandbox_id")
     _instrumentation: Instrumentation
     _exec_timeout_s: float
     _request_timeout_s: float
