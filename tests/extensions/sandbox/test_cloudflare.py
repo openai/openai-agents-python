@@ -649,7 +649,7 @@ async def test_cloudflare_resume_worker_mismatch_has_no_side_effects(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sandbox_id", ["", "group/session"])
+@pytest.mark.parametrize("sandbox_id", ["", "group/session", "."])
 async def test_cloudflare_bound_resume_rejects_ambiguous_saved_identity_before_http(
     monkeypatch: pytest.MonkeyPatch, sandbox_id: str
 ) -> None:
