@@ -65,6 +65,51 @@ pipeline = VoicePipeline(workflow=workflow)
 
 The workflow forwards the same context object to every agent run that it starts, including later transcription turns. Tools and lifecycle hooks receive it through [`RunContextWrapper.context`][agents.run_context.RunContextWrapper.context]. The context remains local to your application and is not sent to the model. See [Context management](../context.md) for typing and lifecycle guidance.
 
+### Speak a direct tool answer
+
+[`SingleAgentVoiceWorkflow`][agents.voice.workflow.SingleAgentVoiceWorkflow] sends streamed model text to the speech model. If `tool_use_behavior="stop_on_first_tool"` ends the run with only a tool result, the workflow stays silent. Keep the default `"run_llm_again"` to let the model write a reply.
+
+To skip the second model call, implement [`VoiceWorkflowBase`][agents.voice.workflow.VoiceWorkflowBase] and yield the text you want the user to hear. Tool results can include internal details, so choose which results to read aloud.
+
+This workflow answers questions about the help desk's hours. It waits for the run to finish, saves the conversation history, and reads only the hours aloud.
+
+```python
+from collections.abc import AsyncIterator
+
+from agents import Agent, ModelSettings, Runner
+from agents.decorators import tool
+from agents.voice import VoicePipeline, VoiceWorkflowBase
+
+HOURS_ANSWER = "The desk closes at six."
+
+
+@tool
+def lookup_hours() -> str:
+    """Return the help desk hours."""
+    return HOURS_ANSWER
+
+
+class HoursWorkflow(VoiceWorkflowBase):
+    def __init__(self):
+        self.agent = Agent(
+            name="Help desk",
+            tools=[lookup_hours],
+            model_settings=ModelSettings(tool_choice="required"),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        self.history = []
+
+    async def run(self, transcription: str) -> AsyncIterator[str]:
+        self.history.append({"role": "user", "content": transcription})
+        result = await Runner.run(self.agent, self.history)
+        self.history = result.to_input_list()
+        if result.final_output == HOURS_ANSWER:
+            yield result.final_output
+
+
+pipeline = VoicePipeline(workflow=HoursWorkflow())
+```
+
 ### Configure OpenAI speech models
 
 OpenAI will shut down `gpt-4o-mini-tts`, the default text-to-speech model for `VoicePipeline`, on **January 6, 2027**. The [recommended replacement](https://developers.openai.com/api/docs/guides/text-to-speech), `gpt-realtime-2.1-mini`, requires the Realtime API. If you pass a model name as `tts_model`, the default OpenAI provider still uses the Speech API. To keep your workflow, implement [`TTSModel`][agents.voice.model.TTSModel] and pass an instance as `tts_model`.
