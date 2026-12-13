@@ -176,15 +176,24 @@ HKDF does not make a weak master key resistant to password guessing. The session
 
 ## Automatic expiration
 
-When items exceed the TTL, they are automatically skipped during retrieval:
+Each item expires separately. `session.get_items()` skips expired items without deleting them from the underlying store.
+
+If a run pauses for approval, the function call can expire before its result. The next run can then send the result without the call, and the Responses API can reject the request with HTTP 400. The tool may already have run. Check the outcome before retrying the action.
+
+If your app can [limit the history it sends](index.md#limiting-retrieved-history), set a positive item limit on each new run. With the default history handling, the runner then omits function results that have no matching call in that history. This example uses up to 20 unexpired items from an open encrypted `session`.
 
 ```python
-# Items older than TTL are silently ignored
-items = await session.get_items()  # Only returns non-expired items
+from agents import RunConfig, Runner, SessionSettings
 
-# Expired items don't affect session behavior
-result = await Runner.run(agent, "Continue conversation", session=session)
+result = await Runner.run(
+    agent,
+    "Continue the conversation",
+    session=session,
+    run_config=RunConfig(session_settings=SessionSettings(limit=20)),
+)
 ```
+
+A limit can split a turn or leave out earlier context. If you set `session_input_callback`, the runner skips this check. Your callback must decide how to handle results without a matching call.
 
 ## API reference
 
