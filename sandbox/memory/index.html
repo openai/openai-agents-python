@@ -5191,7 +5191,7 @@
 </span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="p">)</span>
 </span></code></pre></div>
 <p>Use <code>extra_prompt</code> to tell the memory generator which signals matter most for your use case, such as customer and company details for a GTM agent.</p>
-<p>If recent raw memories exceed <code>max_raw_memories_for_consolidation</code> (defaults to 256), Phase 2 keeps only memories from the newest conversations and removes older ones. Recency is based on the last time the conversation is updated. This forgetting mechanism helps memories reflect the newest environment.</p>
+<p>For each memory layout, Phase 2 selects raw memories from the most recently updated conversations. <code>max_raw_memories_for_consolidation</code> limits how many raw memories Phase 2 includes in <code>raw_memories.md</code> (256 by default). This limit doesn't delete individual raw memory files or conversation summaries.</p>
 <h2 id="multi-turn-conversations">Multi-turn conversations</h2>
 <p>For multi-turn sandbox chats, use the normal SDK <code>Session</code> together with the same live sandbox session:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SQLiteSession</span>
