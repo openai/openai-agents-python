@@ -97,12 +97,16 @@ class _NoTraceSpan(NoOpSpan[TSpanData]):
     __slots__ = ()
 
     def start(self, mark_as_current: bool = False) -> None:
-        # The caller may have entered a trace or disabled tracing since creating this span.
-        if not mark_as_current or Scope.get_current_trace() is not None:
+        if not mark_as_current:
             return
+        # Preserve the scope in effect at entry, even if this helper was created earlier.
+        trace = Scope.get_current_trace()
         current = Scope.get_current_span()
-        if current is None or isinstance(current, _NoTraceSpan):
-            super().start(mark_as_current=True)
+        if _is_noop_trace(trace):
+            current = NoOpSpan(self.span_data)
+        elif trace is None and (current is None or isinstance(current, _NoTraceSpan)):
+            current = self
+        self._prev_span_token = Scope.set_current_span(current)
 
 
 class SynchronousMultiTracingProcessor(TracingProcessor):

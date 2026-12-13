@@ -439,6 +439,26 @@ def test_implicit_parent_must_belong_to_the_active_trace():
             assert after.parent_id == parent.span_id
 
 
+async def test_reentering_helper_preserves_disabled_span_on_exit():
+    with custom_span("helper") as helper, custom_span("disabled", disabled=True) as disabled:
+        with helper:
+            with trace("inside"), custom_span("child") as child:
+                assert child.export() is None
+
+        assert get_current_span() is disabled
+        with trace("after"), custom_span("child") as child:
+            assert child.export() is None
+
+
+def test_helper_entered_under_disabled_trace_keeps_nested_spans_disabled():
+    helper = custom_span("helper")
+    with trace("disabled", disabled=True), helper, trace("inner"):
+        with custom_span("child") as child:
+            assert child.export() is None
+
+    assert get_current_span() is None
+
+
 def test_span_created_without_trace_cannot_override_disabled_scope():
     helper = custom_span("helper")
     with custom_span("disabled", disabled=True), helper, trace("inner"):
