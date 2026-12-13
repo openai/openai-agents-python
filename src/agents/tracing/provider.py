@@ -91,6 +91,20 @@ def _is_noop_trace(trace: Trace | None) -> bool:
     return isinstance(trace, NoOpTrace) or (trace is not None and _is_noop_id(trace.trace_id))
 
 
+class _NoTraceSpan(NoOpSpan[TSpanData]):
+    """A helper created without a trace does not disable tracing in a later run."""
+
+    __slots__ = ()
+
+    def start(self, mark_as_current: bool = False) -> None:
+        # The caller may have entered a trace or disabled tracing since creating this span.
+        if not mark_as_current or Scope.get_current_trace() is not None:
+            return
+        current = Scope.get_current_span()
+        if current is None or isinstance(current, _NoTraceSpan):
+            super().start(mark_as_current=True)
+
+
 class SynchronousMultiTracingProcessor(TracingProcessor):
     """
     Forwards all calls to a list of TracingProcessors, in order of registration.
@@ -509,13 +523,18 @@ class DefaultTraceProvider(TraceProvider):
         if parent is None:
             current_span = Scope.get_current_span()
             current_trace = Scope.get_current_trace()
+            # Only a missing trace permits a later trace to start recording.
+            if isinstance(current_span, _NoTraceSpan):
+                current_span = None
             if current_trace is None:
                 _safe_debug(
                     "No active trace. Make sure to start a trace with `trace()` first "
                     "Returning NoOpSpan."
                 )
-                return NoOpSpan(span_data)
-            elif _is_noop_trace(current_trace) or _is_noop_span(current_span):
+                if _is_noop_span(current_span):
+                    return NoOpSpan(span_data)
+                return _NoTraceSpan(span_data)
+            if _is_noop_trace(current_trace) or _is_noop_span(current_span):
                 if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                     logger.debug("Current trace parent is no-op, returning NoOpSpan")
                 else:
@@ -526,8 +545,12 @@ class DefaultTraceProvider(TraceProvider):
                     )
                 return NoOpSpan(span_data)
 
-            parent_id = current_span.span_id if current_span is not None else None
             trace_id = current_trace.trace_id
+            parent_id = (
+                current_span.span_id
+                if current_span is not None and current_span.trace_id == trace_id
+                else None
+            )
             tracing_api_key = current_trace.tracing_api_key
             # Trace is an interface; custom implementations may omit metadata.
             trace_metadata = getattr(current_trace, "metadata", None)

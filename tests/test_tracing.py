@@ -14,6 +14,7 @@ from agents.tracing import (
     custom_span,
     function_span,
     generation_span,
+    get_current_span,
     handoff_span,
     set_trace_processors,
     trace,
@@ -421,6 +422,40 @@ async def test_noop_parent_is_noop_child():
     span_2.finish()
 
     assert span_2.export() is None
+
+
+def test_implicit_parent_must_belong_to_the_active_trace():
+    with trace("outer") as outer, custom_span("parent") as parent:
+        with trace("inner") as inner, custom_span("root") as root:
+            assert root.trace_id == inner.trace_id
+            assert root.parent_id is None
+            with custom_span("child") as child:
+                assert child.parent_id == root.span_id
+
+        with trace("same", trace_id=outer.trace_id), custom_span("same-trace") as same:
+            assert same.parent_id == parent.span_id
+
+        with custom_span("after") as after:
+            assert after.parent_id == parent.span_id
+
+
+def test_span_created_without_trace_cannot_override_disabled_scope():
+    helper = custom_span("helper")
+    with custom_span("disabled", disabled=True), helper, trace("inner"):
+        with custom_span("child") as child:
+            assert child.export() is None
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_span_created_without_trace_preserves_parent_when_entered_later(disabled: bool):
+    helper = custom_span("helper")
+    with trace("run", disabled=disabled), custom_span("parent") as parent:
+        with helper, custom_span("child") as child:
+            if disabled:
+                assert child.export() is None
+            else:
+                assert child.parent_id == parent.span_id
+        assert get_current_span() is parent
 
 
 def test_trace_and_spans_use_tracing_config_key():

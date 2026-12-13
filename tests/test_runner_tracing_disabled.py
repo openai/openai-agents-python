@@ -28,6 +28,33 @@ from .utils.simple_session import SimpleListSession
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True])
 @pytest.mark.parametrize("disabled", [False, True])
+async def test_runner_inside_spans_created_without_a_trace(streamed: bool, disabled: bool) -> None:
+    agent = Agent(name="test", model=ScriptedModel([[assistant_message("done")]]))
+    with custom_span("outer", disabled=disabled), custom_span("helper") as helper:
+        if streamed:
+            result = Runner.run_streamed(agent, "hi")
+            async for _ in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(agent, "hi")
+        assert result.final_output == "done"
+        assert get_current_span() is helper
+        assert get_current_trace() is None
+
+    assert get_current_span() is None
+    (run_trace,) = fetch_traces()
+    spans = fetch_ordered_spans()
+    if disabled:
+        assert spans == []
+    else:
+        assert [span.span_data.type for span in spans] == ["task", "agent", "turn"]
+        assert all(span.trace_id == run_trace.trace_id for span in spans)
+        assert [span.parent_id for span in spans] == [None, spans[0].span_id, spans[1].span_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("disabled", [False, True])
 async def test_runner_tracing_opt_out_inside_caller_span(streamed: bool, disabled: bool) -> None:
     @tool
     def lookup(city: str) -> str:
