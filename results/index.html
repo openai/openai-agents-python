@@ -5458,12 +5458,14 @@
 
   
       instance-attribute
-  " href="../ref/result/#agents.result.RunResultBase.final_output"><code>final_output</code></a> property contains the final output of the last agent that ran. This is either:</p>
+  " href="../ref/result/#agents.result.RunResultBase.final_output"><code>final_output</code></a> property contains the final output of the last agent that ran. Its value can be:</p>
 <ul>
 <li>a <code>str</code>, if the last agent did not have an <code>output_type</code> defined</li>
-<li>an object of type <code>last_agent.output_type</code>, if the last agent had an output type defined</li>
+<li>an object of type <code>last_agent.output_type</code>, if the model produced the final answer and the last agent had an output type defined</li>
 <li><code>None</code>, if the run stopped before a final output was produced, for example because it paused on an approval interruption</li>
 </ul>
+<p>If <a href="../agents/#tool-use-behavior">tool use behavior</a> ends the run with a tool result, for example with <code>stop_on_first_tool</code>, the SDK skips the model step that parses the answer using <code>output_type</code>. For a custom <code>output_type</code>, validate the tool result yourself before treating <code>final_output</code> as that type.</p>
+<p>Output guardrails run before the run finishes. If an output guardrail expects a Pydantic model, have the tool return a validated model instance. Check the output type in the guardrail before reading model fields, because tool errors can produce a string instead. <code>final_output_as()</code> does not parse or convert the value.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p><code>final_output</code> is typed as <code>Any</code>. Handoffs can change which agent finishes the run, so the SDK cannot statically know the full set of possible output types.</p>
