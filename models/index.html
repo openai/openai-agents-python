@@ -6572,6 +6572,13 @@ retention control. Do not combine a direct <code>ModelSettings</code> field with
 </span><span id="__span-16-10"><a id="__codelineno-16-10" name="__codelineno-16-10" href="#__codelineno-16-10"></a>    <span class="p">),</span>
 </span><span id="__span-16-11"><a id="__codelineno-16-11" name="__codelineno-16-11" href="#__codelineno-16-11"></a><span class="p">)</span>
 </span></code></pre></div>
+<p>For <a href="https://developers.openai.com/api/docs/guides/background">background mode</a>, use the Responses API directly. <code>OpenAIResponsesModel</code> forwards <code>extra_args={"background": True}</code>, but <code>Runner.run()</code> doesn't poll for completion. If the API returns <code>queued</code> or <code>in_progress</code>, the run can return an empty <code>final_output</code> while the request is still running.</p>
+<p>If you already started a background response and the run returned <a class="autorefs autorefs-internal" title="last_response_id
+
+
+  
+      property
+  " href="../ref/result/#agents.result.RunResultBase.last_response_id"><code>result.last_response_id</code></a>, check the response status before submitting another request. With the same <code>AsyncOpenAI</code> client, call <code>await client.responses.retrieve(result.last_response_id)</code>. Retrieving the response doesn't resume the agent run.</p>
 <h2 id="model-call-timeouts">Model-call timeouts</h2>
 <p>Set <a class="autorefs autorefs-internal" title="timeout
 
