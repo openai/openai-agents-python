@@ -548,6 +548,10 @@ english_agent = Agent(
 )
 ```
 
+For [background mode](https://developers.openai.com/api/docs/guides/background), use the Responses API directly. `OpenAIResponsesModel` forwards `extra_args={"background": True}`, but `Runner.run()` doesn't poll for completion. If the API returns `queued` or `in_progress`, the run can return an empty `final_output` while the request is still running.
+
+If you already started a background response and the run returned [`result.last_response_id`][agents.result.RunResultBase.last_response_id], check the response status before submitting another request. With the same `AsyncOpenAI` client, call `await client.responses.retrieve(result.last_response_id)`. Retrieving the response doesn't resume the agent run.
+
 ## Model-call timeouts
 
 Set [`ModelSettings.timeout`][agents.model_settings.ModelSettings.timeout] to a positive number of seconds to bound each model-call attempt. The timeout applies to streaming and non-streaming calls and covers the complete attempt, including transport waits. It does not limit the full agent run, function-tool execution, or retry backoff.
