@@ -335,6 +335,10 @@ For every tool call, the MCP server must validate the credential and check wheth
 
 When an MCP result uses its content blocks, the SDK forwards text content as text output and maps image content to image-type entries in the tool output. For other MCP content block types, including audio and resource blocks, the SDK forwards a text output whose value is the block's valid JSON serialization. Responses that contain multiple content blocks are forwarded as a list of output items. If `use_structured_content=True` selects a non-empty, non-error `structuredContent` payload, that structured payload takes precedence over these content blocks. Missing or empty structured content falls back to the content blocks.
 
+In a `custom_data_extractor` callback, use `context.tool_output` to inspect the result the SDK selected. For example, if the SDK selects the array `["sale", "clearance"]`, this field contains the array as a JSON string. If the SDK uses the content blocks instead, this field contains the converted blocks.
+
+`context.structured_content` holds a read-only copy of a JSON object. For arrays, scalars, and missing values, it is `None`.
+
 ## 3. HTTP with SSE MCP servers
 
 !!! warning
