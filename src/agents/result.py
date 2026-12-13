@@ -186,6 +186,11 @@ def _populate_state_from_result(
     sandbox_resume_state = getattr(result, "_sandbox_resume_state", None)
     if isinstance(sandbox_resume_state, dict):
         state._sandbox = copy.deepcopy(sandbox_resume_state)
+        workspace_logs = getattr(result, "_sandbox_workspace_logs", None)
+        if workspace_logs is not None:
+            state.__dict__["_sandbox_workspace_logs"] = workspace_logs.for_result(
+                sandbox_resume_state, state._sandbox
+            )
     else:
         state._sandbox = None
 

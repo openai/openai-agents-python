@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Generic, cast
+from weakref import ReferenceType, ref
 
 from .._run_state_agent_identity import (
     _allocate_unique_agent_identity,
@@ -32,7 +33,7 @@ from .sandbox_agent import SandboxAgent
 from .session.base_sandbox_session import BaseSandboxSession
 from .session.sandbox_client import BaseSandboxClient
 from .session.sandbox_session import SandboxSession
-from .session.sandbox_session_state import SandboxSessionState
+from .session.sandbox_session_state import SandboxSessionState, _WorkspaceLogOwner
 from .snapshot import NoopSnapshotSpec, SnapshotBase, SnapshotSpec
 from .snapshot_defaults import resolve_default_local_snapshot_spec
 from .types import User
@@ -41,6 +42,39 @@ from .types import User
 def _supports_trace_spans() -> bool:
     current_trace = get_current_trace()
     return current_trace is not None and current_trace.export() is not None
+
+
+class _WorkspaceLogCheckpoint:
+    """Keep live log ownership beside a runner checkpoint, never in its serialized data."""
+
+    def __init__(self) -> None:
+        self.sandbox: dict[str, object] | None = None
+        self.entries: dict[
+            str, tuple[dict[str, object], ReferenceType[object], _WorkspaceLogOwner]
+        ] = {}
+
+    def _payload(self, key: str) -> dict[str, object] | None:
+        sessions = self.sandbox.get("sessions_by_agent") if self.sandbox else None
+        entry = sessions.get(key) if isinstance(sessions, dict) else None
+        payload = entry.get("session_state") if isinstance(entry, dict) else None
+        return payload if isinstance(payload, dict) else None
+
+    def copy_to(self, original: dict[str, object] | None, target: _WorkspaceLogCheckpoint) -> None:
+        # Only the SDK may rebind a live entry to its own copy of the same checkpoint.
+        if original is not self.sandbox:
+            return
+        for key, (payload, client, owner) in self.entries.items():
+            copied = target._payload(key)
+            if copied is not None and self._payload(key) is payload and client() is not None:
+                target.entries[key] = (copied, client, owner)
+
+    def for_result(
+        self, original: dict[str, object], copied: dict[str, object]
+    ) -> _WorkspaceLogCheckpoint:
+        checkpoint = _WorkspaceLogCheckpoint()
+        checkpoint.sandbox = copied
+        self.copy_to(original, checkpoint)
+        return checkpoint
 
 
 class _SandboxSessionResources:
@@ -153,6 +187,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             else {}
         )
         self._resources_by_agent: dict[int, _SandboxSessionResources] = {}
+        self.workspace_logs = _WorkspaceLogCheckpoint()
         self._current_agent_id: int | None = None
         self._acquired_agents: dict[int, SandboxAgent[TContext]] = {}
         self._resume_keys_by_agent_id: dict[int, str] = {}
@@ -281,6 +316,8 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                             cleanup_error = exc
                 if cleanup_error is None:
                     resume_state = self.serialize_resume_state()
+                    if resume_state is not None:
+                        self._capture_workspace_logs(resume_state)
             finally:
                 self._resources_by_agent.clear()
                 self._current_agent_id = None
@@ -288,6 +325,29 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             if cleanup_error is not None:
                 raise cleanup_error
             return resume_state
+
+    def _capture_workspace_logs(self, sandbox: dict[str, object]) -> None:
+        logs = self.workspace_logs
+        logs.sandbox = sandbox
+        prior = getattr(self._run_state, "_sandbox_workspace_logs", None)
+        if self._run_state is not None and isinstance(prior, _WorkspaceLogCheckpoint):
+            # Preserve a paused agent's entry through a handoff that did not run it.
+            prior.copy_to(self._run_state._sandbox, logs)
+        for agent_id, resources in self._resources_by_agent.items():
+            key = self._resume_keys_by_agent_id.get(agent_id)
+            if key is None:
+                continue
+            logs.entries.pop(key, None)
+            session = resources.session
+            client = resources._client
+            payload = logs._payload(key)
+            if (
+                client is not None
+                and payload is not None
+                and isinstance(session, SandboxSession)
+                and session._inner._workspace_log_scope is not None
+            ):
+                logs.entries[key] = (payload, ref(client), resources.state._workspace_log_owner)
 
     async def _create_resources(
         self,
@@ -339,6 +399,19 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 explicit_state,
                 payload=resumed_payload,
             )
+            logs = getattr(self._run_state, "_sandbox_workspace_logs", None)
+            source_key = self._resume_source_key_by_agent_id.get(id(agent))
+            if (
+                self._run_state is not None
+                and isinstance(logs, _WorkspaceLogCheckpoint)
+                and logs.sandbox is self._run_state._sandbox
+                and source_key is not None
+            ):
+                entry = logs.entries.get(source_key)
+                if entry is not None:
+                    payload, client_ref, owner = entry
+                    if payload is resumed_payload and client_ref() is client:
+                        explicit_state._workspace_log_owner = owner
             resume_from_run_state = True
 
         if explicit_state is not None:

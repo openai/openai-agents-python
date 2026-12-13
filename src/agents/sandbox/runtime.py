@@ -111,6 +111,8 @@ class SandboxRuntime(Generic[TContext]):
     def apply_result_metadata(self, result: RunResult | RunResultStreaming) -> None:
         session = self.current_session
         result._sandbox_session = session
+        if self.enabled:
+            result.__dict__["_sandbox_workspace_logs"] = self._session_manager.workspace_logs
         if isinstance(result, RunResultStreaming):
 
             async def _cleanup_and_store() -> None:

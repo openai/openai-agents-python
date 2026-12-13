@@ -175,6 +175,11 @@ class WorkspaceJsonlSink(EventSink):
     """
     Append events to a JSONL file inside the session workspace (under manifest.root).
 
+    The sink holds pending events in memory. Shutdown does not guarantee a final flush.
+    To flush them on resume, reuse the sink, SDK client, workspace and provider destination.
+    Pass live session state or a live checkpoint from `to_state()`.
+    Restoring a session from JSON starts a separate buffer.
+
     This sink reads and replaces the outbox through the session's file APIs.
     With a finite `max_bytes`, SDK backends limit acquisition from the source.
     Legacy custom backends use their existing `read()` API; data acquired inside that method

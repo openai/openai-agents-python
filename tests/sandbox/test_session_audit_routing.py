@@ -80,6 +80,77 @@ def event(session: BaseSandboxSession, marker: str) -> SandboxSessionStartEvent:
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix local sandbox is Unix-specific")
+@pytest.mark.parametrize(
+    "checkpoint", ["live", "streamed", "json", "replacement", "entry", "client"]
+)
+async def test_runner_resumes_only_live_workspace_records(tmp_path: Path, checkpoint: str) -> None:
+    from agents import RunConfig, Runner, RunState, function_tool
+    from agents.sandbox import SandboxAgent, SandboxRunConfig
+    from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
+    from agents.sandbox.session import JsonlOutboxSink
+    from agents.sandbox.snapshot import NoopSnapshotSpec
+    from agents.testing import ScriptedModel, assistant_message, function_call
+
+    @function_tool(needs_approval=True)
+    def approve_me() -> str:
+        return "approved"
+
+    root = tmp_path / "workspace"
+    outbox = tmp_path / "host.jsonl"
+    instrumentation = Instrumentation(
+        sinks=[JsonlOutboxSink(outbox, mode="sync"), WorkspaceJsonlSink(mode="sync")]
+    )
+    client = UnixLocalSandboxClient(inherit_host_environment=False, instrumentation=instrumentation)
+    agent = SandboxAgent(
+        name="worker",
+        tools=[approve_me],
+        capabilities=[],
+        model=ScriptedModel(
+            [[function_call("approve_me", {}, call_id="approval")], [assistant_message("done")]]
+        ),
+    )
+    config = RunConfig(
+        tracing_disabled=True,
+        sandbox=SandboxRunConfig(
+            client=client, manifest=Manifest(root=str(root)), snapshot=NoopSnapshotSpec()
+        ),
+    )
+    if checkpoint == "streamed":
+        streamed = Runner.run_streamed(agent, "start", run_config=config)
+        async for _ in streamed.stream_events():
+            pass
+        state = streamed.to_state()
+    else:
+        result = await Runner.run(agent, "start", run_config=config)
+        state = result.to_state()
+
+    # The first shutdown finishes after the workspace stops accepting writes.
+    finish = json.loads(outbox.read_bytes().splitlines()[-1])
+    assert (finish["op"], finish["phase"]) == ("shutdown", "finish")
+    path = root / "logs" / f"events-{finish['session_id']}.jsonl"
+    if checkpoint == "json":
+        state = await RunState.from_string(agent, state.to_string())
+    elif checkpoint == "replacement":
+        assert state._sandbox is not None
+        state._sandbox = json.loads(json.dumps(state._sandbox))
+    elif checkpoint == "entry":
+        assert state._sandbox is not None
+        entry = state._sandbox["sessions_by_agent"][agent.name]
+        entry["session_state"] = dict(entry["session_state"])
+    elif checkpoint == "client":
+        assert config.sandbox is not None
+        config.sandbox.client = copy(client)
+
+    state.approve(state.get_interruptions()[0])
+    resumed = await Runner.run(agent, state, run_config=config)
+    assert resumed.final_output == "done"
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert all(row["session_id"] == finish["session_id"] for row in rows)
+    assert rows.count(finish) == (1 if checkpoint in ("live", "streamed") else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix local sandbox is Unix-specific")
 @pytest.mark.parametrize("with_snapshot", [False, True])
 async def test_workspace_audit_survives_unix_local_close_and_resume(
     tmp_path: Path, with_snapshot: bool
