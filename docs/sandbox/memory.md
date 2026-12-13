@@ -91,7 +91,7 @@ memory = Memory(
 
 Use `extra_prompt` to tell the memory generator which signals matter most for your use case, such as customer and company details for a GTM agent.
 
-If recent raw memories exceed `max_raw_memories_for_consolidation` (defaults to 256), Phase 2 keeps only memories from the newest conversations and removes older ones. Recency is based on the last time the conversation is updated. This forgetting mechanism helps memories reflect the newest environment.
+For each memory layout, Phase 2 selects raw memories from the most recently updated conversations. `max_raw_memories_for_consolidation` limits how many raw memories Phase 2 includes in `raw_memories.md` (256 by default). This limit doesn't delete individual raw memory files or conversation summaries.
 
 ## Multi-turn conversations
 
