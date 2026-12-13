@@ -24,9 +24,11 @@ In the Python SDK, two orchestration patterns come up most often:
 | Pattern | How it works | Best when |
 | --- | --- | --- |
 | Agents as tools | A manager agent keeps control of the conversation and calls specialist agents through `Agent.as_tool()`. | You want one agent to own the final answer, combine outputs from multiple specialists, or enforce shared SDK guardrails in one place. |
-| Handoffs | A triage agent routes the conversation to a specialist, and that specialist becomes the active agent for the rest of the turn. | You want the specialist to respond directly, keep prompts focused, or have the handoff switch the active instructions without requiring the manager to narrate the result. |
+| Handoffs | A triage agent routes the conversation to a specialist, and that specialist stays active until another handoff or the end of the run. | You want the specialist to respond directly, keep prompts focused, or have the handoff switch the active instructions without requiring the manager to narrate the result. |
 
-Use **agents as tools** when a specialist should help with a bounded subtask but should not take over the user-facing conversation. Use **handoffs** when routing itself is part of the workflow and you want the chosen specialist to own the remainder of the current turn.
+Use **agents as tools** when a specialist should help with a bounded subtask but should not take over the user-facing conversation. Use **handoffs** when routing itself is part of the workflow and you want to transfer control of the conversation to the chosen specialist.
+
+A handoff does not automatically return control to the previous agent. To return control in the same run, register a handoff back and instruct the specialist to request it before producing final output. The [customer service example](https://github.com/openai/openai-agents-python/blob/main/examples/customer_service/main.py) registers return handoffs with `handoffs.append(...)`. Registration makes the handoff available; the model still decides whether to request it. Once an agent produces [final output](running_agents.md#the-agent-loop), the run ends.
 
 You can also combine the two. A triage agent might hand off to a specialist, and that specialist can still call other agents as tools for narrow subtasks.
 
