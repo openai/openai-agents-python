@@ -91,16 +91,6 @@ def _is_noop_trace(trace: Trace | None) -> bool:
     return isinstance(trace, NoOpTrace) or (trace is not None and _is_noop_id(trace.trace_id))
 
 
-class _NoTraceSpan(NoOpSpan[TSpanData]):
-    """A helper created before a trace starts, without an explicit opt-out."""
-
-    __slots__ = ()
-
-    def start(self, mark_as_current: bool = False) -> None:
-        if mark_as_current:
-            self._prev_span_token = Scope.set_untraced_span(self)
-
-
 class SynchronousMultiTracingProcessor(TracingProcessor):
     """
     Forwards all calls to a list of TracingProcessors, in order of registration.
@@ -517,17 +507,15 @@ class DefaultTraceProvider(TraceProvider):
             return NoOpSpan(span_data)
 
         if parent is None:
-            current_span = Scope.get_implicit_parent()
+            current_span = Scope.get_current_span()
             current_trace = Scope.get_current_trace()
             if current_trace is None:
                 _safe_debug(
                     "No active trace. Make sure to start a trace with `trace()` first "
                     "Returning NoOpSpan."
                 )
-                if current_span is None:
-                    return _NoTraceSpan(span_data)
                 return NoOpSpan(span_data)
-            if _is_noop_trace(current_trace) or _is_noop_span(current_span):
+            elif _is_noop_trace(current_trace) or _is_noop_span(current_span):
                 if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                     logger.debug("Current trace parent is no-op, returning NoOpSpan")
                 else:

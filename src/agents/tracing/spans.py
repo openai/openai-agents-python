@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import contextvars
 from typing import Any, Generic, TypeVar
 
 from typing_extensions import TypedDict
@@ -8,7 +9,7 @@ from typing_extensions import TypedDict
 from ..logger import logger
 from . import util
 from .processor_interface import TracingProcessor
-from .scope import Scope, _SpanToken
+from .scope import Scope
 from .span_data import SpanData
 
 TSpanData = TypeVar("TSpanData", bound=SpanData)
@@ -45,7 +46,7 @@ def _finish_on_generator_exit(span: Span[Any]) -> None:
     """
     span.finish(reset_current=False)
 
-    token: _SpanToken | None = span._prev_span_token  # type: ignore[attr-defined]
+    token: contextvars.Token[Span[Any] | None] | None = span._prev_span_token  # type: ignore[attr-defined]
     if token is None:
         return
     span._prev_span_token = None  # type: ignore[attr-defined]
@@ -225,7 +226,7 @@ class NoOpSpan(Span[TSpanData]):
 
     def __init__(self, span_data: TSpanData):
         self._span_data = span_data
-        self._prev_span_token: _SpanToken | None = None
+        self._prev_span_token: contextvars.Token[Span[TSpanData] | None] | None = None
 
     @property
     def trace_id(self) -> str:
@@ -317,7 +318,7 @@ class SpanImpl(Span[TSpanData]):
         self._ended_at: str | None = None
         self._processor = processor
         self._error: SpanError | None = None
-        self._prev_span_token: _SpanToken | None = None
+        self._prev_span_token: contextvars.Token[Span[TSpanData] | None] | None = None
         self._span_data = span_data
         self._tracing_api_key = tracing_api_key
         self._trace_metadata = trace_metadata

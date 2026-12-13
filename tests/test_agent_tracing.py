@@ -950,6 +950,17 @@ async def test_resumed_run_with_workflow_override_starts_new_trace() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_span_created_without_a_trace_keeps_run_spans_unrecorded(streamed: bool) -> None:
+    agent = Agent(name="test", model=ScriptedModel([[assistant_message("done")]], emit_traces=True))
+    with custom_span("helper"):
+        result = await _run_traced_agent(agent, streamed)
+
+    assert result.final_output == "done"
+    assert fetch_events() == ["trace_start", "trace_end"]
+
+
+@pytest.mark.asyncio
 async def test_wrapped_trace_is_single_trace():
     model = ScriptedModel()
     model.extend(

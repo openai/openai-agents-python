@@ -14,7 +14,6 @@ from agents.tracing import (
     custom_span,
     function_span,
     generation_span,
-    get_current_span,
     handoff_span,
     set_trace_processors,
     trace,
@@ -437,67 +436,6 @@ def test_implicit_parent_must_belong_to_the_active_trace():
 
         with custom_span("after") as after:
             assert after.parent_id == parent.span_id
-
-
-async def test_reentering_helper_preserves_disabled_span_on_exit():
-    with custom_span("helper") as helper, custom_span("disabled", disabled=True) as disabled:
-        with helper:
-            with trace("inside"), custom_span("child") as child:
-                assert child.export() is None
-
-        assert get_current_span() is disabled
-        with trace("after"), custom_span("child") as child:
-            assert child.export() is None
-
-
-def test_helper_entered_under_disabled_trace_keeps_nested_spans_disabled():
-    helper = custom_span("helper")
-    with trace("disabled", disabled=True), helper, trace("inner"):
-        with custom_span("child") as child:
-            assert child.export() is None
-
-    assert get_current_span() is None
-
-
-def test_span_created_without_trace_cannot_override_disabled_scope():
-    helper = custom_span("helper")
-    with custom_span("disabled", disabled=True), helper, trace("inner"):
-        with custom_span("child") as child:
-            assert child.export() is None
-
-
-@pytest.mark.parametrize("disabled", [False, True])
-def test_span_entered_after_trace_start_keeps_its_own_scope(disabled: bool):
-    helper = custom_span("helper")
-    with trace("run", disabled=disabled), function_span("outer") as outer:
-        with helper:
-            current = get_current_span()
-            assert current is not None and current is helper
-            current.set_error({"message": "local", "data": None})
-            with custom_span("child") as child:
-                assert child.export() is None
-        assert get_current_span() is outer
-        assert outer.error is None
-
-
-async def test_copied_context_keeps_the_scope_in_which_a_helper_was_entered():
-    helper = custom_span("helper")
-    proceed = asyncio.Event()
-
-    async def child():
-        await proceed.wait()
-        assert get_current_span() is helper
-        with trace("child"), custom_span("inner") as inner:
-            assert inner.export() is None
-
-    with trace("disabled", disabled=True), helper:
-        task = asyncio.create_task(child())
-    with helper:
-        proceed.set()
-        await task
-        with trace("enabled"), custom_span("inner") as inner:
-            assert inner.parent_id is None
-            assert inner.export() is not None
 
 
 def test_trace_and_spans_use_tracing_config_key():
