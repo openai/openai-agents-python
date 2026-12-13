@@ -26,11 +26,15 @@ Most applications only need a few result properties or helpers:
 
 ## Final output
 
-The [`final_output`][agents.result.RunResultBase.final_output] property contains the final output of the last agent that ran. This is either:
+The [`final_output`][agents.result.RunResultBase.final_output] property contains the final output of the last agent that ran. Its value can be:
 
 -   a `str`, if the last agent did not have an `output_type` defined
--   an object of type `last_agent.output_type`, if the last agent had an output type defined
+-   an object of type `last_agent.output_type`, if the model produced the final answer and the last agent had an output type defined
 -   `None`, if the run stopped before a final output was produced, for example because it paused on an approval interruption
+
+If [tool use behavior](agents.md#tool-use-behavior) ends the run with a tool result, for example with `stop_on_first_tool`, the SDK skips the model step that parses the answer using `output_type`. For a custom `output_type`, validate the tool result yourself before treating `final_output` as that type.
+
+Output guardrails run before the run finishes. If an output guardrail expects a Pydantic model, have the tool return a validated model instance. Check the output type in the guardrail before reading model fields, because tool errors can produce a string instead. `final_output_as()` does not parse or convert the value.
 
 !!! note
 
