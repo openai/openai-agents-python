@@ -539,6 +539,7 @@ async def _run_output_guardrails_for_stream(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        streamed_result._record_run_loop_failure(exc, "output_guardrail")
         # Publish at a single boundary so no failure path can omit results that already
         # finished. A guardrail raising a non-tripwire error reports the same completed
         # results a tripwire does.
@@ -646,6 +647,7 @@ async def _finalize_streamed_final_output(
                     and streamed_result._cancel_mode != "immediate"
                 ):
                     streamed_result._stored_exception = safe_error
+                    streamed_result._stored_failure_stage = None
                     streamed_result.is_complete = True
                     streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
                     return
@@ -677,6 +679,7 @@ async def _finalize_streamed_final_output(
                     and streamed_result._cancel_mode != "immediate"
                 ):
                     streamed_result._stored_exception = safe_persistence_error
+                    streamed_result._stored_failure_stage = None
                     streamed_result.is_complete = True
                     streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
                     return
@@ -688,6 +691,7 @@ async def _finalize_streamed_final_output(
                 and streamed_result._cancel_mode != "immediate"
             ):
                 streamed_result._stored_exception = persistence_error
+                streamed_result._stored_failure_stage = None
             if redacted_persistence_error is None:
                 raise
         else:
@@ -724,6 +728,7 @@ async def _finalize_streamed_final_output(
             if streamed_result._cancel_mode == "immediate":
                 raise
             streamed_result._stored_exception = persistence_error
+            streamed_result._stored_failure_stage = None
             streamed_result.is_complete = True
             streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
             return
@@ -1410,7 +1415,7 @@ async def start_streaming(
                                 wrapper=context_wrapper,
                             )
                         )
-                        raise InputGuardrailTripwireTriggered(result)
+                        raise streamed_result._input_guardrail_tripwire(result)
                 sequential_guardrails = []
 
             if sandbox_runtime is not None:
@@ -1754,7 +1759,7 @@ async def start_streaming(
                     None,
                 )
                 if tripping_result is not None:
-                    raise InputGuardrailTripwireTriggered(tripping_result)
+                    raise streamed_result._input_guardrail_tripwire(tripping_result)
 
                 store_setting = current_agent.model_settings.resolve(
                     run_config.model_settings
@@ -1932,7 +1937,7 @@ async def start_streaming(
                                     wrapper=context_wrapper,
                                 )
                             )
-                            raise InputGuardrailTripwireTriggered(result)
+                            raise streamed_result._input_guardrail_tripwire(result)
 
                 if parallel_guardrails:
                     streamed_result._input_guardrails_task = asyncio.create_task(
@@ -2204,7 +2209,7 @@ async def start_streaming(
                             await streamed_result._input_guardrails_task
                         for guardrail_result in streamed_result.input_guardrail_results:
                             if guardrail_result.output.tripwire_triggered:
-                                raise InputGuardrailTripwireTriggered(guardrail_result)
+                                raise streamed_result._input_guardrail_tripwire(guardrail_result)
                     except BaseException:
                         if run_state is not None:
                             run_state._terminal_unrecoverable = True
@@ -2387,6 +2392,7 @@ async def start_streaming(
             # Task.exception() cannot report cancellation. Keep the selected
             # tool failure observable instead of ending the stream successfully.
             streamed_result._stored_exception = error
+            streamed_result._stored_failure_stage = None
         raise
     else:
         streamed_result.is_complete = True
@@ -2570,7 +2576,7 @@ async def run_single_turn_streamed(
     async def raise_if_input_guardrail_tripwire_known() -> None:
         tripwire_result = streamed_result._triggered_input_guardrail_result
         if tripwire_result is not None:
-            raise InputGuardrailTripwireTriggered(tripwire_result)
+            raise streamed_result._input_guardrail_tripwire(tripwire_result)
 
         task = streamed_result._input_guardrails_task
         if task is None or not task.done():
@@ -2582,7 +2588,7 @@ async def run_single_turn_streamed(
 
         tripwire_result = streamed_result._triggered_input_guardrail_result
         if tripwire_result is not None:
-            raise InputGuardrailTripwireTriggered(tripwire_result)
+            raise streamed_result._input_guardrail_tripwire(tripwire_result)
 
     try:
         turn_input = ItemHelpers.input_to_new_input_list(streamed_result.input)
@@ -2733,10 +2739,14 @@ async def run_single_turn_streamed(
     if check_input is not None:
         try:
             await check_input(filtered.input)
+        except Exception as error:
+            streamed_result._record_run_loop_failure(error, "input_guardrail")
+            raise
         except asyncio.CancelledError as error:
             # A cancelled task has no exception for stream_events() to retrieve.
             if streamed_result._cancel_mode != "immediate":
                 streamed_result._stored_exception = error
+                streamed_result._stored_failure_stage = None
             raise
 
     previous_response_id = (
@@ -2782,7 +2792,7 @@ async def run_single_turn_streamed(
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
-            raise _StreamAttemptSkipped(InputGuardrailTripwireTriggered(tripwire))
+            raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
         return model.stream_response(
             filtered.instructions,
             filtered.input,
@@ -2808,6 +2818,7 @@ async def run_single_turn_streamed(
         timeout=model_settings.timeout,
         failed_retry_attempts_out=stream_failed_retry_attempts,
         reported_usage=reported_usage,
+        on_failure=lambda error: streamed_result._record_run_loop_failure(error, "model"),
         has_hosted_mcp=_has_hosted_mcp(all_tools, filtered.input),
         replay_unsafe_request=any(
             isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
@@ -2858,9 +2869,12 @@ async def run_single_turn_streamed(
                     )
                     reported_usage.clear()
                     context_wrapper.usage.add(usage)
+                streamed_result._record_run_loop_failure(terminal_error, "model")
                 raise terminal_error
             elif getattr(event, "type", None) in {"error", "response.error"}:
-                raise response_error_event_failure_error(cast(str, event.type), event)
+                terminal_error = response_error_event_failure_error(cast(str, event.type), event)
+                streamed_result._record_run_loop_failure(terminal_error, "model")
+                raise terminal_error
 
             if terminal_response is not None:
                 if is_completed_event and not terminal_response.output and streamed_response_output:
@@ -2899,13 +2913,15 @@ async def run_single_turn_streamed(
                 streamed_response_output.append(event.item)
 
         if final_response is None:
-            raise ModelBehaviorError(
+            terminal_error = ModelBehaviorError(
                 "Model did not produce a final response! The stream ended before a "
                 "response.completed event was received. "
                 f"event_count={stream_event_count}, last_event_type={last_stream_event_type!r}, "
                 f"response_id={stream_response_id!r}, request_id={stream_request_id!r}. "
                 "Share these IDs when reporting this issue; None means no value was observed."
             )
+            streamed_result._record_run_loop_failure(terminal_error, "model")
+            raise terminal_error
 
     record_compaction_model_response(
         session, context_wrapper, compaction_input_digests, final_response, reasoning_item_id_policy

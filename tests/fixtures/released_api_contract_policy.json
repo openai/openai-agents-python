@@ -574,6 +574,13 @@
   ],
   "public_properties": [
     {
+      "class_name": "RunResultStreaming",
+      "module": "agents.result",
+      "names": [
+        "failure_stage"
+      ]
+    },
+    {
       "class_name": "RunState",
       "module": "agents.run_state",
       "names": [

@@ -718,6 +718,7 @@ async def stream_response_with_retry(
     replay_unsafe_request: bool = False,
     has_hosted_mcp: bool = False,
     reported_usage: dict[int, Usage] | None = None,
+    on_failure: Callable[[Exception], None] | None = None,
 ) -> AsyncGenerator[TResponseStreamEvent, None]:
     request_attempt = 1
     policy_attempt = 1
@@ -919,6 +920,8 @@ async def stream_response_with_retry(
                 conversation_id=conversation_id,
             )
             if not decision.retry:
+                if on_failure is not None:
+                    on_failure(error)
                 raise
 
             logger.debug(

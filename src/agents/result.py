@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from .tool_context import ToolContext
 
 T = TypeVar("T")
+_FailureStage = Literal["model", "input_guardrail", "output_guardrail"]
 
 
 @dataclass(frozen=True)
@@ -792,6 +793,11 @@ class RunResultStreaming(RunResultBase):
     )
 
     def __post_init__(self, _run_impl_task: asyncio.Task[Any] | None) -> None:
+        # Keep transient diagnostics outside the public dataclass shape.
+        self._run_loop_failure: tuple[BaseException, _FailureStage] | None = None
+        self._run_loop_failure_stage: _FailureStage | None = None
+        self._stored_failure_stage: _FailureStage | None = None
+        self._failure_stage: _FailureStage | None = None
         self._current_agent_ref = weakref.ref(self.current_agent)
         # Store the original input at creation time (it will be set via input field)
         if self._original_input is None:
@@ -926,6 +932,37 @@ class RunResultStreaming(RunResultBase):
         if task is not None:
             await asyncio.shield(task)
 
+    def _record_run_loop_failure(self, error: BaseException, stage: _FailureStage) -> None:
+        self._run_loop_failure = (error, stage)
+
+    def _input_guardrail_tripwire(
+        self, result: InputGuardrailResult
+    ) -> InputGuardrailTripwireTriggered:
+        error = InputGuardrailTripwireTriggered(result)
+        self._record_run_loop_failure(error, "input_guardrail")
+        return error
+
+    def _finalize_run_loop_failure(self, error: BaseException | None) -> None:
+        failure = self._run_loop_failure
+        self._run_loop_failure_stage = (
+            failure[1] if failure is not None and failure[0] is error else None
+        )
+        # A replacement error must not retain the original through this result.
+        self._run_loop_failure = None
+
+    @property
+    def failure_stage(self) -> Literal["model", "input_guardrail", "output_guardrail"] | None:
+        """The source of the error that `stream_events()` raised.
+
+        Read this property when catching an exception from `stream_events()`.
+        It returns `model`, `input_guardrail`, or `output_guardrail` when the SDK
+        can identify the source. It returns `None` for success, cancellation,
+        and unknown or ambiguous sources, including tool, hook, and session
+        errors. A model failure recovered by a retry does not set a failure
+        stage. This property does not change the exception.
+        """
+        return self._failure_stage
+
     @property
     def run_loop_exception(self) -> BaseException | None:
         """The exception raised by the background run loop, if any.
@@ -1032,6 +1069,7 @@ class RunResultStreaming(RunResultBase):
         - A tripwire exception if a guardrail is tripped, e.g. InputGuardrailTripwireTriggered
           or OutputGuardrailTripwireTriggered.
         """
+        self._failure_stage = None
         consumer_registered = False
         registered_consumer_task: asyncio.Task[Any] | None = None
         item_acknowledgement_pending = False
@@ -1158,6 +1196,11 @@ class RunResultStreaming(RunResultBase):
 
         stored_exception = self._stored_exception
         if stored_exception is not None:
+            self._failure_stage = (
+                None
+                if isinstance(stored_exception, asyncio.CancelledError)
+                else self._stored_failure_stage
+            )
             if _is_error_data_redacted(stored_exception):
                 _detach_data_redacted_error_traceback(stored_exception)
                 # The streaming result retains caller-visible run data. Drop the local reference
@@ -1198,6 +1241,7 @@ class RunResultStreaming(RunResultBase):
             max_turns_exc = MaxTurnsExceeded(f"Max turns ({self.max_turns}) exceeded")
             max_turns_exc.run_data = self._create_error_details()
             self._stored_exception = max_turns_exc
+            self._stored_failure_stage = None
             self._max_turns_handled = True
 
         # Fetch all the completed guardrail results from the queue and raise if needed
@@ -1207,6 +1251,7 @@ class RunResultStreaming(RunResultBase):
                 tripwire_exc = InputGuardrailTripwireTriggered(guardrail_result)
                 tripwire_exc.run_data = self._create_error_details()
                 self._stored_exception = tripwire_exc
+                self._stored_failure_stage = "input_guardrail"
 
         # Check the tasks for any exceptions
         if self.run_loop_task and self.run_loop_task.done():
@@ -1220,6 +1265,7 @@ class RunResultStreaming(RunResultBase):
                     ):
                         run_impl_exc.run_data = self._create_error_details()
                     self._stored_exception = run_impl_exc
+                    self._stored_failure_stage = self._run_loop_failure_stage
 
         if (
             not self._tool_error_selected
@@ -1236,6 +1282,7 @@ class RunResultStreaming(RunResultBase):
                     ):
                         in_guard_exc.run_data = self._create_error_details()
                     self._stored_exception = in_guard_exc
+                    self._stored_failure_stage = "input_guardrail"
 
     def _cleanup_tasks(self):
         if self.run_loop_task and not self.run_loop_task.done():
