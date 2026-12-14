@@ -1,0 +1,108 @@
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from agents import ModelBehaviorError, UserError
+from agents.testing import ScriptedModel, assistant_message, function_call
+from examples.agent_patterns.background_booking import (
+    BookingRequest,
+    DemoServices,
+    Event,
+    run_booking,
+    submit_save,
+)
+from examples.agent_patterns.langchain_citations import Search, ask
+
+
+def tool_call(name: str, call_id: str = "first") -> ScriptedModel:
+    return ScriptedModel([[function_call(name, {}, call_id=call_id)]])
+
+
+async def test_queue_timeout_retries_the_save_after_confirmation() -> None:
+    request = BookingRequest("approved", "team", "noon")
+    services = DemoServices(lose_next_ack=True)
+
+    reply = await run_booking(request, services, tool_call("book_meeting"))
+
+    assert reply == "Your meeting is booked for noon."
+    event = services.events[request.request_id]
+    assert services.pending == {request.request_id: event}
+    assert not services.bookings
+
+    await submit_save(services, event)
+    assert not services.pending
+    assert services.jobs == [event, event]
+    for job in services.jobs:
+        await services.save_booking(job)
+    assert services.bookings == {("team", event.id): event}
+    assert len(services.events) == 1
+
+
+async def test_new_tool_call_reuses_the_approved_booking() -> None:
+    services = DemoServices()
+    request = BookingRequest("approved", "team", "noon")
+    await run_booking(request, services, tool_call("book_meeting"))
+    await run_booking(request, services, tool_call("book_meeting", "retry"))
+    assert len(services.events) == 1
+    assert len({job.id for job in services.jobs}) == 1
+
+    with pytest.raises(UserError, match="different booking"):
+        await run_booking(
+            replace(request, slot="evening"), services, tool_call("book_meeting", "changed")
+        )
+
+
+async def test_unconfirmed_event_never_reaches_the_worker() -> None:
+    request = BookingRequest("declined", "team", "noon")
+    services = DemoServices(events={"declined": Event("event", request, confirmed=False)})
+    reply = await run_booking(request, services, tool_call("book_meeting"))
+    assert reply == "The calendar did not confirm the booking."
+    assert not services.pending
+    assert not services.jobs
+
+
+async def test_booking_requires_a_tool_result() -> None:
+    model = ScriptedModel([[assistant_message("Your meeting is booked.")]])
+    with pytest.raises(ModelBehaviorError):
+        await run_booking(BookingRequest("approved", "team", "noon"), DemoServices(), model)
+
+
+async def test_stream_preserves_the_original_question_answer_and_citations() -> None:
+    preview: list[str] = []
+    citation = {"document": "policy.pdf", "page": 7, "metadata": {"section": "Returns"}}
+
+    async def stream(inputs: dict[str, str]) -> AsyncIterator[dict[str, Any]]:
+        assert inputs == {"question": "Am I eligible?"}
+        yield {"answer": "Yes, "}
+        assert preview == ["Yes, "]
+        yield {"answer": "within 30 days.", "citations": [citation]}
+
+    model = tool_call("search_documents")
+    answer = await ask(Search("Am I eligible?", stream, preview.append), model)
+    assert len(model.calls) == 1
+    assert answer.model_dump() == {"answer": "Yes, within 30 days.", "citations": [citation]}
+    assert preview == ["Yes, ", "within 30 days."]
+
+
+async def test_retrieval_failure_reaches_the_app_before_parsing() -> None:
+    preview: list[str] = []
+
+    async def stream(inputs: dict[str, str]) -> AsyncIterator[dict[str, Any]]:
+        yield {"answer": "Partial answer"}
+        raise TimeoutError("Retrieval timed out.")
+
+    with pytest.raises(UserError) as error:
+        await ask(Search("Question", stream, preview.append), tool_call("search_documents"))
+    assert isinstance(error.value.__cause__, TimeoutError)
+    assert preview == ["Partial answer"]
+
+
+async def test_missing_citations_cannot_be_presented_as_a_cited_answer() -> None:
+    async def stream(inputs: dict[str, str]) -> AsyncIterator[dict[str, Any]]:
+        yield {"answer": "Uncited text"}
+
+    with pytest.raises(ValidationError):
+        await ask(Search("Question", stream, print), tool_call("search_documents"))

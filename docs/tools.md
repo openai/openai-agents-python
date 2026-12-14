@@ -532,6 +532,14 @@ For `city="Tokyo"`, the model receives `sunny in Tokyo`. If the wrapper opens a 
 
 The async wrapper runs on the event loop. Move blocking work off the event loop with `asyncio.to_thread` if it's safe to run in a worker thread.
 
+### Save a booking in the background
+
+The [agent loop](running_agents.md#the-agent-loop) waits for an async function tool to finish. To confirm a meeting before the database write completes, move the write to a worker. The tool waits for the calendar to confirm the booking, then submits a save job to a durable queue.
+
+In the [background booking example](https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/background_booking.py), the queue accepts the job but the tool times out waiting for a reply. The tool still reports the confirmed booking. The application keeps the original event pending and retries only the save job. The worker uses the calendar ID and event ID as a unique database key. Both deliveries update the same row.
+
+A unique database key cannot prevent a second calendar event. Save one request ID and the approved booking details before calling the calendar. Reuse that ID for retries of the same booking. If the calendar cannot guarantee at most one event per request ID, [reconcile the outcome before retrying](human_in_the_loop.md#recovering-after-a-crash).
+
 ### Returning images or files from function tools
 
 In addition to returning text outputs, you can return one or many images or files as the output of a function tool. To do so, you can return any of:
@@ -709,6 +717,16 @@ def get_user_profile(user_id: str) -> str:
 ```
 
 If you are manually creating a `FunctionTool` object, then you must handle errors inside the `on_invoke_tool` function.
+
+### Preserve citations from a LangChain runnable
+
+Wrap the LangChain runnable that produces your answer and citations in one function tool. The [LangChain citations example](https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/langchain_citations.py) passes the original question through [local context](context.md#local-context). The agent requires the retrieval tool. [`tool_use_behavior="stop_on_first_tool"`](agents.md#tool-use-behavior) returns the result without another model call.
+
+To use your chain, call `await ask(Search(question, rag_chain.astream, on_text), model)`. The tool forwards each new piece of answer text from [`astream`](https://reference.langchain.com/python/langchain-core/runnables/base/Runnable/astream) to the `on_text` preview callback. If the runnable returns one complete result, the callback receives the whole answer at once. [`Runner.run_streamed()`](streaming.md#choose-what-to-show-users) does not stream text from inside a function tool.
+
+The tool sets `failure_error_function=None` so retrieval errors reach the application before it parses the result. Show the final answer only after the run succeeds and the response matches your citation schema. Discard the preview if either step fails. A schema check cannot tell you whether a cited page supports the answer.
+
+If the runnable needs conversation history, pass that history in the runnable's input. An SDK [session](sessions/index.md) manages history for the agent. The example sends only the current question to the runnable.
 
 ## Agents as tools
 
