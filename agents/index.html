@@ -5624,6 +5624,7 @@
 <li><code>on_tool_start</code> / <code>on_tool_end</code>: around each local tool invocation. For function tools, the hook <code>context</code> is typically a <code>ToolContext</code>, so you can inspect tool-call metadata such as <code>tool_call_id</code>.</li>
 <li><code>on_handoff</code>: when control moves from one agent to another.</li>
 </ul>
+<p><code>AgentHooks.on_handoff</code> runs on the agent handing off control. Its <code>agent</code> parameter is the receiving agent, and <code>source</code> is the sending agent that owns the hooks. For example, when Triage hands off to Billing, the SDK calls Triage's hook with <code>agent=Billing</code> and <code>source=Triage</code>.</p>
 <p>Use <code>RunHooks</code> when you want a single observer for the whole workflow, and <code>AgentHooks</code> when you want lifecycle callbacks scoped to a specific agent.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunHooks</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>

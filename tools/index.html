@@ -1146,6 +1146,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#save-a-booking-in-the-background" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Save a booking in the background
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#returning-images-or-files-from-function-tools" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1205,6 +1216,17 @@
     <span class="md-ellipsis">
       
         Handling errors in function tools
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#preserve-citations-from-a-langchain-runnable" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Preserve citations from a LangChain runnable
       
     </span>
   </a>
@@ -5369,6 +5391,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#save-a-booking-in-the-background" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Save a booking in the background
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#returning-images-or-files-from-function-tools" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5428,6 +5461,17 @@
     <span class="md-ellipsis">
       
         Handling errors in function tools
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#preserve-citations-from-a-langchain-runnable" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Preserve citations from a LangChain runnable
       
     </span>
   </a>
@@ -6186,6 +6230,10 @@
 </span></code></pre></div>
 <p>For <code>city="Tokyo"</code>, the model receives <code>sunny in Tokyo</code>. If the wrapper opens a transaction, await the function inside the transaction so it stays open while the tool runs.</p>
 <p>The async wrapper runs on the event loop. Move blocking work off the event loop with <code>asyncio.to_thread</code> if it's safe to run in a worker thread.</p>
+<h3 id="save-a-booking-in-the-background">Save a booking in the background</h3>
+<p>The <a href="../running_agents/#the-agent-loop">agent loop</a> waits for an async function tool to finish. To confirm a meeting before the database write completes, move the write to a worker. The tool waits for the calendar to confirm the booking, then submits a save job to a durable queue.</p>
+<p>In the <a href="https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/background_booking.py">background booking example</a>, the queue accepts the job but the tool times out waiting for a reply. The tool still reports the confirmed booking. The application keeps the original event pending and retries only the save job. The worker uses the calendar ID and event ID as a unique database key. Both deliveries update the same row.</p>
+<p>A unique database key cannot prevent a second calendar event. Save one request ID and the approved booking details before calling the calendar. Reuse that ID for retries of the same booking. If the calendar cannot guarantee at most one event per request ID, <a href="../human_in_the_loop/#recovering-after-a-crash">reconcile the outcome before retrying</a>.</p>
 <h3 id="returning-images-or-files-from-function-tools">Returning images or files from function tools</h3>
 <p>In addition to returning text outputs, you can return one or many images or files as the output of a function tool. To do so, you can return any of:</p>
 <ul>
@@ -6349,6 +6397,11 @@
 </span><span id="__span-13-22"><a id="__codelineno-13-22" name="__codelineno-13-22" href="#__codelineno-13-22"></a>        <span class="p">)</span>
 </span></code></pre></div>
 <p>If you are manually creating a <code>FunctionTool</code> object, then you must handle errors inside the <code>on_invoke_tool</code> function.</p>
+<h3 id="preserve-citations-from-a-langchain-runnable">Preserve citations from a LangChain runnable</h3>
+<p>Wrap the LangChain runnable that produces your answer and citations in one function tool. The <a href="https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/langchain_citations.py">LangChain citations example</a> passes the original question through <a href="../context/#local-context">local context</a>. The agent requires the retrieval tool. <a href="../agents/#tool-use-behavior"><code>tool_use_behavior="stop_on_first_tool"</code></a> returns the result without another model call.</p>
+<p>To use your chain, call <code>await ask(Search(question, rag_chain.astream, on_text), model)</code>. The tool forwards each new piece of answer text from <a href="https://reference.langchain.com/python/langchain-core/runnables/base/Runnable/astream"><code>astream</code></a> to the <code>on_text</code> preview callback. If the runnable returns one complete result, the callback receives the whole answer at once. <a href="../streaming/#choose-what-to-show-users"><code>Runner.run_streamed()</code></a> does not stream text from inside a function tool.</p>
+<p>The tool sets <code>failure_error_function=None</code> so retrieval errors reach the application before it parses the result. Show the final answer only after the run succeeds and the response matches your citation schema. Discard the preview if either step fails. A schema check cannot tell you whether a cited page supports the answer.</p>
+<p>If the runnable needs conversation history, pass that history in the runnable's input. An SDK <a href="../sessions/">session</a> manages history for the agent. The example sends only the current question to the runnable.</p>
 <h2 id="agents-as-tools">Agents as tools</h2>
 <p>In some workflows, you may want a central agent to orchestrate a network of specialized agents, instead of handing off control. You can do this by modeling agents as tools.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
@@ -6436,39 +6489,64 @@
 <h3 id="approval-gates-for-tool-agents">Approval gates for tool-agents</h3>
 <p><code>Agent.as_tool(..., needs_approval=...)</code> uses the same approval flow as <code>function_tool</code>. If approval is required, the run pauses and pending items appear in <code>result.interruptions</code>; then use <code>result.to_state()</code> and resume after calling <code>state.approve(...)</code> or <code>state.reject(...)</code>. See the <a href="../human_in_the_loop/">Human-in-the-loop guide</a> for the full pause/resume pattern.</p>
 <h3 id="custom-output-extraction">Custom output extraction</h3>
-<p>In certain cases, you might want to modify the output of the tool-agents before returning it to the central agent. This may be useful if you want to:</p>
-<ul>
-<li>Extract a specific piece of information (e.g., a JSON payload) from the sub-agent's chat history.</li>
-<li>Convert or reformat the agent’s final answer (e.g., transform Markdown into plain text or CSV).</li>
-<li>Validate the output or provide a fallback value when the agent’s response is missing or malformed.</li>
-</ul>
-<p>You can do this by supplying the <code>custom_output_extractor</code> argument to the <code>as_tool</code> method:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">extract_json_payload</span><span class="p">(</span><span class="n">run_result</span><span class="p">:</span> <span class="n">RunResult</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
-</span><span id="__span-17-2"><a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a>    <span class="c1"># Scan the agent’s outputs in reverse order until we find a JSON-like message from a tool call.</span>
-</span><span id="__span-17-3"><a id="__codelineno-17-3" name="__codelineno-17-3" href="#__codelineno-17-3"></a>    <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="nb">reversed</span><span class="p">(</span><span class="n">run_result</span><span class="o">.</span><span class="n">new_items</span><span class="p">):</span>
-</span><span id="__span-17-4"><a id="__codelineno-17-4" name="__codelineno-17-4" href="#__codelineno-17-4"></a>        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="n">ToolCallOutputItem</span><span class="p">)</span> <span class="ow">and</span> <span class="n">item</span><span class="o">.</span><span class="n">output</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">&quot;{&quot;</span><span class="p">):</span>
-</span><span id="__span-17-5"><a id="__codelineno-17-5" name="__codelineno-17-5" href="#__codelineno-17-5"></a>            <span class="k">return</span> <span class="n">item</span><span class="o">.</span><span class="n">output</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
-</span><span id="__span-17-6"><a id="__codelineno-17-6" name="__codelineno-17-6" href="#__codelineno-17-6"></a>    <span class="c1"># Fallback to an empty JSON object if nothing was found</span>
-</span><span id="__span-17-7"><a id="__codelineno-17-7" name="__codelineno-17-7" href="#__codelineno-17-7"></a>    <span class="k">return</span> <span class="s2">&quot;</span><span class="si">{}</span><span class="s2">&quot;</span>
-</span><span id="__span-17-8"><a id="__codelineno-17-8" name="__codelineno-17-8" href="#__codelineno-17-8"></a>
-</span><span id="__span-17-9"><a id="__codelineno-17-9" name="__codelineno-17-9" href="#__codelineno-17-9"></a>
-</span><span id="__span-17-10"><a id="__codelineno-17-10" name="__codelineno-17-10" href="#__codelineno-17-10"></a><span class="n">json_tool</span> <span class="o">=</span> <span class="n">data_agent</span><span class="o">.</span><span class="n">as_tool</span><span class="p">(</span>
-</span><span id="__span-17-11"><a id="__codelineno-17-11" name="__codelineno-17-11" href="#__codelineno-17-11"></a>    <span class="n">tool_name</span><span class="o">=</span><span class="s2">&quot;get_data_json&quot;</span><span class="p">,</span>
-</span><span id="__span-17-12"><a id="__codelineno-17-12" name="__codelineno-17-12" href="#__codelineno-17-12"></a>    <span class="n">tool_description</span><span class="o">=</span><span class="s2">&quot;Run the data agent and return only its JSON payload&quot;</span><span class="p">,</span>
-</span><span id="__span-17-13"><a id="__codelineno-17-13" name="__codelineno-17-13" href="#__codelineno-17-13"></a>    <span class="n">custom_output_extractor</span><span class="o">=</span><span class="n">extract_json_payload</span><span class="p">,</span>
-</span><span id="__span-17-14"><a id="__codelineno-17-14" name="__codelineno-17-14" href="#__codelineno-17-14"></a><span class="p">)</span>
-</span></code></pre></div>
-<p>Inside a custom extractor, the nested <a class="autorefs autorefs-internal" title="RunResult
+<p>Pass <code>custom_output_extractor</code> to <code>Agent.as_tool()</code> to choose what the manager receives. Your async function takes the nested run result and returns a string as the tool output.</p>
+<p>The weather agent below calls a tool that returns a dictionary. <a class="autorefs autorefs-internal" title="ToolCallOutputItem
 
 
   
       dataclass
-  " href="../ref/result/#agents.result.RunResult"><code>RunResult</code></a> also exposes <a class="autorefs autorefs-internal" title="agent_tool_invocation
+  " href="../ref/items/#agents.items.ToolCallOutputItem"><code>ToolCallOutputItem.output</code></a> holds the original value the tool returned.</p>
+<p>The extractor checks tool results from newest to oldest. It returns the first JSON object it finds, whether the tool supplied a dictionary or JSON text. It skips malformed text, lists and values it cannot encode as JSON. If it finds no matching object, it returns <code>"{}"</code>.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+</span><span id="__span-17-2"><a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a>
+</span><span id="__span-17-3"><a id="__codelineno-17-3" name="__codelineno-17-3" href="#__codelineno-17-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunResult</span><span class="p">,</span> <span class="n">RunResultStreaming</span><span class="p">,</span> <span class="n">ToolCallOutputItem</span>
+</span><span id="__span-17-4"><a id="__codelineno-17-4" name="__codelineno-17-4" href="#__codelineno-17-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
+</span><span id="__span-17-5"><a id="__codelineno-17-5" name="__codelineno-17-5" href="#__codelineno-17-5"></a>
+</span><span id="__span-17-6"><a id="__codelineno-17-6" name="__codelineno-17-6" href="#__codelineno-17-6"></a>
+</span><span id="__span-17-7"><a id="__codelineno-17-7" name="__codelineno-17-7" href="#__codelineno-17-7"></a><span class="nd">@tool</span>
+</span><span id="__span-17-8"><a id="__codelineno-17-8" name="__codelineno-17-8" href="#__codelineno-17-8"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_forecast</span><span class="p">(</span><span class="n">city</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]:</span>
+</span><span id="__span-17-9"><a id="__codelineno-17-9" name="__codelineno-17-9" href="#__codelineno-17-9"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Return a sample forecast for a city.&quot;&quot;&quot;</span>
+</span><span id="__span-17-10"><a id="__codelineno-17-10" name="__codelineno-17-10" href="#__codelineno-17-10"></a>    <span class="k">return</span> <span class="p">{</span><span class="s2">&quot;city&quot;</span><span class="p">:</span> <span class="n">city</span><span class="p">,</span> <span class="s2">&quot;forecast&quot;</span><span class="p">:</span> <span class="s2">&quot;sunny&quot;</span><span class="p">}</span>
+</span><span id="__span-17-11"><a id="__codelineno-17-11" name="__codelineno-17-11" href="#__codelineno-17-11"></a>
+</span><span id="__span-17-12"><a id="__codelineno-17-12" name="__codelineno-17-12" href="#__codelineno-17-12"></a>
+</span><span id="__span-17-13"><a id="__codelineno-17-13" name="__codelineno-17-13" href="#__codelineno-17-13"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">extract_json_payload</span><span class="p">(</span><span class="n">run_result</span><span class="p">:</span> <span class="n">RunResult</span> <span class="o">|</span> <span class="n">RunResultStreaming</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+</span><span id="__span-17-14"><a id="__codelineno-17-14" name="__codelineno-17-14" href="#__codelineno-17-14"></a>    <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="nb">reversed</span><span class="p">(</span><span class="n">run_result</span><span class="o">.</span><span class="n">new_items</span><span class="p">):</span>
+</span><span id="__span-17-15"><a id="__codelineno-17-15" name="__codelineno-17-15" href="#__codelineno-17-15"></a>        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="n">ToolCallOutputItem</span><span class="p">):</span>
+</span><span id="__span-17-16"><a id="__codelineno-17-16" name="__codelineno-17-16" href="#__codelineno-17-16"></a>            <span class="k">continue</span>
+</span><span id="__span-17-17"><a id="__codelineno-17-17" name="__codelineno-17-17" href="#__codelineno-17-17"></a>        <span class="n">value</span> <span class="o">=</span> <span class="n">item</span><span class="o">.</span><span class="n">output</span>
+</span><span id="__span-17-18"><a id="__codelineno-17-18" name="__codelineno-17-18" href="#__codelineno-17-18"></a>        <span class="k">try</span><span class="p">:</span>
+</span><span id="__span-17-19"><a id="__codelineno-17-19" name="__codelineno-17-19" href="#__codelineno-17-19"></a>            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
+</span><span id="__span-17-20"><a id="__codelineno-17-20" name="__codelineno-17-20" href="#__codelineno-17-20"></a>                <span class="n">value</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+</span><span id="__span-17-21"><a id="__codelineno-17-21" name="__codelineno-17-21" href="#__codelineno-17-21"></a>            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+</span><span id="__span-17-22"><a id="__codelineno-17-22" name="__codelineno-17-22" href="#__codelineno-17-22"></a>                <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">allow_nan</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+</span><span id="__span-17-23"><a id="__codelineno-17-23" name="__codelineno-17-23" href="#__codelineno-17-23"></a>        <span class="k">except</span> <span class="p">(</span><span class="ne">TypeError</span><span class="p">,</span> <span class="ne">ValueError</span><span class="p">):</span>
+</span><span id="__span-17-24"><a id="__codelineno-17-24" name="__codelineno-17-24" href="#__codelineno-17-24"></a>            <span class="k">continue</span>
+</span><span id="__span-17-25"><a id="__codelineno-17-25" name="__codelineno-17-25" href="#__codelineno-17-25"></a>    <span class="k">return</span> <span class="s2">&quot;</span><span class="si">{}</span><span class="s2">&quot;</span>
+</span><span id="__span-17-26"><a id="__codelineno-17-26" name="__codelineno-17-26" href="#__codelineno-17-26"></a>
+</span><span id="__span-17-27"><a id="__codelineno-17-27" name="__codelineno-17-27" href="#__codelineno-17-27"></a>
+</span><span id="__span-17-28"><a id="__codelineno-17-28" name="__codelineno-17-28" href="#__codelineno-17-28"></a><span class="n">data_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-17-29"><a id="__codelineno-17-29" name="__codelineno-17-29" href="#__codelineno-17-29"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Weather agent&quot;</span><span class="p">,</span>
+</span><span id="__span-17-30"><a id="__codelineno-17-30" name="__codelineno-17-30" href="#__codelineno-17-30"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Call get_forecast for the requested city.&quot;</span><span class="p">,</span>
+</span><span id="__span-17-31"><a id="__codelineno-17-31" name="__codelineno-17-31" href="#__codelineno-17-31"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_forecast</span><span class="p">],</span>
+</span><span id="__span-17-32"><a id="__codelineno-17-32" name="__codelineno-17-32" href="#__codelineno-17-32"></a><span class="p">)</span>
+</span><span id="__span-17-33"><a id="__codelineno-17-33" name="__codelineno-17-33" href="#__codelineno-17-33"></a><span class="n">json_tool</span> <span class="o">=</span> <span class="n">data_agent</span><span class="o">.</span><span class="n">as_tool</span><span class="p">(</span>
+</span><span id="__span-17-34"><a id="__codelineno-17-34" name="__codelineno-17-34" href="#__codelineno-17-34"></a>    <span class="n">tool_name</span><span class="o">=</span><span class="s2">&quot;get_forecast_json&quot;</span><span class="p">,</span>
+</span><span id="__span-17-35"><a id="__codelineno-17-35" name="__codelineno-17-35" href="#__codelineno-17-35"></a>    <span class="n">tool_description</span><span class="o">=</span><span class="s2">&quot;Return the forecast for a city as a JSON object.&quot;</span><span class="p">,</span>
+</span><span id="__span-17-36"><a id="__codelineno-17-36" name="__codelineno-17-36" href="#__codelineno-17-36"></a>    <span class="n">custom_output_extractor</span><span class="o">=</span><span class="n">extract_json_payload</span><span class="p">,</span>
+</span><span id="__span-17-37"><a id="__codelineno-17-37" name="__codelineno-17-37" href="#__codelineno-17-37"></a><span class="p">)</span>
+</span></code></pre></div>
+<p>Add <code>json_tool</code> to the manager's <code>tools</code> list. Here, <code>get_forecast</code> is the only tool in the nested run. If several tools return objects, use <code>call_id</code> to match each result to its <a class="autorefs autorefs-internal" title="ToolCallItem
+
+
+  
+      dataclass
+  " href="../ref/items/#agents.items.ToolCallItem"><code>ToolCallItem</code></a>. Check <code>tool_name</code> and validate the fields your application needs before sharing the data.</p>
+<p>For the outer tool's name, call ID or raw arguments, read <a class="autorefs autorefs-internal" title="agent_tool_invocation
 
 
   
       property
-  " href="../ref/result/#agents.result.RunResultBase.agent_tool_invocation"><code>agent_tool_invocation</code></a>, which is useful when you need the outer tool name, call ID, or raw arguments while post-processing the nested result. See the <a href="../results/#agent-as-tool-metadata">Results guide</a>.</p>
+  " href="../ref/result/#agents.result.RunResultBase.agent_tool_invocation"><code>agent_tool_invocation</code></a> on the nested run result. See the <a href="../results/#agent-as-tool-metadata">Results guide</a>.</p>
 <h3 id="streaming-nested-agent-runs">Streaming nested agent runs</h3>
 <p>Pass an <code>on_stream</code> callback to <code>as_tool</code> to listen to streaming events emitted by the nested agent while still returning its final output once the stream completes.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-18-1"><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">AgentToolStreamEvent</span>
