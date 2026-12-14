@@ -2955,7 +2955,7 @@ class AgentRunner:
                 sandbox_runtime.apply_result_metadata(streamed_result)
 
         # Kick off the actual agent loop in the background and return the streamed result object.
-        async def run_loop() -> None:
+        async def run_loop_impl() -> None:
             configuration_agent = (
                 run_state._current_agent
                 if run_state is not None and run_state._current_agent is not None
@@ -2988,6 +2988,15 @@ class AgentRunner:
                     is_resumed_state=is_resumed_state,
                     sandbox_runtime=sandbox_runtime,
                 )
+
+        async def run_loop() -> None:
+            try:
+                await run_loop_impl()
+            except BaseException as error:
+                streamed_result._finalize_run_loop_failure(error)
+                raise
+            else:
+                streamed_result._finalize_run_loop_failure(None)
 
         # Keep the outer task frame inside the boundary so it cannot retain run payloads.
         streamed_result.run_loop_task = asyncio.create_task(

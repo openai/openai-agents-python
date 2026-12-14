@@ -226,6 +226,11 @@ async def run_input_guardrails_with_queue(
         await asyncio.gather(*guardrail_tasks, return_exceptions=True)
         if (
             isinstance(error, Exception)
+            and asyncio.current_task() is not streamed_result._input_guardrails_task
+        ):
+            streamed_result._record_run_loop_failure(error, "input_guardrail")
+        if (
+            isinstance(error, Exception)
             and asyncio.current_task() is streamed_result._input_guardrails_task
             and not streamed_result.is_complete
             and not streamed_result._tool_error_selected

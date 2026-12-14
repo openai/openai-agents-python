@@ -294,7 +294,9 @@ async def test_streamed_run_rejects_failed_terminal_response_payload_events(
                 self.first_turn_args = self.last_turn_args.copy()
 
             response = get_response_obj(
-                [get_text_message("partial final")], response_id="resp-partial"
+                [get_text_message("partial final")],
+                response_id="resp-partial",
+                usage=Usage(requests=1, input_tokens=7, output_tokens=3, total_tokens=10),
             )
             yield terminal_event_cls(
                 type=terminal_event_type,
@@ -307,7 +309,7 @@ async def test_streamed_run_rejects_failed_terminal_response_payload_events(
 
     result = Runner.run_streamed(agent, input="test")
     stream_events: list[StreamEvent] = []
-    with pytest.raises(ModelBehaviorError, match=terminal_event_type):
+    with pytest.raises(ModelBehaviorError, match=terminal_event_type) as caught:
         async for event in result.stream_events():
             stream_events.append(event)
 
@@ -317,6 +319,11 @@ async def test_streamed_run_rejects_failed_terminal_response_payload_events(
     assert stream_events[1].data.type == terminal_event_type
     assert result.final_output is None
     assert result.raw_responses == []
+
+    assert result.run_loop_exception is caught.value
+    assert result.failure_stage == "model"
+    assert result.context_wrapper.usage.requests == 1
+    assert result.context_wrapper.usage.total_tokens == 10
 
 
 @pytest.mark.asyncio
@@ -361,7 +368,7 @@ async def test_streamed_run_rejects_response_error_terminal_event() -> None:
 
     result = Runner.run_streamed(agent, input="test")
     stream_events: list[StreamEvent] = []
-    with pytest.raises(ModelBehaviorError, match="error"):
+    with pytest.raises(ModelBehaviorError, match="error") as caught:
         async for event in result.stream_events():
             stream_events.append(event)
 
@@ -373,6 +380,9 @@ async def test_streamed_run_rejects_response_error_terminal_event() -> None:
     assert stream_events[1].data.message == "bad request"
     assert result.final_output is None
     assert result.raw_responses == []
+
+    assert result.run_loop_exception is caught.value
+    assert result.failure_stage == "model"
 
 
 @pytest.mark.asyncio
@@ -813,7 +823,7 @@ async def test_streamed_terminal_failure_closes_the_model_stream(terminal_event_
     agent = Agent(name="test", model=TerminalFailureModel())
     result = Runner.run_streamed(agent, input="test")
 
-    with pytest.raises(ModelBehaviorError, match=terminal_event_type):
+    with pytest.raises(ModelBehaviorError, match=terminal_event_type) as caught:
         async for _ in result.stream_events():
             pass
 
@@ -821,6 +831,9 @@ async def test_streamed_terminal_failure_closes_the_model_stream(terminal_event_
         "the run loop must close the model stream in its own task; it was left open or finalized "
         "later by asyncio's async-generator hook"
     )
+
+    assert result.run_loop_exception is caught.value
+    assert result.failure_stage == "model"
 
 
 @pytest.mark.asyncio

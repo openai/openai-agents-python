@@ -3673,6 +3673,11 @@ def test_repository_release_policy_declares_v020_contract_surfaces() -> None:
         }
     ) == (
         {
+            "class_name": "RunResultStreaming",
+            "module": "agents.result",
+            "names": ["failure_stage"],
+        },
+        {
             "class_name": "RunState",
             "module": "agents.run_state",
             "names": ["pending_input"],
