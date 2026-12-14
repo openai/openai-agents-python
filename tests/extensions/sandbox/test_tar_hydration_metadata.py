@@ -24,6 +24,24 @@ async def _hydrate_with_transport_double(
         session = helpers._make_session(sandbox)
         await session.hydrate_workspace(io.BytesIO(raw))
         return cast(bytes, sandbox.fs.write_binary_calls[-1][1])
+    if backend in {"cloudflare", "cloudflare-snapshot"}:
+        import test_cloudflare as cloudflare_helpers
+
+        http = cloudflare_helpers._FakeHttp({"POST /exec": cloudflare_helpers._exec_ok_response()})
+        session = cloudflare_helpers._make_session(fake_http=http)
+        if backend == "cloudflare-snapshot":
+            session.state.snapshot = cloudflare_helpers._RestorableSnapshot(
+                id="snapshot", payload=raw
+            )
+            await session.start()
+        else:
+            await session.hydrate_workspace(io.BytesIO(raw))
+        [upload] = [
+            call["data"]
+            for call in http.calls
+            if call["method"] == "POST" and call["url"].endswith("/hydrate")
+        ]
+        return cast(bytes, upload)
     if backend == "daytona":
         import test_daytona as daytona_helpers
 
@@ -75,7 +93,10 @@ async def _hydrate_with_transport_double(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("backend", ["blaxel", "daytona", "e2b", "modal", "vercel"])
+@pytest.mark.parametrize(
+    "backend",
+    ["blaxel", "cloudflare", "cloudflare-snapshot", "daytona", "e2b", "modal", "vercel"],
+)
 @pytest.mark.parametrize(("archived_mode", "expected_mode"), [(0o6755, 0o755), (0o660, 0o660)])
 async def test_provider_tar_hydration_preserves_data_without_file_privilege_bits(
     backend: str, archived_mode: int, expected_mode: int, monkeypatch: pytest.MonkeyPatch
