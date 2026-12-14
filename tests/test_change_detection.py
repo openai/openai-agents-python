@@ -172,6 +172,33 @@ def test_mixed_push_builds_docs_and_checks_code_without_deploying(
 
 
 @pytest.mark.parametrize(
+    ("paths", "deploy"),
+    [
+        (("docs/tools.md", "examples/basic.py"), True),
+        (("mkdocs.yml", "examples/basic.py"), True),
+        (("docs/tools.md", "examples/basic.py", "tests/test_tool_pattern_examples.py"), True),
+        (("docs/tools.md", "examples/basic.py", "tests/test_redis_session_example.py"), True),
+        (("docs/tools.md", "tests/test_tool_pattern_examples.py"), False),
+        (("examples/basic.py", "tests/test_tool_pattern_examples.py"), False),
+        (("docs/tools.md", "examples/basic.py", "src/agents/run.py"), False),
+        (("docs/tools.md", "examples/basic.py", "tests/test_other.py"), False),
+        (("docs/tools.md", "examples/basic.py", "tests/nested/test_tool_examples.py"), False),
+        (("docs/tools.md", "examples/basic.py", "tests/test_tool_examples.py.bak"), False),
+        (("docs/tools.md", "examples/basic.py", "README.md"), False),
+    ],
+)
+def test_docs_deploy_allows_examples_and_accompanying_example_tests(
+    change_repo: tuple[Path, str], paths: tuple[str, ...], deploy: bool
+) -> None:
+    repo, base = change_repo
+    head = _commit(repo, *paths)
+
+    assert _detect(repo, "code", base, head)
+    assert not _detect(repo, "docs-only", base, head)
+    assert _detect(repo, "docs-deploy", base, head) is deploy
+
+
+@pytest.mark.parametrize(
     ("missing", "docs_only"), [("base", False), ("base", True), ("head", True)]
 )
 def test_shallow_checkout_fetches_missing_event_commit(
@@ -338,6 +365,15 @@ def test_docs_workflow_requires_positive_detector_evidence(change_repo: tuple[Pa
     base = _commit(repo)
     head = _commit(repo, "docs/index.md")
     bash_args = ["-euo", "pipefail", "-c", detection["run"]]
+    assert _detect(
+        repo,
+        "",
+        "",
+        "",
+        extra_env={"GITHUB_EVENT_NAME": "push", "BASE_SHA": base, "HEAD_SHA": head},
+        bash_args=bash_args,
+    )
+    head = _commit(repo, "examples/basic.py", "tests/test_tool_pattern_examples.py")
     assert _detect(
         repo,
         "",

@@ -63,12 +63,15 @@ if ! git diff --name-only --no-renames -z "$base_sha" "$head_sha" -- > "$changed
 fi
 
 docs_pattern='^(docs/|mkdocs\.yml$)'
+allow_example_files=false
 # Dependency and deployment workflow updates refresh assets even in a mixed push.
 if [ "$mode" = "docs-deploy" ]; then
   while IFS= read -r -d '' path; do
     if [[ "$path" = uv.lock || "$path" = .github/workflows/docs.yml ]]; then
       echo "run=true" >> "$GITHUB_OUTPUT"
       exit 0
+    elif [[ "$path" = examples/* ]]; then
+      allow_example_files=true
     fi
   done < "$changed_files"
   mode=docs-only
@@ -93,6 +96,9 @@ run=false
 while IFS= read -r -d '' path; do
   if [[ "$path" =~ $pattern ]]; then
     run=true
+  elif [[ "$allow_example_files" = true &&
+          ( "$path" = examples/* || "$path" =~ ^tests/test_[^/]+_examples?\.py$ ) ]]; then
+    continue
   elif [ "$mode" = "docs-only" ]; then
     run=false
     break
