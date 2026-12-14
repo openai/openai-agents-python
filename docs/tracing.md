@@ -136,9 +136,29 @@ The current trace is tracked via a Python [`contextvar`](https://docs.python.org
 
 ## Creating spans
 
-You can use the various [`*_span()`][agents.tracing.create] methods to create a span. In general, you don't need to manually create spans. A [`custom_span()`][agents.tracing.custom_span] function is available for tracking custom span information.
+By default, [span helpers][agents.tracing.create] add spans to the active trace. Within a trace, the SDK nests new spans under the current span. It tracks the current span with a Python [`ContextVar`](https://docs.python.org/3/library/contextvars.html).
 
-Spans are automatically part of the current trace, and are nested under the nearest current span, which is tracked via a Python [`contextvar`](https://docs.python.org/3/library/contextvars.html).
+If no trace is active and you omit `parent`, the SDK skips the span you create with [`custom_span()`][agents.tracing.custom_span]. A run inside that span can produce an empty trace.
+
+To record both the custom span and the run, start the trace **before** you call `custom_span()`. If a trace is already active, create the span inside it.
+
+```python
+from agents import Agent, RunConfig, Runner, custom_span, trace
+
+
+async def run_with_span(agent: Agent, prompt: str):
+    with trace("Support workflow"):
+        with custom_span("Answer question"):
+            return await Runner.run(
+                agent,
+                prompt,
+                run_config=RunConfig(trace_include_sensitive_data=False),
+            )
+```
+
+This example turns off [sensitive data capture](#sensitive-data) for the run. The SDK still records the custom span's name and any data you pass to `custom_span()`.
+
+The runner uses the active trace's key. If you use a separate tracing key, pass it to `trace()` with `tracing={"api_key": tracing_key}`.
 
 ## Sensitive data
 
