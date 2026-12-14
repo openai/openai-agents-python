@@ -31,6 +31,46 @@ def _audio_to_base64(audio_data: list[bytes]) -> str:
     return base64.b64encode(joined_audio_data).decode("utf-8")
 
 
+class _SynthesisGate:
+    """Limit new segments without blocking audio or terminal events from active calls."""
+
+    def __init__(self, max_active: int, max_bytes: int | None) -> None:
+        self._max_active = max_active
+        self._max_bytes = max_bytes
+        self._active = 0
+        self._unread_bytes = 0
+        self._changed = asyncio.Event()
+        self.error: BaseException | None = None
+
+    async def acquire(self) -> None:
+        # Only the workflow producer reserves slots. Reserve before creating a task.
+        while self.error is None:
+            if self._active < self._max_active and (
+                self._max_bytes is None or self._unread_bytes < self._max_bytes
+            ):
+                self._active += 1
+                return
+            self._changed.clear()
+            await self._changed.wait()
+        raise self.error
+
+    def finished(self, task: asyncio.Task[Any]) -> None:
+        # Retrieving a cancelled task's exception can consume the reason before gather sees it.
+        if self.error is None and not task.cancelled():
+            self.error = task.exception()
+        self._active -= 1
+        self._changed.set()
+
+    def buffered(self, data: npt.NDArray[Any]) -> None:
+        if self._max_bytes is not None:
+            self._unread_bytes += data.nbytes
+
+    def consumed(self, data: npt.NDArray[Any]) -> None:
+        if self._max_bytes is not None:
+            self._unread_bytes -= data.nbytes
+            self._changed.set()
+
+
 class StreamedAudioResult:
     """The output of a `VoicePipeline`. Streams events and audio data as they're generated."""
 
@@ -57,6 +97,7 @@ class StreamedAudioResult:
         self._text_buffer = ""
         self._turn_text_buffer = ""
         self._queue: asyncio.Queue[VoiceStreamEvent] = asyncio.Queue()
+        self._synthesis_gate: _SynthesisGate | None = None
         self._tasks: list[asyncio.Task[Any]] = []
         self._ordered_tasks: deque[asyncio.Queue[VoiceStreamEvent | None]] = (
             deque()
@@ -106,19 +147,21 @@ class StreamedAudioResult:
         self._ordered_tasks.append(local_queue)
         self._dispatcher_event.set()
 
-    def _create_audio_task(
-        self,
-        text: str,
-        local_queue: asyncio.Queue[VoiceStreamEvent | None],
-        finish_turn: bool = False,
-    ) -> None:
+    async def _start_audio_segment(self, text: str, *, finish_turn: bool = False) -> None:
+        gate = self._synthesis_gate
+        if gate is not None:
+            await gate.acquire()
+        local_queue: asyncio.Queue[VoiceStreamEvent | None] = asyncio.Queue()
+        self._enqueue_audio_segment(local_queue)
         task = asyncio.create_task(self._stream_audio(text, local_queue, finish_turn))
         self._tasks.append(task)
 
         # A task cancelled before its coroutine starts cannot run _stream_audio's body. Complete
         # its queue from the done callback so the ordered dispatcher can always advance.
-        def release_queue(_: asyncio.Task[Any]) -> None:
+        def release_queue(completed: asyncio.Task[Any]) -> None:
             local_queue.put_nowait(None)
+            if gate is not None:
+                gate.finished(completed)
 
         task.add_done_callback(release_queue)
 
@@ -148,6 +191,14 @@ class StreamedAudioResult:
             return (np_array.astype(np.float32) / 32767.0).reshape(-1, 1)
         else:
             raise UserError("Invalid output dtype")
+
+    def _audio_event(self, pcm: bytes) -> VoiceStreamEventAudio:
+        data = self._transform_audio_buffer([pcm], self.tts_settings.dtype)
+        if self.tts_settings.transform_data is not None:
+            data = self.tts_settings.transform_data(data)
+        if self._synthesis_gate is not None:
+            self._synthesis_gate.buffered(data)
+        return VoiceStreamEventAudio(data=data)
 
     async def _stream_audio(
         self,
@@ -196,14 +247,7 @@ class StreamedAudioResult:
                                 pending_byte = b""
 
                             if combined:
-                                audio_np = self._transform_audio_buffer(
-                                    [combined], self.tts_settings.dtype
-                                )
-                                if self.tts_settings.transform_data is not None:
-                                    audio_np = self.tts_settings.transform_data(audio_np)
-                                await local_queue.put(
-                                    VoiceStreamEventAudio(data=audio_np)
-                                )  # Use local queue
+                                await local_queue.put(self._audio_event(combined))
                             buffer = []
                 if buffer:
                     combined = pending_byte + b"".join(buffer)
@@ -211,13 +255,7 @@ class StreamedAudioResult:
                     combined = pending_byte
 
                 if combined:
-                    # Final flush: pad the remaining half sample if needed.
-                    if len(combined) % 2 != 0:
-                        combined += b"\x00"
-                    audio_np = self._transform_audio_buffer([combined], self.tts_settings.dtype)
-                    if self.tts_settings.transform_data is not None:
-                        audio_np = self.tts_settings.transform_data(audio_np)
-                    await local_queue.put(VoiceStreamEventAudio(data=audio_np))  # Use local queue
+                    await local_queue.put(self._audio_event(combined))
 
                 if self._voice_pipeline_config.trace_include_sensitive_audio_data:
                     tts_span.span_data.output = _audio_to_base64(full_audio_data)
@@ -228,7 +266,12 @@ class StreamedAudioResult:
                     await local_queue.put(VoiceStreamEventLifecycle(event="turn_ended"))
                 else:
                     await local_queue.put(None)  # Signal completion for this segment
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
+                # A different segment can free capacity before this task's done callback.
+                if self._synthesis_gate is not None and self._synthesis_gate.error is None:
+                    self._synthesis_gate.error = e
+                if isinstance(e, asyncio.CancelledError):
+                    raise
                 tts_span.set_error(
                     {
                         "message": get_trace_error(
@@ -260,21 +303,17 @@ class StreamedAudioResult:
         combined_sentences, self._text_buffer = self.tts_settings.text_splitter(self._text_buffer)
 
         if combined_sentences:
-            local_queue: asyncio.Queue[VoiceStreamEvent | None] = asyncio.Queue()
-            self._enqueue_audio_segment(local_queue)
-            self._create_audio_task(combined_sentences, local_queue)
+            await self._start_audio_segment(combined_sentences)
             if self._dispatcher_task is None:
                 self._dispatcher_task = asyncio.create_task(self._dispatch_audio())
 
     async def _turn_done(self):
         turn_end_queue: asyncio.Queue[VoiceStreamEvent | None] | None = None
         if self._text_buffer:
-            local_queue: asyncio.Queue[VoiceStreamEvent | None] = asyncio.Queue()
-            self._enqueue_audio_segment(local_queue)
-            self._create_audio_task(self._text_buffer, local_queue, finish_turn=True)
+            await self._start_audio_segment(self._text_buffer, finish_turn=True)
             self._text_buffer = ""
         elif self._started_processing_turn:
-            local_queue = asyncio.Queue()
+            local_queue: asyncio.Queue[VoiceStreamEvent | None] = asyncio.Queue()
             self._enqueue_audio_segment(local_queue)
             await local_queue.put(VoiceStreamEventLifecycle(event="turn_ended"))
             turn_end_queue = local_queue
@@ -321,8 +360,11 @@ class StreamedAudioResult:
             self._dispatcher_task = asyncio.create_task(self._dispatch_audio())
         await self._wait_for_completion()
 
-    async def _cancel(self) -> None:
+    async def _cancel(self, reason: asyncio.CancelledError) -> None:
         """Cancel synthesis while preserving ordered terminal delivery."""
+        # Cancelling the remaining calls must not replace the producer's cancellation reason.
+        if self._synthesis_gate is not None and self._synthesis_gate.error is None:
+            self._synthesis_gate.error = reason
         self._completed_session = True
         self._dispatcher_event.set()
 
@@ -414,6 +456,9 @@ class StreamedAudioResult:
             self._finish_turn()
 
     def _check_errors(self):
+        if self._synthesis_gate is not None and self._synthesis_gate.error is not None:
+            self._stored_exception = self._synthesis_gate.error
+            return
         for task in self._tasks:
             if task.done() and not task.cancelled():
                 error = task.exception()
@@ -429,6 +474,12 @@ class StreamedAudioResult:
         try:
             while True:
                 event = await self._queue.get()
+                if (
+                    self._synthesis_gate is not None
+                    and isinstance(event, VoiceStreamEventAudio)
+                    and event.data is not None
+                ):
+                    self._synthesis_gate.consumed(event.data)
                 if isinstance(event, VoiceStreamEventError):
                     self._stored_exception = event.error
                     saw_terminal_event = True
