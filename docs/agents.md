@@ -231,6 +231,8 @@ Typical hook timing:
 - `on_tool_start` / `on_tool_end`: around each local tool invocation. For function tools, the hook `context` is typically a `ToolContext`, so you can inspect tool-call metadata such as `tool_call_id`.
 -   `on_handoff`: when control moves from one agent to another.
 
+`AgentHooks.on_handoff` runs on the agent handing off control. Its `agent` parameter is the receiving agent, and `source` is the sending agent that owns the hooks. For example, when Triage hands off to Billing, the SDK calls Triage's hook with `agent=Billing` and `source=Triage`.
+
 Use `RunHooks` when you want a single observer for the whole workflow, and `AgentHooks` when you want lifecycle callbacks scoped to a specific agent.
 
 ```python
