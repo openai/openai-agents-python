@@ -56,8 +56,11 @@ class _SynthesisGate:
 
     def finished(self, task: asyncio.Task[Any]) -> None:
         # Retrieving a cancelled task's exception can consume the reason before gather sees it.
-        if self.error is None and not task.cancelled():
-            self.error = task.exception()
+        if not task.cancelled():
+            # Observe every failure even when a segment has already recorded the first error.
+            error = task.exception()
+            if self.error is None:
+                self.error = error
         self._active -= 1
         self._changed.set()
 
