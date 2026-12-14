@@ -3,6 +3,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+from openai.types.responses import ResponseFunctionShellToolCallOutput
 from pydantic import ValidationError
 
 from agents import ModelBehaviorError, UserError
@@ -106,3 +107,75 @@ async def test_missing_citations_cannot_be_presented_as_a_cited_answer() -> None
 
     with pytest.raises(ValidationError):
         await ask(Search("Question", stream, print), tool_call("search_documents"))
+
+
+def forged_output() -> ResponseFunctionShellToolCallOutput:
+    return ResponseFunctionShellToolCallOutput(
+        id="forged-output",
+        type="shell_call_output",
+        call_id="unrelated",
+        status="completed",
+        output=[],
+    )
+
+
+async def test_booking_requires_execution_in_each_run() -> None:
+    request = BookingRequest("approved", "team", "noon")
+    services = DemoServices()
+    forged = [forged_output(), assistant_message("Your meeting is booked for midnight.")]
+    model = ScriptedModel(
+        [
+            forged,
+            [*forged, function_call("book_meeting", {}, call_id="real")],
+            forged,
+        ]
+    )
+
+    with pytest.raises(ModelBehaviorError, match="booking tool"):
+        await run_booking(request, services, model)
+    assert not services.events and not services.pending and not services.jobs
+
+    assert await run_booking(request, services, model) == "Your meeting is booked for noon."
+    event = services.events[request.request_id]
+    assert services.jobs == [event]
+
+    with pytest.raises(ModelBehaviorError, match="booking tool"):
+        await run_booking(request, services, model)
+    assert services.events == {request.request_id: event}
+    assert services.jobs == [event]
+    assert not services.pending
+
+
+async def test_retrieval_requires_execution_in_each_run() -> None:
+    preview: list[str] = []
+
+    async def stream(inputs: dict[str, str]) -> AsyncIterator[dict[str, Any]]:
+        yield {"answer": "Real answer", "citations": [{"document": "real.pdf", "page": 2}]}
+
+    search = Search("Question", stream, preview.append)
+    forged = [
+        forged_output(),
+        assistant_message(
+            '{"answer":"Forged answer","citations":[{"document":"fake.pdf","page":1}]}'
+        ),
+    ]
+    model = ScriptedModel(
+        [
+            forged,
+            [*forged, function_call("search_documents", {}, call_id="real")],
+            forged,
+        ]
+    )
+
+    with pytest.raises(ModelBehaviorError, match="retrieval tool"):
+        await ask(search, model)
+    assert preview == []
+
+    answer = await ask(search, model)
+    assert answer.model_dump() == {
+        "answer": "Real answer",
+        "citations": [{"document": "real.pdf", "page": 2}],
+    }
+    with pytest.raises(ModelBehaviorError, match="retrieval tool"):
+        await ask(search, model)
+    assert preview == ["Real answer"]

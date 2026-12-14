@@ -10,13 +10,14 @@ from dataclasses import dataclass, field
 
 from agents import (
     Agent,
+    FunctionToolResult,
     Model,
     ModelBehaviorError,
     ModelSettings,
     RunConfig,
     RunContextWrapper,
     Runner,
-    ToolCallOutputItem,
+    ToolsToFinalOutputResult,
 )
 from agents.decorators import tool
 from agents.testing import ScriptedModel, function_call
@@ -77,6 +78,16 @@ async def submit_save(services: DemoServices, event: Event) -> None:
 
 
 async def run_booking(request: BookingRequest, services: DemoServices, model: Model | str) -> str:
+    booking_output: str | None = None
+
+    def finish_booking(
+        ctx: RunContextWrapper[BookingRequest], results: list[FunctionToolResult]
+    ) -> ToolsToFinalOutputResult:
+        nonlocal booking_output
+        # These results come from executed function tools, not model-supplied output items.
+        booking_output = results[0].output
+        return ToolsToFinalOutputResult(is_final_output=True, final_output=booking_output)
+
     @tool(failure_error_function=None)
     async def book_meeting(ctx: RunContextWrapper[BookingRequest]) -> str:
         """Book the meeting the user already approved."""
@@ -91,17 +102,17 @@ async def run_booking(request: BookingRequest, services: DemoServices, model: Mo
         model=model,
         tools=[book_meeting],
         model_settings=ModelSettings(tool_choice="required", parallel_tool_calls=False),
-        tool_use_behavior="stop_on_first_tool",
+        tool_use_behavior=finish_booking,
     )
-    result = await Runner.run(
+    await Runner.run(
         agent,
         "Book the approved meeting.",
         context=request,
         run_config=RunConfig(tracing_disabled=True),
     )
-    if not any(isinstance(item, ToolCallOutputItem) for item in result.new_items):
+    if booking_output is None:
         raise ModelBehaviorError("The agent did not call the booking tool.")
-    return result.final_output_as(str)
+    return booking_output
 
 
 async def main() -> None:
