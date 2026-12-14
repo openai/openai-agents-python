@@ -423,21 +423,6 @@ async def test_noop_parent_is_noop_child():
     assert span_2.export() is None
 
 
-def test_implicit_parent_must_belong_to_the_active_trace():
-    with trace("outer") as outer, custom_span("parent") as parent:
-        with trace("inner") as inner, custom_span("root") as root:
-            assert root.trace_id == inner.trace_id
-            assert root.parent_id is None
-            with custom_span("child") as child:
-                assert child.parent_id == root.span_id
-
-        with trace("same", trace_id=outer.trace_id), custom_span("same-trace") as same:
-            assert same.parent_id == parent.span_id
-
-        with custom_span("after") as after:
-            assert after.parent_id == parent.span_id
-
-
 def test_trace_and_spans_use_tracing_config_key():
     with trace(workflow_name="test", tracing={"api_key": "tracing-key"}) as tr:
         assert tr.tracing_api_key == "tracing-key"

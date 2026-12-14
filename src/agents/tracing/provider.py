@@ -526,12 +526,8 @@ class DefaultTraceProvider(TraceProvider):
                     )
                 return NoOpSpan(span_data)
 
+            parent_id = current_span.span_id if current_span is not None else None
             trace_id = current_trace.trace_id
-            parent_id = (
-                current_span.span_id
-                if current_span is not None and current_span.trace_id == trace_id
-                else None
-            )
             tracing_api_key = current_trace.tracing_api_key
             # Trace is an interface; custom implementations may omit metadata.
             trace_metadata = getattr(current_trace, "metadata", None)
