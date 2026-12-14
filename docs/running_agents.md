@@ -467,9 +467,14 @@ from agents.run import CallModelData, ModelInputData
 
 
 def drop_old_messages(data: CallModelData[None]) -> ModelInputData:
-    # Keep only the last 5 items and preserve existing instructions.
-    trimmed = data.model_data.input[-5:]
-    return ModelInputData(input=trimmed, instructions=data.model_data.instructions)
+    # Trim only histories made of user and assistant messages.
+    items = data.model_data.input
+    if all(
+        item.get("type") in (None, "message") and item.get("role") in ("user", "assistant")
+        for item in items
+    ):
+        items = items[-5:]
+    return ModelInputData(input=items, instructions=data.model_data.instructions)
 
 
 agent = Agent(name="Assistant", instructions="Answer concisely.")
@@ -479,6 +484,8 @@ result = Runner.run_sync(
     run_config=RunConfig(call_model_input_filter=drop_old_messages),
 )
 ```
+
+The example leaves histories with other item types unchanged. Slicing a history that contains tool calls and outputs can keep an output while dropping its call. When filtering those histories, keep each call with its output and preserve any [required reasoning items](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context).
 
 The runner passes a copy of the prepared input list to the hook, so you can trim, replace, or reorder it without mutating the caller's original list in place.
 
