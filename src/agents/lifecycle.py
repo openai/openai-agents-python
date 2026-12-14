@@ -167,8 +167,12 @@ class AgentHooksBase(Generic[TContext, TAgent]):
         agent: TAgent,
         source: TAgent,
     ) -> None:
-        """Called when the agent is being handed off to. The `source` is the agent that is handing
-        off to this agent."""
+        """The SDK calls this hook on the agent that is handing off control.
+
+        The `agent` parameter is the agent receiving control.
+
+        The `source` parameter is the agent handing off control, which owns these hooks.
+        """
         pass
 
     async def on_tool_start(
