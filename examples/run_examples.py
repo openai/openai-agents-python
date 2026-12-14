@@ -515,7 +515,9 @@ def detect_tags(path: Path, source: str) -> set[str]:
     if any(keyword in lower_source for keyword in ("sounddevice", "microphone", "audioinput")):
         tags.add("audio")
 
-    if any(keyword in lower_source for keyword in ("redis", "dapr", "twilio", "playwright")):
+    if "a2a" in lower_parts or any(
+        keyword in lower_source for keyword in ("redis", "dapr", "twilio", "playwright")
+    ):
         tags.add("external")
 
     return tags

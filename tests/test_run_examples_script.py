@@ -16,6 +16,8 @@ def test_discovery_tags_ignore_checkout_directory(
     root = tmp_path / checkout_name
     expected_tags = {
         "examples/basic.py": set(),
+        "examples/a2a/client/direct.py": {"external"},
+        "examples/a2a/client/live_server.py": {"external", "server"},
         "examples/voice/main.py": {"audio"},
         "examples/realtime/main.py": {"audio"},
         "examples/server/main.py": {"server"},
