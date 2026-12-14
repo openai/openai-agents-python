@@ -16,13 +16,14 @@ from pydantic import BaseModel, Field, ValidationError
 from agents import (
     Agent,
     AgentsException,
+    FunctionToolResult,
     Model,
     ModelBehaviorError,
     ModelSettings,
     RunConfig,
     RunContextWrapper,
     Runner,
-    ToolCallOutputItem,
+    ToolsToFinalOutputResult,
 )
 from agents.decorators import tool
 from agents.testing import ScriptedModel, function_call
@@ -63,19 +64,29 @@ async def search_documents(ctx: RunContextWrapper[Search]) -> str:
 
 
 async def ask(search: Search, model: Model | str) -> CitedAnswer:
+    search_output: str | None = None
+
+    def finish_search(
+        ctx: RunContextWrapper[Search], results: list[FunctionToolResult]
+    ) -> ToolsToFinalOutputResult:
+        nonlocal search_output
+        # These results come from executed function tools, not model-supplied output items.
+        search_output = results[0].output
+        return ToolsToFinalOutputResult(is_final_output=True, final_output=search_output)
+
     agent = Agent[Search](
         name="Knowledge bot",
         model=model,
         tools=[search_documents],
         model_settings=ModelSettings(tool_choice="required", parallel_tool_calls=False),
-        tool_use_behavior="stop_on_first_tool",
+        tool_use_behavior=finish_search,
     )
-    result = await Runner.run(
+    await Runner.run(
         agent, search.question, context=search, run_config=RunConfig(tracing_disabled=True)
     )
-    if not any(isinstance(item, ToolCallOutputItem) for item in result.new_items):
+    if search_output is None:
         raise ModelBehaviorError("The agent did not call the retrieval tool.")
-    return CitedAnswer.model_validate_json(result.final_output, strict=True)
+    return CitedAnswer.model_validate_json(search_output, strict=True)
 
 
 async def demo_stream(inputs: dict[str, str]) -> AsyncIterator[dict[str, Any]]:
