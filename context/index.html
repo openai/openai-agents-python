@@ -5323,7 +5323,7 @@ For general context sharing between agents and tools, <code>RunContextWrapper</c
 <ol>
 <li>You can add it to the Agent <code>instructions</code>. This is also known as a "system prompt" or "developer message". System prompts can be static strings, or they can be dynamic functions that receive the context and output a string. This is a common tactic for information that is always useful (for example, the user's name or the current date).</li>
 <li>Add it to the <code>input</code> when calling the <code>Runner.run</code> functions. This is similar to the <code>instructions</code> tactic, but allows you to have messages that are lower in the <a href="https://cdn.openai.com/spec/model-spec-2024-05-08.html#follow-the-chain-of-command">chain of command</a>.</li>
-<li>Expose it through <code>FunctionTool</code> instances. This is useful for <em>on-demand</em> context - the LLM decides when it needs some data, and can call the tool to fetch that data.</li>
+<li>Let the model call a <code>FunctionTool</code> to fetch data <em>on demand</em>. To <a href="../tools/#returning-images-or-files-from-function-tools">return a local image</a> without hosting it publicly, set <code>ToolOutputImage.image_url</code> to a Base64 data URL. The SDK sends the image to the Responses API with the tool result.</li>
 <li>Use retrieval or web search. These are special tools that are able to fetch relevant data from files or databases (retrieval), or from the web (web search). This is useful for "grounding" the response in relevant contextual data.</li>
 </ol>
 
