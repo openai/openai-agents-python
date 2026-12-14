@@ -1,0 +1,103 @@
+"""Keep a LangChain runnable's answer and citations together. Run with no API key.
+
+    uv run python examples/agent_patterns/langchain_citations.py
+
+Replace demo_stream with rag_chain.astream and the scripted model with your agent's model. The example expects new answer text and lists of new citations, either in chunks or in one result. Adapt the fields below to your chain's output.
+"""
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import BaseModel, Field, ValidationError
+
+from agents import (
+    Agent,
+    AgentsException,
+    Model,
+    ModelBehaviorError,
+    ModelSettings,
+    RunConfig,
+    RunContextWrapper,
+    Runner,
+    ToolCallOutputItem,
+)
+from agents.decorators import tool
+from agents.testing import ScriptedModel, function_call
+
+
+class Citation(BaseModel, extra="allow"):
+    document: str = Field(min_length=1)
+    page: int = Field(ge=1)
+
+
+class CitedAnswer(BaseModel):
+    answer: str = Field(min_length=1)
+    citations: list[Citation] = Field(min_length=1)
+
+
+@dataclass
+class Search:
+    question: str
+    astream: Callable[[dict[str, str]], AsyncIterator[dict[str, Any]]]
+    on_text: Callable[[str], None]
+
+
+@tool(failure_error_function=None)
+async def search_documents(ctx: RunContextWrapper[Search]) -> str:
+    """Answer the user's question with citations from the knowledge base."""
+    search = ctx.context
+    parts: list[str] = []
+    citations: list[dict[str, Any]] = []
+    async for chunk in search.astream({"question": search.question}):
+        if "answer" in chunk:
+            text = chunk["answer"]
+            if not isinstance(text, str):
+                raise ValueError("Expected an answer text chunk.")
+            parts.append(text)
+            search.on_text(text)
+        citations.extend(chunk.get("citations", []))
+    return json.dumps({"answer": "".join(parts), "citations": citations})
+
+
+async def ask(search: Search, model: Model | str) -> CitedAnswer:
+    agent = Agent[Search](
+        name="Knowledge bot",
+        model=model,
+        tools=[search_documents],
+        model_settings=ModelSettings(tool_choice="required", parallel_tool_calls=False),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    result = await Runner.run(
+        agent, search.question, context=search, run_config=RunConfig(tracing_disabled=True)
+    )
+    if not any(isinstance(item, ToolCallOutputItem) for item in result.new_items):
+        raise ModelBehaviorError("The agent did not call the retrieval tool.")
+    return CitedAnswer.model_validate_json(result.final_output, strict=True)
+
+
+async def demo_stream(inputs: dict[str, str]) -> AsyncIterator[dict[str, Any]]:
+    """Stand in for rag_chain.astream without installing LangChain or calling a model."""
+    yield {"answer": "Request a refund "}
+    yield {"answer": "within 30 days."}
+    yield {"citations": [{"document": "returns.pdf", "page": 3, "section": "Refunds"}]}
+
+
+async def main() -> None:
+    model = ScriptedModel([[function_call("search_documents", {}, call_id="search")]])
+    search = Search(
+        "What is the refund policy?", demo_stream, lambda text: print(text, end="", flush=True)
+    )
+    print("Preview: ", end="")
+    try:
+        result = await ask(search, model)
+    except (AgentsException, ValidationError):
+        print("\nDiscard the preview. The search did not return a valid cited answer.")
+        return
+    print("\nFinal result:", result.model_dump_json())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
