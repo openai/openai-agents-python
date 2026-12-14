@@ -63,7 +63,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::callbacks::Callbacks;
+use crate::callbacks::{Callbacks, CommandApproval, CommandReviewer};
 use crate::children::Children;
 use crate::events::{RunFailure, TurnEvents};
 use crate::graph::AgentGraph;
@@ -644,6 +644,7 @@ fn model_output(item: &ResponseItem) -> Option<Value> {
 
 pub struct Session {
     requests: Arc<RootRequests>,
+    command_approvals: tokio::sync::mpsc::Receiver<CommandApproval>,
     handoff_tools: HashSet<String>,
     pub suspended: Option<handoff::Resume>,
     resume_turn: Option<String>,
@@ -1090,6 +1091,7 @@ async fn open_inner(
     } else {
         None
     };
+    let (reviewer, command_approvals) = CommandReviewer::channel(external_profile.is_some());
     let inherit_env_except = params
         .sandbox
         .as_ref()
@@ -1212,6 +1214,7 @@ async fn open_inner(
         graph.clone(),
         environments,
         requests.clone(),
+        reviewer,
         params.mcp_result_tools,
         params.code_mode_max_output_tokens,
         hook_status.as_ref(),
@@ -1377,6 +1380,7 @@ async fn open_inner(
     let _ = requests.root.set(session.thread_id.to_string());
     Ok(Session {
         requests,
+        command_approvals,
         handoff_tools: params.handoff_tools,
         suspended: None,
         resume_turn,
@@ -1471,6 +1475,7 @@ async fn thread_manager(
     graph: Arc<AgentGraph>,
     environments: Arc<EnvironmentManager>,
     requests: Arc<RootRequests>,
+    reviewer: CommandReviewer,
     mcp_result_tools: HashSet<String>,
     code_mode_max_output_tokens: Option<usize>,
     hook_status: Option<&hook_status::HookStatus>,
@@ -1559,6 +1564,7 @@ async fn thread_manager(
 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     extensions.model_request_contributor(requests);
+    extensions.approval_review_contributor(Arc::new(reviewer));
     if let Some(status) = hook_status {
         status.register(&mut extensions);
     }
@@ -1762,6 +1768,12 @@ pub async fn run_turn(
             }
             _ = created.recv() => {
                 children.refresh(stopping).await?;
+                continue;
+            }
+            Some(request) = session.command_approvals.recv() => {
+                if !stopping && let Ok(thread) = session.manager.get_thread(request.thread_id).await {
+                    callbacks.command(request, thread).await?;
+                }
                 continue;
             }
             event = async {

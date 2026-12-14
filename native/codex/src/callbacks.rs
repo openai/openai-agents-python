@@ -1,3 +1,5 @@
+mod command;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,14 +12,17 @@ use codex_extension_api::{
     WorldStateSectionContribution,
 };
 use codex_protocol::ThreadId;
+use codex_protocol::approvals::ExecApprovalKind;
 use codex_protocol::models::input_text;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::request_permissions::{
     PermissionGrantScope, RequestPermissionProfile, RequestPermissionsResponse,
 };
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use crate::{Output, events::TurnEvents, send};
+pub use command::{CommandApproval, CommandReviewer};
 
 // Scripts can discard nested tool results. A queued notice may miss the first
 // request after compaction, so render it once when preparing the next step.
@@ -53,6 +58,7 @@ impl ContextContributor for ToolFeedback {
 
 enum Action {
     Tool { root: bool },
+    ReviewedCommand(oneshot::Sender<ReviewDecision>),
     Command,
     Patch,
     Permissions(RequestPermissionProfile),
@@ -106,6 +112,18 @@ impl<'a> Callbacks<'a> {
                 )
             }
             EventMsg::ExecApprovalRequest(e) => {
+                // Only the prepared action carries launch authority. A legacy
+                // command prompt cannot safely distinguish an escalated retry.
+                if e.kind != ExecApprovalKind::WriteStdin && e.network_approval_context.is_none() {
+                    thread
+                        .submit(Op::ExecApproval {
+                            id: e.effective_approval_id(),
+                            turn_id: Some(e.turn_id.clone()),
+                            decision: ReviewDecision::denied("Missing command permission scope"),
+                        })
+                        .await?;
+                    return Ok(true);
+                }
                 (Action::Command, "command", &e.call_id, &e.turn_id, json!(e))
             }
             EventMsg::ApplyPatchApprovalRequest(e) => {
@@ -142,27 +160,70 @@ impl<'a> Callbacks<'a> {
             _ => call_id.clone(),
         };
         self.cancel(thread, Some(&id)).await?;
-        // Tool call IDs can repeat across threads and across turns.
-        self.sequence += 1;
-        let key = RequestId::String(format!("{}:{}", self.run, self.sequence));
-        send(
-            self.output,
-            json!({"method": "callback/request", "id": key, "params": {
-                "kind": kind, "thread_id": thread_id, "turn_id": turn_id,
-                "call_id": call_id, "details": details,
-            }}),
-        )
-        .await?;
-        self.pending.insert(
-            key,
+        self.request(
             Pending {
                 thread: thread.clone(),
                 id,
                 turn_id: turn_id.clone(),
                 action,
             },
-        );
+            thread_id,
+            kind,
+            call_id,
+            details,
+        )
+        .await?;
         Ok(true)
+    }
+
+    pub async fn command(
+        &mut self,
+        mut request: CommandApproval,
+        thread: Arc<CodexThread>,
+    ) -> Result<()> {
+        let Some(turn_id) = thread.current_turn_id().await else {
+            return Ok(());
+        };
+        if !request.belongs_to(&thread, &turn_id).await {
+            return Ok(());
+        }
+        request.details["turn_id"] = json!(turn_id);
+        self.request(
+            Pending {
+                thread,
+                id: request.id,
+                turn_id,
+                action: Action::ReviewedCommand(request.reply),
+            },
+            request.thread_id,
+            "command",
+            &request.call_id,
+            request.details,
+        )
+        .await
+    }
+
+    async fn request(
+        &mut self,
+        pending: Pending,
+        thread_id: ThreadId,
+        kind: &str,
+        call_id: &str,
+        details: Value,
+    ) -> Result<()> {
+        // Tool call IDs can repeat across threads and across turns.
+        self.sequence += 1;
+        let key = RequestId::String(format!("{}:{}", self.run, self.sequence));
+        send(
+            self.output,
+            json!({"method": "callback/request", "id": key, "params": {
+                "kind": kind, "thread_id": thread_id, "turn_id": pending.turn_id,
+                "call_id": call_id, "details": details,
+            }}),
+        )
+        .await?;
+        self.pending.insert(key, pending);
+        Ok(())
     }
 
     async fn cancel(&mut self, thread: &Arc<CodexThread>, id: Option<&str>) -> Result<()> {
@@ -218,6 +279,10 @@ impl<'a> Callbacks<'a> {
                     events.tool_response(&id, &response).await?;
                 }
                 Op::DynamicToolResponse { id, response }
+            }
+            Action::ReviewedCommand(reply) => {
+                let _ = reply.send(decision);
+                return Ok(());
             }
             Action::Command => Op::ExecApproval {
                 id,

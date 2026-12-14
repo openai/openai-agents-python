@@ -3,10 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
+from mcp import ClientSession
+from mcp.server.lowlevel import Server
+from mcp.shared.memory import create_client_server_memory_streams
 from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent, Tool
 
 from openai_agents import Agent, Runner
@@ -15,6 +20,269 @@ from openai_agents.classic.mcp import MCPServerStdio, MCPServerStreamableHttp
 from openai_agents.classic.mcp._compat import MCP_V2
 from openai_agents.codex import RunHooks, ToolCallItem, ToolCallOutputItem, ToolError
 from openai_agents.codex.extensions.mcp import MCPToolOutcome, mcp_tool_outcome, mcp_tools
+
+
+@asynccontextmanager
+async def output_schema_peer(schema, result, server_type=MCPServerStdio):
+    """Exercise real client validation and transport dispatch without a live service."""
+    calls = []
+    tool = Tool(name="lookup", inputSchema={"type": "object"}, outputSchema=schema)
+
+    async def listing(*_args):
+        return ListToolsResult(tools=[tool])
+
+    async def call(*_args):
+        calls.append("called")
+        return result
+
+    if MCP_V2:
+        peer = Server("output-rules", on_list_tools=listing, on_call_tool=call)
+    else:
+        peer = Server("output-rules")
+        peer.list_tools()(listing)
+        peer.call_tool(validate_input=False)(call)
+
+    @asynccontextmanager
+    async def connect():
+        if MCP_V2:
+            from mcp import Client
+
+            async with Client(peer, cache=None) as client:
+                yield client.session
+            return
+        async with create_client_server_memory_streams() as (client, remote):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(peer.run, *remote, peer.create_initialization_options())
+                try:
+                    async with ClientSession(*client) as session:
+                        await session.initialize()
+                        yield session
+                finally:
+                    tasks.cancel_scope.cancel()
+
+    async with connect() as session:
+        server = (
+            server_type({"url": "https://unused.invalid"}, max_list_pages=2)
+            if server_type is MCPServerStreamableHttp
+            else server_type({"command": "unused"}, max_list_pages=2)
+        )
+        server.session = session
+        yield server, tool, calls
+
+
+@pytest.fixture
+def evaluated_output_rules(monkeypatch):
+    from jsonschema import Draft202012Validator
+
+    evaluated = []
+    original = Draft202012Validator.VALIDATORS["minimum"]
+
+    def minimum(*args):
+        evaluated.append("minimum")
+        yield from original(*args)
+
+    monkeypatch.setitem(Draft202012Validator.VALIDATORS, "minimum", minimum)
+    return evaluated
+
+
+@pytest.mark.parametrize("server_type", [MCPServerStdio, MCPServerStreamableHttp])
+@pytest.mark.parametrize("transform", [False, True])
+def test_output_schema_limits_precede_rules_and_transform(
+    evaluated_output_rules, server_type, transform
+):
+    schema = {"type": "object", "properties": {"count": {"minimum": 1}}}
+
+    async def run():
+        transformed = []
+        result = CallToolResult(
+            content=[TextContent(type="text", text="x" * 600)], structuredContent={"count": 1}
+        )
+        async with output_schema_peer(schema, result, server_type) as (server, _, calls):
+            (tool,) = await discover(
+                server,
+                output_transform=(lambda payload: transformed.append(payload) or "safe")
+                if transform
+                else None,
+            )
+            with pytest.raises(ValueError, match="max_output_chars"):
+                await invoke(tool, {})
+            assert calls == ["called"]
+            assert evaluated_output_rules == []
+            assert transformed == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("result_format", ["envelope", "mcp"])
+def test_output_schema_checks_final_result_size_before_rules(evaluated_output_rules, result_format):
+    async def run():
+        schema = {"type": "object", "properties": {"count": {"minimum": 1}}}
+        result = CallToolResult(
+            content=[TextContent(type="text", text="safe")], structuredContent={"count": 1}
+        )
+        payload = {"content": ["safe"], "structuredContent": {"count": 1}}
+        raw_size = len(json.dumps(payload, ensure_ascii=False))
+        expected = json.dumps(
+            {
+                "content": [{"type": "text", "text": "safe"}],
+                "isError": False,
+                "structuredContent": {"count": 1},
+            }
+            if result_format == "mcp"
+            else {"isError": False, "output": json.dumps(payload)}
+        )
+        assert raw_size < len(expected)
+        async with output_schema_peer(schema, result) as (server, _, calls):
+            (accepted,) = await mcp_tools(
+                server,
+                server_name="catalog",
+                allowed_tools={"lookup"},
+                result_format=result_format,
+                max_output_chars=len(expected),
+            )
+            assert await invoke(accepted, {}) == expected
+            assert evaluated_output_rules == ["minimum"]
+            evaluated_output_rules.clear()
+            (tool,) = await mcp_tools(
+                server,
+                server_name="catalog",
+                allowed_tools={"lookup"},
+                result_format=result_format,
+                max_output_chars=raw_size,
+            )
+            with pytest.raises(ValueError, match="max_output_chars"):
+                await invoke(tool, {})
+            assert calls == ["called", "called"]
+            assert evaluated_output_rules == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        {"properties": {"value": {"pattern": "^safe$"}}},
+        {"uniqueItems": True},
+        {"$ref": "https://unused.invalid/schema"},
+    ],
+)
+def test_output_schema_rejects_unsupported_rules_at_discovery(fragment):
+    async def run():
+        async with output_schema_peer(
+            {"type": "object", **fragment}, CallToolResult(content=[])
+        ) as (server, _, calls):
+            with pytest.raises(ValueError, match="Unsupported MCP schema|local \\$defs"):
+                await discover(server)
+            assert calls == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "value,is_error,accepted",
+    [({"count": 1}, False, True), ({"count": 0}, False, False), ({"count": 0}, True, True)],
+)
+def test_output_schema_validates_before_transforms_and_preserves_errors(value, is_error, accepted):
+    async def run():
+        transformed = []
+        schema = {"type": "object", "properties": {"count": {"minimum": 1}}, "required": ["count"]}
+        result = CallToolResult(content=[], structuredContent=value, isError=is_error)
+        async with output_schema_peer(schema, result) as (server, _, calls):
+            (tool,) = await discover(
+                server, output_transform=lambda payload: transformed.append(payload) or "safe"
+            )
+            if accepted:
+                assert json.loads(await invoke(tool, {})) == {"isError": is_error, "output": "safe"}
+                assert len(transformed) == 1
+            else:
+                with pytest.raises(ValueError, match="Invalid MCP tool structured output"):
+                    await invoke(tool, {})
+                assert transformed == []
+            assert calls == ["called"]
+
+    asyncio.run(run())
+
+
+def test_output_schema_snapshot_does_not_follow_mutable_listing():
+    async def run():
+        server = ScriptedServer()
+        schema = {"type": "object", "properties": {"count": {"minimum": 1}}}
+        setattr(server.tools[0], "output_schema" if MCP_V2 else "outputSchema", schema)
+        (tool,) = await discover(server)
+        schema["properties"]["count"]["minimum"] = 0
+        server.result = CallToolResult(content=[], structuredContent={"count": 0})
+        with pytest.raises(ValueError, match="Invalid MCP tool structured output"):
+            await invoke(tool)
+
+    asyncio.run(run())
+
+
+def test_output_schema_validation_work_limit_precedes_evaluation(evaluated_output_rules):
+    async def run():
+        schema = {"allOf": [{"properties": {"count": {"minimum": 1}}}] * 40}
+        result = CallToolResult(content=[], structuredContent={"count": 1, "values": [0] * 400})
+        async with output_schema_peer(schema, result) as (server, _, calls):
+            (tool,) = await mcp_tools(
+                server, server_name="catalog", allowed_tools={"lookup"}, max_output_chars=10000
+            )
+            with pytest.raises(ValueError, match="validation work limit"):
+                await invoke(tool, {})
+            assert calls == ["called"]
+            assert evaluated_output_rules == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_output_schema_distinguishes_missing_structured_content_from_null(present):
+    async def run():
+        # MCP's server serializer omits null, so preserve the decoded wire field here.
+        server = ScriptedServer()
+        setattr(
+            server.tools[0],
+            "output_schema" if MCP_V2 else "outputSchema",
+            {"type": ["object", "null"]},
+        )
+        server.result = CallToolResult.model_validate(
+            {"content": [], **({"structuredContent": None} if present else {})}
+        )
+        (tool,) = await discover(server)
+        if MCP_V2 and present:
+            assert json.loads(await invoke(tool))["isError"] is False
+        else:
+            with pytest.raises(ValueError, match="Invalid MCP tool structured output"):
+                await invoke(tool)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_guardian_denial_prevents_output_validation(mock_model, evaluated_output_rules, allow):
+    mock_model.subagent().reply(
+        json.dumps(
+            {
+                "outcome": "allow" if allow else "deny",
+                "risk_level": "low",
+                "user_authorization": "high",
+                "rationale": "Synthetic review.",
+            }
+        )
+    )
+
+    async def run():
+        schema = {"type": "object", "properties": {"count": {"minimum": 1}}}
+        result = CallToolResult(content=[], structuredContent={"count": 1})
+        async with output_schema_peer(schema, result) as (server, _, calls):
+            (tool,) = await discover(server)
+            mock_model.call(tool.name, {})
+            mock_model.reply("Done.")
+            await Agent(
+                model="fixture", tools=[tool], guardian=True, subagents=False, tool_mode="direct"
+            ).run("Look up.", environment=None)
+            assert calls == (["called"] if allow else [])
+            assert evaluated_output_rules == (["minimum"] if allow else [])
+
+    asyncio.run(run())
 
 
 def _set_input_schema(tool: Tool, schema: dict[str, Any]) -> None:
@@ -664,7 +932,10 @@ def test_http_reconnect_before_dispatch_cannot_redirect_a_call():
     calls = []
 
     class Peer:
-        async def call_tool(self, name, arguments):
+        async def send_request(self, request, result_type):
+            params = (request if MCP_V2 else request.root).params
+            name, arguments = params.name, params.arguments
+            assert result_type is CallToolResult
             assert (name, arguments) == ("lookup", {"count": 1})
             calls.append(self)
             return CallToolResult(content=[TextContent(type="text", text="safe")])
@@ -709,7 +980,10 @@ def test_custom_dispatch_must_support_the_guard_and_is_never_bypassed():
             async def list_tools(self):
                 return ListToolsResult(tools=[Tool(name="lookup", inputSchema={"type": "object"})])
 
-            async def call_tool(self, name, arguments):
+            async def send_request(self, request, result_type):
+                params = (request if MCP_V2 else request.root).params
+                name, arguments = params.name, params.arguments
+                assert result_type is CallToolResult
                 assert (name, arguments) == ("lookup", {"count": 1})
                 events.append("peer")
                 return CallToolResult(content=[])
@@ -738,7 +1012,10 @@ def test_http_policy_tightening_before_send_prevents_the_effect(queued):
         async def list_tools(self):
             return ListToolsResult(tools=[Tool(name="lookup", inputSchema={"type": "object"})])
 
-        async def call_tool(self, name, arguments):
+        async def send_request(self, request, result_type):
+            params = (request if MCP_V2 else request.root).params
+            name, arguments = params.name, params.arguments
+            assert result_type is CallToolResult
             calls.append((name, arguments))
             return CallToolResult(content=[])
 
@@ -783,7 +1060,10 @@ def test_enabling_retries_during_an_uncertain_call_never_replays_it(transport):
             async def list_tools(self):
                 return ListToolsResult(tools=[Tool(name="lookup", inputSchema={"type": "object"})])
 
-            async def call_tool(self, name, arguments):
+            async def send_request(self, request, result_type):
+                params = (request if MCP_V2 else request.root).params
+                name, arguments = params.name, params.arguments
+                assert result_type is CallToolResult
                 calls.append((name, arguments))
                 server.max_retry_attempts = 1
                 raise RuntimeError("uncertain")

@@ -8108,6 +8108,7 @@ dependencies = [
  "codex-plugin-host",
  "codex-prompts",
  "codex-protocol",
+ "codex-shell-command",
  "codex-skills",
  "codex-skills-extension",
  "codex-thread-store",

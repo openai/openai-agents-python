@@ -11,7 +11,23 @@ ApprovalPolicy: TypeAlias = Literal["never", "on-request", "untrusted"]
 
 @dataclass(frozen=True, kw_only=True)
 class ApprovalRequest:
-    """One proposed action. details contains the original Codex request payload."""
+    """One proposed action for the application to approve or deny.
+
+    For a command launch, check both ``details["sandbox_permissions"]`` and
+    ``details["effective_sandbox"]``. The former describes the permissions
+    Codex requests for this attempt, including any grants from the turn.
+    The latter describes the execution policy if you approve it.
+
+    - ``workspace-write`` allows writes in the workspace and permitted temporary paths.
+    - ``workspace-write-with-additional-permissions`` also applies ``additional_permissions``.
+    - ``none`` and ``escalated-with-restrictions`` allow writes outside the workspace.
+      The latter keeps the policy's read restrictions.
+    - ``external`` leaves isolation to the executor.
+
+    Review each attempt separately. A retry can reuse the same ``call_id`` with
+    a new ``approval_id`` and broader permissions. The optional ``reason`` contains
+    the command's justification. Deny any scope you cannot verify.
+    """
 
     kind: Literal["command", "patch", "permissions", "function_tool"]
     thread_id: str

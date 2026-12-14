@@ -60,6 +60,7 @@ async def launch(mode, endpoint, token, registration=None, *, cwd=None):
         env["AGENTS_CODEX_GATEWAY_TOKEN"] = registration
     process = await asyncio.create_subprocess_exec(
         sys.executable,
+        "-I",
         "-m",
         "openai_agents.codex.sandbox",
         mode,
@@ -253,6 +254,23 @@ def test_direct_authenticates_on_open_and_uses_sandbox_cwd(mock_model, workspace
     asyncio.run(chat())
     assert (workspace / "where").read_text().strip() == str(workspace.resolve())
     assert "The mascot is a guppy." in str(mock_model.requests[0])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only POSIX restarts the gateway launcher.")
+def test_gateway_restart_uses_installed_sdk(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    (tmp_path / "openai_agents.py").touch()
+    token = secrets.token_urlsafe(32)
+    registration = secrets.token_urlsafe(32)
+
+    async def register():
+        async with serve_gateway({"box": sha(registration)}, port=0) as gateway:
+            port = next(iter(gateway.sockets)).getsockname()[1]
+            url = f"ws://127.0.0.1:{port}/sandboxes/box"
+            async with launch("--gateway", url, token, registration, cwd=tmp_path) as ready:
+                assert ready == url
+
+    asyncio.run(register())
 
 
 def test_gateway_supports_independent_live_sessions(mock_model, workspace):

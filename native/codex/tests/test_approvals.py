@@ -7,6 +7,7 @@ from openai_agents.codex import (
     Agent,
     Engine,
     GuardianAssessment,
+    LocalEnvironment,
     RunError,
     RunHooks,
     RunResult,
@@ -24,6 +25,116 @@ def command(model, name):
         },
         call_id=name,
     )
+
+
+@pytest.mark.parametrize("policy", ["on-request", "untrusted"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_command_approval_identifies_each_scope(mock_model, workspace, policy, stream):
+    # A forced removal prompts under both policies. Deny it in both scopes.
+    marker = workspace / "marker"
+    marker.touch()
+    for call_id, scope in (("first", "use_default"), ("second", "require_escalated")):
+        mock_model.call(
+            "exec_command",
+            {"cmd": "rm -f marker", "justification": "Clean up", "sandbox_permissions": scope},
+            call_id=call_id,
+        )
+    mock_model.reply("Done.")
+    approvals = []
+
+    def deny(request):
+        approvals.append(request)
+        return False
+
+    async def run():
+        agent = Agent(model="offline-test", approval_policy=policy, approval_handler=deny)
+        env = LocalEnvironment(workspace_directory=workspace)
+        if stream:
+            async for _ in agent.stream("Clean up.", environment=env):
+                pass
+        else:
+            await agent.run("Clean up.", environment=env)
+
+    asyncio.run(run())
+    assert marker.exists()
+    assert [r.kind for r in approvals] == ["command", "command"]
+    ordinary, escalated = approvals
+    assert ordinary.thread_id == escalated.thread_id
+    assert ordinary.turn_id == escalated.turn_id
+    assert ordinary.details["command"] == escalated.details["command"]
+    assert ordinary.details["cwd"] == escalated.details["cwd"] == str(workspace)
+    assert ordinary.details["reason"] == escalated.details["reason"] == "Clean up"
+    assert ordinary.details["sandbox_permissions"] == "use_default"
+    assert ordinary.details["effective_sandbox"] == "workspace-write"
+    assert escalated.details["sandbox_permissions"] == "require_escalated"
+    assert escalated.details["effective_sandbox"] == "none"
+
+
+def test_untrusted_policy_still_asks_the_application_with_guardian_enabled(mock_model, workspace):
+    mock_model.call("exec_command", {"cmd": "touch marker"})
+    mock_model.reply("Done.")
+    approvals = []
+
+    def approve(request):
+        approvals.append(request)
+        return request.details["effective_sandbox"] == "workspace-write"
+
+    agent = Agent(
+        model="offline-test",
+        guardian=True,
+        approval_policy="untrusted",
+        approval_handler=approve,
+    )
+    asyncio.run(
+        agent.run("Create a marker.", environment=LocalEnvironment(workspace_directory=workspace))
+    )
+    assert [r.details["sandbox_permissions"] for r in approvals] == ["use_default"]
+    assert (workspace / "marker").is_file()
+
+
+def test_command_approval_includes_permissions_granted_for_the_turn(mock_model, workspace):
+    mock_model.call(
+        "request_permissions",
+        {"reason": "Allow network", "permissions": {"network": {"enabled": True}}},
+    )
+    mock_model.call("exec_command", {"cmd": "touch marker"})
+    mock_model.reply("Done.")
+    approvals = []
+
+    def review(request):
+        approvals.append(request)
+        return request.kind == "permissions"
+
+    agent = Agent(model="offline-test", approval_policy="untrusted", approval_handler=review)
+    asyncio.run(
+        agent.run("Check permissions.", environment=LocalEnvironment(workspace_directory=workspace))
+    )
+    assert [r.kind for r in approvals] == ["permissions", "command"]
+    details = approvals[1].details
+    assert details["sandbox_permissions"] == "with_additional_permissions"
+    assert details["additional_permissions"]["network"]["enabled"] is True
+    assert details["effective_sandbox"] == "workspace-write-with-additional-permissions"
+    assert not (workspace / "marker").exists()
+
+
+@pytest.mark.parametrize("policy,scope", [("never", "require_escalated"), ("untrusted", "unknown")])
+def test_invalid_or_forbidden_scope_cannot_be_approved(mock_model, workspace, policy, scope):
+    mock_model.call(
+        "exec_command",
+        {"cmd": "touch marker", "sandbox_permissions": scope, "justification": "Create marker"},
+    )
+    mock_model.reply("Done.")
+    approvals = []
+    agent = Agent(
+        model="offline-test",
+        approval_policy=policy,
+        approval_handler=lambda request: approvals.append(request) or True,
+    )
+    asyncio.run(
+        agent.run("Create a marker.", environment=LocalEnvironment(workspace_directory=workspace))
+    )
+    assert approvals == []
+    assert not (workspace / "marker").exists()
 
 
 def test_guardian_reviews_escalated_command(mock_model, workspace):

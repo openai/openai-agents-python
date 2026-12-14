@@ -102,6 +102,30 @@ def tool_input_schema(tool: Any) -> dict[str, Any]:
     return cast(dict[str, Any], tool.input_schema if MCP_V2 else tool.inputSchema)
 
 
+def tool_output_schema(tool: Any) -> dict[str, Any] | None:
+    return cast(dict[str, Any] | None, tool.output_schema if MCP_V2 else tool.outputSchema)
+
+
+async def call_tool_without_output_validation(
+    session: Any, name: str, arguments: dict[str, Any] | None, meta: dict[str, Any] | None
+) -> Any:
+    """Leave output validation to the bounded Codex adapter on guarded calls."""
+    types = import_module("mcp.types")
+    request_meta = meta if MCP_V2 or meta is None else types.RequestParams.Meta(**meta)
+    request = types.CallToolRequest(
+        params=types.CallToolRequestParams(name=name, arguments=arguments, _meta=request_meta)
+    )
+    if not MCP_V2:
+        request = types.ClientRequest(request)
+    return await session.send_request(request, types.CallToolResult)
+
+
+def result_has_structured_content(result: Any) -> bool:
+    if MCP_V2:
+        return "structured_content" in result.model_fields_set
+    return result.structuredContent is not None
+
+
 def result_next_cursor(result: Any) -> str | None:
     return cast(str | None, result.next_cursor if MCP_V2 else result.nextCursor)
 

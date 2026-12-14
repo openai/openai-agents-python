@@ -1638,6 +1638,12 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             async def send() -> CallToolResult:
                 if _dispatch_check is not None:
                     _dispatch_check()
+                    return cast(
+                        CallToolResult,
+                        await mcp_compat.call_tool_without_output_validation(
+                            session, tool_name, arguments, meta
+                        ),
+                    )
                 if meta is None:
                     return await session.call_tool(tool_name, arguments)
                 return cast(
@@ -2547,6 +2553,12 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                 raise UserError("MCP session changed before tool dispatch")
             if dispatch_check is not None:
                 dispatch_check()
+                return cast(
+                    CallToolResult,
+                    await mcp_compat.call_tool_without_output_validation(
+                        session, tool_name, arguments, meta
+                    ),
+                )
             return await self._call_tool_with_session(session, tool_name, arguments, meta)
 
         try:

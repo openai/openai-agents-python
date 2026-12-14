@@ -18,9 +18,11 @@ from referencing import Registry
 
 from openai_agents.classic.mcp import MCPServerSse, MCPServerStdio, MCPServerStreamableHttp
 from openai_agents.classic.mcp._compat import (
+    result_has_structured_content,
     result_is_error,
     result_structured_content,
     tool_input_schema,
+    tool_output_schema,
 )
 from openai_agents.codex.extensions._mcp_stdio import (
     SandboxMCPStartupError as SandboxMCPStartupError,
@@ -240,6 +242,17 @@ def _encode_output(value: dict[str, Any], limit: int) -> str:
     return encoded.getvalue()
 
 
+def _compile_schema(schema: dict[str, Any]) -> tuple[Draft202012Validator, int]:
+    if schema.get("$schema", "https://json-schema.org/draft/2020-12/schema") != (
+        "https://json-schema.org/draft/2020-12/schema"
+    ):
+        raise ValueError("MCP tool schemas must use JSON Schema Draft 2020-12")
+    cost = _schema_cost(schema)
+    Draft202012Validator.check_schema(schema)
+    # An empty registry permits local references without retrieving remote resources.
+    return Draft202012Validator(schema, registry=Registry()), cost
+
+
 def _check_server_policy(server: _Server, tool: MCPTool | None = None) -> None:
     if server.max_retry_attempts != 0:
         raise ValueError("MCP call retries must be disabled (max_retry_attempts=0)")
@@ -366,19 +379,23 @@ async def mcp_tools(
           events carry its JSON text. A transform replaces all content with one
           text block and removes the original structured content.
         - The limit counts all characters in the encoded result. Oversized output raises.
+        - If a tool declares an output schema, the SDK checks the size of a successful
+          result before validating its structured content. With a transform, the raw
+          payload must fit the limit and pass validation before the transform runs.
+          Without a transform, the SDK checks the size of the final encoded result.
         - Configure read limits on the transport. It decodes results before this adapter runs.
         - The application controls memory use in a custom transform.
         - Native failure status is unavailable through the stock text-only function callback.
 
-    Use a bounded subset of Draft 2020-12 with local, nonrecursive ``#/$defs/name``
+    Input and output schemas use a subset of Draft 2020-12 with local, nonrecursive ``#/$defs/name``
     references. Discovery rejects unsupported keywords, including regular
     expressions and array uniqueness checks. All decoded discovery pages share
     a limit of 2,048 nodes (including keys) and 64 KiB of UTF-8 text. This
     includes hidden tools, cursors and extra fields before filtering or caching.
-    Each call's arguments have the same limits.
-    Both allow nesting up to 32 levels. An expanded
-    schema allows 24 levels and 512 entries (subschemas, enum values and required
-    names). The entry count times the argument node count cannot exceed 32,768.
+    The same limits apply separately to each call's arguments and to structured
+    output with a schema. JSON nesting can reach 32 levels. An expanded schema
+    allows 24 levels and 512 entries (subschemas, enum values and required names).
+    For each validation, the entry count times the JSON node count cannot exceed 32,768.
     """
     if result_format not in ("envelope", "mcp"):
         raise ValueError("result_format must be 'envelope' or 'mcp'")
@@ -452,14 +469,9 @@ async def mcp_tools(
                 "Qualified MCP tool names must use ASCII name characters and fit in 64 characters"
             )
         schema = deepcopy(tool_input_schema(tool))
-        if schema.get("$schema", "https://json-schema.org/draft/2020-12/schema") != (
-            "https://json-schema.org/draft/2020-12/schema"
-        ):
-            raise ValueError("MCP tool schemas must use JSON Schema Draft 2020-12")
-        cost = _schema_cost(schema)
-        Draft202012Validator.check_schema(schema)
-        # An empty registry permits local references without retrieving remote resources.
-        validator = Draft202012Validator(schema, registry=Registry())
+        validator, cost = _compile_schema(schema)
+        output_schema = deepcopy(tool_output_schema(tool))
+        output_validation = _compile_schema(output_schema) if output_schema is not None else None
 
         def validate(arguments: dict[str, Any]) -> None:
             check_connection()
@@ -488,6 +500,43 @@ async def mcp_tools(
             texts = [block.text for block in result.content if block.type == "text"]
             structured = result_structured_content(result)
             payload = {"content": texts, "structuredContent": structured}
+            is_error = bool(result_is_error(result))
+
+            def encode_result(transformed: str | None = None) -> str:
+                if result_format == "mcp":
+                    shaped: dict[str, Any] = {
+                        "content": [
+                            {"type": "text", "text": text}
+                            for text in ([transformed] if transformed is not None else texts)
+                        ],
+                        "isError": is_error,
+                    }
+                    if transformed is None and structured is not None:
+                        shaped["structuredContent"] = structured
+                    return _encode_output(shaped, max_output_chars)
+                output = (
+                    transformed
+                    if transformed is not None
+                    else _encode_output(payload, max_output_chars)
+                )
+                return _encode_output({"isError": is_error, "output": output}, max_output_chars)
+
+            encoded: str | None = None
+            if output_validation is not None and not is_error:
+                # Bound raw content before running server-supplied rules or a transform.
+                if output_transform is None:
+                    encoded = encode_result()
+                else:
+                    _encode_output(payload, max_output_chars)
+                output_validator, output_cost = output_validation
+                budget = _JsonBudget()
+                budget.check(structured)
+                if budget.nodes * output_cost > 32768:
+                    raise ValueError("MCP output exceeds the validation work limit")
+                if not result_has_structured_content(result) or not output_validator.is_valid(
+                    structured
+                ):
+                    raise ValueError("Invalid MCP tool structured output")
             transformed: str | None = None
             if output_transform is not None:
                 filtered = output_transform(payload)
@@ -497,26 +546,7 @@ async def mcp_tools(
                     raise TypeError("MCP output_transform must return text")
                 transformed = filtered
                 check_connection()
-            is_error = bool(result_is_error(result))
-            if result_format == "mcp":
-                if transformed is not None:
-                    texts, structured = [transformed], None
-                shaped: dict[str, Any] = {
-                    "content": [{"type": "text", "text": text} for text in texts],
-                    "isError": is_error,
-                }
-                if structured is not None:
-                    shaped["structuredContent"] = structured
-                return _encode_output(shaped, max_output_chars)
-            output = (
-                transformed
-                if transformed is not None
-                else _encode_output(payload, max_output_chars)
-            )
-            return _encode_output(
-                {"isError": is_error, "output": output},
-                max_output_chars,
-            )
+            return encoded if encoded is not None else encode_result(transformed)
 
         tool_type = _MCPResultTool if result_format == "mcp" else FunctionTool
         return tool_type(
