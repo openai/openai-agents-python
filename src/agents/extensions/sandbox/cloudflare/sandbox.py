@@ -75,7 +75,11 @@ from ....sandbox.session.sandbox_client import BaseSandboxClient, BaseSandboxCli
 from ....sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ....sandbox.types import ExecResult, ExposedPortEndpoint, User
 from ....sandbox.util.retry import retry_async
-from ....sandbox.util.tar_utils import UnsafeTarMemberError, validate_tar_bytes
+from ....sandbox.util.tar_utils import (
+    UnsafeTarMemberError,
+    prepare_tar_bytes_for_hydration,
+    validate_tar_bytes,
+)
 from ....sandbox.workspace_paths import coerce_posix_path, posix_path_as_path, sandbox_path_str
 
 _DEFAULT_EXEC_TIMEOUT_S = 30.0
@@ -1510,7 +1514,12 @@ class CloudflareSandboxSession(BaseSandboxSession):
                 cause=e,
             ) from e
 
-        # Each upload attempt sends the same validated bytes, even for one-pass input streams.
+        # Prepare once so retries send identical bytes even for one-pass input streams.
+        try:
+            payload = prepare_tar_bytes_for_hydration(payload)
+        except Exception as e:
+            raise WorkspaceArchiveWriteError(path=root, cause=e) from e
+
         await self._post_workspace_archive(payload)
 
     @retry_async(
