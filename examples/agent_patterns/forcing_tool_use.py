@@ -1,3 +1,18 @@
+"""Require a weather lookup and choose how to use its result.
+
+The agent has one tool, `get_weather`. Setting `tool_choice="required"` forces a lookup on the first turn.
+
+- `default` sends the result back to the model. The SDK resets tool choice to automatic after the call, so the model can answer without another lookup.
+- `first_tool` uses the first tool result as the final output.
+- `custom` formats the weather data in Python and returns it as the final output.
+
+Run any of these commands from the repository root.
+
+    python -m examples.agent_patterns.forcing_tool_use -t default
+    python -m examples.agent_patterns.forcing_tool_use -t first_tool
+    python -m examples.agent_patterns.forcing_tool_use -t custom
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -16,25 +31,6 @@ from agents import (
 )
 from agents.decorators import tool
 from examples.auto_mode import is_auto_mode
-
-"""
-This example shows how to force the agent to use a tool. It uses `ModelSettings(tool_choice="required")`
-to force the agent to use any tool.
-
-You can run it with 3 options:
-1. `default`: The default behavior, which is to send the tool output to the LLM. In this case,
-    `tool_choice` is not set, because otherwise it would result in an infinite loop - the LLM would
-    call the tool, the tool would run and send the results to the LLM, and that would repeat
-    (because the model is forced to use a tool every time.)
-2. `first_tool_result`: The first tool result is used as the final output.
-3. `custom`: A custom tool use behavior function is used. The custom function receives all the tool
-    results, and chooses to use the first tool result to generate the final output.
-
-Usage:
-python examples/agent_patterns/forcing_tool_use.py -t default
-python examples/agent_patterns/forcing_tool_use.py -t first_tool
-python examples/agent_patterns/forcing_tool_use.py -t custom
-"""
 
 
 class Weather(BaseModel):
@@ -73,9 +69,7 @@ async def main(tool_use_behavior: Literal["default", "first_tool", "custom"] = "
         instructions="You are a helpful agent.",
         tools=[get_weather],
         tool_use_behavior=behavior,
-        model_settings=ModelSettings(
-            tool_choice="required" if tool_use_behavior != "default" else None
-        ),
+        model_settings=ModelSettings(tool_choice="required"),
     )
 
     result = await Runner.run(agent, input="What's the weather in Tokyo?")
@@ -92,7 +86,7 @@ async def auto_demo() -> None:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Require a weather lookup before answering.")
     parser.add_argument(
         "-t",
         "--tool-use-behavior",
@@ -100,9 +94,8 @@ if __name__ == "__main__":
         default="default",
         choices=["default", "first_tool", "custom"],
         help=(
-            "The behavior to use for tool use. "
-            "default sends tool outputs back to the model, first_tool uses the first tool result as the final output, "
-            "custom runs a custom tool use behavior function."
+            "default lets the model answer after the lookup, first_tool returns the tool "
+            "result directly, and custom formats the result in Python."
         ),
     )
     args = parser.parse_args()
