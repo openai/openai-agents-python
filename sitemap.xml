@@ -622,6 +622,15 @@
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/ref/extensions/visualization/"/>
     </url>
     <url>
+        <loc>Noneref/extensions/a2a/client/</loc>
+        <lastmod>2026-12-15</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="en" href="Noneref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/ref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/ref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/ref/extensions/a2a/client/"/>
+    </url>
+    <url>
         <loc>Noneref/extensions/experimental/codex/codex/</loc>
         <lastmod>2026-12-15</lastmod>
         <changefreq>daily</changefreq>
@@ -3295,6 +3304,15 @@
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/ref/extensions/visualization/"/>
     </url>
     <url>
+        <loc>Noneja/ref/extensions/a2a/client/</loc>
+        <lastmod>2026-12-15</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/ref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Noneref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/ref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/ref/extensions/a2a/client/"/>
+    </url>
+    <url>
         <loc>Noneja/ref/extensions/experimental/codex/codex/</loc>
         <lastmod>2026-12-15</lastmod>
         <changefreq>daily</changefreq>
@@ -5869,6 +5887,15 @@
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/ref/extensions/visualization/"/>
     </url>
     <url>
+        <loc>Noneko/ref/extensions/a2a/client/</loc>
+        <lastmod>2026-12-15</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/ref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Noneref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/ref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/ref/extensions/a2a/client/"/>
+    </url>
+    <url>
         <loc>Noneko/ref/extensions/experimental/codex/codex/</loc>
         <lastmod>2026-12-15</lastmod>
         <changefreq>daily</changefreq>
@@ -8342,6 +8369,15 @@
         <xhtml:link rel="alternate" hreflang="en" href="Noneref/extensions/visualization/"/>
         <xhtml:link rel="alternate" hreflang="ja" href="Noneja/ref/extensions/visualization/"/>
         <xhtml:link rel="alternate" hreflang="ko" href="Noneko/ref/extensions/visualization/"/>
+    </url>
+    <url>
+        <loc>Nonezh/ref/extensions/a2a/client/</loc>
+        <lastmod>2026-12-15</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/ref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Noneref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/ref/extensions/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/ref/extensions/a2a/client/"/>
     </url>
     <url>
         <loc>Nonezh/ref/extensions/experimental/codex/codex/</loc>
