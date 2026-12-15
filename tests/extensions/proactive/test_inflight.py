@@ -25,6 +25,8 @@ from openai.types.responses import (
     ResponseFunctionShellToolCall,
     ResponseFunctionShellToolCallOutput,
     ResponseFunctionToolCallOutputItem,
+    ResponseToolSearchCall,
+    ResponseToolSearchOutputItem,
 )
 from openai.types.responses.response_function_shell_tool_call import Action as ShellAction
 from openai.types.responses.response_output_item import (
@@ -600,10 +602,8 @@ async def test_local_call_with_provider_result_stops_dispatch(
     assert not await app.history(OWNER, "chat")
 
 
-@pytest.mark.parametrize("hosted", [False, True])
-async def test_late_shell_result_cannot_replace_a_local_result(
-    tmp_path: Path, hosted: bool
-) -> None:
+@pytest.mark.parametrize("case", ["local", "hosted", "duplicate"])
+async def test_late_shell_result_must_be_the_first_for_its_call(tmp_path: Path, case: str) -> None:
     effects: list[str] = []
 
     @function_tool
@@ -611,6 +611,7 @@ async def test_late_shell_result_cannot_replace_a_local_result(
         effects.append(step)
         return "ok"
 
+    hosted = case != "local"
     if hosted:
         shell = ShellTool(environment={"type": "container_auto"})
     else:
@@ -625,11 +626,14 @@ async def test_late_shell_result_cannot_replace_a_local_result(
     result = ResponseFunctionShellToolCallOutput(
         type="shell_call_output", id="result", call_id=call.call_id, status="completed", output=[]
     )
+    outputs = [result]
+    if case == "duplicate":
+        outputs.append(result.model_copy(update={"id": "other"}))
     wait = function_call("record", {"step": "waiting"}, call_id="wait")
     model = ScriptedModel(
         [
             [call, wait] if hosted else [call],
-            [function_call("record", {"step": "next"}, call_id="second"), result],
+            [function_call("record", {"step": "next"}, call_id="second"), *outputs],
             [assistant_message("done")],
         ]
     )
@@ -641,14 +645,62 @@ async def test_late_shell_result_cannot_replace_a_local_result(
         channel="chat",
         request_id="one",
     )
-    if hosted:
+    if case == "hosted":
         assert (await turn).output == "done"
         assert effects == ["waiting", "next"]
         model.assert_complete()
         return
     with pytest.raises(ModelBehaviorError) as caught:
         await turn
-    assert effects == ["shell"] and len(model.calls) == 2
+    assert effects == (["waiting"] if hosted else ["shell"])
+    assert len(model.calls) == 2
+    assert caught.value.run_data is None and not await app.history(OWNER, "chat")
+
+
+async def test_provider_cannot_replace_a_completed_search_result(tmp_path: Path) -> None:
+    effects: list[str] = []
+
+    @function_tool
+    def record(step: str) -> str:
+        effects.append(step)
+        return "ok"
+
+    search = ResponseToolSearchCall(
+        type="tool_search_call",
+        id="request",
+        call_id="lookup",
+        arguments={"query": "status"},
+        execution="server",
+        status="completed",
+    )
+    result = ResponseToolSearchOutputItem(
+        type="tool_search_output",
+        id="result",
+        call_id=search.call_id,
+        execution="server",
+        status="completed",
+        tools=[],
+    )
+    model = ScriptedModel(
+        [
+            [search, result, function_call("record", {"step": "first"}, call_id="one")],
+            [
+                function_call("record", {"step": "next"}, call_id="two"),
+                result.model_copy(update={"id": "other"}),
+            ],
+            [assistant_message("done")],
+        ]
+    )
+    app = Assistant(tmp_path / "state")
+    with pytest.raises(ModelBehaviorError) as caught:
+        await app.run(
+            Agent(name="Worker", tools=[record], model=model),
+            "Check status",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert effects == ["first"] and len(model.calls) == 2
     assert caught.value.run_data is None and not await app.history(OWNER, "chat")
 
 

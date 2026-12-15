@@ -71,6 +71,7 @@ from ..items import (
     ToolCallOutputItem,
 )
 from ..logger import log_tool_action_error as _log_tool_action_error, logger
+from ..mcp.util import _MCPPolicyInvoker
 from ..model_settings import ModelSettings
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import RunContextWrapper
@@ -1732,6 +1733,13 @@ class _FunctionToolBatchExecutor:
         for tool_run in self.tool_runs:
             function_tool = tool_run.function_tool
             function_tool_id = id(function_tool)
+            if (
+                isinstance(self.config.call_model_input_filter, _CheckedInputFilter)
+                and function_tool_id not in configured_function_tool_ids
+                and isinstance(function_tool.on_invoke_tool, _MCPPolicyInvoker)
+            ):
+                # Check the configured instance, but invoke its policy-bound copy.
+                function_tool_id = function_tool.on_invoke_tool.configured_tool_id
             if (
                 function_tool_id in configured_function_tool_ids
                 and function_tool_id not in enabled_function_tool_ids

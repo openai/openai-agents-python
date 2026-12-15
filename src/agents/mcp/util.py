@@ -181,16 +181,18 @@ class _MCPPolicyInvoker:
         invoke: Callable[[ToolContext[Any], str], Awaitable[Any]],
         source: _MCPToolSource,
         digest: str,
+        configured_tool_id: int,
     ) -> None:
         self._invoke = invoke
         self._source = source
         self._digest = digest
+        self.configured_tool_id = configured_tool_id
 
     def __agents_bind_function_tool__(self, tool: FunctionTool) -> _MCPPolicyInvoker:
         bind = getattr(self._invoke, "__agents_bind_function_tool__", None)
         if not callable(bind):
             return self
-        return _MCPPolicyInvoker(bind(tool), self._source, self._digest)
+        return _MCPPolicyInvoker(bind(tool), self._source, self._digest, self.configured_tool_id)
 
     async def __call__(self, context: ToolContext[Any], input_json: str) -> Any:
         server, tool = self._source.resolve()
@@ -754,7 +756,7 @@ class MCPUtil:
         )
         bound_tool._mcp_tool_binding = (*binding[:3], definition_digest)
         bound_tool.on_invoke_tool = _MCPPolicyInvoker(
-            bound_tool.on_invoke_tool, source, definition_digest
+            bound_tool.on_invoke_tool, source, definition_digest, id(function_tool)
         )
         return bound_tool
 

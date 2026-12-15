@@ -244,7 +244,7 @@ When a nested agent uses `as_tool(on_stream=...)`, the callback gets copies of t
 
 If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply one `response.output_item.done` event for every position, including unfinished items in earlier snapshots. Each event must contain the complete input. If a later event repairs partial arguments, the final response must include the repaired call.
 
-Use a new call ID for each tool invocation. Only the app can supply the result of a local tool. A hosted shell can return its first result in a later response. Once the run has both the call and its result, the assistant rejects a second result before running any tools in that response.
+Use a new call ID for each tool invocation. Only the app can supply the result of a local tool. A hosted shell can return its first result in a later response. The assistant rejects a second result for the same call ID before running any tools in that response. This includes two results in one response and results from server tool searches. A program can pause and resume before it completes.
 
 Supply one input in the format the tool declares. For shell actions, use the fields in the SDK's action type, including `timeout_ms` and, for `ShellTool`, `max_output_length`. A `local_shell_call` requires `LocalShellTool`.
 

@@ -4,7 +4,7 @@ import asyncio
 import dataclasses as _dc
 import inspect
 import json
-from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Any, TypeVar, cast
 
@@ -48,6 +48,7 @@ from ..util._asyncio_tasks import gather_with_cancel
 from . import tool_execution
 from .agent_bindings import AgentBindings
 from .guardrails import bind_run_checks, current_dispatch_check, tool_cancellation_event
+from .items import _TOOL_CALL_TO_OUTPUT_TYPE
 from .run_steps import (
     ProcessedResponse,
     ToolRunApplyPatchCall,
@@ -352,6 +353,19 @@ def _validate_unresolved_function_calls(
         context_wrapper._tool_invocation_status(get_mapping_or_attr(run, "tool_call"))
 
 
+def _single_result_ids(items: Iterable[Any]) -> Iterator[str]:
+    """Use replay identities, including named server searches. Programs can pause and resume."""
+    for item in items:
+        kind = get_mapping_or_attr(item, "type")
+        if kind == "program_output" or kind not in _TOOL_CALL_TO_OUTPUT_TYPE.values():
+            continue
+        call_id = get_mapping_or_attr(item, "call_id")
+        if isinstance(call_id, str) and call_id:
+            yield call_id
+        if isinstance(item, LocalShellCallOutput) and item.id != call_id:
+            yield item.id
+
+
 def _dedupe_processed_response_invocations(
     processed_response: ProcessedResponse,
     *,
@@ -366,12 +380,14 @@ def _dedupe_processed_response_invocations(
     # Use the wire ID because editor aliases change type during tool routing.
     supplied_outputs: set[str] = set()
     if checked_response is not None:
-        for output in checked_response.output:
-            if isinstance(output, LocalShellCallOutput):
-                supplied_outputs.add(output.id)
-            supplied = tool_output_identity(output)
-            if supplied is not None and supplied[0] != "mcp_approval_request":
-                supplied_outputs.add(supplied[1])
+        for result_id in _single_result_ids(checked_response.output):
+            if result_id in supplied_outputs:
+                raise ModelBehaviorError("The provider returned two results for one tool call.")
+            supplied_outputs.add(result_id)
+        if supplied_outputs and not supplied_outputs.isdisjoint(
+            _single_result_ids(item.raw_item for item in existing_items)
+        ):
+            raise ModelBehaviorError("The provider returned a result for a completed tool call.")
     deferred_binding_validation_raw_item_ids = deferred_binding_validation_raw_item_ids or set()
     completed_output_keys = {
         output_identity
@@ -407,10 +423,6 @@ def _dedupe_processed_response_invocations(
                     legacy_record.fingerprint,
                 )
         historical_entries.setdefault(call_identity[1], []).append(entry)
-
-    # A later response must not replace a completed result in the next model input.
-    if supplied_outputs and not supplied_outputs.isdisjoint(historical_entries):
-        raise ModelBehaviorError("The provider returned a result for a completed tool call.")
 
     def historical_entry_identity(
         entry: tuple[str, str, str] | RunItem,

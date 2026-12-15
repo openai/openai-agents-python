@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import nullcontext
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -17,6 +17,7 @@ from agents import (
     Agent,
     AgentHookContext,
     AgentHooks,
+    FunctionTool,
     GuardrailFunctionOutput,
     MaxTurnsExceeded,
     ModelBehaviorError,
@@ -48,6 +49,7 @@ from agents.models.openai_responses import OpenAIResponsesWSModel
 from agents.run_config import CallModelData, ModelInputData
 from agents.sandbox import SandboxAgent
 from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
+from tests.mcp.helpers import FakeMCPServer
 from tests.mcp.test_streamable_http_session_recovery import Peer
 from tests.model_test_helpers import get_exact_output_stream_step, get_response_obj
 from tests.models.test_any_llm_model import _chat_completion
@@ -339,6 +341,37 @@ async def test_incompatible_runs_fail_before_inference(
             run_config=config,
         )
     assert not model.calls
+
+
+@pytest.mark.parametrize("state", ["enabled", "disabled", "replaced"])
+async def test_prefetched_tool_rechecks_enablement_after_binding_agent_policy(
+    state: str,
+) -> None:
+    server = FakeMCPServer()
+    server.add_tool("read_board", {"type": "object", "properties": {}})
+    fetcher = Agent[None](name="Discovery", mcp_servers=[server])
+    (board,) = await fetcher.get_mcp_tools(RunContextWrapper(context=None))
+    assert isinstance(board, FunctionTool)
+    model = ScriptedModel(
+        [[function_call("read_board", {}, call_id="one")], [assistant_message("done")]]
+    )
+    board.is_enabled = lambda *_: state == "enabled" or not model.calls
+    replacement = copy(board)
+    replacement.is_enabled = lambda *_: state == "replaced" and bool(model.calls)
+    agent = Agent[Any](
+        name="Travel",
+        model=model,
+        tools=[board, replacement],
+        mcp_config={"tool_needs_approval": lambda *_: False},
+    )
+    turn = run_text(agent, "Check status", history=[], session_id="trip", view={}, tools=[])
+    if state == "enabled":
+        assert await turn == ("done", True)
+        assert server.tool_calls == ["read_board"]
+    else:
+        with pytest.raises(ModelBehaviorError):
+            await turn
+        assert not server.tool_calls and len(model.calls) == 1
 
 
 async def test_reserved_names_conflict_even_when_host_tool_is_disabled() -> None:
