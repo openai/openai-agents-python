@@ -743,7 +743,7 @@ class _FailureHandlingFunctionToolInvoker:
             raise
         except Exception as e:
             if isinstance(ctx, ToolContext) and (start := ctx._function_tool_start) is not None:
-                if start.start_failed:
+                if start.start_blocked:
                     # A policy failure is not a failure of the selected handler.
                     raise
             if cancelled is not None and cancelled.is_set():
@@ -2431,6 +2431,7 @@ async def _invoke_function_tool_with_metadata(
         )
 
     tool_task: asyncio.Future[Any] = asyncio.ensure_future(invocation)
+    start_timed_out = False
     try:
         if cancelled is None:
             output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
@@ -2440,6 +2441,10 @@ async def _invoke_function_tool_with_metadata(
                 done, _ = await asyncio.wait((tool_task,), timeout=timeout_seconds)
             finally:
                 if not done:
+                    # A cancelled input builder may return and trigger another
+                    # check. Capture which phase expired before cancelling it.
+                    start = context._function_tool_start
+                    start_timed_out = start is None or start.start_blocked
                     # Mark the invocation before cancelling it. A builder can catch
                     # cancellation and return input that would otherwise start a child.
                     cancelled.set()
@@ -2447,7 +2452,9 @@ async def _invoke_function_tool_with_metadata(
                     await asyncio.gather(tool_task, return_exceptions=True)
             if not done and tool_task.cancelled():
                 raise asyncio.TimeoutError
-            if not done and function_tool.timeout_behavior == "raise_exception":
+            if not done and (
+                start_timed_out or function_tool.timeout_behavior == "raise_exception"
+            ):
                 # A formatter can fail while unwinding cancellation. Preserve
                 # turn rejections and process signals before applying the deadline.
                 late_error = tool_task.exception()
@@ -2478,7 +2485,7 @@ async def _invoke_function_tool_with_metadata(
             tool_name=function_tool.name,
             timeout_seconds=timeout_seconds,
         )
-        if function_tool.timeout_behavior == "raise_exception":
+        if start_timed_out or function_tool.timeout_behavior == "raise_exception":
             if checked is not None:
                 _mark_error_data_redacted(timeout_error)
             raise timeout_error from exc

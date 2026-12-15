@@ -6,7 +6,7 @@ import copy
 import dataclasses
 import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeAlias, cast
@@ -116,32 +116,40 @@ _mcp_handoff_snapshot: contextvars.ContextVar[
 ] = contextvars.ContextVar("mcp_handoff_snapshot", default=None)
 
 
+async def _is_tool_enabled(
+    agent: AgentBase[Any],
+    run_context: RunContextWrapper[Any],
+    tool: Tool,
+    admission: asyncio.Lock | None = None,
+) -> bool:
+    from ._public_agent import get_public_agent
+    from .run_internal.guardrails import current_dispatch_check
+
+    if not isinstance(tool, FunctionTool):
+        return True
+    predicate = tool.is_enabled
+    if isinstance(predicate, bool):
+        return predicate
+    if (before_dispatch := current_dispatch_check()) is not None:
+        async with admission if admission is not None else nullcontext():
+            await before_dispatch()
+    result = predicate(run_context, get_public_agent(agent))
+    return bool(await result) if inspect.isawaitable(result) else bool(result)
+
+
 async def _check_tool_enablement(
     agent: AgentBase[Any], run_context: RunContextWrapper[Any], tools: Sequence[Tool]
 ) -> tuple[bool, ...]:
     """Run the same predicates before inference and again before local tool execution."""
-    from ._public_agent import get_public_agent
     from .run_internal.guardrails import bind_run_checks, current_dispatch_check
 
-    before_dispatch = current_dispatch_check()
     # Order the permission reads so a predicate can revoke access before
     # its sibling starts. Async predicates can still wait for each other.
-    admission = asyncio.Lock() if before_dispatch is not None else None
-
-    async def enabled(tool: Tool) -> bool:
-        if not isinstance(tool, FunctionTool):
-            return True
-        predicate = tool.is_enabled
-        if isinstance(predicate, bool):
-            return predicate
-        if admission is not None and before_dispatch is not None:
-            async with admission:
-                await before_dispatch()
-        result = predicate(run_context, get_public_agent(agent))
-        return bool(await result) if inspect.isawaitable(result) else bool(result)
-
-    check_enabled = bind_run_checks(enabled)
-    return await gather_with_cancel(*(check_enabled(tool) for tool in tools))
+    admission = asyncio.Lock() if current_dispatch_check() is not None else None
+    check_enabled = bind_run_checks(_is_tool_enabled)
+    return await gather_with_cancel(
+        *(check_enabled(agent, run_context, tool, admission) for tool in tools)
+    )
 
 
 def _validate_codex_tool_name_collisions(tools: list[Tool]) -> None:

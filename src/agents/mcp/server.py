@@ -13,7 +13,7 @@ from contextlib import (
     asynccontextmanager,
     contextmanager,
 )
-from contextvars import Context, copy_context
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -1180,7 +1180,9 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         self.session: ClientSession | None = None
         self.exit_stack: AsyncExitStack = AsyncExitStack()
         self._cleanup_lock: asyncio.Lock = asyncio.Lock()
+        self._request_queue = asyncio.Lock()
         self._request_lock: asyncio.Lock = asyncio.Lock()
+        self._request_reservation: ContextVar[object | None] | None = None
         self.cache_tools_list = cache_tools_list
         self.server_initialize_result: InitializeResult | None = None
 
@@ -1234,7 +1236,11 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
 
     async def _maybe_serialize_request(
-        self, func: Callable[[], Awaitable[T]], *, session: ClientSession | None = None
+        self,
+        func: Callable[[], Awaitable[T]],
+        *,
+        session: ClientSession | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> T:
         async def send() -> T:
             state = self._http_session
@@ -1262,9 +1268,34 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 state.active -= 1
 
         if not self._serialize_session_requests:
+            if before_send is not None:
+                await before_send()
             return await send()
-        async with self._request_lock:
-            return await send()
+
+        # A v1 predicate can read from this same server. Keep its queue position,
+        # but serialize those reads on the wire. A different checked request may
+        # share the application context, so also check the task-local caller.
+        reservation = self._request_reservation
+        if reservation is not None and (owner := reservation.get()) is not None:
+            caller = _mcp_call_check.get()
+            if caller is None or caller is owner:
+                async with self._request_lock:
+                    if reservation is not self._request_reservation:
+                        raise asyncio.CancelledError
+                    return await send()
+
+        async with self._request_queue:
+            if before_send is not None:
+                reservation = ContextVar("mcp_request_reservation", default=None)
+                token = reservation.set(_mcp_call_check.get())
+                self._request_reservation = reservation
+                try:
+                    await before_send()
+                finally:
+                    self._request_reservation = None
+                    reservation.reset(token)
+            async with self._request_lock:
+                return await send()
 
     async def _list_prompts_page(
         self, session: ClientSession, cursor: str | None = None
@@ -2057,11 +2088,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 nonlocal first_attempt
                 retry = not first_attempt
                 first_attempt = False
-                return await self._maybe_serialize_request(
-                    lambda: self._call_tool_with_session(
-                        session, tool_name, arguments, meta, retry=retry
-                    ),
-                    session=session,
+                return await self._call_tool_with_session(
+                    session, tool_name, arguments, meta, retry=retry
                 )
 
             if self._approval_digest_for_call(tool_name) is not None:
@@ -2133,6 +2161,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         meta: dict[str, Any] | None = None,
         *,
         retry: bool,
+        isolated: bool = False,
         isolated_tools: list[MCPTool] | None = None,
         owner: ClientSession | None = None,
         generation: int | None = None,
@@ -2150,54 +2179,78 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 self._http_session is None or not self._http_session.expired
             )
 
-        # A retry can reach a changed tool even on the same session.
-        if (
-            digest is not None
-            and isolated_tools is None
-            and (retry or self._tools_list_session is not session or self._cache_dirty)
-            and not matches(
-                await self._list_session_tools(session, call_is_current=session_is_current)
-            )
-        ):
-            raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
+        recheck = check.recheck if check is not None else None
 
-        # Waits for the shared lock, backoff and discovery can all outlive the
-        # original tool call. Keep the final definition checks after this await.
-        state = self._http_session
-        if await _check_mcp_dispatch(self, tool_name):
-            if state is not None:
-                state.check(self._http_session)
-            self._require_checked_session(session if owner is None else owner, generation)
-            # A concurrent shared refresh can remove the tool while an isolated retry lists it.
-            if owner is not None and (
-                owner is not self._tools_list_session or not matches(self._tools_list)
-            ):
-                raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
-        if digest is not None:
-            if isolated_tools is not None:
-                if self._cache_dirty or not matches(isolated_tools):
-                    raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
-            elif (
-                not session_is_current()
-                or self._cache_dirty
-                or session is not self._tools_list_session
-                or not matches(self._tools_list)
-            ):
-                raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
-        if (
-            self._http_session is not None
-            and self._http_session.renewed
-            and session is self.session
-        ):
-            self._check_renewed_tool(
-                tool_name, arguments, None if self._cache_dirty else self._tools_list
+        def needs_listing() -> bool:
+            # A retry can reach a changed tool even on the same session.
+            return digest is not None and (
+                retry or self._tools_list_session is not session or self._cache_dirty
             )
-        if meta is None:
-            return await session.call_tool(tool_name, arguments)
-        return cast(
-            CallToolResult,
-            await cast(Any, session).call_tool(tool_name, arguments, meta=meta),
-        )
+
+        async def refresh() -> None:
+            tools = await self._list_session_tools(session, call_is_current=session_is_current)
+            if not matches(tools):
+                raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
+
+        async def dispatch() -> CallToolResult:
+            # Waits for the shared lock, backoff and discovery can all outlive the
+            # original tool call. Keep the final definition checks after this await.
+            state = self._http_session
+            if await _check_mcp_dispatch(self, tool_name):
+                if state is not None:
+                    state.check(self._http_session)
+                self._require_checked_session(session if owner is None else owner, generation)
+                # A concurrent shared refresh can remove the tool while an isolated retry lists it.
+                if owner is not None and (
+                    owner is not self._tools_list_session or not matches(self._tools_list)
+                ):
+                    raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
+            if digest is not None:
+                if isolated_tools is not None:
+                    if self._cache_dirty or not matches(isolated_tools):
+                        raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
+                elif (
+                    not session_is_current()
+                    or self._cache_dirty
+                    or session is not self._tools_list_session
+                    or not matches(self._tools_list)
+                ):
+                    raise _MCPToolDefinitionError(_MCP_DEFINITION_UNAVAILABLE)
+            if (
+                self._http_session is not None
+                and self._http_session.renewed
+                and session is self.session
+            ):
+                self._check_renewed_tool(
+                    tool_name, arguments, None if self._cache_dirty else self._tools_list
+                )
+            if meta is None:
+                return await session.call_tool(tool_name, arguments)
+            return cast(
+                CallToolResult,
+                await cast(Any, session).call_tool(tool_name, arguments, meta=meta),
+            )
+
+        if isolated:
+            # Isolated retries already own a fresh session and its listing.
+            if recheck is not None:
+                await recheck()
+            return await dispatch()
+
+        if recheck is None:
+
+            async def attempt() -> CallToolResult:
+                if needs_listing():
+                    await refresh()
+                return await dispatch()
+
+            return await self._maybe_serialize_request(attempt, session=session)
+
+        # An application predicate can use this session itself. Only hold the
+        # transport lock for discovery and the final checked send, not the predicate.
+        if needs_listing():
+            await self._maybe_serialize_request(refresh, session=session)
+        return await self._maybe_serialize_request(dispatch, session=session, before_send=recheck)
 
     def _validate_required_parameters(
         self, tool_name: str, arguments: dict[str, Any] | None
@@ -3343,11 +3396,8 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
             self._require_checked_session(owner)
         session = owner if owner is not None else await super()._session_for_request()
         try:
-            return await self._maybe_serialize_request(
-                lambda: self._call_tool_with_session(
-                    session, tool_name, arguments, meta, retry=retry
-                ),
-                session=session,
+            return await self._call_tool_with_session(
+                session, tool_name, arguments, meta, retry=retry
             )
         except BaseException as exc:
             if state is not None and (state.expired or session is not self.session):
@@ -3482,6 +3532,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                 arguments,
                 meta,
                 retry=True,
+                isolated=True,
                 isolated_tools=tools,
                 owner=owner,
                 generation=generation,

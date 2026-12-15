@@ -1082,20 +1082,21 @@ async def _execute_tool_plan(
 ]:
     """Execute tool runs captured in a ToolExecutionPlan."""
     public_agent = bindings.public_agent
-    isolate_function_tool_failures = len(plan.function_runs) > 1 or (
-        parallel
-        and (
-            bool(plan.computer_actions)
-            or bool(plan.custom_tool_calls)
-            or bool(plan.shell_calls)
-            or bool(plan.apply_patch_calls)
-            or bool(plan.local_shell_calls)
-        )
+    has_native_calls = bool(
+        plan.computer_actions
+        or plan.custom_tool_calls
+        or plan.shell_calls
+        or plan.apply_patch_calls
+        or plan.local_shell_calls
     )
+    isolate_function_tool_failures = len(plan.function_runs) > 1 or (parallel and has_native_calls)
     if parallel:
         sibling_category_failure = asyncio.Event()
         native_category_failure = asyncio.Event()
         parent_cancelled = tool_cancellation_event()
+        # Keep admission inside the existing cancellation group. No native
+        # action may start while the checked function batch is unresolved.
+        admitted = asyncio.Event() if parent_cancelled is not None and has_native_calls else None
         native_tasks: set[asyncio.Task[Any]] = set()
         cancelled_native_tasks: set[asyncio.Task[Any]] = set()
         function_error_selected = False
@@ -1114,6 +1115,8 @@ async def _execute_tool_plan(
         async def execute_native_category(
             execute: Callable[[], Awaitable[list[RunItem]]],
         ) -> list[RunItem]:
+            if admitted is not None:
+                await admitted.wait()
             # A function failure may be selected before this category is scheduled.
             if function_error_selected:
                 return []
@@ -1172,6 +1175,7 @@ async def _execute_tool_plan(
                 isolate_parallel_failures=isolate_function_tool_failures,
                 on_tool_error_selected=on_function_error_selected,
                 sibling_category_failure=sibling_category_failure,
+                admitted=admitted,
                 tool_output_committer=tool_output_committer,
                 tool_input_guardrail_results=tool_input_guardrail_results,
                 tool_output_guardrail_results=tool_output_guardrail_results,

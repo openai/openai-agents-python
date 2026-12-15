@@ -160,6 +160,8 @@ If a child run times out or a sibling fails, a cancelled tool cannot start its h
 
 A pending approval in a nested run stops the whole turn. The approval still blocks the turn if the child times out or a sibling's completion hook fails. Resolve the request in your app before trying a fresh turn.
 
+A function's timeout starts after the batch check. If it expires while the SDK checks whether the function can start, the SDK raises `ToolTimeoutError` for that call. It skips the function's timeout formatter, even in `error_as_result` mode.
+
 If a timed `@function_tool` handler returns a late answer, the SDK applies its timeout policy. If the tool raises its own error during cleanup, the default `error_as_result` mode lets the caller recheck the turn and apply the tool's failure policy. With `raise_exception`, the SDK raises `ToolTimeoutError` for that invocation. Neither mode can undo a side effect that already started.
 
 If a function tool's error formatter cancels itself, the runner reports `UserError` for that invocation and preserves the cancellation as its cause. It doesn't call the formatter a second time. Cancelling the enclosing task still stops the tool.
@@ -184,13 +186,15 @@ Before retrying a tool on an SDK-managed connection, the extension lists tools a
 
 Cancelling the turn stops a pending retry. An MCP connection can signal a disconnect by cancelling a single request. The SDK can retry that request under the server's retry policy. If an exception group includes cancellation, the extension stops the retry.
 
+On an SDK-managed connection, the runner rechecks a prefetched tool's `is_enabled` callback before each attempt, including after a wait for the shared connection. Keep the callback short. It can read from the same server. Await that read in the callback rather than handing it to another worker. Cancelling the callback stops the turn. It does not cause a transport retry.
+
 Each dynamic MCP filter invocation adds a database read. If the permitted tool names are fixed, use `agents.mcp.create_static_tool_filter(allowed_tool_names=["read_board"])` as the server's `tool_filter`. Keep the dynamic filter when permission depends on the current user or turn.
 
 #### Recheck a function before it starts
 
 Make `is_enabled` safe to call more than once. The extension checks the conversation before each callback. It starts those checks in order, but async callbacks can overlap.
 
-The runner checks the whole batch before starting any tool. It checks the selected function again when its turn comes, including after an earlier tool changes the app context. It can repeat the check after input validation, a child input builder or an MCP metadata callback.
+The runner checks the whole batch before starting any tool, even when a response mixes functions and other tools. It checks the selected function again when its turn comes, including after an earlier tool changes the app context. It can repeat the check after input validation, a child input builder or an MCP metadata callback.
 
 Keep the selected function in `Agent.tools` until it starts. Removing it, replacing it with a copy or setting `is_enabled=False` stops the call. This applies to prefetched MCP tools even when the agent adds an approval policy. Live discovery does not require an entry in `Agent.tools`.
 
@@ -238,7 +242,9 @@ A Responses `commentary` message needs a final answer. For Chat Completions, cho
 
 With Responses over WebSocket, the extension opens a fresh connection for each request and checks the turn again before sending. This adds a handshake. Use a separate model instance for ordinary runs if you want them to keep their cached connection.
 
-The runner treats automatic replay as unsafe after the first WebSocket response event or a completed HTTP response. This includes timeouts in a wrapper that buffers the answer and failures while reading a Chat usage trailer. Report safe replay from a wrapper only if the provider guarantees it. For a non-streaming request, check whether the provider already acted before using `approve_unsafe_replay=True`. This setting cannot override cancellation or a separate restriction on local side effects.
+The runner treats automatic replay as unsafe after the first WebSocket response event or a completed HTTP response. A provider can finish a request even if it reports invalid token counts or a Responses tool call has bad arguments. A wrapper timeout after buffering the answer or a missing Chat usage trailer does not erase completion. A rejected Chat choice alone does not establish completion.
+
+Report safe replay from a wrapper only if the provider guarantees it. For a non-streaming request, check whether the provider already acted before using `approve_unsafe_replay=True`. This setting cannot override cancellation or a separate restriction on local side effects.
 
 If you select one function with `ModelSettings(tool_choice="read_board")`, Chat can also report `stop` for a single `read_board` call. The extension accepts this only when the call is the entire output. Don't override `tools`, `tool_choice` or `stop` in the extra request fields. The SDK normally resets the choice after the first call.
 

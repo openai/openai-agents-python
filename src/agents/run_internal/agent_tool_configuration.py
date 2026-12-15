@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -121,7 +120,7 @@ class TurnFunction:
         self.agent = agent
         self.context = context
         self.checked = checked
-        self.start_failed = False
+        self.start_blocked = False
         owner = _current_run.get()
         source = None
         if agent is not None and owner is not None:
@@ -144,7 +143,7 @@ class TurnFunction:
                 and not any(current is self.tool for current in self.agent.tools)
             )
         ):
-            self.start_failed = True
+            self.start_blocked = True
             raise ModelBehaviorError("The selected function tool is no longer available.")
         return self.tool
 
@@ -154,19 +153,17 @@ class TurnFunction:
 
     async def check_start(self) -> None:
         """Recheck this selection after queuing or preparing application input."""
-        from ..agent import _check_tool_enablement
+        from ..agent import _is_tool_enabled
 
-        try:
-            source = self.require_available()
-            if callable(self.enabled) and self.agent is not None:
-                (enabled,) = await _check_tool_enablement(self.agent, self.context, [source])
-                if not enabled:
-                    raise ModelBehaviorError("The selected function tool is disabled.")
-            await self.check_dispatch()
-        except (Exception, asyncio.CancelledError):
-            # Neither the policy's failure nor cancellation came from the handler.
-            self.start_failed = True
-            raise
+        # A pending or failed start check is not a handler failure. Keep that
+        # distinction even when the deadline cancels the check.
+        self.start_blocked = True
+        source = self.require_available()
+        if callable(self.enabled) and self.agent is not None:
+            if not await _is_tool_enabled(self.agent, self.context, source):
+                raise ModelBehaviorError("The selected function tool is disabled.")
+        await self.check_dispatch()
+        self.start_blocked = False
 
 
 def assign_agent_tools(agent: AgentBase[Any], tools: list[Tool]) -> None:

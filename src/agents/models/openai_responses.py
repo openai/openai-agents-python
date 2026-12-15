@@ -59,7 +59,13 @@ from ..exceptions import (
     _walk_checked_errors,
 )
 from ..handoffs import Handoff
-from ..items import ItemHelpers, ModelResponse, TResponseInputItem, _CheckedStreamOutput
+from ..items import (
+    ItemHelpers,
+    ModelResponse,
+    TResponseInputItem,
+    _CheckedStreamOutput,
+    _response_is_incomplete,
+)
 from ..logger import log_model_action_debug, log_model_and_tool_action_error, logger
 from ..model_settings import MCPToolChoice
 from ..retry import (
@@ -685,6 +691,11 @@ class OpenAIResponsesModel(Model):
                 )
 
                 if check is not None:
+                    # A completed request can still have invalid counters or output.
+                    if isinstance(response, Response) and (
+                        response.status == "completed" or not _response_is_incomplete(response)
+                    ):
+                        check.response_completed = True
                     check(response)
                 if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                     logger.debug("LLM responded")
@@ -811,6 +822,7 @@ class OpenAIResponsesModel(Model):
                                 check(chunk.item)
                         if isinstance(chunk, ResponseCompletedEvent):
                             if check is not None:
+                                check.response_completed = True
                                 check(chunk.response)
                             final_response = chunk.response
                             if (

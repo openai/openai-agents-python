@@ -161,11 +161,11 @@ def _fill_usage_defaults(usage: dict[str, Any]) -> None:
                     details[key] = 0
 
 
-def _check_chat_choices(response: ChatCompletion | ChatCompletionChunk) -> bool:
-    """Validate choice identity and recognize a finish before a possible usage trailer."""
+def _check_chat_choices(response: ChatCompletion | ChatCompletionChunk) -> str | None:
+    """Validate choice identity and return the selected finish reason, if known."""
     choices = getattr(response, "choices", None)
     if not isinstance(choices, list) or getattr(response, "error", None) is not None:
-        return False
+        return None
     direct = isinstance(response, ChatCompletion)
     indexes: set[int] = set()
     selected = None
@@ -177,17 +177,14 @@ def _check_chat_choices(response: ChatCompletion | ChatCompletionChunk) -> bool:
         if selected is None and (direct or index == 0):
             selected = choice
     if selected is None:
-        return False
+        return None
     reason = getattr(selected, "finish_reason", None)
     if ChatCmplHelpers.content_filter_refusal(reason, recognize_extended_content_filter=True):
-        return True
+        return "content_filter"
     message = getattr(selected, "message" if direct else "delta", None)
-    return isinstance(message, BaseModel) and reason in (
-        "stop",
-        "length",
-        "tool_calls",
-        "function_call",
-    )
+    if not isinstance(message, BaseModel) or not isinstance(reason, str):
+        return None
+    return reason if reason in ("stop", "length", "tool_calls", "function_call") else None
 
 
 def _reported_usage(response: Response | ChatCompletion | ChatCompletionChunk) -> Usage | None:
@@ -455,6 +452,21 @@ class _ProviderCheck:
         if safe[id(error)] is not error:
             _raise_preserving_context(safe[id(error)])
 
+    def _record_usage(self, response: Response | ChatCompletion | ChatCompletionChunk) -> None:
+        try:
+            usage = _reported_usage(response)
+        except TurnRejected:
+            # Chat can report a finished choice and invalid counters in the same chunk.
+            if not isinstance(response, Response) and _check_chat_choices(response) in (
+                "stop",
+                "tool_calls",
+                "content_filter",
+            ):
+                self.response_completed = True
+            raise
+        if usage is not None and (self.usage is None or response.usage is not None):
+            self.usage = usage
+
     def __call__(self, response: object) -> None:
         if isinstance(response, Exception) and (
             isinstance(response, (APIStatusError, APIConnectionError))
@@ -463,17 +475,13 @@ class _ProviderCheck:
             raise _transport_error(response) from None
         try:
             if isinstance(response, (Response, ChatCompletion, ChatCompletionChunk)):
-                usage = _reported_usage(response)
-                if usage is not None and (self.usage is None or response.usage is not None):
-                    self.usage = usage
+                self._record_usage(response)
             if isinstance(response, (ChatCompletion, ChatCompletionChunk)):
                 if _check_chat_choices(response) and self.usage is None:
                     self.usage = Usage(requests=1)
             _check_provider_response(response)
             if isinstance(response, ChatCompletionChunk):
                 self._check_chat_chunk(response)
-            elif isinstance(response, Response):
-                self.response_completed = True
         except TurnRejected as error:
             if error._terminal_usage is None:
                 error._terminal_usage = self.usage

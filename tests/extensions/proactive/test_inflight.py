@@ -1741,6 +1741,59 @@ async def _check_mcp_retry(tmp_path: Path, isolated: bool, forget: bool, forward
     assert len(peer.initializations) == (2 if isolated and not forget else 1)
 
 
+@pytest.mark.parametrize("isolated", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_prefetched_mcp_tool_rechecks_enablement_before_retry(
+    tmp_path: Path, isolated: bool, cancel: bool
+) -> None:
+    app = Assistant(tmp_path / "state")
+    peer = Peer()
+    context = {"allowed": True}
+    model = ScriptedModel(
+        [[function_call("record", {"ref": "Pip"}, call_id="one")], [assistant_message("done")]]
+    )
+
+    async def enabled(ctx: RunContextWrapper[Any], agent: AgentBase[Any]) -> bool:
+        if ctx.context["allowed"]:
+            return True
+        # The predicate can read from the same server without blocking its own request.
+        await server.list_prompts()
+        if cancel:
+            raise asyncio.CancelledError
+        return False
+
+    async with peer.server(max_retry_attempts=2) as server:
+        (tool,) = await Agent(name="Discover", mcp_servers=[server]).get_mcp_tools(
+            RunContextWrapper(None)
+        )
+        assert isinstance(tool, FunctionTool)
+        tool.is_enabled = enabled
+        peer.hold = "tools/call"
+        peer.rpc_error = (-32001 if MCP_V2 else 408) if isolated else -32602
+        task = asyncio.create_task(
+            app.run(
+                Agent(name="Travel", model=model, tools=[tool]),
+                "record",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+                context=context,
+            )
+        )
+        try:
+            await asyncio.wait_for(peer.started.wait(), timeout=10)
+            context["allowed"] = False
+        finally:
+            peer.release.set()
+        with pytest.raises(asyncio.CancelledError if cancel else ModelBehaviorError):
+            await asyncio.wait_for(task, timeout=10)
+
+    assert [sid for method, sid in peer.posts if method == "tools/call"] == ["s1"]
+    assert sum(method == "prompts/list" for method, _ in peer.posts) == 1
+    assert not peer.effects and len(model.calls) == 1
+    assert not await app.history(OWNER, "chat")
+
+
 @pytest.mark.parametrize("retry", [True, False])
 @pytest.mark.parametrize("forget", [True, False])
 @pytest.mark.parametrize("delegate", ["direct", "task", "wrapper"])

@@ -82,6 +82,7 @@ class _MCPCallCheck:
     validate: Callable[[], Awaitable[None]]
     definition_digest: str
     arguments: dict[str, Any]
+    recheck: Callable[[], Awaitable[None]] | None = None
     delegate: MCPServer | None = None
     closed: bool = False
 
@@ -1025,11 +1026,18 @@ class MCPUtil:
             resolved_meta = await cls._resolve_meta(server, context, tool.name, json_data)
             merged_meta = cls._merge_mcp_meta(resolved_meta, meta)
             selection = context._function_tool_start if isinstance(context, ToolContext) else None
-            if selection is not None and getattr(server, "tool_meta_resolver", None) is not None:
+
+            async def recheck() -> None:
+                assert selection is not None
                 try:
+                    _active_mcp_call()
                     await selection.check_start()
-                except Exception as error:
+                except (Exception, asyncio.CancelledError) as error:
+                    # Local cancellation isn't a disconnect to retry on a new session.
                     raise _MCPDispatchRejected from error
+
+            if selection is not None and getattr(server, "tool_meta_resolver", None) is not None:
+                await recheck()
             call_check = (
                 _MCPCallCheck(
                     server,
@@ -1037,6 +1045,9 @@ class MCPUtil:
                     checked.before_dispatch if selection is None else selection.check_dispatch,
                     _tool_definition_digest(tool),
                     arguments=json_data,
+                    recheck=(
+                        recheck if selection is not None and callable(selection.enabled) else None
+                    ),
                 )
                 if checked is not None
                 else None

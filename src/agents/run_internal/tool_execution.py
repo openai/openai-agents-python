@@ -1657,6 +1657,7 @@ class _FunctionToolBatchExecutor:
         config: RunConfig,
         isolate_parallel_failures: bool | None,
         sibling_category_failure: asyncio.Event | None,
+        admitted: asyncio.Event | None,
         on_tool_error_selected: Callable[[], None] | None,
         tool_output_committer: Callable[[RunItem], None] | None,
         tool_input_guardrail_results: list[ToolInputGuardrailResult] | None,
@@ -1690,6 +1691,7 @@ class _FunctionToolBatchExecutor:
         self.pending_tasks: set[asyncio.Task[Any]] = set()
         self.propagating_failure: BaseException | None = None
         self.available_function_tools: list[FunctionTool] = []
+        self.admitted = admitted
         self.max_function_tool_concurrency = (
             config.tool_execution.max_function_tool_concurrency
             if config.tool_execution is not None
@@ -1751,6 +1753,8 @@ class _FunctionToolBatchExecutor:
             if function_tool_id not in enabled_function_tool_ids:
                 self.available_function_tools.append(tool_run.function_tool)
                 enabled_function_tool_ids.add(function_tool_id)
+        if self.admitted is not None:
+            self.admitted.set()
         pending_tool_runs = deque(enumerate(self.tool_runs))
         self._fill_tool_task_slots(pending_tool_runs)
 
@@ -2262,7 +2266,7 @@ class _FunctionToolBatchExecutor:
         except asyncio.CancelledError as e:
             start = tool_context._function_tool_start
             if outer_task in self.teardown_cancelled_tasks or (
-                start is not None and start.start_failed
+                start is not None and start.start_blocked
             ):
                 raise
 
@@ -2545,6 +2549,7 @@ async def execute_function_tool_calls(
     config: RunConfig,
     isolate_parallel_failures: bool | None = None,
     sibling_category_failure: asyncio.Event | None = None,
+    admitted: asyncio.Event | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
     tool_output_committer: Callable[[RunItem], None] | None = None,
     tool_input_guardrail_results: list[ToolInputGuardrailResult] | None = None,
@@ -2561,6 +2566,7 @@ async def execute_function_tool_calls(
         config=config,
         isolate_parallel_failures=isolate_parallel_failures,
         sibling_category_failure=sibling_category_failure,
+        admitted=admitted,
         on_tool_error_selected=on_tool_error_selected,
         tool_output_committer=tool_output_committer,
         tool_input_guardrail_results=tool_input_guardrail_results,

@@ -38,6 +38,7 @@ from agents import (
     ToolGuardrailFunctionOutput,
     ToolInputGuardrail,
     ToolOutputGuardrail,
+    ToolTimeoutError,
     TResponseInputItem,
     UserError,
 )
@@ -55,6 +56,7 @@ from tests.mcp.test_streamable_http_session_recovery import Peer
 from tests.model_test_helpers import get_exact_output_stream_step, get_response_obj
 from tests.models.test_any_llm_model import _chat_completion
 from tests.models.test_openai_responses import DummyWSClient, DummyWSConnection
+from tests.test_native_tool_failure_history import _native_tool
 from tests.test_programmatic_tool_calling import (
     InventoryOutput,
     _function_call,
@@ -373,6 +375,76 @@ async def test_prefetched_tool_rechecks_enablement_after_binding_agent_policy(
         with pytest.raises(ModelBehaviorError):
             await turn
         assert not server.tool_calls and len(model.calls) == 1
+
+
+@pytest.mark.parametrize("allow", [False, True])
+async def test_native_tool_waits_for_function_batch_admission(allow: bool) -> None:
+    events: list[str] = []
+    native, call = _native_tool("custom", None, events)
+
+    async def enabled(*args: Any) -> bool:
+        if not model.calls:
+            return True
+        if "decision" not in events:
+            await asyncio.sleep(0)
+            events.append("decision")
+        return allow
+
+    @tool(is_enabled=enabled)
+    async def lookup() -> None:
+        events.append("lookup")
+
+    model = ScriptedModel(
+        [[function_call("lookup", {}, call_id="one"), call], [assistant_message("done")]]
+    )
+    agent = Agent[Any](name="Service", model=model, tools=[lookup, native])
+    run = run_text(agent, "Check", history=[], session_id="case", view={}, tools=[])
+    if allow:
+        assert (await run)[0] == "done"
+        assert events[0] == "decision" and sorted(events[1:]) == ["custom", "lookup"]
+    else:
+        with pytest.raises(ModelBehaviorError):
+            await run
+        assert events == ["decision"] and len(model.calls) == 1
+
+
+@pytest.mark.parametrize("catch_cancellation", [False, True])
+async def test_deadline_during_enablement_is_not_a_handler_timeout(
+    catch_cancellation: bool,
+) -> None:
+    events: list[str] = []
+
+    class Hooks(RunHooks[Any]):
+        async def on_tool_start(self, *args: Any, **kwargs: Any) -> None:
+            events.append("start")
+
+    async def enabled(*args: Any) -> bool:
+        if events == ["start"]:
+            events.append("check")
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if not catch_cancellation:
+                    raise
+        return True
+
+    def report(*args: Any) -> str:
+        events.append("formatter")
+        return "timed out"
+
+    @tool(is_enabled=enabled, timeout=0.5, timeout_error_function=report)
+    async def lookup() -> None:
+        events.append("handler")
+
+    model = ScriptedModel(
+        [[function_call("lookup", {}, call_id="one")], [assistant_message("done")]]
+    )
+    agent = Agent[Any](name="Service", model=model, tools=[lookup])
+    with pytest.raises(ToolTimeoutError):
+        await run_text(
+            agent, "Check", history=[], session_id="case", view={}, tools=[], hooks=Hooks()
+        )
+    assert events == ["start", "check"] and len(model.calls) == 1
 
 
 @pytest.mark.parametrize("checked", [False, True])

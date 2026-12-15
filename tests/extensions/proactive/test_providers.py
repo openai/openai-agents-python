@@ -1453,6 +1453,50 @@ async def test_request_error_omits_tool_output_and_input(tmp_path: Path, failure
     _assert_redacted(error.value, UserError)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("adapter", [OpenAIResponsesModel, OpenAIChatCompletionsModel])
+async def test_invalid_usage_cannot_replay_a_finished_response(
+    tmp_path: Path,
+    adapter: type[OpenAIResponsesModel] | type[OpenAIChatCompletionsModel],
+    stream: bool,
+) -> None:
+    requests = 0
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal requests
+        requests += 1
+        if adapter is OpenAIResponsesModel:
+            body = get_response_obj([assistant_message("done")]).model_dump(mode="json")
+            body["status"] = "completed"
+        else:
+            body = _chat_completion("done").model_dump(mode="json")
+        if requests == 1:
+            body["usage"]["total_tokens"] = "invalid"
+        return _as_stream(body) if stream else httpx2.Response(200, json=body)
+
+    app = Assistant(tmp_path / "state")
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        agent = Agent[Any](
+            name="Travel",
+            model=adapter("test", client),
+            model_settings={
+                "retry": {"max_retries": 1, "policy": lambda _: RetryDecision(True, delay=0)}
+            },
+        )
+        if stream:
+            tool = agent.as_tool(
+                "lookup", "Look up", on_stream=lambda _: None, failure_error_function=None
+            )
+            parent = ScriptedModel([[function_call("lookup", {"input": "hi"}, call_id="one")]])
+            agent = Agent(name="Parent", model=parent, tools=[tool])
+        with pytest.raises(TurnRejected):
+            await app.run(agent, "hi", scope=OWNER, channel="chat", request_id="one")
+    assert requests == 1
+    assert not await app.history(OWNER, "chat")
+
+
 def _as_stream(body: dict[str, Any]) -> httpx2.Response:
     if body.get("object") == "chat.completion":
         body["object"] = "chat.completion.chunk"
@@ -1665,7 +1709,9 @@ async def test_rejected_child_keeps_only_numeric_usage(
     assert any(
         span and (span["span_data"].get("usage") or {}).get("total_tokens") == 12 for span in spans
     )
-    assert reports == ([(4, 20, [12, 8])] if retry else [(3, 12, [12])])
+    # A completed Responses request needs explicit replay approval, even on bad arguments.
+    retried = retry and failure != "malformed"
+    assert reports == ([(4, 20, [12, 8])] if retried else [(3, 12, [12])])
     (error,) = rejected
     if failure == "cancel":
         assert error is guardrail_failure
