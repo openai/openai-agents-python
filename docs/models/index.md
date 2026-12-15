@@ -243,7 +243,7 @@ If you need prefix-based model routing (for example mixing `openai/...` and `any
 
 `MultiProvider` keeps two historical defaults:
 
--   `openai/...` is treated as an alias for the OpenAI provider, so `openai/gpt-5.4-mini` is routed as model `gpt-5.4-mini`.
+-   `openai/...` is treated as an alias for the OpenAI provider, so `openai/gpt-6.2-sol` is routed as model `gpt-6.2-sol`.
 -   Unknown prefixes raise `UserError` instead of being passed through.
 
 When you point the OpenAI provider at an OpenAI-compatible endpoint that expects literal namespaced model IDs, opt into the pass-through behavior explicitly. In websocket-enabled setups, keep `openai_use_responses_websocket=True` on the `MultiProvider` as well:
@@ -262,7 +262,7 @@ provider = MultiProvider(
 agent = Agent(
     name="Assistant",
     instructions="Be concise.",
-    model="openai/gpt-5.4-mini",
+    model="openai/gpt-6.2-sol",
 )
 
 result = await Runner.run(
@@ -272,7 +272,7 @@ result = await Runner.run(
 )
 ```
 
-Use `openai_prefix_mode="model_id"` when a backend expects the literal `openai/...` string. Use `unknown_prefix_mode="model_id"` when the backend expects other namespaced model IDs such as `openrouter/openai/gpt-5.4-mini`. These options also work on `MultiProvider` outside websocket transport; this example keeps websocket enabled because it is part of the transport setup described in this section. The same options are also available on [`responses_websocket_session()`][agents.responses_websocket_session].
+Use `openai_prefix_mode="model_id"` when a backend expects the literal `openai/...` string. Use `unknown_prefix_mode="model_id"` when the backend expects other namespaced model IDs such as `openrouter/openai/gpt-6.2-sol`. These options also work on `MultiProvider` outside websocket transport; this example keeps websocket enabled because it is part of the transport setup described in this section. The same options are also available on [`responses_websocket_session()`][agents.responses_websocket_session].
 
 If you need the same provider-level registration metadata while routing through `MultiProvider`, pass `openai_agent_registration=OpenAIAgentRegistrationConfig(...)` and it will be forwarded to the underlying OpenAI provider.
 
@@ -420,7 +420,7 @@ english_agent = Agent(
     name="English agent",
     instructions="You only speak English",
     model=OpenAIChatCompletionsModel(  # (2)!
-        model="gpt-5.4-mini", openai_client=AsyncOpenAI()
+        model="gpt-6.2-sol", openai_client=AsyncOpenAI()
     ),
 )
 
@@ -428,7 +428,7 @@ triage_agent = Agent(
     name="Triage agent",
     instructions="Handoff to the appropriate agent based on the language of the request.",
     handoffs=[spanish_agent, english_agent],
-    model="gpt-6.2-sol",
+    model="gpt-6-luna",
 )
 
 
@@ -446,14 +446,17 @@ if __name__ == "__main__":
 
 When you want to further configure the model used for an agent, you can pass [`ModelSettings`][agents.model_settings.ModelSettings], which provides optional model configuration parameters such as temperature.
 
+With `gpt-6-luna`, set reasoning effort to `"none"` to use a custom temperature.
+
 ```python
+from openai.types.shared import Reasoning
 from agents import Agent, ModelSettings
 
 english_agent = Agent(
     name="English agent",
     instructions="You only speak English",
-    model="gpt-5.4-mini",
-    model_settings=ModelSettings(temperature=0.1),
+    model="gpt-6-luna",
+    model_settings=ModelSettings(temperature=0.1, reasoning=Reasoning(effort="none")),
 )
 ```
 
@@ -535,14 +538,16 @@ Use `extra_args` when you need provider-specific or newer request fields that th
 When you use an OpenAI model, `extra_args` can pass optional parameters to both the Responses API and Chat Completions API (for example, `user` and `service_tier`). For supported models, set `extra_args={"service_tier": "fast"}` to use [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode); `"priority"` remains equivalent. Do not also set the same request field through a direct `ModelSettings` field.
 
 ```python
+from openai.types.shared import Reasoning
 from agents import Agent, ModelSettings
 
 english_agent = Agent(
     name="English agent",
     instructions="You only speak English",
-    model="gpt-5.4-mini",
+    model="gpt-6-luna",
     model_settings=ModelSettings(
         temperature=0.1,
+        reasoning=Reasoning(effort="none"),
         extra_args={"service_tier": "flex", "user": "user_12345"},
     ),
 )

@@ -62,13 +62,13 @@ class MultiProviderMap:
 class MultiProvider(ModelProvider):
     """This ModelProvider maps to a Model based on the prefix of the model name. By default, the
     mapping is:
-    - "openai/" prefix or no prefix -> OpenAIProvider. e.g. "openai/gpt-5.4-mini", "gpt-5.4-mini"
-    - "litellm/" prefix -> LitellmProvider. e.g. "litellm/openai/gpt-5.4-mini"
-    - "any-llm/" prefix -> AnyLLMProvider. e.g. "any-llm/openrouter/openai/gpt-5.4-mini"
+    - "openai/" prefix or no prefix -> OpenAIProvider. e.g. "openai/gpt-6.2-sol", "gpt-6.2-sol"
+    - "litellm/" prefix -> LitellmProvider. e.g. "litellm/openai/gpt-6.2-sol"
+    - "any-llm/" prefix -> AnyLLMProvider. e.g. "any-llm/openrouter/openai/gpt-6.2-sol"
 
     You can override this mapping. Some OpenAI-compatible backends expect a literal
-    model ID such as ``openai/gpt-5.4-mini``. By default, the SDK routes this ID to the
-    OpenAI provider as ``gpt-5.4-mini``. Set ``openai_prefix_mode="model_id"`` to send
+    model ID such as ``openai/gpt-6.2-sol``. By default, the SDK routes this ID to the
+    OpenAI provider as ``gpt-6.2-sol``. Set ``openai_prefix_mode="model_id"`` to send
     the full ID to the configured endpoint.
     """
 
@@ -122,7 +122,7 @@ class MultiProvider(ModelProvider):
                 built-in fallbacks are handled. ``"error"`` preserves the historical fail-fast
                 behavior and raises ``UserError``. ``"model_id"`` passes the full string through to
                 the OpenAI provider so OpenAI-compatible endpoints can receive namespaced model IDs
-                such as ``openrouter/openai/gpt-5.4-mini``.
+                such as ``openrouter/openai/gpt-6.2-sol``.
             openai_agent_registration: Optional agent registration configuration for the OpenAI
                 provider.
             openai_responses_websocket_options: Optional low-level websocket keepalive options for
