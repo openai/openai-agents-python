@@ -126,7 +126,7 @@ After a crash, a trusted worker can call `await assistant.unresolved_scopes()`. 
 
 ### Restore a backup
 
-Stop readers and workers. Restore the whole database from one snapshot. The extension can raise `sqlite3.DatabaseError` if a turn falls outside the case sequence or a summary has lost its last source note. A saved turn or a held delivery can also show that a profile is older than a change the user made in another case.
+Stop readers and workers. Restore the whole database from one snapshot. The extension raises `sqlite3.DatabaseError` when it detects inconsistent profile revisions, a turn outside the case sequence or a summary missing its last source note. A saved turn or a held delivery can also show that a profile is older than a change the user made in another case.
 
 An old backup can bring back a forgotten preference, a cancelled check or a message that the destination already received. Reapply deletions, cancellations and access changes from a current source before serving the affected users.
 
@@ -172,11 +172,13 @@ For MCP, the extension checks before discovery, each listing request, dynamic fi
 
 If a shared HTTP session expires, a caller with current access can renew it for the other callers. Each caller still needs permission for its own request. The extension checks again after closing the old session and before handing an open transport to MCP. Once MCP starts negotiating a connection, it can finish even if the caller cancels. Your app owns any work inside custom transports and authentication hooks.
 
+If renewal fails, each waiting assistant request gets its own error with the HTTP status when available. The assistant leaves the turn uncommitted. After fixing the connection, retry in a fresh turn.
+
 Before retrying a tool on an SDK-managed connection, the extension lists tools again, even with `cache_tools_list=True`. The definition must still match the one the agent received. A retry on a separate connection also checks the current shared listing. Invalidating the cache during that lookup stops the retry.
 
 Cancelling the turn stops a pending retry. An MCP connection can signal a disconnect by cancelling a single request. The SDK can retry that request under the server's retry policy. If an exception group includes cancellation, the extension stops the retry.
 
-For function tools, the extension checks before it evaluates dynamic enablement for a model request or a local call. If a nested agent uses a callable `tool_use_behavior`, the extension checks before passing tool results to it.
+For function tools, the extension checks before each dynamic `is_enabled` callback, both before a model request and before a local call. It runs these permission checks in order. Async callbacks can still run concurrently. If a nested agent uses a callable `tool_use_behavior`, the extension checks before passing tool results to it.
 
 Validators and serializers for structured tool inputs and outputs can run application code. The extension checks between validation and serialization, before custom child input builders and before calling the tool. If the check fails before a blocked-output message formatter, the runner replaces the rejected output with its default placeholder and stops the turn.
 
@@ -218,6 +220,8 @@ A Responses `commentary` message needs a final answer. For Chat Completions, cho
 
 With Responses over WebSocket, the extension opens a fresh connection for each request and checks the turn again before sending. This adds a handshake. Use a separate model instance for ordinary runs if you want them to keep their cached connection.
 
+If a timeout happens after the first response event, the runner treats automatic replay as unsafe. This applies even if your wrapper raises its own timeout. Check whether the provider already acted before explicitly allowing a retry.
+
 If you select one function with `ModelSettings(tool_choice="read_board")`, Chat can also report `stop` for a single `read_board` call. The extension accepts this only when the call is the entire output. Don't override `tools`, `tool_choice` or `stop` in the extra request fields. The SDK normally resets the choice after the first call.
 
 If a Chat message or delta includes a non-null `phase`, it must be `final_answer`. A `content_filter` result can carry a refusal. It cannot supply a partial answer or run a tool. The extension rejects responses with a non-null `error`, legacy `function_call` and custom calls the Chat converter would discard. These checks also cover streamed agent tools.
@@ -236,9 +240,9 @@ Match each completed tool input and status to its item, even if the provider omi
 
 When a nested agent uses `as_tool(on_stream=...)`, the callback gets copies of the model events, raw items and originating tool call. You can redact those copies for display. The agent and your application objects can still be shared. Treat them as read-only.
 
-If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply one `response.output_item.done` event for every position, without gaps. Each event must contain the complete input. An intermediate snapshot cannot supply missing arguments.
+If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply one `response.output_item.done` event for every position, without gaps. Each event must contain the complete input. If a later event repairs partial arguments, the final response must include the repaired call.
 
-Use a new call ID for each tool invocation in later responses. Supply one input in the format the tool declares. For shell actions, use the fields in the SDK's action type, including `timeout_ms` and, for `ShellTool`, `max_output_length`. A `local_shell_call` requires `LocalShellTool`.
+Use a new call ID for each tool invocation in later responses. A response cannot ask the app to run a local tool and also supply its result. Supply one input in the format the tool declares. For shell actions, use the fields in the SDK's action type, including `timeout_ms` and, for `ShellTool`, `max_output_length`. A `local_shell_call` requires `LocalShellTool`.
 
 The extension checks JSON encoding before dispatching tools. Function calls and MCP approval requests need JSON object arguments. For an editor call sent as custom input, use a single operation object or an object with just `operation` or `operations`. Registered custom tools can still take plain text. Invalid Unicode, nonfinite numbers or excessive nesting raise `TurnRejected`.
 

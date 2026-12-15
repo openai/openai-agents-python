@@ -1283,12 +1283,39 @@ async def test_restored_summary_cannot_cover_nonexistent_turns(
     assert not model.calls
 
 
+@pytest.mark.parametrize("restore", ["profile", "generation", "initial"])
+async def test_inconsistent_profile_cannot_restore_forgotten_memory(
+    tmp_path: Path, restore: str
+) -> None:
+    path = tmp_path / "state"
+    app = Assistant(path)
+    await app.set_memory(OWNER, "seat", "window", source_id="a", expected_revision=0)
+    await ask(app, reply("Window seat"), "old")
+    profile = await app.profile(OWNER)
+    await app.set_memory(OTHER_CASE, "seat", None, source_id="b", expected_revision=1)
+    with closing(sqlite3.connect(path)) as db, db:
+        if restore == "generation":
+            db.execute("UPDATE people SET generation=0")
+        elif restore == "profile":
+            db.execute("UPDATE people SET profile=?", (profile.model_dump_json(),))
+        else:
+            initial = profile.model_copy(update={"revision": 0})
+            db.execute("UPDATE people SET generation=0, profile=?", (initial.model_dump_json(),))
+
+    restored = Assistant(path)
+    model = reply()
+    for request in ("new", "old"):
+        with pytest.raises(sqlite3.DatabaseError):
+            await ask(restored, model, request)
+    assert not model.calls
+
+
 async def test_retained_turn_in_another_case_blocks_a_profile_rollback(tmp_path: Path) -> None:
     path = tmp_path / "state"
     app = Assistant(path)
     await app.set_memory(OWNER, "seat", "window", source_id="a", expected_revision=0)
     await ask(app, reply("Window seat"), "old")
-    await app.set_memory(OWNER, "seat", None, source_id="b", expected_revision=1)
+    await app.set_memory(OWNER, "seat", "aisle", source_id="b", expected_revision=1)
     await ask(app, reply(), "new", scope=OTHER_CASE)
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE people SET generation=0")

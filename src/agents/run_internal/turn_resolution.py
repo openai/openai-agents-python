@@ -4279,12 +4279,26 @@ async def get_single_step_result_from_response(
                 *processed_response.shell_calls,
             ]
             for shell in local_calls:
-                environment = get_mapping_or_attr(shell.tool_call, "environment")
-                if environment is not None and (
-                    get_mapping_or_attr(environment, "type") != "local"
+                call = shell.tool_call
+                name = (
+                    shell.shell_tool.name
+                    if isinstance(shell, ToolRunShellCall)
+                    else shell.local_shell_tool.name
+                )
+                environment = get_mapping_or_attr(call, "environment")
+                if (
+                    get_mapping_or_attr(call, "name") not in (None, name)
+                    or get_mapping_or_attr(call, "execution") not in (None, "client")
+                    or get_mapping_or_attr(call, "namespace") is not None
+                    or get_mapping_or_attr(call, "server_label") is not None
+                    or get_mapping_or_attr(call, "container_id") is not None
+                    or (
+                        environment is not None
+                        and get_mapping_or_attr(environment, "type") != "local"
+                    )
                     or get_mapping_or_attr(environment, "container_id") is not None
                 ):
-                    raise ModelBehaviorError("A local shell call cannot target a container.")
+                    raise ModelBehaviorError("A shell call targeted a different executor.")
                 if isinstance(shell, ToolRunShellCall):
                     coerce_shell_call(shell.tool_call)
             for patch in processed_response.apply_patch_calls:
@@ -4293,7 +4307,7 @@ async def get_single_step_result_from_response(
             processed_response,
             context_wrapper=context_wrapper,
             existing_items=pre_step_items,
-            require_fresh_ids=checked,
+            checked_response=new_response if checked else None,
         )
     except ModelBehaviorError:
         _handle_invalid_invocation(run_config, duplicate=True)

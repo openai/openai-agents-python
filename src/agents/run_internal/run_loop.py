@@ -2649,6 +2649,9 @@ async def run_single_turn_streamed(
     streamed_result.current_agent = public_agent
     streamed_result._current_agent_output_schema = get_output_schema(public_agent)
 
+    # Building a structured output schema can run application code.
+    if output_schema is not None and (before_dispatch := current_dispatch_check()) is not None:
+        await before_dispatch()
     system_prompt, prompt_config = await gather_with_cancel(
         execution_agent.get_system_prompt(context_wrapper),
         execution_agent.get_prompt(context_wrapper),

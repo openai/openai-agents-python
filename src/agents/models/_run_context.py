@@ -48,6 +48,7 @@ class _ModelResponseCheck(Protocol):
 
     usage: Usage | None
     retry_blocked: bool
+    websocket_response_started: bool
 
     async def before_send(self) -> None: ...
 

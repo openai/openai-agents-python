@@ -2766,40 +2766,106 @@ async def test_personal_requests_use_dedicated_websocket_connections(tmp_path: P
         await adapter.close()
 
 
-@pytest.mark.parametrize("checked", [False, True])
+@pytest.mark.parametrize("route", ["runner", "checked", "forwarded", "forwarded_stream"])
 async def test_websocket_model_timeout_after_first_event_blocks_network_retry(
-    tmp_path: Path, checked: bool
+    tmp_path: Path, route: str
 ) -> None:
     opened: list[DummyWSConnection] = []
+    waiting_for_terminal = asyncio.Event()
 
+    # Stall the native socket after the first event so the runner owns the timeout.
     class Socket(DummyWSConnection):
         async def recv(self) -> str:
             if not self._frames:
+                waiting_for_terminal.set()
                 await asyncio.Event().wait()
             return await super().recv()
 
     class Adapter(OpenAIResponsesWSModel):
         async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> Socket:
-            socket = Socket([_response_event_frame("response.created", "first", 1)])
+            socket = Socket([_response_event_frame("response.created", "argument-marker", 1)])
             opened.append(socket)
             return socket
 
+    # A plain wrapper can forward unchanged settings without implementing retry advice.
+    class Forwarded(Model):
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            return await asyncio.create_task(adapter.get_response(*args, **kwargs))
+
+        async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            async with aclosing(
+                cast(AsyncGenerator[Any, None], adapter.stream_response(*args, **kwargs))
+            ) as stream:
+                while True:
+                    try:
+                        yield await asyncio.create_task(anext(stream))
+                    except StopAsyncIteration:
+                        return
+
+    adapter = Adapter("test", cast(Any, DummyWSClient()))
     agent = Agent[Any](
         name="Travel",
-        model=Adapter("test", cast(Any, DummyWSClient())),
+        model=Forwarded() if route in ("forwarded", "forwarded_stream") else adapter,
         model_settings={
             "timeout": 1,
             "retry": {"max_retries": 1, "policy": retry_policies.network_error()},
         },
     )
-    with pytest.raises(ModelTimeoutError):
-        if checked:
+    if route == "forwarded_stream":
+        tool = agent.as_tool(
+            "lookup", "Look up", on_stream=lambda _: None, failure_error_function=None
+        )
+        parent = ScriptedModel(
+            [[function_call("lookup", {"input": "input-marker"}, call_id="one")]]
+        )
+        agent = Agent(name="Parent", model=parent, tools=[tool])
+    try:
+        with pytest.raises(ModelTimeoutError) as caught:
+            if route == "runner":
+                await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+            else:
+                await Assistant(tmp_path / "state").run(
+                    agent, "input-marker", scope=OWNER, channel="chat", request_id="one"
+                )
+    finally:
+        await adapter.close()
+    assert waiting_for_terminal.is_set()
+    assert [len(socket.sent_messages) for socket in opened] == [1]
+    if route != "runner":
+        _assert_redacted(caught.value, ModelTimeoutError)
+
+
+async def test_wrapper_timeout_cannot_replay_a_completed_websocket_request(tmp_path: Path) -> None:
+    response = get_response_obj([assistant_message("done")]).model_dump(mode="json")
+    frame = json.dumps({"type": "response.completed", "sequence_number": 1, "response": response})
+    opened: list[DummyWSConnection] = []
+    timeout = ModelTimeoutError(10)
+
+    class Wrapper(OpenAIResponsesWSModel):
+        async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> DummyWSConnection:
+            socket = DummyWSConnection([frame])
+            opened.append(socket)
+            return socket
+
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            await super().get_response(*args, **kwargs)
+            raise timeout
+
+    adapter = Wrapper("test", cast(Any, DummyWSClient()))
+    agent = Agent(
+        name="Travel",
+        model=adapter,
+        model_settings={"retry": {"max_retries": 1, "policy": retry_policies.network_error()}},
+    )
+    try:
+        with pytest.raises(ModelTimeoutError) as caught:
             await Assistant(tmp_path / "state").run(
                 agent, "hi", scope=OWNER, channel="chat", request_id="one"
             )
-        else:
-            await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
-    assert sum(len(socket.sent_messages) for socket in opened) == 1
+    finally:
+        await adapter.close()
+    assert caught.value is timeout
+    assert [len(socket.sent_messages) for socket in opened] == [1]
 
 
 @pytest.mark.parametrize("guardrail", [False, True])
@@ -4051,10 +4117,15 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("snapshot_fallback", True, True),
         ("snapshot_repair", False, False),
         ("terminal_snapshot_repair", True, True),
+        ("added_repair", False, False),
+        ("terminal_added_repair", True, True),
+        ("early_snapshot_repair", True, False),
         ("terminal_competing_input", False, False),
         ("terminal_competing_fragment", True, False),
         ("matching_input_target", True, True),
         ("shell_match", False, True),
+        ("shell_container", False, False),
+        ("terminal_shell_container", True, False),
         ("shell_mismatch", False, False),
         ("shell_extra", False, False),
     ],
@@ -4222,6 +4293,12 @@ async def test_child_stream_requires_one_consistent_tool_completion(
     }
     variants["snapshot_fallback"] = [done, snapshot]
     variants["snapshot_repair"] = [{**done, "item": {**call, "arguments": "{"}}, snapshot]
+    truncated = {**call, "status": "completed", "arguments": '{"old":'}
+    variants["added_repair"] = [{**added, "item": truncated}, done]
+    variants["early_snapshot_repair"] = [
+        {**snapshot, "response": {**terminal, "output": [truncated]}},
+        done,
+    ]
     variants["partial_input"] = [{**variants["function_input"][0], "arguments": "{"}, done]
     variants["trailing_input"] = [{**variants["function_input"][0], "arguments": "{}{}"}, done]
     completed_input = variants["function_input"][0]
@@ -4377,6 +4454,7 @@ async def test_child_stream_requires_one_consistent_tool_completion(
             {
                 "type": "response.shell_call_command.done",
                 "output_index": 1,
+                **({"container_id": "remote"} if case == "shell_container" else {}),
                 "command_index": 1 if case == "shell_extra" else 0,
                 "command": "other" if case == "shell_mismatch" else "check",
             },

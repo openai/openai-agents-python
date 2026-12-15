@@ -113,6 +113,7 @@ from ._openai_websocket import (
 from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
 from ._retry_runtime import (
     iter_error_chain,
+    mark_websocket_response_started as _mark_websocket_response_started,
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
 )
@@ -498,11 +499,6 @@ def _websocket_close_invalidation_error() -> RuntimeError:
 
 def _did_start_websocket_response(error: Exception) -> bool:
     return bool(getattr(error, "_openai_agents_ws_response_started", False))
-
-
-def _mark_websocket_response_started(error: Exception) -> None:
-    setattr(error, "_openai_agents_ws_replay_safety", "unsafe")  # noqa: B010
-    setattr(error, "_openai_agents_ws_response_started", True)  # noqa: B010
 
 
 def _is_websocket_disconnect_error(error: Exception) -> bool:
@@ -1597,6 +1593,9 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                             check(None)
                         if event_type == "error":
                             raise ResponsesWebSocketError(payload)
+                        if check is not None and not received_any_event:
+                            # A wrapper can await this request or each pull in a different task.
+                            check.websocket_response_started = True
                         if event_type == "response.error":
                             received_any_event = True
                             raise ResponsesWebSocketError(payload)
@@ -1728,8 +1727,8 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                         await self._drop_websocket_connection()
                 finally:
                     request_lock.release()
-                    # The runner raises its own timeout after cancellation and socket cleanup.
-                    if received_any_event:
+                    # Ordinary requests use the timeout on the runner's model task.
+                    if check is None and received_any_event:
                         timeout = get_current_task_model_timeout_error()
                         if timeout is not None:
                             _mark_websocket_response_started(timeout)

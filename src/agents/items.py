@@ -805,7 +805,8 @@ def _stream_target(item: BaseModel, kind: str) -> dict[str, str]:
     fields = (item.model_extra or {}) | vars(item)
     if is_tool_invocation_type(kind) and not _has_valid_tool_input(item, fields, partial=True):
         raise ValueError("Invalid streamed tool input.")
-    environment = fields.get("environment") if kind in ("shell_call", "local_shell_call") else None
+    shell = kind in ("shell_call", "local_shell_call")
+    environment = fields.get("environment") if shell else None
     environment_type = get_mapping_or_attr(environment, "type")
     if environment is not None and environment_type not in ("local", "container_reference"):
         raise ValueError("Invalid shell environment.")
@@ -826,7 +827,10 @@ def _stream_target(item: BaseModel, kind: str) -> dict[str, str]:
         ("caller.caller_id", get_mapping_or_attr(caller, "caller_id")),
         ("environment.type", environment_type),
         ("environment.container_id", get_mapping_or_attr(environment, "container_id")),
-        ("container_id", fields.get("container_id") if kind == "code_interpreter_call" else None),
+        (
+            "container_id",
+            fields.get("container_id") if shell or kind == "code_interpreter_call" else None,
+        ),
         ("file_id", fields.get("file_id") if video else None),
         ("video_id", fields.get("video_id") if video else None),
     ):
@@ -993,6 +997,9 @@ class _CheckedStreamOutput:
                 self._record_part(index, position, _message_part(part))
         self._items[index] = item
         if call is not None:
+            # Only a populated terminal response can confirm repaired arguments.
+            if index in self._calls and self._calls[index] != call:
+                self._invalid_fallback = True
             self._calls[index] = call
 
     def observe(self, event: ResponseStreamEvent) -> None:

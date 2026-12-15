@@ -356,6 +356,7 @@ class _ProviderCheck:
     usage: Usage | None = None
     finished = False
     retry_blocked = False
+    websocket_response_started = False
 
     def __init__(self, checks: SnapshotCheck):
         self._checks = checks

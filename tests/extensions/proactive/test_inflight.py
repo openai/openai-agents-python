@@ -23,8 +23,13 @@ from openai.types.responses import (
     ResponseComputerToolCall,
     ResponseCustomToolCall,
     ResponseFunctionShellToolCall,
+    ResponseFunctionToolCallOutputItem,
 )
-from openai.types.responses.response_output_item import LocalShellCall, McpApprovalRequest
+from openai.types.responses.response_output_item import (
+    LocalShellCall,
+    LocalShellCallOutput,
+    McpApprovalRequest,
+)
 from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
 
 from agents import (
@@ -124,6 +129,8 @@ def fresh_tasks(share: Literal["siblings", "all"] | None = None) -> Iterator[Non
         ("second", None),
         ("third", None),
         ("enabled", None),
+        ("first_enabled", None),
+        ("schema", "stream"),
         ("guardrail", "stream"),
         ("instructions", "direct"),
         ("instructions", "stream"),
@@ -193,6 +200,30 @@ async def test_forgetting_during_turn_setup_stops_the_next_callback(
         input_guardrails=[allow],
         mcp_servers=servers,
     )
+    if stage == "first_enabled":
+
+        def first_enabled(context: Any, agent: Agent[Any]) -> bool:
+            callbacks.append("first_enabled")
+            _forget_during_validation(app)
+            return True
+
+        @function_tool(is_enabled=first_enabled)
+        def another() -> None:
+            pass
+
+        agent.tools.insert(0, another)
+    if stage == "schema":
+
+        def customize_schema(schema: dict[str, Any]) -> None:
+            if "start" in callbacks and stage not in callbacks:
+                callbacks.append("schema")
+                _forget_during_validation(app)
+
+        class Result(BaseModel):
+            model_config = ConfigDict(json_schema_extra=customize_schema)
+            answer: str
+
+        agent.output_type = Result
     hooks = Hooks()
     if nested:
         tool = agent.as_tool(
@@ -466,39 +497,87 @@ async def test_hosted_approval_rechecks_after_local_tools(tmp_path: Path, forget
         assert reviewed == [request.arguments]
 
 
-@pytest.mark.parametrize("hosted", [False, True])
+@pytest.mark.parametrize(
+    ("kind", "target"),
+    [
+        ("shell", {"action": {"commands": []}}),
+        ("shell", {"environment": {"type": "container_reference", "container_id": "remote"}}),
+        ("shell", {"container_id": "remote", "environment": {"type": "local"}}),
+        ("local_shell", {"container_id": "remote"}),
+        ("shell", {"execution": "server"}),
+        ("local_shell", {"execution": "server"}),
+        ("shell", {"name": "other"}),
+        ("shell", {"server_label": "remote"}),
+    ],
+)
 async def test_invalid_shell_batch_stops_before_the_first_command(
-    tmp_path: Path, hosted: bool
+    tmp_path: Path, kind: str, target: dict[str, Any]
 ) -> None:
     effects: list[str] = []
-    shell, _ = _native_tool("shell", None, effects)
-    calls = [
-        ResponseFunctionShellToolCall(
-            id=key,
-            call_id=key,
+    shell, first = _native_tool(kind, None, effects)
+    if kind == "shell":
+        first = ResponseFunctionShellToolCall(
+            id="first",
+            call_id="first",
             type="shell_call",
             status="completed",
-            action={"type": "shell_command", "commands": commands},
+            action={"type": "shell_command", "commands": ["check"]},
         )
-        for key, commands in (("first", ["check"]), ("second", ["check"] if hosted else []))
-    ]
-    if hosted:
-        calls[1] = ResponseFunctionShellToolCall.model_validate(
-            {
-                **calls[1].model_dump(),
-                "environment": {"type": "container_reference", "container_id": "remote"},
-            }
-        )
+    second = type(first).model_validate(
+        {**first.model_dump(), "id": "second", "call_id": "second", **target}
+    )
     app = Assistant(tmp_path / "state")
     with pytest.raises(ModelBehaviorError) as caught:
         await app.run(
-            Agent(name="Support", tools=[shell], model=ScriptedModel([calls])),
+            Agent(name="Support", tools=[shell], model=ScriptedModel([[first, second]])),
             "Check my pet",
             scope=OWNER,
             channel="chat",
             request_id="one",
         )
     assert not effects and caught.value.run_data is None
+    assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("legacy_shell", [False, True])
+async def test_local_call_with_provider_result_stops_dispatch(
+    tmp_path: Path, legacy_shell: bool
+) -> None:
+    effects: list[str] = []
+
+    @function_tool
+    def record() -> str:
+        effects.append("record")
+        return "ok"
+
+    shell, local_call = _native_tool("local_shell", None, effects)
+    result = (
+        LocalShellCallOutput(type="local_shell_call_output", id=local_call.call_id, output="done")
+        if legacy_shell
+        else ResponseFunctionToolCallOutputItem(
+            type="function_call_output",
+            id="result",
+            call_id="one",
+            status="completed",
+            output="done",
+        )
+    )
+    model = ScriptedModel(
+        [
+            [function_call("record", {}, call_id="one"), result, local_call],
+            [assistant_message("done")],
+        ]
+    )
+    app = Assistant(tmp_path / "state")
+    with pytest.raises(ModelBehaviorError):
+        await app.run(
+            Agent(name="Worker", tools=[record, shell], model=model),
+            "Check status",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert not effects and len(model.calls) == 1
     assert not await app.history(OWNER, "chat")
 
 
@@ -1223,6 +1302,29 @@ async def test_expired_mcp_session_needs_a_current_waiter(tmp_path: Path, stage:
         assert len(peer.initializations) == 2
         assert server.session_id == "s2"
     assert all(client.is_closed for client in peer.clients)
+
+
+async def test_failed_mcp_renewal_leaves_the_turn_ready_for_a_fresh_request(tmp_path: Path) -> None:
+    app = Assistant(tmp_path / "state")
+    peer = Peer()
+    async with peer.server() as server:
+        peer.expire = "resources/list"
+        with pytest.raises(MCPError):
+            await server.list_resources()
+        peer.unavailable = "initialize"
+        model = ScriptedModel([[assistant_message("done")]])
+        agent = Agent(name="Support", model=model, mcp_servers=[server])
+
+        with pytest.raises(UserError, match="503"):
+            await app.run(agent, "Check my trip", scope=OWNER, channel="chat", request_id="one")
+        assert not model.calls and not peer.effects
+        assert not await app.history(OWNER, "chat")
+
+        peer.unavailable = None
+        result = await app.run(
+            agent, "Check my trip", scope=OWNER, channel="chat", request_id="one"
+        )
+        assert result.output == "done" and server.session_id == "s3"
 
 
 @pytest.mark.parametrize("isolated", [False, True])
@@ -2209,6 +2311,7 @@ async def test_timing_out_before_dispatch_cannot_retry_an_unsent_request(
         "listing",
         "model",
         "retry",
+        "predicate",
         "failure",
         "tool",
         "queued",
@@ -2225,6 +2328,7 @@ async def test_parallel_guardrail_failure_stops_dispatch_during_sibling_cleanup(
 ) -> None:
     ready, cleanup, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     pending, cancelled = asyncio.Event(), asyncio.Event()
+    draining = threading.Event()
     effects: list[str] = []
     failure = RuntimeError("Authorization unavailable")
     cause = LookupError("Policy unavailable")
@@ -2243,6 +2347,7 @@ async def test_parallel_guardrail_failure_stops_dispatch_during_sibling_cleanup(
         try:
             await asyncio.Event().wait()
         finally:
+            draining.set()
             cleanup.set()
             await release.wait()
         raise AssertionError("Expected cancellation")
@@ -2341,8 +2446,22 @@ async def test_parallel_guardrail_failure_stops_dispatch_during_sibling_cleanup(
         model.enqueue(ConnectionError("retry me"))
     elif boundary == "failure":
         model.enqueue(ModelStep.respond(fail_after_verdict))
-    elif boundary in ("tool", "queued"):
+    elif boundary in ("tool", "queued", "predicate"):
         model.enqueue([function_call("notify", {}, call_id="send")])
+        if boundary == "predicate":
+
+            def first(context: Any, agent: Agent[Any]) -> bool:
+                if model.calls:
+                    ready.set()
+                return True
+
+            def second(context: Any, agent: Agent[Any]) -> bool:
+                if model.calls:
+                    effects.append("predicate")
+                return True
+
+            notify.is_enabled = first
+            parallel.is_enabled = second
     elif boundary == "cleanup":
         model.enqueue([function_call("parallel", {"slow": True}, call_id="cancel")])
     elif boundary == "metadata":
@@ -2388,7 +2507,14 @@ async def test_parallel_guardrail_failure_stops_dispatch_during_sibling_cleanup(
         input_guardrails=[verdict, sibling],
         model_settings={"retry": {"max_retries": 1, "policy": retry}, "timeout": 5},
     )
-    app = Assistant(tmp_path / "state")
+
+    def clock() -> datetime:
+        if boundary == "predicate" and ready.is_set():
+            # Hold the next permission read until the sibling starts cleanup.
+            assert draining.wait(5)
+        return datetime.now(timezone.utc)
+
+    app = Assistant(tmp_path / "state", clock=clock)
     try:
         expected = {
             "raise": RuntimeError,

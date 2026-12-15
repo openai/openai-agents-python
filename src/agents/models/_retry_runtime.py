@@ -170,3 +170,8 @@ def websocket_pre_event_retries_disabled(disabled: bool) -> Iterator[None]:
 
 def should_disable_websocket_pre_event_retries() -> bool:
     return _DISABLE_WEBSOCKET_PRE_EVENT_RETRIES.get()
+
+
+def mark_websocket_response_started(error: Exception) -> None:
+    setattr(error, "_openai_agents_ws_replay_safety", "unsafe")  # noqa: B010
+    setattr(error, "_openai_agents_ws_response_started", True)  # noqa: B010

@@ -249,7 +249,13 @@ def _read_profile(db: sqlite3.Connection, scope: Scope) -> tuple[Profile, int]:
     if row is None:
         _require_empty(db, scope, person=True)
         return Profile(revision=0, notes={}), 0
-    return _decode(Profile, row["profile"]), row["generation"]
+    profile, generation = _decode(Profile, row["profile"]), row["generation"]
+    # The first edit adds a note. Only replacing or deleting a note advances generation.
+    if (generation and generation >= profile.revision) or (
+        not generation and bool(profile.revision) != bool(profile.notes)
+    ):
+        raise sqlite3.DatabaseError("Inconsistent stored memory profile.")
+    return profile, generation
 
 
 def _profile(db: sqlite3.Connection, scope: Scope) -> tuple[Profile, int]:

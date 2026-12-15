@@ -10,6 +10,7 @@ from typing import Any, TypeVar, cast
 
 from openai.types.responses import ResponseFunctionToolCall
 from openai.types.responses.response_input_param import McpApprovalResponse
+from openai.types.responses.response_output_item import LocalShellCallOutput
 
 from .._function_tool_arguments import FunctionToolApproval
 from .._tool_identity import (
@@ -32,6 +33,7 @@ from ..items import (
     ItemHelpers,
     MCPApprovalRequestItem,
     MCPApprovalResponseItem,
+    ModelResponse,
     ReasoningItem,
     RunItem,
     RunItemBase,
@@ -357,9 +359,19 @@ def _dedupe_processed_response_invocations(
     existing_items: Sequence[RunItem],
     deferred_binding_validation_raw_item_ids: set[int] | None = None,
     filter_completed: bool = True,
-    require_fresh_ids: bool = False,
+    checked_response: ModelResponse | None = None,
 ) -> set[int]:
     """Validate and coalesce one response's tool invocations before user callbacks run."""
+    # A provider result and a local execution cannot own the same call.
+    # Use the wire ID because editor aliases change type during tool routing.
+    supplied_outputs: set[str] = set()
+    if checked_response is not None:
+        for output in checked_response.output:
+            if isinstance(output, LocalShellCallOutput):
+                supplied_outputs.add(output.id)
+            supplied = tool_output_identity(output)
+            if supplied is not None and supplied[0] != "mcp_approval_request":
+                supplied_outputs.add(supplied[1])
     deferred_binding_validation_raw_item_ids = deferred_binding_validation_raw_item_ids or set()
     completed_output_keys = {
         output_identity
@@ -456,12 +468,11 @@ def _dedupe_processed_response_invocations(
             raise ModelBehaviorError(
                 "Tool invocations require a non-empty string call ID before execution."
             )
-        if (
-            require_fresh_ids
-            and call_identity is not None
-            and call_identity[1] in historical_entries
-        ):
-            raise ModelBehaviorError("Use a new tool call ID in each model response.")
+        if checked_response is not None and call_identity is not None:
+            if call_identity[1] in historical_entries:
+                raise ModelBehaviorError("Use a new tool call ID in each model response.")
+            if call_identity[0] != "mcp_approval_request" and call_identity[1] in supplied_outputs:
+                raise ModelBehaviorError("The provider already returned a result for a local tool.")
         identity = tool_invocation_identity(
             raw_item,
             tool_lookup_key=tool_lookup_key,

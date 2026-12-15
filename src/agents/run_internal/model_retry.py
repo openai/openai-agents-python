@@ -4,6 +4,7 @@ import asyncio
 import random
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from inspect import isawaitable
 from typing import Any, TypeVar
 
@@ -29,6 +30,7 @@ from ..models._retry_runtime import (
     get_retry_after as _get_retry_after,
     get_status_code as _get_status_code,
     iter_error_chain as _iter_error_chain,
+    mark_websocket_response_started,
     provider_managed_retries_disabled,
     websocket_pre_event_retries_disabled,
 )
@@ -252,8 +254,11 @@ async def _cancel_and_drain_model_attempt_task(
     timeout_error: ModelTimeoutError | None = None,
     *,
     cancel_cleanup: bool = False,
+    check: _ModelResponseCheck | None = None,
 ) -> BaseException | None:
     if timeout_error is not None:
+        if check is not None:
+            _mark_error_data_redacted(timeout_error)
         mark_model_timeout_task(task, timeout_error)
     task.cancel()
     if cancel_cleanup:
@@ -265,10 +270,13 @@ async def _cancel_and_drain_model_attempt_task(
             task.cancel()
     cleanup_task = asyncio.create_task(_drain_model_attempt_task(task))
     try:
-        return await asyncio.shield(cleanup_task)
+        result = await asyncio.shield(cleanup_task)
     except asyncio.CancelledError:
         await _await_cleanup_ignoring_cancellation(cleanup_task)
         raise
+    if timeout_error is not None and check is not None and check.websocket_response_started:
+        mark_websocket_response_started(timeout_error)
+    return result
 
 
 async def _run_stream_attempt_in_one_task(
@@ -310,7 +318,7 @@ async def _await_model_attempt(
     timeout: float | None,
     *,
     timeout_error_seconds: float | None = None,
-    redact_timeout: bool = False,
+    check: _ModelResponseCheck | None = None,
 ) -> T:
     """Await one model operation and turn only this deadline into a timeout error."""
     if timeout is None:
@@ -329,12 +337,12 @@ async def _await_model_attempt(
     timeout_error = ModelTimeoutError(
         timeout_error_seconds if timeout_error_seconds is not None else timeout
     )
-    if redact_timeout:
-        _mark_error_data_redacted(timeout_error)
-    await _cancel_and_drain_model_attempt_task(task, timeout_error, cancel_cleanup=True)
+    await _cancel_and_drain_model_attempt_task(
+        task, timeout_error, cancel_cleanup=True, check=check
+    )
     # A traceback retains this frame's locals. Discard every reference that can keep the
     # cancelled provider task, its cleanup exception, or provider payload locals reachable.
-    del awaitable, task, done, pending
+    del awaitable, task, done, pending, check
     raise timeout_error from None
 
 
@@ -471,6 +479,7 @@ def _stream_event_blocks_retry(event: TResponseStreamEvent) -> bool:
 async def _evaluate_retry(
     *,
     error: Exception,
+    check: _ModelResponseCheck | None,
     attempt: int,
     max_retries: int,
     retry_policy: RetryPolicy | None,
@@ -486,6 +495,19 @@ async def _evaluate_retry(
     if attempt > max_retries:
         return RetryDecision(retry=False)
 
+    # A wrapper can replace an error or omit the native adapter's retry advice.
+    # Keep the attempt's evidence without mutating the wrapper's error or advice.
+    if (
+        check is not None
+        and check.websocket_response_started
+        and (provider_advice is None or provider_advice.replay_safety != "safe")
+    ):
+        provider_advice = replace(
+            provider_advice or ModelRetryAdvice(),
+            suggested=False,
+            replay_safety="unsafe",
+            response_started=True,
+        )
     normalized = _normalize_retry_error(error, provider_advice)
     context = RetryPolicyContext(
         error=error,
@@ -581,8 +603,10 @@ def _is_stateful_request(
 
 
 def _should_preserve_conversation_locked_compatibility(
-    retry_settings: ModelRetrySettings | None,
+    retry_settings: ModelRetrySettings | None, check: _ModelResponseCheck | None
 ) -> bool:
+    if check is not None and check.websocket_response_started:
+        return False
     if retry_settings is None:
         return True
     max_retries = retry_settings.max_retries
@@ -710,7 +734,7 @@ async def get_response_with_retry(
                     if check is not None and timeout is not None
                     else get_response(),
                     timeout,
-                    redact_timeout=check is not None,
+                    check=check,
                 )
             response.usage = apply_retry_attempt_usage(
                 response.usage, request_attempt - 1, reported_usage
@@ -728,7 +752,7 @@ async def get_response_with_retry(
             if (
                 not requires_explicit_retry
                 and _is_conversation_locked_error(error)
-                and _should_preserve_conversation_locked_compatibility(retry_settings)
+                and _should_preserve_conversation_locked_compatibility(retry_settings, check)
             ):
                 # Preserve the historical conversation_locked retry path for backward
                 # compatibility, including when callers enable retry policies for unrelated
@@ -760,6 +784,7 @@ async def get_response_with_retry(
             )
             decision = await _evaluate_retry(
                 error=error,
+                check=check,
                 attempt=policy_attempt,
                 max_retries=(
                     max(retry_settings.max_retries or 0, 0) if retry_settings is not None else 0
@@ -889,13 +914,13 @@ async def stream_response_with_retry(
                                     stream_results.get(),
                                     remaining,
                                     timeout_error_seconds=timeout,
-                                    redact_timeout=check is not None,
                                 )
                             except ModelTimeoutError as error:
                                 await _cancel_and_drain_model_attempt_task(
                                     stream_owner,
                                     error,
                                     cancel_cleanup=True,
+                                    check=check,
                                 )
                                 raise
                             except asyncio.CancelledError:
@@ -907,7 +932,7 @@ async def stream_response_with_retry(
                                     stream_owner,
                                     remaining,
                                     timeout_error_seconds=timeout,
-                                    redact_timeout=check is not None,
+                                    check=check,
                                 )
                                 return
                             if result_kind == "error":
@@ -916,7 +941,7 @@ async def stream_response_with_retry(
                                     stream_owner,
                                     remaining,
                                     timeout_error_seconds=timeout,
-                                    redact_timeout=check is not None,
+                                    check=check,
                                 )
                                 assert isinstance(result_value, BaseException)
                                 raise result_value
@@ -970,7 +995,7 @@ async def stream_response_with_retry(
             if (
                 not requires_explicit_retry
                 and _is_conversation_locked_error(error)
-                and _should_preserve_conversation_locked_compatibility(retry_settings)
+                and _should_preserve_conversation_locked_compatibility(retry_settings, check)
             ):
                 if compatibility_retries_taken < COMPATIBILITY_CONVERSATION_LOCKED_RETRIES:
                     compatibility_retries_taken += 1
@@ -1000,6 +1025,7 @@ async def stream_response_with_retry(
             )
             decision = await _evaluate_retry(
                 error=error,
+                check=check,
                 attempt=policy_attempt,
                 max_retries=(
                     max(retry_settings.max_retries or 0, 0) if retry_settings is not None else 0

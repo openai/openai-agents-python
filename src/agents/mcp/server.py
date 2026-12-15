@@ -610,6 +610,7 @@ class _HttpSession:
     active: int = 0
     pending: anyio.CancelScope | None = None
     transport_error: str | None = None
+    connection_status: int | None = None
     list_status: int | None = None
     before_connect: Callable[[_ConnectionStage], Awaitable[None]] | None = None
     close_on_failure: Callable[[], Awaitable[None]] | None = None
@@ -641,6 +642,7 @@ if TYPE_CHECKING:
 
 
 MCPStreamTransport = tuple[Any, Any] | tuple[Any, Any, GetSessionIdCallback | None]
+_RenewalResult = _HttpSession | str | None
 
 
 class _Renewal:
@@ -668,7 +670,7 @@ class _Renewal:
         self._entering = stage == "transport"
 
     async def wait(
-        self, opening: asyncio.Task[_HttpSession], check: Callable[[], Awaitable[None]] | None
+        self, opening: asyncio.Future[_RenewalResult], check: Callable[[], Awaitable[None]] | None
     ) -> None:
         self._waiters += 1
         try:
@@ -1431,7 +1433,10 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         """Build a UserError from safe HTTP diagnostics."""
         error_message = f"Failed to connect to MCP server '{self._error_name}': "
         if is_http_status_error(http_error):
-            error_message += f"HTTP error {http_status_code(http_error)}"
+            status = http_status_code(http_error)
+            error_message += f"HTTP error {status}"
+            if self._http_session is not None and self._http_session.renewed:
+                self._http_session.connection_status = status
             if include_http_reason_phrase:
                 error_message += f" ({http_reason_phrase(http_error)})"
 
@@ -2956,7 +2961,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         self._serialize_session_requests = not MCP_V2
         self._renew_expired_session = renew_expired_session
         self._connection_context: Context | None = None
-        self._opening: asyncio.Task[_HttpSession] | None = None
+        self._opening: asyncio.Task[_RenewalResult] | None = None
         self._renewal: _Renewal | None = None
         self._lifecycle = asyncio.Lock()
         # The v1 worker owns the server's regular exit stack. Its caller owns only the worker.
@@ -2986,6 +2991,8 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
 
     async def _open_connection(self, *, renewed: bool) -> _HttpSession:
         if renewed:
+            if self._http_session is not None:
+                self._http_session.connection_status = None
             await self._close_connection()
             self.server_initialize_result = None
             if self._lifecycle.locked():
@@ -3035,7 +3042,57 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         async with self._lifecycle:
             await self._stop_connection()
 
-    def _renewal_done(self, task: asyncio.Task[_HttpSession]) -> None:
+    def _renewal_diagnostic(self, error: BaseException) -> str | None:
+        if not isinstance(error, Exception):
+            return None
+        state = self._http_session
+        status = state.connection_status if state is not None else None
+        message = "The shared MCP connection could not be renewed."
+        if type(status) is int and 400 <= status <= 599:
+            return f"{message} HTTP error {status}"
+        return message
+
+    async def _renew_checked_connection(
+        self, failure: asyncio.Future[BaseException]
+    ) -> _RenewalResult:
+        try:
+            return await self._open_connection(renewed=True)
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as error:
+            # Only the checked owner receives its own failure. Other requests
+            # can wait for this task without acquiring any of its context.
+            diagnostic = self._renewal_diagnostic(error)
+            state = self._http_session
+            if (
+                isinstance(error, UserError)
+                and state is not None
+                and state.connection_status is not None
+                and diagnostic is not None
+            ):
+                # An HTTP reason phrase can echo data even without an HTTP cause.
+                error = UserError(diagnostic)
+            failure.set_result(error)
+            return diagnostic
+
+    def _observe_unchecked_renewal(
+        self, opening: asyncio.Future[_RenewalResult]
+    ) -> asyncio.Future[_RenewalResult]:
+        """Wait on a checked result, including during cancellation."""
+        observed: asyncio.Future[_RenewalResult] = asyncio.get_running_loop().create_future()
+
+        def finish(task: asyncio.Future[_RenewalResult]) -> None:
+            if task.cancelled():
+                observed.cancel()
+            elif (error := task.exception()) is not None:
+                observed.set_result(self._renewal_diagnostic(error))
+            else:
+                observed.set_result(task.result())
+
+        opening.add_done_callback(finish, context=self._connection_context)
+        return observed
+
+    def _renewal_done(self, task: asyncio.Task[_RenewalResult]) -> None:
         if self._opening is task:
             self._opening = None
             self._renewal = None
@@ -3056,21 +3113,27 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
             if self._lifecycle.locked() or context is not self._connection_context:
                 raise UserError("The MCP connection is being opened or closed.")
             state = self._http_session
-            opening = self._opening
+            opening: asyncio.Future[_RenewalResult] | None = self._opening
+            failure: asyncio.Future[BaseException] | None = None
             if opening is None and state is not None and state.expired:
                 if state.active:
                     raise UserError("Cannot renew the MCP session while requests are in flight.")
                 assert context is not None
                 self._renewal = _Renewal() if before_renewal is not None else None
-                opening = self._opening = context.run(
-                    asyncio.create_task, self._open_connection(renewed=True)
-                )
+                if self._renewal is not None:
+                    failure = asyncio.get_running_loop().create_future()
+                    connect = self._renew_checked_connection(failure)
+                else:
+                    connect = self._open_connection(renewed=True)
+                opening = self._opening = context.run(asyncio.create_task, connect)
                 # A cancelled waiter must not cancel a sibling's renewal or lose its exception.
                 opening.add_done_callback(self._renewal_done, context=context)
             if opening is None:
                 break
             renewal = self._renewal
             if renewal is None:
+                if before_renewal is not None:
+                    opening = self._observe_unchecked_renewal(opening)
                 await asyncio.wait({opening})
             else:
                 await renewal.wait(opening, before_renewal)
@@ -3079,7 +3142,14 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                     continue
             if opening.cancelled() or self._lifecycle.locked():
                 raise UserError("The MCP connection closed during renewal.")
-            opening.result().check(self._http_session)
+            result = opening.result()
+            if not isinstance(result, _HttpSession):
+                if failure is not None:
+                    raise failure.result()
+                if result is None:
+                    raise asyncio.CancelledError
+                raise UserError(result)
+            result.check(self._http_session)
             break
         return await super()._session_for_request()
 
@@ -3104,6 +3174,8 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
             # Observe discovery before application hooks can turn a rejection into a disconnect.
             if isolated and payload["method"] == "tools/list":
                 state.list_status = response.status_code
+            if state.renewed and payload["method"] == "initialize" and response.status_code >= 400:
+                state.connection_status = response.status_code
             if pinned:
                 return
             sent_id = request.headers.get("mcp-session-id")

@@ -121,13 +121,12 @@ async def _check_tool_enablement(
 ) -> tuple[bool, ...]:
     """Run the same predicates before inference and again before local tool execution."""
     from ._public_agent import get_public_agent
-    from .run_internal.guardrails import current_dispatch_check
+    from .run_internal.guardrails import bind_run_checks, current_dispatch_check
 
     before_dispatch = current_dispatch_check()
-    if before_dispatch is not None and any(
-        isinstance(tool, FunctionTool) and callable(tool.is_enabled) for tool in tools
-    ):
-        await before_dispatch()
+    # Order the permission reads so a predicate can revoke access before
+    # its sibling starts. Async predicates can still wait for each other.
+    admission = asyncio.Lock() if before_dispatch is not None else None
 
     async def enabled(tool: Tool) -> bool:
         if not isinstance(tool, FunctionTool):
@@ -135,10 +134,14 @@ async def _check_tool_enablement(
         predicate = tool.is_enabled
         if isinstance(predicate, bool):
             return predicate
+        if admission is not None and before_dispatch is not None:
+            async with admission:
+                await before_dispatch()
         result = predicate(run_context, get_public_agent(agent))
         return bool(await result) if inspect.isawaitable(result) else bool(result)
 
-    return await gather_with_cancel(*(enabled(tool) for tool in tools))
+    check_enabled = bind_run_checks(enabled)
+    return await gather_with_cancel(*(check_enabled(tool) for tool in tools))
 
 
 def _validate_codex_tool_name_collisions(tools: list[Tool]) -> None:
