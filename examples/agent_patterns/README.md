@@ -58,6 +58,34 @@ These limits apply whenever `run_chat()`, `prepare_reply()` or `get_or_prepare_r
 - Use named model settings on every agent. The helpers reject explicit `extra_body` and `extra_args` overrides. They can replace an assignment or hide a result. Custom providers must honor the supplied input and tools. Set `model_settings=ModelSettings()` on an agent to bypass a provider's implicit defaults.
 - Exclude hosted MCP approval exchanges from history. Replaying an approval can start remote work. The helpers block these approvals in model requests. Live input guardrails can see history before that check. Don't forward approvals to another agent.
 
+### Keep working after disconnects and restarts
+
+Use `DurableBackgroundAgents` when a worker must finish a task after the chat closes. If your application already runs the work, use [the saved reply helpers](#reply-to-a-saved-result-after-reconnecting).
+
+Run these scripted examples from the repository root without an API key.
+
+| Example | What to check | Command |
+| --- | --- | --- |
+| [Billing](./durable_background.py) | The supervisor answers an upgrade question during a lookup. A phone reconnects and gets the billing reply. | `uv run python examples/agent_patterns/durable_background.py` |
+| [Restock](./durable_restock.py) | Two replays of the same event produce one task. Two devices read the same alert. | `uv run python examples/agent_patterns/durable_restock.py` |
+
+The worker accepts any `BackgroundStore`. The optional `SQLAlchemyBackgroundStore` uses an async engine. Use a SQLite file with `aiosqlite` on one host or PostgreSQL with `asyncpg` across hosts. The `sqlalchemy` extra includes `asyncpg`. Install `aiosqlite` separately for SQLite. Call `await store.create_tables()` before use. Keep the same agent definitions and access policies across workers in a store namespace.
+
+1. Start `await service.run_worker()` in your worker process. Use at least two slots to reserve one each for chat and background work.
+2. Bind `service.chat(account_id=..., session_id=...)` to a signed-in customer. Supply an async `authorize` function that rechecks access. Check permissions for each action in the tool itself.
+3. Call `await chat.send(text, request_id=...)` for a customer message or `await chat.start(agent, task, request_id=...)` for an external event. Reuse the same ID and inputs on retries.
+4. Read `chat.stream(after=cursor)` and save each device's cursor after handling the event. Use `text_delta` for a temporary preview. Replace the preview on `reply_started` and discard it on `reply_failed`. Only `reply` commits a message. For voice, await playback of `event.speech_text()` before playing the next reply.
+
+The supervisor can start, check, list, update and cancel tasks. Specialists get only the assignment unless you grant access to chat history through `fork_agents`. Add the `request_user_input` tool to specialists that need to ask questions. For a waiting task, call `await chat.get(task_id)`. Show `questions` and `approvals` to the authorized user. Use `chat.answer()` for a question and `chat.approve()` or `chat.reject()` for an action. The supervisor cannot make those decisions. By default, `chat.update()` queues a follow-up. To replace unfinished work and discard its pending requests, set `strategy="interrupt"`.
+
+To check a specialist's tool arguments before asking for approval, pass `run_config=RunConfig(tool_execution={"pre_approval_tool_input_guardrails": True})` to `DurableBackgroundAgents`. A guardrail that rejects the call returns its message to the specialist without prompting the user. After approval, the worker checks the arguments again before running the tool.
+
+Protect the database and backups. They hold private conversations, approvals, tool results and event history. A replacement worker resumes from the last saved step. Use the service's `max_attempts` for model retries so each attempt checks access again. Disable retries in custom providers. A crash before that save can repeat a call. For external effects, have the receiver recognize retries by `ctx.context.run_id` and `ctx.tool_call_id`.
+
+For push alerts, configure `deliver` on the service. Recheck channel consent and have the receiver accept `event.run_id` once. Return to acknowledge or raise `PermissionError` to decline. Other errors retry with up to 60 seconds between attempts. A pending alert delays later alerts for that chat. Cancel the task to stop retries. A `delivery_failed` event means the worker stopped without a receipt. An alert already in flight may still arrive. Two devices can each replay the same committed reply.
+
+Call `start_remote_task()` inside a specialist's function tool. The SDK saves the remote ID before the tool polls for results. If the first response is lost, look up the operation at the destination. Without a lookup, a failed task keeps its `unconfirmed` IDs for investigation. Cancelling a local task cannot undo a remote action. Use the peer's cancellation API when needed.
+
 ### Reply to a saved result after reconnecting
 
 A customer asks for a phone restock alert, then closes the chat. Your app saves the watch and checks inventory when stock changes. The supervisor can explain the result without another user message.
