@@ -464,7 +464,21 @@ def _completion_turn(
         .resolve(config.model_settings)
         .resolve({"tool_choice": reader.name, "parallel_tool_calls": False})
     )
-    return agent, replace(config, model_settings=settings)
+    return agent, replace(
+        config, model_settings=settings, call_model_input_filter=_completion_input
+    )
+
+
+def _completion_input(call: CallModelData[Any]) -> ModelInputData:
+    data = _check_chat_input(call)
+    if data.input:
+        return data
+    # A stock event can be the first message. Responses requires nonempty input.
+    # Supply a trusted instruction only to the model, never a fabricated customer turn.
+    return replace(
+        data,
+        input=[{"role": "developer", "content": "Report the outcome of the background task."}],
+    )
 
 
 def _check_history(items: list[TResponseInputItem]) -> None:
@@ -482,6 +496,8 @@ def _chat_config(
     supervisor: Agent[TContext],
     config: RunConfig,
     subagents: Sequence[Agent[TContext]] = (),
+    *,
+    allow_subagent_mcp: bool = False,
 ) -> RunConfig:
     if config.sandbox is not None or config.call_model_input_filter is not None:
         raise UserError("Leave sandbox and call_model_input_filter unset for background replies.")
@@ -490,7 +506,7 @@ def _chat_config(
             raise UserError("Use plain Agent instances without hooks for background replies.")
         if (
             agent.handoffs
-            or agent.mcp_servers
+            or (agent.mcp_servers and (agent is supervisor or not allow_subagent_mcp))
             or agent.output_type not in (None, str)
             or any(not isinstance(t, FunctionTool) for t in agent.tools)
         ):
@@ -716,6 +732,43 @@ async def _coordinate_reply(
     return saved
 
 
+async def _drain_reply(
+    reply: RunResultStreaming,
+    owned: set[asyncio.Task[Any]],
+    send_text: Callable[[str], Awaitable[None]] | None,
+) -> bool:
+    """Drain through the SDK cleanup boundary and forward only visible text."""
+    # Queue-wait cancellation can return before the run loop registers tool cleanup.
+    if reply.run_loop_task is not None:
+        owned.add(reply.run_loop_task)
+    events = cast(AsyncGenerator[StreamEvent, None], reply.stream_events())
+    streamed = False
+    commentary: set[str] = set()
+    async with aclosing(events):
+        async for event in events:
+            if send_text is None or event.type != "raw_response_event":
+                continue
+            data = event.data
+            if data.type == "response.output_item.added" and data.item.type == "message":
+                if data.item.phase == "commentary":
+                    commentary.add(data.item.id)
+                else:
+                    commentary.discard(data.item.id)
+            elif (
+                data.type == "response.output_text.delta"
+                and data.item_id not in commentary
+                and data.delta
+            ):
+                try:
+                    await send_text(data.delta)
+                    streamed = True
+                except BaseException:
+                    # Closing the iterator alone can wait forever on a stalled producer.
+                    reply.cancel()
+                    raise
+    return streamed
+
+
 async def _send_reply(
     agent: Agent[TContext],
     message: str | list[TResponseInputItem],
@@ -736,34 +789,7 @@ async def _send_reply(
         reply = Runner.run_streamed(
             agent, message, context=context, session=session, run_config=config
         )
-        # Queue-wait cancellation can return before the run loop registers tool cleanup.
-        if reply.run_loop_task is not None:
-            owned.add(reply.run_loop_task)
-        events = cast(AsyncGenerator[StreamEvent, None], reply.stream_events())
-        streamed = False
-        commentary: set[str] = set()
-        async with aclosing(events):
-            async for event in events:
-                if buffered or event.type != "raw_response_event":
-                    continue
-                data = event.data
-                if data.type == "response.output_item.added" and data.item.type == "message":
-                    if data.item.phase == "commentary":
-                        commentary.add(data.item.id)
-                    else:
-                        commentary.discard(data.item.id)
-                elif (
-                    data.type == "response.output_text.delta"
-                    and data.item_id not in commentary
-                    and data.delta
-                ):
-                    try:
-                        await send_text(data.delta)
-                        streamed = True
-                    except BaseException:
-                        # Closing the iterator alone can wait forever on a stalled producer.
-                        reply.cancel()
-                        raise
+        streamed = await _drain_reply(reply, owned, None if buffered else send_text)
         text = _reply_text(reply)
         if not streamed:
             await send_text(text)

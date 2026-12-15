@@ -369,6 +369,8 @@ class ModelBehaviorError(AgentsException):
 
     message: str
     _terminal_usage: Usage | None = None
+    # Incomplete output is final. For other failures defer to the model adapter.
+    _terminal_retry: bool | None = None
 
     def __init__(self, message: str):
         self.message = message

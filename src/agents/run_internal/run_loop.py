@@ -159,6 +159,8 @@ from .items import (
     run_items_to_input_items,
 )
 from .model_retry import (
+    _observe_terminal_failure,
+    _retry_advisor,
     _StreamAttemptSkipped,
     apply_retry_attempt_usage,
     get_response_with_retry,
@@ -2812,7 +2814,7 @@ async def run_single_turn_streamed(
         get_stream=get_model_stream,
         rewind=rewind_model_request,
         retry_settings=model_settings.retry,
-        get_retry_advice=model.get_retry_advice,
+        get_retry_advice=_retry_advisor(hooks, model.get_retry_advice),
         previous_response_id=previous_response_id,
         conversation_id=conversation_id,
         timeout=model_settings.timeout,
@@ -2869,10 +2871,12 @@ async def run_single_turn_streamed(
                     )
                     reported_usage.clear()
                     context_wrapper.usage.add(usage)
+                _observe_terminal_failure(hooks, model.get_retry_advice, terminal_error)
                 streamed_result._record_run_loop_failure(terminal_error, "model")
                 raise terminal_error
             elif getattr(event, "type", None) in {"error", "response.error"}:
                 terminal_error = response_error_event_failure_error(cast(str, event.type), event)
+                _observe_terminal_failure(hooks, model.get_retry_advice, terminal_error)
                 streamed_result._record_run_loop_failure(terminal_error, "model")
                 raise terminal_error
 
@@ -2920,6 +2924,7 @@ async def run_single_turn_streamed(
                 f"response_id={stream_response_id!r}, request_id={stream_request_id!r}. "
                 "Share these IDs when reporting this issue; None means no value was observed."
             )
+            _observe_terminal_failure(hooks, model.get_retry_advice, terminal_error)
             streamed_result._record_run_loop_failure(terminal_error, "model")
             raise terminal_error
 
@@ -3289,7 +3294,7 @@ async def get_new_response(
             rewind=rewind_model_request,
             retry_settings=model_settings.retry,
             reported_usage=reported_usage,
-            get_retry_advice=model.get_retry_advice,
+            get_retry_advice=_retry_advisor(hooks, model.get_retry_advice),
             previous_response_id=previous_response_id,
             conversation_id=conversation_id,
             timeout=model_settings.timeout,

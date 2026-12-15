@@ -4,6 +4,7 @@ import asyncio
 import random
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from inspect import isawaitable
 from typing import Any, TypeVar
 
@@ -96,7 +97,7 @@ def _is_abort_like_error(error: Exception) -> bool:
     return False
 
 
-def _is_network_like_error(error: Exception) -> bool:
+def _is_network_like_error(error: Exception, *, match_message: bool = True) -> bool:
     if isinstance(error, APIConnectionError | APITimeoutError | TimeoutError):
         return True
 
@@ -113,6 +114,8 @@ def _is_network_like_error(error: Exception) -> bool:
         ) and candidate.__class__.__name__.startswith("ConnectionClosed"):
             return True
 
+    if not match_message:
+        return False
     message = str(error).lower()
     return (
         "connection error" in message
@@ -122,9 +125,42 @@ def _is_network_like_error(error: Exception) -> bool:
     )
 
 
+_FailureHandler = Callable[[Exception, ModelRetryAdvice | None], None]
+
+
+class _ModelFailureObserver:
+    """Private hook for a worker that owns retries outside the current run."""
+
+    model_attempt: int
+    observe: _FailureHandler
+
+
+def _retry_advisor(hooks: object, advise: GetRetryAdviceCallable) -> GetRetryAdviceCallable:
+    if not isinstance(hooks, _ModelFailureObserver):
+        return advise
+
+    def observed(request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
+        advice = advise(replace(request, attempt=hooks.model_attempt))
+        hooks.observe(request.error, advice)
+        return advice
+
+    return observed
+
+
+def _observe_terminal_failure(
+    hooks: object, advise: GetRetryAdviceCallable, error: ModelBehaviorError
+) -> None:
+    # In a stream, a failure event becomes an error after leaving the retry iterator.
+    if isinstance(hooks, _ModelFailureObserver) and error._terminal_retry is not False:
+        request = ModelRetryAdviceRequest(error=error, attempt=hooks.model_attempt, stream=True)
+        hooks.observe(error, advise(request))
+
+
 def _normalize_retry_error(
     error: Exception,
     provider_advice: ModelRetryAdvice | None,
+    *,
+    match_network_message: bool = True,
 ) -> ModelRetryNormalizedError:
     normalized = ModelRetryNormalizedError(
         status_code=_get_status_code(error),
@@ -133,7 +169,7 @@ def _normalize_retry_error(
         request_id=_get_request_id(error),
         retry_after=_get_retry_after(error),
         is_abort=_is_abort_like_error(error),
-        is_network_error=_is_network_like_error(error),
+        is_network_error=_is_network_like_error(error, match_message=match_network_message),
         is_timeout=any(
             isinstance(candidate, APITimeoutError | TimeoutError | ModelTimeoutError)
             for candidate in _iter_error_chain(error)
