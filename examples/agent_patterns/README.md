@@ -30,6 +30,28 @@ Use `Agent.as_tool()` when the original agent should stay in control and receive
 
 See the [`agents_as_tools.py`](./agents_as_tools.py) file for an example of this. See the [`agents_as_tools_streaming.py`](./agents_as_tools_streaming.py) file for a streaming variant that taps into nested agent events via `on_stream`. See the [`agents_as_tools_structured.py`](./agents_as_tools_structured.py) file for a structured-input variant using `Agent.as_tool()` parameters.
 
+## Background subagents
+
+Use [background_agents.py](./background_agents.py) when the supervisor needs to keep answering while another agent works. Run `uv run python examples/agent_patterns/background_agents.py` without an API key. The demo uses scripted models and a simulated player. Billing finishes during an upgrade reply. The assistant finishes that reply, then explains the charge without another user message.
+
+```python
+from agents.extensions import background
+
+await background.run_chat(
+    supervisor,
+    subagents=[billing],
+    session=session,
+    incoming=incoming,
+    send_text=channel.send_text,
+    finish_reply=channel.finish_reply,
+    max_tasks=4,
+)
+```
+
+Open one chat per authenticated session. Keep `incoming` open between messages. The SDK calls `send_text` for fragments or a whole checked answer, then awaits `finish_reply()` before starting the next turn. For voice, the example's `SpokenReplies` assembles the text and removes literal task IDs. Its `speak` callback can play audio as it arrives. Wait for the listener's player to acknowledge the last audio before returning. Raise on delivery failure and cancel the chat on disconnect.
+
+`max_tasks` limits total starts for this chat. The supervisor can start a task, check its status or cancel it. A status check never returns the finding. The SDK starts a separate turn with only the result reader and waits for output checks to pass. Use read-only tools, bind them to the signed-in account and set timeouts. Closing the chat cancels unfinished work. Tasks live in memory. Use `BackgroundAgents` for custom delivery, approvals or queued updates.
+
 ## Forcing tool use
 
 In [`forcing_tool_use.py`](./forcing_tool_use.py), the agent must call `get_weather` on the first turn. By default, the SDK resets tool choice after the lookup so the model can answer without another call. Use `-t first_tool` to return the weather data directly or `-t custom` to format it in Python.

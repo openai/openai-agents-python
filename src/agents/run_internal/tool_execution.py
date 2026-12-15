@@ -13,6 +13,7 @@ import inspect
 import json
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from openai.types.responses import ResponseFunctionToolCall
@@ -318,12 +319,21 @@ def _merge_late_function_tool_failure(
     return current_failure
 
 
+# A background run can own deferred cleanup without delaying ordinary parent cancellation.
+_deferred_function_tool_tasks: ContextVar[set[asyncio.Task[Any]] | None] = ContextVar(
+    "deferred_function_tool_tasks", default=None
+)
+
+
 def _attach_function_tool_task_result_callbacks(
     tasks: set[asyncio.Task[Any]],
     *,
     message_for_exception: _FunctionToolBackgroundExceptionMessage,
 ) -> None:
     """Attach a shared loop-level reporter to a set of background function-tool tasks."""
+    deferred = _deferred_function_tool_tasks.get()
+    if deferred is not None:
+        deferred.update(tasks)
     callback = functools.partial(
         _consume_function_tool_task_result,
         message_for_exception=message_for_exception,
@@ -2300,11 +2310,9 @@ class _FunctionToolBatchExecutor:
                     ):
                         raise invoke_failure from cancel_exc
             else:
-                invoke_task.add_done_callback(
-                    functools.partial(
-                        _consume_function_tool_task_result,
-                        message_for_exception=_parent_cancelled_task_exception_message,
-                    )
+                _attach_function_tool_task_result_callbacks(
+                    {invoke_task},
+                    message_for_exception=_parent_cancelled_task_exception_message,
                 )
             raise
 
