@@ -76,6 +76,7 @@ T = TypeVar("T")
 __all__ = [
     "execute_mcp_approval_requests",
     "_build_tool_output_index",
+    "_checked_provider_results",
     "_dedupe_tool_call_items",
     "_dedupe_processed_response_invocations",
     "_register_tool_call_items",
@@ -369,14 +370,14 @@ def _wire_tool_ids(items: Iterable[Any]) -> Iterator[tuple[str, str]]:
 
 
 def _checked_provider_results(
-    response: ModelResponse, existing_items: Sequence[RunItem]
+    response: ModelResponse, existing_items: Sequence[RunItem], prior_results: set[str]
 ) -> dict[str, str]:
     """A named call owns its ID even while waiting for a hosted result."""
     calls: dict[str, str] = {}
     results: dict[str, str] = {}
     for call_id, kind in _wire_tool_ids(response.output):
         target = calls if kind in _TOOL_CALL_TO_OUTPUT_TYPE else results
-        if call_id in target:
+        if call_id in target or call_id in prior_results:
             raise ModelBehaviorError("A tool call ID can have only one call and one result.")
         target[call_id] = kind
 
@@ -402,16 +403,9 @@ def _dedupe_processed_response_invocations(
     existing_items: Sequence[RunItem],
     deferred_binding_validation_raw_item_ids: set[int] | None = None,
     filter_completed: bool = True,
-    checked_response: ModelResponse | None = None,
+    checked_results: Mapping[str, str] | None = None,
 ) -> set[int]:
     """Validate and coalesce one response's tool invocations before user callbacks run."""
-    # A provider result and a local execution cannot own the same call.
-    # Use the wire ID because editor aliases change type during tool routing.
-    supplied_outputs = (
-        _checked_provider_results(checked_response, existing_items)
-        if checked_response is not None
-        else {}
-    )
     deferred_binding_validation_raw_item_ids = deferred_binding_validation_raw_item_ids or set()
     completed_output_keys = {
         output_identity
@@ -508,10 +502,11 @@ def _dedupe_processed_response_invocations(
             raise ModelBehaviorError(
                 "Tool invocations require a non-empty string call ID before execution."
             )
-        if checked_response is not None and call_identity is not None:
+        if checked_results is not None and call_identity is not None:
             if call_identity[1] in historical_entries:
                 raise ModelBehaviorError("Use a new tool call ID in each model response.")
-            if call_identity[0] != "mcp_approval_request" and call_identity[1] in supplied_outputs:
+            # Use the wire ID because editor aliases change type during tool routing.
+            if call_identity[0] != "mcp_approval_request" and call_identity[1] in checked_results:
                 raise ModelBehaviorError("The provider already returned a result for a local tool.")
         identity = tool_invocation_identity(
             raw_item,

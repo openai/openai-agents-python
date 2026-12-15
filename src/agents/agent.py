@@ -857,8 +857,13 @@ class Agent(AgentBase, Generic[TContext]):
                     _mark_error_data_redacted(error)
                 raise error
 
-            if has_custom_parameters and isinstance(input_filter, _CheckedInputFilter):
-                await input_filter.before_dispatch()
+            check_input = None
+            if isinstance(input_filter, _CheckedInputFilter):
+                check_input = input_filter.before_dispatch
+                if isinstance(context, ToolContext) and context._function_tool_start is not None:
+                    check_input = context._function_tool_start.check_start
+            if has_custom_parameters and check_input is not None:
+                await check_input()
             try:
                 params_data = params_adapter.dump_python(parsed_params, mode="json")
             except Exception as exc:
@@ -869,8 +874,8 @@ class Agent(AgentBase, Generic[TContext]):
                 error = ModelBehaviorError(message)
                 _mark_error_data_redacted(error)
                 _raise_data_redacted_error(error)
-            if input_builder is not None and isinstance(input_filter, _CheckedInputFilter):
-                await input_filter.before_dispatch()
+            if input_builder is not None and check_input is not None:
+                await check_input()
             resolved_input = await resolve_agent_tool_input(
                 params=params_data,
                 schema_info=schema_info if should_capture_tool_input else None,
@@ -1051,6 +1056,8 @@ class Agent(AgentBase, Generic[TContext]):
                     resume_state._context.usage = context.usage
 
             if run_result is None:
+                if check_input is not None and (has_custom_parameters or input_builder is not None):
+                    await check_input()
                 run_child = Runner.run_streamed if on_stream is not None else Runner.run
                 child = run_child(
                     starting_agent=cast(Agent[Any], self),

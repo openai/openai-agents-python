@@ -63,7 +63,6 @@ from pydantic_core import from_json
 from typing_extensions import assert_never
 
 from . import _debug
-from ._function_tool_arguments import _same_json
 from ._tool_identity import (
     FunctionToolLookupKey,
     get_function_tool_lookup_key,
@@ -909,15 +908,21 @@ def _partial_arguments(arguments: str) -> bool:
     return False
 
 
+def _stream_json(arguments: str) -> object:
+    # Keep member order, duplicates and exact number tokens. JSON strings never decode as bytes.
+    return json.loads(
+        arguments, object_pairs_hook=tuple, parse_int=str.encode, parse_float=str.encode
+    )
+
+
 def _same_stream_arguments(announced: str, final: str, *, allow_repair: bool) -> bool:
     if announced == final:
         return True
     try:
-        # Preserve repeated object members and their order, even in nested objects.
-        original = json.loads(announced, object_pairs_hook=tuple)
+        original = _stream_json(announced)
     except ValueError:
         return allow_repair and _partial_arguments(announced)
-    return _same_json(original, json.loads(final, object_pairs_hook=tuple))
+    return original == _stream_json(final)
 
 
 def _message_part(part: object) -> tuple[str, str] | None:
@@ -980,7 +985,10 @@ class _CheckedStreamOutput:
 
     def _observe_command(self, index: int, event: ResponseStreamEvent) -> None:
         position = getattr(event, "command_index", None)
-        if type(position) is not int or position < 0 or self._commands.get((index, position)):
+        if type(position) is not int or position < 0:
+            self.incomplete = True
+            return
+        if self._commands.get((index, position)):
             self._invalid_fallback = True
             return
         self._commands[index, position] = event.type == "response.shell_call_command.done"
@@ -1019,9 +1027,6 @@ class _CheckedStreamOutput:
         if call is None and is_tool_invocation_type(item.type):
             self.incomplete = True
             return
-        if isinstance(item, ResponseFunctionShellToolCall):
-            for position in range(len(item.action.commands)):
-                self._commands.pop((index, position), None)
         if isinstance(item, ResponseOutputMessage):
             self._messages[index] = (item.phase == "commentary", len(item.content))
             for position, part in enumerate(item.content):
@@ -1080,10 +1085,10 @@ class _CheckedStreamOutput:
             kind = _stream_item_type(event)
             target = _stream_target(event, kind)
         # Bare deltas can be provisional. A named route must have a position.
-        added_command = event.type == "response.shell_call_command.added"
-        binds_target = (
-            item is not None or added_command or bool(target and target.keys() != {"type"})
+        command = family == "response.shell_call_command" or (
+            event.type == "response.shell_call_output_content.delta"
         )
+        binds_target = item is not None or command or bool(target and target.keys() != {"type"})
         # Item completions also arrive independently of output_item.done.
         # Audio and steering events have no output position.
         completion = (
@@ -1099,10 +1104,10 @@ class _CheckedStreamOutput:
                 self.incomplete = True
             self._invalid_fallback = True
             return
-        if added_command:
-            # Bind the command position. Its text and item ID are still provisional.
-            self._completions.append((index, event.model_copy()))
-        elif completion:
+        if command:
+            # Retain one position per command, not the provisional text of every delta.
+            self._observe_command(index, event)
+        if completion:
             self._bind_id(index, getattr(event, "item_id", None))
             part = _message_part(
                 event.part if isinstance(event, ResponseContentPartDoneEvent) else event
@@ -1127,8 +1132,6 @@ class _CheckedStreamOutput:
             self._record(index, "id", getattr(item, "id", None))
             if done:
                 self._done[index] = item
-        elif event.type.startswith("response.shell_call_command."):
-            self._observe_command(index, event)
 
     @staticmethod
     def _same_completion(
@@ -1158,16 +1161,10 @@ class _CheckedStreamOutput:
                     for offset, chunk in enumerate(chunks)
                 )
             )
-        if event.type in ("response.shell_call_command.added", "response.shell_call_command.done"):
-            position = getattr(event, "command_index", None)
+        if event.type == "response.shell_call_command.done":
             return (
                 isinstance(item, ResponseFunctionShellToolCall)
-                and type(position) is int
-                and 0 <= position < len(item.action.commands)
-                and (
-                    event.type == "response.shell_call_command.added"
-                    or item.action.commands[position] == getattr(event, "command", None)
-                )
+                and item.action.commands[event.command_index] == event.command
             )
         if event.type == "response.custom_tool_call_input.done":
             return isinstance(item, ResponseCustomToolCall) and item.input == event.input
@@ -1223,6 +1220,17 @@ class _CheckedStreamOutput:
                     self.incomplete = True
                 elif not announced.items() <= target.items():
                     self.incomplete = True
+            for index, position in self._commands:
+                item = response.output[index]
+                if isinstance(item, ResponseFunctionShellToolCall):
+                    count = len(item.action.commands)
+                elif isinstance(item, ResponseFunctionShellToolCallOutput):
+                    count = len(item.output)
+                else:
+                    self.incomplete = True
+                    return
+                if position >= count:
+                    self.incomplete = True
             for (index, position), part in self._parts.items():
                 message = response.output[index]
                 if (
@@ -1247,7 +1255,6 @@ class _CheckedStreamOutput:
         # Snapshots provide evidence, but only output_item.done can restore output.
         if (
             self._invalid_fallback
-            or self._commands
             or len(self._done) != self._expected
             or self._done.keys() != self._items.keys()
         ):

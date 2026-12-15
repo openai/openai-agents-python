@@ -114,7 +114,7 @@ from ..util._tool_errors import get_trace_tool_error
 from ..util._types import MaybeAwaitable
 from ._asyncio_progress import get_function_tool_task_progress_deadline
 from .agent_bindings import AgentBindings, bind_public_agent
-from .agent_tool_configuration import require_turn_function
+from .agent_tool_configuration import TurnFunction
 from .approvals import append_approval_error_output
 from .guardrails import (
     bind_run_checks,
@@ -1733,7 +1733,12 @@ class _FunctionToolBatchExecutor:
         for tool_run in self.tool_runs:
             function_tool = tool_run.function_tool
             if isinstance(self.config.call_model_input_filter, _CheckedInputFilter):
-                function_tool = require_turn_function(self.public_agent, function_tool)
+                function_tool = TurnFunction(
+                    self.public_agent,
+                    function_tool,
+                    self.context_wrapper,
+                    self.config.call_model_input_filter,
+                ).require_available()
             function_tool_id = id(function_tool)
             if (
                 function_tool_id in configured_function_tool_ids
@@ -2016,6 +2021,7 @@ class _FunctionToolBatchExecutor:
                 raise error from e
             finally:
                 tool_context._function_tool_arguments = None
+                tool_context._function_tool_start = None
                 task_state.tool_run._approval_evaluation = None
 
             if self.config.trace_include_sensitive_data:
@@ -2247,13 +2253,17 @@ class _FunctionToolBatchExecutor:
         try:
             invocation_result = await _invoke_function_tool_with_metadata(
                 function_tool=func_tool,
+                run_context=self.context_wrapper,
                 context=tool_context,
                 arguments=tool_call.arguments,
             )
             real_result = invocation_result.output
             bypass_output_schema = invocation_result.is_sdk_generated_error
         except asyncio.CancelledError as e:
-            if outer_task in self.teardown_cancelled_tasks:
+            start = tool_context._function_tool_start
+            if outer_task in self.teardown_cancelled_tasks or (
+                start is not None and start.start_failed
+            ):
                 raise
 
             result = await maybe_invoke_function_tool_failure_error_function(

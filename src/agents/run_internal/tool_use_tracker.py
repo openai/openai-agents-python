@@ -5,6 +5,7 @@ its state plus lightweight tool-call type utilities. Internal use only.
 
 from __future__ import annotations
 
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 from .._run_state_agent_identity import (
@@ -60,6 +61,11 @@ class AgentToolUseTracker:
         self.agent_to_tools: list[tuple[Agent[Any], list[str]]] = []
         # Model instances are tracked by identity for run-scoped resource cleanup.
         self.models: list[Model] = []
+
+    @cached_property
+    def provider_result_ids(self) -> set[str]:
+        """Reserve named results only within this checked run, including items not replayed."""
+        return set()
 
     def record_model(self, model: Model) -> None:
         if not any(existing is model for existing in self.models):

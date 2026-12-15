@@ -742,6 +742,10 @@ class _FailureHandlingFunctionToolInvoker:
             # Only the application can correct a nested resume's configuration.
             raise
         except Exception as e:
+            if isinstance(ctx, ToolContext) and (start := ctx._function_tool_start) is not None:
+                if start.start_failed:
+                    # A policy failure is not a failure of the selected handler.
+                    raise
             if cancelled is not None and cancelled.is_set():
                 # The cancelled invocation cannot start another callback.
                 return _DeferredToolFailure(self, e)
@@ -2383,6 +2387,7 @@ async def _invoke_function_tool_with_metadata(
     function_tool: FunctionTool,
     context: ToolContext[Any],
     arguments: str,
+    run_context: RunContextWrapper[Any] | None = None,
 ) -> _FunctionToolInvocationResult:
     """Invoke a function tool and identify default SDK-generated timeout outputs."""
     _consume_function_tool_default_failure(context)
@@ -2393,11 +2398,17 @@ async def _invoke_function_tool_with_metadata(
 
     async def invoke_checked() -> Any:
         # Check in the task that starts the handler, including when a timeout queues it.
-        from .run_internal.agent_tool_configuration import require_turn_function
+        from .run_internal.agent_tool_configuration import TurnFunction
 
         assert checked is not None
-        await checked.before_dispatch()
-        require_turn_function(context.agent, function_tool)
+        selection = TurnFunction(
+            context.agent,
+            function_tool,
+            run_context if run_context is not None else context,
+            checked,
+        )
+        context._function_tool_start = selection
+        await selection.check_start()
         invoker = function_tool.on_invoke_tool
         if cancelled is not None and isinstance(invoker, _FailureHandlingFunctionToolInvoker):
             return await invoker.invoke(context, arguments, cancelled=cancelled)
@@ -3008,10 +3019,18 @@ def function_tool(
                 logger.debug("Tool call args: %s, kwargs: %s", args, kwargs_dict)
 
             checked = _checked_tool_filter(ctx)
+            selection = ctx._function_tool_start
+            if (
+                selection is not None
+                and callable(selection.enabled)
+                and not can_prepare_without_user_code(schema.params_pydantic_model)
+            ):
+                await selection.check_start()
+            elif checked is not None and not is_sync_function_tool:
+                await checked.before_dispatch()
+                if selection is not None:
+                    selection.require_available()
             if not is_sync_function_tool:
-                if checked is not None:
-                    # Argument validators can run application code before the handler starts.
-                    await checked.before_dispatch()
                 if schema.takes_context:
                     result = await the_func(ctx, *args, **kwargs_dict)
                 else:
@@ -3026,6 +3045,8 @@ def function_tool(
 
                     def invoke_sync() -> Any:
                         before_worker()
+                        if selection is not None:
+                            selection.require_available()
                         if cancelled.is_set():
                             raise asyncio.CancelledError
                         return the_func(*sync_args, **kwargs_dict)

@@ -4088,6 +4088,10 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_shell_extra", True, False),
         ("terminal_shell_added", False, True),
         ("terminal_shell_added_extra", True, False),
+        ("terminal_shell_delta", True, True),
+        ("terminal_shell_delta_extra", False, False),
+        ("terminal_result_delta", False, True),
+        ("terminal_result_delta_extra", True, False),
         ("terminal_command_replaced", False, False),
         ("terminal_late_command", True, False),
         ("terminal_reroute", False, False),
@@ -4511,7 +4515,9 @@ async def test_child_stream_requires_one_consistent_tool_completion(
         ]
         call_id = "other" if case == "terminal_result_switched" else "remote"
         terminal["output"].append({**search, "status": "completed", "call_id": call_id})
-    if case in ("terminal_shell_metadata", "terminal_shell_result"):
+    if case in ("terminal_shell_metadata", "terminal_shell_result") or case.startswith(
+        "terminal_result_delta"
+    ):
         chunk = {"stdout": "ok", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}
         result_item = {
             "type": "shell_call_output",
@@ -4521,7 +4527,18 @@ async def test_child_stream_requires_one_consistent_tool_completion(
             "output": [chunk],
         }
         variants[case] = [done, {**done, "output_index": 1, "item": result_item}]
-        stdout = "ok" if case == "terminal_shell_metadata" else "other"
+        if case.startswith("terminal_result_delta"):
+            variants[case].insert(
+                1,
+                {
+                    "type": "response.shell_call_output_content.delta",
+                    "output_index": 1,
+                    "item_id": "result",
+                    "command_index": 1 if case.endswith("_extra") else 0,
+                    "delta": {"stdout": "o"},
+                },
+            )
+        stdout = "other" if case == "terminal_shell_result" else "ok"
         terminal["output"].append(
             {**result_item, "output": [{**chunk, "created_by": "host", "stdout": stdout}]}
         )
@@ -4532,11 +4549,7 @@ async def test_child_stream_requires_one_consistent_tool_completion(
         variants[case] = [
             done,
             {
-                "type": (
-                    "response.shell_call_command.added"
-                    if case.startswith("shell_added")
-                    else "response.shell_call_command.done"
-                ),
+                "type": "response.shell_call_command.done",
                 "output_index": 1,
                 **({"container_id": "remote"} if case == "shell_container" else {}),
                 "command_index": 1 if case.endswith("_extra") else 0,
@@ -4554,6 +4567,13 @@ async def test_child_stream_requires_one_consistent_tool_completion(
                 },
             },
         ]
+        command = variants[case][1]
+        if case.startswith("shell_added"):
+            command["type"] = "response.shell_call_command.added"
+        elif case.startswith("shell_delta"):
+            command["type"] = "response.shell_call_command.delta"
+            command.pop("command")
+            command["delta"] = "ch"
         if terminal["output"]:
             terminal["output"].append(variants[case][-1]["item"])
     events = [*variants[case], {"type": "response.completed", "response": terminal}]
@@ -4617,9 +4637,10 @@ async def test_child_stream_requires_one_consistent_tool_completion(
 @pytest.mark.parametrize(
     ("steps", "accepted"),
     [
-        (r'{"\u0061":1,"b":2}', True),
-        ('{"b":2,"a":1}', False),
-        ('{"a":3,"a":1,"b":2}', False),
+        (r'{"\u0061":1.0,"b":2}', True),
+        ('{"b":2,"a":1.0}', False),
+        ('{"a":3,"a":1.0,"b":2}', False),
+        ('{"a":1.0000000000000001,"b":2}', False),
     ],
 )
 async def test_completed_arguments_keep_dictionary_order(
@@ -4628,11 +4649,11 @@ async def test_completed_arguments_keep_dictionary_order(
     steps_seen: list[str] = []
 
     @function_tool(strict_mode=False)
-    def record(steps: dict[str, int]) -> str:
+    def record(steps: dict[str, float]) -> str:
         steps_seen.extend(steps)
         return "ok"
 
-    arguments = '{"steps": {"a": 1, "b": 2}}'
+    arguments = '{"steps": {"a": 1.0, "b": 2}}'
     done: ResponseFunctionCallArgumentsDoneEvent | ResponseOutputItemDoneEvent
     if source == "arguments":
         done = ResponseFunctionCallArgumentsDoneEvent.model_validate(

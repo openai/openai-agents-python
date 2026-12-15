@@ -257,7 +257,7 @@ def _same_json(left: Any, right: Any, *, root: bool = False) -> bool:
         if (left.keys() != right.keys()) if root else (list(left) != list(right)):
             return False
         return all(_same_json(value, right[key]) for key, value in left.items())
-    if type(left) in (list, tuple):
+    if type(left) is list:
         return len(left) == len(right) and all(
             _same_json(a, b) for a, b in zip(left, right, strict=False)
         )

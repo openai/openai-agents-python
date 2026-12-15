@@ -1024,11 +1024,17 @@ class MCPUtil:
         try:
             resolved_meta = await cls._resolve_meta(server, context, tool.name, json_data)
             merged_meta = cls._merge_mcp_meta(resolved_meta, meta)
+            selection = context._function_tool_start if isinstance(context, ToolContext) else None
+            if selection is not None and getattr(server, "tool_meta_resolver", None) is not None:
+                try:
+                    await selection.check_start()
+                except Exception as error:
+                    raise _MCPDispatchRejected from error
             call_check = (
                 _MCPCallCheck(
                     server,
                     tool.name,
-                    checked.before_dispatch,
+                    checked.before_dispatch if selection is None else selection.check_dispatch,
                     _tool_definition_digest(tool),
                     arguments=json_data,
                 )

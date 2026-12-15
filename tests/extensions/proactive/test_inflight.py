@@ -43,6 +43,7 @@ from agents import (
     ApplyPatchTool,
     ComputerTool,
     CustomTool,
+    FunctionTool,
     GuardrailFunctionOutput,
     HostedMCPTool,
     InputGuardrailTripwireTriggered,
@@ -53,6 +54,7 @@ from agents import (
     RetryDecision,
     RetryPolicyContext,
     RunConfig,
+    RunContextWrapper,
     RunHooks,
     Runner,
     ShellTool,
@@ -301,6 +303,66 @@ def _forget_during_validation(app: Assistant) -> None:
     edit = app.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
     with ThreadPoolExecutor(max_workers=1) as worker:
         worker.submit(asyncio.run, edit).result(timeout=5)
+
+
+@pytest.mark.parametrize("kind", ["sync", "async", "agent", "mcp"])
+async def test_disabling_function_during_preparation_stops_handler(
+    tmp_path: Path, kind: str
+) -> None:
+    app = Assistant(tmp_path / "state")
+    calls: list[str] = []
+
+    class Query(BaseModel):
+        name: str
+
+        @field_validator("name")
+        @classmethod
+        def disable(cls, name: str) -> str:
+            lookup.is_enabled = False
+            return name
+
+    def read(query: Query) -> None:
+        calls.append(query.name)
+
+    async def read_async(query: Query) -> None:
+        read(query)
+
+    async def metadata(ctx: MCPToolMetaContext) -> None:
+        lookup.is_enabled = False
+
+    arguments: dict[str, Any] = {"name": "Pip"}
+    child = ScriptedModel([[assistant_message("found")]])
+    server = FakeMCPServer(tool_meta_resolver=metadata)
+    if kind == "agent":
+        lookup = Agent(name="Child", model=child).as_tool("lookup", "Find", parameters=Query)
+    elif kind == "mcp":
+        server.add_tool("lookup", {"type": "object", "properties": {"name": {"type": "string"}}})
+        fetcher = Agent[None](name="Discovery", mcp_servers=[server])
+        (discovered,) = await fetcher.get_mcp_tools(RunContextWrapper(context=None))
+        assert isinstance(discovered, FunctionTool)
+        lookup = discovered
+    else:
+        handler = read if kind == "sync" else read_async
+        handler.__annotations__["query"] = Query
+        lookup = function_tool(handler, name_override="lookup")
+        arguments = {"query": arguments}
+    model = ScriptedModel(
+        [
+            [function_call("lookup", arguments, call_id="one")],
+            [assistant_message("done")],
+        ]
+    )
+    with pytest.raises(ModelBehaviorError):
+        await app.run(
+            Agent(name="Support", model=model, tools=[lookup]),
+            "Look up my pet",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert not lookup.is_enabled and len(model.calls) == 1
+    assert not calls and not child.calls and not server.tool_calls
+    assert not await app.history(OWNER, "chat")
 
 
 @pytest.mark.parametrize("next_step", ["handler", "serializer", "builder"])
@@ -600,6 +662,54 @@ async def test_local_call_with_provider_result_stops_dispatch(
             request_id="one",
         )
     assert not effects and len(model.calls) == 1
+    assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("reuse", ["call", "result", "neither"])
+async def test_unreplayed_result_reserves_its_id(tmp_path: Path, reuse: str) -> None:
+    effects: list[str] = []
+
+    @function_tool
+    def record(step: str) -> str:
+        effects.append(step)
+        return "ok"
+
+    reserved = "reserved"
+    result = ResponseFunctionToolCallOutputItem(
+        type="function_call_output",
+        id="item",
+        call_id=reserved,
+        status="completed",
+        output="done",
+    )
+    next_id = reserved if reuse == "call" else "second"
+    second: list[TResponseOutputItem] = [function_call("record", {"step": "next"}, call_id=next_id)]
+    if reuse == "result":
+        second.append(result.model_copy(update={"id": "other", "output": "changed"}))
+    model = ScriptedModel(
+        [
+            [result, function_call("record", {"step": "first"}, call_id="first")],
+            second,
+            [assistant_message("done")],
+        ]
+    )
+    app = Assistant(tmp_path / "state")
+    turn = app.run(
+        Agent(name="Worker", tools=[record], model=model),
+        "Check status",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    if reuse == "neither":
+        assert (await turn).output == "done"
+        assert effects == ["first", "next"]
+        assert all(item.get("call_id") != reserved for item in model.calls[1].input)
+        model.assert_complete()
+        return
+    with pytest.raises(ModelBehaviorError):
+        await turn
+    assert effects == ["first"] and len(model.calls) == 2
     assert not await app.history(OWNER, "chat")
 
 

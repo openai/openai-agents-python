@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -13,6 +14,8 @@ from ..util._asyncio_tasks import _RunVar
 
 if TYPE_CHECKING:
     from ..agent import AgentBase
+    from ..run_context import RunContextWrapper
+    from .turn_preparation import _CheckedInputFilter
 
 
 @dataclass(eq=False)
@@ -105,21 +108,65 @@ def remember_turn_functions(agent: AgentBase[Any]) -> None:
         }
 
 
-def require_turn_function(agent: AgentBase[Any] | None, tool: FunctionTool) -> FunctionTool:
-    """Return the configured instance for enablement, without substituting a new callable."""
-    owner = _current_run.get()
-    if agent is None or owner is None:
-        return tool
-    sources = owner.resolutions[id(agent)].turn_functions
-    source = sources.get(id(tool))
-    if source is None and isinstance(tool.on_invoke_tool, _MCPPolicyInvoker):
-        source = sources.get(tool.on_invoke_tool.configured_tool_id)
-    if source is None:
-        # Discovery can supply a function that was never in Agent.tools.
-        return tool
-    if source.is_enabled is False or not any(current is source for current in agent.tools):
-        raise ModelBehaviorError("The selected function tool is no longer available.")
-    return source
+class TurnFunction:
+    """Resolve the configured source once, while the event loop still owns the turn."""
+
+    def __init__(
+        self,
+        agent: AgentBase[Any] | None,
+        tool: FunctionTool,
+        context: RunContextWrapper[Any],
+        checked: _CheckedInputFilter,
+    ) -> None:
+        self.agent = agent
+        self.context = context
+        self.checked = checked
+        self.start_failed = False
+        owner = _current_run.get()
+        source = None
+        if agent is not None and owner is not None:
+            sources = owner.resolutions[id(agent)].turn_functions
+            source = sources.get(id(tool))
+            if source is None and isinstance(tool.on_invoke_tool, _MCPPolicyInvoker):
+                source = sources.get(tool.on_invoke_tool.configured_tool_id)
+        # Live discovery can supply a function that was never in Agent.tools.
+        self.configured = source is not None
+        self.tool = source if source is not None else tool
+        self.enabled = self.tool.is_enabled
+
+    def require_available(self) -> FunctionTool:
+        if (
+            self.enabled is False
+            or self.tool.is_enabled is not self.enabled
+            or (
+                self.configured
+                and self.agent is not None
+                and not any(current is self.tool for current in self.agent.tools)
+            )
+        ):
+            self.start_failed = True
+            raise ModelBehaviorError("The selected function tool is no longer available.")
+        return self.tool
+
+    async def check_dispatch(self) -> None:
+        await self.checked.before_dispatch()
+        self.require_available()
+
+    async def check_start(self) -> None:
+        """Recheck this selection after queuing or preparing application input."""
+        from ..agent import _check_tool_enablement
+
+        try:
+            source = self.require_available()
+            if callable(self.enabled) and self.agent is not None:
+                (enabled,) = await _check_tool_enablement(self.agent, self.context, [source])
+                if not enabled:
+                    raise ModelBehaviorError("The selected function tool is disabled.")
+            await self.check_dispatch()
+        except (Exception, asyncio.CancelledError):
+            # Neither the policy's failure nor cancellation came from the handler.
+            self.start_failed = True
+            raise
 
 
 def assign_agent_tools(agent: AgentBase[Any], tools: list[Tool]) -> None:

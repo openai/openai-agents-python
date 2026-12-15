@@ -154,6 +154,8 @@ It checks before each SDK attempt, after the response and before validating a st
 
 If any of those checks finds stale data or cannot read the store, the turn stops. Catching the error inside a tool cannot restart the turn or let a queued callback use the old data. Retry the request in a fresh turn after checking current permissions.
 
+#### Handle cancellation and timeouts
+
 If a child run times out or a sibling fails, a cancelled tool cannot start its handler by catching cancellation in an approval policy or input guardrail. A timed input builder cannot start a child model call with fallback input after cancellation. A sibling that already returned a result can still finish its output checks.
 
 A pending approval in a nested run stops the whole turn. The approval still blocks the turn if the child times out or a sibling's completion hook fails. Resolve the request in your app before trying a fresh turn.
@@ -164,9 +166,13 @@ If a function tool's error formatter cancels itself, the runner reports `UserErr
 
 If a deadline interrupts `failure_error_function`, a late return follows the timeout policy. If the function raises during cleanup, `raise_exception` still reports `ToolTimeoutError`. With `error_as_result`, the caller receives the formatter failure.
 
+#### Resolve tool names
+
 By default, the extension rejects an unknown function tool call before `on_llm_end`. With `RunConfig(tool_not_found_behavior="return_error_to_model")`, the hook sees the call and the model can recover from the error.
 
 Register an editor to use its aliases. Use a bare name for an alias. A function with a namespace must match a declared function in that namespace. A custom tool can use its own name as a namespace only when you declare it with `defer_loading=True`.
+
+#### Connect MCP servers
 
 For MCP, the extension checks before discovery, each listing request, dynamic filters and SDK-managed retries, including opening a separate connection for a retry. It checks again after resolving metadata. Keep each server bound to the same account and permissions throughout the run.
 
@@ -178,15 +184,23 @@ Before retrying a tool on an SDK-managed connection, the extension lists tools a
 
 Cancelling the turn stops a pending retry. An MCP connection can signal a disconnect by cancelling a single request. The SDK can retry that request under the server's retry policy. If an exception group includes cancellation, the extension stops the retry.
 
-For function tools, the extension checks before each dynamic `is_enabled` callback, both before a model request and before a local call. It runs these permission checks in order. Async callbacks can still run concurrently. If a nested agent uses a callable `tool_use_behavior`, the extension checks before passing tool results to it.
+Each dynamic MCP filter invocation adds a database read. If the permitted tool names are fixed, use `agents.mcp.create_static_tool_filter(allowed_tool_names=["read_board"])` as the server's `tool_filter`. Keep the dynamic filter when permission depends on the current user or turn.
 
-If the model selects a function from `Agent.tools`, keep that instance in the list until the call starts. Removing it, replacing it with a same-name copy or setting `is_enabled=False` stops the call. This also applies to a prefetched MCP tool when the agent adds an approval policy. You do not need to add tools from live MCP discovery to `Agent.tools`.
+#### Recheck a function before it starts
 
-Validators and serializers for structured tool inputs and outputs can run application code. The extension checks between validation and serialization, before custom child input builders and before calling the tool. If the check fails before a blocked-output message formatter, the runner replaces the rejected output with its default placeholder and stops the turn.
+Make `is_enabled` safe to call more than once. The extension checks the conversation before each callback. It starts those checks in order, but async callbacks can overlap.
+
+The runner checks the whole batch before starting any tool. It checks the selected function again when its turn comes, including after an earlier tool changes the app context. It can repeat the check after input validation, a child input builder or an MCP metadata callback.
+
+Keep the selected function in `Agent.tools` until it starts. Removing it, replacing it with a copy or setting `is_enabled=False` stops the call. This applies to prefetched MCP tools even when the agent adds an approval policy. Live discovery does not require an entry in `Agent.tools`.
+
+For a synchronous function, the callback runs on the event loop. The worker checks the selected instance and its `is_enabled` setting before calling the handler. It does not run the callback again. Check permission at the destination for any external action.
+
+Validators and serializers for structured tool inputs and outputs can run application code. The extension checks between validation and serialization, before custom child input builders and before calling the tool. If the check fails before a blocked-output message formatter, the runner replaces the rejected output with its default placeholder and stops the turn. If a nested agent uses a callable `tool_use_behavior`, the extension checks before passing results to it.
 
 The extension also checks before approval callbacks and guardrails, around tool start hooks and when a queued task or thread starts a function tool. It checks between computer actions and editor operations, before computer safety checks and before it calls extractors, error formatters or end hooks.
 
-Each dynamic MCP filter invocation adds a database read. If the permitted tool names are fixed, use `agents.mcp.create_static_tool_filter(allowed_tool_names=["read_board"])` as the server's `tool_filter`. Keep the dynamic filter when permission depends on the current user or turn.
+#### Wrap requests and retries
 
 The extension checks again just before passing a request to a native HTTP client. An edit can still race with a call that has passed its last check. The extension cannot retract requests, undo tools already in progress or control provider retries.
 
@@ -197,6 +211,8 @@ For a tool call, forward its name and argument dictionary unchanged to one serve
 Await the operation before returning. On timeout or cancellation, cancel any queued work and wait for it to stop. Your app must check permissions and protect sensitive errors for requests it creates or changes, including work that starts after your wrapper returns.
 
 An application task you start in a hook or tool can outlive the turn. Check permissions in that task and cancel it when its work no longer applies.
+
+#### Control history, storage and error data
 
 The extension replays a pair only when it can identify the current user message in the first request. Preserve message objects when filtering or reordering history. If you rebuild the current message, preserve the sequence of user text and any other identical message objects. Ambiguous pairs stay out of model input.
 
@@ -226,21 +242,25 @@ The runner treats automatic replay as unsafe after the first WebSocket response 
 
 If you select one function with `ModelSettings(tool_choice="read_board")`, Chat can also report `stop` for a single `read_board` call. The extension accepts this only when the call is the entire output. Don't override `tools`, `tool_choice` or `stop` in the extra request fields. The SDK normally resets the choice after the first call.
 
+#### Stream Chat Completions
+
 If a Chat message or delta includes a non-null `phase`, it must be `final_answer`. A `content_filter` result can carry a refusal. It cannot supply a partial answer or run a tool. The extension rejects responses with a non-null `error`, legacy `function_call` and custom calls the Chat converter would discard. These checks also cover streamed agent tools.
 
 Give each choice in a Chat Completions response or chunk a distinct, nonnegative index. Use the same nonempty completion ID for every chunk. Finish the selected choice with a recognized finish reason.
 
 For Chat tools, use `id`, `function.name` and `function.arguments`. Keep the name and ID stable for each tool index. Later fragments can omit either field. The extension rejects competing inputs and routing fields that Chat would discard, such as a namespace or a programmatic caller.
 
+#### Finish a Responses stream
+
 In a Responses stream, send events for one response and end with a single `response.completed`. Give each item a nonnegative `output_index` and finish it once. If a completed item or input supplies a real item ID, keep it at that position in the final response. A provisional item ID can change.
 
 Once a snapshot, item or argument fragment names a tool, call ID, namespace, server, environment or caller, later events must preserve that target. This includes the call ID of an unfinished tool result and the container or video ID of a hosted call. If an item already reports completion or failure in a snapshot or `response.output_item.added`, later events must preserve its content.
 
-The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. For completed function arguments, whitespace between JSON tokens can change. Keep every object member in order, including repeated keys. A tool can read the original JSON.
+The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. A function can read the original JSON. For completed arguments, preserve number tokens and the order of all object members, including repeated keys. Whitespace between tokens and equivalent string escapes can change.
 
 The final response must keep completed actions, results, text and refusals in their original positions. Annotations and log probabilities can arrive separately.
 
-Match each completed tool input and status to its item, even if the provider omits `response.output_item.done`. An MCP call or listing with an error and no status counts as failed. For a shell call, preserve each announced `command_index`. The command text can change until the command finishes.
+Match each completed tool input and status to its item, even if the provider omits `response.output_item.done`. An MCP call or listing with an error and no status counts as failed. For shell commands and their outputs, keep every `command_index`, including those announced in deltas. The command text can change until the command finishes.
 
 Local tools cannot target a server or container. Editor operations and computer actions must belong to their enclosing call. Put the caller and call ID on that call, and use approval callbacks to authorize actions. The assistant checks the whole batch before running the first action.
 
@@ -248,9 +268,11 @@ When a nested agent uses `as_tool(on_stream=...)`, the callback gets copies of t
 
 If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply one `response.output_item.done` event for every position, including unfinished items in earlier snapshots. Each event must contain the complete input. If a later event repairs partial arguments, the final response must include the repaired call.
 
+#### Match calls and results
+
 Use a new call ID for each tool invocation. Give a program and each function it calls separate IDs. A program can report progress under its own ID as it pauses and resumes.
 
-The assistant accepts server tool searches and their results. Handle client searches outside the runner. A named search keeps its ID while it waits for a result. A hosted shell can also return its result in a later response. Only the app can supply the result of a local tool. When a result names a known call, the assistant checks that the result type matches the call. It rejects a second result for the same ID before running any tools in that response.
+The assistant accepts server tool searches and their results. Handle client searches outside the runner. A named search keeps its ID while it waits for a result. A hosted shell can also return its result in a later response. Only the app can supply the result of a local tool. When a result names a known call, the assistant checks that the result type matches the call. A result reserves its ID for the rest of the run, even if the SDK omits it from history. A second result or a new call with that ID stops the batch.
 
 Supply one input in the format the tool declares. For shell actions, use the fields in the SDK's action type, including `timeout_ms` and, for `ShellTool`, `max_output_length`. A `local_shell_call` requires `LocalShellTool`.
 

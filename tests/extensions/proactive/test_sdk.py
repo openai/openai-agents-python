@@ -34,6 +34,7 @@ from agents import (
     RunResult,
     RunResultStreaming,
     Session,
+    ToolExecutionConfig,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrail,
     ToolOutputGuardrail,
@@ -372,6 +373,50 @@ async def test_prefetched_tool_rechecks_enablement_after_binding_agent_policy(
         with pytest.raises(ModelBehaviorError):
             await turn
         assert not server.tool_calls and len(model.calls) == 1
+
+
+@pytest.mark.parametrize("checked", [False, True])
+async def test_queued_function_uses_current_enablement(checked: bool) -> None:
+    context = {"active": True}
+    calls: list[str] = []
+
+    async def active(ctx: RunContextWrapper[Any], agent: Any) -> bool:
+        await asyncio.sleep(0)
+        return bool(ctx.context["active"])
+
+    @tool
+    def pause(ctx: RunContextWrapper[Any]) -> None:
+        calls.append("pause")
+        ctx.context["active"] = False
+
+    @tool(is_enabled=active)
+    async def send() -> None:
+        calls.append("send")
+
+    model = ScriptedModel(
+        [
+            [function_call("pause", {}, call_id="one"), function_call("send", {}, call_id="two")],
+            [assistant_message("done")],
+        ]
+    )
+    agent = Agent[Any](name="Alerts", tools=[pause, send], model=model)
+    config = RunConfig(tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1))
+    if checked:
+        with pytest.raises(ModelBehaviorError):
+            await run_text(
+                agent,
+                "Change alerts",
+                history=[],
+                session_id="trip",
+                view={},
+                tools=[],
+                context=context,
+                run_config=config,
+            )
+        assert calls == ["pause"] and len(model.calls) == 1
+    else:
+        await Runner.run(agent, "Change alerts", context=context, run_config=config)
+        assert calls == ["pause", "send"]
 
 
 @pytest.mark.parametrize("source", ["configured", "prefetched", "policy", "discovered"])
