@@ -474,9 +474,9 @@ When you are using the OpenAI Responses API, several request fields already have
 - `context_management`: Configure server-side context handling such as Responses compaction with `compact_threshold`.
 - `prompt_cache_retention`: Configure extended retention for earlier model families, for example
   with `"24h"`.
-- `prompt_cache_options`: Select implicit or explicit prompt caching and, for GPT-5.6, configure a `"30m"` cache TTL.
+- `prompt_cache_options`: Select implicit or explicit prompt caching. On GPT-5.6 and later models that support explicit caching, you can set the cache TTL to `"30m"`.
 - `response_include`: Request richer response payloads such as `web_search_call.action.sources`, `file_search_call.results`, or `reasoning.encrypted_content`.
-- `top_logprobs`: Request top-token logprobs for output text. The SDK also adds `message.output_text.logprobs` automatically.
+- `top_logprobs`: To request top-token log probabilities, choose a model that supports disabling reasoning and set `reasoning={"effort": "none"}`. The SDK also adds `message.output_text.logprobs` automatically.
 - `retry`: Opt in to runner-managed retry settings for model calls. See [Runner-managed retries](#runner-managed-retries).
 
 ```python
@@ -484,7 +484,7 @@ from agents import Agent, ModelSettings
 
 research_agent = Agent(
     name="Research agent",
-    model="gpt-5.6-sol",
+    model="gpt-6.1-terra",
     model_settings=ModelSettings(
         parallel_tool_calls=False,
         truncation="auto",
@@ -492,6 +492,7 @@ research_agent = Agent(
         context_management=[{"type": "compaction", "compact_threshold": 200000}],
         prompt_cache_options={"mode": "explicit", "ttl": "30m"},
         response_include=["web_search_call.action.sources"],
+        reasoning={"effort": "none"},
         top_logprobs=5,
     ),
 )
