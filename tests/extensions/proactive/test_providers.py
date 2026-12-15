@@ -3998,12 +3998,19 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_hosted_error_completed", False, False),
         ("terminal_hosted_error_failed", True, True),
         ("terminal_hosted_error_status", False, True),
+        ("terminal_hosted_error_snapshot", False, False),
+        ("terminal_hosted_error_added", True, False),
+        ("terminal_hosted_listing_snapshot", True, False),
+        ("terminal_hosted_matching_snapshot", False, True),
         ("terminal_hosted_moved", False, False),
         ("terminal_hosted_removed", False, False),
         ("terminal_hosted_input", True, False),
         ("terminal_hosted_target", False, False),
         ("terminal_shell_metadata", True, True),
         ("terminal_shell_result", False, False),
+        ("terminal_shell_to_function", True, False),
+        ("terminal_result_switched", False, False),
+        ("terminal_result_matched", True, True),
         ("terminal_duplicate", False, False),
         ("terminal_invalid_text", False, False),
         ("terminal_invalid_text", True, False),
@@ -4038,6 +4045,8 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_snapshot_target", True, False),
         ("terminal_unplaced_delta", False, False),
         ("terminal_snapshot_input", False, False),
+        ("terminal_added_input", False, False),
+        ("terminal_added_partial", True, True),
         ("terminal_snapshot_match", True, True),
         ("snapshot_fallback", True, True),
         ("snapshot_repair", False, False),
@@ -4128,6 +4137,10 @@ async def test_child_stream_requires_one_consistent_tool_completion(
         "terminal_broken_pair": [{**done, "item": {**call, "arguments": r'{"v":"\uD800\u3'}}],
         "terminal_reroute": [{**done, "item": {**call, "namespace": "other", "arguments": "{"}}],
         "terminal_conflict": [{**done, "item": {**call, "arguments": '{"value":"old"}'}}],
+        "terminal_added_input": [
+            {**added, "item": {**call, "status": "completed", "arguments": '{"value":"old"}'}}
+        ],
+        "terminal_added_partial": [{**added, "item": {**added["item"], "arguments": "{"}}],
         "terminal_target": [{**done, "item": {**call, "namespace": "other"}}],
         "terminal_duplicate": [done, {**done, "item": {**call, "arguments": '{"value":"old"}'}}],
         "terminal_invalid_text": [{**done, "item": {**call, "arguments": r'{"value":"\ud800"}'}}],
@@ -4278,7 +4291,20 @@ async def test_child_stream_requires_one_consistent_tool_completion(
                 if str in get_args(McpCall.model_fields["error"].annotation)
                 else {"type": "http_error", "code": 503, "message": "offline"}
             )
-        variants[case] = [done, {**done, "output_index": 1, "item": hosted}]
+        event = added if case.endswith("_added") else done
+        variants[case] = [done, {**event, "output_index": 1, "item": hosted}]
+        if case.endswith("_snapshot"):
+            if case != "terminal_hosted_error_snapshot":
+                hosted = {
+                    "type": "mcp_list_tools",
+                    "id": "remote",
+                    "server_label": "board",
+                    "tools": [],
+                    "error": "offline",
+                }
+            variants[case] = [
+                {"type": "response.in_progress", "response": {**terminal, "output": [call, hosted]}}
+            ]
         if case.endswith(("_completed", "_failed", "_moved")):
             variants[case] = [
                 done,
@@ -4298,7 +4324,36 @@ async def test_child_stream_requires_one_consistent_tool_completion(
                 final["server_label"] = "other"
             if case == "terminal_hosted_error_status":
                 final["status"] = "failed"
+            if case in (
+                "terminal_hosted_error_snapshot",
+                "terminal_hosted_listing_snapshot",
+                "terminal_hosted_error_added",
+            ):
+                final.pop("error")
             terminal["output"].append(final)
+    if case == "terminal_shell_to_function":
+        shell = {
+            "type": "shell_call_output",
+            "id": "result",
+            "call_id": "remote",
+            "status": "in_progress",
+            "output": [],
+        }
+        variants[case] = [{**added, "item": shell}]
+    if case in ("terminal_result_switched", "terminal_result_matched"):
+        search = {
+            "type": "tool_search_output",
+            "id": "result",
+            "call_id": "remote",
+            "execution": "server",
+            "status": "in_progress",
+            "tools": [],
+        }
+        variants[case] = [
+            {"type": "response.in_progress", "response": {**terminal, "output": [call, search]}}
+        ]
+        call_id = "other" if case == "terminal_result_switched" else "remote"
+        terminal["output"].append({**search, "status": "completed", "call_id": call_id})
     if case in ("terminal_shell_metadata", "terminal_shell_result"):
         chunk = {"stdout": "ok", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}
         result_item = {

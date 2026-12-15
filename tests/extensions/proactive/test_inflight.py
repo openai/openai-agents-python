@@ -73,7 +73,7 @@ from agents.extensions.proactive import (
 )
 from agents.extensions.proactive._sdk import SnapshotCheck, _ProviderCheck
 from agents.extensions.proactive._store import Store
-from agents.mcp._compat import MCP_V2
+from agents.mcp._compat import MCP_V2, MCPError
 from agents.mcp.util import MCPToolMetaContext
 from agents.realtime import RealtimeAgent, RealtimeRunner
 from agents.realtime.testing import ScriptedRealtimeModel
@@ -1173,6 +1173,116 @@ class ForwardingServer(FakeMCPServer):
 
     async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
         return await asyncio.create_task(self.server.call_tool(*args, **kwargs))
+
+
+@pytest.mark.parametrize("stage", ["forward", "retire", "shared"])
+async def test_expired_mcp_session_needs_a_current_waiter(tmp_path: Path, stage: str) -> None:
+    app = Assistant(tmp_path / "state")
+    await app.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    pending = asyncio.Event()
+    release = asyncio.Event()
+    peer = Peer()
+
+    async def pause() -> None:
+        pending.set()
+        await release.wait()
+
+    class Reader(ForwardingServer):
+        async def list_tools(self, *args: Any, **kwargs: Any) -> Any:
+            if stage == "forward":
+                await pause()
+            return await super().list_tools(*args, **kwargs)
+
+    if stage != "forward":
+        peer.on_close[0] = pause
+    async with peer.server() as server:
+        peer.expire = "resources/list"
+        with pytest.raises(MCPError):
+            await server.list_resources()
+        model = ScriptedModel([[assistant_message("done")]])
+        agent = Agent(name="Support", model=model, mcp_servers=[Reader(server)])
+        turn = asyncio.create_task(
+            app.run(agent, "Check my pet", scope=OWNER, channel="chat", request_id="one")
+        )
+        sibling = None
+        try:
+            await asyncio.wait_for(pending.wait(), timeout=5)
+            if stage == "shared":
+                sibling = asyncio.create_task(server.list_prompts())
+            await app.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+        finally:
+            release.set()
+        with pytest.raises(Conflict):
+            await asyncio.wait_for(turn, timeout=5)
+        if sibling is not None:
+            await asyncio.wait_for(sibling, timeout=5)
+        assert not model.calls
+        assert not await app.history(OWNER, "chat")
+        assert len(peer.initializations) == (2 if sibling is not None else 1)
+        await server.list_prompts()
+        assert len(peer.initializations) == 2
+        assert server.session_id == "s2"
+    assert all(client.is_closed for client in peer.clients)
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_interrupted_mcp_setup_closes_the_client(tmp_path: Path, isolated: bool) -> None:
+    entering = asyncio.Event()
+    release = asyncio.Event()
+
+    class Transport(http.MockTransport):
+        async def __aenter__(self) -> Any:
+            entering.set()
+            await release.wait()
+            return await super().__aenter__()
+
+    class Service(Peer):
+        def factory(self, headers: Any = None, timeout: Any = None, auth: Any = None) -> Any:
+            if len(self.clients) != 1:
+                return super().factory(headers, timeout, auth)
+            client = http.AsyncClient(
+                headers=headers, timeout=timeout, auth=auth, transport=Transport(self.handle)
+            )
+            self.clients.append(client)
+            return client
+
+    app = Assistant(tmp_path / "state")
+    await app.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    peer = Service()
+    async with peer.server(max_retry_attempts=1) as server:
+        if isolated:
+            peer.rpc_error = -32001 if MCP_V2 else 408
+            model = ScriptedModel(
+                [[function_call("record", {}, call_id="first")], [assistant_message("done")]]
+            )
+        else:
+            peer.expire = "resources/list"
+            with pytest.raises(MCPError):
+                await server.list_resources()
+            model = ScriptedModel([[assistant_message("done")]])
+        agent = Agent(name="Support", model=model, mcp_servers=[server])
+        turn = asyncio.create_task(
+            app.run(agent, "Check my pet", scope=OWNER, channel="chat", request_id="one")
+        )
+        try:
+            await asyncio.wait_for(entering.wait(), timeout=5)
+            if isolated:
+                await app.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+                release.set()
+                with pytest.raises(Conflict):
+                    await asyncio.wait_for(turn, timeout=5)
+            else:
+                turn.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(turn, timeout=5)
+                # A new caller must not wait for the abandoned transport.
+                await asyncio.wait_for(server.list_prompts(), timeout=5)
+        finally:
+            release.set()
+        assert len(peer.initializations) == (1 if isolated else 2)
+        assert peer.clients[1].is_closed
+        assert not peer.effects
+        assert not await app.history(OWNER, "chat")
 
 
 @pytest.mark.parametrize("fail_first", [False, True])

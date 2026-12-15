@@ -50,6 +50,7 @@ from openai.types.responses.response_input_item_param import (
 from openai.types.responses.response_output_item import (
     ImageGenerationCall,
     LocalShellCall,
+    LocalShellCallOutput as ResponseLocalShellCallOutput,
     McpApprovalRequest,
     McpCall,
     McpListTools,
@@ -795,8 +796,8 @@ def _stream_target(item: BaseModel, kind: str) -> dict[str, str]:
     """Keep supplied routing fields separate from partial arguments and item IDs."""
     if not (
         is_tool_invocation_type(kind)
-        or kind.endswith("_call")
-        or kind in ("program", "mcp_list_tools")
+        or kind.endswith(("_call", "_output"))
+        or kind in ("program", "mcp_list_tools", "mcp_approval_response")
     ):
         return {}
     target: dict[str, str] = {"type": kind}
@@ -812,6 +813,7 @@ def _stream_target(item: BaseModel, kind: str) -> dict[str, str]:
     caller_type = get_mapping_or_attr(caller, "type")
     if caller is not None and caller_type not in ("direct", "program"):
         raise ValueError("Invalid tool caller.")
+    video = kind in ("video_metadata_call", "video_read_call")
     for key, value in (
         ("call_id", fields.get("call_id")),
         ("name", fields.get("name")),
@@ -824,21 +826,24 @@ def _stream_target(item: BaseModel, kind: str) -> dict[str, str]:
         ("caller.caller_id", get_mapping_or_attr(caller, "caller_id")),
         ("environment.type", environment_type),
         ("environment.container_id", get_mapping_or_attr(environment, "container_id")),
+        ("container_id", fields.get("container_id") if kind == "code_interpreter_call" else None),
+        ("file_id", fields.get("file_id") if video else None),
+        ("video_id", fields.get("video_id") if video else None),
     ):
         if value is not None:
             if not isinstance(value, str):
                 raise ValueError("Invalid tool target.")
             target[key] = value
-    if isinstance(item, McpApprovalRequest):
+    if isinstance(item, (McpApprovalRequest, ResponseLocalShellCallOutput)):
         target["id"] = item.id
     return target
 
 
-def _stream_status(item: ResponseOutputItem) -> str:
+def _stream_status(item: ResponseOutputItem, *, default: str | None = "completed") -> str | None:
     status = getattr(item, "status", None)
     if status is None and isinstance(item, (McpCall, McpListTools)) and item.error is not None:
         return "failed"
-    return status or "completed"
+    return status or default
 
 
 def _stream_call_identity(item: ResponseOutputItem) -> tuple[str, str, str] | str | None:
@@ -962,7 +967,14 @@ class _CheckedStreamOutput:
         if final and target != announced:
             self.incomplete = True
 
-    def _finish_item(self, index: int, item: ResponseOutputItem) -> None:
+    def _observe_item(self, index: int, item: ResponseOutputItem, *, done: bool = False) -> None:
+        # A snapshot or an added item can already carry the final result.
+        finished = done or _stream_status(item, default=None) in ("completed", "failed")
+        self._record_target(
+            index, _stream_target(item, item.type), provisional=not finished, final=finished
+        )
+        if not finished:
+            return
         self._bind_id(index, getattr(item, "id", None))
         if _output_item_is_incomplete(item) or (
             index in self._items and not self._same_item(index, item)
@@ -1008,38 +1020,30 @@ class _CheckedStreamOutput:
             if not isinstance(response, Response):
                 self.incomplete = True
                 return
-            for position, item in enumerate(response.output or ()):
-                finished = getattr(item, "status", None) in ("completed", "failed")
-                self._record_target(
-                    position,
-                    _stream_target(item, item.type),
-                    provisional=not finished,
-                    final=finished,
-                )
-                if finished:
-                    self._finish_item(position, item)
+            for position, snapshot_item in enumerate(response.output or ()):
+                self._observe_item(position, snapshot_item)
             return
 
         family, _, stage = event.type.rpartition(".")
         # A response-level completion has no individual output position.
         if not family.startswith("response."):
             return
-        added = isinstance(event, ResponseOutputItemAddedEvent)
         done = isinstance(event, ResponseOutputItemDoneEvent)
-        item_event = added or done
-        source = (
-            event.item
-            if isinstance(event, (ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent))
-            else event
-        )
-        kind = source.type if item_event else _stream_item_type(event)
-        target = _stream_target(source, kind)
+        item: ResponseOutputItem | None
+        if isinstance(event, (ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent)):
+            item = event.item
+            kind: str = item.type
+            target: dict[str, str] = {}
+        else:
+            item = None
+            kind = _stream_item_type(event)
+            target = _stream_target(event, kind)
         # Bare deltas can be provisional. A named route must have a position.
-        binds_target = item_event or bool(target and target.keys() != {"type"})
+        binds_target = item is not None or bool(target and target.keys() != {"type"})
         # Item completions also arrive independently of output_item.done.
         # Audio and steering events have no output position.
         completion = (
-            not item_event
+            item is None
             and family not in ("response.audio", "response.audio.transcript", "response.steer")
             and stage in ("done", "completed", "failed")
         )
@@ -1060,8 +1064,10 @@ class _CheckedStreamOutput:
                 self._record_part(index, getattr(event, "content_index", None), part)
             else:
                 self._completions.append((index, event.model_copy()))
-        if binds_target:
-            self._record_target(index, target, provisional=added, final=done)
+        if item is not None:
+            self._observe_item(index, item, done=done)
+        elif binds_target:
+            self._record_target(index, target)
         if index in self._done:
             self._invalid_fallback = True
             if done:
@@ -1070,11 +1076,10 @@ class _CheckedStreamOutput:
         self._expected = max(self._expected, index + 1)
         self._record(index, "id", getattr(event, "item_id", None))
         self._record(index, "type", kind)
-        if item_event:
-            self._record(index, "id", getattr(source, "id", None))
-            if isinstance(event, ResponseOutputItemDoneEvent):
-                self._finish_item(index, event.item)
-                self._done[index] = event.item
+        if item is not None:
+            self._record(index, "id", getattr(item, "id", None))
+            if done:
+                self._done[index] = item
         elif event.type.startswith("response.shell_call_command."):
             self._observe_command(index, event)
 

@@ -170,6 +170,8 @@ Register an editor to use its aliases. Use a bare name for an alias. A function 
 
 For MCP, the extension checks before discovery, each listing request, dynamic filters and SDK-managed retries, including opening a separate connection for a retry. It checks again after resolving metadata. Keep each server bound to the same account and permissions throughout the run.
 
+If a shared HTTP session expires, a caller with current access can renew it for the other callers. Each caller still needs permission for its own request. The extension checks again after closing the old session and before handing an open transport to MCP. Once MCP starts negotiating a connection, it can finish even if the caller cancels. Your app owns any work inside custom transports and authentication hooks.
+
 Before retrying a tool on an SDK-managed connection, the extension lists tools again, even with `cache_tools_list=True`. The definition must still match the one the agent received. A retry on a separate connection also checks the current shared listing. Invalidating the cache during that lookup stops the retry.
 
 Cancelling the turn stops a pending retry. An MCP connection can signal a disconnect by cancelling a single request. The SDK can retry that request under the server's retry policy. If an exception group includes cancellation, the extension stops the retry.
@@ -226,7 +228,7 @@ For Chat tools, use `id`, `function.name` and `function.arguments`. Keep the nam
 
 In a Responses stream, send events for one response and end with a single `response.completed`. Finish each item once. Give each item a nonnegative `output_index` and keep each completed item ID at that position.
 
-Once a snapshot, item or argument fragment names a tool, call ID, namespace, server, environment or caller, later events must preserve that target. A snapshot that marks an item as completed or failed also fixes its content.
+Once a snapshot, item or argument fragment names a tool, call ID, namespace, server, environment or caller, later events must preserve that target. This includes the call ID of an unfinished tool result and the container or video ID of a hosted call. If an item already reports completion or failure in a snapshot or `response.output_item.added`, later events must preserve its content.
 
 The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. The final response must keep completed actions, results, text and refusals in their original positions. Annotations and log probabilities can arrive separately.
 
