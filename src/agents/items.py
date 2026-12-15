@@ -1293,10 +1293,33 @@ class _CheckedStreamOutput:
 
 
 def _stream_output_for_replay(response: Response) -> list[ResponseOutputItem]:
-    # The Chat adapter combines one choice into one turn. Keep its announced
-    # positions in raw events, but replay reasoning before its message or calls.
+    # A Chat choice is one assistant turn. Wrappers can rebuild the terminal
+    # event from JSON, so use the same origin as replay, not object identity.
     output = response.output
-    index = vars(response).get("_chat_reasoning_index")
+    if response.id != FAKE_RESPONSES_ID or len(output) < 2:
+        return output
+    index = None
+    origin = None
+    for pos, item in enumerate(output):
+        data = getattr(item, "provider_data", None)
+        if (
+            not isinstance(
+                item, (ResponseReasoningItem, ResponseOutputMessage, ResponseFunctionToolCall)
+            )
+            or item.id != FAKE_RESPONSES_ID
+            or not isinstance(data, dict)
+            or not response.model
+            or data.get("model") != response.model
+        ):
+            return output
+        if (source := data.get("response_id")) is not None:
+            if origin is not None and origin != source:
+                return output
+            origin = source
+        if isinstance(item, ResponseReasoningItem):
+            if pos == 0 or index is not None:
+                return output
+            index = pos
     if index is None:
         return output
     return [output[index], *output[:index], *output[index + 1 :]]

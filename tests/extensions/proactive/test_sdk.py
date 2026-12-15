@@ -530,7 +530,7 @@ async def test_assistant_rechecks_the_callers_function(change: str) -> None:
 
 
 @pytest.mark.parametrize("source", ["configured", "prefetched", "policy", "discovered"])
-@pytest.mark.parametrize("stage", ["model", "tool", "disable"])
+@pytest.mark.parametrize("stage", ["model", "tool", "disable", "disable_selected"])
 async def test_checked_tools_keep_their_configured_source(source: str, stage: str) -> None:
     calls: list[str] = []
 
@@ -563,6 +563,8 @@ async def test_checked_tools_keep_their_configured_source(source: str, stage: st
         async def on_tool_start(self, context: Any, agent: Agent[Any], tool: Any) -> None:
             if stage == "tool":
                 agent.tools.clear()
+            elif stage == "disable_selected":
+                tool.is_enabled = False
             elif stage == "disable":
                 for configured in agent.tools:
                     if isinstance(configured, FunctionTool):
@@ -571,7 +573,7 @@ async def test_checked_tools_keep_their_configured_source(source: str, stage: st
     turn = run_text(
         agent, "Check", history=[], session_id="trip", view={}, tools=[], hooks=Update()
     )
-    if source == "discovered":
+    if source == "discovered" and stage != "disable_selected":
         assert await turn == ("done", True)
         assert server.tool_calls == ["read_board"]
     else:

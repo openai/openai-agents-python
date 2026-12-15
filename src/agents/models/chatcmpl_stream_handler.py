@@ -1279,10 +1279,6 @@ class ChatCmplStreamHandler:
 
         final_response = response.model_copy()
         final_response.output = outputs
-        # Replay needs reasoning before the assistant message or its calls.
-        reasoning = state.reasoning_content_index_and_output
-        if reasoning and reasoning[0]:
-            object.__setattr__(final_response, "_chat_reasoning_index", reasoning[0])
         # The finish chunk can arrive separately from the call it completes.
         if len(finish_reasons) != 1 or not ChatCmplHelpers._matches_finish_reason(
             next(iter(finish_reasons)),

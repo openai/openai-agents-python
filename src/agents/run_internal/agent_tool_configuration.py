@@ -134,6 +134,8 @@ class TurnFunction:
             resolve = checked.original_tool_owner
             original = resolve(agent, source) if resolve is not None else None
             self.owners = (agent,) if original is None else (agent, original)
+        # A start hook can disable the policy-bound copy independently of its source.
+        self.selected = tool
         self.tool = source if source is not None else tool
         self.enabled = self.tool.is_enabled
 
@@ -141,6 +143,7 @@ class TurnFunction:
         if (
             self.enabled is False
             or self.tool.is_enabled is not self.enabled
+            or self.selected.is_enabled is not self.enabled
             or not all(
                 any(current is self.tool for current in owner.tools) for owner in self.owners
             )

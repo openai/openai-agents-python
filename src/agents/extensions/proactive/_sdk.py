@@ -25,7 +25,7 @@ from openai.types.responses import (
 )
 from openai.types.responses.response_output_item import LocalShellCall, McpApprovalRequest
 from openai.types.responses.response_usage import ResponseUsage
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, NonNegativeInt, TypeAdapter
 from pydantic_core import from_json
 from typing_extensions import TypedDict
 
@@ -126,8 +126,19 @@ _CHAT_MESSAGE = TypeAdapter(_ChatMessage)
 class _CacheWriteCounts(BaseModel):
     """Older supported clients return these counters as an untyped extra field."""
 
-    ttl_12h_tokens: int
-    ttl_30m_tokens: int
+    ttl_12h_tokens: NonNegativeInt
+    ttl_30m_tokens: NonNegativeInt
+
+
+def _check_token_counts(usage: BaseModel) -> None:
+    # The client accepts negative integers. Check declared counts only: a
+    # provider can also report metadata such as a list of special_tokens.
+    for name in type(usage).model_fields:
+        value = getattr(usage, name)
+        if isinstance(value, BaseModel):
+            _check_token_counts(value)
+        elif name.endswith("_tokens") and value is not None and value < 0:
+            raise ValueError("Invalid token count")
 
 
 def _fill_usage_defaults(usage: dict[str, Any]) -> None:
@@ -212,11 +223,14 @@ def _reported_usage(response: Response | ChatCompletion | ChatCompletionChunk) -
     try:
         data = raw.model_dump(warnings=False)
         _fill_usage_defaults(data)
-        if isinstance(response, Response):
-            usage = _response_usage_to_usage(ResponseUsage.model_validate(data, strict=True))
-        else:
+        if not isinstance(response, Response):
             chat = CompletionUsage.model_validate(data, strict=True)
+            _check_token_counts(chat)
             return _response_usage_to_usage(ChatCmplStreamHandler._build_response_usage(chat))
+
+        report = ResponseUsage.model_validate(data, strict=True)
+        _check_token_counts(report)
+        usage = _response_usage_to_usage(report)
 
         # Only counters may enter a retry error, parent usage or a span. Keep the raw
         # provider record available separately when the caller explicitly requests it.

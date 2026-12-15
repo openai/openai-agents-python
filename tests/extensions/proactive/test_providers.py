@@ -1038,6 +1038,7 @@ async def test_request_overrides_cannot_enable_hosted_delegation(
         "invalid_usage",
         "nested_usage",
         "nested_usage_without_count",
+        "negative_cache_usage",
         "empty_request_usages",
         "invalid_request_usages",
         "stream_request_count",
@@ -1146,11 +1147,11 @@ async def test_invalid_response_cannot_run_tools_or_expose_the_profile(
             body["usage"]["_agents_sdk_request_usages"] = [{"input_tokens": "argument-marker"}]
         elif source == "stream_request_count":
             body["usage"]["_agents_sdk_request_count"] = 8
-        elif source in ("nested_usage", "nested_usage_without_count"):
+        elif source in ("nested_usage", "nested_usage_without_count", "negative_cache_usage"):
             if source == "nested_usage_without_count":
                 del body["usage"]["input_tokens_details"]["cache_write_tokens"]
             body["usage"]["input_tokens_details"]["cache_write_tokens_details"] = {
-                "ttl_12h_tokens": "argument-marker",
+                "ttl_12h_tokens": -1 if source == "negative_cache_usage" else "argument-marker",
                 "ttl_30m_tokens": 2,
             }
         elif source.endswith("_usage"):
@@ -1470,10 +1471,12 @@ async def test_request_error_omits_tool_output_and_input(tmp_path: Path, failure
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("adapter", [OpenAIResponsesModel, OpenAIChatCompletionsModel])
+@pytest.mark.parametrize("invalid_count", ["invalid", -1])
 async def test_invalid_usage_cannot_replay_a_finished_response(
     tmp_path: Path,
     adapter: type[OpenAIResponsesModel] | type[OpenAIChatCompletionsModel],
     stream: bool,
+    invalid_count: str | int,
 ) -> None:
     requests = 0
 
@@ -1486,7 +1489,7 @@ async def test_invalid_usage_cannot_replay_a_finished_response(
         else:
             body = _chat_completion("done").model_dump(mode="json")
         if requests == 1:
-            body["usage"]["total_tokens"] = "invalid"
+            body["usage"]["total_tokens"] = invalid_count
         return _as_stream(body) if stream else httpx2.Response(200, json=body)
 
     app = Assistant(tmp_path / "state")
@@ -1560,7 +1563,10 @@ def _broken_stream(
             elif failure == "provider":
                 yield b'data: {"error":{"message":"argument-marker"}}\n\n'
             else:
-                usage["prompt_tokens"] = "argument-marker"
+                if failure == "negative_usage":
+                    usage["prompt_tokens_details"]["cached_tokens"] = -1
+                else:
+                    usage["prompt_tokens"] = "argument-marker"
                 yield f"data: {json.dumps(chunk)}\n\n".encode()
 
     return httpx2.Response(200, stream=Stream(), headers={"content-type": "text/event-stream"})
@@ -1591,6 +1597,7 @@ def _broken_stream(
             "decode",
             "provider",
             "invalid_usage",
+            "negative_usage",
         )
     ],
 )
@@ -3650,6 +3657,7 @@ async def test_missing_token_counts_do_not_invalidate_an_answer(tmp_path: Path, 
         else:
             body = _chat_completion("ok").model_dump()
             body["usage"] = {"prompt_tokens": None, "completion_tokens": 5, "total_tokens": 12}
+        body["usage"]["special_tokens"] = ["END"]
         return httpx2.Response(200, json=body)
 
     async with AsyncOpenAI(
@@ -5000,7 +5008,11 @@ async def test_terminal_response_must_match_batched_computer_actions(
     assert computer.calls == ([] if changed else [("type", ("first",)), ("screenshot", ())])
 
 
-async def test_chat_child_stream_keeps_late_reasoning_separate(tmp_path: Path) -> None:
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+async def test_chat_stream_keeps_late_reasoning_separate(
+    tmp_path: Path, wrapped: bool, nested: bool
+) -> None:
     requests: list[dict[str, Any]] = []
     deltas: list[tuple[int, str]] = []
 
@@ -5031,33 +5043,42 @@ async def test_chat_child_stream_keeps_late_reasoning_separate(tmp_path: Path) -
             200, content=body + b"data: [DONE]\n\n", headers={"content-type": "text/event-stream"}
         )
 
-    def observe(payload: Any) -> None:
-        event = payload["event"]
+    def observe(event: Any) -> None:
         if event.type == "raw_response_event" and event.data.type.endswith(".delta"):
             deltas.append((event.data.output_index, event.data.delta))
 
     async with AsyncOpenAI(
         api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
     ) as client:
-        chat = OpenAIChatCompletionsModel(
-            "test", client, should_replay_reasoning_content=lambda _: True
-        )
+        adapter = _CopyingChat if wrapped else OpenAIChatCompletionsModel
+        chat = adapter("test", client, should_replay_reasoning_content=lambda _: True)
         child = Agent(name="Child", model=chat, tools=[lookup])
-        tool = child.as_tool("ask", "Ask", on_stream=observe, failure_error_function=None)
-        model = ScriptedModel(
-            [[function_call("ask", {"input": "go"}, call_id="a")], [assistant_message("ok")]]
-        )
-        await Assistant(tmp_path / "state").run(
-            Agent(name="Parent", model=model, tools=[tool]),
-            "go",
-            scope=OWNER,
-            channel="chat",
-            request_id="one",
-        )
+        if nested:
+            tool = child.as_tool(
+                "ask",
+                "Ask",
+                on_stream=lambda payload: observe(payload["event"]),
+                failure_error_function=None,
+            )
+            model = ScriptedModel(
+                [[function_call("ask", {"input": "go"}, call_id="a")], [assistant_message("ok")]]
+            )
+            await Assistant(tmp_path / "state").run(
+                Agent(name="Parent", model=model, tools=[tool]),
+                "go",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            )
+            assert model.last_call and model.last_call.input[-1]["output"] == "In stock"
+        else:
+            result = Runner.run_streamed(child, "go", run_config=RunConfig(tracing_disabled=True))
+            async for event in result.stream_events():
+                observe(event)
+            assert result.final_output == "In stock"
     assert deltas == [(0, "{}"), (1, "check"), (0, "In "), (1, "answer"), (0, "stock")]
     assert requests[1]["messages"][-2]["reasoning_content"] == "check"
     assert requests[1]["messages"][-1]["content"] == "available"
-    assert model.last_call and model.last_call.input[-1]["output"] == "In stock"
 
 
 async def test_child_stream_uses_output_positions_when_terminal_output_is_empty(
