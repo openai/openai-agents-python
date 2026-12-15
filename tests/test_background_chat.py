@@ -1,5 +1,6 @@
 import asyncio
 import json
+import traceback
 from collections.abc import AsyncIterator
 from contextlib import closing
 from typing import Any
@@ -9,17 +10,23 @@ from openai.types.responses import ResponseTextDeltaEvent
 
 from agents import (
     Agent,
+    AgentHooks,
     GuardrailFunctionOutput,
+    ModelBehaviorError,
     ModelSettings,
     OutputGuardrailTripwireTriggered,
     RunConfig,
     RunContextWrapper,
+    Runner,
     SQLiteSession,
+    TResponseInputItem,
     UserError,
     tool_namespace,
 )
-from agents.decorators import output_guardrail, tool
+from agents.decorators import input_guardrail, output_guardrail, tool
+from agents.extensions import background
 from agents.extensions.background import run_chat
+from agents.models.multi_provider import MultiProvider
 from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
 
 
@@ -37,6 +44,180 @@ def report(call: ModelCall) -> dict[str, Any]:
     item = call.input[-1]
     assert item["type"] == "function_call_output"
     return json.loads(item["output"])
+
+
+@pytest.mark.parametrize(
+    ("config", "owned"),
+    [
+        (None, True),
+        ({"tracing_disabled": True}, True),
+        (RunConfig(), False),
+        ({"model_provider": MultiProvider()}, False),
+    ],
+    ids=["omitted", "default-dict", "config", "explicit-dict"],
+)
+async def test_background_runs_close_only_providers_they_create(
+    monkeypatch: pytest.MonkeyPatch, config: RunConfig | dict[str, Any] | None, owned: bool
+) -> None:
+    closed: list[MultiProvider] = []
+
+    async def close(provider: MultiProvider) -> None:
+        closed.append(provider)
+
+    monkeypatch.setattr(MultiProvider, "aclose", close)
+    worker = Agent(name="billing", model=ScriptedModel([[assistant_message("Paid.")]]))
+    async with background.BackgroundAgents([worker], run_config=config) as jobs:
+        task = jobs.start("billing", "Check my bill.")
+        assert await jobs.next_completed() is task
+        assert not closed
+    assert len(closed) == (1 if owned else 0)
+
+    assistant = Agent(
+        name="assistant", model=ScriptedModel([[read()], [assistant_message("Paid.")]])
+    )
+    reply = await background.prepare_reply(
+        assistant,
+        history=[],
+        agent_name="billing",
+        output=task.result().final_output,
+        run_config=config,
+    )
+    assert reply == "Paid."
+    assert len(closed) == (2 if owned else 0)
+
+
+async def test_prepare_reply_reads_a_saved_result_without_writing_history() -> None:
+    history: list[TResponseInputItem] = [
+        {"role": "user", "content": "Tell me when the blue phone is in stock."},
+        {"type": "reasoning", "id": "rs_expired", "summary": []},
+        {"role": "assistant", "content": "I'll let you know here."},
+    ]
+
+    @tool
+    def buy() -> None:
+        """Order a phone."""
+        pytest.fail("A stock notice must not place an order.")
+
+    def relay(call: ModelCall):
+        assert "東京" in call.input[-1]["output"]
+        assert report(call) == {
+            "agent": "Inventory",
+            "status": "completed",
+            "output": "Available in 東京.",
+        }
+        return [assistant_message("The blue phone is available in Tokyo.")]
+
+    model = ScriptedModel([[read()], ModelStep.respond(relay)])
+    assistant = Agent[str](
+        name="assistant", model=model, tools=[buy], instructions=lambda ctx, agent: ctx.context
+    )
+    config = RunConfig(
+        tracing_disabled=True,
+        reasoning_item_id_policy="omit",
+        model_settings=ModelSettings(tool_choice="auto"),
+    )
+    with closing(SQLiteSession("customer")) as session:
+        await session.add_items(history)
+        items = await session.get_items()
+        text = await background.prepare_reply(
+            assistant,
+            history=items,
+            agent_name="Inventory",
+            output="Available in 東京.",
+            context="Announce the restock.",
+            run_config=config,
+        )
+        assert await session.get_items() == items == history
+    assert text == "The blue phone is available in Tokyo."
+    first, second = model.calls
+    assert first.input == [history[0], {"type": "reasoning", "summary": []}, history[2]]
+    assert all("rs_expired" not in repr(call.input) for call in model.calls)
+    assert first.system_instructions == "Announce the restock."
+    assert first.model_settings.tool_choice == "read_background_result"
+    assert second.model_settings.tool_choice != "read_background_result"
+    assert all(
+        [tool.name for tool in call.tools] == ["read_background_result"] for call in model.calls
+    )
+    assert assistant.tools == [buy]
+    assert config.model_settings and config.model_settings.tool_choice == "auto"
+
+
+@pytest.mark.parametrize("mode", ["agent_guard", "run_guard", "unread", "empty"])
+async def test_prepare_reply_rejects_unchecked_or_empty_text(mode: str) -> None:
+    @output_guardrail
+    def block(ctx: RunContextWrapper, agent: Agent, output: Any) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    steps = [] if mode == "unread" else [[read()]]
+    steps.append([assistant_message(" " if mode == "empty" else "Rejected.")])
+    assistant = Agent(
+        name="assistant",
+        model=ScriptedModel(steps),
+        output_guardrails=[block] if mode == "agent_guard" else [],
+    )
+    config = RunConfig(
+        tracing_disabled=True, output_guardrails=[block] if mode == "run_guard" else []
+    )
+    with pytest.raises(UserError if mode == "empty" else OutputGuardrailTripwireTriggered):
+        await background.prepare_reply(
+            assistant, history=[], agent_name="Inventory", output="In stock.", run_config=config
+        )
+
+
+async def test_prepare_reply_rejects_invalid_results_before_calling_the_model() -> None:
+    model = ScriptedModel([])
+    assistant = Agent(name="assistant", model=model)
+    for name, output in [(" ", "In stock."), ("Inventory", " "), ("Inventory", {"price": 100})]:
+        with pytest.raises(UserError):
+            await background.prepare_reply(assistant, history=[], agent_name=name, output=output)
+    with pytest.raises(UserError):
+        await background.prepare_reply(
+            assistant.clone(handoffs=[assistant]), history=[], agent_name="Inventory", output="Yes."
+        )
+    assert not model.calls
+
+
+async def test_rejects_run_options_that_can_change_tools_or_hide_the_result() -> None:
+    model = ScriptedModel([])
+    assistant = Agent(name="assistant", model=model)
+    for config in (
+        RunConfig(sandbox={}),
+        RunConfig(call_model_input_filter=lambda c: c.model_data),
+        RunConfig(model_settings={"extra_args": {"conversation": "other-chat"}}),
+    ):
+        with pytest.raises(UserError, match="sandbox|call_model_input_filter|extra_args"):
+            await background.prepare_reply(
+                assistant, history=[], agent_name="Inventory", output="Yes.", run_config=config
+            )
+    assert not model.calls
+
+
+async def test_saved_data_stays_out_of_redacted_guardrail_errors() -> None:
+    @output_guardrail
+    async def check(ctx: RunContextWrapper, agent: Agent, output: Any) -> GuardrailFunctionOutput:
+        checker = Agent(
+            name="Check", model=ScriptedModel([[assistant_message("invalid")]]), output_type=int
+        )
+        await Runner.run(checker, output, run_config=RunConfig(tracing_disabled=True))
+        pytest.fail("The checker must reject invalid structured output")
+
+    assistant = Agent(
+        name="Assistant",
+        model=ScriptedModel([[read()], [assistant_message("In stock.")]]),
+        output_guardrails=[check],
+    )
+    with pytest.raises(ModelBehaviorError) as raised:
+        await background.prepare_reply(
+            assistant,
+            history=[{"role": "user", "content": "private request"}],
+            agent_name="Inventory",
+            output="private result",
+        )
+    # The caller owns its own frame. A logger can capture locals from all SDK frames.
+    frames = traceback.TracebackException.from_exception(raised.value, capture_locals=True).stack
+    for frame in frames[1:]:
+        assert "private request" not in repr(frame.locals)
+        assert "private result" not in repr(frame.locals)
 
 
 class Channel:
@@ -60,6 +241,55 @@ class Channel:
         self.parts.clear()
         if len(self.replies) == self.expected:
             self.finished.set()
+
+
+async def test_neither_reply_path_replays_a_hosted_mcp_approval() -> None:
+    @input_guardrail(run_in_parallel=False)
+    def check(ctx: RunContextWrapper, agent: Agent, items: Any) -> GuardrailFunctionOutput:
+        pytest.fail("A guardrail must not receive the saved approval for another run.")
+
+    model = ScriptedModel([])
+    assistant = Agent(name="Assistant", model=model)
+    channel = Channel(1)
+    with closing(SQLiteSession("customer")) as session:
+        await session.add_items(
+            [
+                {"role": "user", "content": "Reserve my phone."},
+                {
+                    "type": "mcp_approval_request",
+                    "id": "mcpr_old",
+                    "server_label": "inventory",
+                    "name": "reserve",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "mcp_approval_response",
+                    "approval_request_id": "mcpr_old",
+                    "approve": True,
+                },
+                {"role": "assistant", "content": "Reserved."},
+            ]
+        )
+        history = await session.get_items()
+        with pytest.raises(UserError, match="MCP approval"):
+            await background.prepare_reply(
+                assistant.clone(input_guardrails=[check]),
+                history=history,
+                agent_name="Inventory",
+                output="Ready for pickup.",
+            )
+        with pytest.raises(UserError, match="MCP approval"):
+            await run_chat(
+                assistant,
+                [Agent(name="Inventory")],
+                session=session,
+                incoming=channel.incoming(),
+                send_text=channel.send_text,
+                finish_reply=channel.finish_reply,
+                max_tasks=1,
+            )
+        assert await session.get_items() == history
+    assert not model.calls and not channel.parts and not channel.replies
 
 
 async def test_two_results_wait_for_ack_and_share_context_and_settings_without_mutation() -> None:
@@ -360,8 +590,15 @@ async def test_broken_channel_stops_a_stalled_stream_and_surfaces_failure(
 @pytest.mark.parametrize("foreground", [True, False], ids=["supervisor", "specialist"])
 async def test_disconnect_waits_for_function_tool_cleanup_even_on_repeat_cancel(
     foreground: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     started, cleaning, release, cleaned = (asyncio.Event() for _ in range(4))
+    closed_after_cleanup: list[bool] = []
+
+    async def close(provider: MultiProvider) -> None:
+        closed_after_cleanup.append(cleaned.is_set())
+
+    monkeypatch.setattr(MultiProvider, "aclose", close)
 
     @tool
     async def lookup() -> str:
@@ -406,6 +643,7 @@ async def test_disconnect_waits_for_function_tool_cleanup_even_on_repeat_cancel(
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(owner, timeout=5)
             assert cleaned.is_set()
+            assert closed_after_cleanup == [True]
         finally:
             release.set()
             if not owner.done():
@@ -497,6 +735,10 @@ async def test_rejects_conflicting_tools_and_incompatible_agents_before_reading_
         """A lookup with a duplicate dispatch name."""
         return "unreachable"
 
+    class DynamicAssistant(Agent):
+        async def get_all_tools(self, run_context):
+            return [*await super().get_all_tools(run_context), lookup]
+
     async def incoming() -> AsyncIterator[str]:
         pytest.fail("Invalid configuration consumed a message.")
         yield "Check my bill."
@@ -510,6 +752,10 @@ async def test_rejects_conflicting_tools_and_incompatible_agents_before_reading_
             (supervisor.clone(tools=[lookup, lookup]), billing),
             (supervisor, billing.clone(name="  ")),
             (supervisor.clone(tool_use_behavior="stop_on_first_tool"), billing),
+            (supervisor.clone(hooks=AgentHooks()), billing),
+            (DynamicAssistant(name="assistant"), billing),
+            (supervisor.clone(model_settings=ModelSettings(extra_body={"input": []})), billing),
+            (supervisor, billing.clone(model_settings=ModelSettings(extra_body={"input": []}))),
             (supervisor, billing.clone(output_type=int)),
             (supervisor, billing.clone(handoffs=[supervisor])),
         ]:

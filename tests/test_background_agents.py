@@ -16,6 +16,7 @@ from agents import (
     UserError,
 )
 from agents.decorators import output_guardrail, tool
+from agents.extensions import background
 from agents.extensions.background import BackgroundAgents
 from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
 from examples.agent_patterns.background_agents import SpokenReplies, chat
@@ -148,6 +149,34 @@ async def test_supervisor_tools_queue_follow_ups_and_keep_child_history_isolated
     assert "First finding" in json.dumps(model.calls[1].input)
     assert "Second finding" in json.dumps(model.calls[2].input)
     assert await jobs.next_completed() is None
+
+
+async def test_update_during_successful_tool_cleanup_runs_before_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    drain = background._drain
+
+    async def hold_cleanup(tasks):
+        # A cancelled nested tool can outlive a successful run. Hold that boundary
+        # open deterministically so the update arrives after Runner.run returns.
+        cleaning.set()
+        await release.wait()
+        await drain(tasks)
+
+    monkeypatch.setattr(background, "_drain", hold_cleanup)
+    model = ScriptedModel([[assistant_message("First.")], [assistant_message("Revised.")]])
+    async with BackgroundAgents([Agent(name="billing", model=model)], max_runs=2) as jobs:
+        handle = jobs.start("billing", "Check my bill.")
+        try:
+            await asyncio.wait_for(cleaning.wait(), timeout=5)
+            jobs.update(handle.id, "Explain the increase.")
+        finally:
+            release.set()
+        assert await asyncio.wait_for(jobs.next_completed(), timeout=5) is handle
+        assert handle.result().final_output == "Revised."
+        assert model.calls[-1].input[-1]["content"] == "Explain the increase."
 
 
 async def test_task_ids_and_cancellation_are_scoped_to_one_conversation() -> None:
