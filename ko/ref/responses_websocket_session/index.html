@@ -2073,7 +2073,7 @@
         <p>Create a shared OpenAI Responses websocket session for multiple Runner calls.</p>
 <p>The helper returns a session object that injects one shared <code>RunConfig</code> backed by a
 websocket-configured <code>MultiProvider</code> with one shared <code>OpenAIProvider</code>. This preserves
-prefix-based model routing (for example <code>openai/gpt-4.1</code>) while keeping websocket
+prefix-based model routing (for example <code>openai/gpt-5.4-mini</code>) while keeping websocket
 connections warm across turns and nested agent-as-tool runs that inherit the same
 <code>run_config</code>.</p>
 <p>Use <code>openai_prefix_mode="model_id"</code> and/or <code>unknown_prefix_mode="model_id"</code> when the
@@ -2153,7 +2153,7 @@ websocket request is still in flight may force-close the shared connection.</p>
 </span><span id="__span-0-102"><a id="__codelineno-0-102" name="__codelineno-0-102"></a>
 </span><span id="__span-0-103"><a id="__codelineno-0-103" name="__codelineno-0-103"></a><span class="sd">    The helper returns a session object that injects one shared ``RunConfig`` backed by a</span>
 </span><span id="__span-0-104"><a id="__codelineno-0-104" name="__codelineno-0-104"></a><span class="sd">    websocket-configured ``MultiProvider`` with one shared ``OpenAIProvider``. This preserves</span>
-</span><span id="__span-0-105"><a id="__codelineno-0-105" name="__codelineno-0-105"></a><span class="sd">    prefix-based model routing (for example ``openai/gpt-4.1``) while keeping websocket</span>
+</span><span id="__span-0-105"><a id="__codelineno-0-105" name="__codelineno-0-105"></a><span class="sd">    prefix-based model routing (for example ``openai/gpt-5.4-mini``) while keeping websocket</span>
 </span><span id="__span-0-106"><a id="__codelineno-0-106" name="__codelineno-0-106"></a><span class="sd">    connections warm across turns and nested agent-as-tool runs that inherit the same</span>
 </span><span id="__span-0-107"><a id="__codelineno-0-107" name="__codelineno-0-107"></a><span class="sd">    ``run_config``.</span>
 </span><span id="__span-0-108"><a id="__codelineno-0-108" name="__codelineno-0-108"></a>
