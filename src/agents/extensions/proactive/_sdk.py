@@ -937,7 +937,8 @@ async def run_text(
         if owns_provider:
             stack.push_async_callback(_close_runner_owned_model_provider, config.model_provider)
         _check_text_run(agent, text, tools, config)
-        turn_agent = agent.clone(tools=[*agent.tools, *tools])
+        host_tools = tuple(agent.tools)
+        turn_agent = agent.clone(tools=[*host_tools, *tools])
         app_filter = config.call_model_input_filter
         combine = config.session_input_callback
         payload = json.dumps({"untrusted_data": view}, ensure_ascii=False, allow_nan=False)
@@ -948,6 +949,12 @@ async def run_text(
 
         def is_foreground(candidate: object) -> bool:
             return candidate is turn_agent and owner is not None and current_checked_run() is owner
+
+        def original_tool_owner(candidate: object, tool: Tool) -> Agent[Any] | None:
+            # Hooks can add their own tools to the clone. Only copied functions have two owners.
+            if is_foreground(candidate) and any(original is tool for original in host_tools):
+                return agent
+            return None
 
         async def track_input(
             old: list[TResponseInputItem], new: list[TResponseInputItem]
@@ -1006,13 +1013,16 @@ async def run_text(
             at_dispatch = _track_message(checked.input, text, position)
             return checked
 
+        turn_filter = _turn_filter(with_view, checks, is_foreground, proposals)
+        turn_filter.original_tool_owner = original_tool_owner
+        stack.callback(setattr, turn_filter, "original_tool_owner", None)
         # RunConfig enables tracing by default. Require explicit tracing for personal data.
         config = replace(
             config,
             session_input_callback=(
                 track_input if callable(combine) or (combine is None and history) else combine
             ),
-            call_model_input_filter=_turn_filter(with_view, checks, is_foreground, proposals),
+            call_model_input_filter=turn_filter,
             tool_name_collision_policy="error",
             tracing_disabled=config.tracing_disabled or config.tracing is None,
             trace_include_sensitive_data=False,

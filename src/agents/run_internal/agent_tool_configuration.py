@@ -129,7 +129,11 @@ class TurnFunction:
             if source is None and isinstance(tool.on_invoke_tool, _MCPPolicyInvoker):
                 source = sources.get(tool.on_invoke_tool.configured_tool_id)
         # Live discovery can supply a function that was never in Agent.tools.
-        self.configured = source is not None
+        self.owners: tuple[AgentBase[Any], ...] = ()
+        if source is not None and agent is not None:
+            resolve = checked.original_tool_owner
+            original = resolve(agent, source) if resolve is not None else None
+            self.owners = (agent,) if original is None else (agent, original)
         self.tool = source if source is not None else tool
         self.enabled = self.tool.is_enabled
 
@@ -137,10 +141,8 @@ class TurnFunction:
         if (
             self.enabled is False
             or self.tool.is_enabled is not self.enabled
-            or (
-                self.configured
-                and self.agent is not None
-                and not any(current is self.tool for current in self.agent.tools)
+            or not all(
+                any(current is self.tool for current in owner.tools) for owner in self.owners
             )
         ):
             self.start_blocked = True

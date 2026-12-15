@@ -186,7 +186,9 @@ Before retrying a tool on an SDK-managed connection, the extension lists tools a
 
 Cancelling the turn stops a pending retry. An MCP connection can signal a disconnect by cancelling a single request. The SDK can retry that request under the server's retry policy. If an exception group includes cancellation, the extension stops the retry.
 
-On an SDK-managed connection, the runner rechecks a prefetched tool's `is_enabled` callback before each attempt, including after a wait for the shared connection. Keep the callback short. It can read from this server or another server. Await those reads in the callback. Cancelling the callback stops the turn without a transport retry.
+On an SDK-managed connection, the runner rechecks a prefetched tool's `is_enabled` callback before each attempt, including after a wait for the shared connection. Cancelling the callback stops the turn without a transport retry.
+
+Keep the callback short and safe to repeat. It can await a read from this server or another one. For example, it can call `await server.call_tool("availability", {"date": date})` to look up free slots. Your app controls permission for that lookup. Finish it before returning. Don't book a slot or start another assistant turn in the callback.
 
 MCP v1 over Streamable HTTP sends one request at a time. If another read still needs the connection when the callback returns, the SDK waits and checks permission again. After four such conflicts it stops the turn with `UserError`. Use a separate connection for continuous reads, especially if your task factory changes Python context.
 
@@ -198,7 +200,9 @@ Make `is_enabled` safe to call more than once. The extension checks the conversa
 
 The runner checks the whole batch before starting any tool, even when a response mixes functions and other tools. It checks the selected function again when its turn comes, including after an earlier tool changes the app context. It can repeat the check after input validation, a child input builder or an MCP metadata callback.
 
-Keep the selected function in `Agent.tools` until it starts. Removing it, replacing it with a copy or setting `is_enabled=False` stops the call. This applies to prefetched MCP tools even when the agent adds an approval policy. Live discovery does not require an entry in `Agent.tools`.
+Keep the selected function in `Agent.tools` until it starts. For a function you supplied, the extension checks both your original agent and the copy that hooks receive. Removing the function from either list, replacing it with a copy or setting `is_enabled=False` stops the call. This also applies to prefetched MCP tools with an approval policy.
+
+If a start hook adds a function to the copy, only the copy needs to keep it. Live discovery does not require an entry in `Agent.tools`.
 
 For a synchronous function, the callback runs on the event loop. The worker checks the selected instance and its `is_enabled` setting before calling the handler. It does not run the callback again. Check permission at the destination for any external action.
 

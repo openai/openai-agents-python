@@ -70,6 +70,9 @@ class _CheckedInputFilter:
     on_pending_approval: Callable[[], None]
     check_final_message: Callable[[ResponseOutputMessage], None]
     on_renewal_failure: Callable[[str], None] | None = field(default=None, kw_only=True)
+    original_tool_owner: Callable[[object, Tool], Agent[Any] | None] | None = field(
+        default=None, kw_only=True
+    )
 
     def __call__(self, call: CallModelData[Any]) -> Awaitable[ModelInputData]:
         return self.apply(call)

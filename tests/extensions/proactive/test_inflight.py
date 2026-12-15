@@ -1409,6 +1409,38 @@ class ForwardingServer(FakeMCPServer):
         return await asyncio.create_task(self.server.call_tool(*args, **kwargs))
 
 
+async def test_mcp_permission_can_call_a_lookup_on_the_same_connection(tmp_path: Path) -> None:
+    app = Assistant(tmp_path / "state")
+    peer = Peer()
+    peer.tools.append({**peer.tools[0], "name": "availability"})
+    async with peer.server() as server:
+        agent = Agent(name="Calendar", mcp_servers=[server])
+        record, _ = await agent.get_mcp_tools(RunContextWrapper(None))
+        assert isinstance(record, FunctionTool)
+
+        async def available(*args: Any) -> bool:
+            result = await server.call_tool("availability", {"ref": "lookup"})
+            return bool(result.content)
+
+        record.is_enabled = available
+        call = function_call("record", {"ref": "booking"}, call_id="one")
+        model = ScriptedModel([[call], [assistant_message("done")]])
+        receipt = await asyncio.wait_for(
+            app.run(
+                Agent(name="Travel", model=model, tools=[record]),
+                "Book",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            ),
+            timeout=5,
+        )
+
+    assert receipt.output == "done"
+    assert peer.effects[0] == "lookup"
+    assert peer.effects.count("booking") == 1
+
+
 async def test_mcp_checks_can_read_each_others_server(tmp_path: Path) -> None:
     app = Assistant(tmp_path / "state")
     peers = Peer(), Peer()

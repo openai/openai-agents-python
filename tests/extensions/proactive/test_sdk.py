@@ -491,6 +491,34 @@ async def test_queued_function_uses_current_enablement(checked: bool) -> None:
         assert calls == ["pause", "send"]
 
 
+@pytest.mark.parametrize("change", ["remove", "replace", "retain"])
+async def test_assistant_rechecks_the_callers_function(change: str) -> None:
+    calls: list[str] = []
+
+    @tool
+    def lookup() -> str:
+        calls.append("lookup")
+        return "open"
+
+    def select(call: ModelCall) -> ModelStep:
+        if change == "remove":
+            agent.tools.clear()
+        else:
+            agent.tools = [copy(lookup) if change == "replace" else lookup]
+        return ModelStep(output=[function_call("lookup", {}, call_id="one")])
+
+    model = ScriptedModel([ModelStep.respond(select), [assistant_message("done")]])
+    agent = Agent[Any](name="Support", model=model, tools=[lookup])
+    turn = run_text(agent, "Check", history=[], session_id="case", view={}, tools=[read_note])
+    if change == "retain":
+        assert await turn == ("done", True)
+        assert calls == ["lookup"]
+    else:
+        with pytest.raises(ModelBehaviorError):
+            await turn
+        assert not calls and len(model.calls) == 1
+
+
 @pytest.mark.parametrize("source", ["configured", "prefetched", "policy", "discovered"])
 @pytest.mark.parametrize("stage", ["model", "tool", "disable"])
 async def test_checked_tools_keep_their_configured_source(source: str, stage: str) -> None:

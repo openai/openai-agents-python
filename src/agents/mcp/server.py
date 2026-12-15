@@ -1243,7 +1243,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         func: Callable[[], Awaitable[T]],
         *,
         session: ClientSession | None = None,
-        for_call: bool = False,
+        checked_call: bool = False,
         before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> T:
         async def send() -> T:
@@ -1276,12 +1276,12 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 await before_send()
             return await send()
 
-        # A permission callback can read from this server or another server
-        # checking a call of its own. Serialize reads on the wire, but don't
-        # queue them behind the callback that needs their results.
+        # An eligibility callback can read from this server or another one
+        # with call_tool. Keep checked and approved calls in line, but don't
+        # queue a lookup behind the callback waiting for it.
         if (
             self._checking_call
-            and not for_call
+            and not checked_call
             # A custom task factory can drop the marker on a gathered read.
             and (_checking_tool.get() or asyncio.get_running_loop().get_task_factory() is not None)
         ):
@@ -2262,14 +2262,16 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                     await refresh()
                 return await dispatch()
 
-            return await self._maybe_serialize_request(attempt, session=session, for_call=True)
+            return await self._maybe_serialize_request(
+                attempt, session=session, checked_call=digest is not None
+            )
 
         # An application predicate can use this session itself. Only hold the
         # transport lock for discovery and the final checked send, not the predicate.
         if needs_listing():
             await self._maybe_serialize_request(refresh, session=session)
         return await self._maybe_serialize_request(
-            dispatch, session=session, for_call=True, before_send=recheck
+            dispatch, session=session, checked_call=True, before_send=recheck
         )
 
     def _validate_required_parameters(
