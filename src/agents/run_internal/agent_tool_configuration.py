@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from ..exceptions import UserError
 from ..tool import Tool
+from ..util._asyncio_tasks import _RunVar
 
 if TYPE_CHECKING:
     from ..agent import AgentBase
@@ -28,7 +28,7 @@ class _ToolConfigurationRun:
     closed: bool = False
 
 
-_current_run: ContextVar[_ToolConfigurationRun | None] = ContextVar(
+_current_run: _RunVar[_ToolConfigurationRun | None] = _RunVar(
     "agent_tool_configuration_run", default=None
 )
 _resolutions: dict[int, list[_ToolResolution]] = {}

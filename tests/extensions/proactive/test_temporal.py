@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import shutil
 from collections.abc import AsyncIterator, Awaitable, Callable
-from pathlib import Path
 
 import pytest
 
@@ -86,13 +85,12 @@ async def test_poll_requires_positive_integers(interval: int, limit: int | None)
 
 
 @pytest.fixture
-async def temporal_client(tmp_path: Path) -> AsyncIterator[Client]:
+async def temporal_client() -> AsyncIterator[Client]:
     cli = shutil.which("temporal")
     if cli is None:
         pytest.skip("The local Temporal CLI is not installed")
     async with await WorkflowEnvironment.start_local(
         dev_server_existing_path=cli,
-        dev_server_database_filename=str(tmp_path / "temporal.sqlite"),
         dev_server_log_level="error",
     ) as env:
         yield env.client

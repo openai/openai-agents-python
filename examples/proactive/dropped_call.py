@@ -62,6 +62,9 @@ async def scenario(path: Path, *, restored: bool) -> None:
             scope == owner
             and changes.memories == (MemoryEdit(key="contact", value="text"),)
             and len(changes.checks) == 1
+            and changes.checks[0].state == "pending"
+            and changes.checks[0].revision == 1
+            and changes.checks[0].timezone == "UTC"
             and changes.checks[0].condition == condition
             and changes.checks[0].due_at == deadline
             and not changes.checks[0].supersede_on_reply

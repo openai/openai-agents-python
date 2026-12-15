@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NoReturn
@@ -138,6 +140,7 @@ async def test_process_exit_before_or_after_external_effect(
 
     early = await drain()
     assert not early and not await worker.unresolved(OWNER)
+    assert not await worker.unresolved_scopes()
     now += timedelta(seconds=31)
     recovery = await drain()
     if stage == "evaluation":
@@ -145,13 +148,68 @@ async def test_process_exit_before_or_after_external_effect(
         assert sent == [check.occurrence_id]
     else:
         assert not recovery
-        (held,) = await worker.unresolved(OWNER)
+        (owner,) = await worker.unresolved_scopes()
+        assert owner == OWNER
+        (held,) = await worker.unresolved(owner)
         assert held.occurrence_id == (tmp_path / "destination").read_text()
         await worker.reconcile(OWNER, held, delivered=True)
         assert not sent
     repeat = await drain()
     assert not repeat and not await worker.unresolved(OWNER)
+    assert not await worker.unresolved_scopes()
     assert (await original.checks(OWNER))[0].state == "delivered"
+
+
+async def test_interrupted_send_detects_a_profile_rollback_across_cases(tmp_path: Path) -> None:
+    path = tmp_path / "state"
+    now = START
+    app = Assistant(path, clock=lambda: now)
+    chat = OWNER.model_copy(update={"case": "chat"})
+    model = ScriptedModel([[assistant_message("Email")]])
+
+    async def ask(request_id: str) -> None:
+        await app.run(
+            Agent(name="Support", model=model),
+            "How should I contact you?",
+            scope=chat,
+            channel="chat",
+            request_id=request_id,
+        )
+
+    await app.set_memory(chat, "contact", "email", source_id="save", expected_revision=0)
+    await ask("old")
+    with closing(sqlite3.connect(path)) as db:
+        before = db.execute("SELECT profile, generation FROM people").fetchone()
+    await app.set_memory(chat, "contact", None, source_id="forget", expected_revision=1)
+    await app.schedule(
+        OWNER, request_id="check", when=DUE, timezone="UTC", condition="Status changed"
+    )
+    await crash(tmp_path, "delivery", 73)
+    now = DUE + timedelta(seconds=31)
+    (held,) = await app.unresolved(OWNER)
+
+    # Only the reservation records a newer profile. No turn followed the deletion.
+    with closing(sqlite3.connect(path)) as db, db:
+        current = db.execute("SELECT profile, generation FROM people").fetchone()
+        db.execute("UPDATE people SET profile=?, generation=?", before)
+    app = Assistant(path, clock=lambda: now)
+    with pytest.raises(sqlite3.DatabaseError):
+        await app.unresolved(OWNER)
+    for delivered in (False, True):
+        with pytest.raises(sqlite3.DatabaseError):
+            await app.reconcile(OWNER, held, delivered=delivered)
+    for request_id in ("old", "new"):
+        with pytest.raises(sqlite3.DatabaseError):
+            await ask(request_id)
+    assert len(model.calls) == 1
+
+    # A later edit can legitimately make the held attempt older than the profile.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE people SET profile=?, generation=?", current)
+    await app.set_memory(chat, "contact", "sms", source_id="update", expected_revision=2)
+    assert await app.unresolved(OWNER) == [held]
+    await app.reconcile(OWNER, held, delivered=True)
+    assert (await app.checks(OWNER))[0].state == "delivered"
 
 
 if __name__ == "__main__":

@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
+import traceback
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
@@ -24,10 +28,12 @@ from agents.extensions.proactive import (
     DeliveryResult,
     Outcome,
     Scope,
+    _store,
     decide,
 )
 from agents.extensions.proactive._store import Store, Ticket
 from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
+from tests.extensions.proactive.test_turns import assert_redacted
 
 OWNER = Scope(tenant="a/b", user="c", case="phone")
 NEIGHBOR = Scope(tenant="a", user="b/c", case="phone")
@@ -97,18 +103,23 @@ async def reply(assistant: Assistant, note: str = "Updated") -> None:
     )
 
 
-@pytest.mark.parametrize("replied", [False, True])
-async def test_cancellation_before_dispatch_releases_only_an_unstarted_send(
-    host: Host, monkeypatch: pytest.MonkeyPatch, replied: bool
+@pytest.mark.parametrize("change", ["none", "reply", "invalid_summary"])
+async def test_cancellation_before_dispatch_preserves_pending_work(
+    host: Host, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     check = await host.schedule(unanswered=True)
     host.now += MINUTE
+    replied = change == "reply"
+    invalid = change == "invalid_summary"
+    if invalid:
+        with closing(sqlite3.connect(host.path)) as db, db:
+            db.execute("UPDATE cases SET summary=?", ('{"invalid":"summary-marker"}',))
     reserved, proceed = threading.Event(), threading.Event()
     finish = Store.finish
 
     def pause(store: Store, ticket: Ticket, state: str, delivery: Delivery | None = None) -> bool:
         result = finish(store, ticket, state, delivery)
-        assert result and state == "sending"
+        assert result and state == ("retry" if invalid else "sending")
         reserved.set()
         released = proceed.wait(timeout=8)
         assert released
@@ -126,11 +137,16 @@ async def test_cancellation_before_dispatch_releases_only_an_unstarted_send(
             await asyncio.sleep(0)
         finally:
             proceed.set()
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError) as caught:
             await task
+        assert_redacted(caught.value, "summary-marker")
     assert not host.sent
     checks = await host.open().checks(OWNER)
     assert checks[0].state == ("superseded" if replied else "pending")
+    if invalid:
+        with closing(sqlite3.connect(host.path)) as db, db:
+            db.execute("UPDATE cases SET summary=NULL")
+        host.now += MINUTE
     retry = await host.drain()
     assert retry == ([] if replied else [Outcome(check.occurrence_id, "delivered")])
     assert len(host.sent) == (0 if replied else 1)
@@ -227,9 +243,13 @@ async def test_all_check_tools_see_proposals_in_one_turn(host: Host) -> None:
 
 
 @pytest.mark.parametrize("reschedule", [False, True])
+@pytest.mark.parametrize("during_write", [False, True])
 async def test_expired_deadline_rolls_back_the_entire_approved_turn(
-    host: Host, reschedule: bool
+    host: Host, reschedule: bool, during_write: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    before = await host.assistant.set_memory(
+        OWNER, "private", "profile-marker", source_id="initial", expected_revision=0
+    )
     original = await host.schedule(unanswered=True)
     when = (host.now + timedelta(seconds=2)).isoformat()
     change = (
@@ -245,33 +265,56 @@ async def test_expired_deadline_rolls_back_the_entire_approved_turn(
             call_id="time",
         )
     )
+    later = function_call(
+        "schedule_check",
+        {
+            "when": (host.now + MINUTE).isoformat(),
+            "timezone": "UTC",
+            "condition": "Later",
+            "supersede_on_reply": False,
+        },
+        call_id="later",
+    )
     model = ScriptedModel(
         [
             [function_call("remember", {"key": "tone", "value": "brief"}, call_id="memory")],
-            [change],
+            [change, later],
             [assistant_message("Proposed a reminder")],
         ]
     )
 
+    if during_write:
+        put = _store._put
+
+        def write_then_advance(*args: Any, **kwargs: Any) -> None:
+            put(*args, **kwargs)
+            host.now += timedelta(seconds=3)
+
+        monkeypatch.setattr(_store, "_put", write_then_advance)
+
     async def approve(scope: Scope, changes: Changes) -> bool:
-        host.now += timedelta(seconds=3)
+        if not during_write:
+            host.now += timedelta(seconds=3)
         return True
 
-    with pytest.raises(ValueError, match="future"):
+    with pytest.raises(ValueError, match="future") as error:
         await host.assistant.run(
             Agent(name="Chat", model=model),
             "Remind me",
             scope=OWNER,
             channel="chat",
             request_id="edit",
+            memory_keys=["tone"],
             approve=approve,
         )
+    assert_redacted(error.value, "profile-marker")
+    assert_redacted(error.value, "Remind me")
     checks = await host.open().checks(OWNER)
     assert checks == [original]
     history = await host.open().history(OWNER, "chat")
     assert not history
     profile = await host.open().profile(OWNER)
-    assert not profile.notes
+    assert profile == before
 
 
 def require_new_york() -> None:
@@ -345,6 +388,10 @@ async def test_fall_back_offsets_select_distinct_instants(host: Host) -> None:
 @pytest.mark.parametrize("action", ["silent", "notify", "request_approval"])
 async def test_fresh_typed_decisions_never_enter_visible_history(host: Host, action: str) -> None:
     check = await host.schedule()
+    await host.assistant.set_memory(
+        OWNER, "address", "private-marker", source_id="a", expected_revision=0
+    )
+    await host.assistant.set_memory(OWNER, "tone", "brief", source_id="b", expected_revision=1)
     await reply(host.assistant, note="Test failed")
     before = await host.assistant.history(OWNER, "chat")
     host.now += MINUTE
@@ -352,7 +399,7 @@ async def test_fresh_typed_decisions_never_enter_visible_history(host: Host, act
     model = ScriptedModel([[assistant_message(json.dumps(answer))]])
 
     async def evaluate(view: CheckView) -> Decision:
-        return await decide(view, facts={"service": "offline"}, model=model)
+        return await decide(view, facts={"service": "offline"}, model=model, memory_keys=["tone"])
 
     outcomes = await host.open().drain_due(
         authorize=host.authorize,
@@ -363,6 +410,8 @@ async def test_fresh_typed_decisions_never_enter_visible_history(host: Host, act
     assert call.output_schema and not call.tools and not call.handoffs
     assert len(call.input) == 1 and "private reply" not in str(call.input)
     observed = json.loads(call.input[0]["content"])
+    assert observed["preferences"] == {"tone": "brief"}
+    assert "private-marker" not in str(call.input)
     assert observed["facts"] == {"service": "offline"}
     assert observed["recent_case_notes"] == ["Test failed"]
     if action == "silent":
@@ -397,7 +446,12 @@ async def test_revocation_before_read_or_delivery(host: Host, revoke_after_revie
     host.now += MINUTE
 
     async def authorize(scope: Scope, job: Check, decision: Decision | None) -> bool:
-        return revoke_after_review and decision is None
+        if revoke_after_review and decision is None:
+            return True
+        await host.open().set_memory(
+            scope, "contact", "none", source_id="revoked", expected_revision=0
+        )
+        return False
 
     outcomes = await host.open().drain_due(
         authorize=authorize,
@@ -409,6 +463,85 @@ async def test_revocation_before_read_or_delivery(host: Host, revoke_after_revie
     assert not host.sent
     repeat = await host.drain()
     assert not repeat
+
+
+async def test_denial_cannot_close_a_replacement_revision(host: Host) -> None:
+    check = await host.schedule()
+    host.now += MINUTE
+
+    async def revoke(scope: Scope, job: Check, decision: Decision | None) -> bool:
+        await host.open().reschedule(
+            scope, job.id, job.revision, when=host.now + MINUTE, timezone="UTC"
+        )
+        return False
+
+    outcomes = await host.open().drain_due(
+        authorize=revoke, evaluate=host.evaluate, deliver=host.deliver
+    )
+    assert outcomes == [Outcome(check.occurrence_id, "stale")]
+    (current,) = await host.assistant.checks(OWNER)
+    assert current.revision == 2 and current.state == "pending"
+
+
+async def test_cancel_during_evaluation_discards_the_proposal_before_authorization(
+    host: Host,
+) -> None:
+    check = await host.schedule()
+    host.now = check.due_at
+
+    async def evaluate(view: CheckView) -> Decision:
+        await host.open().cancel(view.scope, check.id, check.revision)
+        return Decision(action="request_approval", message="Obsolete proposal")
+
+    outcomes = await host.open().drain_due(
+        authorize=host.authorize, evaluate=evaluate, deliver=host.deliver
+    )
+    assert outcomes == [Outcome(check.occurrence_id, "stale")]
+    assert host.authorizations == [None]
+    assert not host.sent
+    (current,) = await host.open().checks(OWNER)
+    assert current.state == "cancelled"
+
+
+@pytest.mark.parametrize("phase", ["silent", "propose", "authorize", "retry"])
+async def test_clock_rollback_leaves_the_check_pending(host: Host, phase: str) -> None:
+    check = await host.schedule()
+    host.now = check.due_at
+    if phase == "retry":
+
+        async def fail(view: CheckView) -> Decision:
+            raise ConnectionError
+
+        result = await host.open().drain_due(
+            authorize=host.authorize, evaluate=fail, deliver=host.deliver
+        )
+        assert result == [Outcome(check.occurrence_id, "retry", "ConnectionError")]
+        host.now += timedelta(seconds=30)
+        host.authorizations.clear()
+    eligible = host.now
+
+    async def evaluate(view: CheckView) -> Decision:
+        if phase != "authorize":
+            host.now -= timedelta(seconds=1)
+        return SILENT if phase == "silent" else NOTIFY
+
+    async def authorize(scope: Scope, job: Check, decision: Decision | None) -> bool:
+        if phase == "authorize" and decision is not None:
+            host.now -= timedelta(seconds=1)
+        return await host.authorize(scope, job, decision)
+
+    outcomes = await host.open().drain_due(
+        authorize=authorize, evaluate=evaluate, deliver=host.deliver
+    )
+    assert outcomes == [Outcome(check.occurrence_id, "stale")]
+    assert host.authorizations == ([None, NOTIFY] if phase == "authorize" else [None])
+    assert not host.sent
+    early = await host.drain()
+    assert not early
+    host.now = eligible
+    retry = await host.drain()
+    assert retry == [Outcome(check.occurrence_id, "delivered")]
+    assert len(host.sent) == 1
 
 
 @pytest.mark.parametrize("change", ["reply", "cancel", "reschedule", "profile", "summary"])
@@ -525,7 +658,8 @@ async def test_duplicate_workers_claim_each_occurrence_once(host: Host) -> None:
     assert len(host.observations) == len(scheduled)
 
 
-async def test_a_failing_check_does_not_monopolize_a_small_batch(host: Host) -> None:
+@pytest.mark.parametrize("expired", [False, True])
+async def test_a_failing_check_does_not_monopolize_a_small_batch(host: Host, expired: bool) -> None:
     earlier = await host.schedule()
     later = await host.assistant.schedule(
         OWNER,
@@ -538,6 +672,8 @@ async def test_a_failing_check_does_not_monopolize_a_small_batch(host: Host) -> 
 
     async def evaluate(view: CheckView) -> Decision:
         if view.check == earlier:
+            if expired:
+                host.now += MINUTE
             raise ConnectionError
         return SILENT
 
@@ -547,10 +683,62 @@ async def test_a_failing_check_does_not_monopolize_a_small_batch(host: Host) -> 
         )
 
     first = await scan()
-    assert first == [Outcome(earlier.occurrence_id, "retry", "ConnectionError")]
+    assert first == [
+        Outcome(earlier.occurrence_id, "stale")
+        if expired
+        else Outcome(earlier.occurrence_id, "retry", "ConnectionError")
+    ]
     host.now += MINUTE
     second = await scan()
     assert second == [Outcome(later.occurrence_id, "silent")]
+
+
+async def test_requeue_after_confirmed_non_delivery_yields_to_other_overdue_work(
+    host: Host,
+) -> None:
+    earlier = await host.schedule()
+    later = await host.assistant.schedule(
+        NEIGHBOR, request_id="later", when=START + 2 * MINUTE, timezone="UTC", condition="Due"
+    )
+    host.now = later.due_at
+
+    async def uncertain(intent: Delivery) -> DeliveryResult:
+        return "uncertain"
+
+    async def scan() -> list[Outcome]:
+        return await host.open().drain_due(
+            authorize=host.authorize, evaluate=host.evaluate, deliver=uncertain, limit=1
+        )
+
+    first = await scan()
+    assert first == [Outcome(earlier.occurrence_id, "uncertain")]
+    (held,) = await host.assistant.unresolved(OWNER)
+    await host.open().reconcile(OWNER, held, delivered=False)
+    second = await scan()
+    assert second == [Outcome(later.occurrence_id, "denied")]
+    last = await host.drain()
+    assert last == [Outcome(earlier.occurrence_id, "delivered")]
+
+
+async def test_clock_rollback_cannot_restore_an_expired_turn_after_a_check_edit(host: Host) -> None:
+    check = await host.schedule()
+
+    async def respond(call: ModelCall) -> ModelStep:
+        host.now += timedelta(seconds=11)
+        await host.open().cancel(OWNER, check.id, check.revision)
+        host.now -= timedelta(seconds=2)
+        return ModelStep(output=[assistant_message("The check is still pending.")])
+
+    with pytest.raises(Conflict):
+        await host.assistant.run(
+            Agent(name="Chat", model=ScriptedModel([ModelStep.respond(respond)])),
+            "Is the check pending?",
+            scope=OWNER,
+            channel="chat",
+            request_id="question",
+        )
+    assert not await host.assistant.history(OWNER, "chat")
+    assert (await host.assistant.checks(OWNER))[0].state == "cancelled"
 
 
 async def test_pre_send_failure_defers_without_starving_other_work(host: Host) -> None:
@@ -575,6 +763,153 @@ async def test_pre_send_failure_defers_without_starving_other_work(host: Host) -
     assert retry == [Outcome(scheduled[0].occurrence_id, "delivered")]
 
 
+async def test_held_delivery_discovery_lists_each_owner_once_without_payloads(host: Host) -> None:
+    for scope, request in ((OWNER, "one"), (NEIGHBOR, "one"), (OWNER, "two")):
+        await host.assistant.schedule(
+            scope, request_id=request, when=START + MINUTE, timezone="UTC", condition="private"
+        )
+    host.now += MINUTE
+
+    async def authorize(scope: Scope, check: Check, decision: Decision | None) -> bool:
+        return scope in (OWNER, NEIGHBOR)
+
+    async def uncertain(intent: Delivery) -> DeliveryResult:
+        return "uncertain"
+
+    outcomes = await host.open().drain_due(
+        authorize=authorize, evaluate=host.evaluate, deliver=uncertain
+    )
+    assert [o.state for o in outcomes] == ["uncertain"] * 3
+    assert await host.open().unresolved_scopes() == [NEIGHBOR, OWNER]
+    for held in await host.assistant.unresolved(OWNER):
+        await host.assistant.reconcile(OWNER, held, delivered=True)
+    assert await host.open().unresolved_scopes() == [NEIGHBOR]
+
+
+@pytest.mark.parametrize("field", ["owner", "attempt", "condition", "future_revision"])
+async def test_restored_delivery_must_match_its_row(host: Host, field: str) -> None:
+    await host.schedule()
+    host.now += MINUTE
+
+    async def hold(intent: Delivery) -> DeliveryResult:
+        return "uncertain"
+
+    await host.assistant.drain_due(authorize=host.authorize, evaluate=host.evaluate, deliver=hold)
+    (held,) = await host.assistant.unresolved(OWNER)
+    data = held.model_dump(mode="json")
+    if field == "owner":
+        data["scope"] = NEIGHBOR.model_dump()
+    elif field == "attempt":
+        data["attempt_id"] = "other"
+    elif field == "future_revision":
+        data["case_revision"] = held.case_revision + 1
+    else:
+        data["check"]["condition"] = "stored-marker"
+    with closing(sqlite3.connect(host.path)) as db, db:
+        db.execute("UPDATE checks SET delivery=?", (json.dumps(data),))
+
+    assert await host.open().unresolved_scopes() == [OWNER]
+    with pytest.raises(sqlite3.DatabaseError) as caught:
+        await host.open().unresolved(OWNER)
+    assert_redacted(caught.value, "stored-marker")
+    with pytest.raises(sqlite3.DatabaseError):
+        await host.open().reconcile(OWNER, held, delivered=True)
+    assert (await host.assistant.checks(OWNER))[0].state == "uncertain"
+
+
+async def test_pending_check_cannot_overwrite_a_restored_reservation(host: Host) -> None:
+    check = await host.schedule()
+    host.now += MINUTE
+
+    async def hold(intent: Delivery) -> DeliveryResult:
+        return "uncertain"
+
+    await host.assistant.drain_due(authorize=host.authorize, evaluate=host.evaluate, deliver=hold)
+    (held,) = await host.assistant.unresolved(OWNER)
+    with closing(sqlite3.connect(host.path)) as db, db:
+        db.execute("UPDATE checks SET state='pending'")
+    host.authorizations.clear()
+    with pytest.raises(sqlite3.DatabaseError):
+        await host.drain()
+    with pytest.raises(sqlite3.DatabaseError):
+        await host.assistant.cancel(OWNER, check.id, check.revision)
+    assert not host.authorizations and not host.sent
+    with closing(sqlite3.connect(host.path)) as db, db:
+        db.execute("UPDATE checks SET state='uncertain'")
+    assert await host.open().unresolved(OWNER) == [held]
+
+
+@pytest.mark.parametrize("record", ["check", "profile", "missing_profile", "future_turn"])
+async def test_invalid_revision_prevents_reserving_a_send(host: Host, record: str) -> None:
+    await host.schedule()
+    if record == "future_turn":
+        await reply(host.assistant)
+    with closing(sqlite3.connect(host.path)) as db, db:
+        if record == "check":
+            db.execute("UPDATE checks SET revision=0")
+        elif record == "missing_profile":
+            db.execute("DELETE FROM people")
+        elif record == "future_turn":
+            db.execute("UPDATE cases SET seq=0")
+        else:
+            db.execute("UPDATE people SET profile=?", ('{"revision":-1,"notes":{}}',))
+    host.now += MINUTE
+    with pytest.raises(sqlite3.DatabaseError):
+        await host.drain()
+    assert not host.authorizations and not host.sent
+
+
+async def test_invalid_stored_note_stops_worker_before_evaluation(host: Host) -> None:
+    await reply(host.assistant)
+    await host.schedule()
+    with closing(sqlite3.connect(host.path)) as db, db:
+        db.execute("UPDATE turns SET note=?", ("x" * 2049,))
+    host.now += MINUTE
+    (outcome,) = await host.drain()
+    assert outcome.state == "retry" and outcome.error_type == "DatabaseError"
+    assert not host.observations and not host.sent
+
+
+async def test_repeated_cancellation_during_delivery_drops_the_message_and_holds_the_send(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check = await host.schedule()
+    host.now += MINUTE
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    settle = Store.settle
+
+    async def deliver(intent: Delivery) -> DeliveryResult:
+        host.sent.append(intent)
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("Expected cancellation")
+
+    def cancel_again(store: Store, ticket: Ticket, result: DeliveryResult) -> None:
+        loop.call_soon_threadsafe(task.cancel)
+        settle(store, ticket, result)
+
+    monkeypatch.setattr(Store, "settle", cancel_again)
+    task = asyncio.create_task(
+        host.open().drain_due(authorize=host.authorize, evaluate=host.evaluate, deliver=deliver)
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await task
+    assert_redacted(caught.value, check.condition)
+    error: BaseException | None = caught.value
+    while error is not None:
+        for frame, _ in traceback.walk_tb(error.__traceback__):
+            assert frame.f_code is not deliver.__code__
+        error = error.__context__
+
+    assert (await host.open().checks(OWNER))[0].state == "uncertain"
+    assert not await host.drain()
+    assert len(host.sent) == 1
+    assert await host.open().unresolved(OWNER) == host.sent
+
+
 @pytest.mark.parametrize("confirmed", [True, False])
 async def test_unknown_send_requires_explicit_reconciliation(host: Host, confirmed: bool) -> None:
     check = await host.schedule()
@@ -596,6 +931,9 @@ async def test_unknown_send_requires_explicit_reconciliation(host: Host, confirm
     assert not others
     (held,) = await host.open().unresolved(OWNER)
     assert held.occurrence_id == check.occurrence_id
+    altered = held.model_copy(update={"case_revision": held.case_revision + 1})
+    with pytest.raises(Conflict):
+        await host.open().reconcile(OWNER, altered, delivered=confirmed)
     with pytest.raises(Conflict):
         await host.open().reconcile(NEIGHBOR, held, delivered=confirmed)
     await host.open().reconcile(OWNER, held, delivered=confirmed)

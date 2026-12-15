@@ -36,6 +36,7 @@ from ..tool_guardrails import (
     ToolOutputGuardrailResult,
 )
 from .run_steps import NextStepInterruption, ProcessedResponse
+from .turn_preparation import _CheckedInputFilter
 
 OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT = "Output withheld by an output guardrail."
 
@@ -192,21 +193,27 @@ def _sanitize_blocked_output_guardrail_results(
     return sanitized_results
 
 
-def _resolve_output_guardrail_blocked_message(
+async def _resolve_output_guardrail_blocked_message(
     tripwire: OutputGuardrailTripwireTriggered,
     *,
     agent: Agent[Any],
     run_config: RunConfig,
     context_wrapper: RunContextWrapper[Any],
-) -> str:
-    """Resolve a custom placeholder without suspending the redaction pipeline."""
+) -> tuple[str, BaseException | None]:
+    """Defer a failed check until the runner has replaced the blocked output."""
     blocked_message = OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT
     configured = run_config.output_guardrail_blocked_message
     if configured is None:
-        return blocked_message
+        return blocked_message, None
     if type(configured) is str:
         resolved: Any = configured
     else:
+        input_filter = run_config.call_model_input_filter
+        if isinstance(input_filter, _CheckedInputFilter):
+            try:
+                await input_filter.before_dispatch()
+            except BaseException as error:
+                return blocked_message, error
         try:
             formatter = cast(OutputGuardrailBlockedMessageFormatter, configured)
             resolved = formatter(
@@ -218,16 +225,16 @@ def _resolve_output_guardrail_blocked_message(
                 )
             )
         except BaseException:
-            return blocked_message
+            return blocked_message, None
     if inspect.iscoroutine(resolved):
         try:
             resolved.close()
         except BaseException:
             pass
-        return blocked_message
+        return blocked_message, None
     if type(resolved) is not str or not resolved:
-        return blocked_message
-    return resolved
+        return blocked_message, None
+    return resolved, None
 
 
 @_dc.dataclass(frozen=True)

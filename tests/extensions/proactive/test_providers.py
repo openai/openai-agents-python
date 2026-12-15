@@ -3,30 +3,58 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import sys
 import traceback
-from collections.abc import AsyncIterator
-from dataclasses import asdict
+from collections.abc import AsyncGenerator, AsyncIterator
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import aclosing, nullcontext
+from copy import copy
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx2
 import pytest
-from openai import AsyncAzureOpenAI, AsyncOpenAI
-from openai.types.responses import ResponseFileSearchToolCall
+from anyio import create_task_group
+from openai import (
+    APIConnectionError,
+    APIResponseValidationError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncAzureOpenAI,
+    AsyncOpenAI,
+    RateLimitError,
+)
+from openai.types.responses import (
+    ResponseCompletedEvent,
+    ResponseComputerToolCall,
+    ResponseCreatedEvent,
+    ResponseErrorEvent,
+    ResponseFailedEvent,
+    ResponseFileSearchToolCall,
+    ResponseOutputItemDoneEvent,
+)
 from openai.types.responses.response import IncompleteDetails
 from openai.types.responses.response_error import ResponseError
+from pydantic import BaseModel
 
 from agents import (
     Agent,
     AgentHookContext,
+    AgentsException,
+    ComputerTool,
     FileSearchTool,
+    GuardrailFunctionOutput,
     ModelProvider,
     ModelRefusalError,
     ModelRetryAdvice,
     ModelRetryAdviceRequest,
     ModelSettings,
+    ModelTimeoutError,
+    ModelTracing,
     OpenAIChatCompletionsModel,
     OpenAIResponsesModel,
     RetryDecision,
@@ -35,15 +63,22 @@ from agents import (
     RunContextWrapper,
     RunHooks,
     Runner,
+    ShellTool,
+    ToolOutputImage,
     ToolSearchTool,
     TResponseInputItem,
+    UserError,
     function_tool,
+    input_guardrail,
+    retry_policies,
 )
+from agents.exceptions import BaseExceptionGroup
 from agents.extensions.proactive import (
     Assistant,
     Changes,
     Check,
     CheckView,
+    Conflict,
     Decision,
     Delivery,
     DeliveryResult,
@@ -53,28 +88,532 @@ from agents.extensions.proactive import (
     decide,
 )
 from agents.models.default_models import get_default_model
-from agents.testing import ScriptedModel, assistant_message, function_call
+from agents.models.openai_responses import OpenAIResponsesWSModel
+from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
+from tests.extensions.proactive.test_inflight import fresh_tasks
 from tests.model_test_helpers import get_exact_output_stream_step, get_response_obj
 from tests.models.test_any_llm_model import (
     _chat_completion,
     _chat_completion_with_tool_call,
     _response,
 )
+from tests.models.test_openai_responses import (
+    DummyWSClient,
+    DummyWSConnection,
+    _connection_closed_error,
+    _response_event_frame,
+)
+from tests.test_computer_action import LoggingAsyncComputer
+from tests.testing_processor import fetch_ordered_spans
 
 pytestmark = pytest.mark.allow_call_model_methods
 OWNER = Scope(tenant="example", user="sam", case="support")
 
 
-def _assert_redacted(error: Exception) -> None:
-    assert isinstance(error, TurnRejected)
+def _assert_redacted(error: Exception, expected: type[AgentsException] = TurnRejected) -> None:
+    assert isinstance(error, expected)
     assert "argument-marker" not in str(error)
     assert error.__cause__ is None and error.__context__ is None
     assert error.run_data is None
+    _assert_no_request_data(error)
+
+
+def _assert_no_request_data(error: BaseException) -> None:
     for frame, _ in traceback.walk_tb(error.__traceback__):
-        if frame.f_globals.get("__name__", "").startswith("agents."):
+        if frame.f_globals.get("__name__", "").startswith(("agents.", "openai.", "httpx2.")):
             assert "profile-marker" not in repr(frame.f_locals)
             assert "argument-marker" not in repr(frame.f_locals)
             assert "input-marker" not in repr(frame.f_locals)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Explicit task contexts need Python 3.11")
+@pytest.mark.parametrize("deadline", [None, 10])
+@pytest.mark.parametrize("delegate", [False, True])
+async def test_overlapping_chat_requests_keep_their_response_checks(
+    tmp_path: Path, deadline: int | None, delegate: bool
+) -> None:
+    first, second, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Chat(OpenAIChatCompletionsModel):
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            if self.model == "first":
+                first.set()
+                await second.wait()
+            else:
+                second.set()
+                await finished.wait()
+            request = super().get_response(*args, **kwargs)
+            return await asyncio.shield(request) if delegate else await request
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        body = _chat_completion("answer").model_dump(mode="json")
+        if json.loads(request.content)["model"] == "first":
+            body["error"] = {"message": "provider failure"}
+        return httpx2.Response(200, json=body)
+
+    app = Assistant(tmp_path / "state")
+    other = OWNER.model_copy(update={"user": "pat"})
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+
+        async def run(name: str, scope: Scope) -> str:
+            agent = Agent(name=name, model=Chat(name, client), model_settings={"timeout": deadline})
+            try:
+                return (
+                    await app.run(agent, "go", scope=scope, channel="chat", request_id="one")
+                ).output
+            finally:
+                if name == "first":
+                    finished.set()
+
+        async def sibling() -> str:
+            await first.wait()
+            return await run("second", other)
+
+        with fresh_tasks("all"):
+            failed, valid = await asyncio.wait_for(
+                asyncio.gather(run("first", OWNER), sibling(), return_exceptions=True), timeout=5
+            )
+    assert isinstance(failed, TurnRejected)
+    assert valid == "answer"
+    assert not await app.history(OWNER, "chat")
+    assert len(await app.history(other, "chat")) == 2
+
+
+@pytest.mark.parametrize("deadline", [None, 10])
+async def test_forwarded_request_keeps_retry_limit_and_error_privacy(
+    tmp_path: Path, deadline: int | None
+) -> None:
+    attempts = 0
+
+    class Forwarded(OpenAIResponsesModel):
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            return await asyncio.create_task(super().get_response(*args, **kwargs))
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        assert b"input-marker" in request.content
+        return httpx2.Response(
+            503, json={"error": {"message": "argument-marker"}}, headers={"retry-after-ms": "1"}
+        )
+
+    app = Assistant(tmp_path / "state")
+    async with AsyncOpenAI(
+        api_key="test",
+        max_retries=1,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        agent = Agent(
+            name="Support",
+            model=Forwarded("test", client),
+            model_settings={"retry": {"max_retries": 0}, "timeout": deadline},
+        )
+        with fresh_tasks(), pytest.raises(APIStatusError) as raised:
+            await app.run(agent, "input-marker", scope=OWNER, channel="chat", request_id="one")
+    assert attempts == 1
+    assert raised.value.status_code == 503
+    assert not raised.value.request.content and "authorization" not in raised.value.request.headers
+    assert "argument-marker" not in str(raised.value)
+    assert not await app.history(OWNER, "chat")
+
+
+async def test_model_resolution_cannot_pass_a_forgotten_preference_to_start_hooks(
+    tmp_path: Path,
+) -> None:
+    app = Assistant(tmp_path / "state")
+    await app.set_memory(OWNER, "seat", "window", source_id="save", expected_revision=0)
+    model = ScriptedModel([[assistant_message("stale")]])
+    received: list[Any] = []
+
+    class Provider(ModelProvider):
+        def get_model(self, model_name: str | None) -> ScriptedModel:
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                edit = app.set_memory(OWNER, "seat", None, source_id="forget", expected_revision=1)
+                worker.submit(asyncio.run, edit).result()
+            return model
+
+    class Hooks(RunHooks[Any]):
+        async def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+            received.append(args[-1])
+
+    with pytest.raises(Conflict):
+        await app.run(
+            Agent(name="Support"),
+            "seat",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+            hooks=Hooks(),
+            run_config=RunConfig(model_provider=Provider()),
+        )
+    assert not received and not model.calls
+    assert not await app.history(OWNER, "chat")
+
+
+async def test_delayed_native_request_cannot_send_a_forgotten_preference(tmp_path: Path) -> None:
+    app = Assistant(tmp_path / "state")
+    await app.set_memory(OWNER, "seat", "window", source_id="save", expected_revision=0)
+    requests: list[httpx2.Request] = []
+
+    class Forwarded(OpenAIResponsesModel):
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            await app.set_memory(OWNER, "seat", None, source_id="forget", expected_revision=1)
+            return await asyncio.create_task(super().get_response(*args, **kwargs))
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_response("ok").model_dump(mode="json"))
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        with pytest.raises(Conflict):
+            await app.run(
+                Agent(name="Support", model=Forwarded("test", client)),
+                "seat",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            )
+    assert not requests
+    assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("deadline", [None, 10])
+async def test_forwarded_stream_can_switch_tasks_between_events(
+    tmp_path: Path, deadline: int | None
+) -> None:
+    messages: list[str] = []
+
+    class Forwarded(OpenAIChatCompletionsModel):
+        async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            async with aclosing(
+                cast(AsyncGenerator[Any, None], super().stream_response(*args, **kwargs))
+            ) as stream:
+                while True:
+                    try:
+                        event = await asyncio.create_task(anext(stream))
+                    except StopAsyncIteration:
+                        return
+                    if event.type == "response.output_text.delta":
+                        messages.append(event.delta)
+                    yield event
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return _as_stream(_chat_completion("window").model_dump(mode="json"))
+
+    app = Assistant(tmp_path / "state")
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        child = Agent(
+            name="Helper", model=Forwarded("test", client), model_settings={"timeout": deadline}
+        )
+        model = ScriptedModel(
+            [
+                [function_call("helper", {"input": "seat"}, call_id="child")],
+                [assistant_message("done")],
+            ]
+        )
+        tool = child.as_tool(
+            "helper", "Read seat", on_stream=lambda _: None, failure_error_function=None
+        )
+        result = await app.run(
+            Agent(name="Parent", model=model, tools=[tool]),
+            "seat",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert result.output == "done" and messages == ["window"]
+
+
+@pytest.mark.parametrize("abort", [CancelledError, asyncio.CancelledError])
+@pytest.mark.parametrize("group", ["none", "cause", "outer"])
+async def test_redacted_connection_error_keeps_cancellation_veto(
+    tmp_path: Path, abort: type[BaseException], group: str
+) -> None:
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        failure = httpx2.ConnectError("argument-marker", request=request)
+        if group == "outer":
+            failure.__cause__ = abort()
+            raise BaseExceptionGroup("Client", [failure])
+        cause = BaseExceptionGroup("Client", [abort()]) if group == "cause" else abort()
+        raise failure from cause
+
+    def retry(ctx: RetryPolicyContext) -> RetryDecision:
+        pytest.fail("Cancellation must bypass retry policy")
+
+    async with AsyncOpenAI(
+        api_key="test",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        agent = Agent[Any](
+            name="Support",
+            model=OpenAIResponsesModel("test", client),
+            model_settings={"retry": {"policy": retry, "max_retries": 1}},
+        )
+        with pytest.raises((APIConnectionError, BaseExceptionGroup)) as error:
+            await Assistant(tmp_path / "state").run(
+                agent, "input-marker", scope=OWNER, channel="chat", request_id="one"
+            )
+    assert len(requests) == 1
+    transport = error.value
+    if isinstance(transport, BaseExceptionGroup):
+        assert group == "outer"
+        (transport,) = transport.exceptions
+    assert isinstance(transport, APIConnectionError)
+    assert transport.__cause__ is None and transport.__context__ is None
+    assert transport.request.content == b""
+
+
+@pytest.mark.parametrize("adapter", [OpenAIResponsesModel, OpenAIChatCompletionsModel])
+@pytest.mark.parametrize("failure", ["status", "connection", "credential", "read"])
+async def test_client_retry_cancellation_does_not_retain_the_request(
+    tmp_path: Path,
+    adapter: type[OpenAIResponsesModel] | type[OpenAIChatCompletionsModel],
+    failure: str,
+) -> None:
+    started = asyncio.Event()
+    host_error: BaseException | None = None
+
+    async def api_key() -> str:
+        nonlocal host_error
+        if failure == "credential":
+            # A separate HTTP retry belongs to the application callback.
+            async with AsyncOpenAI(
+                api_key="test",
+                max_retries=1,
+                http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+            ) as credential_client:
+                try:
+                    await credential_client.models.list()
+                except asyncio.CancelledError as error:
+                    host_error = error.__context__
+                    raise
+        return "test"
+
+    class BrokenBody(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"{"
+            raise httpx2.ReadError("Interrupted body")
+
+        async def aclose(self) -> None:
+            if not started.is_set():
+                started.set()
+                await asyncio.Event().wait()
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if failure == "read":
+            return httpx2.Response(200, stream=BrokenBody())
+        started.set()
+        if failure == "connection":
+            raise httpx2.ConnectError("Connection failed", request=request)
+        return httpx2.Response(429, headers={"retry-after": "30"})
+
+    app = Assistant(tmp_path / "state")
+    async with AsyncOpenAI(
+        api_key=api_key,
+        max_retries=1,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        agent = Agent(name="Travel", model=adapter("test", client))
+        task = asyncio.create_task(
+            app.run(agent, "input-marker", scope=OWNER, channel="chat", request_id="one")
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+    error = caught.value
+    while isinstance(error.__context__, asyncio.CancelledError):
+        error = error.__context__
+    if failure == "credential":
+        assert isinstance(host_error, httpx2.HTTPStatusError)
+    assert error.__context__ is host_error
+    assert not await app.history(OWNER, "chat")
+
+
+async def test_retry_processing_failure_protects_the_linked_response(tmp_path: Path) -> None:
+    failure = OverflowError("Invalid retry delay")
+    observed: list[BaseException | None] = []
+
+    class RetryClient(AsyncOpenAI):
+        async def _sleep_for_retry(self, **kwargs: Any) -> None:
+            # Retry processing runs after the transport returns, inside the status handler.
+            raise failure
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(429, text="private response")
+
+    def decline(ctx: RetryPolicyContext) -> RetryDecision:
+        observed.append(ctx.error.__context__)
+        return RetryDecision(False)
+
+    app = Assistant(tmp_path / "state")
+    async with RetryClient(
+        api_key="test",
+        max_retries=1,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        agent = Agent[Any](
+            name="Travel",
+            model=OpenAIResponsesModel("test", client),
+            model_settings={"retry": {"max_retries": 1, "policy": decline}},
+        )
+        with pytest.raises(OverflowError) as caught:
+            await app.run(agent, "input-marker", scope=OWNER, channel="chat", request_id="one")
+    assert caught.value is failure
+    status = failure.__context__
+    assert observed == [status]
+    assert isinstance(status, APIStatusError) and status.status_code == 429
+    assert not status.request.content and "authorization" not in status.request.headers
+    assert not status.response.content and status.body is None
+    assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("observer", ["on_retry", "on_call_finished"])
+async def test_client_observer_interruption_protects_the_linked_failure(
+    tmp_path: Path, observer: str
+) -> None:
+    signal = CancelledError()
+    cause = LookupError("Application error")
+
+    def interrupt(event: object) -> None:
+        try:
+            raise cause
+        except LookupError:
+            raise signal from cause
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if observer == "on_retry":
+            raise httpx2.ConnectError("offline", request=request)
+        return httpx2.Response(200, text="{private", headers={"Content-Type": "application/json"})
+
+    class LegacyClient(AsyncOpenAI):
+        async def _sleep_for_retry(self, **kwargs: Any) -> None:
+            interrupt(None)
+
+    options: dict[str, Any] = {}
+    client_type = AsyncOpenAI
+    if observer in inspect.signature(AsyncOpenAI).parameters:
+        options[observer] = interrupt
+    elif observer == "on_retry":
+        client_type = LegacyClient
+    else:
+        pytest.skip("This client has no call completion observer")
+    async with client_type(
+        api_key="test",
+        max_retries=1,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        **options,
+    ) as client:
+        app = Assistant(tmp_path / "state")
+        with pytest.raises(CancelledError) as caught:
+            await app.run(
+                Agent(name="Support", model=OpenAIResponsesModel("test", client)),
+                "input-marker",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            )
+    assert caught.value is signal and signal.__cause__ is cause
+    if cause.__context__ is not None:
+        assert isinstance(cause.__context__, APIConnectionError)
+        assert not cause.__context__.request.content
+        assert "authorization" not in cause.__context__.request.headers
+    assert not await app.history(OWNER, "chat")
+
+
+async def test_an_independent_adapter_call_in_a_retry_policy_keeps_normal_behavior(
+    tmp_path: Path,
+) -> None:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        chat = _chat_completion("independent").model_dump(mode="json")
+        chat["choices"][0]["message"]["function_call"] = {"name": "legacy", "arguments": "{}"}
+        return httpx2.Response(200, json=chat)
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        adapter = OpenAIChatCompletionsModel("test", client)
+
+        async def call(settings: ModelSettings | None = None) -> str:
+            result = await adapter.get_response(
+                None, "Hi", settings or ModelSettings(), [], None, [], ModelTracing.DISABLED
+            )
+            return str(result.output)
+
+        ordinary = await call()
+        assert "independent" in ordinary
+
+        async def retry(ctx: RetryPolicyContext) -> RetryDecision:
+            concurrent = await call()
+            assert concurrent == ordinary
+            return RetryDecision(True, delay=0)
+
+        model = ScriptedModel([ConnectionError("retry"), [assistant_message("Recovered")]])
+        receipt = await Assistant(tmp_path / "state").run(
+            Agent(name="Support", model=model),
+            "Hello",
+            scope=OWNER,
+            channel="chat",
+            request_id="retry",
+            run_config={"model_settings": {"retry": {"policy": retry, "max_retries": 1}}},
+        )
+        assert receipt.output == "Recovered"
+        captured = model.calls[-1].model_settings
+        reused = await call(captured)
+        assert reused == ordinary
+        result = await Runner.run(
+            Agent(name="Ordinary", model=adapter, model_settings=captured),
+            "Hi",
+            run_config={"tracing_disabled": True},
+        )
+        assert result.final_output == "independent"
+
+
+async def test_named_chat_function_can_finish_with_stop_until_choice_resets(tmp_path: Path) -> None:
+    choices: list[object] = []
+    visits: list[str] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        choices.append(json.loads(request.content).get("tool_choice"))
+        chat = _chat_completion_with_tool_call(thought_signature="test").model_dump(mode="json")
+        choice = chat["choices"][0]
+        choice["finish_reason"] = "stop"
+        choice["message"]["content"] = None
+        choice["message"]["tool_calls"][0]["id"] = str(len(choices))
+        return httpx2.Response(200, json=chat)
+
+    @function_tool
+    def get_weather(city: str) -> str:
+        visits.append(city)
+        return "Sun"
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        agent = Agent[Any](
+            name="Weather",
+            model=OpenAIChatCompletionsModel("test", client),
+            model_settings=ModelSettings(tool_choice="get_weather"),
+            tools=[get_weather],
+        )
+        with pytest.raises(TurnRejected):
+            await Assistant(tmp_path / "state").run(
+                agent, "weather", scope=OWNER, channel="chat", request_id="one"
+            )
+    assert choices == [{"type": "function", "function": {"name": "get_weather"}}, None]
+    assert visits == ["Paris"]
 
 
 @pytest.mark.parametrize("reason", ["length", None, "content_filter:SAFETY"])
@@ -102,13 +641,18 @@ async def test_truncated_function_call_cannot_execute_a_host_tool(
     assert not await assistant.history(OWNER, "chat")
 
 
-@pytest.mark.parametrize("reason", ["length", "custom", "details", "error", "commentary"])
+@pytest.mark.parametrize(
+    "reason", ["length", "custom", "details", "error", "commentary", "chat_progress"]
+)
 async def test_parseable_but_truncated_decision_never_reaches_delivery(
     tmp_path: Path, reason: str
 ) -> None:
     text = '{"action":"notify","message":"partial"}'
     chat = _chat_completion(text).model_dump(mode="json")
     chat["choices"][0]["finish_reason"] = "length"
+    if reason == "chat_progress":
+        chat["choices"][0]["finish_reason"] = "stop"
+        chat["choices"][0]["message"]["phase"] = "commentary"
     if reason == "custom":
         chat["choices"][0]["finish_reason"] = "tool_calls"
         chat["choices"][0]["message"]["tool_calls"] = [
@@ -144,14 +688,14 @@ async def test_parseable_but_truncated_decision_never_reaches_delivery(
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         assert json.loads(request.content)["store"] is False
-        if reason in ("length", "custom"):
+        if reason in ("length", "custom", "chat_progress"):
             return httpx2.Response(200, json=chat)
         return httpx2.Response(200, json=response.model_dump(mode="json", exclude_none=True))
 
     async with AsyncOpenAI(
         api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
     ) as client:
-        if reason in ("length", "custom"):
+        if reason in ("length", "custom", "chat_progress"):
             model = OpenAIChatCompletionsModel("test", client)
         else:
             model = OpenAIResponsesModel("test", client)
@@ -265,24 +809,61 @@ async def test_runner_owns_stream_selection(
 
 
 @pytest.mark.parametrize("adapter", [OpenAIResponsesModel, OpenAIChatCompletionsModel])
+@pytest.mark.parametrize("payload", ["event", "error", "malformed", "cancelled_close", "done"])
 async def test_stream_rejection_survives_failing_close(
-    tmp_path: Path, adapter: type[OpenAIResponsesModel] | type[OpenAIChatCompletionsModel]
+    tmp_path: Path,
+    adapter: type[OpenAIResponsesModel] | type[OpenAIChatCompletionsModel],
+    payload: str,
 ) -> None:
-    closes: list[str] = []
+    failed_closes = 0
+    failures = 2 if payload == "cancelled_close" else 1
 
     class BrokenStream(httpx2.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
+            if payload == "done":
+                yield b"data: [DONE]\n\n"
+                return
+            if payload in ("error", "cancelled_close"):
+                yield b'data: {"error":{"message":"argument-marker"}}\n\n'
+                return
+            if payload == "malformed":
+                yield b'data: {"argument-marker"\n\n'
+                return
             yield (
                 b'data: {"type":"error","sequence_number":1,"code":"server_error",'
                 b'"param":null,"message":"argument-marker"}\n\n'
             )
 
         async def aclose(self) -> None:
-            closes.append("closed")
+            nonlocal failed_closes
+            if failed_closes >= failures:
+                return
+            failed_closes += 1
+            if payload in ("cancelled_close", "done"):
+                closing = asyncio.get_running_loop().create_future()
+                closing.cancel()
+                try:
+                    await closing
+                except asyncio.CancelledError:
+                    raise RuntimeError("close failed") from None
+            if payload == "malformed":
+                try:
+                    raise OSError("transport closed")
+                except OSError:
+                    raise RuntimeError("close failed") from None
+            if payload != "event":
+                raise RuntimeError("close failed")
             raise httpx2.CloseError("close failed")
 
+    class RetryingResponse(httpx2.Response):
+        async def aclose(self) -> None:
+            # Some HTTP client versions leave a failed close eligible for retry.
+            if failed_closes < failures:
+                self.is_closed = False
+            await super().aclose()
+
     def respond(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(
+        return RetryingResponse(
             200, stream=BrokenStream(), headers={"Content-Type": "text/event-stream"}
         )
 
@@ -300,7 +881,7 @@ async def test_stream_rejection_survives_failing_close(
         with pytest.raises(TurnRejected) as caught:
             await assistant.run(agent, "hi", scope=OWNER, channel="chat", request_id="one")
     _assert_redacted(caught.value)
-    assert closes == ["closed"]
+    assert failed_closes == failures
     assert not await assistant.history(OWNER, "chat")
 
 
@@ -340,6 +921,8 @@ async def test_request_overrides_cannot_enable_hosted_delegation(
         "invalid_item",
         "stream_invalid_item",
         "stream_fallback",
+        "request_id",
+        "stream_request_id",
         "invalid_usage",
         "nested_usage",
         "nested_usage_without_count",
@@ -427,6 +1010,8 @@ async def test_invalid_response_cannot_run_tools_or_expose_the_profile(
             body["output"] = marker
         elif source in ("invalid_item", "stream_invalid_item", "stream_fallback"):
             body["output"].append(marker)
+        elif source in ("request_id", "stream_request_id"):
+            body["_request_id"] = {"name": "argument-marker"}
         elif source in ("provider_error", "stream_failure"):
             body["status"] = "failed"
             body["error"] = {"code": "server_error", "message": "argument-marker"}
@@ -556,7 +1141,19 @@ async def test_invalid_response_cannot_run_tools_or_expose_the_profile(
         ],
         (False, "envelope", "argument-marker", False),
         (False, "envelope", "argument-marker", True),
+        (False, "provider_error", {"message": "argument-marker"}, False),
+        (True, "provider_error", {}, False),
+        (False, "duplicate_choice", 0, False),
+        (True, "duplicate_choice", 0, False),
+        (True, "extra_choice", 1, False),
+        (True, "choice_index", 1, False),
         (False, "extra_content", ["argument-marker"], None),
+        (False, "call_arguments", "argument-marker", None),
+        (True, "function_input", "argument-marker", None),
+        (False, "custom", {"name": "other", "input": "argument-marker"}, None),
+        (True, "custom", {"name": "other", "input": "argument-marker"}, None),
+        (False, "phase", "commentary", None),
+        (True, "phase", "commentary", None),
         (False, "reasoning_content", ["argument-marker"], None),
         (True, "reasoning_content", ["argument-marker"], None),
         (False, "thinking_blocks", [{"signature": ["argument-marker"]}], None),
@@ -615,6 +1212,28 @@ async def test_chat_rejects_invalid_output_without_exposing_inputs(
                 message["content"] = None
             if field == "arguments":
                 call["function"]["arguments"] = value
+            elif field == "call_arguments":
+                call["arguments"] = value
+            elif field == "function_input":
+                call["function"]["input"] = value
+            elif field == "custom":
+                choice["finish_reason"] = "stop"
+                message["content"] = None
+                call["custom"] = value
+            elif field == "provider_error":
+                body["error"] = value
+            elif field == "duplicate_choice":
+                body["choices"].append(
+                    {
+                        "index": value,
+                        "finish_reason": "content_filter",
+                        "message": {"role": "assistant", "content": None},
+                    }
+                )
+            elif field == "extra_choice":
+                body["choices"].append({**choice, "index": value})
+            elif field == "choice_index":
+                choice["index"] = value
             elif field == "extra_content":
                 call[field] = value
             elif field == "missing_id":
@@ -639,11 +1258,16 @@ async def test_chat_rejects_invalid_output_without_exposing_inputs(
         agent = Agent[Any](
             name="Weather",
             model=ObservedChat(
-                "test", client, buffer_streamed_tool_calls=field.startswith("missing_")
+                "test",
+                client,
+                buffer_streamed_tool_calls=field.startswith("missing_"),
+                strict_feature_validation=field in ("extra_choice", "choice_index"),
             ),
             tools=[get_weather],
             model_settings={
-                "retry": {"max_retries": 1 if retry is not None else 0, "policy": policy}
+                "retry": {"max_retries": 1 if retry is not None else 0, "policy": policy},
+                "timeout": 10 if field == "duplicate_choice" else None,
+                "tool_choice": "get_weather" if field == "custom" else None,
             },
         )
         if stream:
@@ -661,7 +1285,10 @@ async def test_chat_rejects_invalid_output_without_exposing_inputs(
         if retry:
             assert (await turn).output == "done"
         else:
-            with pytest.raises(TurnRejected) as caught:
+            with (
+                fresh_tasks() if field == "duplicate_choice" else nullcontext(),
+                pytest.raises(TurnRejected) as caught,
+            ):
                 await turn
             _assert_redacted(caught.value)
             assert not await assistant.history(OWNER, "chat")
@@ -670,6 +1297,59 @@ async def test_chat_rejects_invalid_output_without_exposing_inputs(
     if retry is not None:
         (error,) = seen
         _assert_redacted(error)
+
+
+@pytest.mark.parametrize("failure", ["image", "text", "header", "body", "argument", "transform"])
+async def test_request_error_omits_tool_output_and_input(tmp_path: Path, failure: str) -> None:
+    errors: list[Exception] = []
+    requests: list[httpx2.Request] = []
+
+    class Metadata(BaseModel):
+        note: bytes
+
+    extra_args: dict[str, Any] = {}
+    if failure == "argument":
+        extra_args["argument-marker"] = 64
+    elif failure == "transform":
+        extra_args["metadata"] = Metadata(note=b"argument-marker\xff")
+
+    @function_tool
+    def get_weather(city: str) -> ToolOutputImage | str:
+        if failure == "text":
+            return "argument-marker\udc80"
+        return ToolOutputImage(file_id="argument-marker")
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        body = _chat_completion_with_tool_call(thought_signature="test").model_dump(mode="json")
+        return httpx2.Response(200, json=body)
+
+    def policy(ctx: RetryPolicyContext) -> RetryDecision:
+        errors.append(ctx.error)
+        _assert_redacted(ctx.error, UserError)
+        return RetryDecision(False)
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        agent = Agent[Any](
+            name="Weather",
+            model=OpenAIChatCompletionsModel("test", client),
+            tools=[get_weather],
+            model_settings=ModelSettings(
+                retry={"max_retries": 1, "policy": policy},
+                extra_headers={"X-Label": "café"} if failure == "header" else None,
+                extra_body={"score": float("nan")} if failure == "body" else None,
+                extra_args=extra_args,
+            ),
+        )
+        with pytest.raises(UserError) as error:
+            await Assistant(tmp_path / "state").run(
+                agent, "input-marker", scope=OWNER, channel="chat", request_id="one"
+            )
+    assert len(requests) == (1 if failure in ("image", "text") else 0)
+    assert errors == [error.value]
+    _assert_redacted(error.value, UserError)
 
 
 async def test_chat_response_validation_is_local_to_the_assistant_run(tmp_path: Path) -> None:
@@ -696,12 +1376,14 @@ async def test_chat_response_validation_is_local_to_the_assistant_run(tmp_path: 
         config = RunConfig(tracing_disabled=True)
         try:
             await asyncio.wait_for(entered.wait(), timeout=10)
-            assert (await Runner.run(agent, "hi", run_config=config)).final_output == "partial"
+            concurrent = await Runner.run(agent, "hi", run_config=config)
+            assert concurrent.final_output == "partial"
         finally:
             release.set()
             with pytest.raises(TurnRejected):
                 await checked
-        assert (await Runner.run(agent, "hi", run_config=config)).final_output == "partial"
+        subsequent = await Runner.run(agent, "hi", run_config=config)
+        assert subsequent.final_output == "partial"
 
 
 def _as_stream(body: dict[str, Any]) -> httpx2.Response:
@@ -719,13 +1401,71 @@ def _as_stream(body: dict[str, Any]) -> httpx2.Response:
     )
 
 
-@pytest.mark.parametrize("stream", [False, True])
+def _broken_stream(
+    failure: str, response: dict[str, Any] | None = None, *, reported: asyncio.Event | None = None
+) -> httpx2.Response:
+    class Stream(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            if response is not None:
+                event = {"type": "response.completed", "response": response, "sequence_number": 1}
+                yield f"data: {json.dumps(event)}\n\n".encode()
+                raise httpx2.ReadError("argument-marker")
+            chunk = _chat_completion("status").model_dump(mode="json")
+            chunk["object"] = "chat.completion.chunk"
+            choice = chunk["choices"][0]
+            choice["delta"] = choice.pop("message")
+            usage = chunk.pop("usage")
+            yield f"data: {json.dumps(chunk)}\n\n".encode()
+            chunk.update(choices=[], usage=usage)
+            yield f"data: {json.dumps(chunk)}\n\n".encode()
+            # The last report was valid. The stream fails before [DONE].
+            if failure == "read":
+                raise httpx2.ReadError("argument-marker")
+            if failure == "timeout":
+                raise httpx2.ReadTimeout("argument-marker")
+            if failure == "cancel":
+                assert reported is not None
+                reported.set()
+                await asyncio.Event().wait()
+            elif failure == "deadline":
+                await asyncio.Event().wait()
+            elif failure == "decode":
+                yield b'data: {"argument-marker":\n\n'
+            elif failure == "provider":
+                yield b'data: {"error":{"message":"argument-marker"}}\n\n'
+            else:
+                usage["prompt_tokens"] = "argument-marker"
+                yield f"data: {json.dumps(chunk)}\n\n".encode()
+
+    return httpx2.Response(200, stream=Stream(), headers={"content-type": "text/event-stream"})
+
+
 @pytest.mark.parametrize(
-    ("adapter", "retry"),
+    ("stream", "adapter", "retry", "failure"),
     [
-        (OpenAIResponsesModel, False),
-        (OpenAIChatCompletionsModel, False),
-        (OpenAIResponsesModel, True),
+        (stream, adapter, retry, failure)
+        for stream in (False, True)
+        for adapter, retry, failure in (
+            (OpenAIResponsesModel, False, "incomplete"),
+            (OpenAIChatCompletionsModel, False, "length"),
+            (OpenAIResponsesModel, True, "incomplete"),
+            (OpenAIResponsesModel, False, "arguments"),
+            (OpenAIResponsesModel, True, "malformed"),
+            (OpenAIChatCompletionsModel, True, "legacy"),
+        )
+    ]
+    + [(True, OpenAIResponsesModel, False, "read")]
+    + [
+        (True, OpenAIChatCompletionsModel, False, failure)
+        for failure in (
+            "read",
+            "timeout",
+            "deadline",
+            "cancel",
+            "decode",
+            "provider",
+            "invalid_usage",
+        )
     ],
 )
 async def test_rejected_child_keeps_only_numeric_usage(
@@ -733,9 +1473,17 @@ async def test_rejected_child_keeps_only_numeric_usage(
     stream: bool,
     adapter: type[OpenAIResponsesModel] | type[OpenAIChatCompletionsModel],
     retry: bool,
+    failure: str,
 ) -> None:
     reports: list[tuple[int, int, list[int]]] = []
     rejected: list[Exception] = []
+    reported = asyncio.Event()
+    guardrail_failure = RuntimeError("check failed")
+
+    @input_guardrail
+    async def stop_after_report(context: Any, agent: Any, text: Any) -> GuardrailFunctionOutput:
+        await asyncio.wait_for(reported.wait(), timeout=10)
+        raise guardrail_failure
 
     class Hooks(RunHooks[Any]):
         async def on_agent_end(
@@ -763,15 +1511,32 @@ async def test_rejected_child_keeps_only_numeric_usage(
         rejected.append(ctx.error)
         return RetryDecision(retry, delay=0)
 
+    def report(context: RunContextWrapper[Any], error: Exception) -> str:
+        if not rejected:
+            rejected.append(error)
+        return "unavailable"
+
     def respond(request: httpx2.Request) -> httpx2.Response:
         if rejected:
-            body = get_response_obj([assistant_message("success")]).model_dump(mode="json")
-            body["status"] = "completed"
-            body["usage"].update(input_tokens=5, output_tokens=3, total_tokens=8)
+            if adapter is OpenAIResponsesModel:
+                body = get_response_obj([assistant_message("success")]).model_dump(mode="json")
+                body["status"] = "completed"
+                body["usage"].update(input_tokens=5, output_tokens=3, total_tokens=8)
+            else:
+                body = _chat_completion("success").model_dump(mode="json")
+                body["usage"].update(prompt_tokens=5, completion_tokens=3, total_tokens=8)
+                body["usage"]["prompt_tokens_details"] = None
             return _as_stream(body) if stream else httpx2.Response(200, json=body)
         if adapter is OpenAIResponsesModel:
             body = get_response_obj([]).model_dump(mode="json")
-            body["status"] = "incomplete"
+            body["status"] = "incomplete" if failure == "incomplete" else "completed"
+            if failure == "read":
+                body["output"] = [assistant_message("status").model_dump(mode="json")]
+            elif failure != "incomplete":
+                item = function_call("act", "[]", call_id="bad").model_dump(mode="json")
+                if failure == "malformed":
+                    item["arguments"] = {"argument-marker": True}
+                body["output"] = [item]
             body["usage"].update(input_tokens=7, output_tokens=5, total_tokens=12)
             details = body["usage"]["input_tokens_details"]
             details["cache_write_tokens"] = 4
@@ -782,10 +1547,17 @@ async def test_rejected_child_keeps_only_numeric_usage(
             }
         else:
             body = _chat_completion("").model_dump(mode="json")
-            body["choices"][0]["finish_reason"] = "length"
-            body["choices"][0]["message"]["content"] = None
+            if failure == "legacy":
+                body["choices"][0]["message"]["function_call"] = {"name": "act", "arguments": "{}"}
+            elif failure == "length":
+                body["choices"][0]["finish_reason"] = "length"
+                body["choices"][0]["message"]["content"] = None
+            else:
+                return _broken_stream(failure, reported=reported)
             details = body["usage"]["prompt_tokens_details"]
         details.update(cached_tokens=2, extra="argument-marker")
+        if failure == "read":
+            return _broken_stream(failure, body)
         return _as_stream(body) if stream else httpx2.Response(200, json=body)
 
     async with AsyncOpenAI(
@@ -794,8 +1566,17 @@ async def test_rejected_child_keeps_only_numeric_usage(
         child = Agent[Any](
             name="Child",
             model=adapter("test", client),
-            model_settings={"retry": {"max_retries": 1, "policy": policy}},
-        ).as_tool("lookup", "Look up", on_stream=(lambda event: None) if stream else None)
+            input_guardrails=[stop_after_report] if failure == "cancel" else [],
+            model_settings={
+                "retry": {"max_retries": 1, "policy": policy},
+                "timeout": 1 if failure == "deadline" else None,
+            },
+        ).as_tool(
+            "lookup",
+            "Look up",
+            on_stream=(lambda event: None) if stream else None,
+            failure_error_function=report,
+        )
         parent = ScriptedModel(
             [
                 [function_call("lookup", {"input": "input-marker"}, call_id="child")],
@@ -809,11 +1590,29 @@ async def test_rejected_child_keeps_only_numeric_usage(
             channel="chat",
             request_id="one",
             hooks=Hooks(),
+            run_config=RunConfig(tracing={}),
         )
         assert receipt.output == "done"
+    spans = [span.export() for span in fetch_ordered_spans()]
+    assert "argument-marker" not in repr(spans)
+    assert any(
+        span and (span["span_data"].get("usage") or {}).get("total_tokens") == 12 for span in spans
+    )
     assert reports == ([(4, 20, [12, 8])] if retry else [(3, 12, [12])])
     (error,) = rejected
-    _assert_redacted(error)
+    if failure == "cancel":
+        assert error is guardrail_failure
+    elif failure in ("read", "timeout", "deadline"):
+        expected = {
+            "read": APIConnectionError,
+            "timeout": APITimeoutError,
+            "deadline": ModelTimeoutError,
+        }
+        assert isinstance(error, expected[failure])
+        assert getattr(error, "run_data", None) is None
+        assert error.__context__ is None and error.__cause__ is None
+    else:
+        _assert_redacted(error)
     assert "argument-marker" not in repr(vars(error))
 
 
@@ -832,6 +1631,7 @@ async def test_partial_streamed_call_keeps_terminal_usage_without_dispatch(
         async def on_agent_end(
             self, context: AgentHookContext[Any], agent: Agent[Any], output: Any
         ) -> None:
+            assert "argument-marker" not in repr(context.usage)
             reports.append((context.usage.requests, context.usage.total_tokens))
 
     @function_tool
@@ -842,6 +1642,7 @@ async def test_partial_streamed_call_keeps_terminal_usage_without_dispatch(
         body = get_response_obj([]).model_dump(mode="json")
         body["status"] = status
         body["usage"].update(input_tokens=7, output_tokens=5, total_tokens=12)
+        body["usage"]["input_tokens_details"]["extra"] = "argument-marker"
         item = function_call("act", '{"arg":', call_id="partial").model_dump(mode="json")
         item["status"] = "incomplete"
         if status == "incomplete":
@@ -888,10 +1689,1348 @@ async def test_partial_streamed_call_keeps_terminal_usage_without_dispatch(
     _assert_redacted(error)
 
 
-@pytest.mark.parametrize("status", ["failed", "incomplete", "error"])
-async def test_stream_retry_without_reported_usage(tmp_path: Path, status: str) -> None:
+@pytest.mark.parametrize("failure", ["eof", "error", "failed"])
+async def test_stream_that_never_completes_hides_child_input_and_provider_data(
+    tmp_path: Path, failure: str
+) -> None:
+    errors: list[Exception] = []
+
+    def report(context: RunContextWrapper[Any], error: Exception) -> str:
+        errors.append(error)
+        return "unavailable"
+
+    response = get_response_obj([], response_id="argument-marker")
+    if failure == "failed":
+        response.status = "failed"
+        response.error = ResponseError(code="server_error", message="argument-marker")
+        event = ResponseFailedEvent(type="response.failed", response=response, sequence_number=1)
+    elif failure == "error":
+        event = ResponseErrorEvent(
+            type="error",
+            code="server_error",
+            param=None,
+            message="argument-marker",
+            sequence_number=1,
+        )
+    else:
+        event = ResponseCreatedEvent(type="response.created", response=response, sequence_number=1)
+
+    child = Agent(name="Child", model=ScriptedModel([ModelStep.stream([event])])).as_tool(
+        "lookup", "Look up", on_stream=lambda event: None, failure_error_function=report
+    )
+    parent = ScriptedModel(
+        [
+            [function_call("lookup", {"input": "input-marker"}, call_id="child")],
+            [assistant_message("done")],
+        ]
+    )
+    await Assistant(tmp_path / "state").run(
+        Agent(name="Parent", model=parent, tools=[child]),
+        "hi",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    (error,) = errors
+    _assert_redacted(error)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "rate_limit",
+        "invalid_date",
+        "charset",
+        "veto",
+        "timeout",
+        "client_deadline",
+        "deadline",
+        "invalid",
+        "deep",
+        "integer",
+        "schema",
+    ],
+)
+async def test_transport_failure_preserves_only_the_retry_signals(
+    tmp_path: Path, stream: bool, failure: str
+) -> None:
+    observations: list[RetryPolicyContext] = []
+    digit_limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if failure == "integer" and not digit_limit:
+        pytest.skip("Python's integer string limit is disabled.")
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if observations:
+            if stream:
+                return _as_stream(_chat_completion("success").model_dump(mode="json"))
+            body = get_response_obj([assistant_message("success")]).model_dump(mode="json")
+            body["status"] = "completed"
+            return httpx2.Response(200, json=body)
+        if failure == "deadline":
+            await asyncio.Event().wait()
+        if failure == "client_deadline":
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=0.001)
+            except asyncio.TimeoutError as error:
+                raise httpx2.ReadTimeout("argument-marker", request=request) from error
+        if failure == "timeout":
+            raise httpx2.ReadTimeout("argument-marker", request=request)
+        if failure == "charset":
+            return httpx2.Response(
+                429,
+                content=b'{"error":"argument-marker"}',
+                headers={"content-type": "application/json; charset=utf-16"},
+            )
+        if failure in ("deep", "integer", "schema"):
+            if failure == "schema":
+                # Valid JSON can fail when the client constructs the response model.
+                wire = (
+                    '{"choices":[{"_fields_set":[],"index":1,"message":"argument-marker"}]}'
+                    if stream
+                    else '{"id":"argument-marker","created_at":' + "9" * 400 + "}"
+                )
+            else:
+                value = (
+                    "[" * 12000 + "0" + "]" * 12000
+                    if failure == "deep"
+                    else "9" * (digit_limit + 1)
+                )
+                wire = '{"argument-marker":' + value + "}"
+            return httpx2.Response(
+                200,
+                text=f"data: {wire}\n\n" if stream else wire,
+                headers={"content-type": "text/event-stream" if stream else "application/json"},
+            )
+        if failure == "invalid":
+            if stream:
+                return httpx2.Response(
+                    200,
+                    text='data: {"error":{"message":"argument-marker"}}\n\n',
+                    headers={"content-type": "text/event-stream"},
+                )
+            return httpx2.Response(
+                200, content=b'{"argument-marker"', headers={"content-type": "application/json"}
+            )
+        return httpx2.Response(
+            500 if failure == "veto" else 429,
+            json={"error": {"code": "argument-marker", "message": "argument-marker"}},
+            headers={
+                "x-request-id": "argument-marker",
+                **(
+                    {"retry-after": "Sun, 06 Nov 999999999999999999999 08:49:37 GMT"}
+                    if failure == "invalid_date"
+                    else {"retry-after-ms": "125"}
+                ),
+                "x-should-retry": "false" if failure == "veto" else "true",
+            },
+        )
+
+    def policy(ctx: RetryPolicyContext) -> RetryDecision:
+        observations.append(ctx)
+        return RetryDecision(True, delay=0)
+
+    async with AsyncOpenAI(
+        api_key="test",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        adapter = OpenAIChatCompletionsModel if stream else OpenAIResponsesModel
+        agent = Agent[Any](
+            name="Support",
+            model=adapter("test", client),
+            model_settings={
+                "retry": {"max_retries": 1, "policy": policy},
+                "timeout": 1 if failure == "deadline" else None,
+            },
+        )
+        if stream:
+            child = agent.as_tool("lookup", "Look up", on_stream=lambda event: None)
+            agent = Agent(
+                name="Parent",
+                tools=[child],
+                model=ScriptedModel(
+                    [
+                        [function_call("lookup", {"input": "input-marker"}, call_id="child")],
+                        [assistant_message("success")],
+                    ]
+                ),
+            )
+        assistant = Assistant(tmp_path / "state")
+        await assistant.set_memory(
+            OWNER, "seat", "profile-marker", source_id="seat", expected_revision=0
+        )
+        receipt = await assistant.run(
+            agent, "input-marker", scope=OWNER, channel="chat", request_id="one"
+        )
+        assert receipt.output == "success"
+    (ctx,) = observations
+    if failure in ("rate_limit", "invalid_date"):
+        assert ctx.normalized.status_code == 429
+        assert ctx.normalized.retry_after == (None if failure == "invalid_date" else 0.125)
+        assert ctx.provider_advice and ctx.provider_advice.replay_safety == "safe"
+    elif failure == "veto":
+        assert ctx.normalized.status_code == 500 and ctx.normalized.retry_after == 0.125
+        assert ctx.provider_advice and ctx.provider_advice.suggested is False
+    elif failure in ("timeout", "client_deadline"):
+        assert ctx.normalized.is_timeout and ctx.normalized.is_network_error
+    elif failure == "deadline":
+        assert ctx.normalized.is_timeout and isinstance(ctx.error, ModelTimeoutError)
+    else:
+        assert isinstance(ctx.error, TurnRejected)
+
+    error = ctx.error
+    assert error.__traceback__ is None and error.__cause__ is None and error.__context__ is None
+    request = getattr(error, "request", None)
+    if request is not None:
+        assert not request.content and "authorization" not in request.headers
+    assert "argument-marker" not in repr((ctx, vars(error)))
+
+
+@pytest.mark.parametrize("adapter", [OpenAIResponsesModel, OpenAIChatCompletionsModel])
+@pytest.mark.parametrize(
+    ("failure", "grouped"),
+    [
+        ("direct", False),
+        ("wrapped", False),
+        ("cancel", False),
+        ("secondary", False),
+        ("transport", False),
+        ("forwarded", False),
+        ("redirected", False),
+        ("redirected", True),
+        ("mixed", False),
+        ("direct", True),
+        ("wrapped", True),
+        ("secondary", True),
+    ],
+)
+async def test_response_hook_status_does_not_retain_the_model_request(
+    tmp_path: Path,
+    adapter: type[OpenAIResponsesModel] | type[OpenAIChatCompletionsModel],
+    failure: str,
+    grouped: bool,
+) -> None:
+    waiting = asyncio.Event()
+    observed: list[RetryPolicyContext] = []
+    other = httpx2.Response(403, request=httpx2.Request("GET", "https://other.invalid"))
+    wrapper = RuntimeError("Response rejected")
+    stop = BaseException("Stop")
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        assert b"input-marker" in request.content
+        if failure in ("forwarded", "redirected"):
+            forwarded = httpx2.Request(
+                request.method, request.url, headers=request.headers, stream=request.stream
+            )
+
+            def reply(post: httpx2.Request) -> httpx2.Response:
+                if failure == "redirected" and post.method == "POST":
+                    return httpx2.Response(303, headers={"Location": "/next"})
+                return httpx2.Response(
+                    429, text="argument-marker", headers={"retry-after-ms": "125"}
+                )
+
+            async def check_redirect(response: httpx2.Response) -> None:
+                if response.request.method == "GET":
+                    response.raise_for_status()
+
+            async with httpx2.AsyncClient(
+                transport=httpx2.MockTransport(reply),
+                follow_redirects=True,
+                event_hooks={"response": [check_redirect]},
+            ) as relay:
+                if grouped:
+                    async with create_task_group() as tasks:
+                        tasks.start_soon(relay.send, forwarded)
+                    pytest.fail("The redirected status did not stop the relay")
+                (await relay.send(forwarded)).raise_for_status()
+        response = httpx2.Response(
+            429, request=request, text="argument-marker", headers={"retry-after-ms": "125"}
+        )
+        if failure == "transport":
+            response.raise_for_status()
+        return response
+
+    async def check_status(response: httpx2.Response) -> None:
+        try:
+            response.raise_for_status()
+        except httpx2.HTTPStatusError as status:
+            if failure == "mixed":
+                raise BaseExceptionGroup("Stopped", [stop, status]) from None
+            if failure == "wrapped":
+                raise wrapper from status
+            if failure == "cancel":
+                waiting.set()
+                await asyncio.Event().wait()
+            if failure == "secondary":
+                other.raise_for_status()
+            raise
+
+    async def hook(response: httpx2.Response) -> None:
+        if grouped:
+            async with create_task_group() as tasks:
+                tasks.start_soon(check_status, response)
+        else:
+            await check_status(response)
+
+    def policy(ctx: RetryPolicyContext) -> RetryDecision:
+        observed.append(ctx)
+        return RetryDecision(False)
+
+    assistant = Assistant(tmp_path / "state")
+    async with AsyncOpenAI(
+        api_key="test",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(respond), event_hooks={"response": [hook]}
+        ),
+    ) as client:
+        agent = Agent(
+            name="Support",
+            model=adapter("test", client),
+            model_settings={"retry": {"max_retries": 1, "policy": policy}},
+        )
+        task = asyncio.create_task(
+            assistant.run(agent, "input-marker", scope=OWNER, channel="chat", request_id="one")
+        )
+        if failure == "cancel":
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await task
+            interrupted = cancelled.value
+            while isinstance(interrupted.__context__, asyncio.CancelledError):
+                interrupted = interrupted.__context__
+            assert interrupted.__context__ is None
+            assert not observed
+        elif failure == "mixed":
+            with pytest.raises(BaseExceptionGroup) as group:
+                await task
+            signal, status = group.value.exceptions
+            assert signal is stop and isinstance(status, APIStatusError)
+            assert not status.request.content and not status.response.content
+            assert group.value.__context__ is status and group.value.__suppress_context__
+            assert not observed
+        else:
+            with pytest.raises(
+                (
+                    APIStatusError,
+                    APIConnectionError,
+                    httpx2.HTTPStatusError,
+                    RuntimeError,
+                    BaseExceptionGroup,
+                )
+            ) as caught:
+                await task
+            (ctx,) = observed
+            assert ctx.error is caught.value
+            _assert_no_request_data(ctx.error)
+            error = ctx.error
+            if isinstance(error, BaseExceptionGroup):
+                assert grouped
+                assert error.__context__ is None and error.__cause__ is None
+                (child,) = error.exceptions
+                assert isinstance(child, Exception)
+                error = child
+            if not isinstance(error, APIConnectionError):
+                assert (error is wrapper) == (failure == "wrapped")
+            if error is wrapper:
+                assert isinstance(error.__cause__, APIStatusError)
+                assert error.__context__ is error.__cause__
+                error = error.__cause__
+            assert error.__cause__ is None and error.__context__ is None
+            if isinstance(error, httpx2.HTTPStatusError):
+                assert failure == "secondary" and error.response is other
+            else:
+                # Older clients wrap hook failures as connection errors.
+                assert isinstance(error, (APIStatusError, APIConnectionError))
+                assert not error.request.content
+                assert "authorization" not in error.request.headers
+                if isinstance(error, APIStatusError):
+                    assert (
+                        error.status_code == 429
+                        and error.response.headers["retry-after"] == "0.125"
+                    )
+                    if not grouped:
+                        assert (
+                            ctx.normalized.status_code == 429
+                            and ctx.normalized.retry_after == 0.125
+                        )
+                    assert not error.response.content
+    assert not await assistant.history(OWNER, "chat")
+
+
+async def test_relayed_authentication_and_redirect_protect_shared_failures(tmp_path: Path) -> None:
+    errors: list[Exception] = []
+
+    class Auth(httpx2.Auth):
+        async def async_auth_flow(
+            self, request: httpx2.Request
+        ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+            response = yield request
+            if response.status_code == 401:
+                yield httpx2.Request(
+                    "POST",
+                    request.url.join("/auth"),
+                    headers=request.headers,
+                    content=request.content,
+                )
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST":
+            return httpx2.Response(303, headers={"Location": "/final"})
+        return httpx2.Response(429, text="argument-marker")
+
+    async def check(response: httpx2.Response) -> None:
+        if response.status_code == 429:
+            response.raise_for_status()
+
+    async def forward(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path != "/auth":
+            return httpx2.Response(401)
+        async with (
+            httpx2.AsyncClient(
+                transport=httpx2.MockTransport(reply),
+                follow_redirects=True,
+                event_hooks={"response": [check]},
+            ) as client,
+            create_task_group() as tasks,
+        ):
+            tasks.start_soon(client.send, request)
+        pytest.fail("Expected a redirect error")
+
+    async def relay(request: httpx2.Request) -> httpx2.Response:
+        try:
+            async with (
+                httpx2.AsyncClient(transport=httpx2.MockTransport(forward), auth=Auth()) as client,
+                create_task_group() as tasks,
+            ):
+                tasks.start_soon(client.send, request)
+        except BaseExceptionGroup as group:
+            (inner,) = group.exceptions
+            assert isinstance(inner, BaseExceptionGroup)
+            (status,) = inner.exceptions
+            raise BaseExceptionGroup("Relay", [inner, status]) from None
+        pytest.fail("Expected an authentication error")
+
+    def policy(ctx: RetryPolicyContext) -> RetryDecision:
+        errors.append(ctx.error)
+        return RetryDecision(False)
+
+    async with AsyncOpenAI(
+        api_key="key-marker",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(relay)),
+    ) as client:
+        agent = Agent(
+            name="Support",
+            model=OpenAIResponsesModel("test", client),
+            model_settings={"retry": {"max_retries": 1, "policy": policy}},
+        )
+        with pytest.raises((APIConnectionError, BaseExceptionGroup)) as caught:
+            await Assistant(tmp_path / "state").run(
+                agent, "input-marker", scope=OWNER, channel="chat", request_id="one"
+            )
+    (failure,) = errors
+    assert failure is caught.value
+    if isinstance(failure, BaseExceptionGroup):
+        inner, status = failure.exceptions
+        assert isinstance(inner, BaseExceptionGroup) and inner.exceptions[0] is status
+        assert isinstance(status, APIStatusError) and status.status_code == 429
+        assert not status.response.content
+    else:
+        # Older clients wrap transport errors.
+        assert isinstance(failure, APIConnectionError)
+        status = failure
+    assert "authorization" not in status.request.headers and not status.request.content
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+async def test_stream_read_failure_preserves_a_stop_signal(tmp_path: Path, grouped: bool) -> None:
+    class Stop(BaseException):
+        pass
+
+    stop = Stop()
+    cause = LookupError("Application cause")
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        class Body(httpx2.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                yield b": keep alive\n\n"
+                try:
+                    raise httpx2.ReadError("argument-marker", request=request)
+                except httpx2.ReadError as failed:
+                    if grouped:
+                        raise BaseExceptionGroup("Stopped", [stop, failed]) from None
+                    raise stop from cause
+
+        return httpx2.Response(200, stream=Body())
+
+    async with AsyncOpenAI(
+        api_key="test",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        child = Agent(name="Child", model=OpenAIResponsesModel("test", client))
+        tool = child.as_tool(
+            "lookup", "Look up", on_stream=lambda _: None, failure_error_function=None
+        )
+        model = ScriptedModel([[function_call("lookup", {"input": "input-marker"}, call_id="one")]])
+        with pytest.raises(BaseExceptionGroup if grouped else Stop) as caught:
+            await Assistant(tmp_path / "state").run(
+                Agent(name="Parent", model=model, tools=[tool]),
+                "Help",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            )
+    error = caught.value
+    _assert_no_request_data(error)
+    if isinstance(error, BaseExceptionGroup):
+        assert error.exceptions == (stop, error.__context__)
+    else:
+        assert error is stop and error.__cause__ is cause
+    assert isinstance(error.__context__, APIConnectionError)
+    assert not error.__context__.request.content
+    assert "authorization" not in error.__context__.request.headers
+
+
+@pytest.mark.parametrize("adapter", [OpenAIResponsesModel, OpenAIChatCompletionsModel])
+@pytest.mark.parametrize("mode", ["stop", "cancel", "group"])
+async def test_interrupted_stream_cleanup_omits_the_parser_input(
+    tmp_path: Path,
+    adapter: type[OpenAIResponsesModel] | type[OpenAIChatCompletionsModel],
+    mode: str,
+) -> None:
+    class Stop(BaseException):
+        pass
+
+    stop = CancelledError() if mode == "cancel" else Stop()
+    cause = LookupError("Application cause")
+
+    class Body(httpx2.AsyncByteStream):
+        attempts = 0
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"argument-marker"\n\n'
+
+        async def aclose(self) -> None:
+            self.attempts += 1
+            # Newer clients retry an interrupted close. Exercise both attempts
+            # for groups and let final cleanup release the stream.
+            if self.attempts > (2 if mode == "group" else 1):
+                return
+            if mode == "group":
+                raise BaseExceptionGroup("Stopped", [stop, cause])
+            raise stop from cause
+
+    async with AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(lambda _: httpx2.Response(200, stream=Body()))
+        ),
+    ) as client:
+        child = Agent(name="Child", model=adapter("test", client))
+        tool = child.as_tool(
+            "lookup", "Look up", on_stream=lambda _: None, failure_error_function=None
+        )
+        model = ScriptedModel([[function_call("lookup", {"input": "hi"}, call_id="one")]])
+        assistant = Assistant(tmp_path / "state")
+        with pytest.raises((Stop, BaseExceptionGroup, UserError, CancelledError)) as caught:
+            await assistant.run(
+                Agent(name="Parent", model=model, tools=[tool]),
+                "hi",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            )
+    error: BaseException | None = caught.value
+    while error is not None and isinstance(error, BaseExceptionGroup):
+        assert error.exceptions == (stop, cause)
+        error = error.__context__
+    if mode != "group":
+        if isinstance(error, UserError):
+            error = error.__context__
+        assert error is stop and stop.__cause__ is cause
+        error = stop.__context__
+    assert error is None or isinstance(error, TurnRejected)
+    assert not await assistant.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("failure", ["invalid", "copy", "decode", "network"])
+async def test_response_hook_retries_only_network_failures(tmp_path: Path, failure: str) -> None:
+    sends = 0
+
+    async def hook(response: httpx2.Response) -> None:
+        nonlocal sends
+        sends += 1
+        if failure == "network":
+            raise APIConnectionError(request=response.request)
+        if failure == "decode":
+            raise httpx2.DecodingError("argument-marker", request=response.request)
+        if failure == "copy":
+            response = copy(response)
+            response.request = copy(response.request)
+        raise APIResponseValidationError(response, "argument-marker")
+
+    assistant = Assistant(tmp_path / "state")
+    async with AsyncOpenAI(
+        api_key="test",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(lambda _: httpx2.Response(200)),
+            event_hooks={"response": [hook]},
+        ),
+    ) as client:
+        agent = Agent(
+            name="Support",
+            model=OpenAIResponsesModel("test", client),
+            model_settings={"retry": {"max_retries": 1, "policy": retry_policies.network_error()}},
+        )
+        with pytest.raises(APIConnectionError if failure == "network" else TurnRejected) as caught:
+            await assistant.run(
+                agent, "input-marker", scope=OWNER, channel="chat", request_id="one"
+            )
+    assert sends == (2 if failure == "network" else 1)
+    if isinstance(caught.value, APIConnectionError):
+        assert not caught.value.request.content
+    else:
+        _assert_redacted(caught.value)
+    assert not await assistant.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("secondary", [False, True])
+@pytest.mark.parametrize("override", [False, True])
+async def test_response_hook_distinguishes_two_clients_at_the_same_url(
+    tmp_path: Path, secondary: bool, override: bool
+) -> None:
+    original: list[APIStatusError] = []
+
+    async def hook(response: httpx2.Response) -> None:
+        try:
+            if not secondary:
+                raise RateLimitError("busy", response=response, body=None)
+            async with AsyncOpenAI(
+                api_key="other",
+                max_retries=0,
+                http_client=httpx2.AsyncClient(
+                    transport=httpx2.MockTransport(lambda _: httpx2.Response(429))
+                ),
+            ) as host:
+                await host.responses.create(model="test", input="host")
+        except APIStatusError as exc:
+            original.append(exc)
+            raise
+
+    class CustomClient(httpx2.AsyncClient):
+        async def send(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
+            if override:
+                await hook(httpx2.Response(429, request=request))
+            return await super().send(request, **kwargs)
+
+    async with AsyncOpenAI(
+        api_key="test",
+        max_retries=0,
+        http_client=CustomClient(
+            transport=httpx2.MockTransport(lambda _: httpx2.Response(429)),
+            event_hooks={"response": [hook]},
+        ),
+    ) as client:
+        with pytest.raises((APIStatusError, APIConnectionError)) as caught:
+            await Assistant(tmp_path / "state").run(
+                Agent(name="Support", model=OpenAIResponsesModel("test", client)),
+                "input-marker",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            )
+    (source,) = original
+    if secondary and isinstance(caught.value, APIStatusError):
+        assert caught.value is source and b"host" in source.request.content
+    else:
+        assert caught.value is not source and not caught.value.request.content
+
+
+@pytest.mark.parametrize(
+    ("status", "forward"), [(401, False), (303, False), (429, False), (None, False), (None, True)]
+)
+async def test_http_auth_flow_protects_the_original_post(
+    tmp_path: Path, status: int | None, forward: bool
+) -> None:
+    sent: list[httpx2.Request] = []
+
+    class Auth(httpx2.Auth):
+        async def async_auth_flow(
+            self, request: httpx2.Request
+        ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+            response = yield request
+            if status == 401:
+                response = yield copy(request)
+            response.history[0].raise_for_status()
+
+    def reject(response: httpx2.Response) -> httpx2.Response:
+        raise APIConnectionError(request=response.request)
+
+    class Client(httpx2.AsyncClient):
+        async def send(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
+            if forward:
+                return reject(await super().send(copy(request), **kwargs))
+            response = await super().send(request, **kwargs)
+            if status is None:
+                raise APIConnectionError(request=response.request)
+            return response.raise_for_status()
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        if len(sent) == 1:
+            if status == 401:
+                return httpx2.Response(401)
+            return httpx2.Response(303, headers={"Location": "/next"})
+        return httpx2.Response(429 if status == 429 else 200)
+
+    async with AsyncOpenAI(
+        api_key="test",
+        max_retries=0,
+        http_client=Client(
+            transport=httpx2.MockTransport(respond),
+            auth=Auth() if status in (401, 303) else None,
+            follow_redirects=True,
+        ),
+    ) as client:
+        with pytest.raises((APIStatusError, APIConnectionError)) as caught:
+            await Assistant(tmp_path / "state").run(
+                Agent(name="Support", model=OpenAIResponsesModel("test", client)),
+                "input-marker",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            )
+    assert len(sent) == 2 and b"input-marker" in sent[0].content
+    assert not caught.value.request.content
+    assert "authorization" not in caught.value.request.headers
+    assert caught.value.request.url.path != "/next"
+    if isinstance(caught.value, APIStatusError):
+        assert caught.value.status_code == status
+        assert not caught.value.response.history
+
+
+@pytest.mark.parametrize("credential", [False, True])
+async def test_http_auth_flow_preserves_a_separate_response(
+    tmp_path: Path, credential: bool
+) -> None:
+    sent: list[httpx2.Request] = []
+    host_errors: list[httpx2.HTTPStatusError] = []
+
+    async def check_credential(response: httpx2.Response) -> None:
+        try:
+            response.raise_for_status()
+        except httpx2.HTTPStatusError as exc:
+            host_errors.append(exc)
+            raise
+
+    class Auth(httpx2.Auth):
+        async def async_auth_flow(
+            self, request: httpx2.Request
+        ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+            if credential:
+                async with httpx2.AsyncClient(
+                    transport=httpx2.MockTransport(lambda _: httpx2.Response(403)),
+                    event_hooks={"response": [check_credential]},
+                ) as host:
+                    await host.get("https://credential.invalid")
+            response = yield request
+            response.raise_for_status()
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        return httpx2.Response(429)
+
+    async with AsyncOpenAI(
+        api_key="test",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond), auth=Auth()),
+    ) as client:
+        with pytest.raises((APIStatusError, APIConnectionError, httpx2.HTTPStatusError)) as caught:
+            await Assistant(tmp_path / "state").run(
+                Agent(name="Support", model=OpenAIResponsesModel("test", client)),
+                "input-marker",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            )
+    assert len(sent) == int(not credential)
+    if isinstance(caught.value, APIConnectionError):
+        assert not caught.value.request.content
+    elif credential:
+        assert host_errors == [caught.value]
+    else:
+        assert isinstance(caught.value, APIStatusError)
+        assert caught.value.status_code == 429 and not caught.value.request.content
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_ordinary_responses_preserves_immutable_credential_error(stream: bool) -> None:
+    @dataclass(frozen=True)
+    class CredentialError(Exception):
+        code: str
+
+    failure = CredentialError("unavailable")
+
+    async def api_key() -> str:
+        raise failure
+
+    async with AsyncOpenAI(api_key=api_key, max_retries=0) as client:
+        model = OpenAIResponsesModel("test", client)
+        with pytest.raises(CredentialError) as caught:
+            if stream:
+                await anext(
+                    model.stream_response(
+                        None, "hi", ModelSettings(), [], None, [], ModelTracing.DISABLED
+                    )
+                )
+            else:
+                await model.get_response(
+                    None, "hi", ModelSettings(), [], None, [], ModelTracing.DISABLED
+                )
+    assert caught.value is failure
+
+
+@pytest.mark.parametrize(
+    "adapter", [OpenAIResponsesModel, OpenAIChatCompletionsModel, OpenAIResponsesWSModel]
+)
+@pytest.mark.parametrize("failure", ["json", "unicode", "connection"])
+async def test_credential_errors_preserve_the_original(
+    tmp_path: Path,
+    adapter: type[OpenAIResponsesModel] | type[OpenAIChatCompletionsModel],
+    failure: str,
+) -> None:
+    failures: list[Exception] = []
+    observed: list[Exception] = []
+
+    def policy(ctx: RetryPolicyContext) -> RetryDecision:
+        observed.append(ctx.error)
+        _assert_no_request_data(ctx.error)
+        return RetryDecision(False)
+
+    async def api_key() -> str:
+        try:
+            if failure == "unicode":
+                return b"\x80".decode()
+            if failure == "connection":
+                raise httpx2.ConnectError("Credential store unavailable")
+            httpx2.Response(200, text='{"key":').json()
+        except Exception as error:
+            failures.append(error)
+            raise
+        raise AssertionError("The credential lookup should fail.")
+
+    async with AsyncOpenAI(api_key=api_key, max_retries=0) as client:
+        agent = Agent(
+            name="Support",
+            model=adapter("test", client),
+            model_settings={"retry": {"max_retries": 1, "policy": policy}},
+        )
+        with pytest.raises((ValueError, httpx2.ConnectError)) as caught:
+            await Assistant(tmp_path / "state").run(
+                agent, "input-marker", scope=OWNER, channel="chat", request_id="one"
+            )
+    assert failures == observed == [caught.value]
+    _assert_no_request_data(caught.value)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", ["rate_limit", "timeout", "malformed", "legacy_timeout"])
+async def test_unhandled_child_transport_failure_cannot_retain_the_parent_profile(
+    tmp_path: Path, stream: bool, failure: str
+) -> None:
+    errors: list[Exception] = []
+
+    def policy(ctx: RetryPolicyContext) -> RetryDecision:
+        errors.append(ctx.error)
+        return RetryDecision(False)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if failure == "timeout":
+            raise httpx2.ReadTimeout("argument-marker", request=request)
+        if failure == "malformed":
+            event = {"type": [], "delta": "argument-marker"}
+            if stream:
+                return httpx2.Response(
+                    200,
+                    text=f"data: {json.dumps(event)}\n\n",
+                    headers={"content-type": "text/event-stream"},
+                )
+            return httpx2.Response(200, json={"output": [event]})
+        return httpx2.Response(429, json={"error": {"message": "argument-marker"}})
+
+    if failure == "legacy_timeout":
+        pytest.importorskip("httpx")
+        import httpx
+
+        class BrokenBody(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                yield b'{"error":"argument-marker'
+                raise httpx.ReadTimeout("argument-marker")
+
+        http_client: Any = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(429, stream=BrokenBody()))
+        )
+    else:
+        http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+
+    async with AsyncOpenAI(
+        api_key="test",
+        max_retries=0,
+        http_client=http_client,
+    ) as client:
+        assistant = Assistant(tmp_path / "state")
+        await assistant.set_memory(
+            OWNER, "seat", "profile-marker", source_id="initial", expected_revision=0
+        )
+        child = Agent[Any](
+            name="Child",
+            model=OpenAIResponsesModel("test", client),
+            model_settings={"retry": {"max_retries": 1, "policy": policy}},
+        ).as_tool(
+            "lookup",
+            "Look up",
+            on_stream=(lambda event: None) if stream else None,
+            failure_error_function=None,
+        )
+        model = ScriptedModel([[function_call("lookup", {"input": "input-marker"}, call_id="one")]])
+        with pytest.raises(TurnRejected if failure == "malformed" else UserError) as exc:
+            await assistant.run(
+                Agent(name="Parent", model=model, tools=[child]),
+                "hi",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+                memory_keys=[],
+            )
+    (retained,) = errors
+    if failure in ("timeout", "legacy_timeout"):
+        assert isinstance(retained, APITimeoutError)
+    assert exc.value.run_data is None
+    for error in (retained, exc.value):
+        assert error.__cause__ is None and error.__context__ is None
+        assert "marker" not in repr((error, vars(error)))
+        for frame, _ in traceback.walk_tb(error.__traceback__):
+            if frame.f_globals.get("__name__", "").startswith("agents."):
+                assert "marker" not in repr(frame.f_locals)
+
+
+async def test_legacy_http_client_malformed_json_is_redacted(tmp_path: Path) -> None:
+    httpx = pytest.importorskip("httpx")
+
+    def respond(request: Any) -> Any:
+        return httpx.Response(
+            200, text='{"argument-marker":', headers={"content-type": "application/json"}
+        )
+
+    async with AsyncOpenAI(
+        api_key="test",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    ) as client:
+        with pytest.raises(TurnRejected) as caught:
+            await Assistant(tmp_path / "state").run(
+                Agent(name="Travel", model=OpenAIResponsesModel("test", client)),
+                "input-marker",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            )
+    _assert_redacted(caught.value)
+
+
+async def test_personal_requests_use_dedicated_websocket_connections(tmp_path: Path) -> None:
+    opened: list[DummyWSConnection] = []
+    body = get_response_obj([assistant_message("done")]).model_dump(mode="json")
+    body["status"] = "completed"
+    frame = json.dumps({"type": "response.completed", "sequence_number": 1, "response": body})
+
+    class Adapter(OpenAIResponsesWSModel):
+        async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> DummyWSConnection:
+            socket = DummyWSConnection([frame])
+            opened.append(socket)
+            return socket
+
+    adapter = Adapter("test", cast(Any, DummyWSClient()))
+    app = Assistant(tmp_path / "state")
+    agent = Agent[Any](name="Travel", model=adapter)
+    try:
+        await Runner.run(agent, "hello", run_config=RunConfig(tracing_disabled=True))
+        for request_id in ("first", "second"):
+            receipt = await app.run(agent, "hi", scope=OWNER, channel="chat", request_id=request_id)
+            assert receipt.output == "done" and opened[-1].close_calls == 1
+        assert [len(socket.sent_messages) for socket in opened] == [1, 1, 1]
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.parametrize("checked", [False, True])
+async def test_websocket_model_timeout_after_first_event_blocks_network_retry(
+    tmp_path: Path, checked: bool
+) -> None:
+    opened: list[DummyWSConnection] = []
+
+    class Socket(DummyWSConnection):
+        async def recv(self) -> str:
+            if not self._frames:
+                await asyncio.Event().wait()
+            return await super().recv()
+
+    class Adapter(OpenAIResponsesWSModel):
+        async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> Socket:
+            socket = Socket([_response_event_frame("response.created", "first", 1)])
+            opened.append(socket)
+            return socket
+
+    agent = Agent[Any](
+        name="Travel",
+        model=Adapter("test", cast(Any, DummyWSClient())),
+        model_settings={
+            "timeout": 1,
+            "retry": {"max_retries": 1, "policy": retry_policies.network_error()},
+        },
+    )
+    with pytest.raises(ModelTimeoutError):
+        if checked:
+            await Assistant(tmp_path / "state").run(
+                agent, "hi", scope=OWNER, channel="chat", request_id="one"
+            )
+        else:
+            await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+    assert sum(len(socket.sent_messages) for socket in opened) == 1
+
+
+@pytest.mark.parametrize("guardrail", [False, True])
+async def test_websocket_close_interruption_keeps_report_and_releases_transport(
+    tmp_path: Path, guardrail: bool
+) -> None:
+    body = get_response_obj([assistant_message("done")]).model_dump(mode="json")
+    body["status"] = "completed"
+    body["usage"].update(input_tokens=7, output_tokens=5, total_tokens=12)
+    frame = json.dumps({"type": "response.completed", "sequence_number": 1, "response": body})
+    aborted = asyncio.Event()
+    closing = asyncio.Event()
+    reports: list[tuple[int, int]] = []
+
+    class Socket(DummyWSConnection):
+        @property
+        def transport(self) -> Socket:
+            return self
+
+        def abort(self) -> None:
+            aborted.set()
+
+        async def close(self) -> None:
+            closing.set()
+            await asyncio.Event().wait()
+
+    class Adapter(OpenAIResponsesWSModel):
+        async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> DummyWSConnection:
+            return Socket([frame])
+
+    failure = RuntimeError("Guardrail failed")
+
+    @input_guardrail
+    async def interrupt(ctx: Any, agent: Agent[Any], text: Any) -> GuardrailFunctionOutput:
+        await asyncio.wait_for(closing.wait(), timeout=5)
+        raise failure
+
+    def recover(context: RunContextWrapper[Any], error: Exception) -> str:
+        assert error is failure if guardrail else isinstance(error, ModelTimeoutError)
+        reports.append((context.usage.requests, context.usage.total_tokens))
+        return "unavailable"
+
+    child = Agent[Any](
+        name="Travel",
+        model=Adapter("test", cast(Any, DummyWSClient())),
+        input_guardrails=[interrupt] if guardrail else [],
+        model_settings={
+            "timeout": None if guardrail else 1,
+            "retry": {"max_retries": 1, "policy": retry_policies.network_error()},
+        },
+    ).as_tool("lookup", "Look up", failure_error_function=recover)
+    parent = ScriptedModel(
+        [[function_call("lookup", {"input": "hi"}, call_id="one")], [assistant_message("done")]]
+    )
+    await Assistant(tmp_path / "state").run(
+        Agent(name="Parent", model=parent, tools=[child]),
+        "hi",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    assert reports == [(2, 12)]
+    assert aborted.is_set()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("forget", [False, True])
+async def test_websocket_dispatch_rejection_bypasses_retry(
+    tmp_path: Path, stream: bool, forget: bool
+) -> None:
+    unavailable = False
+    retries: list[str] = []
+
+    def clock() -> datetime:
+        nonlocal unavailable
+        if unavailable:
+            unavailable = False
+            raise OSError("unavailable")
+        return datetime.now(timezone.utc)
+
+    def policy(ctx: RetryPolicyContext) -> RetryDecision:
+        retries.append("policy")
+        return RetryDecision(True, delay=0)
+
+    assistant = Assistant(tmp_path / "state", clock=clock)
+    await assistant.set_memory(OWNER, "seat", "window", source_id="initial", expected_revision=0)
+    body = get_response_obj([assistant_message("done")]).model_dump(mode="json")
+    body["status"] = "completed"
+    frame = json.dumps({"type": "response.completed", "sequence_number": 1, "response": body})
+    socket = DummyWSConnection([frame, frame])
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+
+    class Adapter(OpenAIResponsesWSModel):
+        def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
+            retries.append("advice")
+            return super().get_retry_advice(request)
+
+        async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> DummyWSConnection:
+            waiting.set()
+            await release.wait()
+            return socket
+
+    adapter = Adapter("test", cast(Any, DummyWSClient()))
+    agent = Agent[Any](
+        name="Travel", model=adapter, model_settings={"retry": {"max_retries": 1, "policy": policy}}
+    )
+    if stream:
+        agent = Agent(
+            name="Parent",
+            model=ScriptedModel(
+                [
+                    [function_call("lookup", {"input": "window"}, call_id="one")],
+                    [assistant_message("done")],
+                ]
+            ),
+            tools=[agent.as_tool("lookup", "Look up", on_stream=lambda event: None)],
+        )
+    task = asyncio.create_task(
+        assistant.run(agent, "hi", scope=OWNER, channel="chat", request_id="one")
+    )
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=10)
+        if forget:
+            await assistant.set_memory(OWNER, "seat", None, source_id="forget", expected_revision=1)
+        else:
+            unavailable = True
+    finally:
+        release.set()
+    try:
+        with pytest.raises(Conflict if forget else TurnRejected):
+            await task
+    finally:
+        await adapter.close()
+    assert not retries
+    assert not socket.sent_messages
+    assert not await assistant.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("event", ["error", "malformed", "completed"])
+async def test_websocket_close_signal_protects_the_frame_and_keeps_usage(
+    tmp_path: Path, grouped: bool, event: str
+) -> None:
+    closing = asyncio.Event()
+    aborted: list[bool] = []
+    contexts: list[AgentHookContext[Any]] = []
+    signal = BaseExceptionGroup("Stopped", [asyncio.CancelledError(), ValueError("host")])
+    frame = json.dumps({"type": "error", "error": {"message": "private-marker"}})
+    if event == "completed":
+        body = get_response_obj([assistant_message("done")]).model_dump(mode="json")
+        body["status"] = "completed"
+        body["usage"].update(input_tokens=7, output_tokens=5, total_tokens=12)
+        frame = json.dumps({"type": "response.completed", "sequence_number": 1, "response": body})
+    elif event == "malformed":
+        frame = frame[:-1]
+
+    class Hooks(RunHooks[Any]):
+        async def on_agent_start(self, context: AgentHookContext[Any], agent: Agent[Any]) -> None:
+            contexts.append(context)
+
+    class Socket(DummyWSConnection):
+        @property
+        def transport(self) -> Socket:
+            return self
+
+        def abort(self) -> None:
+            aborted.append(True)
+
+        async def close(self) -> None:
+            closing.set()
+            if grouped:
+                if event == "malformed":
+                    try:
+                        raise OSError("Host cleanup")
+                    except OSError as cause:
+                        raise signal from cause
+                raise signal
+            await asyncio.Event().wait()
+
+    class Adapter(OpenAIResponsesWSModel):
+        async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> DummyWSConnection:
+            return Socket([frame])
+
+    app = Assistant(tmp_path / "state")
+    agent = Agent(name="Travel", model=Adapter("test", cast(Any, DummyWSClient())))
+    task = asyncio.create_task(
+        app.run(agent, "Hi", scope=OWNER, channel="chat", request_id="one", hooks=Hooks())
+    )
+    await asyncio.wait_for(closing.wait(), timeout=5)
+    if not grouped:
+        task.cancel()
+    with pytest.raises(BaseExceptionGroup if grouped else asyncio.CancelledError) as caught:
+        await task
+    error = caught.value
+    if grouped:
+        assert error is signal
+        if event == "malformed":
+            assert isinstance(error.__context__, OSError)
+            error = error.__context__
+    while isinstance(error.__context__, asyncio.CancelledError):
+        error = error.__context__
+    assert error.__context__ is None
+    assert aborted == [True]
+    (context,) = contexts
+    assert (context.usage.requests, context.usage.total_tokens) == (
+        (1, 12) if event == "completed" else (0, 0)
+    )
+    assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("event_type", ["error", "response.error", "malformed", "peer", "timeout"])
+async def test_websocket_errors_protect_request_data_and_preserve_retry_advice(
+    tmp_path: Path, event_type: str
+) -> None:
+    frame = json.dumps(
+        {
+            "type": event_type,
+            "request_id": "argument-marker",
+            "error": {"code": "server_is_overloaded", "message": "argument-marker"},
+        }
+    )
+
+    class Socket(DummyWSConnection):
+        async def recv(self) -> str:
+            if self._frames:
+                return await super().recv()
+            if event_type == "timeout":
+                raise TimeoutError("argument-marker")
+            raise _connection_closed_error("argument-marker")
+
+    if event_type in ("peer", "timeout"):
+        frame = _response_event_frame("response.created", "argument-marker", 1)
+    socket = Socket([frame if event_type != "malformed" else frame[:-1]])
+    advice: list[ModelRetryAdvice | None] = []
+    errors: list[Exception] = []
+
+    class Adapter(OpenAIResponsesWSModel):
+        async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> DummyWSConnection:
+            return socket
+
+        def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
+            errors.append(request.error)
+            result = super().get_retry_advice(request)
+            advice.append(result)
+            return result
+
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(
+        OWNER, "seat", "profile-marker", source_id="seat", expected_revision=0
+    )
+    model = Adapter("test", cast(Any, DummyWSClient()))
+    agent = Agent[Any](name="Support", model=model, model_settings={"retry": {"max_retries": 0}})
+    with pytest.raises(TimeoutError if event_type == "timeout" else TurnRejected) as caught:
+        await assistant.run(agent, "input-marker", scope=OWNER, channel="chat", request_id="one")
+    (error,) = errors
+    if event_type == "timeout":
+        assert isinstance(error, TimeoutError)
+        assert not error.__cause__ and not error.__context__
+        assert "argument-marker" not in str(error)
+    else:
+        _assert_redacted(caught.value)
+        _assert_redacted(error)
+    assert "argument-marker" not in repr(vars(error))
+    assert "argument-marker" not in repr(advice)
+    assert len(socket.sent_messages) == 1 and socket.close_calls == 1
+    (result,) = advice
+    if event_type == "error":
+        assert result and result.suggested and not result.response_started
+    elif event_type in ("response.error", "peer", "timeout"):
+        assert result and result.response_started and result.replay_safety == "unsafe"
+
+
+@pytest.mark.parametrize(
+    ("failure", "retry", "expected"),
+    [
+        ("failed", True, (4, [0, 0])),
+        ("incomplete", True, (4, [0, 0])),
+        ("error", True, (2, [])),
+        ("read", False, (3, [])),
+        ("read", True, (4, [0, 0])),
+        ("error_envelope", False, (2, [])),
+        ("queued", False, (2, [])),
+        ("in_progress", False, (2, [])),
+        ("cancelled", False, (2, [])),
+        ("failure_details", False, (2, [])),
+        ("chat_length", False, (3, [])),
+        ("chat_length", True, (4, [0, 0])),
+        ("chat_legacy", True, (4, [0, 12])),
+        ("chat_cancel", True, (4, [0, 12])),
+        ("chat_unknown_reason", False, (2, [])),
+        ("chat_missing_choice", False, (2, [])),
+        ("chat_missing_message", False, (2, [])),
+        ("chat_missing_delta", False, (2, [])),
+        ("chat_no_finish", False, (2, [])),
+        ("chat_ambiguous_finish", False, (2, [])),
+        ("chat_negative_index", False, (2, [])),
+        ("arguments", False, (3, [])),
+        ("arguments", True, (4, [0, 0])),
+    ],
+)
+async def test_rejected_child_with_an_unreported_attempt(
+    tmp_path: Path, failure: str, retry: bool, expected: tuple[int, list[int]]
+) -> None:
+    adapter = OpenAIChatCompletionsModel if failure.startswith("chat") else OpenAIResponsesModel
+    stream = failure in (
+        "failed",
+        "incomplete",
+        "error",
+        "read",
+        "chat_cancel",
+        "chat_missing_delta",
+        "chat_no_finish",
+        "chat_ambiguous_finish",
+    )
     requests: list[httpx2.Request] = []
     reports: list[tuple[int, list[int]]] = []
+    errors: list[Exception] = []
+    reported = asyncio.Event()
+
+    @input_guardrail
+    async def stop_after_report(context: Any, agent: Any, text: Any) -> GuardrailFunctionOutput:
+        await asyncio.wait_for(reported.wait(), timeout=10)
+        raise RuntimeError("check failed")
+
+    def recover(context: RunContextWrapper[Any], error: Exception) -> str:
+        errors.append(error)
+        return "unavailable"
 
     class Hooks(RunHooks[Any]):
         async def on_agent_end(
@@ -902,17 +3041,60 @@ async def test_stream_retry_without_reported_usage(tmp_path: Path, status: str) 
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        if len(requests) == 1:
+        if retry and len(requests) == 1:
             raise httpx2.ConnectError("offline", request=request)
-        if status == "error":
+        if failure == "chat_cancel":
+            return _broken_stream("cancel", reported=reported)
+        if failure == "error":
             return httpx2.Response(
                 200,
                 text='data: {"type":"error","sequence_number":1,"code":"server_error",'
                 '"param":null,"message":"unavailable"}\n\n',
                 headers={"content-type": "text/event-stream"},
             )
-        body = get_response_obj([]).model_dump(mode="json")
-        body.update(status=status, usage=None)
+        if adapter is OpenAIChatCompletionsModel:
+            body = _chat_completion("").model_dump(mode="json")
+            if failure == "chat_legacy":
+                body["choices"][0]["message"]["function_call"] = {"name": "act", "arguments": "{}"}
+                return httpx2.Response(200, json=body)
+            body["choices"][0]["finish_reason"] = (
+                "unknown" if failure == "chat_unknown_reason" else "length"
+            )
+            if failure == "chat_missing_choice":
+                body["choices"] = [{}]
+            if failure in ("chat_missing_message", "chat_missing_delta"):
+                del body["choices"][0]["message"]
+            if failure == "chat_no_finish":
+                body["choices"][0]["finish_reason"] = None
+                body["choices"][0]["message"]["content"] = "still working"
+            if failure == "chat_ambiguous_finish":
+                body["choices"].append({**body["choices"][0], "finish_reason": "stop"})
+            if failure == "chat_negative_index":
+                body["choices"][0].update(index=-1, finish_reason="stop")
+                body["choices"][0]["message"]["content"] = "answer"
+            body["usage"] = None
+            return _as_stream(body) if stream else httpx2.Response(200, json=body)
+        body = get_response_obj([assistant_message("done")]).model_dump(mode="json")
+        # Only the adapter can mark a completed request.
+        body.update(status="completed", usage=None, _agents_sdk_request_completed_without_usage=77)
+        if failure == "error_envelope":
+            return httpx2.Response(
+                200, json={"error": {"code": "server_error", "message": "failed"}}
+            )
+        if failure == "failure_details":
+            body["incomplete_details"] = {"reason": "max_output_tokens"}
+            return httpx2.Response(200, json=body)
+        if not stream and failure != "arguments":
+            body["status"] = failure
+            return httpx2.Response(200, json=body)
+        if failure == "read":
+            return _broken_stream("read", body)
+        if failure == "arguments":
+            item = function_call("act", {}, call_id="bad").model_dump(mode="json")
+            item["arguments"] = {"bad": True}
+            body["output"] = [item]
+            return httpx2.Response(200, json=body)
+        body.update(status=failure, output=[])
         return _as_stream(body)
 
     async with AsyncOpenAI(
@@ -922,11 +3104,20 @@ async def test_stream_retry_without_reported_usage(tmp_path: Path, status: str) 
     ) as client:
         child = Agent[Any](
             name="Child",
-            model=OpenAIResponsesModel("test", client),
+            model=adapter("test", client),
+            input_guardrails=[stop_after_report] if failure == "chat_cancel" else [],
             model_settings={
-                "retry": {"max_retries": 1, "policy": lambda ctx: RetryDecision(True, delay=0)}
+                "retry": {
+                    "max_retries": int(retry),
+                    "policy": lambda ctx: RetryDecision(True, delay=0),
+                }
             },
-        ).as_tool("lookup", "Look up", on_stream=lambda event: None)
+        ).as_tool(
+            "lookup",
+            "Look up",
+            on_stream=(lambda event: None) if stream else None,
+            failure_error_function=recover,
+        )
         parent = ScriptedModel(
             [
                 [function_call("lookup", {"input": "hi"}, call_id="child")],
@@ -941,8 +3132,9 @@ async def test_stream_retry_without_reported_usage(tmp_path: Path, status: str) 
             request_id="one",
             hooks=Hooks(),
         )
-    assert len(requests) == 2
-    assert reports == ([(2, [])] if status == "error" else [(4, [0, 0])])
+    assert len(errors) == 1
+    assert len(requests) == 1 + int(retry)
+    assert reports == [expected]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -1009,6 +3201,7 @@ async def test_valid_refusal_keeps_sdk_exception(tmp_path: Path) -> None:
                 agent, "hi", scope=OWNER, channel="chat", request_id="one"
             )
         assert error.value.refusal == "Cannot help."
+        assert error.value.run_data is None
 
 
 @pytest.mark.parametrize("status", ["searching", "completed", "failed"])
@@ -1160,7 +3353,8 @@ async def test_partial_chat_answer_cannot_commit_a_proposal(
     assert first["store"] is last["store"] is False
     assert not await assistant.history(OWNER, "chat")
     assert not (await assistant.profile(OWNER)).notes
-    assert await assistant.summarize(OWNER, model=ScriptedModel()) is None
+    summary = await assistant.summarize(OWNER, model=ScriptedModel())
+    assert summary is None
 
 
 @pytest.mark.parametrize("api", ["responses", "chat_completions"])
@@ -1439,15 +3633,28 @@ async def test_litellm_runs_normally_but_cannot_supply_checked_answers(
     [
         "plain",
         "stream",
+        "stream_repeated",
         "response_details",
         "response_stream_details",
         "response_stream_complete",
         "response_stream_failed",
+        "response_stream_repeated",
+        "response_stream_late_item",
         "length",
         "content_filter",
         "tool_calls",
         "split_tool_calls",
         "split_buffered",
+        "split_repeated",
+        "split_named",
+        "split_named_buffered",
+        "split_changed_id",
+        "split_changed_id_buffered",
+        "split_changed_completion",
+        "split_changed_completion_buffered",
+        "late_call",
+        "late_fragment",
+        "usage_trailer",
         "mixed_legacy",
         "other_eof",
         "litellm_eof",
@@ -1478,10 +3685,21 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
             if source == "response_details":
                 return httpx2.Response(200, json=payload)
             event = {"type": "response.completed", "sequence_number": 1, "response": payload}
+            stream = f"data: {json.dumps(event)}\n\n"
+            if source == "response_stream_repeated":
+                stream += f"data: {json.dumps(dict(event, sequence_number=2))}\n\n"
+            if source == "response_stream_late_item":
+                late = {
+                    "type": "response.output_item.done",
+                    "sequence_number": 2,
+                    "output_index": 1,
+                    "item": assistant_message("Late").model_dump(mode="json"),
+                }
+                stream += f"data: {json.dumps(late)}\n\n"
             return httpx2.Response(
                 200,
                 headers={"Content-Type": "text/event-stream"},
-                text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n",
+                text=stream + "data: [DONE]\n\n",
             )
         call = {
             "index": 0,
@@ -1502,13 +3720,41 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
             "choices": [choice],
         }
         trailer = "" if source.endswith("eof") else "data: [DONE]\n\n"
-        if source in ("split_tool_calls", "split_buffered"):
+        if source.startswith("split_"):
             choice["finish_reason"] = None
             delta = {}
             if source == "split_buffered":
                 delta["tool_calls"] = [{"index": 0, "id": call.pop("id")}]
-            finish = {"index": 0, "delta": delta, "finish_reason": "tool_calls"}
+            elif source == "split_repeated" or source.startswith("split_changed_id"):
+                call["function"]["arguments"] = "{"
+                delta["tool_calls"] = [
+                    {
+                        "index": 0,
+                        "id": "child" if source == "split_repeated" else "second",
+                        "function": {"name": "act", "arguments": "}"},
+                    }
+                ]
+            finish = {
+                "index": 0,
+                "delta": delta,
+                "finish_reason": "stop" if source.startswith("split_named") else "tool_calls",
+            }
             end = {**chunk, "choices": [finish]}
+            if source.startswith("split_changed_completion"):
+                end["id"] = "other"
+            trailer = f"data: {json.dumps(end)}\n\n" + trailer
+        if source in ("late_call", "late_fragment", "usage_trailer"):
+            choice["finish_reason"] = "tool_calls"
+            if source == "late_call":
+                extra = {**call, "id": "late", "index": 1}
+            elif source == "late_fragment":
+                call["function"]["arguments"] = "{"
+                extra = {"index": 0, "function": {"arguments": "}"}}
+            end = {**chunk, "choices": []}
+            if source == "usage_trailer":
+                end["usage"] = {"prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 12}
+            else:
+                end["choices"] = [{"index": 0, "delta": {"tool_calls": [extra]}}]
             trailer = f"data: {json.dumps(end)}\n\n" + trailer
         if source == "mixed_legacy":
             choice["finish_reason"] = "tool_calls"
@@ -1545,13 +3791,25 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
             child_model = ScriptedModel([[incomplete]])
         elif source == "stream":
             child_model = ScriptedModel([get_exact_output_stream_step([incomplete])])
+        elif source == "stream_repeated":
+            completed = ResponseCompletedEvent(
+                type="response.completed",
+                sequence_number=1,
+                response=get_response_obj([function_call("act", {}, call_id="child")]),
+            )
+            child_model = ScriptedModel([ModelStep.stream([completed, completed])])
         elif source.startswith("response_"):
             child_model = OpenAIResponsesModel("test", client)
         else:
             child_model = OpenAIChatCompletionsModel(
-                "test", client, buffer_streamed_tool_calls=source == "split_buffered"
+                "test",
+                client,
+                buffer_streamed_tool_calls=source.endswith("_buffered")
+                or source == "late_fragment",
             )
         child = Agent[Any](name="Worker", tools=[act], model=child_model)
+        if source.startswith("split_named"):
+            child = child.clone(model_settings=ModelSettings(tool_choice="act"))
         if source == "litellm_eof":
             child = child.clone(model_settings=ModelSettings(extra_args={"client": client}))
         tool = child.as_tool(
@@ -1577,6 +3835,10 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         "tool_calls",
         "split_tool_calls",
         "split_buffered",
+        "split_repeated",
+        "split_named",
+        "split_named_buffered",
+        "usage_trailer",
         "response_stream_complete",
     )
     assert effects == (["called"] if complete else [])
@@ -1584,3 +3846,350 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         assert len(requests) == 1
     if source in ("litellm_eof", "any_llm"):
         assert not requests
+
+
+@pytest.mark.parametrize(
+    ("case", "websocket", "accepted"),
+    [
+        ("terminal", False, True),
+        ("terminal", True, True),
+        ("terminal_repair", False, True),
+        ("terminal_partial_input", False, True),
+        ("terminal_trailing_input", False, False),
+        ("terminal_malformed_item", True, False),
+        ("terminal_short_escape", False, False),
+        ("terminal_partial_escape", True, True),
+        ("terminal_partial_pair", False, True),
+        ("terminal_broken_pair", True, False),
+        ("terminal_function_spacing", True, True),
+        ("terminal_changed_input", False, False),
+        ("terminal_changed_input", True, False),
+        ("terminal_missing_item", False, False),
+        ("terminal_late_input", True, False),
+        ("terminal_orphan_input", False, False),
+        ("terminal_reused_id", True, False),
+        ("terminal_changed_kind", False, False),
+        ("terminal_custom_input", False, False),
+        ("terminal_mcp_input", True, False),
+        ("terminal_shell_match", False, True),
+        ("terminal_shell_mismatch", False, False),
+        ("terminal_shell_extra", True, False),
+        ("terminal_reroute", False, False),
+        ("terminal_conflict", False, False),
+        ("terminal_conflict", True, False),
+        ("terminal_target", False, False),
+        ("terminal_duplicate", False, False),
+        ("terminal_invalid_text", False, False),
+        ("terminal_invalid_text", True, False),
+        ("terminal_item_id", True, False),
+        ("incomplete", False, False),
+        ("incomplete", True, False),
+        ("failed_call", True, False),
+        ("changed_response", False, False),
+        ("changed_response", True, False),
+        ("changed_item_response", False, False),
+        ("complete", False, True),
+        ("complete", True, True),
+        ("gap", False, False),
+        ("duplicate", False, False),
+        ("duplicate_id", False, False),
+        ("unfinished", False, False),
+        ("orphan_delta", False, False),
+        ("late_delta", False, False),
+        ("changed_id", False, False),
+        ("changed_call", False, False),
+        ("lost_namespace", False, False),
+        ("lost_caller", False, False),
+        ("changed_input", False, False),
+        ("custom_input", False, False),
+        ("mcp_input", False, False),
+        ("message_delta", False, False),
+        ("function_input", False, True),
+        ("function_spacing", False, True),
+        ("shell_match", False, True),
+        ("shell_mismatch", False, False),
+        ("shell_extra", False, False),
+    ],
+)
+async def test_child_stream_requires_one_consistent_tool_completion(
+    tmp_path: Path, case: str, websocket: bool, accepted: bool
+) -> None:
+    effects: list[str] = []
+
+    @function_tool
+    def act() -> str:
+        effects.append("called")
+        return "ok"
+
+    async def execute(request: Any) -> str:
+        effects.extend(request.data.action.commands)
+        return "ok"
+
+    call = function_call("act", {}, call_id="child").model_dump(mode="json", exclude_none=True)
+    call.update(id="fc_1")
+    call.pop("status", None)
+    terminal = get_response_obj([]).model_dump(mode="json", exclude_none=True)
+    if case.startswith("terminal") or case in ("changed_response", "incomplete", "failed_call"):
+        terminal["output"] = [call]
+    created = {"type": "response.created", "response": {**terminal, "output": []}}
+    added = {
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {**call, "status": "in_progress", "arguments": ""},
+    }
+    done = {"type": "response.output_item.done", "output_index": 0, "item": call}
+    delta = {
+        "type": "response.function_call_arguments.delta",
+        "output_index": 0,
+        "item_id": "fc_1",
+        "delta": "{",
+    }
+    position = {"output_index": 0, "item_id": "fc_1"}
+    variants: dict[str, list[dict[str, Any]]] = {
+        "terminal": [created, done],
+        "terminal_repair": [{**done, "item": {**call, "arguments": "{"}}],
+        "terminal_malformed_item": [{**done, "item": {**call, "arguments": '{"value":1]'}}],
+        "terminal_short_escape": [{**done, "item": {**call, "arguments": r'{"value":"\uZ"}'}}],
+        "terminal_partial_escape": [{**done, "item": {**call, "arguments": r'{"value":"\u12'}}],
+        "terminal_partial_pair": [{**done, "item": {**call, "arguments": r'{"v":"\uD800\uD'}}],
+        "terminal_broken_pair": [{**done, "item": {**call, "arguments": r'{"v":"\uD800\u3'}}],
+        "terminal_reroute": [{**done, "item": {**call, "namespace": "other", "arguments": "{"}}],
+        "terminal_conflict": [{**done, "item": {**call, "arguments": '{"value":"old"}'}}],
+        "terminal_target": [{**done, "item": {**call, "namespace": "other"}}],
+        "terminal_duplicate": [done, {**done, "item": {**call, "arguments": '{"value":"old"}'}}],
+        "terminal_invalid_text": [{**done, "item": {**call, "arguments": r'{"value":"\ud800"}'}}],
+        "terminal_item_id": [{**done, "item": {**call, "id": "other"}}],
+        "complete": [added, delta, done],
+        "incomplete": [{**done, "item": {**call, "status": "incomplete"}}],
+        "failed_call": [{**done, "item": {**call, "status": "failed"}}],
+        "changed_response": [{**created, "response": {**terminal, "id": "other"}}, done],
+        "changed_item_response": [{**done, "response_id": "other"}],
+        "gap": [{**done, "output_index": 1}],
+        "duplicate": [done, {**done, "item": {**call, "call_id": "other"}}],
+        "duplicate_id": [done, {**done, "output_index": 1, "item": {**call, "call_id": "other"}}],
+        "unfinished": [done, {**added, "output_index": 1}],
+        "orphan_delta": [{**delta, "output_index": 1}, done],
+        "late_delta": [done, delta],
+        "changed_id": [{**delta, "item_id": "fc_2"}, done],
+        "changed_call": [{**added, "item": {**call, "call_id": "other"}}, done],
+        "lost_namespace": [{**added, "item": {**added["item"], "namespace": "other"}}, done],
+        "lost_caller": [
+            {
+                **added,
+                "item": {**added["item"], "caller": {"type": "program", "caller_id": "other"}},
+            },
+            done,
+        ],
+        "custom_input": [
+            {**position, "type": "response.custom_tool_call_input.done", "input": "{}"},
+            done,
+        ],
+        "mcp_input": [
+            {**position, "type": "response.mcp_call_arguments.done", "arguments": "{}"},
+            done,
+        ],
+        "message_delta": [
+            {**delta, "type": "response.output_text.delta", "content_index": 0, "logprobs": []},
+            done,
+        ],
+        "function_input": [
+            {**position, "type": "response.function_call_arguments.done", "arguments": "{}"},
+            done,
+        ],
+        "function_spacing": [
+            {**position, "type": "response.function_call_arguments.done", "arguments": "{ }"},
+            done,
+        ],
+        "changed_input": [
+            {
+                **position,
+                "type": "response.function_call_arguments.done",
+                "arguments": '{"different":true}',
+            },
+            done,
+        ],
+    }
+    variants["partial_input"] = [{**variants["function_input"][0], "arguments": "{"}, done]
+    variants["trailing_input"] = [{**variants["function_input"][0], "arguments": "{}{}"}, done]
+    variants["missing_item"] = variants["changed_input"][:1]
+    variants["late_input"] = list(reversed(variants["changed_input"]))
+    variants["terminal_orphan_input"] = [
+        done,
+        {**variants["function_input"][0], "output_index": 1, "item_id": "fc_2"},
+    ]
+    variants["terminal_changed_kind"] = [
+        {
+            **done,
+            "item": assistant_message("Checking", item_id="fc_1").model_dump(
+                mode="json", exclude_none=True
+            ),
+        }
+    ]
+    if case == "terminal_reused_id":
+        variants[case] = [done]
+        first = {**call}
+        first.pop("id")
+        terminal["output"] = [first, {**call, "call_id": "other"}]
+    if case.startswith("terminal_") and case not in variants:
+        case = case.removeprefix("terminal_")
+    shell = case.startswith("shell_")
+    if shell:
+        variants[case] = [
+            done,
+            {
+                "type": "response.shell_call_command.done",
+                "output_index": 1,
+                "command_index": 1 if case == "shell_extra" else 0,
+                "command": "other" if case == "shell_mismatch" else "check",
+            },
+            {
+                **done,
+                "output_index": 1,
+                "item": {
+                    "type": "shell_call",
+                    "id": "sh_1",
+                    "call_id": "shell",
+                    "status": "completed",
+                    "action": {"commands": ["check"]},
+                },
+            },
+        ]
+        if terminal["output"]:
+            terminal["output"].append(variants[case][-1]["item"])
+    events = [*variants[case], {"type": "response.completed", "response": terminal}]
+    frames = [json.dumps({**part, "sequence_number": i}) for i, part in enumerate(events)]
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            text="".join(f"data: {frame}\n\n" for frame in frames) + "data: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    class SocketModel(OpenAIResponsesWSModel):
+        async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> DummyWSConnection:
+            return DummyWSConnection(frames.copy())
+
+    app = Assistant(tmp_path / "state")
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        adapter = (
+            SocketModel("test", cast(Any, DummyWSClient()))
+            if websocket
+            else OpenAIResponsesModel("test", client)
+        )
+        child = Agent(
+            name="Worker", model=adapter, tools=[act], tool_use_behavior="stop_on_first_tool"
+        )
+        if shell:
+            child.tools.append(ShellTool(executor=execute))
+        # A direct WebSocket request still assembles events inside the adapter.
+        tool = child.as_tool(
+            "work",
+            "Work",
+            on_stream=None if websocket else lambda _: None,
+            failure_error_function=None,
+        )
+        parent = Agent(
+            name="Parent",
+            tools=[tool],
+            model=ScriptedModel(
+                [
+                    [function_call("work", {"input": "go"}, call_id="parent")],
+                    [assistant_message("done")],
+                ]
+            ),
+        )
+        try:
+            with nullcontext() if accepted else pytest.raises(TurnRejected):
+                result = await app.run(parent, "go", scope=OWNER, channel="chat", request_id="one")
+                assert result.output == "done"
+        finally:
+            if isinstance(adapter, SocketModel):
+                await adapter.close()
+    expected = ["called", "check"] if shell else ["called"]
+    assert sorted(effects) == (expected if accepted else [])
+    assert len(await app.history(OWNER, "chat")) == (2 if accepted else 0)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_terminal_response_must_match_batched_computer_actions(
+    tmp_path: Path, changed: bool
+) -> None:
+    def batch(text: str) -> ResponseComputerToolCall:
+        return ResponseComputerToolCall.model_validate(
+            {
+                "id": "cu1",
+                "call_id": "batch",
+                "type": "computer_call",
+                "status": "completed",
+                "pending_safety_checks": [],
+                "actions": [{"type": "type", "text": text}],
+            }
+        )
+
+    done = ResponseOutputItemDoneEvent(
+        type="response.output_item.done", sequence_number=0, output_index=0, item=batch("first")
+    )
+    terminal = ResponseCompletedEvent(
+        type="response.completed",
+        sequence_number=1,
+        response=get_response_obj([batch("other" if changed else "first")]),
+    )
+    computer = LoggingAsyncComputer()
+    child = Agent(
+        name="Child",
+        tools=[ComputerTool(computer=computer)],
+        model=ScriptedModel([ModelStep.stream([done, terminal]), [assistant_message("ok")]]),
+    )
+    tool = child.as_tool("ask", "Ask", on_stream=lambda _: None, failure_error_function=None)
+    model = ScriptedModel(
+        [[function_call("ask", {"input": "go"}, call_id="a")], [assistant_message("done")]]
+    )
+    app = Assistant(tmp_path / "state")
+    with pytest.raises(TurnRejected) if changed else nullcontext():
+        await app.run(
+            Agent(name="Parent", model=model, tools=[tool]),
+            "go",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert computer.calls == ([] if changed else [("type", ("first",)), ("screenshot", ())])
+
+
+async def test_child_stream_uses_output_positions_when_terminal_output_is_empty(
+    tmp_path: Path,
+) -> None:
+    events = [
+        ResponseOutputItemDoneEvent(
+            type="response.output_item.done",
+            sequence_number=seq,
+            output_index=1 - seq,
+            item=assistant_message(text, item_id=f"message-{seq}"),
+        )
+        for seq, text in enumerate(("last", "first"))
+    ]
+    terminal = ResponseCompletedEvent(
+        type="response.completed", sequence_number=2, response=get_response_obj([])
+    )
+    child = Agent(name="Child", model=ScriptedModel([ModelStep.stream([*events, terminal])]))
+    answers: list[str] = []
+
+    async def extract(result: Any) -> str:
+        answers.append(result.final_output)
+        return result.final_output
+
+    tool = child.as_tool("ask", "Ask", on_stream=lambda _: None, custom_output_extractor=extract)
+    model = ScriptedModel(
+        [[function_call("ask", {"input": "go"}, call_id="a")], [assistant_message("ok")]]
+    )
+    await Assistant(tmp_path / "state").run(
+        Agent(name="Parent", model=model, tools=[tool]),
+        "go",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    assert answers == ["last"]

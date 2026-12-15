@@ -24,7 +24,10 @@ from ..util import _error_tracing
 from ..util._asyncio_tasks import gather_with_cancel
 
 if TYPE_CHECKING:
-    from ..result import RunResultBase
+    from openai.types.responses import ResponseOutputMessage
+
+    from ..models._run_context import _CheckedModelError, _ModelResponseCheck
+    from ..result import RunResult, RunResultStreaming
 
 __all__ = [
     "validate_run_hooks",
@@ -60,7 +63,12 @@ class _CheckedInputFilter:
     """Carry a result check through inherited Agent.as_tool runs."""
 
     apply: Callable[[CallModelData[Any]], Awaitable[ModelInputData]]
-    check_agent_tool_result: Callable[[RunResultBase], None]
+    check_agent_tool_result: Callable[[RunResult | RunResultStreaming], None]
+    before_dispatch: Callable[[], Awaitable[None]]
+    before_worker: Callable[[], None]
+    check_tool_error: Callable[[BaseException], None]
+    on_pending_approval: Callable[[], None]
+    check_final_message: Callable[[ResponseOutputMessage], None]
 
     def __call__(self, call: CallModelData[Any]) -> Awaitable[ModelInputData]:
         return self.apply(call)
@@ -71,9 +79,11 @@ class _CheckedModelInput(ModelInputData):
     """Prepare an opt-in request and validate it at each dispatch."""
 
     prepare_settings: Callable[[Model, ModelSettings, list[Tool]], ModelSettings]
-    before_attempt: Callable[[list[TResponseInputItem], ModelSettings], Awaitable[None]]
-    check_provider_response: Callable[[object], None]
-    check_response: Callable[[ModelResponse], None]
+    before_attempt: Callable[
+        [list[TResponseInputItem], ModelSettings], Awaitable[_ModelResponseCheck]
+    ]
+    check_response: Callable[[ModelResponse, list[Tool]], Awaitable[None]]
+    reject_incomplete: Callable[[object], _CheckedModelError]
 
 
 def _has_opaque_history(items: list[TResponseInputItem], settings: ModelSettings) -> bool:

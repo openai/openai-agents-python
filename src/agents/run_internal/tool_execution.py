@@ -12,7 +12,7 @@ import functools
 import inspect
 import json
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from openai.types.responses import ResponseFunctionToolCall
@@ -23,7 +23,6 @@ from openai.types.responses.response_input_param import McpApprovalResponse
 
 from .. import _debug
 from .._function_tool_arguments import FunctionToolApproval
-from .._public_agent import get_public_agent
 from .._tool_identity import (
     FunctionToolLookupKey,
     NamedToolLookupKey,
@@ -42,7 +41,7 @@ from .._tool_identity import (
     should_allow_bare_name_approval_alias,
     tool_trace_name,
 )
-from ..agent import Agent
+from ..agent import Agent, _check_tool_enablement
 from ..agent_tool_state import (
     consume_agent_tool_run_result,
     get_agent_tool_state_scope,
@@ -56,8 +55,12 @@ from ..exceptions import (
     ToolInputGuardrailTripwireTriggered,
     ToolOutputGuardrailTripwireTriggered,
     UserError,
+    _detach_data_redacted_error_traceback,
+    _is_error_data_redacted,
     _mark_error_data_redacted,
     _mark_tool_local_cancellation,
+    _protect_checked_error,
+    _raise_data_redacted_error,
 )
 from ..items import (
     ItemHelpers,
@@ -113,8 +116,12 @@ from ._asyncio_progress import get_function_tool_task_progress_deadline
 from .agent_bindings import AgentBindings, bind_public_agent
 from .approvals import append_approval_error_output
 from .guardrails import (
+    bind_run_checks,
     cancel_tools_on_input_guardrail_rejection,
+    current_dispatch_check,
+    get_input_guardrail_error,
     raise_if_input_guardrail_rejected,
+    tool_cancellation_event,
 )
 from .items import (
     REJECTION_MESSAGE,
@@ -125,9 +132,10 @@ from .items import (
 )
 from .run_steps import ToolRunFunction
 from .tool_use_tracker import AgentToolUseTracker
+from .turn_preparation import _CheckedInputFilter
 
 if TYPE_CHECKING:
-    from ..lifecycle import RunHooks
+    from ..lifecycle import AgentHooks, RunHooks
     from .run_steps import (
         ToolRunApplyPatchCall,
         ToolRunComputerAction,
@@ -167,6 +175,8 @@ __all__ = [
     "resolve_approval_interruption",
     "resolve_approval_rejection_message",
     "function_needs_approval",
+    "run_tool_end_hooks",
+    "run_tool_start_hooks",
     "resolve_enabled_function_tools",
     "execute_function_tool_calls",
     "execute_custom_tool_calls",
@@ -181,6 +191,64 @@ TToolSpanResult = TypeVar("TToolSpanResult")
 _FUNCTION_TOOL_CANCELLED_DRAIN_SECONDS = 0.25
 _FUNCTION_TOOL_CANCELLED_IMMEDIATE_STEP_LIMIT = 64
 _FUNCTION_TOOL_POST_INVOKE_WAIT_SECONDS = 0.1
+
+
+def record_pending_approval(config: RunConfig | None) -> None:
+    if config is not None and isinstance(config.call_model_input_filter, _CheckedInputFilter):
+        config.call_model_input_filter.on_pending_approval()
+
+
+async def check_tool_callback(config: RunConfig | None, callback: object) -> None:
+    """Recheck the turn before passing tool data to a policy or guardrail."""
+    if config is not None and callable(callback):
+        checked = config.call_model_input_filter
+        if isinstance(checked, _CheckedInputFilter):
+            await checked.before_dispatch()
+
+
+async def run_tool_start_hooks(
+    config: RunConfig,
+    hooks: RunHooks[Any],
+    agent_hooks: AgentHooks[Any] | None,
+    context: RunContextWrapper[Any],
+    agent: Agent[Any],
+    tool: Tool,
+) -> Callable[[], Awaitable[None]] | None:
+    """Run both start hooks once. Return the dispatch check for subsequent driver calls."""
+    checked = config.call_model_input_filter
+    if isinstance(checked, _CheckedInputFilter):
+        await checked.before_dispatch()
+    await gather_with_cancel(
+        hooks.on_tool_start(context, agent, tool),
+        agent_hooks.on_tool_start(context, agent, tool)
+        if agent_hooks is not None
+        else _coro.noop_coroutine(),
+    )
+    if not isinstance(checked, _CheckedInputFilter):
+        return None
+    await checked.before_dispatch()
+    return checked.before_dispatch
+
+
+async def run_tool_end_hooks(
+    config: RunConfig,
+    hooks: RunHooks[Any],
+    agent_hooks: AgentHooks[Any] | None,
+    context: RunContextWrapper[Any],
+    agent: Agent[Any],
+    tool: Tool,
+    result: object,
+) -> None:
+    """Check the turn again after a tool or metadata extractor has run."""
+    checked = config.call_model_input_filter
+    if isinstance(checked, _CheckedInputFilter):
+        await checked.before_dispatch()
+    await gather_with_cancel(
+        hooks.on_tool_end(context, agent, tool, result),
+        agent_hooks.on_tool_end(context, agent, tool, result)
+        if agent_hooks is not None
+        else _coro.noop_coroutine(),
+    )
 
 
 _FunctionToolFailureSource = Literal["direct", "cancelled_teardown", "post_invoke"]
@@ -216,6 +284,7 @@ class _FunctionToolTaskState:
     order: int
     invoke_task: asyncio.Task[Any] | None = None
     in_post_invoke_phase: bool = False
+    cancelled: asyncio.Event | None = None
 
 
 def _background_cleanup_task_exception_message(exc: BaseException) -> str | None:
@@ -578,22 +647,11 @@ async def resolve_enabled_function_tools(
 ) -> list[FunctionTool]:
     """Resolve enabled function tools without triggering MCP tool discovery."""
 
-    async def _check_tool_enabled(tool: FunctionTool) -> bool:
-        attr = tool.is_enabled
-        if isinstance(attr, bool):
-            return attr
-        result = attr(context_wrapper, get_public_agent(agent))
-        if inspect.isawaitable(result):
-            return bool(await result)
-        return bool(result)
-
     function_tools = [tool for tool in agent.tools if isinstance(tool, FunctionTool)]
     if not function_tools:
         return []
 
-    enabled_results = await gather_with_cancel(
-        *(_check_tool_enabled(tool) for tool in function_tools)
-    )
+    enabled_results = await _check_tool_enablement(agent, context_wrapper, function_tools)
     return [tool for tool, enabled in zip(function_tools, enabled_results, strict=False) if enabled]
 
 
@@ -607,6 +665,8 @@ async def initialize_computer_tools(
     if not computer_tools:
         return tools
 
+    if (before_dispatch := current_dispatch_check()) is not None:
+        await before_dispatch()
     run_scoped_tools = {
         tool for tool in computer_tools if _computer_tool_uses_run_scoped_initializer(tool)
     }
@@ -1200,6 +1260,7 @@ def build_litellm_json_tool_call(output: ResponseFunctionToolCall) -> FunctionTo
 
 async def resolve_approval_status(
     *,
+    config: RunConfig | None = None,
     tool_name: str,
     call_id: str,
     raw_item: Any,
@@ -1228,6 +1289,7 @@ async def resolve_approval_status(
         current_invocation=approval_item,
     )
     if approval_status is None and on_approval is not None:
+        await check_tool_callback(config, on_approval)
         decision_result = on_approval(context_wrapper, approval_item)
         if inspect.isawaitable(decision_result):
             decision_result = await decision_result
@@ -1249,6 +1311,8 @@ async def resolve_approval_status(
             tool_lookup_key=tool_lookup_key,
             current_invocation=approval_item,
         )
+    if approval_status is None:
+        record_pending_approval(config)
     return approval_status, approval_item
 
 
@@ -1293,6 +1357,7 @@ async def resolve_approval_rejection_message(
     if formatter is None:
         return REJECTION_MESSAGE
 
+    await check_tool_callback(run_config, formatter)
     if tool_call is not None:
         context_wrapper._mark_tool_invocation_executed(
             tool_call,
@@ -1647,6 +1712,8 @@ class _FunctionToolBatchExecutor:
         for task in tasks:
             if not task.done() and task not in self.teardown_cancelled_tasks:
                 self.teardown_cancelled_tasks.add(task)
+                if (cancelled := self.task_states[task].cancelled) is not None:
+                    cancelled.set()
                 task.cancel()
 
     async def _execute(
@@ -1681,7 +1748,11 @@ class _FunctionToolBatchExecutor:
 
         try:
             await self._drain_pending_tasks(pending_tool_runs)
-        except (InputGuardrailTripwireTriggered, asyncio.CancelledError) as exc:
+        except BaseException as exc:
+            if not isinstance(exc, (InputGuardrailTripwireTriggered, asyncio.CancelledError)) and (
+                exc is not get_input_guardrail_error()
+            ):
+                raise
             if isinstance(exc, asyncio.CancelledError) and self.propagating_failure is exc:
                 _mark_tool_local_cancellation(exc)
                 raise
@@ -1711,9 +1782,12 @@ class _FunctionToolBatchExecutor:
             available_slots -= 1
 
     def _create_tool_task(self, tool_run: ToolRunFunction, order: int) -> None:
-        task_state = _FunctionToolTaskState(tool_run=tool_run, order=order)
+        # A policy can catch cancellation while completed siblings finish their checks.
+        task_state = _FunctionToolTaskState(
+            tool_run=tool_run, order=order, cancelled=tool_cancellation_event()
+        )
         task = asyncio.create_task(
-            self._run_single_tool(
+            bind_run_checks(self._run_single_tool, tool_cancelled=task_state.cancelled)(
                 task_state=task_state,
                 func_tool=tool_run.function_tool,
                 tool_call=tool_run.tool_call,
@@ -1912,6 +1986,10 @@ class _FunctionToolBatchExecutor:
                 _mark_function_span_cancelled(span_fn)
                 raise
             except Exception as e:
+                # A checked dispatch can stop before calling the tool. Keep
+                # a failed input guardrail out of tool errors and tool traces.
+                if e is get_input_guardrail_error():
+                    raise
                 trace_error = get_trace_tool_error(
                     trace_include_sensitive_data=self.config.trace_include_sensitive_data,
                     error_message=str(e),
@@ -1924,7 +2002,15 @@ class _FunctionToolBatchExecutor:
                 )
                 if isinstance(e, AgentsException):
                     raise
-                raise UserError(f"Error running tool {func_tool.name}: {e}") from e
+                error = UserError(f"Error running tool {func_tool.name}: {e}")
+                if isinstance(self.config.call_model_input_filter, _CheckedInputFilter):
+                    # An unhandled child error may also be retained by a retry policy.
+                    if _is_error_data_redacted(e):
+                        _detach_data_redacted_error_traceback(e)
+                        _mark_error_data_redacted(error)
+                        raise error from None
+                    _protect_checked_error(e)
+                raise error from e
             finally:
                 tool_context._function_tool_arguments = None
                 task_state.tool_run._approval_evaluation = None
@@ -1980,6 +2066,8 @@ class _FunctionToolBatchExecutor:
             if approval_status is not False:
                 tool_context._function_tool_arguments = approval_evaluation.prepared
         if approval_status is None:
+            if approval_evaluation is None:
+                await check_tool_callback(self.config, func_tool.needs_approval)
             evaluation = approval_evaluation or await function_needs_approval(
                 func_tool, self.context_wrapper, tool_call
             )
@@ -2036,6 +2124,7 @@ class _FunctionToolBatchExecutor:
                     )
 
         if approval_status is None:
+            record_pending_approval(self.config)
             return FunctionToolResult(
                 tool=func_tool,
                 output=None,
@@ -2116,18 +2205,13 @@ class _FunctionToolBatchExecutor:
                 self.schema_bypassed_tool_runs.add(id(task_state.tool_run))
                 return rejected_message
 
-            await gather_with_cancel(
-                self.hooks.on_tool_start(tool_context, self.public_agent, func_tool),
-                (
-                    agent_hooks.on_tool_start(tool_context, self.public_agent, func_tool)
-                    if agent_hooks is not None
-                    else _coro.noop_coroutine()
-                ),
+            await run_tool_start_hooks(
+                self.config, self.hooks, agent_hooks, tool_context, self.public_agent, func_tool
             )
 
         raise_if_input_guardrail_rejected()
         invoke_task = asyncio.create_task(
-            self._invoke_tool_and_run_post_invoke(
+            bind_run_checks(self._invoke_tool_and_run_post_invoke)(
                 outer_task=outer_task,
                 task_state=task_state,
                 func_tool=func_tool,
@@ -2227,12 +2311,34 @@ class _FunctionToolBatchExecutor:
             if bypass_output_schema
             else final_result
         )
-        raw_output_item = ItemHelpers.tool_call_output_item(
-            tool_call,
-            provider_result,
-            output_json_schema=None if bypass_output_schema else func_tool.output_json_schema,
-            output_type_adapter=None if bypass_output_schema else func_tool._output_type_adapter,
-        )
+        adapter = None if bypass_output_schema else func_tool._output_type_adapter
+        checked = self.config.call_model_input_filter
+        if isinstance(checked, _CheckedInputFilter) and (
+            adapter is not None or not isinstance(provider_result, str)
+        ):
+            await checked.before_dispatch()
+        try:
+            if adapter is not None:
+                provider_result = ItemHelpers._validate_tool_output(provider_result, adapter)
+                if isinstance(checked, _CheckedInputFilter):
+                    # Pydantic may have run application validators again.
+                    await checked.before_dispatch()
+            raw_output_item = ItemHelpers._serialize_tool_output(
+                tool_call,
+                provider_result,
+                output_json_schema=None if bypass_output_schema else func_tool.output_json_schema,
+                output_type_adapter=adapter,
+            )
+        except (UserError, TypeError, ValueError) as error:
+            if (
+                not isinstance(checked, _CheckedInputFilter)
+                or error is get_input_guardrail_error()
+                or _is_error_data_redacted(error)
+            ):
+                raise
+            safe = UserError("The SDK could not serialize the function tool output.")
+            _mark_error_data_redacted(safe)
+            _raise_data_redacted_error(safe)
         output_item: ToolCallOutputItem | None = None
         if not nested_interruptions:
             output_item = ToolCallOutputItem(
@@ -2247,6 +2353,7 @@ class _FunctionToolBatchExecutor:
         extractor = func_tool.custom_data_extractor
         extracted_custom_data = None
         if extractor is not None:
+            await check_tool_callback(self.config, extractor)
             extracted_custom_data = await maybe_extract_custom_data(
                 extractor,
                 FunctionToolCustomDataContext(
@@ -2261,13 +2368,14 @@ class _FunctionToolBatchExecutor:
             self.custom_data_by_tool_run[id(task_state.tool_run)] = custom_data
             if output_item is not None:
                 output_item.custom_data = custom_data
-        await gather_with_cancel(
-            self.hooks.on_tool_end(tool_context, self.public_agent, func_tool, final_result),
-            (
-                agent_hooks.on_tool_end(tool_context, self.public_agent, func_tool, final_result)
-                if agent_hooks is not None
-                else _coro.noop_coroutine()
-            ),
+        await run_tool_end_hooks(
+            self.config,
+            self.hooks,
+            agent_hooks,
+            tool_context,
+            self.public_agent,
+            func_tool,
+            final_result,
         )
         return final_result
 
@@ -2288,8 +2396,12 @@ class _FunctionToolBatchExecutor:
             if sibling_failure_cancelled:
                 invoke_results = await asyncio.gather(invoke_task, return_exceptions=True)
                 invoke_failure = invoke_results[0] if invoke_results else None
-                if isinstance(invoke_failure, BaseException) and not isinstance(
-                    invoke_failure, asyncio.CancelledError
+                # The guardrail owns its error. A tool observing it while cleaning
+                # up must not replace its cause with the tool's cancellation.
+                if (
+                    isinstance(invoke_failure, BaseException)
+                    and not isinstance(invoke_failure, asyncio.CancelledError)
+                    and invoke_failure is not get_input_guardrail_error()
                 ):
                     raise invoke_failure from cancel_exc
             elif invoke_task.done():
@@ -2444,16 +2556,27 @@ async def execute_function_tool_calls(
 
 
 async def run_native_tool_post_invoke(
-    post_invoke: Awaitable[None],
+    post_invoke: Callable[[], Coroutine[Any, Any, None]],
     sibling_category_failure: asyncio.Event | None,
 ) -> None:
     """Settle native output finalization on sibling failure without delaying parent cancellation."""
     if sibling_category_failure is None:
-        await post_invoke
+        await post_invoke()
         return
 
-    task = asyncio.ensure_future(post_invoke)
+    cancelled = tool_cancellation_event()
+    task = asyncio.create_task(
+        bind_run_checks(
+            post_invoke, tool_cancelled=cancelled, completed_category=sibling_category_failure
+        )()
+    )
     task.add_done_callback(_consume_future_exception)
+
+    def cancel_finalization() -> None:
+        if cancelled is not None:
+            cancelled.set()
+        task.cancel()
+
     try:
         # Invocation error conversion may consume cancellation before finalization starts.
         if sibling_category_failure.is_set():
@@ -2466,14 +2589,14 @@ async def run_native_tool_post_invoke(
                     (task,), timeout=_FUNCTION_TOOL_POST_INVOKE_WAIT_SECONDS
                 )
                 if pending:
-                    task.cancel()
+                    cancel_finalization()
                     # Bound cancellation cleanup too: application hooks may suppress cancellation.
                     await asyncio.wait((task,), timeout=_FUNCTION_TOOL_POST_INVOKE_WAIT_SECONDS)
             except BaseException:
-                task.cancel()
+                cancel_finalization()
                 raise
         else:
-            task.cancel()
+            cancel_finalization()
         # Do not start the next native invocation after the category was cancelled.
         raise
 
@@ -2630,6 +2753,7 @@ async def execute_computer_actions(
         ):
             acknowledged = []
             for check in action.tool_call.pending_safety_checks:
+                await check_tool_callback(config, action.computer_tool.on_safety_check)
                 data = ComputerToolSafetyCheckData(
                     ctx_wrapper=context_wrapper,
                     agent=public_agent,
@@ -2647,7 +2771,10 @@ async def execute_computer_actions(
                         )
                     )
                 else:
-                    raise UserError("Computer tool safety check was not acknowledged")
+                    error = UserError("Computer tool safety check was not acknowledged")
+                    if isinstance(config.call_model_input_filter, _CheckedInputFilter):
+                        _mark_error_data_redacted(error)
+                    raise error
         elif action.tool_call.pending_safety_checks:
             logger.warning(
                 "Computer call has pending safety checks, but no on_safety_check handler is "
@@ -2876,6 +3003,7 @@ async def _execute_tool_input_guardrails(
         return None
 
     for guardrail in func_tool.tool_input_guardrails:
+        await check_tool_callback(tool_context.run_config, guardrail.run)
         gr_out = await guardrail.run(
             ToolInputGuardrailData(
                 context=tool_context,
@@ -2912,6 +3040,7 @@ async def _execute_tool_output_guardrails(
 
     final_result = real_result
     for output_guardrail in func_tool.tool_output_guardrails:
+        await check_tool_callback(tool_context.run_config, output_guardrail.run)
         gr_out = await output_guardrail.run(
             ToolOutputGuardrailData(
                 context=tool_context,

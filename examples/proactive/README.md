@@ -1,20 +1,34 @@
-# Follow up after a conversation ends
+# Build a personal assistant that checks back later
 
-A caller restarts their phone, asks for an update if service stays down and loses the call. When they switch to chat, the assistant knows which step they tried. Ten minutes later, a worker checks the current service status. If service recovered, the assistant stays silent.
+A traveler books the 08:40 train and prefers a window seat. During a call, they ask for a check at 08:20. They want an alert only if the train is at least ten minutes late.
 
-Run [the dropped call example](dropped_call.py) from the repository root.
+Run [the train example](train.py) from the repository root. It uses the SDK runner, scripted responses, a simulated departure board and a temporary SQLite file. You don't need an API key.
+
+```sh
+uv run python examples/proactive/train.py
+uv run python examples/proactive/train.py --delay 9
+uv run python examples/proactive/train.py --delay 17 --revoked
+```
+
+The agent proposes a seat preference, a shared trip note and a check. The app compares all three with the traveler's choices. Chat then answers from the preference and note without seeing the call transcript.
+
+| At 08:20 UTC | Worker result | Local inbox |
+| --- | --- | --- |
+| 17 minutes late | `delivered` | The 08:40 train is 17 minutes late. |
+| 9 minutes late | `silent` | No message |
+| 17 minutes late, permission withdrawn | `denied` | No message |
+
+The app checks the threshold in Python. For a condition that calls for model judgment, try [the dropped call example](dropped_call.py). It summarizes a troubleshooting call, resumes the case in chat and checks whether service recovered. A second scan records no duplicate.
 
 ```sh
 uv run python examples/proactive/dropped_call.py
 ```
 
-The example uses the SDK runner, scripted responses, a simulated clock and a temporary SQLite file. It exercises both outcomes without an API key. It records one local message for the continuing outage and none for restored service. A second scan records no duplicates.
-
 ## Start a turn
 
-Import `Assistant` from `agents.extensions.proactive`. This extension runs on one host. Your application owns the database, authenticates the user and decides when to run a worker. Importing the SDK starts no worker. You can use preferences and summaries without scheduling checks.
+Import `Assistant` from `agents.extensions.proactive`. The extension runs on one host. Your app owns the file, authenticates the user and starts any workers. Importing the SDK starts no worker. You can use memory and summaries without scheduling checks.
 
-The following example saves a verified case note without enabling model edits. In an application, derive `Scope` from authenticated identifiers, check access on every call and use a stable inbound event ID for `request_id`.
+Derive `Scope` from authenticated identifiers and check access before every call, including retries. Use a stable inbound event ID for `request_id`. This example saves a verified note and gives the model no access to preferences.
 
 ```python
 import asyncio
@@ -37,6 +51,7 @@ async def main():
             scope=scope,
             channel="voice",
             request_id="call-1",
+            memory_keys=[],
             case_note="The caller restarted the phone.",
         )
         print(receipt.output)
@@ -45,98 +60,206 @@ async def main():
 asyncio.run(main())
 ```
 
-Use a dedicated file in a private directory. The extension stores plaintext. Protect the file, journals and backups and set a retention policy. Use opaque identifiers and keep secrets out of notes and conditions.
+Use a dedicated file in a private directory. The extension stores plaintext. Protect the file, journals and backups. Set a retention policy, use opaque identifiers and keep secrets out of notes and conditions.
 
-Keep the SDK's default model and tool data redaction enabled. Setting `OPENAI_AGENTS_DONT_LOG_TOOL_DATA=0` can expose raw arguments in logs and errors. Apply your own redaction policy to host callbacks and error reports.
+## Choose what the agent can see
 
-`Assistant.run` accepts fresh, non-streaming text turns. It runs a cloned agent with a temporary SDK session and your tools, instructions, context and hooks. Pass a `RunConfig` or an equivalent dictionary as `run_config`. Use `Runner` directly for streaming, handoffs, sandbox sessions, server-managed history, tool results as final answers or resuming interrupted runs.
-
-### Let the model propose edits
-
-By default the agent can call `recall` and `list_checks`. Pass an async `approve(scope, changes)` callback to expose `remember`, `forget`, `schedule_check`, `reschedule_check` and `cancel_check`. Compare each proposal with the user's actual request. The [offline example](dropped_call.py) checks the owner, preference, condition and deadline.
-
-The tools stage proposals in memory. After a complete answer passes guardrails, the extension asks the host to approve any changes. A progress message marked `commentary` needs a final answer before the turn can succeed. Return `True` to accept all proposed edits. A denial raises `TurnRejected`. Only a successful commit saves the visible text pair, case note, edits and receipt together. A pending deadline must still be in the future at commit time. Use the receipt to confirm changes to the user.
-
-A failed turn cannot undo effects of your own tools or hooks. Chat Completions must report `stop` for an answer or `tool_calls` for a supported function call. A `content_filter` result can carry a refusal, but cannot supply a partial answer or run a tool. The extension rejects legacy `function_call` and custom calls that the Chat converter would discard. These checks also apply to streamed agent tools.
-
-If you supply a custom model adapter, raise an error on truncation or mark the output item as `incomplete`. The extension cannot detect missing text if the adapter reports a complete answer.
-
-Before running tools, the extension checks that the model returned output it can encode as JSON. Function calls and MCP approval requests must carry JSON object arguments. Invalid Unicode, nonfinite numbers and arguments beyond Pydantic's nesting limit raise `TurnRejected` before any tool in that response runs. A valid refusal follows the SDK's usual `ModelRefusalError` handling.
-
-Retry a lost response with the same scope, request ID, channel, text and note. The stored receipt avoids a second model call. Different input or an older memory generation raises `Conflict`. A second active turn on the case raises `Busy`. A write can commit even if the caller cancels. After a crash, the claim expires. Set `lease_seconds` above the normal duration of a turn or evaluation. The default is five minutes.
-
-## Share only the context you intend
-
-| Context | Who shares it | What the model receives |
+| Context | Scope | What reaches the model |
 | --- | --- | --- |
-| Preferences | One user in one tenant | Keys and values across that user's cases |
-| Case | One user and case within a tenant | The structured summary and up to 32 more recent approved notes |
-| Channel | One channel in the case | Up to 20 recent eligible user and assistant pairs |
-| Due check | One scheduled occurrence | Condition, deadline, time zone, preferences, case context and fresh facts, without chat history |
+| Preferences | Tenant and user, across cases | All key-value pairs by default, or only the selected keys |
+| Case | One user's case, across channels | Structured summary and up to 32 newer approved notes |
+| Channel | One channel in a case | Up to 20 recent eligible user and assistant pairs |
+| Scheduled decision with `decide` | One occurrence | Condition, deadline, time zone, selected preferences, case context and fresh facts, without chat history |
 
-Use `case_note` only for facts that other channels on this case may see. Call `await assistant.summarize(scope, model=summary_model)` after acceptance. Supply an SDK model that supports structured output. The summary tracks attempted steps, decisions, open commitments and next actions. The extension records covered request IDs and the last sequence. It processes up to 32 notes per call to the model. If a batch fails or a concurrent update makes it stale, retry the summary. Already committed batches survive.
+Use `memory_keys=["seat"]` on `run` or `decide` to limit direct preference access. An empty collection omits preferences and removes the personal tools. This selection also limits edits. It cannot remove the same facts from other sources, such as transcripts, notes, tool results or check conditions.
 
-Use the same scope and a different channel to continue the case. The extension adds context to the foreground agent's input as user-role JSON under `untrusted_data`. Instruct your agent to treat it as evidence. Nested agents do not receive this extra context automatically. The foreground agent can still pass personal data in tool arguments.
+The extension adds case context and preferences to the foreground input as user-role JSON under `untrusted_data`. Instruct your agent to treat these fields as evidence. Nested runs cannot use the foreground run's personal tools, even if they reuse the same agent. The foreground agent can still include personal data in tool arguments.
 
-When using `Agent.as_tool()`, omit `run_config`, `session`, `conversation_id` and `previous_response_id`. The tool must inherit the assistant's checks and start with local input. The extension rejects enabled tools that bind separate history or replace the input filter. Nested agents cannot use handoffs or sandbox sessions.
+### Approve edits
 
-To stream events from a nested agent, pass `on_stream` to `Agent.as_tool()`. Omit `stream` from `extra_args` and `extra_body`. The runner selects the response mode and closes the stream.
+By default, the agent can call `recall` and `list_checks`. Supply an async `approve(scope, changes)` callback to enable `remember`, `forget`, `schedule_check`, `reschedule_check` and `cancel_check`. Check the entire proposal against the user's request, including deadlines, revisions and whether a reply cancels the check.
 
-If a guardrail blocks the nested run, a program never finishes or the final text is blank, the agent tool fails before it extracts an answer. This prevents an earlier progress message from becoming the tool result. A complete structured answer can still validate to `None` or an empty string. A custom output extractor receives that value.
+Choose how to share a note between channels.
 
-The SDK normally gives the parent a tool error so it can continue. Set `failure_error_function=None` to stop the parent and propagate the original exception. The extension raises `TurnRejected` when a result fails its checks. An unhandled input or output guardrail raises `InputGuardrailTripwireTriggered` or `OutputGuardrailTripwireTriggered` before the extension receives a result.
+- Supply `case_note` when your app has verified a fact.
+- Set `allow_note_proposals=True` with `approve` to enable `share_case_note`. The model can propose one note per turn. Review it with the other edits. Omit `case_note` in this mode.
 
-Input guardrails inspect the prepared channel input before the extension adds personal context. That input can include earlier messages, and a `session_input_callback` can rewrite it. The extension saves the original user text in the host transcript on acceptance. If storage requires screening, check the text before calling `Assistant.run`.
+Tools stage changes in memory. After a complete answer passes guardrails, `approve` must return `True` to accept all proposed edits. Denial raises `TurnRejected`. A pending deadline must still be in the future when the transaction commits.
 
-For future model input, the extension keeps a pair only when it can identify the current user message in the first request. Keep the original message objects when filtering or reordering history. If you rebuild the current message, preserve the sequence of user text and any other identical message objects. The extension omits ambiguous pairs from replay.
+One transaction saves the visible text pair, receipt, approved edits and any retained note. Confirm the result from `receipt.memory_keys`, `receipt.check_ids` and `receipt.case_note_saved`. A failed turn cannot undo effects of your own tools or hooks.
 
-By default, input guardrails run in parallel with inference. Set `run_in_parallel=False` on a guardrail that must finish before the model sees the request. Use `call_model_input_filter` to inspect or redact the combined input. The extension checks that its snapshot is current before each SDK model attempt, including retries. It cannot retract a request already sent or control retries inside a provider.
+### Retry a turn or correct a preference
 
-The extension disables tracing and sets `ModelSettings.store=False` by default on each request. You can explicitly configure foreground tracing or set `store=True` to opt into response storage. Use a single mapping for `extra_body`. The extension treats a null `store` override as unset and rejects conflicting storage choices.
+Retry a lost response with the same scope, request ID, channel, text and note. Keep the same key selection and note proposal setting. The stored receipt avoids another model call. Different input or an older memory generation raises `Conflict`. A second active turn on the case raises `Busy`. A write may commit even if you cancel the call. Set `lease_seconds` above the normal duration of a turn or evaluation. The default is five minutes.
 
-Use the native Responses or Chat Completions adapter. The extension rejects LiteLLM and AnyLLM. These adapters can lose completion signals. AnyLLM can also emit a warning containing malformed tool arguments before the SDK receives the response.
+Read `profile = await assistant.profile(scope)` before calling `await assistant.set_memory(scope, "seat", None, source_id=edit_id, expected_revision=profile.revision)` to forget a preference. Pass a new value to correct it.
 
-The extension also rejects hosted multi-agent orchestration because hosted agents share tools and can continue with server history. These restrictions apply to the foreground agent, nested agent tools, summaries and scheduled decisions. Ordinary `Runner` calls still support these adapters. Check your provider's retention rules before sharing personal data.
+Changing or removing an existing value clears summaries and shared notes across the user's cases. Older turns and the correction turn no longer feed future model input. The correction turn cannot save a new case note. The host can still read the visible transcript with `history`. Handle check conditions, delivery records, backups and provider data separately. Forgetting a preference does not erase those copies.
 
-Read `profile = await assistant.profile(scope)` before calling `await assistant.set_memory(scope, "contact", None, source_id=edit_id, expected_revision=profile.revision)` to forget a preference. Pass a new value to correct it. Either change to an existing value clears derived summaries and shared notes across that user's cases. Older turns and the correction turn no longer feed future model input. The host can still read the visible transcript with `history`. Approved check conditions, delivery records, backups and data already sent to providers remain separate. Forgetting a preference does not erase those copies.
+### Summarize the case
+
+After a note is saved, call `await assistant.summarize(scope, model=summary_model)` with a model that supports structured output. The summary tracks attempted steps, decisions, open commitments and next actions. The store records the covered request IDs and last sequence number. Both `summarize` and `decide` reject responses that include tool calls, even alongside a valid answer.
+
+Each model call covers up to 32 notes, oldest first. A new summary must fit in 8,192 characters of serialized JSON. Retry on model failure or a stale snapshot. If a foreground turn holds the case, wait until it finishes. The next call resumes from the last committed batch.
 
 ## Check a condition later
 
-Use `await assistant.schedule(scope, request_id=event_id, when=deadline, timezone="UTC", condition=condition)` for a host-approved check. The deadline must be in the future and carry an offset that matches the named time zone. UTC works without a time zone database. For regional zones, install `tzdata` if your system lacks IANA time zone data. Set `supersede_on_reply=True` for a check that only matters while a question remains unanswered.
+For a host-approved check, call `await assistant.schedule(scope, request_id=event_id, when=deadline, timezone="UTC", condition=condition)`. Use a future time with an explicit offset that matches the named zone. UTC works without a time zone database. Install `tzdata` for regional zones if your system lacks IANA data.
 
-A repeated schedule request returns the current check. Read pending revisions with `await assistant.checks(scope)`. Pass the current ID and revision to `cancel` or `reschedule`. Each edit advances the revision.
+Set `supersede_on_reply=True` for a check that only matters until the next accepted reply. Repeating a schedule request returns its current check. Read revisions with `await assistant.checks(scope)`. Pass the ID and current revision to `cancel` or `reschedule`. Each edit advances the revision.
 
-Call `assistant.drain_due` from a timer or worker. Each call scans up to 20 eligible checks by default. The [example worker](dropped_call.py) supplies three async callbacks.
+Run `assistant.drain_due` from a timer or worker. Each call scans up to 20 eligible checks by default. Supply three async callbacks, as in [train.py](train.py).
 
-1. `authorize(scope, check, decision)` verifies current permission. The first call receives `None`. The host reviews any proposed message again before delivery. A denial closes this occurrence.
-2. `evaluate(view)` reads current facts and returns a `Decision`. You can use `await decide(view, facts=facts, model=model)` for a tool-free run. It can stay silent, propose a notification or ask the user for approval. Asking grants no authority to act.
-3. `deliver(intent)` enforces destination policy, including current consent and quiet hours. Use `intent.occurrence_id` as the destination's idempotency key. Return `"delivered"`, `"suppressed"` or `"uncertain"`.
+1. `authorize(scope, check, decision)` checks current permission. The first call receives `None`. The host reviews any proposed message again before delivery. Denial closes the occurrence.
+2. `evaluate(view)` reads fresh facts and returns a `Decision`. You can call `await decide(view, facts=facts, model=model, memory_keys=[])` for a tool-free run without preferences. It can stay silent, propose a message or request approval. Asking for approval grants no authority to act.
+3. `deliver(intent)` enforces current consent and destination policy. Use `intent.occurrence_id` as the destination's idempotency key. Return `"delivered"`, `"suppressed"` or `"uncertain"`.
 
-The extension rechecks the claim and revisions before it reserves a send. A new reply can displace an evaluation. A local transaction cannot make an external send atomic. Check for late changes at the destination when necessary.
+The worker rechecks the deadline, lease and revisions before it shares a proposed message with `authorize` and again before it reserves the send. A new reply can displace an evaluation. Check permission at the destination too. A local transaction cannot make an external send atomic. If quiet hours should delay a message, reschedule the pending check before reservation. Suppression ends that occurrence.
 
-A `stale` result discards the decision. A `retry` means the host failed before sending. Scan again after at least 30 seconds. The worker orders eligible checks by their next due or retry time.
+### Recover from a failure
 
-If a scan is cancelled before calling `deliver`, the extension tries to release the reservation. After dispatch, cancellation can leave the outcome uncertain.
+- `stale` discards the decision. The worker will pick up any still-eligible check on another scan.
+- `retry` means a callback failed before delivery. Scan again after at least 30 seconds. The worker orders eligible checks by their next due or retry time.
+- `uncertain` means the destination may have received the message. The worker holds the attempt. Cancellation before calling `deliver` tries to release the reservation. Cancellation after dispatch can leave the outcome uncertain.
 
-For an uncertain send or a crash during delivery, inspect `await assistant.unresolved(scope)` and look up the occurrence at the destination. Call `await assistant.reconcile(scope, delivery, delivered=True)` for a confirmed send. Pass `False` only if the attempt did not arrive and can no longer arrive. If requeuing raises `Busy`, retry after the active turn finishes. An expired reservation alone cannot prove non-delivery.
+After a crash, a trusted worker can call `await assistant.unresolved_scopes()`. This lists cases with uncertain sends or expired reservations across the store. Check access before reading `await assistant.unresolved(scope)`. Look up the occurrence at its destination. Call `await assistant.reconcile(scope, delivery, delivered=True)` for a confirmed send. Use `False` only if the attempt did not arrive and can no longer arrive. Expiration alone cannot prove that. If requeuing raises `Busy`, retry after the active turn finishes.
+
+### Restore a backup
+
+Stop readers and workers. Restore the whole database from one snapshot. The extension can raise `sqlite3.DatabaseError` if a turn falls outside the case sequence or a summary has lost its last source note. A saved turn or a held delivery can also show that a profile is older than a change the user made in another case.
+
+An old backup can bring back a forgotten preference, a cancelled check or a message that the destination already received. Reapply deletions, cancellations and access changes from a current source before serving the affected users.
+
+A restored check can look pending even after a successful send. Keep destination receipts keyed by `occurrence_id` for as long as you might restore an older backup. Use those receipts to prevent a second message.
+
+The extension checks records as it reads them. It blocks replay if the profile or case is missing. A pending check cannot have a delivery reservation. A held delivery must match its case, check and attempt. Its profile revision can be older than the user's current revision if the user edited a preference after the send started. If a read raises `sqlite3.DatabaseError`, stop processing the affected data and verify the backup. These checks cannot detect every change to a file. Restrict write access to trusted processes.
+
+## Connect an existing agent
+
+`Assistant.run` accepts fresh, non-streaming text turns. It clones your agent, opens a temporary SDK session and uses your instructions, context, tools and hooks. Pass a `RunConfig` or equivalent dictionary as `run_config`.
+
+Pass your application dependencies as `context`. If you supply a `RunContextWrapper`, the extension shares its `.context` object and starts a fresh wrapper for each turn. Approvals, tool calls and usage stay with that turn.
+
+Use `Runner` directly for streaming foreground turns, handoffs, sandbox sessions or server-managed history. Use it to resume interrupted runs or return tool results as final answers.
+
+### Guardrails, input filters and storage
+
+Input guardrails see the prepared channel input before the extension adds personal context. A `session_input_callback` can rewrite the input. The extension saves the original user text on acceptance. Screen it before `run` if storage requires review.
+
+Input guardrails run in parallel with inference by default. A rejection, error or cancelled check stops new model calls and local tool actions once the runner sees it. Set `run_in_parallel=False` on a guardrail that must finish before the model sees the request. Use `call_model_input_filter` to inspect or redact the combined input.
+
+The extension checks that its copy of the conversation is current before starting agent hooks, resolving instructions and running each group of input or output guardrails. After it resolves the model and settings, it checks again before passing the input to `on_llm_start`.
+
+It checks before each SDK attempt, after the response and before validating a structured answer. When a request fails, it checks before calling your retry policy and each predicate in `retry_policies.all` or `retry_policies.any`.
+
+If any of those checks finds stale data or cannot read the store, the turn stops. Catching the error inside a tool cannot restart the turn or let a queued callback use the old data. Retry the request in a fresh turn after checking current permissions.
+
+If a child run times out or a sibling fails, a cancelled tool cannot start its handler by catching cancellation in an approval policy or input guardrail. A timed input builder cannot start a child model call with fallback input after cancellation. A sibling that already returned a result can still finish its output checks.
+
+A pending approval in a nested run stops the whole turn. The approval still blocks the turn if the child times out or a sibling's completion hook fails. Resolve the request in your app before trying a fresh turn.
+
+If a timed `@function_tool` handler returns a late answer, the SDK applies its timeout policy. If the tool raises its own error during cleanup, the default `error_as_result` mode lets the caller recheck the turn and apply the tool's failure policy. With `raise_exception`, the SDK raises `ToolTimeoutError` for that invocation. Neither mode can undo a side effect that already started.
+
+If a function tool's error formatter cancels itself, the runner reports `UserError` for that invocation and preserves the cancellation as its cause. It doesn't call the formatter a second time. Cancelling the enclosing task still stops the tool.
+
+If a deadline interrupts `failure_error_function`, a late return follows the timeout policy. If the function raises during cleanup, `raise_exception` still reports `ToolTimeoutError`. With `error_as_result`, the caller receives the formatter failure.
+
+By default, the extension rejects an unknown function tool call before `on_llm_end`. With `RunConfig(tool_not_found_behavior="return_error_to_model")`, the hook sees the call and the model can recover from the error.
+
+Register an editor to use its aliases. Use a bare name for an alias. A function with a namespace must match a declared function in that namespace. A custom tool can use its own name as a namespace only when you declare it with `defer_loading=True`.
+
+For MCP, the extension checks before discovery, each listing request, dynamic filters and SDK-managed retries, including opening a separate connection for a retry. It checks again after resolving metadata. Keep each server bound to the same account and permissions throughout the run.
+
+Before retrying a tool on an SDK-managed connection, the extension lists tools again, even with `cache_tools_list=True`. The definition must still match the one the agent received. A retry on a separate connection also checks the current shared listing. Invalidating the cache during that lookup stops the retry.
+
+Cancelling the turn stops a pending retry. An MCP connection can signal a disconnect by cancelling a single request. The SDK can retry that request under the server's retry policy. If an exception group includes cancellation, the extension stops the retry.
+
+For function tools, the extension checks before it evaluates dynamic enablement for a model request or a local call. If a nested agent uses a callable `tool_use_behavior`, the extension checks before passing tool results to it.
+
+Validators and serializers for structured tool inputs and outputs can run application code. The extension checks between validation and serialization, before custom child input builders and before calling the tool. If the check fails before a blocked-output message formatter, the runner replaces the rejected output with its default placeholder and stops the turn.
+
+The extension also checks before approval callbacks and guardrails, around tool start hooks and when a queued task or thread starts a function tool. It checks between computer actions and editor operations, before computer safety checks and before it calls extractors, error formatters or end hooks.
+
+Each dynamic MCP filter invocation adds a database read. If the permitted tool names are fixed, use `agents.mcp.create_static_tool_filter(allowed_tool_names=["read_board"])` as the server's `tool_filter`. Keep the dynamic filter when permission depends on the current user or turn.
+
+The extension checks again just before passing a request to a native HTTP client. An edit can still race with a call that has passed its last check. The extension cannot retract requests, undo tools already in progress or control provider retries.
+
+If you wrap a native model or MCP server, forward the original model settings, run context, agent and tool arguments. Await the operation before returning. On timeout or cancellation, cancel any queued work and wait for it to stop. Your app must check permissions and protect sensitive errors for requests it creates or changes, including work that starts after your wrapper returns.
+
+An application task you start in a hook or tool can outlive the turn. Check permissions in that task and cancel it when its work no longer applies.
+
+The extension replays a pair only when it can identify the current user message in the first request. Preserve message objects when filtering or reordering history. If you rebuild the current message, preserve the sequence of user text and any other identical message objects. Ambiguous pairs stay out of model input.
+
+Tracing and response storage default to off. Configure foreground tracing explicitly or set `ModelSettings.store=True` to opt into response storage. Use one mapping for `extra_body`. A null `store` override counts as unset. Conflicting choices fail.
+
+Keep the SDK's default model and tool data redaction enabled. Setting `OPENAI_AGENTS_DONT_LOG_TOOL_DATA=0` can expose raw arguments in logs and errors. The native adapters keep retry signals such as HTTP status and delay while omitting request bodies from transport errors. If an adapter cannot prepare the request, check your input format, tools and model settings. The error omits the rejected content.
+
+When an SDK-managed MCP listing or tool call fails over HTTP, the extension reports the status or failure type without attaching the HTTP exchange. A server can still include personal data in its own tool results and protocol errors. Treat those values as sensitive.
+
+If you customize HTTPX, test errors and cancellation when upgrading your client. The extension uses the client's traceback and redirect history to identify requests from the model call. It recognizes copies that share the same body stream or both the URL object and the buffered body object. It never compares their contents.
+
+Keep the response available when raising an error after a redirect. If a client discards that history, a redirected GET may be indistinguishable from an independent request. Your code must protect data it moves into separate requests, exceptions or logs.
+
+The extension clears `run_data` from SDK exceptions before passing them to your app, a retry policy or a tool error handler. This includes errors in task groups and exception chains. It removes traceback frames that can retain personal context through their callers, including on cancellation. This can remove the original location of a callback failure. Record safe diagnostics inside the callback if you need that location.
+
+If an output guardrail blocks an answer, the exception keeps the verdict and your `output_info`. Its `agent_output` is `None`. Your callbacks can still receive raw events and include personal data in their own errors or verdicts. Redact those values before logging them and check provider retention rules.
+
+### Model and tool compatibility
+
+Use the native Responses or Chat Completions adapter. The extension rejects LiteLLM and AnyLLM because they can lose completion signals. AnyLLM can also log malformed arguments before the SDK receives them. Hosted multi-agent orchestration can share tools and server history, so the extension rejects it too. These restrictions apply to foreground turns, nested tools, summaries and scheduled decisions. Ordinary `Runner` calls retain their adapter support.
+
+A Responses `commentary` message needs a final answer. For Chat Completions, choose a model that supports function calls and your request settings. Chat normally reports `stop` for an answer and `tool_calls` for a function call.
+
+With Responses over WebSocket, the extension opens a fresh connection for each request and checks the turn again before sending. This adds a handshake. Use a separate model instance for ordinary runs if you want them to keep their cached connection.
+
+If you select one function with `ModelSettings(tool_choice="read_board")`, Chat can also report `stop` for a single `read_board` call. The extension accepts this only when the call is the entire output. Don't override `tools`, `tool_choice` or `stop` in the extra request fields. The SDK normally resets the choice after the first call.
+
+If a Chat message or delta includes a non-null `phase`, it must be `final_answer`. A `content_filter` result can carry a refusal. It cannot supply a partial answer or run a tool. The extension rejects responses with a non-null `error`, legacy `function_call` and custom calls the Chat converter would discard. These checks also cover streamed agent tools.
+
+Give each choice in a Chat Completions response or chunk a distinct, nonnegative index. Use the same nonempty completion ID for every chunk. Put function input in `function.arguments` only. A competing custom payload or second input blocks dispatch. Keep the tool name and call ID stable for each tool index in a stream. Later fragments can omit either field. Finish the selected choice with a recognized finish reason.
+
+In a Responses stream, send events for one response and end with a single `response.completed`. Finish each item once. Keep each item ID at one `output_index`. The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. The response must preserve the item type, tool, namespace, caller and completed action at each position.
+
+Match each completed tool input to its item, even if the provider omits `response.output_item.done`. For a shell call, match each command to its `command_index`. Use approval callbacks to authorize actions. Raw stream events can be partial.
+
+If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply a completed item for every position, without gaps.
+
+Use a new call ID for each tool invocation in later responses. Supply one input in the format the tool declares. For shell actions, use the fields in the SDK's action type, including `timeout_ms` and, for `ShellTool`, `max_output_length`. A `local_shell_call` requires `LocalShellTool`.
+
+The extension checks JSON encoding before dispatching tools. Function calls and MCP approval requests need JSON object arguments. For an editor call sent as custom input, use a single operation object or an object with just `operation` or `operations`. Registered custom tools can still take plain text. Invalid Unicode, nonfinite numbers or excessive nesting raise `TurnRejected`.
+
+A valid refusal follows the SDK's usual `ModelRefusalError` handling. A custom adapter must raise on truncation or mark incomplete items as `incomplete`. The extension cannot recover completion signals that an adapter discarded.
+
+### Nested agents
+
+With `Agent.as_tool()`, omit `run_config`, `session`, `conversation_id` and `previous_response_id`. The nested run must inherit the assistant's checks and start with local input. It cannot use handoffs or sandbox sessions. For nested streaming, supply `on_stream`. Omit `stream` from `extra_args` and `extra_body`. The runner selects the mode and closes the stream.
+
+Before each queued event, including a text delta, the extension reads the whole profile to check for changes. `memory_keys` limits model access but does not reduce this read. Bound the profile size and omit `on_stream` when you only need the answer. A change to the user's preferences stops later callbacks. It cannot retract data that your handler already received.
+
+A child can set `tool_use_behavior="stop_on_first_tool"` to return a tool result even when the model also sends a progress message. If the runner selects a model message as the answer, it rejects `commentary` before output validation and `on_agent_end`.
+
+An interrupted nested run aborts the turn. A blocked run, unfinished program or blank final text fails before the tool extracts an answer. A complete structured answer can validate to `None` or an empty string. A custom extractor receives that value.
+
+The SDK normally returns a tool error to the parent so it can continue. Set `failure_error_function=None` to propagate the exception. An unhandled guardrail raises `InputGuardrailTripwireTriggered` or `OutputGuardrailTripwireTriggered`. A stale snapshot or interrupted child ends the turn even with a custom tool error formatter.
 
 ## Use a Temporal timer
 
-The optional [recovery example](temporal_recovery.py) stops a local server and worker, reopens the same databases and resumes the original workflow. Install the [Temporal CLI](https://docs.temporal.io/cli/setup-cli) and put it on your PATH.
+[The recovery example](temporal_recovery.py) stops a local server and worker, reopens the databases and resumes the original workflow. Install the [Temporal CLI](https://docs.temporal.io/cli/setup-cli) and put it on your PATH.
 
 ```sh
 uv run --extra temporal python examples/proactive/temporal_recovery.py
 ```
 
-Register `PollWorkflow`, `PollActivity(scan).poll` and `poll_workflow_runner()` on a dedicated worker as shown in the example. Use one workflow per store and route the queue to workers on the same host with access to that file. The first scan runs immediately. The workflow waits the configured interval after each scan. Omit `max_polls` for continuous polling.
+Register `PollWorkflow`, `PollActivity(scan).poll` and `poll_workflow_runner()` on a dedicated worker. Use one workflow per store. Route the queue to workers on the same host with access to the file. The workflow scans immediately and waits the configured interval after each scan. Omit `max_polls` for continuous polling.
 
-Keep batches small enough for a one-minute activity attempt. The activity sends empty heartbeats so a workflow cancellation can interrupt an active scan. Let cancellation propagate through your callbacks. Check for unresolved deliveries after stopping a worker. The timer carries no personal records. The database remains the source of truth for due work.
+Keep batches small enough for a one-minute activity attempt. The activity sends empty heartbeats so cancellation can interrupt a scan. Let cancellation propagate through your callbacks. Check unresolved deliveries after stopping a worker. The timer carries no personal records. The database remains the source of truth for due work.
 
-## Try the interactive console
+## Try a live model
 
-[The support console](support.py) makes **billable model calls** and prints messages locally. Use synthetic data. Set `OPENAI_API_KEY` and set `MODEL` to a model that supports tools and structured output. These shell commands assume a single trusted operator.
+These commands make **billable model calls**. Use synthetic data. Set `OPENAI_API_KEY` and set `MODEL` to a model that supports tools and structured output. The train example uses a temporary database. The [support console](support.py) uses a private directory for a single trusted operator. Both display notifications locally.
 
 ```sh
+uv run python examples/proactive/train.py --model "$MODEL"
 demo_dir=$(mktemp -d)
 uv run python examples/proactive/support.py --model "$MODEL" --db "$demo_dir/support.sqlite" chat voice call-1 --note "Restarted the phone"
 uv run python examples/proactive/support.py --model "$MODEL" --db "$demo_dir/support.sqlite" chat text chat-1
@@ -144,4 +267,4 @@ printf 'offline\n' > "$demo_dir/status.txt"
 uv run python examples/proactive/support.py --model "$MODEL" --db "$demo_dir/support.sqlite" scan "$demo_dir/status.txt"
 ```
 
-At the first prompt, ask for a check in two minutes if service stays offline. Review the proposed time and condition and enter `yes` to approve. In chat, ask what to try next. Run the scan after the deadline. Use `online` in the status file to simulate recovery. Use a new request ID for each new turn.
+Ask the support console to check in two minutes if service stays offline. Review the proposed time and condition. Type `yes` to approve. In chat, ask what to try next. Run the scan after the deadline. Set the status file to `online` to simulate recovery. Use a new request ID for each new turn.

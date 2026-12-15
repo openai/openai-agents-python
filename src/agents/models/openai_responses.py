@@ -50,9 +50,16 @@ from .._tool_identity import (
 )
 from ..agent_output import AgentOutputSchemaBase
 from ..computer import AsyncComputer, Computer
-from ..exceptions import ModelBehaviorError, UserError
+from ..exceptions import (
+    _ERROR_LINKS,
+    ModelBehaviorError,
+    UserError,
+    _is_error_data_redacted,
+    _mark_error_data_redacted,
+    _walk_checked_errors,
+)
 from ..handoffs import Handoff
-from ..items import ItemHelpers, ModelResponse, TResponseInputItem
+from ..items import ItemHelpers, ModelResponse, TResponseInputItem, _CheckedStreamOutput
 from ..logger import log_model_action_debug, log_model_and_tool_action_error, logger
 from ..model_settings import MCPToolChoice
 from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest, ModelRetryNormalizedError
@@ -86,7 +93,9 @@ from ..usage import (
     _response_usage_to_usage,
     model_usage_to_span_usage,
 )
+from ..util._asyncio_tasks import _RequestContext
 from ..util._error_tracing import (
+    get_current_task_model_timeout_error,
     record_current_task_model_timeout_on_span,
     record_model_error_on_span,
 )
@@ -109,8 +118,13 @@ from ._retry_runtime import (
 )
 from ._run_context import (
     _CheckedModelError,
+    _failure_phase,
+    _ModelResponseCheck,
     _stream_close_follows_rejection,
+    check_model_send,
     get_model_response_check,
+    model_response_checks,
+    model_stream_span,
 )
 from .default_models import _omit_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
@@ -328,7 +342,7 @@ class _ResponseStreamWithRequestId:
 
         self._attach_request_id(event)
         event_type = getattr(event, "type", None)
-        if event_type in self._TERMINAL_EVENT_TYPES:
+        if isinstance(event_type, str) and event_type in self._TERMINAL_EVENT_TYPES:
             self._yielded_terminal_event = True
         if event_type == "response.completed":
             _mark_transport_request_without_usage(getattr(event, "response", None))
@@ -449,6 +463,13 @@ class ResponsesWebSocketError(RuntimeError):
         )
         super().__init__(f"{prefix}: {json.dumps(payload, default=_json_dumps_default)}")
 
+    @property
+    def _suggests_retry(self) -> bool:
+        return self.event_type == "error" and (
+            self.code == "server_is_overloaded"
+            or (self.error_type == "server_error" and self.code is None)
+        )
+
     @staticmethod
     def _coerce_optional_str(value: Any) -> str | None:
         return value if isinstance(value, str) else None
@@ -477,6 +498,11 @@ def _websocket_close_invalidation_error() -> RuntimeError:
 
 def _did_start_websocket_response(error: Exception) -> bool:
     return bool(getattr(error, "_openai_agents_ws_response_started", False))
+
+
+def _mark_websocket_response_started(error: Exception) -> None:
+    setattr(error, "_openai_agents_ws_replay_safety", "unsafe")  # noqa: B010
+    setattr(error, "_openai_agents_ws_response_started", True)  # noqa: B010
 
 
 def _is_websocket_disconnect_error(error: Exception) -> bool:
@@ -633,7 +659,11 @@ class OpenAIResponsesModel(Model):
         conversation_id: str | None = None,
         prompt: ResponsePromptParam | None = None,
     ) -> ModelResponse:
-        with response_span(disabled=tracing.is_disabled()) as span_response:
+        with (
+            response_span(disabled=tracing.is_disabled()) as span_response,
+            _RequestContext.resume(model_settings),
+            model_response_checks(model_settings, span_response) as check,
+        ):
             try:
                 redacted_response_id_endpoint_is_trusted = (
                     not tracing.include_data()
@@ -653,7 +683,7 @@ class OpenAIResponsesModel(Model):
                     prompt=prompt,
                 )
 
-                if (check := get_model_response_check()) is not None:
+                if check is not None:
                     check(response)
                 if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                     logger.debug("LLM responded")
@@ -692,10 +722,7 @@ class OpenAIResponsesModel(Model):
             except Exception as e:
                 if isinstance(self, OpenAIResponsesWSModel):
                     del model_settings
-                if (
-                    isinstance(e, (ModelBehaviorError, _CheckedModelError))
-                    and e._terminal_usage is not None
-                ):
+                if isinstance(e, ModelBehaviorError) and e._terminal_usage is not None:
                     span_response.span_data.usage = model_usage_to_span_usage(e._terminal_usage)
                 span_response.set_error(
                     SpanError(
@@ -742,7 +769,12 @@ class OpenAIResponsesModel(Model):
         """
         Yields a partial message as it is generated, as well as the usage information.
         """
-        with response_span(disabled=tracing.is_disabled()) as span_response:
+        span = response_span(disabled=tracing.is_disabled())
+        with (
+            contextlib.ExitStack() as first_pull,
+            model_stream_span(first_pull, model_settings, span) as span_response,
+            model_response_checks(model_settings, span_response) as check,
+        ):
             try:
                 redacted_response_id_endpoint_is_trusted = (
                     not tracing.include_data()
@@ -766,13 +798,16 @@ class OpenAIResponsesModel(Model):
                 terminal_failure_error: ModelBehaviorError | None = None
                 yielded_terminal_event = False
                 close_stream_in_background = False
-                check = get_model_response_check()
                 try:
                     async for chunk in stream:
-                        # Runner can use done items when the final output is empty.
-                        if check is not None and isinstance(chunk, ResponseOutputItemDoneEvent):
-                            check(chunk.item)
                         chunk_type = getattr(chunk, "type", None)
+                        if check is not None:
+                            # Reject a late event before it can replace terminal usage.
+                            if yielded_terminal_event or not isinstance(chunk_type, str):
+                                check(None)
+                            # Runner can use done items when the final output is empty.
+                            if isinstance(chunk, ResponseOutputItemDoneEvent):
+                                check(chunk.item)
                         if isinstance(chunk, ResponseCompletedEvent):
                             if check is not None:
                                 check(chunk.response)
@@ -838,6 +873,8 @@ class OpenAIResponsesModel(Model):
                                     error=terminal_failure_error,
                                     trace_include_sensitive_data=tracing.include_data(),
                                 )
+                        if check is not None:
+                            first_pull.close()
                         yield chunk
                         if terminal_failure_error is not None:
                             # Close explicitly rather than advancing a failed stream: transport
@@ -852,7 +889,7 @@ class OpenAIResponsesModel(Model):
                         try:
                             await self._close_stream_allowing_background_completion(stream)
                         except Exception as exc:
-                            if _stream_close_follows_rejection(exc):
+                            if check is not None and _stream_close_follows_rejection(exc):
                                 logger.debug(
                                     "Ignoring stream cleanup error after a rejected response"
                                 )
@@ -882,8 +919,6 @@ class OpenAIResponsesModel(Model):
             except Exception as e:
                 if isinstance(self, OpenAIResponsesWSModel):
                     del model_settings
-                if isinstance(e, _CheckedModelError) and e._terminal_usage is not None:
-                    span_response.span_data.usage = model_usage_to_span_usage(e._terminal_usage)
                 span_response.set_error(
                     SpanError(
                         message="Error streaming response",
@@ -953,12 +988,14 @@ class OpenAIResponsesModel(Model):
             stream=stream,
             prompt=prompt,
         )
-        client = self._get_client()
+        with _RequestContext.resume(model_settings):
+            await check_model_send(model_settings)
+            client = self._get_client()
 
         if not stream:
             response = await client.responses.create(**create_kwargs)
             if getattr(response, "status", None) in ("failed", "incomplete"):
-                if (check := get_model_response_check()) is not None:
+                if (check := get_model_response_check(model_settings)) is not None:
                     check(response)
                 raise response_terminal_failure_error(f"response.{response.status}", response)
             _mark_transport_request_without_usage(response)
@@ -1330,12 +1367,8 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 reason=str(request.error),
             )
         if (
-            isinstance(request.error, ResponsesWebSocketError)
-            and request.error.event_type == "error"
-            and (
-                request.error.code == "server_is_overloaded"
-                or (request.error.error_type == "server_error" and request.error.code is None)
-            )
+            isinstance(request.error, (ResponsesWebSocketError, _CheckedModelError))
+            and request.error._suggests_retry
         ):
             return ModelRetryAdvice(
                 suggested=True,
@@ -1411,15 +1444,23 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         )
 
         # No await below needs the caller's settings object.
+        check = get_model_response_check(model_settings)
         del model_settings
-        events = self._iter_websocket_response_events(create_kwargs)
+        events = (
+            self._iter_websocket_response_events(create_kwargs, check=check)
+            if check is not None
+            else self._iter_websocket_response_events(create_kwargs)
+        )
         create_kwargs = {}
         if stream:
             return events
 
         final_response: Response | None = None
         terminal_event_type: str | None = None
+        checked_output = _CheckedStreamOutput() if check is not None else None
         async for event in events:
+            if checked_output is not None:
+                checked_output.observe(event)
             event_type = getattr(event, "type", None)
             if isinstance(event, ResponseCompletedEvent):
                 final_response = event.response
@@ -1435,7 +1476,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                     log_model_action_debug(
                         logger, "Ignoring stream cleanup error after terminal event", exc
                     )
-                if (check := get_model_response_check()) is not None:
+                if check is not None:
                     check(event)
                 raise response_terminal_failure_error(
                     terminal_event_type,
@@ -1443,6 +1484,8 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 )
 
         if final_response is None:
+            if check is not None:
+                check(None)
             terminal_event_hint = (
                 f" Terminal event: `{terminal_event_type}`." if terminal_event_type else ""
             )
@@ -1451,13 +1494,18 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 f"{terminal_event_hint}"
             )
 
+        if check is not None and checked_output is not None:
+            checked_output.finish(final_response)
+            if checked_output.incomplete:
+                check(None)
         return final_response
 
     async def _iter_websocket_response_events(
-        self, create_kwargs: dict[str, Any]
+        self, create_kwargs: dict[str, Any], *, check: _ModelResponseCheck | None = None
     ) -> AsyncIterator[ResponseStreamEvent]:
         request_lock = self._get_ws_request_lock()
         lock_acquired = False
+        received_any_event = False
         try:
             request_timeout = create_kwargs.get("timeout", omit)
             if _is_openai_omitted_value(request_timeout):
@@ -1487,6 +1535,9 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                     "request lock wait",
                 )
             lock_acquired = True
+            if check is not None:
+                # Personal turns use a fresh connection for each request.
+                await self._drop_websocket_connection()
             request_frame, ws_url, request_headers = await await_openai_websocket_handshake(
                 lambda: self._prepare_websocket_request(create_kwargs),
                 redact_url_errors=True,
@@ -1494,7 +1545,6 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             retry_pre_event_disconnect = _should_retry_pre_event_websocket_disconnect()
             while True:
                 connection: Any = None
-                received_any_event = False
                 yielded_terminal_event = False
                 sent_request_frame = False
                 try:
@@ -1508,6 +1558,10 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                         request_timeouts.connect,
                         "connect",
                     )
+                    # Both the request lock and connection setup can outlive the input.
+                    if check is not None:
+                        await check.before_send()
+                        _RequestContext.require_open()
                     if self._ws_client_close_generation != request_close_generation:
                         await self._drop_websocket_connection()
                         connection = None
@@ -1539,7 +1593,8 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
 
                         payload = json.loads(frame)
                         event_type = payload.get("type")
-
+                        if check is not None and not isinstance(event_type, str):
+                            check(None)
                         if event_type == "error":
                             raise ResponsesWebSocketError(payload)
                         if event_type == "response.error":
@@ -1561,6 +1616,14 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                             yielded_terminal_event = True
                         if event_type == "response.completed":
                             _mark_transport_request_without_usage(getattr(event, "response", None))
+                        if check is not None and is_terminal_event:
+                            # A direct request can time out while closing the socket.
+                            # Capture the report while the terminal frame is still available.
+                            check(
+                                event.response
+                                if isinstance(event, ResponseCompletedEvent)
+                                else event
+                            )
                         yield event
 
                         if is_terminal_event:
@@ -1577,15 +1640,20 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                             self._force_abort_websocket_connection(connection)
                             self._clear_websocket_connection_state()
                         elif not (yielded_terminal_event and isinstance(exc, GeneratorExit)):
-                            await self._drop_websocket_connection()
+                            try:
+                                await self._drop_websocket_connection()
+                            except BaseException as signal:
+                                # Teardown can link the raw peer frame to a stop
+                                # signal through another failure or task group.
+                                if check is not None:
+                                    for member, _, _ in _walk_checked_errors(signal, caller=exc):
+                                        for link in _ERROR_LINKS:
+                                            if link.__get__(member, type(member)) is exc:
+                                                link.__set__(member, None)
+                                raise
 
-                    if (
-                        isinstance(exc, Exception)
-                        and received_any_event
-                        and not yielded_terminal_event
-                    ):
-                        setattr(exc, "_openai_agents_ws_replay_safety", "unsafe")  # noqa: B010
-                        setattr(exc, "_openai_agents_ws_response_started", True)  # noqa: B010
+                    if isinstance(exc, Exception) and received_any_event:
+                        _mark_websocket_response_started(exc)
 
                     is_pre_event_disconnect = (
                         not received_any_event
@@ -1618,14 +1686,53 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                             "_openai_agents_ws_replay_safety",
                             "safe" if is_retryable_pre_event_disconnect else "unsafe",
                         )
+                        if check is not None:
+                            _mark_error_data_redacted(wrapped_disconnect)
                         raise wrapped_disconnect from exc
                     raise
+        except Exception as error:
+            if (
+                check is None
+                or check.retry_blocked
+                or _is_error_data_redacted(error)
+                or _failure_phase(error, websocket=True) != "response"
+            ):
+                raise
+            # Classify disconnects before dropping peer messages, frames and tracebacks.
+            safe: Exception
+            if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+                phase = _get_websocket_timeout_phase((error,))
+                safe = TimeoutError(f"Responses websocket {phase or 'request'} timed out.")
+                _mark_error_data_redacted(safe)
+            else:
+                try:
+                    check(None)
+                except _CheckedModelError as rejection:
+                    if isinstance(error, ResponsesWebSocketError):
+                        rejection._suggests_retry = error._suggests_retry
+                    safe = rejection
+                else:
+                    raise
+            if _did_start_websocket_response(error):
+                _mark_websocket_response_started(safe)
+            if _did_websocket_close_invalidate((error,)):
+                _mark_websocket_close_invalidation(safe)
+            raise safe from None
         finally:
             create_kwargs = {}
             request_headers = {}
             ws_url = ""
             if lock_acquired:
-                request_lock.release()
+                try:
+                    if check is not None:
+                        await self._drop_websocket_connection()
+                finally:
+                    request_lock.release()
+                    # The runner raises its own timeout after cancellation and socket cleanup.
+                    if received_any_event:
+                        timeout = get_current_task_model_timeout_error()
+                        if timeout is not None:
+                            _mark_websocket_response_started(timeout)
 
     def _should_wrap_pre_event_websocket_disconnect(self, exc: Exception) -> bool:
         if isinstance(exc, UserError):
@@ -1890,8 +1997,10 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
 
         try:
             await self._ws_connection.close()
-        except Exception:
+        except BaseException as error:
             self._force_abort_websocket_connection(self._ws_connection)
+            if not isinstance(error, Exception):
+                raise
         finally:
             self._clear_websocket_connection_state()
 

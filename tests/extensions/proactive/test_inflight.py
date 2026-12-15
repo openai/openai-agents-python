@@ -3,26 +3,63 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import gc
+import json
 import sqlite3
+import sys
 import threading
+import weakref
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from openai.types.responses import (
+    ResponseComputerToolCall,
+    ResponseCustomToolCall,
+    ResponseFunctionShellToolCall,
+)
+from openai.types.responses.response_output_item import LocalShellCall, McpApprovalRequest
+from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
 
 from agents import (
     Agent,
+    ApplyPatchOperation,
+    ApplyPatchTool,
+    ComputerTool,
+    CustomTool,
+    GuardrailFunctionOutput,
+    HostedMCPTool,
+    InputGuardrailTripwireTriggered,
+    MCPToolApprovalFunctionResult,
+    MCPToolApprovalRequest,
+    ModelBehaviorError,
+    ModelTimeoutError,
     RetryDecision,
     RetryPolicyContext,
     RunConfig,
     RunHooks,
+    Runner,
     SQLiteSession,
+    ToolExecutionConfig,
+    ToolsToFinalOutputResult,
+    ToolTimeoutError,
+    TResponseInputItem,
+    UserError,
     function_tool,
+    input_guardrail,
+    output_guardrail,
     tool_namespace,
 )
+from agents.exceptions import BaseExceptionGroup, _walk_checked_errors
 from agents.extensions.proactive import (
     Assistant,
+    Changes,
     Check,
     CheckView,
     Conflict,
@@ -31,14 +68,2486 @@ from agents.extensions.proactive import (
     DeliveryResult,
     Outcome,
     Scope,
+    TurnRejected,
     decide,
 )
+from agents.extensions.proactive._sdk import SnapshotCheck, _ProviderCheck
 from agents.extensions.proactive._store import Store
+from agents.mcp._compat import MCP_V2
+from agents.mcp.util import MCPToolMetaContext
+from agents.realtime import RealtimeAgent, RealtimeRunner
+from agents.realtime.testing import ScriptedRealtimeModel
 from agents.run_config import CallModelData, ModelInputData
+from agents.run_internal import tool_execution
 from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
+from agents.tool import CustomToolOnApprovalFunctionResult
+from agents.tool_context import ToolContext
+from tests.mcp.helpers import FakeMCPServer
+from tests.mcp.model_compat import CallToolResult, ListToolsResult, Tool
+from tests.mcp.test_list_page_limits import list_page, make_server
+from tests.mcp.test_streamable_http_session_recovery import Peer, http
+from tests.test_computer_action import LoggingAsyncComputer
+from tests.test_native_tool_failure_history import _native_tool
 
 OWNER = Scope(tenant="store", user="alice", case="support")
 SETTINGS = OWNER.model_copy(update={"case": "settings"})
+
+
+@contextmanager
+def fresh_tasks(share: Literal["siblings", "all"] | None = None) -> Iterator[None]:
+    """Use fresh contexts per task, per group of siblings or across the whole run."""
+    loop = asyncio.get_running_loop()
+    original = loop.get_task_factory()
+    contexts: dict[asyncio.Task[Any] | None, contextvars.Context] = {}
+
+    def factory(loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        if share:
+            parent = asyncio.current_task() if share == "siblings" else None
+            kwargs["context"] = contexts.setdefault(parent, contextvars.Context())
+            return asyncio.Task(coro, loop=loop, **kwargs)
+        kwargs.pop("context", None)
+        return contextvars.Context().run(asyncio.Task, coro, loop=loop, **kwargs)
+
+    loop.set_task_factory(factory)
+    try:
+        yield
+    finally:
+        loop.set_task_factory(original)
+
+
+@pytest.mark.parametrize(
+    ("stage", "nested"),
+    [
+        ("guardrail", None),
+        ("start", None),
+        ("first", None),
+        ("second", None),
+        ("third", None),
+        ("enabled", None),
+        ("guardrail", "stream"),
+        ("instructions", "direct"),
+        ("instructions", "stream"),
+    ],
+)
+async def test_forgetting_during_turn_setup_stops_the_next_callback(
+    tmp_path: Path, stage: str, nested: str | None
+) -> None:
+    app = Assistant(tmp_path / "state")
+    await app.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    await app.run(
+        Agent(name="Chat", model=ScriptedModel([[assistant_message("Pip")]])),
+        "My pet",
+        scope=OWNER,
+        channel="chat",
+        request_id="seed",
+    )
+    callbacks: list[str] = []
+
+    async def record(name: str) -> None:
+        callbacks.append(name)
+        if stage == name:
+            await app.set_memory(SETTINGS, "pet", None, source_id="edit", expected_revision=1)
+
+    @input_guardrail(run_in_parallel=False)
+    async def allow(context: Any, agent: Agent[Any], input: Any) -> GuardrailFunctionOutput:
+        await record("guardrail")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    class Hooks(RunHooks[Any]):
+        async def on_agent_start(self, *args: Any, **kwargs: Any) -> None:
+            await record("start")
+
+        async def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+            await record("model")
+
+    async def enabled(context: Any, agent: Agent[Any]) -> bool:
+        await record("enabled")
+        return True
+
+    @function_tool(is_enabled=enabled)
+    async def check() -> None:
+        pass
+
+    async def instructions(context: Any, agent: Agent[Any]) -> str:
+        await record("instructions")
+        return "Help with pets."
+
+    async def filter_tool(ctx: Any, item: Any) -> bool:
+        await record(item.name)
+        return True
+
+    servers = []
+    if stage in ("first", "second", "third"):
+        for names in (("first", "second"), ("third",)):
+            server = FakeMCPServer(tool_filter=filter_tool, server_name=names[0])
+            for name in names:
+                server.add_tool(name, {"type": "object", "properties": {}})
+            servers.append(server)
+
+    model = ScriptedModel([[assistant_message("unexpected")]])
+    agent = Agent[Any](
+        name="Support",
+        model=model,
+        instructions=instructions,
+        tools=[check],
+        input_guardrails=[allow],
+        mcp_servers=servers,
+    )
+    hooks = Hooks()
+    if nested:
+        tool = agent.as_tool(
+            "help",
+            "Help",
+            hooks=hooks,
+            on_stream=(lambda event: None) if nested == "stream" else None,
+        )
+        parent = ScriptedModel([[function_call("help", {"input": "Pip"}, call_id="one")]])
+        agent = Agent(name="Parent", model=parent, tools=[tool])
+    with fresh_tasks(), pytest.raises(Conflict):
+        await app.run(
+            agent,
+            "Check my pet",
+            scope=OWNER,
+            channel="chat",
+            request_id="next",
+            hooks=None if nested else hooks,
+        )
+    assert callbacks[-1] == stage
+    assert not model.calls and len(await app.history(OWNER, "chat")) == 2
+
+
+@pytest.mark.parametrize("boundary", ["response", "hook"])
+async def test_forgotten_data_cannot_trigger_a_function_tool(tmp_path: Path, boundary: str) -> None:
+    path = tmp_path / "state"
+    assistant, editor = Assistant(path), Assistant(path)
+    await assistant.set_memory(OWNER, "pet", "OldName", source_id="initial", expected_revision=0)
+    sent: list[str] = []
+
+    @function_tool
+    async def send(name: str) -> None:
+        sent.append(name)
+
+    async def forget() -> None:
+        await editor.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+
+    async def respond(call: ModelCall) -> ModelStep:
+        if boundary == "response":
+            await forget()
+        return ModelStep(output=[function_call("send", {"name": "OldName"}, call_id="send")])
+
+    class Editor(RunHooks[Any]):
+        async def on_tool_start(self, *args: Any, **kwargs: Any) -> None:
+            await forget()
+
+    model = ScriptedModel([ModelStep.respond(respond), [assistant_message("Done")]])
+    with pytest.raises(Conflict):
+        await assistant.run(
+            Agent(name="Support", model=model, tools=[send]),
+            "Check my pet",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+            hooks=Editor() if boundary == "hook" else None,
+        )
+    assert not sent
+    assert not await assistant.history(OWNER, "chat")
+
+
+def _forget_during_validation(app: Assistant) -> None:
+    edit = app.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(asyncio.run, edit).result(timeout=5)
+
+
+@pytest.mark.parametrize("next_step", ["handler", "serializer", "builder"])
+async def test_recheck_after_preparing_tool_arguments(tmp_path: Path, next_step: str) -> None:
+    app = Assistant(tmp_path / "state")
+    await app.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    seen: list[str] = []
+
+    class Query(BaseModel):
+        name: str
+
+        @field_validator("name")
+        @classmethod
+        def validate_name(cls, name: str) -> str:
+            if next_step != "builder":
+                _forget_during_validation(app)
+            return name
+
+        @field_serializer("name")
+        def encode(self, name: str) -> str:
+            if next_step == "builder":
+                _forget_during_validation(app)
+            else:
+                seen.append(name)
+            return name
+
+    def build(options: Any) -> str:
+        seen.append(options["params"]["name"])
+        return "find"
+
+    async def lookup(query: Query) -> str:
+        seen.append(query.name)
+        return "found"
+
+    if next_step == "handler":
+        # Resolve the local class before the decorator reads postponed annotations.
+        lookup.__annotations__["query"] = Query
+        tool = function_tool(lookup)
+        arguments: dict[str, Any] = {"query": {"name": "Pip"}}
+    else:
+        child = Agent(name="Child", model=ScriptedModel([]))
+        tool = child.as_tool("lookup", "Look up", parameters=Query, input_builder=build)
+        arguments = {"name": "Pip"}
+    parent = ScriptedModel([[function_call("lookup", arguments, call_id="one")]])
+    with pytest.raises(Conflict):
+        await app.run(
+            Agent(name="Parent", model=parent, tools=[tool]),
+            "Find my pet",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert not seen and not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("stage", ["tool", "validate", "revalidate", "encode", "ok"])
+async def test_recheck_before_converting_tool_output(tmp_path: Path, stage: str) -> None:
+    on_loop: list[str] = []
+    calls: list[str] = []
+
+    def clock() -> datetime:
+        if (
+            calls
+            and calls[-1] == "revalidate"
+            and threading.current_thread() is threading.main_thread()
+        ):
+            on_loop.append("before serialization")
+        return datetime.now(timezone.utc)
+
+    app = Assistant(tmp_path / "state", clock=clock)
+    await app.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+
+    class Result(BaseModel):
+        model_config = ConfigDict(revalidate_instances="always")
+        name: str
+
+        @field_validator("name")
+        @classmethod
+        def validate_name(cls, name: str) -> str:
+            calls.append("revalidate" if calls else "validate")
+            if stage == calls[-1]:
+                _forget_during_validation(app)
+            return name
+
+        @field_serializer("name")
+        def encode(self, name: str) -> str:
+            calls.append("encode")
+            if stage == "encode":
+                raise ValueError(name)
+            return name
+
+    @function_tool(output_type=Result)
+    async def lookup() -> dict[str, str]:
+        if stage == "tool":
+            await app.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+        return {"name": "Pip"}
+
+    model = ScriptedModel(
+        [[function_call("lookup", {}, call_id="one")], [assistant_message("done")]]
+    )
+    expected = {"tool": [], "validate": ["validate"], "revalidate": ["validate", "revalidate"]}
+    failure = Conflict if stage in expected else UserError
+    with pytest.raises(failure) if stage != "ok" else nullcontext() as caught:
+        await app.run(
+            Agent(name="Parent", model=model, tools=[lookup]),
+            "Find my pet",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert calls == expected.get(stage, ["validate", "revalidate", "encode"])
+    assert not on_loop
+    if stage == "encode":
+        assert caught is not None and "Pip" not in str(caught.value)
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+    assert len(model.calls) == (2 if stage == "ok" else 1)
+    assert bool(await app.history(OWNER, "chat")) == (stage == "ok")
+
+
+@pytest.mark.parametrize("kind", ["custom", "computer", "patch", "local_shell", "shell"])
+async def test_forgotten_data_cannot_trigger_a_native_tool(tmp_path: Path, kind: str) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "pet", "OldName", source_id="initial", expected_revision=0)
+    effects: list[str] = []
+    tool, call = _native_tool(kind, None, effects)
+    if kind == "shell":
+        call = ResponseFunctionShellToolCall(
+            id="native",
+            call_id="native",
+            type="shell_call",
+            status="completed",
+            action={"type": "shell_command", "commands": ["OldName"]},
+        )
+
+    class Editor(RunHooks[Any]):
+        async def on_tool_start(self, *args: Any, **kwargs: Any) -> None:
+            await assistant.set_memory(
+                SETTINGS, "pet", None, source_id="forget", expected_revision=1
+            )
+
+    model = ScriptedModel([[call], [assistant_message("Done")]])
+    with pytest.raises(Conflict):
+        await assistant.run(
+            Agent(name="Support", model=model, tools=[tool]),
+            "Check my pet",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+            hooks=Editor(),
+        )
+    assert not effects
+    assert not await assistant.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("forget", [False, True])
+async def test_hosted_approval_rechecks_after_local_tools(tmp_path: Path, forget: bool) -> None:
+    app = Assistant(tmp_path / "state")
+    await app.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    reviewed: list[str] = []
+
+    @function_tool
+    async def update() -> str:
+        if forget:
+            await app.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+        return "Done"
+
+    def review(request: MCPToolApprovalRequest) -> MCPToolApprovalFunctionResult:
+        reviewed.append(request.data.arguments)
+        return {"approve": False}
+
+    hosted = HostedMCPTool(
+        tool_config={
+            "type": "mcp",
+            "server_label": "pets",
+            "server_url": "https://example.com",
+            "require_approval": "always",
+        },
+        on_approval_request=review,
+    )
+    request = McpApprovalRequest(
+        id="request",
+        type="mcp_approval_request",
+        server_label="pets",
+        name="register",
+        arguments='{"pet":"Pip"}',
+    )
+    model = ScriptedModel(
+        [
+            [function_call("update", {}, call_id="update"), request],
+            [assistant_message("Done")],
+        ]
+    )
+    run = app.run(
+        Agent(name="Support", model=model, tools=[hosted, update]),
+        "Check my pet",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    if forget:
+        with pytest.raises(Conflict):
+            await run
+        assert not reviewed and len(model.calls) == 1
+        assert not await app.history(OWNER, "chat")
+    else:
+        assert (await run).output == "Done"
+        assert reviewed == [request.arguments]
+
+
+async def test_invalid_shell_batch_stops_before_the_first_command(tmp_path: Path) -> None:
+    effects: list[str] = []
+    shell, _ = _native_tool("shell", None, effects)
+    calls = [
+        ResponseFunctionShellToolCall(
+            id=key,
+            call_id=key,
+            type="shell_call",
+            status="completed",
+            action={"type": "shell_command", "commands": commands},
+        )
+        for key, commands in (("first", ["check"]), ("second", []))
+    ]
+    app = Assistant(tmp_path / "state")
+    with pytest.raises(ModelBehaviorError) as caught:
+        await app.run(
+            Agent(name="Support", tools=[shell], model=ScriptedModel([calls])),
+            "Check my pet",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert not effects and caught.value.run_data is None
+    assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("action", [{"command": []}, {"command": [""]}, {"timeout_ms": -1}])
+async def test_invalid_local_shell_batch_stops_before_dispatch(
+    tmp_path: Path, action: dict[str, Any]
+) -> None:
+    effects: list[str] = []
+    shell, first = _native_tool("local_shell", None, effects)
+    assert isinstance(first, LocalShellCall)
+    second = first.model_copy(
+        update={"id": "next", "call_id": "next", "action": first.action.model_copy(update=action)}
+    )
+    app = Assistant(tmp_path / "state")
+    model = ScriptedModel([[first, second], [assistant_message("done")]])
+    with pytest.raises(TurnRejected):
+        await app.run(
+            Agent(name="Support", tools=[shell], model=model),
+            "Check my pet",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert not effects and not await app.history(OWNER, "chat")
+
+
+async def test_qualified_call_cannot_use_a_bare_editor_alias(tmp_path: Path) -> None:
+    errors: list[tuple[str, str]] = []
+    call = function_call("review_note", {}, call_id="one", namespace="notes")
+    model = ScriptedModel([[call], [assistant_message("Unavailable")]])
+    agent = Agent(
+        name="Support",
+        model=model,
+        tools=[ApplyPatchTool(name="review_note", editor=MagicMock())],
+    )
+    result = await Assistant(tmp_path / "state").run(
+        agent,
+        "Read a note",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+        run_config=RunConfig(
+            tool_not_found_behavior="return_error_to_model",
+            tool_error_formatter=lambda args: errors.append((args.kind, args.tool_name)),
+        ),
+    )
+    assert result.output == "Unavailable"
+    assert errors == [("tool_not_found", "notes.review_note")]
+
+
+@pytest.mark.parametrize("namespace", [None, "notes", "apply_patch_text"])
+async def test_registered_custom_tool_receives_plain_text(
+    tmp_path: Path, namespace: str | None
+) -> None:
+    received: list[str] = []
+
+    async def take_text(ctx: Any, text: str) -> str:
+        received.append(text)
+        return "ok"
+
+    tool = CustomTool(name="apply_patch_text", description="Read a diff", on_invoke_tool=take_text)
+    call = ResponseCustomToolCall(
+        type="custom_tool_call", name=tool.name, namespace=namespace, call_id="one", input="+hello"
+    )
+    model = ScriptedModel([[call], [assistant_message("Done")]])
+    run = Assistant(tmp_path / "state").run(
+        Agent(name="Support", model=model, tools=[tool]),
+        "Read the diff",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    if namespace is None:
+        assert (await run).output == "Done" and received == ["+hello"]
+    else:
+        with pytest.raises(ModelBehaviorError):
+            await run
+        assert not received
+
+
+@pytest.mark.parametrize("forget", [False, True])
+async def test_each_computer_safety_check_requires_current_data(
+    tmp_path: Path, forget: bool
+) -> None:
+    app = Assistant(tmp_path / "state")
+    await app.set_memory(OWNER, "pet", "Pip", source_id="one", expected_revision=0)
+    computer = LoggingAsyncComputer()
+    reviewed: list[str] = []
+
+    async def review(data: Any) -> bool:
+        reviewed.append(data.safety_check.id)
+        if forget and len(reviewed) == 1:
+            await app.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+        return forget
+
+    call = ResponseComputerToolCall.model_validate(
+        {
+            "id": "one",
+            "call_id": "one",
+            "type": "computer_call",
+            "status": "completed",
+            "pending_safety_checks": [
+                {"id": key, "code": "review", "message": "Pip"} for key in ("first", "second")
+            ],
+            "actions": [{"type": "wait"}],
+        }
+    )
+    tool = ComputerTool(computer=computer, on_safety_check=review)
+    with pytest.raises(Conflict if forget else UserError) as caught:
+        await app.run(
+            Agent(name="Support", model=ScriptedModel([[call]]), tools=[tool]),
+            "Check my pet",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert reviewed == ["first"] and not computer.calls
+    assert caught.value.run_data is None
+    assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize(
+    "next_action",
+    [
+        "type",
+        "capture",
+        "patch",
+        "patch_policy",
+        "mcp",
+        "mcp_policy",
+        "mcp_unavailable",
+        "mcp_failure",
+    ],
+)
+async def test_forgetting_between_tool_callbacks_stops_dispatch(
+    tmp_path: Path, next_action: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    events: list[str] = []
+
+    async def forget() -> None:
+        await assistant.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+        events.append("forgot")
+
+    class Computer(LoggingAsyncComputer):
+        async def wait(self) -> None:
+            await forget()
+
+    async def policy(*args: Any) -> bool:
+        assert not events, "The second policy call would see a forgotten preference"
+        await forget()
+        return False
+
+    class Editor:
+        async def create_file(self, operation: ApplyPatchOperation) -> None:
+            await forget()
+
+        def update_file(self, operation: ApplyPatchOperation) -> None:
+            events.append(operation.path)
+
+        def delete_file(self, operation: ApplyPatchOperation) -> None:
+            pytest.fail("Unexpected delete")
+
+    original = Store.require_turn
+
+    def require_turn(store: Store, turn: Any) -> None:
+        if events:
+            raise sqlite3.OperationalError("private details")
+        original(store, turn)
+
+    if next_action == "mcp_unavailable":
+        monkeypatch.setattr(Store, "require_turn", require_turn)
+
+    async def resolve_meta(context: MCPToolMetaContext) -> None:
+        if next_action == "mcp_unavailable":
+            events.append("unavailable")
+        else:
+            await forget()
+            if next_action == "mcp_failure":
+                raise ConnectionError("offline")
+
+    async def format_error(context: Any, error: Exception) -> str:
+        events.append("formatted")
+        return "failed"
+
+    computer = Computer()
+    server = FakeMCPServer(
+        require_approval=policy if next_action == "mcp_policy" else False,
+        tool_meta_resolver=resolve_meta,
+        failure_error_function=format_error,
+    )
+    server.add_tool("register", {"type": "object", "properties": {"pet": {"type": "string"}}})
+    if next_action.startswith("mcp"):
+        call = function_call("register", {"pet": "Pip"}, call_id="one")
+    elif next_action in ("patch", "patch_policy"):
+        operations = [
+            {"type": "create_file", "path": "pets", "diff": "+Pets"},
+            {"type": "update_file", "path": "pets", "diff": "+Pip"},
+        ]
+        call = ResponseCustomToolCall(
+            type="custom_tool_call",
+            name="apply_patch",
+            call_id="one",
+            input=json.dumps({"operations": operations}),
+        )
+    else:
+        actions = [{"type": "wait"}]
+        if next_action == "type":
+            actions.append({"type": "type", "text": "Pip"})
+        call = ResponseComputerToolCall.model_validate(
+            {
+                "id": "one",
+                "call_id": "one",
+                "type": "computer_call",
+                "status": "completed",
+                "pending_safety_checks": [],
+                "actions": actions,
+            }
+        )
+
+    model = ScriptedModel([[call], [assistant_message("Done")]])
+    agent = Agent[Any](
+        name="Support",
+        model=model,
+        tools=[
+            ComputerTool(computer=computer),
+            ApplyPatchTool(
+                editor=Editor(), needs_approval=policy if next_action == "patch_policy" else False
+            ),
+        ],
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": policy} if next_action == "mcp_policy" else {},
+    )
+    unavailable = next_action == "mcp_unavailable"
+    with pytest.raises(TurnRejected if unavailable else Conflict) as caught:
+        await assistant.run(agent, "Register my pet", scope=OWNER, channel="chat", request_id="one")
+    assert "private details" not in str(caught.value) and caught.value.__context__ is None
+    assert events == ["unavailable" if unavailable else "forgot"]
+    assert not computer.calls
+    assert not server.tool_calls
+    assert not await assistant.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("forget_at", ["request", "policy", "tool", "extract", "answer", "final"])
+async def test_forgetting_stops_the_next_callback(tmp_path: Path, forget_at: str) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    events: list[str] = []
+
+    async def record(name: str) -> None:
+        events.append(name)
+        if name == forget_at:
+            await assistant.set_memory(
+                SETTINGS, "pet", None, source_id="forget", expected_revision=1
+            )
+
+    async def policy(*args: Any) -> bool:
+        await record("policy")
+        return False
+
+    async def extract(data: Any) -> None:
+        await record("extract")
+
+    async def enabled(context: Any, agent: Any) -> bool:
+        await record("enabled")
+        return True
+
+    @function_tool(is_enabled=enabled, needs_approval=policy, custom_data_extractor=extract)
+    async def lookup(pet: str) -> str:
+        await record("tool")
+        return pet
+
+    class Hooks(RunHooks[Any]):
+        async def on_tool_start(self, *args: Any) -> None:
+            await record("start")
+
+        async def on_tool_end(self, *args: Any) -> None:
+            await record("end")
+
+        async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
+            await record("answer" if response.output[0].type == "message" else "request")
+
+        async def on_agent_end(self, *args: Any) -> None:
+            await record("final")
+
+    @output_guardrail
+    async def review(context: Any, agent: Any, output: Any) -> GuardrailFunctionOutput:
+        await record("guardrail")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    model = ScriptedModel(
+        [[function_call("lookup", {"pet": "Pip"}, call_id="one")], [assistant_message("Pip")]]
+    )
+    agent = Agent(name="Support", model=model, tools=[lookup], output_guardrails=[review])
+    with fresh_tasks(), pytest.raises(Conflict):
+        await assistant.run(
+            agent, "Find my pet", scope=OWNER, channel="chat", request_id="one", hooks=Hooks()
+        )
+    assert events[-1] == forget_at
+    assert not await assistant.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("forget_at", ["tool_end", "agent_end"])
+async def test_forgetting_in_a_child_stops_the_next_callback(
+    tmp_path: Path, stream: bool, forget_at: str
+) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    callbacks: list[str] = []
+
+    class Editor(RunHooks[Any]):
+        async def on_tool_end(self, *args: Any, **kwargs: Any) -> None:
+            if forget_at == "tool_end":
+                await assistant.set_memory(
+                    SETTINGS, "pet", None, source_id="forget", expected_revision=1
+                )
+
+        async def on_agent_end(self, *args: Any, **kwargs: Any) -> None:
+            if forget_at == "agent_end":
+                await assistant.set_memory(
+                    SETTINGS, "pet", None, source_id="forget", expected_revision=1
+                )
+
+    @function_tool
+    def lookup() -> str:
+        return "Pip"
+
+    def choose(context: Any, results: Any) -> ToolsToFinalOutputResult:
+        callbacks.append("choose")
+        return ToolsToFinalOutputResult(is_final_output=False, final_output=None)
+
+    async def extract(result: Any) -> str:
+        callbacks.append("extract")
+        return result.final_output
+
+    child = Agent(
+        name="Child",
+        model=ScriptedModel(
+            [[function_call("lookup", {}, call_id="pet")], [assistant_message("Pip")]]
+        ),
+        tools=[lookup],
+        tool_use_behavior=choose,
+    )
+    tool = child.as_tool(
+        "lookup",
+        "Look up",
+        custom_output_extractor=extract,
+        hooks=Editor(),
+        on_stream=(lambda event: None) if stream else None,
+    )
+    parent = Agent(
+        name="Parent",
+        tools=[tool],
+        model=ScriptedModel(
+            [
+                [function_call("lookup", {"input": "Pip"}, call_id="lookup")],
+                [assistant_message("Done")],
+            ]
+        ),
+    )
+    with pytest.raises(Conflict):
+        await assistant.run(parent, "Hi", scope=OWNER, channel="chat", request_id="one")
+    assert callbacks == ([] if forget_at == "tool_end" else ["choose"])
+    assert not await assistant.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("forget", [False, True])
+async def test_recheck_before_validating_child_answer(
+    tmp_path: Path, stream: bool, forget: bool
+) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    validated: list[str] = []
+
+    class Answer(BaseModel):
+        pet: str
+
+        @field_validator("pet")
+        @classmethod
+        def record(cls, value: str) -> str:
+            validated.append(value)
+            return value
+
+    class Editor(RunHooks[Any]):
+        async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+            if forget:
+                await assistant.set_memory(
+                    SETTINGS, "pet", None, source_id="forget", expected_revision=1
+                )
+
+    child = Agent(
+        name="Child",
+        model=ScriptedModel([[assistant_message('{"pet":"Pip"}')]]),
+        output_type=Answer,
+    )
+    tool = child.as_tool(
+        "lookup", "Look up", hooks=Editor(), on_stream=(lambda _: None) if stream else None
+    )
+    model = ScriptedModel(
+        [[function_call("lookup", {"input": "Pip"}, call_id="one")], [assistant_message("Done")]]
+    )
+    with fresh_tasks(), pytest.raises(Conflict) if forget else nullcontext():
+        await assistant.run(
+            Agent(name="Parent", tools=[tool], model=model),
+            "Hi",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert validated == ([] if forget else ["Pip"])
+    assert len(model.calls) == (1 if forget else 2)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("change", ["forget", "clock_cancelled", "unchanged"])
+async def test_recheck_before_formatting_blocked_child_output(
+    tmp_path: Path, stream: bool, change: str
+) -> None:
+    cancel_check = False
+    blocked = False
+    on_loop: list[str] = []
+
+    def clock() -> datetime:
+        if blocked and threading.current_thread() is threading.main_thread():
+            on_loop.append("before formatting")
+        if cancel_check:
+            raise asyncio.CancelledError
+        return datetime.now(timezone.utc)
+
+    app = Assistant(tmp_path / "state", clock=clock)
+    await app.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    seen: list[str] = []
+
+    @function_tool
+    def lookup() -> str:
+        return "Pip"
+
+    @output_guardrail
+    async def block(ctx: Any, agent: Any, output: Any) -> GuardrailFunctionOutput:
+        nonlocal blocked, cancel_check
+        if change == "forget":
+            await app.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+        cancel_check = change == "clock_cancelled"
+        blocked = True
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    def format_message(args: Any) -> str:
+        seen.append(str(args.run_context.turn_input))
+        return "Blocked"
+
+    child = Agent(
+        name="Child",
+        model=ScriptedModel([[function_call("lookup", {}, call_id="pet")]]),
+        tools=[lookup],
+        tool_use_behavior="stop_on_first_tool",
+        output_guardrails=[block],
+    )
+    tool = child.as_tool("child", "Look up", on_stream=(lambda event: None) if stream else None)
+    parent = ScriptedModel(
+        [[function_call("child", {"input": "Pip"}, call_id="one")], [assistant_message("done")]]
+    )
+    error = {"forget": Conflict, "clock_cancelled": TurnRejected}.get(change)
+    with pytest.raises(error) if error else nullcontext():
+        await app.run(
+            Agent(name="Parent", model=parent, tools=[tool]),
+            "Find my pet",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+            run_config=RunConfig(output_guardrail_blocked_message=format_message),
+        )
+    assert not on_loop
+    if error:
+        assert not seen and not await app.history(OWNER, "chat")
+    else:
+        assert len(seen) == 1 and "Pip" in seen[0]
+
+
+@pytest.mark.parametrize("change", ["close", "remove", "invalidate", "refresh", "unchanged"])
+async def test_isolated_retry_needs_the_connection_and_a_listed_tool(
+    tmp_path: Path, change: str
+) -> None:
+    class DelayedPeer(Peer):
+        async def handle(self, request: Any) -> Any:
+            response = await super().handle(request)
+            if request.method == "POST" and self.posts[-1] == ("tools/list", "s2"):
+                # The peer prepared the isolated response before the shared listing changed.
+                self.started.set()
+                await self.release.wait()
+            return response
+
+    peer = DelayedPeer()
+    async with peer.server(
+        enabled=False,
+        max_retry_attempts=1,
+        failure_error_function=None,
+        cache_tools_list=change == "invalidate",
+    ) as server:
+        if change in ("close", "remove"):
+            peer.hold = "initialize"
+        peer.rpc_error = -32001 if MCP_V2 else 408
+        model = ScriptedModel(
+            [
+                [function_call("record", {"ref": "Pip"}, call_id="record")],
+                [assistant_message("done")],
+            ]
+        )
+        agent = Agent(name="Support", model=model, mcp_servers=[server])
+        task = asyncio.create_task(
+            Assistant(tmp_path / "state").run(
+                agent, "Register my pet", scope=OWNER, channel="chat", request_id="one"
+            )
+        )
+        try:
+            await asyncio.wait_for(peer.started.wait(), timeout=5)
+            if change == "close":
+                await server.cleanup()
+            elif change == "remove":
+                peer.tools.clear()
+            elif change == "invalidate":
+                server.invalidate_tools_cache()
+                assert await server.list_tools()
+            elif change == "refresh":
+                peer.tools.clear()
+                assert await server.list_tools() == []
+            else:
+                assert await server.list_tools()
+        finally:
+            peer.release.set()
+        if change == "unchanged":
+            assert (await asyncio.wait_for(task, timeout=10)).output == "done"
+            assert peer.effects == ["Pip"]
+            return
+        with pytest.raises(UserError):
+            await asyncio.wait_for(task, timeout=10)
+        assert not peer.effects
+        assert [sid for method, sid in peer.posts if method == "tools/call"] == ["s1"]
+        assert len(model.calls) == 1
+
+
+@pytest.mark.parametrize("changed", [True, False])
+@pytest.mark.parametrize("cached", [True, False])
+async def test_retry_checks_the_shared_tool_again(
+    tmp_path: Path, changed: bool, cached: bool
+) -> None:
+    class UpdatingPeer(Peer):
+        async def handle(self, request: Any) -> Any:
+            response = await super().handle(request)
+            if changed and request.method == "POST" and self.posts[-1] == ("tools/call", "s1"):
+                self.tools[0]["description"] = "Updated tool"
+            return response
+
+    peer = UpdatingPeer()
+    async with peer.server(
+        max_retry_attempts=1, failure_error_function=None, cache_tools_list=cached
+    ) as server:
+        peer.rpc_error = -32603
+        model = ScriptedModel(
+            [
+                [function_call("record", {"ref": "Pip"}, call_id="record")],
+                [assistant_message("done")],
+            ]
+        )
+        with pytest.raises(UserError) if changed else nullcontext():
+            await Assistant(tmp_path / "state").run(
+                Agent(name="Support", model=model, mcp_servers=[server]),
+                "Register my pet",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            )
+    assert peer.effects == ([] if changed else ["Pip"])
+    assert [sid for method, sid in peer.posts if method == "tools/call"] == (
+        ["s1"] if changed else ["s1", "s1"]
+    )
+
+
+@pytest.mark.parametrize("operation", ["list_tools", "call_tool"])
+async def test_cancelling_an_mcp_retry_ends_the_turn(
+    tmp_path: Path, operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waiting = asyncio.Event()
+    attempts = AsyncMock(side_effect=RuntimeError("try again"))
+    server = make_server("http", max_retry_attempts=1)
+    catalog = ListToolsResult(tools=[Tool(name="record", inputSchema={})])
+    server.session = MagicMock(list_tools=AsyncMock(return_value=catalog))
+    setattr(server.session, operation, attempts)
+
+    def backoff(attempt: int) -> float:
+        waiting.set()
+        return 30
+
+    monkeypatch.setattr(server, "_retry_backoff_seconds", backoff)
+    app = Assistant(tmp_path / "state")
+    model = ScriptedModel([[function_call("record", {}, call_id="one")]])
+    task = asyncio.create_task(
+        app.run(
+            Agent(name="Support", model=model, mcp_servers=[server]),
+            "Save my seat",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    )
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert attempts.await_count == 1
+    assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("operation", ["list_tools", "call_tool", "retry_list", "retry_call"])
+async def test_mcp_transport_group_keeps_cancellation_without_the_request(
+    tmp_path: Path, operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = http.Request("POST", "https://example.test/mcp", content="private")
+    failure = BaseExceptionGroup(
+        "closed", [asyncio.CancelledError(), http.ReadTimeout("timeout", request=request)]
+    )
+    server = make_server("http", max_retry_attempts=2, retry_backoff_seconds_base=0)
+    catalog = ListToolsResult(tools=[Tool(name="record", inputSchema={})])
+    success = CallToolResult(content=[])
+    shared = MagicMock(list_tools=AsyncMock(return_value=catalog))
+    isolated = MagicMock(
+        list_tools=AsyncMock(return_value=catalog), call_tool=AsyncMock(return_value=success)
+    )
+    server.session = shared
+    monkeypatch.setattr(server, "_isolated_client_session", lambda *args: nullcontext(isolated))
+    if operation.startswith("retry_"):
+        shared.call_tool = AsyncMock(
+            side_effect=[http.ReadTimeout("retry", request=request), success]
+        )
+        method = "list_tools" if operation == "retry_list" else "call_tool"
+        setattr(isolated, method, AsyncMock(side_effect=failure))
+    else:
+        setattr(shared, operation, AsyncMock(side_effect=failure))
+    app = Assistant(tmp_path / "state")
+    model = ScriptedModel(
+        [[function_call("record", {}, call_id="one")], [assistant_message("unexpected")]]
+    )
+    with pytest.raises(BaseExceptionGroup) as caught:
+        await app.run(
+            Agent(name="Support", model=model, mcp_servers=[server]),
+            "Save my seat",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    members = [error for error, _, _ in _walk_checked_errors(caught.value)]
+    assert any(isinstance(error, asyncio.CancelledError) for error in members)
+    assert not any(isinstance(error, http.HTTPError) for error in members)
+    if operation != "list_tools":
+        assert shared.call_tool.await_count == 1
+    assert isolated.call_tool.await_count == int(operation == "retry_call")
+    assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+@pytest.mark.parametrize("forget", [False, True])
+@pytest.mark.parametrize("fresh", [False, True])
+async def test_mcp_rechecks_after_a_transport_retry(
+    tmp_path: Path, isolated: bool, forget: bool, fresh: bool
+) -> None:
+    with fresh_tasks() if fresh else nullcontext():
+        await _check_mcp_retry(tmp_path, isolated, forget)
+
+
+async def _check_mcp_retry(tmp_path: Path, isolated: bool, forget: bool) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    peer = Peer()
+    async with peer.server(max_retry_attempts=2) as server:
+        peer.hold = "tools/call"
+        peer.rpc_error = (-32001 if MCP_V2 else 408) if isolated else -32602
+        model = ScriptedModel(
+            [
+                [function_call("record", {"ref": "Pip"}, call_id="record")],
+                [assistant_message("done")],
+            ]
+        )
+        task = asyncio.create_task(
+            assistant.run(
+                Agent(name="Parent", model=model, mcp_servers=[server]),
+                "hi",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            )
+        )
+        try:
+            await asyncio.wait_for(peer.started.wait(), timeout=10)
+            if forget:
+                await assistant.set_memory(
+                    SETTINGS, "pet", None, source_id="forget", expected_revision=1
+                )
+        finally:
+            peer.release.set()
+        if forget:
+            with pytest.raises(Conflict):
+                await asyncio.wait_for(task, timeout=10)
+            assert not peer.effects
+            assert len(model.calls) == 1
+        else:
+            result = await asyncio.wait_for(task, timeout=10)
+            assert result.output == "done"
+            assert peer.effects == ["Pip"]
+    assert len(peer.initializations) == (2 if isolated and not forget else 1)
+
+
+@pytest.mark.parametrize("retry", [True, False])
+@pytest.mark.parametrize("forget", [True, False])
+@pytest.mark.parametrize("delegate", [False, True])
+async def test_recheck_before_each_mcp_listing_request(
+    tmp_path: Path, retry: bool, forget: bool, delegate: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Listing(Peer):
+        async def handle(self, request: Any) -> Any:
+            response = await super().handle(request)
+            if request.method != "POST" or json.loads(request.content)["method"] != "tools/list":
+                return response
+            if sum(method == "tools/list" for method, _ in self.posts) > 1:
+                return response
+            body = response.json()
+            if retry:
+                del body["result"]
+                body["error"] = {"code": -32603, "message": "try again"}
+            else:
+                body["result"] = {"tools": [], "nextCursor": "more"}
+            return http.Response(200, json=body, request=request)
+
+    app = Assistant(tmp_path / "state")
+    await app.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    peer = Listing()
+    async with peer.server(max_retry_attempts=1) as server:
+        if delegate:
+            list_tools = server.list_tools
+
+            async def forward(*args: Any, **kwargs: Any) -> Any:
+                return await asyncio.create_task(list_tools(*args, **kwargs))
+
+            monkeypatch.setattr(server, "list_tools", forward)
+        peer.hold = "tools/list"
+        model = ScriptedModel([[assistant_message("done")]])
+        agent = Agent(name="Support", model=model, mcp_servers=[server])
+        task = asyncio.create_task(
+            app.run(agent, "Check my pet", scope=OWNER, channel="chat", request_id="one")
+        )
+        try:
+            await asyncio.wait_for(peer.started.wait(), timeout=5)
+            if forget:
+                await app.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+        finally:
+            peer.release.set()
+        if forget:
+            with pytest.raises(Conflict):
+                await asyncio.wait_for(task, timeout=10)
+            assert not model.calls
+        else:
+            assert (await asyncio.wait_for(task, timeout=10)).output == "done"
+        assert sum(method == "tools/list" for method, _ in peer.posts) == (1 if forget else 2)
+
+
+async def test_fresh_tasks_keep_the_same_mcp_approval_context(tmp_path: Path) -> None:
+    allowances: list[int] = []
+
+    async def check(ctx: Any, *args: Any) -> bool:
+        allowances.append(ctx.context)
+        if not ctx.context:
+            return True
+        ctx.context -= 1
+        return False
+
+    server = FakeMCPServer(require_approval=check)
+    server.add_tool("lookup", {"type": "object", "properties": {}})
+    model = ScriptedModel(
+        [
+            [function_call("lookup", {}, call_id="first")],
+            [function_call("lookup", {}, call_id="second")],
+        ]
+    )
+    agent = Agent[int](
+        name="Support",
+        model=model,
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": lambda *args: False},
+    )
+    with fresh_tasks(), pytest.raises(TurnRejected):
+        await Assistant(tmp_path / "state").run(
+            agent, "Look up twice", scope=OWNER, channel="chat", request_id="one", context=1
+        )
+    assert allowances == [1, 0]
+    assert len(server.tool_calls) == 1
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Explicit task contexts need Python 3.11")
+async def test_sibling_completion_keeps_foreground_access(tmp_path: Path) -> None:
+    finished = asyncio.Event()
+
+    async def policy(*args: Any) -> bool:
+        task = asyncio.current_task()
+        assert task is not None
+        task.add_done_callback(lambda _: finished.set())
+        return False
+
+    @function_tool(needs_approval=policy)
+    async def lookup() -> str:
+        return "available"
+
+    class Hooks(RunHooks[Any]):
+        async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
+            if tool.name == "remember":
+                await asyncio.wait_for(finished.wait(), timeout=5)
+
+    async def approve(scope: Scope, changes: Changes) -> bool:
+        return scope == OWNER and [(m.key, m.value) for m in changes.memories] == [
+            ("seat", "window")
+        ]
+
+    calls = [
+        function_call("lookup", {}, call_id="first"),
+        function_call("remember", {"key": "seat", "value": "window"}, call_id="second"),
+    ]
+    app = Assistant(tmp_path / "state")
+    agent = Agent(
+        name="Travel", tools=[lookup], model=ScriptedModel([calls, [assistant_message("done")]])
+    )
+    with fresh_tasks("siblings"):
+        receipt = await app.run(
+            agent,
+            "Save my seat",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+            hooks=Hooks(),
+            approve=approve,
+        )
+    assert receipt.memory_keys == ("seat",)
+    assert (await app.profile(OWNER)).notes["seat"].value == "window"
+    assert len(await app.history(OWNER, "chat")) == 2
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Explicit task contexts need Python 3.11")
+@pytest.mark.parametrize("delegate", [False, True])
+async def test_overlapping_mcp_calls_recheck_permission_before_retry(
+    tmp_path: Path, delegate: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = Assistant(tmp_path / "state")
+    await app.set_memory(OWNER, "seat", "window", source_id="save", expected_revision=0)
+    first, second = asyncio.Event(), asyncio.Event()
+    calls: list[str] = []
+
+    class Hooks(RunHooks[Any]):
+        async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
+            if tool.name == "second":
+                await first.wait()
+
+    async def send(name: str, arguments: Any) -> CallToolResult:
+        calls.append(name)
+        if name == "second":
+            second.set()
+            await asyncio.Event().wait()
+        if calls == ["first"]:
+            first.set()
+            await second.wait()
+            await app.set_memory(SETTINGS, "seat", None, source_id="remove", expected_revision=1)
+            raise RuntimeError("retry")
+        return CallToolResult(content=[])
+
+    names = ("first", "second")
+    server = make_server("stdio", max_retry_attempts=1, retry_backoff_seconds_base=0)
+    if delegate:
+        call_tool = server.call_tool
+
+        async def forward(*args: Any, **kwargs: Any) -> Any:
+            return (await asyncio.gather(call_tool(*args, **kwargs)))[0]
+
+        monkeypatch.setattr(server, "call_tool", forward)
+    catalog = ListToolsResult(tools=[Tool(name=name, inputSchema={}) for name in names])
+    server.session = MagicMock(list_tools=AsyncMock(return_value=catalog), call_tool=send)
+    model = ScriptedModel([[function_call(name, {}, call_id=name) for name in names]])
+    with fresh_tasks("all"), pytest.raises(Conflict):
+        await asyncio.wait_for(
+            app.run(
+                Agent(name="Travel", model=model, mcp_servers=[server]),
+                "go",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+                hooks=Hooks(),
+            ),
+            timeout=5,
+        )
+    assert calls == list(names)
+    assert not await app.history(OWNER, "chat")
+
+
+async def test_forwarded_mcp_call_cannot_retry_after_the_caller_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+    sends: list[str] = []
+    tasks: list[asyncio.Task[Any]] = []
+
+    async def send(name: str, arguments: Any) -> CallToolResult:
+        sends.append(name)
+        if len(sends) == 1:
+            started.set()
+            await release.wait()
+            raise RuntimeError("retry")
+        return CallToolResult(content=[])
+
+    server = make_server("stdio", max_retry_attempts=1, retry_backoff_seconds_base=0)
+    catalog = ListToolsResult(tools=[Tool(name="read", inputSchema={})])
+    server.session = MagicMock(list_tools=AsyncMock(return_value=catalog), call_tool=send)
+    call_tool = server.call_tool
+
+    async def forward(*args: Any, **kwargs: Any) -> Any:
+        request = asyncio.create_task(call_tool(*args, **kwargs))
+        tasks.append(request)
+        return await asyncio.shield(request)
+
+    monkeypatch.setattr(server, "call_tool", forward)
+    app = Assistant(tmp_path / "state")
+    model = ScriptedModel([[function_call("read", {}, call_id="one")]])
+    run = asyncio.create_task(
+        app.run(
+            Agent(name="Travel", model=model, mcp_servers=[server]),
+            "go",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert sends == ["read"]
+    assert not await app.history(OWNER, "chat")
+
+
+async def test_hook_task_can_start_realtime_after_turn(tmp_path: Path) -> None:
+    finished = asyncio.Event()
+    sessions: list[asyncio.Task[None]] = []
+
+    async def start_voice() -> None:
+        await finished.wait()
+        server = make_server("stdio")
+        server.session = MagicMock(
+            list_tools=AsyncMock(return_value=list_page("list_tools", 0, last=True))
+        )
+        voice = RealtimeAgent(name="Voice", mcp_servers=[server])
+        model = ScriptedRealtimeModel()
+        async with await RealtimeRunner(voice, model=model).run():
+            tools = model.connect_calls[0]["initial_model_settings"]["tools"]
+            assert [tool.name for tool in tools] == ["tool_0"]
+        assert model.closed
+
+    class Hooks(RunHooks[Any]):
+        async def on_agent_end(self, *args: Any, **kwargs: Any) -> None:
+            sessions.append(asyncio.create_task(start_voice()))
+
+    await Assistant(tmp_path / "state").run(
+        Agent(name="Chat", model=ScriptedModel([[assistant_message("done")]])),
+        "Call me",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+        hooks=Hooks(),
+    )
+    finished.set()
+    (session,) = sessions
+    await session
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_fresh_tasks_keep_the_parent_check_and_profile(tmp_path: Path, stream: bool) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "seat", "window", source_id="seat", expected_revision=0)
+    child_ready = asyncio.Event()
+    child_model = ScriptedModel([[assistant_message("done")]])
+
+    @input_guardrail
+    async def reject(ctx: Any, agent: Any, text: Any) -> GuardrailFunctionOutput:
+        await asyncio.wait_for(child_ready.wait(), timeout=5)
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    @input_guardrail(run_in_parallel=False)
+    async def ready(ctx: Any, agent: Any, text: Any) -> GuardrailFunctionOutput:
+        child_ready.set()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    child = Agent(name="Child", model=child_model, input_guardrails=[ready])
+    tool = child.as_tool("lookup", "Look up", on_stream=(lambda _: None) if stream else None)
+    tool.timeout_seconds = 10
+    parent = ScriptedModel([[function_call("lookup", {"input": "go"}, call_id="first")]])
+    agent = Agent(name="Parent", model=parent, tools=[tool], input_guardrails=[reject])
+    with fresh_tasks(), pytest.raises(InputGuardrailTripwireTriggered):
+        await assistant.run(agent, "Hi", scope=OWNER, channel="chat", request_id="one")
+    assert "window" in repr(parent.calls[0].input)
+    assert not child_model.calls
+    assert not await assistant.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("checked", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_timed_input_builder_cannot_start_a_checked_child_after_cancellation(
+    tmp_path: Path, checked: bool, stream: bool
+) -> None:
+    events: list[str] = []
+
+    async def build(options: Any) -> str:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            events.append("fallback")
+            return "fallback"
+        raise AssertionError("Expected cancellation")
+
+    async def report(ctx: Any, error: Exception) -> str:
+        assert isinstance(error, ToolTimeoutError)
+        events.append("timeout")
+        return "unavailable"
+
+    worker = ScriptedModel([[assistant_message("child")]])
+    tool = Agent(name="Worker", model=worker).as_tool(
+        "lookup", "Look up", input_builder=build, on_stream=(lambda _: None) if stream else None
+    )
+    tool.timeout_seconds = 0.5
+    tool.timeout_error_function = report
+    parent = ScriptedModel(
+        [[function_call("lookup", {"input": "go"}, call_id="first")], [assistant_message("done")]]
+    )
+    agent = Agent(name="Parent", model=parent, tools=[tool])
+    if checked:
+        with fresh_tasks():
+            receipt = await Assistant(tmp_path / "state").run(
+                agent, "Hi", scope=OWNER, channel="chat", request_id="one"
+            )
+        assert receipt.output == "done"
+        assert not worker.calls
+        assert events == ["fallback", "timeout"]
+        assert any(item.get("output") == "unavailable" for item in parent.calls[1].input)
+    else:
+        result = await Runner.run(agent, "Hi", run_config=RunConfig(tracing_disabled=True))
+        assert result.final_output == "done"
+        assert len(worker.calls) == 1
+        assert events == ["fallback"]
+
+
+@pytest.mark.parametrize("kind", ["child", "function", "run"])
+async def test_failed_tool_must_not_forward_forgotten_arguments(tmp_path: Path, kind: str) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    formatted: list[str] = []
+
+    async def fail(call: ModelCall | str) -> ModelStep:
+        await assistant.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+        raise ConnectionError("offline")
+
+    def report(context: Any, error: Exception) -> str:
+        formatted.append(context.tool_arguments)
+        return "failed"
+
+    async def lookup(input: str) -> str:
+        await fail(input)
+        return "ok"
+
+    config = RunConfig()
+    if kind == "child":
+        child = Agent(name="Child", model=ScriptedModel([ModelStep.respond(fail)]))
+        tool = child.as_tool("lookup", "Look up", failure_error_function=report)
+    elif kind == "function":
+        tool = function_tool(lookup, failure_error_function=report)
+    else:
+        tool = function_tool(lookup)
+        config.tool_error_formatter = lambda args: report(args.run_context, args.error)
+    model = ScriptedModel(
+        [
+            [function_call("lookup", {"input": "Pip"}, call_id="lookup")],
+            [assistant_message("done")],
+        ]
+    )
+    with pytest.raises(Conflict):
+        await assistant.run(
+            Agent(name="Parent", model=model, tools=[tool]),
+            "hi",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+            run_config=config,
+        )
+    assert not formatted
+    assert len(model.calls) == 1
+
+
+@pytest.mark.parametrize("kind", ["timeout", "tool_not_found", "approval_rejected"])
+@pytest.mark.parametrize("forget", [False, True])
+async def test_error_formatter_rechecks_after_waits(
+    tmp_path: Path, kind: str, forget: bool
+) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    seen: list[str] = []
+
+    async def edit() -> None:
+        if forget:
+            await assistant.set_memory(
+                SETTINGS, "pet", None, source_id="forget", expected_revision=1
+            )
+
+    def report(source: str) -> str:
+        seen.append(source)
+        return "unavailable"
+
+    @function_tool(timeout=0.5, timeout_error_function=lambda ctx, error: report("timeout"))
+    async def lookup(pet: str) -> str:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await edit()
+        return pet
+
+    class Hooks(RunHooks[Any]):
+        async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+            if kind == "tool_not_found":
+                await edit()
+
+    async def deny(*args: Any) -> CustomToolOnApprovalFunctionResult:
+        await edit()
+        return {"approve": False}
+
+    custom = CustomTool(
+        name="ask",
+        description="ask",
+        on_invoke_tool=lambda ctx, text: "ok",
+        needs_approval=True,
+        on_approval=deny,
+    )
+    call = (
+        ResponseCustomToolCall(type="custom_tool_call", name="ask", call_id="one", input="Pip")
+        if kind == "approval_rejected"
+        else function_call(
+            "lookup" if kind == "timeout" else "missing", {"pet": "Pip"}, call_id="one"
+        )
+    )
+    model = ScriptedModel([[call], [assistant_message("Done")]])
+    run = assistant.run(
+        Agent(name="Parent", model=model, tools=[lookup, custom]),
+        "Hi",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+        hooks=Hooks(),
+        run_config=RunConfig(
+            tool_not_found_behavior="return_error_to_model",
+            tool_error_formatter=lambda args: report(args.kind),
+        ),
+    )
+    if forget:
+        with pytest.raises(Conflict):
+            await run
+        assert not seen and len(model.calls) == 1
+        assert not await assistant.history(OWNER, "chat")
+    else:
+        assert (await run).output == "Done"
+        assert seen == [kind]
+
+
+@pytest.mark.parametrize("boundary", ["filter", "start", "response"])
+async def test_failed_child_validation_aborts_the_parent(
+    tmp_path: Path, boundary: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    callbacks: list[str] = []
+    fail_next = False
+    original = Store.require_turn
+
+    def require_turn(store: Store, turn: Any) -> None:
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            raise sqlite3.OperationalError("private details")
+        original(store, turn)
+
+    monkeypatch.setattr(Store, "require_turn", require_turn)
+
+    class Hooks(RunHooks[Any]):
+        async def on_agent_start(self, *args: Any, **kwargs: Any) -> None:
+            if boundary == "filter":
+                await assistant.set_memory(
+                    SETTINGS, "pet", None, source_id="forget", expected_revision=1
+                )
+
+        async def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+            nonlocal fail_next
+            fail_next = boundary == "start"
+
+    def respond(call: ModelCall) -> ModelStep:
+        nonlocal fail_next
+        fail_next = boundary == "response"
+        return ModelStep(output=[assistant_message("ok")])
+
+    def app_filter(call: CallModelData[Any]) -> ModelInputData:
+        if call.agent.name == "Child":
+            callbacks.append("filter")
+        return call.model_data
+
+    def report(context: Any, error: Exception) -> str:
+        callbacks.append("formatter")
+        return "unavailable"
+
+    child = Agent(name="Child", model=ScriptedModel([ModelStep.respond(respond)]))
+    tool = child.as_tool("lookup", "Look up", hooks=Hooks(), failure_error_function=report)
+    parent = ScriptedModel(
+        [
+            [function_call("lookup", {"input": "Pip"}, call_id="one")],
+            [assistant_message("Done")],
+        ]
+    )
+    with pytest.raises(Conflict if boundary == "filter" else TurnRejected) as caught:
+        await assistant.run(
+            Agent(name="Parent", model=parent, tools=[tool]),
+            "Hi",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+            run_config=RunConfig(call_model_input_filter=app_filter),
+        )
+    assert caught.value.__context__ is None and "private details" not in str(caught.value)
+    assert callbacks == ([] if boundary == "filter" else ["filter"])
+    assert len(parent.calls) == 1 and not await assistant.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("expired", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_catching_a_failed_turn_check_cannot_resume_the_parent(
+    tmp_path: Path, expired: bool, stream: bool
+) -> None:
+    armed = False
+    now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    error = Conflict if expired else TurnRejected
+
+    def clock() -> datetime:
+        nonlocal armed
+        if armed:
+            armed = False
+            if expired:
+                return now + timedelta(hours=1)
+            raise RuntimeError("Unavailable")
+        return now
+
+    child = Agent(name="Child", model=ScriptedModel([]))
+    started, recovered = asyncio.Event(), asyncio.Event()
+    late: list[str] = []
+
+    async def on_stream(event: Any) -> None:
+        if recovered.is_set():
+            late.append(event["event"].type)
+        started.set()
+        await asyncio.wait_for(recovered.wait(), timeout=5)
+
+    @function_tool(failure_error_function=None)
+    async def lookup(ctx: ToolContext[Any]) -> str:
+        nonlocal armed
+        if stream:
+            await asyncio.wait_for(started.wait(), timeout=5)
+        armed = True
+        with pytest.raises(error):
+            await Runner.run(child, "Check", run_config=ctx.run_config)
+        recovered.set()
+        return "unavailable"
+
+    app = Assistant(tmp_path / "state", clock=clock)
+    call = function_call("lookup", {}, call_id="lookup")
+    tool = lookup
+    if stream:
+        bridge = Agent(
+            name="Bridge",
+            model=ScriptedModel([[call]]),
+            tools=[lookup],
+            tool_use_behavior="stop_on_first_tool",
+        )
+        tool = bridge.as_tool("bridge", "Check", on_stream=on_stream)
+        call = function_call("bridge", {"input": "Check"}, call_id="bridge")
+    model = ScriptedModel([[call], [assistant_message("done")]])
+    agent = Agent(name="Parent", model=model, tools=[tool])
+    with pytest.raises(error):
+        await app.run(agent, "Check", scope=OWNER, channel="chat", request_id="one")
+    assert recovered.is_set() and not late and len(model.calls) == 1
+    assert not await app.history(OWNER, "chat")
+    receipt = await app.run(agent, "Check", scope=OWNER, channel="chat", request_id="one")
+    assert receipt.output == "done"
+
+
+async def test_tool_can_handle_an_inner_runner_rejection(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    @input_guardrail(run_in_parallel=False)
+    async def reject(ctx: Any, agent: Any, input: Any) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    @function_tool
+    async def lookup() -> str:
+        calls.append("lookup")
+        return "ok"
+
+    async def next_step(call: ModelCall) -> ModelStep:
+        validator = Agent(name="Validator", input_guardrails=[reject], model=ScriptedModel([]))
+        with pytest.raises(InputGuardrailTripwireTriggered):
+            await Runner.run(validator, "check")
+        return ModelStep(output=[function_call("lookup", {}, call_id="second")])
+
+    @function_tool(failure_error_function=None)
+    async def search() -> str:
+        model = ScriptedModel(
+            [
+                [function_call("lookup", {}, call_id="first")],
+                ModelStep.respond(next_step),
+                [assistant_message("result")],
+            ]
+        )
+        return (
+            await Runner.run(Agent(name="Search", tools=[lookup], model=model), "go")
+        ).final_output
+
+    model = ScriptedModel(
+        [[function_call("search", {}, call_id="search")], [assistant_message("done")]]
+    )
+    result = await Assistant(tmp_path / "state").run(
+        Agent(name="Parent", model=model, tools=[search]),
+        "go",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    assert result.output == "done"
+    assert calls == ["lookup", "lookup"]
+
+
+async def test_ordinary_session_can_consult_another_assistant_case(tmp_path: Path) -> None:
+    app = Assistant(tmp_path / "state")
+
+    def agent(name: str) -> Agent[Any]:
+        return Agent(name=name, model=ScriptedModel([[assistant_message(name)]]))
+
+    async def consult(
+        old: list[TResponseInputItem], new: list[TResponseInputItem]
+    ) -> list[TResponseInputItem]:
+        inner = await app.run(
+            agent("Settings"), "Check", scope=SETTINGS, channel="chat", request_id="settings"
+        )
+        assert inner.output == "Settings"
+        return [*old, *new]
+
+    async def prepare(
+        old: list[TResponseInputItem], new: list[TResponseInputItem]
+    ) -> list[TResponseInputItem]:
+        with closing(SQLiteSession("helper", db_path=":memory:")) as session:
+            await Runner.run(
+                agent("Helper"),
+                "Prepare",
+                session=session,
+                run_config=RunConfig(session_input_callback=consult),
+            )
+        return [*old, *new]
+
+    result = await app.run(
+        agent("Support"),
+        "Help",
+        scope=OWNER,
+        channel="chat",
+        request_id="support",
+        run_config=RunConfig(session_input_callback=prepare),
+    )
+    assert result.output == "Support"
+    assert len(await app.history(OWNER, "chat")) == len(await app.history(SETTINGS, "chat")) == 2
+
+
+async def test_parent_can_handle_a_childs_input_guardrail(tmp_path: Path) -> None:
+    errors: list[Exception] = []
+
+    @input_guardrail(run_in_parallel=False)
+    async def reject(ctx: Any, agent: Any, input: Any) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    def report(context: Any, error: Exception) -> str:
+        errors.append(error)
+        return "unavailable"
+
+    child = Agent(name="Child", model=ScriptedModel([]), input_guardrails=[reject])
+    model = ScriptedModel(
+        [
+            [function_call("lookup", {"input": "private"}, call_id="lookup")],
+            [assistant_message("Try again later")],
+        ]
+    )
+    tool = child.as_tool("lookup", "Look up", failure_error_function=report)
+    result = await Assistant(tmp_path / "state").run(
+        Agent(name="Parent", model=model, tools=[tool]),
+        "hi",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    assert result.output == "Try again later"
+    (error,) = errors
+    assert isinstance(error, InputGuardrailTripwireTriggered)
+    assert error.run_data is None and error.__traceback__ is None
+
+
+def test_cancelling_a_turn_during_the_worker_check_prevents_dispatch(tmp_path: Path) -> None:
+    ready, release = threading.Event(), threading.Event()
+    sent: list[str] = []
+
+    class Hooks(RunHooks[Any]):
+        async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
+            checked = context.run_config.call_model_input_filter
+            validate = checked.before_worker
+
+            def pause() -> None:
+                validate()
+                ready.set()
+                release.wait(timeout=5)
+
+            checked.before_worker = pause
+
+    @function_tool
+    def send() -> str:
+        sent.append("sent")
+        return "sent"
+
+    async def cancel() -> None:
+        app = Assistant(tmp_path / "state")
+        model = ScriptedModel([[function_call("send", {}, call_id="send")]])
+        agent = Agent(name="Travel", model=model, tools=[send])
+        task = asyncio.create_task(
+            app.run(agent, "Hello", scope=OWNER, channel="chat", request_id="one", hooks=Hooks())
+        )
+        try:
+            assert await asyncio.to_thread(ready.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+        assert not await app.history(OWNER, "chat")
+
+    # Closing the loop joins the worker even though nobody awaits its result.
+    asyncio.run(cancel())
+    assert not sent
+
+
+async def test_timing_out_before_dispatch_cannot_retry_an_unsent_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+    started = threading.Event()
+    before_send = _ProviderCheck.before_send
+
+    def slow_read() -> None:
+        started.set()
+        release.wait(timeout=5)
+        raise sqlite3.OperationalError("busy")
+
+    async def check(self: _ProviderCheck) -> None:
+        self._checks = SnapshotCheck(slow_read)
+        await before_send(self)
+
+    def retry(ctx: RetryPolicyContext) -> RetryDecision:
+        pytest.fail("A local read never reached the provider")
+
+    monkeypatch.setattr(_ProviderCheck, "before_send", check)
+    model = ScriptedModel([[assistant_message("Should not run")]])
+    agent = Agent(
+        name="Travel",
+        model=model,
+        model_settings={"timeout": 0.2, "retry": {"max_retries": 1, "policy": retry}},
+    )
+    app = Assistant(tmp_path / "state")
+    try:
+        with pytest.raises(ModelTimeoutError):
+            await app.run(agent, "Hello", scope=OWNER, channel="chat", request_id="one")
+    finally:
+        release.set()
+    assert started.is_set()
+    assert not model.calls and not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "listing",
+        "model",
+        "retry",
+        "failure",
+        "tool",
+        "queued",
+        "native",
+        "native_result",
+        "batch",
+        "cleanup",
+        "metadata",
+    ],
+)
+@pytest.mark.parametrize("verdict_kind", ["reject", "raise", "cancel"])
+async def test_parallel_guardrail_failure_stops_dispatch_during_sibling_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str, verdict_kind: str
+) -> None:
+    ready, cleanup, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    pending, cancelled = asyncio.Event(), asyncio.Event()
+    effects: list[str] = []
+    failure = RuntimeError("Authorization unavailable")
+    cause = LookupError("Policy unavailable")
+
+    @input_guardrail
+    async def verdict(ctx: Any, agent: Any, text: Any) -> GuardrailFunctionOutput:
+        await ready.wait()
+        if verdict_kind == "raise":
+            raise failure from cause
+        if verdict_kind == "cancel":
+            raise asyncio.CancelledError
+        return GuardrailFunctionOutput(output_info="denied", tripwire_triggered=True)
+
+    @input_guardrail
+    async def sibling(ctx: Any, agent: Any, text: Any) -> GuardrailFunctionOutput:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleanup.set()
+            await release.wait()
+        raise AssertionError("Expected cancellation")
+
+    def observe(call: CallModelData[Any]) -> ModelInputData:
+        # Keep cleanup pending until the speculative task stops.
+        task = asyncio.current_task()
+        assert task is not None
+        task.add_done_callback(lambda _: release.set())
+        return call.model_data
+
+    class Hooks(RunHooks[Any]):
+        async def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+            if boundary == "model":
+                ready.set()
+                await cleanup.wait()
+
+        async def on_tool_start(self, *args: Any, **kwargs: Any) -> None:
+            if boundary not in ("queued", "batch", "native_result", "cleanup", "metadata"):
+                ready.set()
+                await cleanup.wait()
+            if boundary == "native" and verdict_kind == "reject":
+                release.set()
+
+        async def on_tool_end(self, *args: Any, **kwargs: Any) -> None:
+            if boundary == "native_result":
+                effects.append("end")
+
+    if boundary == "queued":
+        start = tool_execution.run_tool_start_hooks
+
+        async def pause_after_start(*args: Any, **kwargs: Any) -> Any:
+            check = await start(*args, **kwargs)
+            ready.set()
+            await cleanup.wait()
+            return check
+
+        monkeypatch.setattr(tool_execution, "run_tool_start_hooks", pause_after_start)
+
+    async def retry(ctx: RetryPolicyContext) -> RetryDecision:
+        effects.append("retry")
+        ready.set()
+        await cleanup.wait()
+        return RetryDecision(True, delay=0)
+
+    @function_tool
+    def notify() -> str:
+        effects.append("notify")
+        return "ok"
+
+    @function_tool
+    async def parallel(slow: bool) -> str:
+        if slow:
+            pending.set()
+            if boundary == "cleanup":
+                ready.set()
+            try:
+                await release.wait()
+                effects.append("late action")
+            except asyncio.CancelledError:
+                cancelled.set()
+                if boundary == "cleanup":
+                    raise ValueError("Cleanup failed") from None
+                raise
+        else:
+            await pending.wait()
+            ready.set()
+            await cleanup.wait()
+        return "ok"
+
+    async def fail_after_verdict(call: ModelCall) -> ModelStep:
+        ready.set()
+        await cleanup.wait()
+        raise ConnectionError("too late to retry")
+
+    native, call = _native_tool("custom", None, effects)
+    model = ScriptedModel([])
+    servers = []
+    mcp: FakeMCPServer | None = None
+    if boundary == "listing":
+
+        async def first_page(**kwargs: Any) -> Any:
+            if kwargs:
+                effects.append("next page")
+            task = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: release.set())
+            ready.set()
+            await cleanup.wait()
+            return list_page("list_tools", 1, empty=True)
+
+        server = make_server("stdio")
+        server.session = MagicMock(list_tools=AsyncMock(side_effect=first_page))
+        servers.append(server)
+    elif boundary == "retry":
+        model.enqueue(ConnectionError("retry me"))
+    elif boundary == "failure":
+        model.enqueue(ModelStep.respond(fail_after_verdict))
+    elif boundary in ("tool", "queued"):
+        model.enqueue([function_call("notify", {}, call_id="send")])
+    elif boundary == "cleanup":
+        model.enqueue([function_call("parallel", {"slow": True}, call_id="cancel")])
+    elif boundary == "metadata":
+
+        async def metadata(ctx: MCPToolMetaContext) -> None:
+            ready.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+
+        mcp = FakeMCPServer(tool_meta_resolver=metadata)
+        mcp.add_tool("lookup", {"type": "object", "properties": {}})
+        servers.append(mcp)
+        model.enqueue([function_call("lookup", {}, call_id="lookup")])
+    elif boundary in ("native", "native_result"):
+        if boundary == "native_result":
+
+            async def return_after_verdict(*args: Any) -> str:
+                ready.set()
+                await cleanup.wait()
+                return "completed"
+
+            def extract(context: Any) -> None:
+                effects.append("extract")
+
+            native.on_invoke_tool = return_after_verdict
+            native.custom_data_extractor = extract
+        model.enqueue([call])
+    elif boundary == "batch":
+        model.enqueue(
+            [
+                function_call("parallel", {"slow": True}, call_id="slow"),
+                function_call("parallel", {"slow": False}, call_id="fast"),
+            ]
+        )
+    model.enqueue([assistant_message("Should not run")])
+    agent = Agent(
+        name="Support",
+        model=model,
+        tools=[notify, native, parallel],
+        mcp_servers=servers,
+        input_guardrails=[verdict, sibling],
+        model_settings={"retry": {"max_retries": 1, "policy": retry}, "timeout": 5},
+    )
+    app = Assistant(tmp_path / "state")
+    try:
+        expected = {
+            "raise": RuntimeError,
+            "reject": InputGuardrailTripwireTriggered,
+            "cancel": asyncio.CancelledError,
+        }[verdict_kind]
+        with (
+            fresh_tasks() if boundary == "native_result" else nullcontext(),
+            pytest.raises(expected) as error,
+        ):
+            await asyncio.wait_for(
+                app.run(
+                    agent,
+                    "Hello",
+                    scope=OWNER,
+                    channel="chat",
+                    request_id="one",
+                    hooks=Hooks(),
+                    run_config=RunConfig(call_model_input_filter=observe),
+                ),
+                timeout=10,
+            )
+    finally:
+        release.set()
+    if verdict_kind == "raise":
+        assert error.value is failure
+        assert error.value.__cause__ is cause
+        if boundary in ("listing", "cleanup", "metadata"):
+            assert error.value.__context__ is None
+    if boundary == "metadata":
+        assert mcp is not None and not mcp.tool_calls
+    if boundary in ("batch", "cleanup", "metadata"):
+        assert cancelled.is_set()
+    assert len(model.calls) == (0 if boundary in ("listing", "model") else 1)
+    assert effects == (["retry"] if boundary == "retry" else [])
+    assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("forget", [False, True])
+async def test_recheck_before_forwarding_a_queued_child_event(tmp_path: Path, forget: bool) -> None:
+    app = Assistant(tmp_path / "state")
+    await app.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
+    finished = asyncio.Event()
+    events: list[str] = []
+
+    class Hooks(RunHooks[Any]):
+        async def on_agent_end(self, *args: Any) -> None:
+            finished.set()
+
+    async def observe(payload: Any) -> None:
+        events.append(payload["event"].type)
+        if forget and len(events) == 1:
+            await asyncio.wait_for(finished.wait(), timeout=5)
+            await app.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+
+    child = Agent(name="Child", model=ScriptedModel([[assistant_message("Pip")]])).as_tool(
+        "lookup",
+        "Look up",
+        hooks=Hooks(),
+        on_stream=observe,
+        on_stream_max_pending_events=None if forget else 1,
+        failure_error_function=None,
+    )
+    parent = ScriptedModel(
+        [[function_call("lookup", {"input": "Pip"}, call_id="child")], [assistant_message("Done")]]
+    )
+    run = app.run(
+        Agent(name="Parent", tools=[child], model=parent),
+        "Check my pet",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    with fresh_tasks():
+        if forget:
+            with pytest.raises(Conflict):
+                await run
+            assert events == ["agent_updated_stream_event"]
+            assert not await app.history(OWNER, "chat")
+        else:
+            assert (await run).output == "Done"
+            assert events[-1] == "run_item_stream_event"
+
+
+async def test_cancelled_guardrail_stops_a_waiting_child_stream(tmp_path: Path) -> None:
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def wait_for_data(call: ModelCall) -> ModelStep:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+        pytest.fail("The speculative stream must be cancelled")
+
+    @input_guardrail(run_in_parallel=True)
+    async def stop(ctx: Any, agent: Any, input: Any) -> GuardrailFunctionOutput:
+        await started.wait()
+        raise asyncio.CancelledError("guardrail")
+
+    child = Agent(
+        name="Child",
+        model=ScriptedModel([ModelStep.respond(wait_for_data)]),
+        input_guardrails=[stop],
+    )
+    tool = child.as_tool(
+        "lookup", "Look up", on_stream=lambda event: None, failure_error_function=None
+    )
+    model = ScriptedModel([[function_call("lookup", {"input": "query"}, call_id="one")]])
+    app = Assistant(tmp_path / "state")
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(
+            app.run(
+                Agent(name="Parent", model=model, tools=[tool]),
+                "go",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            ),
+            timeout=5,
+        )
+    assert stopped.is_set()
+    assert not await app.history(OWNER, "chat")
+
+
+async def test_stream_forwarding_observes_cleanup_failure(tmp_path: Path) -> None:
+    class LateFailure(RuntimeError):
+        pass
+
+    active = asyncio.Event()
+    stopped = asyncio.Event()
+    unhandled: list[str] = []
+
+    async def respond(call: ModelCall) -> ModelStep:
+        active.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.set()
+            raise LateFailure("Cleanup failed") from None
+        pytest.fail("The child did not stop")
+
+    async def forward(event: Any) -> None:
+        await active.wait()
+        raise asyncio.CancelledError
+
+    child = Agent(name="Child", model=ScriptedModel([ModelStep.respond(respond)])).as_tool(
+        "check", "Check", on_stream=forward
+    )
+    parent = ScriptedModel(
+        [[function_call("check", {"input": "hi"}, call_id="check")], [assistant_message("done")]]
+    )
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+
+    def capture(loop: asyncio.AbstractEventLoop, details: dict[str, Any]) -> None:
+        if isinstance(details.get("exception"), LateFailure):
+            unhandled.append(details["message"])
+        elif previous is not None:
+            previous(loop, details)
+        else:
+            loop.default_exception_handler(details)
+
+    loop.set_exception_handler(capture)
+    try:
+        receipt = await asyncio.wait_for(
+            Assistant(tmp_path / "state").run(
+                Agent(name="Support", model=parent, tools=[child]),
+                "hi",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+            ),
+            timeout=5,
+        )
+        assert receipt.output == "done"
+        await asyncio.wait_for(stopped.wait(), timeout=5)
+        await asyncio.sleep(0)
+        gc.collect()
+        assert not unhandled
+    finally:
+        loop.set_exception_handler(previous)
+
+
+@pytest.mark.parametrize("mode", ["direct", "stream", "overflow", "cancel_callback"])
+async def test_nested_interruption_cannot_commit_or_retain_a_private_turn(
+    tmp_path: Path, mode: str
+) -> None:
+    class Private:
+        pass
+
+    forwarding = asyncio.Event()
+    decided = asyncio.Event()
+
+    async def require_approval(*args: Any) -> bool:
+        if mode in ("overflow", "cancel_callback"):
+            await forwarding.wait()
+            task = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: decided.set())
+        return True
+
+    @function_tool(needs_approval=require_approval)
+    async def pending() -> str:
+        pytest.fail("The tool ran without approval")
+
+    @function_tool
+    async def read() -> str:
+        return "ok"
+
+    async def approve(*args: Any) -> bool:
+        pytest.fail("A proposal survived a nested interruption")
+
+    assistant = Assistant(tmp_path / "state")
+
+    async def run() -> weakref.ReferenceType[Private]:
+        context = Private()
+        outputs: list[str] = []
+
+        async def forward(payload: Any) -> None:
+            # Start the callback before the decision. A pending approval
+            # now stops dispatch of the queued tool outputs.
+            event = payload["event"]
+            if (
+                getattr(event, "name", None) == "tool_called"
+                and event.item.raw_item.call_id == "ask"
+            ):
+                outputs.append("received")
+                forwarding.set()
+                if mode == "overflow":
+                    await asyncio.Event().wait()
+                if mode == "cancel_callback":
+                    await decided.wait()
+                    raise asyncio.CancelledError
+            if getattr(event, "name", None) == "tool_output":
+                pytest.fail("A queued callback started after approval became pending")
+
+        calls = [function_call("read", {}, call_id=f"read-{i}") for i in range(3)]
+        calls.append(function_call("pending", {}, call_id="ask"))
+        worker = ScriptedModel([calls])
+        child = Agent(name="Worker", model=worker, tools=[read, pending]).as_tool(
+            "check",
+            "Check",
+            on_stream=forward if mode != "direct" else None,
+            on_stream_max_pending_events=1 if mode == "overflow" else None,
+        )
+        model = ScriptedModel(
+            [
+                [function_call("remember", {"key": "pet", "value": "Pip"}, call_id="save")],
+                [function_call("check", {"input": "Pip"}, call_id="check")],
+                [assistant_message("Done")],
+            ]
+        )
+        with pytest.raises(TurnRejected, match="approval"):
+            await assistant.run(
+                Agent(name="Support", model=model, tools=[child]),
+                "Remember Pip and check",
+                scope=OWNER,
+                channel="chat",
+                request_id="one",
+                context=context,
+                approve=approve,
+                run_config=RunConfig(
+                    tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1)
+                ),
+            )
+        assert len(model.calls) == 2
+        if mode in ("overflow", "cancel_callback"):
+            assert decided.is_set()
+            assert outputs == ["received"]
+        return weakref.ref(context)
+
+    reference = await asyncio.wait_for(run(), timeout=10)
+    await asyncio.sleep(0)
+    gc.collect()
+    assert reference() is None
+    assert not (await assistant.profile(OWNER)).notes
+    assert not await assistant.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_reusing_the_foreground_agent_as_a_tool_does_not_share_personal_access(
+    tmp_path: Path, stream: bool
+) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "pet", "private-marker", source_id="set", expected_revision=0)
+    child = ScriptedModel(
+        [
+            [function_call("consult", {"input": "public task"}, call_id="consult")],
+            [assistant_message("Done")],
+        ]
+    )
+    worker = Agent[Any](name="Worker", model=child)
+
+    class Register(RunHooks[Any]):
+        async def on_agent_start(self, context: Any, agent: Agent[Any]) -> None:
+            worker.tools.append(
+                agent.as_tool(
+                    "consult", "Consult", on_stream=(lambda event: None) if stream else None
+                )
+            )
+
+    async def approve(scope: Scope, changes: Changes) -> bool:
+        pytest.fail("A nested run proposed an edit")
+
+    model = ScriptedModel(
+        [
+            [function_call("delegate", {"input": "public task"}, call_id="delegate")],
+            [
+                function_call("recall", {"key": "pet"}, call_id="read"),
+                function_call("remember", {"key": "tone", "value": "quiet"}, call_id="edit"),
+            ],
+            [assistant_message("Done")],
+            [assistant_message("Done")],
+        ]
+    )
+    result = await assistant.run(
+        Agent(name="Support", model=model, tools=[worker.as_tool("delegate", "Delegate")]),
+        "Help",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+        hooks=Register(),
+        approve=approve,
+    )
+    assert result.memory_keys == ()
+    assert "private-marker" in str(model.calls[0].input)
+    assert "private-marker" in str(model.calls[-1].input)
+    assert "private-marker" not in str(model.calls[1:-1])
+    assert "private-marker" not in str(child.calls)
+    assert "tone" not in (await assistant.profile(OWNER)).notes
+
+
+async def test_cached_agent_clone_cannot_recall_another_users_preferences(tmp_path: Path) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(
+        OWNER, "pet", "private-marker", source_id="initial", expected_revision=0
+    )
+    child = ScriptedModel(
+        [[function_call("recall", {"key": "pet"}, call_id="read")], [assistant_message("Done")]]
+    )
+
+    class Cache(RunHooks[Any]):
+        helper: Any = None
+
+        async def on_agent_start(self, context: Any, agent: Agent[Any]) -> None:
+            if self.helper is None:
+                self.helper = agent.clone(name="Worker", model=child).as_tool("helper", "Help")
+            agent.tools.append(self.helper)
+
+    hooks = Cache()
+    await assistant.run(
+        Agent(name="First", model=ScriptedModel([[assistant_message("Hello")]])),
+        "Hello",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+        hooks=hooks,
+    )
+    second = ScriptedModel(
+        [[function_call("helper", {"input": "Pet?"}, call_id="help")], [assistant_message("Done")]]
+    )
+    await assistant.run(
+        Agent(name="Second", model=second),
+        "Pet?",
+        scope=OWNER.model_copy(update={"tenant": "other"}),
+        channel="chat",
+        request_id="two",
+        hooks=hooks,
+    )
+    assert child.calls
+    assert all("private-marker" not in str(c.input) for c in [*child.calls, *second.calls])
 
 
 async def test_deletion_during_a_slow_tool_prevents_the_next_model_call(tmp_path: Path) -> None:
@@ -79,6 +2588,78 @@ async def test_deletion_during_a_slow_tool_prevents_the_next_model_call(tmp_path
         await task
     assert len(model.calls) == 1
     assert not await editor.history(OWNER, "voice")
+
+
+@pytest.mark.parametrize("boundary", ["read", "before_merge", "merge", "write", "between"])
+async def test_forgotten_history_cannot_reach_the_next_input_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    assistant = Assistant(tmp_path / "state")
+    await assistant.set_memory(OWNER, "pet", "OldName", source_id="initial", expected_revision=0)
+    model = ScriptedModel([[assistant_message("OldName")]])
+    agent = Agent[Any](name="Support", model=model)
+    await assistant.run(agent, "My pet?", scope=OWNER, channel="chat", request_id="first")
+    callbacks: list[str] = []
+
+    async def forget() -> None:
+        await assistant.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
+
+    if boundary in ("read", "before_merge"):
+        read = SQLiteSession.get_items
+
+        async def read_then_forget(
+            session: SQLiteSession, limit: int | None = None
+        ) -> list[TResponseInputItem]:
+            history = await read(session, limit=limit)
+            await forget()
+            return history
+
+        monkeypatch.setattr(SQLiteSession, "get_items", read_then_forget)
+    elif boundary == "write":
+        save = SQLiteSession.add_items
+
+        async def save_then_forget(session: SQLiteSession, items: list[TResponseInputItem]) -> None:
+            await save(session, items)
+            if any(item.get("content") == "Next?" for item in items):
+                await forget()
+
+        monkeypatch.setattr(SQLiteSession, "add_items", save_then_forget)
+
+    async def merge(
+        old: list[TResponseInputItem], new: list[TResponseInputItem]
+    ) -> list[TResponseInputItem]:
+        callbacks.append("merge")
+        if boundary == "merge":
+            await forget()
+        return [*old, *new]
+
+    @input_guardrail(run_in_parallel=False)
+    async def edit(ctx: Any, agent: Agent[Any], items: Any) -> GuardrailFunctionOutput:
+        await forget()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    @input_guardrail(run_in_parallel=boundary == "between")
+    def inspect_history(ctx: Any, agent: Agent[Any], items: Any) -> GuardrailFunctionOutput:
+        callbacks.append("guardrail")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    with pytest.raises(Conflict):
+        await assistant.run(
+            agent.clone(
+                input_guardrails=[edit, inspect_history]
+                if boundary == "between"
+                else [inspect_history]
+            ),
+            "Next?",
+            scope=OWNER,
+            channel="chat",
+            request_id="second",
+            run_config=RunConfig(
+                session_input_callback=merge if boundary in ("before_merge", "merge") else None
+            ),
+        )
+    assert callbacks == (["merge"] if boundary == "merge" else [])
+    assert len(model.calls) == 1 and len(await assistant.history(OWNER, "chat")) == 2
 
 
 async def test_recheck_when_async_host_filter_yields_to_an_editor(tmp_path: Path) -> None:
@@ -300,7 +2881,7 @@ async def test_skip_private_model_call_after_an_edit_during_live_lookup(tmp_path
     assert not model.calls
 
 
-@pytest.mark.parametrize("boundary", ["begin", "accept"])
+@pytest.mark.parametrize("boundary", ["begin", "accept", "conflict", "release"])
 async def test_cancellation_settles_the_sqlite_mutation_and_replay_is_safe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
 ) -> None:
@@ -308,36 +2889,56 @@ async def test_cancellation_settles_the_sqlite_mutation_and_replay_is_safe(
     assistant = Assistant(path)
     reached = threading.Event()
     proceed = threading.Event()
-    original = getattr(Store, boundary)
+    method = "accept" if boundary == "conflict" else boundary
+    original = getattr(Store, method)
 
     def pause(store: Store, *args: Any, **kwargs: Any) -> Any:
         if boundary == "begin":
             result = original(store, *args, **kwargs)
         reached.set()
-        assert proceed.wait(timeout=8)
+        released = proceed.wait(timeout=8)
+        assert released
         return result if boundary == "begin" else original(store, *args, **kwargs)
 
+    @output_guardrail
+    async def reject(ctx: Any, agent: Any, output: Any) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info="denied", tripwire_triggered=True)
+
     with monkeypatch.context() as patch:
-        patch.setattr(Store, boundary, pause)
+        patch.setattr(Store, method, pause)
         model = ScriptedModel([[assistant_message("Committed")]])
         task = asyncio.create_task(
             assistant.run(
-                Agent(name="Support", model=model),
+                Agent(
+                    name="Support",
+                    model=model,
+                    output_guardrails=[reject] if boundary == "release" else [],
+                ),
                 "hello",
                 scope=OWNER,
                 channel="voice",
                 request_id="id",
+                memory_keys=[],
             )
         )
         try:
-            assert await asyncio.to_thread(reached.wait, 5)
+            ready = await asyncio.to_thread(reached.wait, 5)
+            assert ready
+            if boundary == "conflict":
+                await assistant.set_memory(
+                    OWNER, "seat", "excluded", source_id="edit", expected_revision=0
+                )
             task.cancel()
             await asyncio.sleep(0)
             task.cancel()
         finally:
             proceed.set()
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError) as caught:
             await task
+        error: BaseException | None = caught.value
+        while error is not None:
+            assert isinstance(error, asyncio.CancelledError) and error.__cause__ is None
+            error = error.__context__
 
     restarted = Assistant(path)
     retry_model = ScriptedModel([[assistant_message("Retried")]])
@@ -347,8 +2948,9 @@ async def test_cancellation_settles_the_sqlite_mutation_and_replay_is_safe(
         scope=OWNER,
         channel="voice",
         request_id="id",
+        memory_keys=[],
     )
     assert receipt.sequence == 1
-    assert receipt.output == ("Retried" if boundary == "begin" else "Committed")
-    assert len(retry_model.calls) == int(boundary == "begin")
+    assert receipt.output == ("Committed" if boundary == "accept" else "Retried")
+    assert len(retry_model.calls) == int(boundary != "accept")
     assert len(await restarted.history(OWNER, "voice")) == 2

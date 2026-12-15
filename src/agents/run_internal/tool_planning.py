@@ -45,6 +45,7 @@ from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResul
 from ..util._asyncio_tasks import gather_with_cancel
 from . import tool_execution
 from .agent_bindings import AgentBindings
+from .guardrails import bind_run_checks, current_dispatch_check, tool_cancellation_event
 from .run_steps import (
     ProcessedResponse,
     ToolRunApplyPatchCall,
@@ -130,7 +131,9 @@ async def execute_mcp_approval_requests(
     """Run hosted MCP approval callbacks and return approval response items."""
 
     approval_requests, _ = _preflight_mcp_approval_requests(approval_requests)
+    before_dispatch = current_dispatch_check()
 
+    @bind_run_checks
     async def run_single_approval(approval_request: ToolRunMCPApprovalRequest) -> RunItem:
         request_item = approval_request.request_item
         request_id = (
@@ -165,6 +168,8 @@ async def execute_mcp_approval_requests(
                     "A Hosted MCP approval callback already ran, but its response was not "
                     "committed. Start a new request instead of retrying the invocation."
                 )
+            if before_dispatch is not None:
+                await before_dispatch()
             context_wrapper._mark_tool_invocation_executed(request_item)
             callback = approval_request.mcp_tool.on_approval_request
             assert callback is not None, "Callback is required for MCP approval requests"
@@ -352,6 +357,7 @@ def _dedupe_processed_response_invocations(
     existing_items: Sequence[RunItem],
     deferred_binding_validation_raw_item_ids: set[int] | None = None,
     filter_completed: bool = True,
+    require_fresh_ids: bool = False,
 ) -> set[int]:
     """Validate and coalesce one response's tool invocations before user callbacks run."""
     deferred_binding_validation_raw_item_ids = deferred_binding_validation_raw_item_ids or set()
@@ -450,6 +456,12 @@ def _dedupe_processed_response_invocations(
             raise ModelBehaviorError(
                 "Tool invocations require a non-empty string call ID before execution."
             )
+        if (
+            require_fresh_ids
+            and call_identity is not None
+            and call_identity[1] in historical_entries
+        ):
+            raise ModelBehaviorError("Use a new tool call ID in each model response.")
         identity = tool_invocation_identity(
             raw_item,
             tool_lookup_key=tool_lookup_key,
@@ -1037,6 +1049,7 @@ async def _execute_tool_plan(
     if parallel:
         sibling_category_failure = asyncio.Event()
         native_category_failure = asyncio.Event()
+        parent_cancelled = tool_cancellation_event()
         native_tasks: set[asyncio.Task[Any]] = set()
         cancelled_native_tasks: set[asyncio.Task[Any]] = set()
         function_error_selected = False
@@ -1052,7 +1065,7 @@ async def _execute_tool_plan(
             if on_tool_error_selected is not None:
                 on_tool_error_selected()
 
-        async def run_native_category(
+        async def execute_native_category(
             execute: Callable[[], Awaitable[list[RunItem]]],
         ) -> list[RunItem]:
             # A function failure may be selected before this category is scheduled.
@@ -1081,6 +1094,13 @@ async def _execute_tool_plan(
             finally:
                 native_tasks.discard(task)
 
+        run_native_category = bind_run_checks(
+            execute_native_category,
+            tool_cancelled=(parent_cancelled, native_category_failure)
+            if parent_cancelled is not None
+            else None,
+        )
+
         def on_category_failure(error: BaseException) -> None:
             sibling_category_failure.set()
             native_category_failure.set()
@@ -1097,7 +1117,7 @@ async def _execute_tool_plan(
             apply_patch_results,
             local_shell_results,
         ) = await gather_with_cancel(
-            execute_function_tool_calls(
+            bind_run_checks(execute_function_tool_calls, tool_cancelled=parent_cancelled)(
                 bindings=bindings,
                 tool_runs=plan.function_runs,
                 hooks=hooks,
@@ -1171,6 +1191,7 @@ async def _execute_tool_plan(
                 )
             ),
             on_child_failure=on_category_failure,
+            parent_cancelled=parent_cancelled,
             cancelled_children=cancelled_native_tasks,
             # Preserve both the finalization wait and its cancellation-cleanup window.
             cancelled_children_timeout=2 * tool_execution._FUNCTION_TOOL_POST_INVOKE_WAIT_SECONDS,

@@ -270,6 +270,10 @@ class _StreamOutputLayout:
 
 class ChatCmplStreamHandler:
     @staticmethod
+    def _has_unsupported_choices(chunk: ChatCompletionChunk) -> bool:
+        return len(chunk.choices) > 1 or any(choice.index != 0 for choice in chunk.choices)
+
+    @staticmethod
     def _choice_finished_tool_calls(choice: Choice) -> bool:
         return choice.finish_reason == "tool_calls"
 
@@ -611,6 +615,7 @@ class ChatCmplStreamHandler:
         raise_on_length_truncation: bool = False,
         require_finish_reason: bool = False,
         recognize_extended_content_filter: bool = False,
+        forced_name: str | None = None,
     ) -> AsyncIterator[TResponseStreamEvent]:
         """
         Handle a streaming chat completion response and yield response events.
@@ -630,6 +635,7 @@ class ChatCmplStreamHandler:
             require_finish_reason: Whether choice zero must have a provider finish reason
                 before completion. Enabled for the official OpenAI endpoint only.
             recognize_extended_content_filter: Also recognize colon-suffixed content-filter reasons.
+            forced_name: The single function selected by a checked request, if any.
         """
         usage: CompletionUsage | None = None
         raw_usage: dict[str, Any] | None = None
@@ -665,10 +671,7 @@ class ChatCmplStreamHandler:
             if not chunk.choices:
                 continue
 
-            unsupported_choice_indexes = [
-                choice.index for choice in chunk.choices if choice.index != 0
-            ]
-            if len(chunk.choices) > 1 or unsupported_choice_indexes:
+            if cls._has_unsupported_choices(chunk):
                 message = (
                     "Chat Completions streaming with multiple choices or nonzero choice indexes "
                     "is not fully supported; only choice index 0 can be processed."
@@ -1359,7 +1362,10 @@ class ChatCmplStreamHandler:
         final_response.output = outputs
         # The finish chunk can arrive separately from the call it completes.
         if len(finish_reasons) != 1 or not ChatCmplHelpers._matches_finish_reason(
-            next(iter(finish_reasons)), outputs, filtered=content_filter_refusal is not None
+            next(iter(finish_reasons)),
+            outputs,
+            filtered=content_filter_refusal is not None,
+            forced_name=forced_name,
         ):
             object.__setattr__(final_response, "_provider_incomplete", True)
 

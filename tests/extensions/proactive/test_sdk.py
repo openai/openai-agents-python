@@ -6,6 +6,7 @@ from copy import deepcopy
 from typing import Any, Literal, cast
 
 import pytest
+from openai.types.responses import ResponseFileSearchToolCall
 from pydantic import BaseModel
 
 from agents import (
@@ -32,7 +33,7 @@ from agents import (
     UserError,
 )
 from agents.decorators import input_guardrail, output_guardrail, tool
-from agents.extensions.proactive._sdk import run_text, run_typed
+from agents.extensions.proactive._sdk import SnapshotCheck, run_text as _run_text, run_typed
 from agents.extensions.proactive.types import TurnRejected
 from agents.items import TResponseOutputItem
 from agents.run_config import CallModelData, ModelInputData
@@ -45,6 +46,11 @@ from tests.test_programmatic_tool_calling import (
     _program,
     _program_output,
 )
+
+
+async def run_text(agent: Agent[Any], text: str, **kwargs: Any) -> tuple[str, bool]:
+    # Each call owns its approval state, even without a durable turn.
+    return await _run_text(agent, text, checks=SnapshotCheck(None), **kwargs)
 
 
 class _Note(BaseModel):
@@ -458,6 +464,32 @@ async def test_interrupted_turn_is_rejected() -> None:
     model.assert_complete()
 
 
+@pytest.mark.parametrize("across_turns", [False, True])
+async def test_program_declarations_need_fresh_ids(across_turns: bool) -> None:
+    effects: list[str] = []
+
+    @tool(allowed_callers=["programmatic"])
+    def lookup_inventory(sku: str) -> InventoryOutput:
+        effects.append(sku)
+        return InventoryOutput(sku=sku, available_units=42)
+
+    repeated = _program().model_copy(update={"id": "next", "fingerprint": "changed"})
+    model = ScriptedModel()
+    if across_turns:
+        model.enqueue([_program(), _function_call()])
+        next_call = _function_call().model_copy(update={"id": "second", "call_id": "second"})
+        model.enqueue([_program_output("incomplete"), repeated, next_call])
+        model.enqueue([_program_output(), assistant_message("Done")])
+    else:
+        model.enqueue([_program(), _program_output(), repeated, assistant_message("Done")])
+    agent = Agent[Any](
+        name="Stock", model=model, tools=[ProgrammaticToolCallingTool(), lookup_inventory]
+    )
+    with pytest.raises(ModelBehaviorError, match="invalid tool invocation"):
+        await run_text(agent, "stock?", history=[], session_id="chat", view={}, tools=[])
+    assert effects == (["A-1"] if across_turns else [])
+
+
 async def test_intermediate_program_pause_is_not_a_truncated_answer() -> None:
     @tool(allowed_callers=["programmatic"])
     def lookup_inventory(sku: str) -> InventoryOutput:
@@ -539,17 +571,20 @@ async def test_child_program_must_finish_before_returning_tool_output(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("ending", ["commentary", "empty", "next_response", "structured"])
-async def test_child_cannot_return_commentary_as_an_answer(stream: bool, ending: str) -> None:
+@pytest.mark.parametrize("ending", ["commentary", "empty", "next_response", "structured", "tool"])
+async def test_child_distinguishes_commentary_from_the_selected_answer(
+    stream: bool, ending: str
+) -> None:
     @tool
     def ping() -> str:
-        return ""
+        return "Resolved" if ending == "tool" else ""
 
     progress = assistant_message("Checking").model_copy(update={"phase": "commentary"})
     steps: list[list[TResponseOutputItem]] = [[progress]]
-    if ending == "next_response":
+    if ending in ("next_response", "tool"):
         steps[0].append(function_call("ping", {}, call_id="ping"))
-        steps.append([])
+        if ending == "next_response":
+            steps.append([])
     elif ending != "commentary":
         text = '{"summary":"Resolved"}' if ending == "structured" else ""
         answer = assistant_message(text, item_id="final")
@@ -562,6 +597,7 @@ async def test_child_cannot_return_commentary_as_an_answer(stream: bool, ending:
         model=model,
         tools=[ping],
         output_type=_Note if ending == "structured" else None,
+        tool_use_behavior="stop_on_first_tool" if ending == "tool" else "run_llm_again",
     ).as_tool("check", "Check status", on_stream=(lambda event: None) if stream else None)
     parent = ScriptedModel(
         [[function_call("check", {"input": "status"}, call_id="one")], [assistant_message("done")]]
@@ -575,7 +611,7 @@ async def test_child_cannot_return_commentary_as_an_answer(stream: bool, ending:
         tools=[],
     )
     assert "Checking" not in str(parent.calls[-1].input)
-    assert ("Resolved" in str(parent.calls[-1].input)) == (ending == "structured")
+    assert ("Resolved" in str(parent.calls[-1].input)) == (ending in ("structured", "tool"))
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -600,14 +636,15 @@ async def test_child_extractor_receives_validated_empty_value(
     parent = ScriptedModel(
         [[function_call("lookup", {"input": "find"}, call_id="one")], [assistant_message("done")]]
     )
-    assert await run_text(
+    result = await run_text(
         Agent(name="Parent", model=parent, tools=[child]),
         "find",
         history=[],
         session_id="chat",
         view={},
         tools=[],
-    ) == ("done", True)
+    )
+    assert result == ("done", True)
     assert "no match" in str(parent.calls[-1].input)
 
 
@@ -655,6 +692,47 @@ async def test_typed_run_uses_only_its_json_and_schema() -> None:
     assert call.previous_response_id is None and call.conversation_id is None
     assert call.model_settings.store is False
     assert call.tracing is ModelTracing.DISABLED
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+async def test_typed_run_rejects_tool_calls_before_another_request(hosted: bool) -> None:
+    item = (
+        ResponseFileSearchToolCall(
+            id="search", type="file_search_call", queries=["notes"], status="completed"
+        )
+        if hosted
+        else function_call("json_tool_call", {"summary": "test"}, call_id="synthetic")
+    )
+    answer = assistant_message('{"summary":"resolved"}')
+    model = ScriptedModel([[item, answer], [answer]])
+    with pytest.raises(TurnRejected):
+        await run_typed(model=model, schema=_Note, name="summary", instructions="", data={})
+    assert len(model.calls) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_structured_child_cannot_invoke_an_undeclared_json_tool(stream: bool) -> None:
+    model = ScriptedModel(
+        [
+            [function_call("json_tool_call", {"summary": "test"}, call_id="synthetic")],
+            [assistant_message('{"summary":"unexpected"}')],
+        ]
+    )
+    child = Agent(name="Child", model=model, output_type=_Note).as_tool(
+        "check", "Check status", on_stream=(lambda event: None) if stream else None
+    )
+    parent = ScriptedModel(
+        [[function_call("check", {"input": "status"}, call_id="one")], [assistant_message("done")]]
+    )
+    await run_text(
+        Agent(name="Parent", model=parent, tools=[child]),
+        "status?",
+        history=[],
+        session_id="chat",
+        view={},
+        tools=[],
+    )
+    assert len(model.calls) == 1
 
 
 async def test_typed_run_propagates_sdk_validation_error() -> None:

@@ -7,9 +7,16 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    NonNegativeInt,
+    PositiveInt,
+    model_validator,
+)
 
-from ...exceptions import _mark_error_data_redacted
+from ...exceptions import AgentsException, _mark_error_data_redacted
 from ...models._run_context import _CheckedModelError
 
 
@@ -22,32 +29,51 @@ class TurnRejected(_CheckedModelError):
         _mark_error_data_redacted(self)
 
 
-class Conflict(RuntimeError):
+class Conflict(AgentsException):
     """The request ID, revision or lease is no longer valid. Read current state first."""
+
+    def __init__(self, *args: object) -> None:
+        super().__init__(*args)
+        _mark_error_data_redacted(self)
 
 
 class Busy(Conflict):
     """Another foreground turn owns this case. Retry after it finishes."""
 
 
+def invalid_input(message: str) -> ValueError:
+    """Use an SDK-owned message and discard frames that hold personal context."""
+    error = ValueError(message)
+    _mark_error_data_redacted(error)
+    return error
+
+
+def utf8(value: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise invalid_input("Assistant text must be valid UTF-8") from None
+    return value
+
+
 def identifier(value: str) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > 256 or "\x00" in value:
-        raise ValueError("An identifier must contain 1 to 256 characters and no NUL")
-    return value
+        raise invalid_input("An identifier must contain 1 to 256 characters and no NUL")
+    return utf8(value)
 
 
-def _detail(value: str) -> str:
-    if not value.strip() or len(value) > 2048:
-        raise ValueError("A note, condition or message must contain 1 to 2048 characters")
-    return value
+def detail(value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 2048:
+        raise invalid_input("A note, condition or message must contain 1 to 2048 characters")
+    return utf8(value)
 
 
 Id = Annotated[str, AfterValidator(identifier)]
-Detail = Annotated[str, AfterValidator(_detail)]
+Detail = Annotated[str, AfterValidator(detail)]
 
 
 class _Record(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
 
 class Scope(_Record):
@@ -65,8 +91,8 @@ class Memory(_Record):
 
 
 class Profile(_Record):
-    revision: int
-    notes: dict[str, Memory]
+    revision: NonNegativeInt
+    notes: dict[Id, Memory]
 
 
 class CaseSummary(_Record):
@@ -80,8 +106,8 @@ class CaseSummary(_Record):
 
 class Summary(_Record):
     version: Literal[1] = 1
-    through: int
-    source_ids: tuple[str, ...]
+    through: PositiveInt
+    source_ids: tuple[Id, ...]
     content: CaseSummary
 
 
@@ -101,7 +127,7 @@ DeliveryResult = Literal["delivered", "suppressed", "uncertain"]
 
 class Check(_Record):
     id: Id
-    revision: int
+    revision: PositiveInt
     due_at: datetime
     timezone: Id
     condition: Detail
@@ -123,16 +149,18 @@ class Changes(_Record):
 
     memories: tuple[MemoryEdit, ...]
     checks: tuple[Check, ...]
+    case_note: Detail | None = None
 
 
 class Receipt(_Record):
     """The stable result of one committed foreground request."""
 
     request_id: Id
-    sequence: int
+    sequence: PositiveInt
     output: str
-    memory_keys: tuple[str, ...]
-    check_ids: tuple[str, ...]
+    memory_keys: tuple[Id, ...]
+    check_ids: tuple[Id, ...]
+    case_note_saved: bool = False
 
 
 class Decision(_Record):
@@ -162,12 +190,12 @@ class CheckView:
 
 
 class Delivery(_Record):
-    attempt_id: str
+    attempt_id: Id
     scope: Scope
     check: Check
     decision: Decision
-    case_revision: int
-    profile_revision: int
+    case_revision: NonNegativeInt
+    profile_revision: NonNegativeInt
 
     @property
     def occurrence_id(self) -> str:

@@ -8,7 +8,7 @@ import json
 import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
-from contextvars import ContextVar
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, Union, cast
@@ -17,7 +17,13 @@ from typing_extensions import NotRequired, Self, TypedDict
 
 from .. import _debug
 from .._mcp_tool_metadata import resolve_mcp_tool_description_for_model, resolve_mcp_tool_title
-from ..exceptions import AgentsException, MCPToolCancellationError, ModelBehaviorError, UserError
+from ..exceptions import (
+    AgentsException,
+    MCPToolCancellationError,
+    ModelBehaviorError,
+    UserError,
+    _raise_preserving_context,
+)
 from ..logger import log_tool_action_error, logger
 from ..run_context import RunContextWrapper
 from ..strict_schema import _copy_json_schema, ensure_strict_json_schema
@@ -31,10 +37,12 @@ from ..tool import (
     ToolOutputTextDict,
     _build_handled_function_tool_error_handler,
     _build_wrapped_function_tool,
+    _checked_tool_filter,
     default_tool_error_function,
 )
 from ..tool_context import ToolContext
 from ..tracing import FunctionSpanData, get_current_span, mcp_tools_span
+from ..util._asyncio_tasks import _RequestContext, _RunVar
 from ..util._custom_data import maybe_extract_custom_data
 from ..util._json import json_dumps
 from ..util._types import MaybeAwaitable
@@ -48,7 +56,7 @@ else:
     ToolOutput = Union[str, ToolOutputItem, list[ToolOutputItem]]  # noqa: UP007
 
 if TYPE_CHECKING:
-    from mcp.types import Tool as MCPTool
+    from mcp.types import CallToolResult, Tool as MCPTool
 
     from ..agent import AgentBase
     from .server import MCPServer
@@ -62,9 +70,56 @@ class _MCPInvocationTool:
     approval_digest: str | None = None
 
 
-_mcp_invocation_tool: ContextVar[_MCPInvocationTool | None] = ContextVar(
+_mcp_invocation_tool: _RunVar[_MCPInvocationTool | None] = _RunVar(
     "_mcp_invocation_tool", default=None
 )
+
+
+@dataclass(repr=False)
+class _MCPCallCheck:
+    server: MCPServer
+    name: str
+    validate: Callable[[], Awaitable[None]]
+    definition_digest: str
+    closed: bool = False
+
+
+class _MCPDispatchRejected(Exception):
+    """A local check stopped dispatch. Do not retry it as a transport failure."""
+
+
+# A client can copy the context into a long-lived connection task. Only the
+# active invocation owns its validator, independently of tool discovery.
+_mcp_call_check: _RunVar[weakref.ReferenceType[_MCPCallCheck] | None] = _RunVar(
+    "_mcp_call_check", default=None
+)
+
+
+def _current_mcp_call_check(server: MCPServer, name: str) -> _MCPCallCheck | None:
+    ref = _mcp_call_check.get()
+    if ref is None:
+        return None
+    check = ref()
+    # A shielded request can resume after its caller has left the tool.
+    if check is None or check.closed:
+        raise asyncio.CancelledError
+    if check.server is not server or check.name != name:
+        return None
+    return check
+
+
+async def _check_mcp_dispatch(server: MCPServer, name: str) -> bool:
+    """Return whether the caller waited for an invocation's dispatch check."""
+    check = _current_mcp_call_check(server, name)
+    if check is None:
+        return False
+    try:
+        await check.validate()
+    except Exception as error:
+        raise _MCPDispatchRejected from error
+    if check.closed:
+        raise asyncio.CancelledError
+    return True
 
 
 class _MCPToolSource(weakref.ReferenceType[object]):
@@ -144,8 +199,16 @@ def _compose_tool_approval_policy(
     async def check_approval(
         context: RunContextWrapper[Any], arguments: dict[str, Any], call_id: str
     ) -> bool:
-        if existing is True or (callable(existing) and await existing(context, arguments, call_id)):
+        if existing is True:
             return True
+        if callable(existing):
+            from ..run_internal.guardrails import current_dispatch_check
+
+            before_dispatch = current_dispatch_check()
+            if await existing(context, arguments, call_id):
+                return True
+            if before_dispatch is not None and callable(policy):
+                await before_dispatch()
         if isinstance(policy, bool):
             return policy
         decision = policy(context, server, tool.model_copy(deep=True))
@@ -455,7 +518,16 @@ class MCPUtil:
         run_context: RunContextWrapper[Any],
         agent: AgentBase,
     ) -> list[MCPTool]:
-        with mcp_tools_span(server=get_mcp_server_log_name(server.name)) as span:
+        from ..run_internal.guardrails import current_dispatch_check
+
+        if (before_dispatch := current_dispatch_check()) is not None:
+            await before_dispatch()
+        with (
+            mcp_tools_span(server=get_mcp_server_log_name(server.name)) as span,
+            closing(_RequestContext(run_context, server, agent))
+            if before_dispatch is not None
+            else nullcontext(),
+        ):
             tools = await server.list_tools(run_context, agent)
             span.span_data.result = [tool.name for tool in tools]
             return tools
@@ -814,6 +886,8 @@ class MCPUtil:
         extractor = getattr(server, "custom_data_extractor", None)
         if extractor is None:
             return None
+        if (checked := _checked_tool_filter(context)) is not None:
+            await checked.before_dispatch()
 
         from ._compat import result_is_error, result_structured_content
 
@@ -910,18 +984,42 @@ class MCPUtil:
             snapshot = _invocation_tool_snapshot(server, tool)
             invocation = _MCPInvocationTool(server, snapshot) if snapshot is not None else None
             tool = snapshot or tool
+        checked = _checked_tool_filter(context)
         try:
             resolved_meta = await cls._resolve_meta(server, context, tool.name, json_data)
             merged_meta = cls._merge_mcp_meta(resolved_meta, meta)
-            token = _mcp_invocation_tool.set(invocation)
-            try:
-                call_task = asyncio.create_task(
-                    server.call_tool(tool.name, json_data)
-                    if merged_meta is None
-                    else server.call_tool(tool.name, json_data, meta=merged_meta)
+            call_check = (
+                _MCPCallCheck(
+                    server, tool.name, checked.before_dispatch, _tool_definition_digest(tool)
                 )
-            finally:
-                _mcp_invocation_tool.reset(token)
+                if checked is not None
+                else None
+            )
+
+            async def call_server() -> CallToolResult:
+                # A task factory can start this call in a fresh context.
+                token = _mcp_invocation_tool.set(invocation)
+                check_token = _mcp_call_check.set(
+                    weakref.ref(call_check) if call_check is not None else None
+                )
+                try:
+                    if call_check is not None:
+                        await _check_mcp_dispatch(server, tool.name)
+                    with (
+                        closing(_RequestContext(json_data, server))
+                        if call_check is not None
+                        else nullcontext()
+                    ):
+                        if merged_meta is None:
+                            return await server.call_tool(tool.name, json_data)
+                        return await server.call_tool(tool.name, json_data, meta=merged_meta)
+                finally:
+                    _mcp_call_check.reset(check_token)
+                    _mcp_invocation_tool.reset(token)
+
+            from ..run_internal.guardrails import bind_run_checks
+
+            call_task = asyncio.create_task(bind_run_checks(call_server)())
             try:
                 done, _ = await asyncio.wait({call_task}, return_when=asyncio.FIRST_COMPLETED)
                 finished_task = done.pop()
@@ -940,11 +1038,20 @@ class MCPUtil:
                 except (asyncio.CancelledError, Exception):
                     pass
                 raise
+            finally:
+                if call_check is not None:
+                    call_check.closed = True
+                call_check = None
+        except _MCPDispatchRejected as rejection:
+            assert rejection.__cause__ is not None
+            _raise_preserving_context(rejection.__cause__)
         except (UserError, MCPToolCancellationError):
             # Re-raise handled tool-call errors as-is; the FunctionTool failure pipeline
             # will format them into model-visible tool errors when appropriate.
             raise
         except Exception as e:
+            if checked is not None:
+                checked.check_tool_error(e)
             if isinstance(e, MCPError):
                 # An MCP-level error (e.g. upstream HTTP 4xx/5xx, tool not found, etc.)
                 # is not a programming error – re-raise so the FunctionTool failure

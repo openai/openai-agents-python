@@ -242,6 +242,11 @@ async def _evaluate_policy(
     policy: RetryPolicy,
     context: RetryPolicyContext,
 ) -> RetryDecision:
+    from .run_internal.guardrails import current_dispatch_check
+
+    # Provider advice or a previous predicate may have invalidated the turn.
+    if (before_dispatch := current_dispatch_check()) is not None:
+        await before_dispatch()
     value = policy(context)
     if isawaitable(value):
         value = await value
