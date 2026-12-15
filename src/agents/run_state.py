@@ -1175,10 +1175,17 @@ class RunState(Generic[TContext, TAgent]):
             self._max_turns is not None and current_turn >= self._max_turns
         ):
             return None
-        if plugin is None:
+        if plugin is None or (
+            checkpoint_reason is not None
+            and checkpoint_reason not in plugin.continuation_checkpoints
+        ):
             return None
         return plugin.continuation_input(
-            original_input, history, self.pending_input, checkpoint_reason
+            original_input,
+            history,
+            self.pending_input,
+            checkpoint_reason,
+            self._model_responses[-1].end_turn if self._model_responses else None,
         )
 
     def clear_pending_input(self) -> None:
@@ -1742,14 +1749,25 @@ class RunState(Generic[TContext, TAgent]):
             }
             for resp in self._model_responses
         ]
-        # Once a turn settles, its next step owns the decision. A failed callback can
-        # instead leave a server-accepted response awaiting local processing.
-        if responses and getattr(self._current_step, "response_accepted", False):
+        # A failed callback can leave an accepted response awaiting local processing.
+        # After cancellation, retain the reason so the next run can decide whether
+        # to continue under its own settings without saving an unsent request.
+        if responses:
+            from .run_internal.run_steps import NextStepRunAgain
+
             last = self._model_responses[-1]
-            if last.end_turn is False:
+            accepted = getattr(self._current_step, "response_accepted", False)
+            if last.end_turn is False and (
+                accepted or isinstance(self._current_step, NextStepRunAgain)
+            ):
                 responses[-1]["end_turn"] = False
-            if last.checkpoint_reason:
+            if accepted and last.checkpoint_reason:
                 responses[-1]["checkpoint_reason"] = last.checkpoint_reason
+            elif (
+                isinstance(self._current_step, NextStepRunAgain)
+                and self._current_step.checkpoint_reason
+            ):
+                responses[-1]["checkpoint_reason"] = self._current_step.checkpoint_reason
         return responses
 
     def _serialize_input(self, input: str | list[Any]) -> str | list[Any]:
@@ -2438,6 +2456,8 @@ class RunState(Generic[TContext, TAgent]):
 
         if isinstance(item, InputItem):
             result["input_id"] = item.input_id
+        if isinstance(item, CompactionItem) and item._preserve_prefix:
+            result["preserve_prefix"] = True
 
         # Add additional fields based on item type
         if hasattr(item, "output"):
@@ -5046,7 +5066,10 @@ async def _build_run_state_from_json(
     if current_step_data and current_step_data.get("type") == "next_step_run_again":
         from .run_internal.run_steps import NextStepRunAgain
 
-        state._current_step = NextStepRunAgain()
+        last = state._model_responses[-1] if state._model_responses else None
+        state._current_step = NextStepRunAgain(
+            checkpoint_reason=last.checkpoint_reason if last else None
+        )
     elif current_step_data and current_step_data.get("type") == "next_step_interruption":
         interruptions: list[ToolApprovalItem] = []
         interruptions_data = current_step_data.get("data", {}).get(
@@ -5841,7 +5864,13 @@ def _deserialize_items(
                     )
                 except ValidationError:
                     raw_item_compaction = normalized_raw_item  # type: ignore[assignment]
-                result.append(CompactionItem(agent=agent, raw_item=raw_item_compaction))
+                result.append(
+                    CompactionItem(
+                        agent=agent,
+                        raw_item=raw_item_compaction,
+                        _preserve_prefix=item_data.get("preserve_prefix") is True,
+                    )
+                )
 
             elif item_type == "mcp_list_tools_item":
                 raw_item_mcp_list = McpListTools(**normalized_raw_item)

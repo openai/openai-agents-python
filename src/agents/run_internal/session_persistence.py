@@ -58,6 +58,7 @@ from ..models.fake_id import FAKE_RESPONSES_ID
 from ..run_config import RunConfig
 from ..run_context import RunContextWrapper
 from ..run_state import RunState, _PendingSessionWrite
+from .agent_bindings import _TurnModel
 from .blocked_output import (
     _current_response_boundary,
     _identity_sequence_start,
@@ -95,7 +96,8 @@ from .tool_execution import extract_tool_call_id
 
 __all__ = [
     "admit_pending_input",
-    "commit_server_pending_input",
+    "commit_pending_response",
+    "discard_unaccepted_input",
     "prepare_input_with_session",
     "persist_session_items_for_guardrail_trip",
     "reconcile_nested_history_owned_session_item_refs",
@@ -174,31 +176,32 @@ def record_compaction_model_response(
 async def admit_pending_input(
     *,
     run_state: RunState[Any],
+    continuation: InputItem | None,
     agent: Any,
     session: Session | None,
     server_conversation_tracker: OpenAIServerConversationTracker | None,
     store: bool | None,
     wrapper: RunContextWrapper[Any],
-) -> list[RunItem]:
+) -> list[InputItem]:
     """Admit staged RunState input into the active conversation ownership boundary.
 
     The caller must run pending-input guardrails first. Client-managed sessions accept the input
     before the model call, while server-managed conversations keep it pending until a model
     response confirms that the server accepted the request.
     """
-    pending_input = run_state.pending_input
-    if not pending_input:
+    admission_items = [InputItem(agent=agent, raw_item=item) for item in run_state.pending_input]
+    # Local history owns caller input immediately. A plugin's proposal belongs
+    # to this request until the model responds. Server tracking needs its ID.
+    if continuation is not None and server_conversation_tracker is not None:
+        admission_items.append(continuation)
+    if not admission_items:
         return []
-
-    admission_items: list[RunItem] = [
-        InputItem(agent=agent, raw_item=item) for item in pending_input
-    ]
 
     if session is not None and server_conversation_tracker is None:
         await save_result_to_session(
             session,
             [],
-            admission_items,
+            list(admission_items),
             None,
             store=store,
             wrapper=wrapper,
@@ -209,54 +212,81 @@ async def admit_pending_input(
     return admission_items
 
 
-def commit_server_pending_input(
+def discard_unaccepted_input(
     *,
-    run_state: RunState[Any],
     tracker: OpenAIServerConversationTracker,
     admission_items: list[InputItem],
     generated_items: list[RunItem],
     session_items: list[RunItem],
+) -> set[str]:
+    """Remove unconfirmed occurrences from live history, leaving caller input pending."""
+    admission_ids = {item.input_id for item in admission_items}
+    accepted_ids = admission_ids & tracker.accepted_input_item_ids
+    omitted = admission_ids - accepted_ids
+    if omitted:
+        for items in (generated_items, session_items):
+            items[:] = [
+                item
+                for item in items
+                if not (isinstance(item, InputItem) and item.input_id in omitted)
+            ]
+    return accepted_ids
+
+
+async def commit_pending_response(
+    *,
+    run_state: RunState[Any],
+    tracker: OpenAIServerConversationTracker | None,
+    admission_items: list[InputItem],
+    turn_model: _TurnModel,
+    generated_items: list[RunItem],
+    session_items: list[RunItem],
+    prior_responses: list[ModelResponse],
     model_response: ModelResponse,
     processed_response: ProcessedResponse | None,
     current_turn: int,
+    session: Session | None,
+    wrapper: RunContextWrapper[Any],
 ) -> bool:
-    """Commit only pending-input occurrences accepted by a server-managed request."""
-    if not admission_items:
-        return False
-
-    admission_ids = {item.input_id for item in admission_items}
-    accepted_ids = admission_ids & tracker.accepted_input_item_ids
-
-    def retain_accepted_admissions(items: list[RunItem]) -> None:
-        items[:] = [
-            item
-            for item in items
-            if not (
-                isinstance(item, InputItem)
-                and item.input_id in admission_ids
-                and item.input_id not in accepted_ids
+    """Publish an accepted request before hooks or tools can fail."""
+    proposal = turn_model.continuation
+    if tracker is not None:
+        if proposal is not None:
+            turn_model.continuation_omitted = (
+                proposal.input_id not in tracker.accepted_input_item_ids
             )
-        ]
-
-    retain_accepted_admissions(generated_items)
-    retain_accepted_admissions(session_items)
-    run_state._pending_input = copy.deepcopy(
-        [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
-    )
-
-    # A model input filter may omit every staged occurrence. In that case the response does not
-    # acknowledge pending input, so normal turn processing owns the response and the input remains
-    # available for a later request.
-    if not accepted_ids:
+        accepted_ids = discard_unaccepted_input(
+            tracker=tracker,
+            admission_items=admission_items,
+            generated_items=generated_items,
+            session_items=session_items,
+        )
+        if not accepted_ids:
+            # The filter may have omitted all staged input. Keep it for a later request.
+            return False
+        # Only caller input survives a rejected request. The next call can change modes.
+        run_state._pending_input = copy.deepcopy(
+            [
+                item.raw_item
+                for item in admission_items
+                if item.input_id not in accepted_ids and item is not proposal
+            ]
+        )
+        run_state._conversation_id = tracker.conversation_id
+        run_state._previous_response_id = tracker.previous_response_id
+        run_state._auto_previous_response_id = tracker.auto_previous_response_id
+    elif proposal is None or turn_model.continuation_omitted:
+        # Ordinary local input keeps the existing inference retry semantics.
         return False
+    elif not session_items or session_items[-1] is not proposal:
+        generated_items.append(proposal)
+        session_items.append(proposal)
 
-    state_generated_items = list(generated_items)
-    state_session_items = list(session_items)
-
-    run_state._generated_items = state_generated_items
-    run_state._session_items = state_session_items
-    if not run_state._model_responses or run_state._model_responses[-1] is not model_response:
-        run_state._model_responses.append(model_response)
+    run_state._generated_items = list(generated_items)
+    run_state._session_items = list(session_items)
+    # The caller can publish the same acceptance twice, before and after validation.
+    # Start with the live history, including turns since the last saved state.
+    run_state._model_responses = [*prior_responses, model_response]
     run_state._last_processed_response = processed_response
     run_state._current_step = NextStepInterruption(
         interruptions=(
@@ -266,12 +296,15 @@ def commit_server_pending_input(
         llm_end_hooks_started=False,
     )
     run_state._current_turn = current_turn
-    run_state._conversation_id = tracker.conversation_id
-    run_state._previous_response_id = tracker.previous_response_id
-    run_state._auto_previous_response_id = tracker.auto_previous_response_id
     # The accepted model response is durable, but its processed items have not yet been merged
     # because local hooks and tool work can still fail. Preserve that distinction across retries.
     run_state._clear_generated_items_last_processed_marker()
+    if tracker is None and proposal is not None and processed_response is not None:
+        # Only the post-validation callback writes. Save as input, so the first
+        # response item is still due after a failed write or hook.
+        await save_result_to_session(
+            session, [proposal.raw_item], [], resumed_write_state=run_state, wrapper=wrapper
+        )
     return True
 
 
@@ -1549,6 +1582,7 @@ async def resume_pending_session_write(
     session: Session | None,
     *,
     wrapper: RunContextWrapper[Any] | None = None,
+    defer_held: bool = False,
 ) -> None:
     """Settle a resumed output batch before allowing further model work.
 
@@ -1560,23 +1594,19 @@ async def resume_pending_session_write(
     if pending is None:
         return
     if pending.get("held"):
-        # A held batch is the write the interruption park withheld under the
-        # output-guardrail gate, and resume entry is not a gate-legal settle point, so
-        # the declaration rides the checkpoint untouched; in particular a detached
-        # resume must not fail the boot over a batch it cannot settle. An attached
-        # Session must still be the declared one, and must fail here at boot: letting
-        # the run proceed would execute the approved tool and settle the batch into
-        # the wrong conversation. The exception to riding is a run-again checkpoint:
-        # the parked response's outputs already went back to the model, which only
-        # happens after the gate stopped applying to that response, so the batch
-        # settles here, before the next model call. This is also the only settle
-        # point such a checkpoint will ever reach, because the run-again turn's saves
-        # never arm ``resumed_write_state``.
+        # Check ownership at startup even when the resume is still gated. A
+        # run-again step can represent a passive checkpoint whose output has
+        # never gone back to the model. Wait for pending-input guardrails before
+        # releasing it. Approvals settle separately with their resolved outputs.
         if session is not None and session.session_id != pending["session_id"]:
             raise UserError(
                 "Resume the pending Session write with the original Session and session ID"
             )
         if session is None or not isinstance(run_state._current_step, NextStepRunAgain):
+            return
+        # A detached tool continuation already cleared its processed response.
+        # Reattach that completed work even when no more model turns remain.
+        if defer_held and run_state._last_processed_response is not None:
             return
         # The entry settle offers the batch with no accompanying resolved items, so the
         # pairing contract applies against the batch alone: a call whose output a

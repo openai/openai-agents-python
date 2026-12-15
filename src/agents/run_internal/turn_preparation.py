@@ -17,7 +17,7 @@ from ..model_settings import ModelSettings
 from ..models._plugins import bundled_plugin, run_plugin_for
 from ..models.default_models import get_default_model_settings
 from ..models.interface import Model
-from ..run_config import CallModelData, ModelInputData, RunConfig
+from ..run_config import CallModelData, ModelInputData, RunConfig, _current_input_queue
 from ..run_context import RunContextWrapper, TContext
 from ..tool import Tool
 from ..tracing import SpanError
@@ -141,8 +141,11 @@ def resolve_turn_tools(
         settings = defaults.resolve(bindings.model_settings_overrides).resolve(
             run_config.model_settings
         )
+        wake_events = [run_config.wake_event] if run_config.wake_event is not None else []
+        if (queue := _current_input_queue.get()) is not None and queue._available is not None:
+            wake_events.append(queue._available)
         tools = plugin.prepare_tools(
-            tools, settings, run_config.wake_event, [item.tool_name for item in handoffs]
+            tools, settings, wake_events, [item.tool_name for item in handoffs]
         )
     return resolve_tool_name_collisions(
         tools, handoffs, collision_policy=run_config.tool_name_collision_policy
@@ -207,7 +210,8 @@ def prepare_adapter_defaults(
     tracker: AgentToolUseTracker,
     *,
     allow_lookup: bool = True,
-) -> None:
+    require_adapter: bool = False,
+) -> Model | None:
     """Reuse an unconsumed selection unless a hook changed its source."""
     agent = bindings.public_agent
     name = run_config.model if run_config.model is not None else agent.model
@@ -220,15 +224,21 @@ def prepare_adapter_defaults(
         and not isinstance(name, Model)
         and selected.name == name
     ):
-        return
+        return selected.model
     bindings.turn_model.adapter = None
-    if not allow_lookup or isinstance(name, Model) or not needs_adapter_defaults(agent, run_config):
-        return
+    if isinstance(name, Model):
+        return name
+    if not allow_lookup or (not require_adapter and not needs_adapter_defaults(agent, run_config)):
+        return None
     model = provider.get_model(name)
     tracker.record_model(model)
-    bindings.turn_model.adapter = _PreparedAdapter(
-        agent, provider, name, model, _model_settings_for_resolved_name(agent, run_config, model)
+    defaults = (
+        _model_settings_for_resolved_name(agent, run_config, model)
+        if agent._uses_implicit_model_settings()
+        else agent.model_settings
     )
+    bindings.turn_model.adapter = _PreparedAdapter(agent, provider, name, model, defaults)
+    return model
 
 
 def has_provider_history(

@@ -227,11 +227,14 @@ class NextStepHandoff:
 @dataclass
 class NextStepFinalOutput:
     output: Any
+    accepts_followup: bool = False
+    """A valid model answer can be followed by live input. Explicit stops cannot."""
 
 
 @dataclass
 class NextStepRunAgain:
-    pass
+    checkpoint_reason: str | None = None
+    """A provider pause that still needs a continuation decision on the next request."""
 
 
 @dataclass

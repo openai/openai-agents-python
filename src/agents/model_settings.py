@@ -223,9 +223,16 @@ class ModelSettings:
     persistent_reasoning: Annotated[bool, Field(strict=True)] | None = None
     """Enable persistent reasoning on Responses and automatically renew its 24-hour deadline.
 
+    The plugin adds guidance to follow tasks through completion and verify the result.
+    It leaves instructions managed by a saved prompt or request override alone.
+    Responses compacts context automatically unless you set ``context_management=[]``.
+    For local replay, the runner can send only the latest inline summary and later
+    items. Results and sessions keep their history. Input filters and handoff
+    guardrails still receive the full history.
     The runner adds an interruptible sleep tool and removes the default turn limit.
-    Pass max_turns to bound the number of model calls. A final answer ends the run.
-    None inherits the setting. False disables automatic renewal and the extra tool.
+    Pass ``max_turns`` to bound the number of model calls. A final answer ends the run
+    unless the application has queued more user input with ``RunConfig.input_queue``.
+    None inherits the setting. False disables these defaults.
     This option does not save state or run work in the background.
     """
 

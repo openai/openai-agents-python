@@ -740,7 +740,12 @@ class Agent(AgentBase, Generic[TContext]):
             run_config = _coerce_run_config(run_config)
 
         def resolve_run_config(parent: RunConfig | None) -> RunConfig | None:
-            return run_config if run_config is not None else parent
+            if run_config is not None:
+                return run_config
+            if parent is not None and parent.input_queue is not None:
+                # A nested agent must not consume messages addressed to the parent.
+                return dataclasses.replace(parent, input_queue=None)
+            return parent
 
         def _is_supported_parameters(value: Any) -> bool:
             if not isinstance(value, type):

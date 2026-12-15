@@ -45,6 +45,7 @@ from ...items import ModelResponse, TResponseInputItem, TResponseStreamEvent
 from ...logger import log_model_action_debug, logger
 from ...model_settings import ModelSettings
 from ...models._openai_retry import get_openai_retry_advice
+from ...models._plugins import bundled_plugin
 from ...models._retry_runtime import should_disable_provider_managed_retries
 from ...models._trace import (
     model_config_for_trace,
@@ -537,6 +538,7 @@ class LitellmModel(Model):
         stream: bool = False,
         prompt: Any | None = None,
     ) -> litellm.types.utils.ModelResponse | tuple[Response, AsyncStream[ChatCompletionChunk]]:
+        bundled_plugin.reject_unsupported_settings(model_settings)
         # Preserve reasoning messages for tool calls when reasoning is on
         # This is needed for models like Claude 4 Sonnet/Opus which support interleaved thinking
         preserve_thinking_blocks = (

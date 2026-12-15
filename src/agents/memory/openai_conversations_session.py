@@ -16,6 +16,9 @@ from .session_settings import SessionSettings, coerce_session_settings, resolve_
 if TYPE_CHECKING:
     from openai.types.conversations import ConversationInputItemParam
 
+    # Older OpenAI clients do not export the separate Conversations item type.
+    _ConversationItems = list[ConversationInputItemParam]
+
 _MAX_ITEMS_PER_REQUEST = 20
 
 
@@ -145,7 +148,7 @@ class OpenAIConversationsSession(SessionABC):
         # Check the whole batch before sending any prefix to Conversations.
         if any(is_timing_input(item) for item in items):
             raise UserError("Conversations cannot store persistent reasoning history.")
-        conversation_items = cast("list[ConversationInputItemParam]", items)
+        conversation_items = cast("_ConversationItems", items)
 
         async with self._mutation_lock:
             session_id = await self._get_session_id()

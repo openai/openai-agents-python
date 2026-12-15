@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Generic
 
 from ..agent import Agent
+from ..items import InputItem
 from ..model_settings import ModelSettings
 from ..models._plugins import _ModelPlugin
 from ..models.interface import Model, ModelProvider
@@ -33,6 +35,10 @@ class _TurnModel:
 
     adapter: _PreparedAdapter | None = None
     plugin: _ModelPlugin | None = None
+    continuation: InputItem | None = None
+    continuation_omitted: bool = False
+    steer: asyncio.Future[None] | None = None
+    dispatched: bool = False
 
 
 @dataclass(frozen=True)

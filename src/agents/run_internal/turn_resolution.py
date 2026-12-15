@@ -105,6 +105,7 @@ from ..items import (
 )
 from ..lifecycle import RunHooks
 from ..logger import log_tool_action_error, logger
+from ..memory import Session
 from ..models._plugins import bundled_plugin
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
@@ -392,6 +393,7 @@ async def execute_final_output_step(
     pre_step_items: list[RunItem],
     new_step_items: list[RunItem],
     final_output: Any,
+    accepts_followup: bool = False,
     hooks: RunHooks[Any],
     context_wrapper: RunContextWrapper[Any],
     tool_input_guardrail_results: list[ToolInputGuardrailResult],
@@ -414,7 +416,7 @@ async def execute_final_output_step(
         model_response=new_response,
         pre_step_items=pre_step_items,
         new_step_items=new_step_items,
-        next_step=NextStepFinalOutput(final_output),
+        next_step=NextStepFinalOutput(final_output, accepts_followup=accepts_followup),
         tool_input_guardrail_results=tool_input_guardrail_results,
         tool_output_guardrail_results=tool_output_guardrail_results,
         output_guardrail_results=[],
@@ -429,6 +431,7 @@ async def execute_final_output(
     pre_step_items: list[RunItem],
     new_step_items: list[RunItem],
     final_output: Any,
+    accepts_followup: bool = False,
     hooks: RunHooks[Any],
     context_wrapper: RunContextWrapper[Any],
     tool_input_guardrail_results: list[ToolInputGuardrailResult],
@@ -446,6 +449,7 @@ async def execute_final_output(
         pre_step_items=pre_step_items,
         new_step_items=new_step_items,
         final_output=final_output,
+        accepts_followup=accepts_followup,
         hooks=hooks,
         context_wrapper=context_wrapper,
         tool_input_guardrail_results=tool_input_guardrail_results,
@@ -799,6 +803,14 @@ async def execute_handoffs(
         else:
             # No filtering or nesting - session_step_items not needed.
             session_step_items = None
+
+        if handoff_input_data is not None:
+            # A retained summary predates the filter or nested history. Keep the
+            # new prefix in the destination's input without changing session items.
+            for items in (pre_step_items, new_step_items):
+                for index, item in enumerate(items):
+                    if isinstance(item, CompactionItem):
+                        items[index] = replace(item, _preserve_prefix=True)
 
         if handoff_output_committer is None and (
             handoff_output in new_step_items
@@ -1273,10 +1285,12 @@ async def execute_tools_and_side_effects(
                         tool_output_guardrail_results=tool_output_guardrail_results,
                     )
                 if output_schema is not None and not output_schema.is_plain_text():
+                    accepts_followup = False
                     if potential_final_output_text:
                         validation_error: ModelBehaviorError | None = None
                         try:
                             final_output = output_schema.validate_json(potential_final_output_text)
+                            accepts_followup = True
                         except ModelBehaviorError as error:
                             if _is_error_data_redacted(error):
                                 validation_error = error
@@ -1337,31 +1351,22 @@ async def execute_tools_and_side_effects(
                         if message_item is not None:
                             new_step_items.append(message_item)
 
-                    return await execute_final_output_call(
-                        public_agent=public_agent,
-                        original_input=original_input,
-                        new_response=new_response,
-                        pre_step_items=pre_step_items,
-                        new_step_items=new_step_items,
-                        final_output=final_output,
-                        hooks=hooks,
-                        context_wrapper=context_wrapper,
-                        tool_input_guardrail_results=tool_input_guardrail_results,
-                        tool_output_guardrail_results=tool_output_guardrail_results,
-                    )
-                if output_schema is None or output_schema.is_plain_text():
-                    return await execute_final_output_call(
-                        public_agent=public_agent,
-                        original_input=original_input,
-                        new_response=new_response,
-                        pre_step_items=pre_step_items,
-                        new_step_items=new_step_items,
-                        final_output=potential_final_output_text or "",
-                        hooks=hooks,
-                        context_wrapper=context_wrapper,
-                        tool_input_guardrail_results=tool_input_guardrail_results,
-                        tool_output_guardrail_results=tool_output_guardrail_results,
-                    )
+                else:
+                    final_output = potential_final_output_text or ""
+                    accepts_followup = True
+                return await execute_final_output_call(
+                    public_agent=public_agent,
+                    original_input=original_input,
+                    new_response=new_response,
+                    pre_step_items=pre_step_items,
+                    new_step_items=new_step_items,
+                    final_output=final_output,
+                    accepts_followup=accepts_followup,
+                    hooks=hooks,
+                    context_wrapper=context_wrapper,
+                    tool_input_guardrail_results=tool_input_guardrail_results,
+                    tool_output_guardrail_results=tool_output_guardrail_results,
+                )
 
     except Exception:
         _publish_completed_tools()
@@ -1442,6 +1447,7 @@ async def resolve_interrupted_turn(
     hooks: RunHooks[TContext],
     context_wrapper: RunContextWrapper[TContext],
     run_config: RunConfig,
+    session: Session | None = None,
     server_manages_conversation: bool = False,
     run_state: RunState | None = None,
     error_handlers: RunErrorHandlers[TContext] | None = None,
@@ -2372,21 +2378,32 @@ async def resolve_interrupted_turn(
         if _approval_matches_agent(approval_item):
             _append_custom_reconciliation_call(approval_item.raw_item)
 
+    # Approval can execute before the next inference. Validate first, then
+    # check again after discovery callbacks can change the selected adapter.
+    conversation_id = run_state._conversation_id if run_state is not None else None
+
+    def validate_tool_session() -> None:
+        if bundled_plugin.supports_session(session, conversation_id):
+            return
+        if tool_use_tracker is not None:
+            prepare_adapter_defaults(bindings, run_config, tool_use_tracker)
+        settings = bindings.base_settings.resolve(bindings.model_settings_overrides).resolve(
+            run_config.model_settings
+        )
+        bundled_plugin.validate_session(session, settings, False, conversation_id)
+
+    validate_tool_session()
     available_handoffs = await get_handoffs(execution_agent, context_wrapper)
     with execution_agent._use_mcp_handoff_snapshot(available_handoffs):
         current_tool_inventory = await get_all_tools(execution_agent, context_wrapper)
-    # Do not select a provider early for ordinary approvals. An implicit plugin
-    # can affect dispatch only when a live route conflicts or its own work is pending.
-    if (
-        tool_use_tracker is not None
-        and plugin_needs_adapter_defaults(public_agent, run_config)
-        and (
-            pending_run_tools
-            or bundled_plugin.has_tool_conflict(
-                current_tool_inventory, [item.tool_name for item in available_handoffs]
-            )
+    validate_tool_session()
+    check_tools = plugin_needs_adapter_defaults(public_agent, run_config) and (
+        pending_run_tools
+        or bundled_plugin.has_tool_conflict(
+            current_tool_inventory, [item.tool_name for item in available_handoffs]
         )
-    ):
+    )
+    if tool_use_tracker is not None and check_tools:
         prepare_adapter_defaults(bindings, run_config, tool_use_tracker)
     resolved_tools, resolved_handoffs = resolve_turn_tools(
         bindings, run_config, current_tool_inventory, available_handoffs
@@ -3747,7 +3764,12 @@ def process_model_response(
                 continue
             compaction_raw.pop("created_by", None)
             items.append(
-                CompactionItem(agent=agent, raw_item=cast(TResponseInputItem, compaction_raw))
+                CompactionItem(
+                    agent=agent,
+                    raw_item=cast(TResponseInputItem, compaction_raw),
+                    _preserve_prefix=run_config is not None
+                    and run_config.call_model_input_filter is not None,
+                )
             )
             continue
         if output_type == "tool_search_call":

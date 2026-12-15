@@ -378,7 +378,5 @@ async def input_guardrail_tripwire_triggered_for_stream(
         if not ignore_cancelled or not task.cancelled():
             task.result()
 
-    return any(
-        guardrail_result.output.tripwire_triggered
-        for guardrail_result in streamed_result.input_guardrail_results
-    )
+    # Resumed history may contain a tripwire for input the caller already replaced.
+    return streamed_result._triggered_input_guardrail_result is not None

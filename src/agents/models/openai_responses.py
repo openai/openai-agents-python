@@ -105,6 +105,7 @@ from ._persistent_reasoning import (
     checkpoint_reason,
     configure_request,
     has_persistent_reasoning,
+    request_instructions,
     request_settings,
     response_end_turn,
 )
@@ -1014,6 +1015,9 @@ class OpenAIResponsesModel(Model):
         stream: bool = False,
         prompt: ResponsePromptParam | None = None,
     ) -> dict[str, Any]:
+        system_instructions = request_instructions(
+            model_settings, system_instructions, has_prompt=prompt is not None
+        )
         model_settings = request_settings(model_settings)
         list_input = ItemHelpers.input_to_new_input_list(input)
         list_input = _to_dump_compatible(list_input)

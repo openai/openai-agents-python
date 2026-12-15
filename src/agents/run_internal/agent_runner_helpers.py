@@ -532,7 +532,9 @@ def build_interruption_result(
         final_output=None,
         _last_agent=current_agent,
         input_guardrail_results=input_guardrail_results,
-        output_guardrail_results=[],
+        output_guardrail_results=(
+            list(run_state._output_guardrail_results) if run_state is not None else []
+        ),
         tool_input_guardrail_results=tool_input_guardrail_results,
         tool_output_guardrail_results=tool_output_guardrail_results,
         context_wrapper=context_wrapper,

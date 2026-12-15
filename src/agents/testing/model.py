@@ -525,7 +525,9 @@ class ScriptedModel(Model):
             normalized = step
         elif isinstance(step, ModelResponse):
             normalized = ModelStep(
-                output=step.output,
+                # Replay items can include a configuration update missing from
+                # the client's declared output union. Scripted steps pass it through.
+                output=cast(Sequence[TResponseOutputItem], step.output),
                 usage=step.usage,
                 response_id=step.response_id,
                 request_id=step.request_id,
