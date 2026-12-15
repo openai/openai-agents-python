@@ -97,6 +97,7 @@ from .items import (
     MCPListToolsItem,
     MessageOutputItem,
     ModelResponse,
+    ProviderItem,
     ReasoningItem,
     RunItem,
     ToolApprovalItem,
@@ -116,6 +117,7 @@ from .logger import (
     logger,
 )
 from .mcp.util import _get_tool_approval_policy
+from .models._plugins import bundled_plugin
 from .models.fake_id import FAKE_RESPONSES_ID, normalize_response_id
 from .run_context import RunContextWrapper, _ApprovalRecord, _FunctionToolApprovalKey
 from .run_internal.items import (
@@ -159,6 +161,7 @@ from .util._json import _to_dump_compatible
 if TYPE_CHECKING:
     from .guardrail import InputGuardrailResult, OutputGuardrailResult
     from .items import ModelResponse, RunItem
+    from .models._plugins import _ModelPlugin
     from .run_internal.run_steps import (
         NextStepInterruption,
         NextStepRunAgain,
@@ -327,7 +330,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.22": "Records current-response ownership for approvals propagated from nested agent tools.",
     "1.25": "Requires the handoff input guardrail opt-in again when resuming a protected run.",
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
-    "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
+    "1.27": "Binds MCP approvals and preserves provider timing and pending response decisions.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -885,9 +888,9 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
-    Saves use schema 1.26 unless the agent graph or a nested run uses local MCP tool
-    approval policies. Those runs require schema 1.27 and a fresh decision for each
-    pending local MCP approval after restoration. Use unique agent names so that
+    Saves use schema 1.26 unless this run or a nested run has provider timing items
+    or local MCP approval policies. These require schema 1.27. Restoring a pending local
+    MCP approval requires a fresh decision. Use unique agent names so that
     the SDK can preserve rejections across restoration.
     This SDK also reads schemas 1.0 through 1.22 and 1.25. It does not read the preview
     schemas 1.23 and 1.24.
@@ -1158,6 +1161,25 @@ class RunState(Generic[TContext, TAgent]):
 
         normalized = ItemHelpers.input_to_new_input_list(input)
         self._pending_input.extend(copy.deepcopy(normalized))
+
+    def _continuation_input(
+        self,
+        original_input: str | Sequence[TResponseInputItem],
+        history: Sequence[RunItem],
+        current_turn: int,
+        plugin: _ModelPlugin | None,
+        checkpoint_reason: str | None = None,
+    ) -> TResponseInputItem | None:
+        """Propose input without committing it before start hooks have run."""
+        if self._current_agent is None or (
+            self._max_turns is not None and current_turn >= self._max_turns
+        ):
+            return None
+        if plugin is None:
+            return None
+        return plugin.continuation_input(
+            original_input, history, self.pending_input, checkpoint_reason
+        )
 
     def clear_pending_input(self) -> None:
         """Remove all input staged for the next resumed model call."""
@@ -1711,7 +1733,7 @@ class RunState(Generic[TContext, TAgent]):
 
     def _serialize_model_responses(self) -> list[dict[str, Any]]:
         """Serialize model responses."""
-        return [
+        responses: list[dict[str, Any]] = [
             {
                 "usage": serialize_usage(resp.usage),
                 "output": [_serialize_raw_item_value(item) for item in resp.output],
@@ -1720,6 +1742,15 @@ class RunState(Generic[TContext, TAgent]):
             }
             for resp in self._model_responses
         ]
+        # Once a turn settles, its next step owns the decision. A failed callback can
+        # instead leave a server-accepted response awaiting local processing.
+        if responses and getattr(self._current_step, "response_accepted", False):
+            last = self._model_responses[-1]
+            if last.end_turn is False:
+                responses[-1]["end_turn"] = False
+            if last.checkpoint_reason:
+                responses[-1]["checkpoint_reason"] = last.checkpoint_reason
+        return responses
 
     def _serialize_input(self, input: str | list[Any]) -> str | list[Any]:
         """Normalize input into the shape expected by Responses API."""
@@ -2030,6 +2061,10 @@ class RunState(Generic[TContext, TAgent]):
         generated_items = list(self._generated_items)
         if self._last_processed_response is None or not self._last_processed_response.new_items:
             return generated_items
+        if getattr(self._current_step, "response_accepted", False):
+            # Until local processing succeeds, the accepted response owns its items.
+            # Recovery publishes them once, ahead of any newly executed tool results.
+            return generated_items
 
         current_merge_marker = self._current_generated_items_merge_marker()
         if (
@@ -2101,7 +2136,7 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        Agent-local MCP approval policies require schema 1.27. Other runs use 1.26.
+        Local MCP approvals and provider items require 1.27. Other runs use 1.26.
 
         Args:
             context_serializer: Optional function to serialize non-mapping context values.
@@ -2254,9 +2289,13 @@ class RunState(Generic[TContext, TAgent]):
             )
         ):
             raise UserError("Restore the original local MCP approval policy before saving.")
-        if policy_agents or any(
-            child.get("$schemaVersion") == MCP_APPROVAL_SCHEMA_VERSION
-            for child in _nested_run_states(result)
+        if (
+            policy_agents
+            or _has_provider_items(result)
+            or any(
+                child.get("$schemaVersion") == MCP_APPROVAL_SCHEMA_VERSION
+                for child in _nested_run_states(result)
+            )
         ):
             result["$schemaVersion"] = MCP_APPROVAL_SCHEMA_VERSION
             result["mcp_approval_agents"] = policy_agents
@@ -2426,6 +2465,12 @@ class RunState(Generic[TContext, TAgent]):
             result["tool_lookup_key"] = tool_lookup_key
         if getattr(item, "_allow_bare_name_alias", False):
             result["allow_bare_name_alias"] = True
+        if (
+            isinstance(item, ToolCallItem)
+            and item._run_local
+            and getattr(self._current_step, "response_accepted", False)
+        ):
+            result["run_local"] = True
         if hasattr(item, "description") and item.description is not None:
             result["description"] = item.description
         if hasattr(item, "title") and item.title is not None:
@@ -4429,6 +4474,30 @@ def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
                 yield decision["default_decision"]
 
 
+def _has_provider_items(saved: Mapping[str, Any]) -> bool:
+    responses = saved.get("model_responses")
+    if isinstance(responses, list) and any(
+        isinstance(response, Mapping)
+        and ("end_turn" in response or "checkpoint_reason" in response)
+        for response in responses
+    ):
+        return True
+    # Original or pending input may contain the snapshot's only provider data.
+    if any(bundled_plugin.is_replay_input(item) for item in _run_state_raw_items(saved)):
+        return True
+    processed = saved.get("last_processed_response")
+    collections = [saved.get("generated_items"), saved.get("session_items")]
+    if isinstance(processed, Mapping):
+        collections.append(processed.get("new_items"))
+    return any(
+        isinstance(item, Mapping)
+        and (item.get("type") == "provider_item" or item.get("run_local") is True)
+        for items in collections
+        if isinstance(items, list)
+        for item in items
+    )
+
+
 def _validate_saved_run_state_versions(
     state_json: Mapping[str, Any], validation_error_factory: RunStateValidationErrorFactory
 ) -> None:
@@ -4436,6 +4505,7 @@ def _validate_saved_run_state_versions(
     for saved in _saved_run_states(state_json):
         has_guardrail_marker = "requires_handoff_input_guardrails" in saved
         defaults = list(_approval_defaults(saved))
+        has_provider_items = _has_provider_items(saved)
         has_mcp_policy = "mcp_approval_agents" in saved
         processed = saved.get("last_processed_response")
         bindings = processed.get("mcp_tool_bindings") if isinstance(processed, Mapping) else None
@@ -4458,6 +4528,7 @@ def _validate_saved_run_state_versions(
             and not has_guardrail_marker
             and not defaults
             and not has_mcp_policy
+            and not has_provider_items
         ):
             continue
         version = _validate_run_state_schema_version(
@@ -4469,6 +4540,10 @@ def _validate_saved_run_state_versions(
         ):
             raise validation_error_factory(
                 "Run state handoff input guardrail marker is invalid", UserError
+            )
+        if has_provider_items and schema < (1, 27):
+            raise validation_error_factory(
+                "Run state provider items require schema 1.27 or later.", UserError
             )
         if defaults and schema < (1, 26):
             raise validation_error_factory(
@@ -5509,24 +5584,20 @@ def _deserialize_model_responses(responses_data: list[dict[str, Any]]) -> list[M
         response_id = normalize_response_id(resp_data.get("response_id"))
         request_id = resp_data.get("request_id")
 
-        if any(
+        has_program_output = any(
             isinstance(item, Mapping) and item.get("type") in {"program", "program_output"}
             for item in output
-        ):
-            model_response = ModelResponse(
-                usage=usage,
-                output=[],
-                response_id=response_id,
-                request_id=request_id,
-            )
+        )
+        model_response = ModelResponse(
+            usage=usage,
+            output=[] if has_program_output else output,
+            response_id=response_id,
+            request_id=request_id,
+            checkpoint_reason=resp_data.get("checkpoint_reason"),
+            end_turn=resp_data.get("end_turn"),
+        )
+        if has_program_output:
             model_response.output = cast(list[TResponseOutputItem], output)
-        else:
-            model_response = ModelResponse(
-                usage=usage,
-                output=output,
-                response_id=response_id,
-                request_id=request_id,
-            )
         result.append(model_response)
 
     return result
@@ -5666,6 +5737,7 @@ def _deserialize_items(
                         description=description,
                         title=title,
                         tool_origin=tool_origin,
+                        _run_local=item_data.get("run_local") is True,
                         _resolved_tool_name=(
                             item_data.get("tool_name")
                             if isinstance(item_data.get("tool_name"), str)
@@ -5696,6 +5768,12 @@ def _deserialize_items(
                     )
                 )
 
+            elif item_type == "provider_item":
+                result.append(
+                    ProviderItem(
+                        agent=agent, raw_item=bundled_plugin.restore_output(normalized_raw_item)
+                    )
+                )
             elif item_type == "reasoning_item":
                 raw_item_reason = ResponseReasoningItem(**normalized_raw_item)
                 result.append(ReasoningItem(agent=agent, raw_item=raw_item_reason))
@@ -5966,6 +6044,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         "Run state is missing schema version",
         "Run state handoff input guardrail marker is invalid",
         "Run state approval default requires schema 1.26 or later.",
+        "Run state provider items require schema 1.27 or later.",
         "Run state approval default must be a boolean.",
         "Cannot restore a protected nested agent tool. Provide the matching "
         "tool on the parent when loading the state, or retry the original in-memory state.",

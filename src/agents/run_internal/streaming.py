@@ -10,6 +10,7 @@ from ..items import (
     MCPApprovalResponseItem,
     MCPListToolsItem,
     MessageOutputItem,
+    ProviderItem,
     ReasoningItem,
     RunItem,
     ToolApprovalItem,
@@ -45,6 +46,8 @@ def stream_step_items_to_queue(
             event = RunItemStreamEvent(item=item, name="tool_search_output_created")
         elif isinstance(item, ToolCallOutputItem):
             event = RunItemStreamEvent(item=item, name="tool_output")
+        elif isinstance(item, ProviderItem):
+            event = RunItemStreamEvent(item=item, name="provider_item_created")
         elif isinstance(item, ReasoningItem):
             event = RunItemStreamEvent(item=item, name="reasoning_item_created")
         elif isinstance(item, MCPApprovalRequestItem):

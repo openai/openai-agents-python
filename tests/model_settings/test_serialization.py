@@ -129,6 +129,7 @@ def test_all_fields_serialization() -> None:
         prompt_cache_options={"mode": "explicit", "ttl": "30m"},
         preserve_raw_usage=True,
         timeout=1.25,
+        persistent_reasoning=False,
     )
 
     # Verify that every single field is set to a non-None value
@@ -157,14 +158,15 @@ def test_gpt_5_6_reasoning_and_prompt_cache_serialization() -> None:
     }
 
 
-def test_usage_preservation_is_appended_to_public_field_order() -> None:
+def test_persistent_reasoning_is_appended_to_public_field_order() -> None:
     field_names = [field.name for field in fields(ModelSettings)]
 
-    assert field_names[-4:] == [
+    assert field_names[-5:] == [
         "context_management",
         "prompt_cache_options",
         "preserve_raw_usage",
         "timeout",
+        "persistent_reasoning",
     ]
 
 

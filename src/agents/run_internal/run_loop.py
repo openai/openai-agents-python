@@ -17,15 +17,13 @@ from uuid import uuid4
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
+    ResponseIncompleteEvent,
     ResponseOutputItemDoneEvent,
 )
 from openai.types.responses.response_output_item import ResponseOutputItem
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 
-from .._tool_identity import (
-    get_tool_trace_name_for_tool,
-    resolve_tool_name_collisions,
-)
+from .._tool_identity import get_tool_trace_name_for_tool
 from ..agent import Agent
 from ..agent_output import AgentOutputSchemaBase
 from ..exceptions import (
@@ -58,6 +56,7 @@ from ..items import (
     ToolApprovalItem,
     TResponseInputItem,
     TResponseStreamEvent,
+    _StreamResponseControl,
 )
 from ..lifecycle import RunHooks
 from ..logger import (
@@ -69,12 +68,14 @@ from ..logger import (
 )
 from ..memory import Session
 from ..model_settings import ModelSettings
+from ..models._plugins import bundled_plugin, run_plugin_for
 from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
 )
 from ..models._run_context import model_run_context, model_run_context_stream
 from ..models.fake_id import normalize_response_id
+from ..models.interface import Model
 from ..result import RunResultStreaming
 from ..run_config import ReasoningItemIdPolicy, RunConfig
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
@@ -104,7 +105,7 @@ from ..usage import (
 )
 from ..util import _coro, _error_tracing
 from ..util._asyncio_tasks import gather_with_cancel
-from .agent_bindings import AgentBindings, bind_public_agent
+from .agent_bindings import AgentBindings, _PreparedAdapter, bind_public_agent
 from .agent_runner_helpers import (
     apply_resumed_conversation_settings,
     attach_usage_to_span,
@@ -234,7 +235,12 @@ from .turn_preparation import (
     get_model,
     get_model_settings,
     get_output_schema,
+    has_provider_history,
     maybe_filter_model_input,
+    needs_adapter_defaults,
+    plugin_needs_adapter_defaults,
+    prepare_adapter_defaults,
+    resolve_turn_tools,
     validate_run_hooks,
 )
 from .turn_resolution import (
@@ -369,10 +375,12 @@ def _complete_stream_interruption(
     *,
     interruptions: list[ToolApprovalItem],
     processed_response: ProcessedResponse | None,
+    checkpoint_reason: str | None = None,
 ) -> None:
     if processed_response is not None:
         processed_response.tool_output_guardrail_result_start = None
     streamed_result.interruptions = interruptions
+    streamed_result.checkpoint_reason = checkpoint_reason
     streamed_result._last_processed_response = processed_response
     streamed_result.is_complete = True
     streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
@@ -968,12 +976,15 @@ async def _finalize_streamed_interruption(
     store_setting: bool | None,
     interruptions: list[ToolApprovalItem],
     processed_response: ProcessedResponse | None,
+    checkpoint_reason: str | None = None,
 ) -> None:
     await save_items(items, response_id, store_setting)
+    # A failed or cancelled save must not publish a resumable checkpoint.
     _complete_stream_interruption(
         streamed_result,
         interruptions=interruptions,
         processed_response=processed_response,
+        checkpoint_reason=checkpoint_reason,
     )
 
 
@@ -1014,6 +1025,7 @@ async def start_streaming(
     *,
     trace_workflow_name: str,
     is_resumed_state: bool = False,
+    use_default_limit: bool = False,
     sandbox_runtime: SandboxRuntime[TContext] | None = None,
 ):
     """Run the streaming loop for a run result."""
@@ -1362,6 +1374,7 @@ async def start_streaming(
             streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
         raise
 
+    next_adapter: _PreparedAdapter | None = None
     try:
         while True:
             validate_output_guardrails_with_server_managed_conversation(
@@ -1384,9 +1397,11 @@ async def start_streaming(
             current_bindings = bind_public_agent(current_agent)
             execution_agent = current_bindings.execution_agent
             prepared_turn_input = copy_input_items(streamed_result.input)
-            if sandbox_runtime is not None and sandbox_runtime.enabled and sequential_guardrails:
-                # Mirror the non-streaming path: a blocking first-turn guardrail should fire
-                # before sandbox prep can create, start, or mutate sandbox state.
+            if sequential_guardrails and (
+                (sandbox_runtime is not None and sandbox_runtime.enabled)
+                or (max_turns != 0 and has_provider_history(prepared_turn_input))
+            ):
+                # A blocking guardrail can prevent sandbox startup or model selection.
                 existing_input_guardrail_count = len(streamed_result.input_guardrail_results)
                 await run_input_guardrails_with_queue(
                     starting_agent,
@@ -1443,6 +1458,8 @@ async def start_streaming(
                     run_state._nested_history_owned_session_item_refs = list(retained_owned_refs)
                 sandbox_runtime.apply_result_metadata(streamed_result)
 
+            current_bindings.turn_model.adapter = next_adapter
+            next_adapter = None
             # Resumed tool work belongs to the agent even when it finishes or fails
             # before another model turn starts. Keep turn accounting below.
             if current_span is None:
@@ -1508,6 +1525,7 @@ async def start_streaming(
                         turn_result = await resolve_interrupted_turn(
                             agent_span=current_span,
                             bindings=current_bindings,
+                            tool_use_tracker=tool_use_tracker,
                             original_input=run_state._original_input,
                             original_pre_step_items=run_state._generated_items,
                             new_response=last_model_response,
@@ -1561,6 +1579,18 @@ async def start_streaming(
                     generated_items, resumed_session_items, turn_session_items = resumed_turn_items(
                         turn_result, base_session_items, run_state
                     )
+                    pause_step, should_run_agent_start_hooks = await resolve_resumed_turn_pause(
+                        turn_result,
+                        run_state,
+                        current_bindings,
+                        run_config,
+                        generated_items,
+                        current_turn,
+                        context_wrapper,
+                        hooks,
+                        tool_use_tracker,
+                        should_run_agent_start_hooks,
+                    )
                     retry_terminal_output = (
                         isinstance(turn_result.next_step, NextStepFinalOutput)
                         and turn_result.has_recovered_tool_outputs
@@ -1605,7 +1635,7 @@ async def start_streaming(
                         ),
                     )
 
-                    if isinstance(turn_result.next_step, NextStepInterruption):
+                    if pause_step is not None:
                         if run_state is not None:
                             run_state._tool_input_guardrail_results = [
                                 *accepted_tool_input_guardrail_results,
@@ -1623,8 +1653,9 @@ async def start_streaming(
                         )
                         _complete_stream_interruption(
                             streamed_result,
-                            interruptions=approvals_from_step(turn_result.next_step),
+                            interruptions=approvals_from_step(pause_step),
                             processed_response=run_state._last_processed_response,
+                            checkpoint_reason=turn_result.model_response.checkpoint_reason,
                         )
                         break
 
@@ -1715,6 +1746,7 @@ async def start_streaming(
                             streamed_result
                         ):
                             break
+                        next_adapter = current_bindings.turn_model.adapter
                         continue
 
                     run_state._current_step = None
@@ -1727,40 +1759,22 @@ async def start_streaming(
             if streamed_result.is_complete:
                 break
 
+            if run_state is not None:
+                should_run_agent_start_hooks = await prepare_turn_input(
+                    current_bindings,
+                    run_config,
+                    tool_use_tracker,
+                    run_state,
+                    streamed_result.input,
+                    streamed_result._model_input_items,
+                    current_turn,
+                    context_wrapper,
+                    hooks,
+                    should_run_agent_start_hooks,
+                    streamed_result,
+                    current_span=current_span,
+                )
             if run_state is not None and run_state._pending_input:
-                if run_state._current_step is None:
-                    run_state._current_step = NextStepRunAgain()
-                pending_input = run_state.pending_input
-                pending_guardrails = current_agent.input_guardrails + (
-                    run_config.input_guardrails or []
-                )
-                previous_result_count = len(streamed_result.input_guardrail_results)
-                try:
-                    await run_input_guardrails_with_queue(
-                        current_agent,
-                        pending_guardrails,
-                        pending_input,
-                        context_wrapper,
-                        streamed_result,
-                        current_span,
-                    )
-                finally:
-                    run_state._input_guardrail_results = list(
-                        streamed_result.input_guardrail_results
-                    )
-                tripping_result = next(
-                    (
-                        result
-                        for result in streamed_result.input_guardrail_results[
-                            previous_result_count:
-                        ]
-                        if result.output.tripwire_triggered
-                    ),
-                    None,
-                )
-                if tripping_result is not None:
-                    raise streamed_result._input_guardrail_tripwire(tripping_result)
-
                 store_setting = current_agent.model_settings.resolve(
                     run_config.model_settings
                 ).store
@@ -2131,6 +2145,11 @@ async def start_streaming(
                     current_turn,
                     type(turn_result.next_step).__name__,
                 )
+                turn_plugin = current_bindings.turn_model.plugin
+                if use_default_limit and current_turn == 1 and turn_plugin is not None:
+                    max_turns = streamed_result.max_turns = turn_plugin.default_max_turns
+                    if run_state is not None:
+                        run_state._max_turns = max_turns
                 should_run_agent_start_hooks = False
                 streamed_result._tool_use_tracker_snapshot = serialize_tool_use_tracker(
                     tool_use_tracker,
@@ -2271,7 +2290,17 @@ async def start_streaming(
                     if run_state is not None:
                         run_state._current_step = None
                     break
-                elif isinstance(turn_result.next_step, NextStepInterruption):
+                elif (
+                    pause_step := resolve_turn_pause(
+                        turn_result,
+                        run_state,
+                        current_bindings,
+                        run_config,
+                        streamed_result._model_input_items,
+                        current_turn,
+                        tool_use_tracker,
+                    )
+                ) is not None:
                     processed_response_for_state = turn_result.processed_response
                     if processed_response_for_state is None and run_state is not None:
                         processed_response_for_state = run_state._last_processed_response
@@ -2281,7 +2310,7 @@ async def start_streaming(
                         run_state._generated_items = streamed_result._model_input_items
                         run_state._mark_generated_items_merged_with_last_processed()
                         run_state._session_items = list(streamed_result.new_items)
-                        run_state._current_step = turn_result.next_step
+                        run_state._current_step = pause_step
                         run_state._current_turn = current_turn
                         run_state._current_turn_persisted_item_count = (
                             streamed_result._current_turn_persisted_item_count
@@ -2322,15 +2351,17 @@ async def start_streaming(
                         )
                     await _finalize_streamed_interruption(
                         streamed_result=streamed_result,
+                        checkpoint_reason=turn_result.model_response.checkpoint_reason,
                         save_items=_save_stream_items_with_count,
                         items=([] if parked_items_deferred else turn_session_items),
                         response_id=turn_result.model_response.response_id,
                         store_setting=store_setting,
-                        interruptions=approvals_from_step(turn_result.next_step),
+                        interruptions=approvals_from_step(pause_step),
                         processed_response=processed_response_for_state,
                     )
                     break
                 elif isinstance(turn_result.next_step, NextStepRunAgain):
+                    next_adapter = current_bindings.turn_model.adapter
                     if streamed_result._state is not None:
                         streamed_result._state._current_step = NextStepRunAgain()
 
@@ -2548,6 +2579,223 @@ def handoff_input_check(
     return check
 
 
+async def _start_turn(
+    public_agent: Agent[TContext],
+    original_input: str | list[TResponseInputItem],
+    context_wrapper: RunContextWrapper[TContext],
+    hooks: RunHooks[TContext],
+    should_run_agent_start_hooks: bool,
+) -> None:
+    try:
+        turn_input = ItemHelpers.input_to_new_input_list(original_input)
+    except Exception:
+        turn_input = []
+    context_wrapper.turn_input = list(turn_input)
+
+    if should_run_agent_start_hooks:
+        agent_hook_context = AgentHookContext(
+            context=context_wrapper.context,
+            usage=context_wrapper.usage,
+            turn_input=turn_input,
+            tool_input=context_wrapper.tool_input,
+        )
+        context_wrapper._share_tool_state_with(agent_hook_context)
+        await gather_with_cancel(
+            hooks.on_agent_start(agent_hook_context, public_agent),
+            (
+                public_agent.hooks.on_start(agent_hook_context, public_agent)
+                if public_agent.hooks is not None
+                else _coro.noop_coroutine()
+            ),
+        )
+
+
+def resolve_turn_pause(
+    turn_result: SingleStepResult,
+    run_state: RunState[Any] | None,
+    bindings: AgentBindings[Any],
+    run_config: RunConfig,
+    history: list[RunItem],
+    current_turn: int,
+    tracker: AgentToolUseTracker,
+) -> NextStepInterruption | NextStepRunAgain | None:
+    """Pause for approval or for a checkpoint the current settings cannot continue."""
+    if isinstance(turn_result.next_step, NextStepInterruption):
+        return turn_result.next_step
+    reason = turn_result.model_response.checkpoint_reason
+    if not isinstance(turn_result.next_step, NextStepRunAgain) or not reason:
+        return None
+    if run_state is not None:
+        # A manual checkpoint must not start an automatic run. With implicit
+        # settings, ask the plugin used for this request (or selected on
+        # recovery) for a proposal before looking up the next adapter.
+        implicit = plugin_needs_adapter_defaults(bindings.public_agent, run_config)
+        plugin = (
+            bindings.turn_model.plugin
+            if implicit and bindings.turn_model.adapter is None
+            else run_plugin_for(bindings.base_settings, run_config.model_settings)
+        )
+        item = run_state._continuation_input(
+            turn_result.original_input, history, current_turn, plugin, reason
+        )
+        if item is not None:
+            if implicit:
+                prepare_adapter_defaults(bindings, run_config, tracker)
+                if run_plugin_for(bindings.base_settings, run_config.model_settings) is None:
+                    return turn_result.next_step
+            run_state._pending_input.append(item)
+            return None
+    return turn_result.next_step
+
+
+async def resolve_resumed_turn_pause(
+    turn_result: SingleStepResult,
+    run_state: RunState[TContext],
+    bindings: AgentBindings[TContext],
+    run_config: RunConfig,
+    history: list[RunItem],
+    current_turn: int,
+    context_wrapper: RunContextWrapper[TContext],
+    hooks: RunHooks[TContext],
+    tracker: AgentToolUseTracker,
+    should_run_agent_start_hooks: bool,
+) -> tuple[NextStepInterruption | NextStepRunAgain | None, bool]:
+    """Let start hooks change a proposed continuation before staging its input."""
+    reason = turn_result.model_response.checkpoint_reason
+    # Recovery has no live model. Ask whether this checkpoint can continue
+    # before selecting an adapter or starting a new turn.
+    if (
+        reason
+        and run_state._continuation_input(
+            turn_result.original_input, history, current_turn, bundled_plugin, reason
+        )
+        is not None
+    ):
+        if plugin_needs_adapter_defaults(bindings.public_agent, run_config):
+            prepare_adapter_defaults(bindings, run_config, tracker)
+        if (
+            should_run_agent_start_hooks
+            and run_plugin_for(bindings.base_settings, run_config.model_settings) is not None
+        ):
+            await wait_for_parent_input_guardrails()
+            with guard_agent_tool_configuration(bindings.public_agent):
+                await _start_turn(
+                    bindings.public_agent, turn_result.original_input, context_wrapper, hooks, True
+                )
+            should_run_agent_start_hooks = False
+            # Invalidate a replaced model even when the hook chose an explicit
+            # mode or adapter and no further provider lookup is necessary.
+            prepare_adapter_defaults(
+                bindings,
+                run_config,
+                tracker,
+                allow_lookup=plugin_needs_adapter_defaults(bindings.public_agent, run_config),
+            )
+    pause = resolve_turn_pause(
+        turn_result, run_state, bindings, run_config, history, current_turn, tracker
+    )
+    return pause, should_run_agent_start_hooks
+
+
+async def prepare_turn_input(
+    bindings: AgentBindings[TContext],
+    run_config: RunConfig,
+    tracker: AgentToolUseTracker,
+    run_state: RunState[TContext],
+    original_input: str | list[TResponseInputItem],
+    history: list[RunItem],
+    current_turn: int,
+    context_wrapper: RunContextWrapper[TContext],
+    hooks: RunHooks[TContext],
+    should_run_agent_start_hooks: bool,
+    guardrail_sink: list[InputGuardrailResult] | RunResultStreaming,
+    *,
+    current_span: Span[AgentSpanData] | None = None,
+) -> bool:
+    """Guard pending input and stage any continuation before normal admission."""
+    agent = bindings.public_agent
+
+    async def check_pending(items: list[TResponseInputItem]) -> None:
+        if not items:
+            return
+        if run_state._current_step is None:
+            run_state._current_step = NextStepRunAgain()
+        guardrails = agent.input_guardrails + (run_config.input_guardrails or [])
+        try:
+            if isinstance(guardrail_sink, list):
+                await run_input_guardrails(
+                    agent, guardrails, items, context_wrapper, guardrail_sink
+                )
+            else:
+                previous_count = len(guardrail_sink.input_guardrail_results)
+                await run_input_guardrails_with_queue(
+                    agent, guardrails, items, context_wrapper, guardrail_sink, current_span
+                )
+                for guardrail_result in guardrail_sink.input_guardrail_results[previous_count:]:
+                    if guardrail_result.output.tripwire_triggered:
+                        raise guardrail_sink._input_guardrail_tripwire(guardrail_result)
+        finally:
+            run_state._input_guardrail_results = list(
+                guardrail_sink
+                if isinstance(guardrail_sink, list)
+                else guardrail_sink.input_guardrail_results
+            )
+
+    checked: list[TResponseInputItem] = []
+    if run_state._max_turns is None or current_turn < run_state._max_turns:
+        if (
+            should_run_agent_start_hooks or needs_adapter_defaults(agent, run_config)
+        ) and has_provider_history(original_input, history):
+            # A start hook can switch models or disable the plugin. Check caller input
+            # before running that hook, and check the plugin's addition before admission.
+            checked = run_state.pending_input
+            await check_pending(checked)
+            if should_run_agent_start_hooks:
+                await wait_for_parent_input_guardrails()
+                with guard_agent_tool_configuration(agent):
+                    await _start_turn(agent, original_input, context_wrapper, hooks, True)
+                should_run_agent_start_hooks = False
+            prepare_adapter_defaults(bindings, run_config, tracker)
+        plugin = run_plugin_for(bindings.base_settings, run_config.model_settings)
+        item = run_state._continuation_input(original_input, history, current_turn, plugin)
+        if item is not None:
+            run_state._pending_input.append(item)
+    pending = run_state.pending_input
+    await check_pending(pending[len(checked) :] if pending[: len(checked)] == checked else pending)
+    return should_run_agent_start_hooks
+
+
+def _model_for_request(
+    bindings: AgentBindings[TContext],
+    run_config: RunConfig,
+    tool_use_tracker: AgentToolUseTracker,
+    prompt_config: ResponsePromptParam | None,
+    has_tools: bool,
+) -> tuple[Model, ModelSettings]:
+    """Apply the current overrides after hooks and preserve the actual request's plugin."""
+    public_agent = bindings.public_agent
+    if bindings.turn_model.adapter is not None:
+        prepare_adapter_defaults(bindings, run_config, tool_use_tracker)
+    adapter = bindings.turn_model.adapter
+    if adapter is None:
+        model = get_model(public_agent, run_config)
+        tool_use_tracker.record_model(model)
+    else:
+        model = adapter.model
+        bindings.turn_model.adapter = None
+    model_settings = get_model_settings(
+        public_agent,
+        run_config,
+        model,
+        prepared_overrides=bindings.model_settings_overrides,
+        model_defaults=adapter.defaults if adapter is not None else None,
+        prompt=prompt_config,
+        has_tools=has_tools,
+    )
+    bindings.turn_model.plugin = run_plugin_for(model_settings, None)
+    return model, maybe_reset_tool_choice(public_agent, tool_use_tracker, model_settings)
+
+
 async def run_single_turn_streamed(
     streamed_result: RunResultStreaming,
     bindings: AgentBindings[TContext],
@@ -2590,30 +2838,14 @@ async def run_single_turn_streamed(
         if tripwire_result is not None:
             raise streamed_result._input_guardrail_tripwire(tripwire_result)
 
-    try:
-        turn_input = ItemHelpers.input_to_new_input_list(streamed_result.input)
-    except Exception:
-        turn_input = []
-    context_wrapper.turn_input = list(turn_input)
-
     with guard_agent_tool_configuration(public_agent):
-        if should_run_agent_start_hooks:
-            agent_hook_context = AgentHookContext(
-                context=context_wrapper.context,
-                usage=context_wrapper.usage,
-                turn_input=turn_input,
-                tool_input=context_wrapper.tool_input,
-            )
-            context_wrapper._share_tool_state_with(agent_hook_context)
-            await gather_with_cancel(
-                hooks.on_agent_start(agent_hook_context, public_agent),
-                (
-                    public_agent.hooks.on_start(agent_hook_context, public_agent)
-                    if public_agent.hooks is not None
-                    else _coro.noop_coroutine()
-                ),
-            )
-
+        await _start_turn(
+            public_agent,
+            streamed_result.input,
+            context_wrapper,
+            hooks,
+            should_run_agent_start_hooks,
+        )
         all_tools = await get_all_tools(execution_agent, context_wrapper)
     all_tools = await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
 
@@ -2628,11 +2860,8 @@ async def run_single_turn_streamed(
     )
 
     handoffs = await get_handoffs(execution_agent, context_wrapper)
-    all_tools, handoffs = resolve_tool_name_collisions(
-        all_tools,
-        handoffs,
-        collision_policy=run_config.tool_name_collision_policy,
-    )
+    prepare_adapter_defaults(bindings, run_config, tool_use_tracker)
+    all_tools, handoffs = resolve_turn_tools(bindings, run_config, all_tools, handoffs)
     if agent_span is not None:
         agent_span.span_data.handoffs = [handoff.agent_name for handoff in handoffs]
         agent_span.span_data.tools = [
@@ -2641,17 +2870,9 @@ async def run_single_turn_streamed(
             if (tool_name := get_tool_trace_name_for_tool(tool)) is not None
         ]
 
-    model = get_model(execution_agent, run_config)
-    tool_use_tracker.record_model(model)
-    model_settings = get_model_settings(
-        public_agent,
-        run_config,
-        model,
-        prepared_overrides=bindings.model_settings_overrides,
-        prompt=prompt_config,
-        has_tools=bool(all_tools or handoffs),
+    model, model_settings = _model_for_request(
+        bindings, run_config, tool_use_tracker, prompt_config, bool(all_tools or handoffs)
     )
-    model_settings = maybe_reset_tool_choice(public_agent, tool_use_tracker, model_settings)
 
     final_response: ModelResponse | None = None
     streamed_response_output: list[ResponseOutputItem] = []
@@ -2848,9 +3069,15 @@ async def run_single_turn_streamed(
             streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=event))
 
             terminal_response: Response | None = None
-            is_completed_event = False
-            if isinstance(event, ResponseCompletedEvent):
-                is_completed_event = True
+            control = getattr(event, "_agents_control", None)
+            if not isinstance(control, _StreamResponseControl):
+                control = None
+            is_completed_event = isinstance(event, ResponseCompletedEvent)
+            if isinstance(event, ResponseCompletedEvent) or (
+                isinstance(event, ResponseIncompleteEvent)
+                and control is not None
+                and control.checkpoint_reason
+            ):
                 terminal_response = event.response
             elif getattr(event, "type", None) in {"response.incomplete", "response.failed"}:
                 event_type = cast(str, event.type)
@@ -2899,6 +3126,8 @@ async def run_single_turn_streamed(
                 )
                 final_response = ModelResponse(
                     output=terminal_response.output,
+                    checkpoint_reason=control.checkpoint_reason if control else None,
+                    end_turn=control.end_turn if control else None,
                     usage=usage,
                     response_id=normalize_response_id(terminal_response.id),
                     request_id=getattr(terminal_response, "_request_id", None),
@@ -3033,30 +3262,10 @@ async def run_single_turn(
     await wait_for_parent_input_guardrails()
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
-    try:
-        turn_input = ItemHelpers.input_to_new_input_list(original_input)
-    except Exception:
-        turn_input = []
-    context_wrapper.turn_input = list(turn_input)
-
     with guard_agent_tool_configuration(public_agent):
-        if should_run_agent_start_hooks:
-            agent_hook_context = AgentHookContext(
-                context=context_wrapper.context,
-                usage=context_wrapper.usage,
-                turn_input=turn_input,
-                tool_input=context_wrapper.tool_input,
-            )
-            context_wrapper._share_tool_state_with(agent_hook_context)
-            await gather_with_cancel(
-                hooks.on_agent_start(agent_hook_context, public_agent),
-                (
-                    public_agent.hooks.on_start(agent_hook_context, public_agent)
-                    if public_agent.hooks is not None
-                    else _coro.noop_coroutine()
-                ),
-            )
-
+        await _start_turn(
+            public_agent, original_input, context_wrapper, hooks, should_run_agent_start_hooks
+        )
         all_tools = await get_all_tools(execution_agent, context_wrapper)
     all_tools = await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
 
@@ -3066,11 +3275,8 @@ async def run_single_turn(
     )
 
     handoffs = await get_handoffs(execution_agent, context_wrapper)
-    all_tools, handoffs = resolve_tool_name_collisions(
-        all_tools,
-        handoffs,
-        collision_policy=run_config.tool_name_collision_policy,
-    )
+    prepare_adapter_defaults(bindings, run_config, tool_use_tracker)
+    all_tools, handoffs = resolve_turn_tools(bindings, run_config, all_tools, handoffs)
     if agent_span is not None:
         agent_span.span_data.handoffs = [handoff.agent_name for handoff in handoffs]
         agent_span.span_data.tools = [
@@ -3176,7 +3382,6 @@ async def get_new_response(
 ) -> ModelResponse:
     """Call the model and return the raw response, handling retries and hooks."""
     public_agent = bindings.public_agent
-    execution_agent = bindings.execution_agent
     filtered = await maybe_filter_model_input(
         agent=public_agent,
         run_config=run_config,
@@ -3184,17 +3389,9 @@ async def get_new_response(
         input_items=input,
         system_instructions=system_prompt,
     )
-    model = get_model(execution_agent, run_config)
-    tool_use_tracker.record_model(model)
-    model_settings = get_model_settings(
-        public_agent,
-        run_config,
-        model,
-        prepared_overrides=bindings.model_settings_overrides,
-        prompt=prompt_config,
-        has_tools=bool(all_tools or handoffs),
+    model, model_settings = _model_for_request(
+        bindings, run_config, tool_use_tracker, prompt_config, bool(all_tools or handoffs)
     )
-    model_settings = maybe_reset_tool_choice(public_agent, tool_use_tracker, model_settings)
 
     filtered.input = _prepare_request_input(
         filtered.input,

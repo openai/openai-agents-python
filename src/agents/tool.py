@@ -81,6 +81,7 @@ from .exceptions import (
     ModelBehaviorError,
     ToolTimeoutError,
     UserError,
+    _AgentToolCheckpointError,
     _HandoffGuardrailConfigError,
     _mark_error_data_redacted,
 )
@@ -577,6 +578,9 @@ class FunctionTool:
     )
     """Whether runtime-generated tool failures should use the default formatter."""
 
+    _is_run_local: bool = field(default=False, init=False, repr=False, compare=False)
+    """The active integration supplies this tool anew on each turn."""
+
     _is_agent_tool: bool = field(default=False, kw_only=True, repr=False)
     """Internal flag indicating if this tool is an agent-as-tool."""
 
@@ -719,8 +723,8 @@ class _FailureHandlingFunctionToolInvoker:
     async def __call__(self, ctx: ToolContext[Any], input: str) -> Any:
         try:
             return await self._invoke_tool_impl(ctx, input)
-        except _HandoffGuardrailConfigError:
-            # Only the application can correct a nested resume's configuration.
+        except (_HandoffGuardrailConfigError, _AgentToolCheckpointError):
+            # Only the application can resolve a nested run that cannot continue.
             raise
         except Exception as e:
             assert self._function_tool is not None

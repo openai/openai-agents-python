@@ -220,6 +220,15 @@ class ModelSettings:
     phase timeout configuration or bound the full run, tool calls, or retry backoff.
     """
 
+    persistent_reasoning: Annotated[bool, Field(strict=True)] | None = None
+    """Enable persistent reasoning on Responses and automatically renew its 24-hour deadline.
+
+    The runner adds an interruptible sleep tool and removes the default turn limit.
+    Pass max_turns to bound the number of model calls. A final answer ends the run.
+    None inherits the setting. False disables automatic renewal and the extra tool.
+    This option does not save state or run work in the background.
+    """
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -249,6 +258,7 @@ class ModelSettings:
             prompt_cache_options: PromptCacheOptions | None = None,
             preserve_raw_usage: bool | None = None,
             timeout: Annotated[FiniteFloat, Field(gt=0)] | None = None,
+            persistent_reasoning: bool | None = None,
         ) -> None: ...
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -276,6 +286,12 @@ class ModelSettings:
             if (override_fields is None or field.name in override_fields)
             and getattr(override, field.name, None) is not None
         }
+
+        if self.persistent_reasoning:
+            from .models._plugins import run_plugin_for
+
+            if run_plugin_for(self, override) is None:
+                changes["persistent_reasoning"] = False
 
         # Handle extra_args merging specially - merge dictionaries instead of replacing.
         if (override_fields is None or "extra_args" in override_fields) and (

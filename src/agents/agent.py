@@ -32,7 +32,7 @@ from .agent_tool_state import (
     record_agent_tool_run_result,
     set_agent_tool_state_scope,
 )
-from .exceptions import ModelBehaviorError, UserError
+from .exceptions import ModelBehaviorError, UserError, _AgentToolCheckpointError
 from .guardrail import InputGuardrail, OutputGuardrail
 from .handoffs import Handoff
 from .logger import log_model_and_tool_action_error, logger
@@ -786,7 +786,7 @@ class Agent(AgentBase, Generic[TContext]):
         @agent_tool_input_guardrails()
         async def _run_agent_impl(context: ToolContext, input_json: str) -> Any:
             from .result import RunResultBase
-            from .run import DEFAULT_MAX_TURNS, Runner
+            from .run import _AGENT_DEFAULT_TURNS, Runner
             from .tool_context import ToolContext
 
             tool_name = (
@@ -819,7 +819,7 @@ class Agent(AgentBase, Generic[TContext]):
             if not isinstance(resolved_input, str) and not isinstance(resolved_input, list):
                 raise ModelBehaviorError("Agent tool called with invalid input")
 
-            resolved_max_turns = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
+            resolved_max_turns = max_turns if max_turns is not None else _AGENT_DEFAULT_TURNS
             resolved_run_config = resolve_run_config(
                 context.run_config if isinstance(context, ToolContext) else None
             )
@@ -1126,6 +1126,11 @@ class Agent(AgentBase, Generic[TContext]):
                         session=session,
                     )
             assert run_result is not None
+            if getattr(run_result, "checkpoint_reason", None) is not None:
+                raise _AgentToolCheckpointError(
+                    "An agent tool paused at a model checkpoint. Run it as a top-level agent "
+                    "to save and resume its RunState."
+                )
 
             # Store the run result by tool call identity so nested interruptions can be read later.
             interruptions = getattr(run_result, "interruptions", None)

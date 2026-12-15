@@ -31,6 +31,7 @@ from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
     ResponseIncludable,
+    ResponseIncompleteEvent,
     ResponseStreamEvent,
     ResponseTextConfigParam,
     ToolParam as ResponsesToolParam,
@@ -51,7 +52,7 @@ from ..agent_output import AgentOutputSchemaBase
 from ..computer import AsyncComputer, Computer
 from ..exceptions import ModelBehaviorError, UserError
 from ..handoffs import Handoff
-from ..items import ItemHelpers, ModelResponse, TResponseInputItem
+from ..items import ItemHelpers, ModelResponse, TResponseInputItem, _StreamResponseControl
 from ..logger import log_model_action_debug, log_model_and_tool_action_error, logger
 from ..model_settings import MCPToolChoice
 from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest, ModelRetryNormalizedError
@@ -99,6 +100,13 @@ from ._openai_websocket import (
     merge_openai_client_websocket_headers,
     prepare_openai_client_websocket_base_url,
     refresh_openai_client_api_key_if_supported,
+)
+from ._persistent_reasoning import (
+    checkpoint_reason,
+    configure_request,
+    has_persistent_reasoning,
+    request_settings,
+    response_end_turn,
 )
 from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
 from ._retry_runtime import (
@@ -705,6 +713,10 @@ class OpenAIResponsesModel(Model):
 
         return ModelResponse(
             output=response.output,
+            checkpoint_reason=checkpoint_reason(response)
+            if has_persistent_reasoning(model_settings)
+            else None,
+            end_turn=response_end_turn(response, model_settings),
             usage=usage,
             response_id=response.id,
             request_id=getattr(response, "_request_id", None),
@@ -758,7 +770,30 @@ class OpenAIResponsesModel(Model):
                 try:
                     async for chunk in stream:
                         chunk_type = getattr(chunk, "type", None)
-                        if isinstance(chunk, ResponseCompletedEvent):
+                        checkpoint = (
+                            checkpoint_reason(chunk.response)
+                            if isinstance(chunk, ResponseIncompleteEvent)
+                            and has_persistent_reasoning(model_settings)
+                            else None
+                        )
+                        if (
+                            isinstance(chunk, ResponseCompletedEvent)
+                            and chunk.response.status in {"incomplete", "failed"}
+                            and has_persistent_reasoning(model_settings)
+                        ):
+                            raise response_terminal_failure_error(chunk.type, chunk.response)
+                        if isinstance(chunk, ResponseCompletedEvent) or (
+                            isinstance(chunk, ResponseIncompleteEvent) and checkpoint
+                        ):
+                            if checkpoint:
+                                _mark_transport_request_without_usage(chunk.response)
+                            end_turn = response_end_turn(chunk.response, model_settings)
+                            if checkpoint or end_turn is False:
+                                object.__setattr__(
+                                    chunk,
+                                    "_agents_control",
+                                    _StreamResponseControl(checkpoint, end_turn),
+                                )
                             final_response = chunk.response
                             if (
                                 redacted_response_id_endpoint_is_trusted
@@ -930,7 +965,9 @@ class OpenAIResponsesModel(Model):
 
         if not stream:
             response = await client.responses.create(**create_kwargs)
-            if getattr(response, "status", None) in {"failed", "incomplete"}:
+            if getattr(response, "status", None) in {"failed", "incomplete"} and not (
+                has_persistent_reasoning(model_settings) and checkpoint_reason(response)
+            ):
                 raise response_terminal_failure_error(f"response.{response.status}", response)
             _mark_transport_request_without_usage(response)
             return cast(Response, response)
@@ -977,6 +1014,7 @@ class OpenAIResponsesModel(Model):
         stream: bool = False,
         prompt: ResponsePromptParam | None = None,
     ) -> dict[str, Any]:
+        model_settings = request_settings(model_settings)
         list_input = ItemHelpers.input_to_new_input_list(input)
         list_input = _to_dump_compatible(list_input)
         list_input = self._remove_openai_responses_api_incompatible_fields(list_input)
@@ -1004,6 +1042,8 @@ class OpenAIResponsesModel(Model):
             )
         tool_choice = converted_tools.tool_choice
         converted_tools_payload = _materialize_responses_tool_params(converted_tools.tools)
+        include_set: set[ResponseIncludable] = set(converted_tools.includes)
+        configure_request(model_settings, conversation_id, converted_tools_payload, include_set)
         parallel_tool_calls: bool | Omit = (
             self._non_null_or_omit(model_settings.parallel_tool_calls)
             if prompt is not None or converted_tools_payload
@@ -1024,7 +1064,6 @@ class OpenAIResponsesModel(Model):
             tool_choice if not should_omit_tool_choice else omit
         )
 
-        include_set: set[ResponseIncludable] = set(converted_tools.includes)
         if model_settings.response_include is not None:
             include_set.update(_coerce_response_includables(model_settings.response_include))
         if model_settings.top_logprobs is not None:
@@ -1381,6 +1420,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             prompt=prompt,
         )
 
+        persistent = has_persistent_reasoning(model_settings)
         # No await below needs the caller's settings object.
         del model_settings
         events = self._iter_websocket_response_events(create_kwargs)
@@ -1392,10 +1432,20 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         terminal_event_type: str | None = None
         async for event in events:
             event_type = getattr(event, "type", None)
-            if isinstance(event, ResponseCompletedEvent):
+            if isinstance(event, ResponseCompletedEvent) and not (
+                persistent and event.response.status in {"incomplete", "failed"}
+            ):
                 final_response = event.response
                 terminal_event_type = event.type
-            elif event_type in {"response.incomplete", "response.failed"}:
+            elif (
+                isinstance(event, ResponseIncompleteEvent)
+                and persistent
+                and checkpoint_reason(event.response)
+            ):
+                final_response = event.response
+                terminal_event_type = event.type
+                _mark_transport_request_without_usage(final_response)
+            elif event_type in {"response.incomplete", "response.failed", "response.completed"}:
                 terminal_event_type = cast(str, event_type)
                 terminal_response = getattr(event, "response", None)
                 terminal_failure_error = response_terminal_failure_error(

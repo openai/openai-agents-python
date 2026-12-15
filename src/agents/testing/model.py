@@ -68,7 +68,13 @@ from .._tool_invocation import tool_invocation_call_id
 from ..agent_output import AgentOutputSchemaBase
 from ..exceptions import ModelBehaviorError
 from ..handoffs import Handoff
-from ..items import ModelResponse, TResponseInputItem, TResponseOutputItem, TResponseStreamEvent
+from ..items import (
+    ModelResponse,
+    TResponseInputItem,
+    TResponseOutputItem,
+    TResponseStreamEvent,
+    _StreamResponseControl,
+)
 from ..model_settings import ModelSettings
 from ..models.interface import Model, ModelTracing
 from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest
@@ -186,6 +192,8 @@ class ModelStep:
     responder: ModelResponder | None = None
     stream_events: Sequence[TResponseStreamEvent] | ModelStreamFactory | None = None
     retry_advice: ModelRetryAdvice | None = None
+    checkpoint_reason: str | None = None
+    end_turn: bool | None = None
 
     @classmethod
     def raise_error(
@@ -233,6 +241,8 @@ class ModelStepSpec(TypedDict, total=False):
     responder: ModelResponder | None
     stream_events: Sequence[TResponseStreamEvent] | ModelStreamFactory | None
     retry_advice: ModelRetryAdvice | None
+    checkpoint_reason: str | None
+    end_turn: bool | None
 
 
 _MODEL_STEP_FIELDS = frozenset(ModelStepSpec.__annotations__)
@@ -520,6 +530,8 @@ class ScriptedModel(Model):
                 response_id=step.response_id,
                 request_id=step.request_id,
                 raw_usage=step.raw_usage,
+                checkpoint_reason=step.checkpoint_reason,
+                end_turn=step.end_turn,
             )
         elif isinstance(step, Exception):
             normalized = ModelStep.raise_error(step)
@@ -556,6 +568,8 @@ class ScriptedModel(Model):
         return ModelResponse(
             output=_convert_output_items(step.output),
             usage=step.usage,
+            checkpoint_reason=step.checkpoint_reason,
+            end_turn=step.end_turn,
             response_id=step.response_id,
             request_id=step.request_id,
             raw_usage=(
@@ -690,6 +704,8 @@ def _snapshot_model_step(step: ModelStep) -> ModelStep:
         responder=step.responder,
         stream_events=stream_events,
         retry_advice=copy.deepcopy(step.retry_advice),
+        checkpoint_reason=step.checkpoint_reason,
+        end_turn=step.end_turn,
     )
 
 
@@ -1137,16 +1153,18 @@ def _stream_events_for_step(
         )
         sequence_number += 1
 
-    events.append(
-        cast(
-            TResponseStreamEvent,
-            ResponseCompletedEvent(
-                type="response.completed",
-                response=response,
-                sequence_number=sequence_number,
-            ),
-        )
+    completed = ResponseCompletedEvent(
+        type="response.completed",
+        response=response,
+        sequence_number=sequence_number,
     )
+    if step.checkpoint_reason or step.end_turn is False:
+        object.__setattr__(
+            completed,
+            "_agents_control",
+            _StreamResponseControl(step.checkpoint_reason, step.end_turn),
+        )
+    events.append(cast(TResponseStreamEvent, completed))
     return events
 
 

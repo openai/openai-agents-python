@@ -41,6 +41,7 @@ from .items import (
 from .lifecycle import RunHooks
 from .logger import log_model_and_tool_action_warning, log_tool_action_warning, logger
 from .memory import Session
+from .models._plugins import run_plugin_for
 from .result import RunResult, RunResultStreaming
 from .run_config import (
     DEFAULT_MAX_TURNS,
@@ -60,7 +61,7 @@ from .run_config import (
 )
 from .run_context import RunContextWrapper, TContext
 from .run_error_handlers import RunErrorHandlers
-from .run_internal.agent_bindings import bind_public_agent
+from .run_internal.agent_bindings import _PreparedAdapter, bind_public_agent
 from .run_internal.agent_runner_helpers import (
     append_model_response_if_new,
     attach_usage_to_span,
@@ -127,8 +128,11 @@ from .run_internal.run_loop import (
     finalize_max_turns_handler_output,
     get_output_schema,
     handoff_input_check,
+    prepare_turn_input,
     preserve_tool_task_cancellation,
     resolve_interrupted_turn,
+    resolve_resumed_turn_pause,
+    resolve_turn_pause,
     run_input_guardrails,
     run_output_guardrails,
     run_single_turn,
@@ -169,6 +173,7 @@ from .run_internal.tool_use_tracker import (
     hydrate_tool_use_tracker,
     serialize_tool_use_tracker,
 )
+from .run_internal.turn_preparation import has_provider_history
 from .run_state import RunState
 from .sandbox.memory.rollouts import terminal_metadata_for_exception
 from .sandbox.runtime import SandboxRuntime
@@ -279,6 +284,22 @@ def _sandbox_memory_input(
     return copy_input_items(original_input)
 
 
+class _AgentDefaultTurns(int):
+    """Keep the public default of 10 distinct from an explicit limit of 10."""
+
+
+_AGENT_DEFAULT_TURNS = _AgentDefaultTurns(DEFAULT_MAX_TURNS)
+
+
+def _resolve_max_turns(
+    agent: Agent[Any], run_config: RunConfig, max_turns: int | None
+) -> int | None:
+    if max_turns is not _AGENT_DEFAULT_TURNS:
+        return max_turns
+    plugin = run_plugin_for(agent.model_settings, run_config.model_settings)
+    return plugin.default_max_turns if plugin is not None else DEFAULT_MAX_TURNS
+
+
 class Runner:
     @classmethod
     async def run(
@@ -287,7 +308,7 @@ class Runner:
         input: str | list[TResponseInputItem] | RunState[TContext],
         *,
         context: TContext | None = None,
-        max_turns: int | None = DEFAULT_MAX_TURNS,
+        max_turns: int | None = _AGENT_DEFAULT_TURNS,
         hooks: RunHooks[TContext] | None = None,
         run_config: RunConfig | dict[str, Any] | None = None,
         error_handlers: RunErrorHandlers[TContext] | None = None,
@@ -324,6 +345,7 @@ class Runner:
             context: The context to run the agent with.
             max_turns: The maximum number of turns to run the agent for. A turn is
                 defined as one AI invocation (including any tool calls that might occur).
+                The default is 10, or unlimited if the run starts with persistent reasoning.
                 Pass ``None`` to disable the turn limit.
             hooks: An object that receives callbacks on various lifecycle events.
             run_config: Global settings for the entire agent run.
@@ -393,7 +415,7 @@ class Runner:
         input: str | list[TResponseInputItem] | RunState[TContext],
         *,
         context: TContext | None = None,
-        max_turns: int | None = DEFAULT_MAX_TURNS,
+        max_turns: int | None = _AGENT_DEFAULT_TURNS,
         hooks: RunHooks[TContext] | None = None,
         run_config: RunConfig | dict[str, Any] | None = None,
         error_handlers: RunErrorHandlers[TContext] | None = None,
@@ -435,6 +457,7 @@ class Runner:
             context: The context to run the agent with.
             max_turns: The maximum number of turns to run the agent for. A turn is
                 defined as one AI invocation (including any tool calls that might occur).
+                The default is 10, or unlimited if the run starts with persistent reasoning.
                 Pass ``None`` to disable the turn limit.
             hooks: An object that receives callbacks on various lifecycle events.
             run_config: Global settings for the entire agent run.
@@ -496,7 +519,7 @@ class Runner:
         starting_agent: Agent[TContext],
         input: str | list[TResponseInputItem] | RunState[TContext],
         context: TContext | None = None,
-        max_turns: int | None = DEFAULT_MAX_TURNS,
+        max_turns: int | None = _AGENT_DEFAULT_TURNS,
         hooks: RunHooks[TContext] | None = None,
         run_config: RunConfig | dict[str, Any] | None = None,
         previous_response_id: str | None = None,
@@ -537,6 +560,7 @@ class Runner:
             context: The context to run the agent with.
             max_turns: The maximum number of turns to run the agent for. A turn is
                 defined as one AI invocation (including any tool calls that might occur).
+                The default is 10, or unlimited if the run starts with persistent reasoning.
                 Pass ``None`` to disable the turn limit.
             hooks: An object that receives callbacks on various lifecycle events.
             run_config: Global settings for the entire agent run.
@@ -646,7 +670,7 @@ class AgentRunner:
         **kwargs: Unpack[RunOptions[TContext]],
     ) -> RunResult:
         context = kwargs.get("context")
-        max_turns = kwargs.get("max_turns", DEFAULT_MAX_TURNS)
+        max_turns = kwargs.get("max_turns", _AGENT_DEFAULT_TURNS)
         hooks = cast(RunHooks[TContext], validate_run_hooks(kwargs.get("hooks")))
         run_config = kwargs.get("run_config")
         error_handlers = kwargs.get("error_handlers")
@@ -656,6 +680,8 @@ class AgentRunner:
         session = kwargs.get("session")
 
         run_config = cast(RunConfig, run_config)
+        use_default_limit = max_turns is _AGENT_DEFAULT_TURNS and not isinstance(input, RunState)
+        max_turns = _resolve_max_turns(starting_agent, run_config, max_turns)
 
         is_resumed_state = isinstance(input, RunState)
         run_state: RunState[TContext] | None = (
@@ -1051,6 +1077,7 @@ class AgentRunner:
                     current_task_span.finish(reset_current=True)
                 raise
 
+            next_adapter: _PreparedAdapter | None = None
             try:
                 while True:
                     validate_output_guardrails_with_server_managed_conversation(
@@ -1082,9 +1109,11 @@ class AgentRunner:
                         g for g in all_input_guardrails if not g.run_in_parallel
                     ]
                     parallel_guardrails = [g for g in all_input_guardrails if g.run_in_parallel]
-                    if sandbox_runtime.enabled and sequential_guardrails:
-                        # Blocking first-turn guardrails must run before sandbox prep so a tripwire
-                        # can prevent session creation, startup, or live-session mutation.
+                    if sequential_guardrails and (
+                        sandbox_runtime.enabled
+                        or (max_turns != 0 and has_provider_history(original_input))
+                    ):
+                        # A blocking guardrail can prevent sandbox startup or model selection.
                         try:
                             await run_input_guardrails(
                                 starting_agent,
@@ -1119,6 +1148,8 @@ class AgentRunner:
                     )
                     current_bindings = prepared_sandbox.bindings
                     execution_agent = current_bindings.execution_agent
+                    current_bindings.turn_model.adapter = next_adapter
+                    next_adapter = None
                     if run_state is not None:
                         (
                             original_input,
@@ -1211,6 +1242,7 @@ class AgentRunner:
                             turn_result = await resolve_interrupted_turn(
                                 agent_span=current_span,
                                 bindings=current_bindings,
+                                tool_use_tracker=tool_use_tracker,
                                 original_input=original_input,
                                 original_pre_step_items=generated_items,
                                 new_response=run_state._model_responses[-1],
@@ -1240,6 +1272,21 @@ class AgentRunner:
                             generated_items, session_items, turn_session_items = resumed_turn_items(
                                 turn_result, session_items, run_state
                             )
+                            (
+                                pause_step,
+                                should_run_agent_start_hooks,
+                            ) = await resolve_resumed_turn_pause(
+                                turn_result,
+                                run_state,
+                                current_bindings,
+                                run_config,
+                                generated_items,
+                                current_turn,
+                                context_wrapper,
+                                hooks,
+                                tool_use_tracker,
+                                should_run_agent_start_hooks,
+                            )
                             retry_terminal_output = (
                                 isinstance(turn_result.next_step, NextStepFinalOutput)
                                 and turn_result.has_recovered_tool_outputs
@@ -1262,9 +1309,8 @@ class AgentRunner:
                                         generated_items=generated_items,
                                         session_items=session_items,
                                     )
-                                if isinstance(
-                                    turn_result.next_step,
-                                    NextStepInterruption | NextStepHandoff,
+                                if pause_step is not None or isinstance(
+                                    turn_result.next_step, NextStepHandoff
                                 ):
                                     # Publish before the fallible append so a retry does not
                                     # lose guardrail results for work that already ran.
@@ -1290,7 +1336,7 @@ class AgentRunner:
                                         session=session if session_persistence_enabled else None,
                                         items=turn_session_items,
                                         defer_settlement=(
-                                            isinstance(turn_result.next_step, NextStepInterruption)
+                                            pause_step is not None
                                             and _should_defer_interrupted_session_items(
                                                 current_agent, run_config
                                             )
@@ -1316,7 +1362,7 @@ class AgentRunner:
                                 turn_result.tool_output_guardrail_results
                             )
 
-                            if isinstance(turn_result.next_step, NextStepInterruption):
+                            if pause_step is not None:
                                 interruption_result_input: str | list[TResponseInputItem] = (
                                     original_input
                                 )
@@ -1335,7 +1381,7 @@ class AgentRunner:
                                         generated_items=generated_items,
                                         session_items=session_items,
                                         current_turn=current_turn,
-                                        next_step=turn_result.next_step,
+                                        next_step=pause_step,
                                     )
                                 result = build_interruption_result(
                                     result_input=interruption_result_input,
@@ -1346,7 +1392,7 @@ class AgentRunner:
                                     tool_input_guardrail_results=tool_input_guardrail_results,
                                     tool_output_guardrail_results=tool_output_guardrail_results,
                                     context_wrapper=context_wrapper,
-                                    interruptions=approvals_from_step(turn_result.next_step),
+                                    interruptions=approvals_from_step(pause_step),
                                     processed_response=processed_response_for_state,
                                     tool_use_tracker=tool_use_tracker,
                                     max_turns=max_turns,
@@ -1355,9 +1401,14 @@ class AgentRunner:
                                     run_state=run_state,
                                     original_input=original_input,
                                 )
+                                result.checkpoint_reason = (
+                                    turn_result.model_response.checkpoint_reason
+                                )
                                 return _finalize_result(result)
 
                             if isinstance(turn_result.next_step, NextStepRunAgain):
+                                # Recovery may need model defaults before the next model call.
+                                next_adapter = current_bindings.turn_model.adapter
                                 continue
 
                             append_model_response_if_new(
@@ -1575,23 +1626,20 @@ class AgentRunner:
                     if run_state is not None:
                         if run_state._current_step is None:
                             run_state._current_step = NextStepRunAgain()
-
-                        pending_input = run_state.pending_input
-                        if pending_input:
-                            pending_guardrails = current_agent.input_guardrails + (
-                                run_config.input_guardrails or []
-                            )
-                            try:
-                                await run_input_guardrails(
-                                    current_agent,
-                                    pending_guardrails,
-                                    pending_input,
-                                    context_wrapper,
-                                    input_guardrail_results,
-                                )
-                            finally:
-                                run_state._input_guardrail_results = list(input_guardrail_results)
-
+                        should_run_agent_start_hooks = await prepare_turn_input(
+                            current_bindings,
+                            run_config,
+                            tool_use_tracker,
+                            run_state,
+                            original_input,
+                            generated_items,
+                            current_turn,
+                            context_wrapper,
+                            hooks,
+                            should_run_agent_start_hooks,
+                            input_guardrail_results,
+                        )
+                        if run_state._pending_input:
                             admission_items = await admit_pending_input(
                                 run_state=run_state,
                                 agent=current_agent,
@@ -2033,6 +2081,12 @@ class AgentRunner:
                             )
                             current_turn_span.finish(reset_current=True)
 
+                    turn_plugin = current_bindings.turn_model.plugin
+                    if use_default_limit and current_turn == 1 and turn_plugin is not None:
+                        max_turns = turn_plugin.default_max_turns
+                        if run_state is not None:
+                            run_state._max_turns = max_turns
+
                     # Start hooks should only run on the first turn unless reset by a handoff.
                     last_saved_input_snapshot_for_rewind = None
                     should_run_agent_start_hooks = False
@@ -2319,7 +2373,17 @@ class AgentRunner:
                             if run_state is not None:
                                 run_state._current_step = None
                             return _finalize_result(result)
-                        elif isinstance(turn_result.next_step, NextStepInterruption):
+                        elif (
+                            pause_step := resolve_turn_pause(
+                                turn_result,
+                                run_state,
+                                current_bindings,
+                                run_config,
+                                generated_items,
+                                current_turn,
+                                tool_use_tracker,
+                            )
+                        ) is not None:
                             if run_state is not None:
                                 # Held registration must see the fresh response's turn,
                                 # including detached resumes without output guardrails.
@@ -2407,7 +2471,7 @@ class AgentRunner:
                                     generated_items=generated_items,
                                     session_items=session_items,
                                     current_turn=current_turn,
-                                    next_step=turn_result.next_step,
+                                    next_step=pause_step,
                                 )
                             # Ensure starting_input is not None and not RunState
                             interruption_result_input2: str | list[TResponseInputItem] = (
@@ -2422,7 +2486,7 @@ class AgentRunner:
                                 tool_input_guardrail_results=tool_input_guardrail_results,
                                 tool_output_guardrail_results=tool_output_guardrail_results,
                                 context_wrapper=context_wrapper,
-                                interruptions=approvals_from_step(turn_result.next_step),
+                                interruptions=approvals_from_step(pause_step),
                                 processed_response=processed_response_for_state,
                                 tool_use_tracker=tool_use_tracker,
                                 max_turns=max_turns,
@@ -2431,6 +2495,7 @@ class AgentRunner:
                                 run_state=run_state,
                                 original_input=original_input,
                             )
+                            result.checkpoint_reason = turn_result.model_response.checkpoint_reason
                             return _finalize_result(result)
                         elif isinstance(turn_result.next_step, NextStepHandoff):
                             current_agent = cast(Agent[TContext], turn_result.next_step.new_agent)
@@ -2444,6 +2509,9 @@ class AgentRunner:
                             current_span = None
                             should_run_agent_start_hooks = True
                         elif isinstance(turn_result.next_step, NextStepRunAgain):
+                            next_adapter = current_bindings.turn_model.adapter
+                            if run_state is not None:
+                                run_state._current_step = NextStepRunAgain()
                             await save_turn_items_if_needed(
                                 session=session,
                                 run_state=run_state,
@@ -2596,7 +2664,7 @@ class AgentRunner:
         **kwargs: Unpack[RunOptions[TContext]],
     ) -> RunResult:
         context = kwargs.get("context")
-        max_turns = kwargs.get("max_turns", DEFAULT_MAX_TURNS)
+        max_turns = kwargs.get("max_turns", _AGENT_DEFAULT_TURNS)
         hooks = kwargs.get("hooks")
         run_config = kwargs.get("run_config")
         error_handlers = kwargs.get("error_handlers")
@@ -2686,7 +2754,7 @@ class AgentRunner:
         **kwargs: Unpack[RunOptions[TContext]],
     ) -> RunResultStreaming:
         context = kwargs.get("context")
-        max_turns = kwargs.get("max_turns", DEFAULT_MAX_TURNS)
+        max_turns = kwargs.get("max_turns", _AGENT_DEFAULT_TURNS)
         hooks = cast(RunHooks[TContext], validate_run_hooks(kwargs.get("hooks")))
         run_config = kwargs.get("run_config")
         error_handlers = kwargs.get("error_handlers")
@@ -2696,6 +2764,8 @@ class AgentRunner:
         session = kwargs.get("session")
 
         run_config, owns_model_provider = _normalize_run_config_for_runner(run_config)
+        use_default_limit = max_turns is _AGENT_DEFAULT_TURNS and not isinstance(input, RunState)
+        max_turns = _resolve_max_turns(starting_agent, run_config, max_turns)
 
         if isinstance(input, RunState):
             input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
@@ -2975,6 +3045,7 @@ class AgentRunner:
                     streamed_result=streamed_result,
                     starting_agent=starting_agent,
                     max_turns=max_turns,
+                    use_default_limit=use_default_limit,
                     hooks=hooks,
                     context_wrapper=context_wrapper,
                     run_config=run_config,

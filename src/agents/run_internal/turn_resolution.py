@@ -47,7 +47,6 @@ from .._tool_identity import (
     get_tool_trace_name_for_tool,
     has_mcp_approval_policy,
     is_same_mcp_server,
-    resolve_tool_name_collisions,
     restore_tool_call_routing_identity,
     should_allow_bare_name_approval_alias,
 )
@@ -86,11 +85,13 @@ from ..items import (
     CompactionItem,
     HandoffCallItem,
     HandoffOutputItem,
+    InputItem,
     ItemHelpers,
     MCPApprovalRequestItem,
     MCPListToolsItem,
     MessageOutputItem,
     ModelResponse,
+    ProviderItem,
     ReasoningItem,
     RunItem,
     ToolApprovalItem,
@@ -104,6 +105,7 @@ from ..items import (
 )
 from ..lifecycle import RunHooks
 from ..logger import log_tool_action_error, logger
+from ..models._plugins import bundled_plugin
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
@@ -205,7 +207,15 @@ from .tool_planning import (
     _select_function_tool_runs_for_resume,
     _validate_unresolved_function_calls,
 )
-from .turn_preparation import get_handoffs, get_output_schema
+from .tool_use_tracker import AgentToolUseTracker
+from .turn_preparation import (
+    get_all_tools,
+    get_handoffs,
+    get_output_schema,
+    plugin_needs_adapter_defaults,
+    prepare_adapter_defaults,
+    resolve_turn_tools,
+)
 
 _DEFAULT_NEST_HANDOFF_HISTORY = nest_handoff_history
 
@@ -1217,7 +1227,11 @@ async def execute_tools_and_side_effects(
             ItemHelpers.extract_text(message_items[-1].raw_item) if message_items else None
         )
 
-        if not processed_response.has_tools_or_approvals_to_run():
+        # A provider can request another model turn even after a text message.
+        # Refusals and explicit tool stopping policies still take priority.
+        if not processed_response.has_tools_or_approvals_to_run() and (
+            new_response.end_turn is not False or refusal
+        ):
             has_tool_activity_without_message = not message_items and bool(
                 processed_response.tools_used or skipped_raw_item_ids
             )
@@ -1397,6 +1411,27 @@ def _collect_program_parent_state(
     return program_call_ids, completed_program_call_ids
 
 
+def _checkpoint_step(
+    original_input: str | list[TResponseInputItem],
+    pre_step_items: list[RunItem],
+    response: ModelResponse,
+    processed: ProcessedResponse,
+) -> SingleStepResult:
+    """Keep a provider pause distinct from final text, including after a failed callback."""
+    if processed.has_tools_or_approvals_to_run() or processed.has_interruptions():
+        raise ModelBehaviorError("Cannot checkpoint a response with pending actions")
+    return SingleStepResult(
+        original_input=original_input,
+        model_response=response,
+        pre_step_items=list(pre_step_items),
+        new_step_items=list(processed.new_items),
+        next_step=NextStepRunAgain(),
+        tool_input_guardrail_results=[],
+        tool_output_guardrail_results=[],
+        processed_response=processed,
+    )
+
+
 async def resolve_interrupted_turn(
     *,
     bindings: AgentBindings[TContext],
@@ -1412,8 +1447,9 @@ async def resolve_interrupted_turn(
     error_handlers: RunErrorHandlers[TContext] | None = None,
     nest_handoff_history_fn: Callable[..., HandoffInputData] | None = None,
     agent_span: Span[AgentSpanData] | None = None,
+    tool_use_tracker: AgentToolUseTracker | None = None,
 ) -> SingleStepResult:
-    """Continue a turn that was previously interrupted waiting for tool approval."""
+    """Continue an approval or finish processing a response accepted by the server."""
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
     output_index = _build_tool_output_index(original_pre_step_items)
@@ -1424,6 +1460,28 @@ async def resolve_interrupted_turn(
         generated_output_start += len(response_boundary.processed_items)
     if session_output_start is not None:
         session_output_start += len(response_boundary.processed_items)
+
+    current_step = run_state._current_step if run_state is not None else None
+    if (
+        isinstance(current_step, NextStepInterruption)
+        and current_step.response_accepted
+        and generated_output_start is None
+        and run_state is not None
+        and run_state._session_items
+        and isinstance(admission := run_state._session_items[-1], InputItem)
+    ):
+        # Before the response is published, the last accepted input anchors both
+        # histories. Only locally committed outputs may follow that occurrence.
+        start = len(original_pre_step_items)
+        while start and isinstance(original_pre_step_items[start - 1], ToolCallOutputItem):
+            start -= 1
+        if (
+            start
+            and isinstance(anchor := original_pre_step_items[start - 1], InputItem)
+            and anchor.input_id == admission.input_id
+        ):
+            generated_output_start = start
+            session_output_start = len(run_state._session_items)
 
     # Accepted outputs can outlive a failing callback without having reached public
     # history. Recover only this response's locally appended outputs, not provider
@@ -1446,7 +1504,6 @@ async def resolve_interrupted_turn(
             and tool_output_identity(item.raw_item) not in public_outputs
         ]
 
-    current_step = run_state._current_step if run_state is not None else None
     if (
         isinstance(current_step, NextStepInterruption)
         and current_step.response_accepted
@@ -1462,9 +1519,25 @@ async def resolve_interrupted_turn(
             hooks.on_llm_end(context_wrapper, public_agent, new_response),
         )
 
+    # Run-local tools have no executable binding when loading a snapshot. Only
+    # the current integration can supply one, via normal tool reconciliation.
+    pending_run_tools = {
+        item.call_id
+        for item in processed_response.new_items
+        if isinstance(item, ToolCallItem)
+        and item._run_local
+        and item.call_id is not None
+        and ("function_call_output", item.call_id) not in output_index
+    }
+    if new_response.checkpoint_reason:
+        return _checkpoint_step(
+            original_input, original_pre_step_items, new_response, processed_response
+        )
     if (
         isinstance(current_step, NextStepInterruption)
         and current_step.response_accepted
+        and not recovered_outputs
+        and not pending_run_tools
         and not any(
             get_mapping_or_attr(output, "type") == "custom_tool_call"
             and (
@@ -2301,11 +2374,22 @@ async def resolve_interrupted_turn(
 
     available_handoffs = await get_handoffs(execution_agent, context_wrapper)
     with execution_agent._use_mcp_handoff_snapshot(available_handoffs):
-        current_tool_inventory = await execution_agent.get_all_tools(context_wrapper)
-    resolved_tools, resolved_handoffs = resolve_tool_name_collisions(
-        current_tool_inventory,
-        available_handoffs,
-        collision_policy=run_config.tool_name_collision_policy,
+        current_tool_inventory = await get_all_tools(execution_agent, context_wrapper)
+    # Do not select a provider early for ordinary approvals. An implicit plugin
+    # can affect dispatch only when a live route conflicts or its own work is pending.
+    if (
+        tool_use_tracker is not None
+        and plugin_needs_adapter_defaults(public_agent, run_config)
+        and (
+            pending_run_tools
+            or bundled_plugin.has_tool_conflict(
+                current_tool_inventory, [item.tool_name for item in available_handoffs]
+            )
+        )
+    ):
+        prepare_adapter_defaults(bindings, run_config, tool_use_tracker)
+    resolved_tools, resolved_handoffs = resolve_turn_tools(
+        bindings, run_config, current_tool_inventory, available_handoffs
     )
     configured_native_tools = tuple(
         tool
@@ -2447,7 +2531,7 @@ async def resolve_interrupted_turn(
         all_tools=classifier_tools,
         response=classifier_response,
         output_schema=get_output_schema(execution_agent),
-        handoffs=cast(list[Handoff], resolved_handoffs),
+        handoffs=resolved_handoffs,
         existing_items=classifier_existing_items,
         run_config=replace(run_config, tool_not_found_behavior="return_error_to_model"),
         server_manages_conversation=server_manages_conversation,
@@ -2591,6 +2675,11 @@ async def resolve_interrupted_turn(
         stale_function = stale_functions.get(call_id)
         original_binding = processed_response.mcp_tool_bindings.get(call_id)
         current_function = current_functions.get(call_id)
+        is_run_local = current_function is not None and current_function.function_tool._is_run_local
+        if call_id not in current_missing and (call_id in pending_run_tools) != is_run_local:
+            raise UserError(
+                "Cannot change the recipient of a pending call to or from a run-local tool."
+            )
         if current_function is not None:
             current_binding = current_function.function_tool._mcp_tool_binding
             missing_mcp_binding = (
@@ -3075,6 +3164,15 @@ async def resolve_interrupted_turn(
         item for item in original_pre_step_items if id(item) not in recovered_ids
     ]
     new_items, append_if_new = _make_unique_item_appender(original_pre_step_items)
+    if isinstance(current_step, NextStepInterruption) and current_step.response_accepted:
+        # The model's calls were accepted before the callback failed. Publish
+        # them alongside their outcomes without repeating an older saved call.
+        for item in _dedupe_tool_call_items(
+            existing_items=original_pre_step_items,
+            new_items=processed_response.new_items,
+            skipped_raw_item_ids=set(),
+        ):
+            append_if_new(item)
     for item in recovered_outputs:
         append_if_new(item)
 
@@ -3704,6 +3802,8 @@ def process_model_response(
             )
             items.append(ToolCallItem(raw_item=output, agent=agent))
             tools_used.append("web_search")
+        elif bundled_plugin.is_replay_output(output):
+            items.append(ProviderItem(agent=agent, raw_item=_dump_output_item(output)))
         elif isinstance(output, ResponseReasoningItem):
             items.append(ReasoningItem(raw_item=output, agent=agent))
         elif isinstance(output, ResponseComputerToolCall):
@@ -4051,6 +4151,7 @@ def process_model_response(
                     description=func_tool.description,
                     title=func_tool._mcp_title,
                     tool_origin=get_function_tool_origin(func_tool),
+                    _run_local=func_tool._is_run_local,
                 )
             )
             functions.append(
@@ -4250,6 +4351,11 @@ async def get_single_step_result_from_response(
             pass
         raise
 
+    checkpoint = (
+        _checkpoint_step(original_input, pre_step_items, new_response, processed_response)
+        if new_response.checkpoint_reason
+        else None
+    )
     if after_invocation_validation is not None:
         await after_invocation_validation(processed_response)
 
@@ -4257,6 +4363,9 @@ async def get_single_step_result_from_response(
         await before_side_effects()
 
     tool_use_tracker.record_processed_response(item_agent, processed_response)
+
+    if checkpoint is not None:
+        return checkpoint
 
     return await execute_tools_and_side_effects(
         bindings=bindings,

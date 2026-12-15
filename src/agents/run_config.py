@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
 from collections.abc import Callable
@@ -550,6 +551,13 @@ class RunConfig:
     be resumed.
     """
 
+    wake_event: asyncio.Event | None = None
+    """Set this event to end a persistent reasoning sleep early without cancelling the run.
+
+    Pass a fresh event per run or clear it before the next wait. Resuming a saved run
+    requires supplying the event again.
+    """
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -582,9 +590,12 @@ class RunConfig:
                 str | OutputGuardrailBlockedMessageFormatter | None
             ) = None,
             run_handoff_input_guardrails: bool = False,
+            wake_event: asyncio.Event | None = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
+        if self.wake_event is not None and not isinstance(self.wake_event, asyncio.Event):
+            raise TypeError("wake_event must be an asyncio.Event or None")
         if not isinstance(self.run_handoff_input_guardrails, bool):
             raise ValueError("run_handoff_input_guardrails must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):

@@ -596,7 +596,7 @@ def update_run_state_for_interruption(
     generated_items: list[RunItem],
     session_items: list[RunItem] | None,
     current_turn: int,
-    next_step: NextStepInterruption,
+    next_step: NextStepInterruption | NextStepRunAgain,
 ) -> None:
     """Sync run-state fields needed to resume after an interruption."""
     run_state._model_responses = model_responses

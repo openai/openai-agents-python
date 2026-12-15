@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Generic
+from dataclasses import dataclass, field
+from typing import Any, Generic
 
 from ..agent import Agent
 from ..model_settings import ModelSettings
+from ..models._plugins import _ModelPlugin
+from ..models.interface import Model, ModelProvider
 from ..run_context import TContext
 
 __all__ = [
@@ -15,12 +17,42 @@ __all__ = [
 
 
 @dataclass(frozen=True)
+class _PreparedAdapter:
+    """An unused provider selection, valid only for the same agent, provider and name."""
+
+    agent: Agent[Any]
+    provider: ModelProvider
+    name: str | None
+    model: Model
+    defaults: ModelSettings
+
+
+@dataclass
+class _TurnModel:
+    """Keep the prepared adapter separate from the actual request's plugin."""
+
+    adapter: _PreparedAdapter | None = None
+    plugin: _ModelPlugin | None = None
+
+
+@dataclass(frozen=True)
 class AgentBindings(Generic[TContext]):
     """Carry the public and execution agent identities for a turn."""
 
     public_agent: Agent[TContext]
     execution_agent: Agent[TContext]
     model_settings_overrides: ModelSettings | None = None
+    turn_model: _TurnModel = field(default_factory=_TurnModel, repr=False, compare=False)
+
+    @property
+    def base_settings(self) -> ModelSettings:
+        """Use the public agent to distinguish implicit defaults from execution-only clones."""
+        if (
+            self.turn_model.adapter is not None
+            and self.public_agent._uses_implicit_model_settings()
+        ):
+            return self.turn_model.adapter.defaults
+        return self.public_agent.model_settings
 
 
 def bind_public_agent(agent: Agent[TContext]) -> AgentBindings[TContext]:

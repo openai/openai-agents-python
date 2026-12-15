@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Sequence
 from typing import Any
 
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 
+from .._tool_identity import resolve_tool_name_collisions
 from ..agent import Agent
 from ..agent_output import AgentOutputSchema, AgentOutputSchemaBase
 from ..exceptions import UserError
 from ..handoffs import Handoff, handoff
-from ..items import TResponseInputItem
+from ..items import InputItem, ProviderItem, RunItem, TResponseInputItem
 from ..lifecycle import AgentHooksBase, RunHooks, RunHooksBase
 from ..model_settings import ModelSettings
+from ..models._plugins import bundled_plugin, run_plugin_for
 from ..models.default_models import get_default_model_settings
 from ..models.interface import Model
 from ..run_config import CallModelData, ModelInputData, RunConfig
@@ -20,6 +23,8 @@ from ..tool import Tool
 from ..tracing import SpanError
 from ..util import _error_tracing
 from ..util._asyncio_tasks import gather_with_cancel
+from .agent_bindings import AgentBindings, _PreparedAdapter
+from .tool_use_tracker import AgentToolUseTracker
 
 __all__ = [
     "validate_run_hooks",
@@ -123,6 +128,27 @@ async def get_all_tools(agent: Agent[Any], context_wrapper: RunContextWrapper[An
     return await agent.get_all_tools(context_wrapper)
 
 
+def resolve_turn_tools(
+    bindings: AgentBindings[Any],
+    run_config: RunConfig,
+    tools: list[Tool],
+    handoffs: list[Handoff],
+) -> tuple[list[Tool], list[Handoff]]:
+    """Check run-local tools against enabled handoffs before resolving name collisions."""
+    defaults = bindings.base_settings
+    plugin = run_plugin_for(defaults, run_config.model_settings)
+    if plugin is not None:
+        settings = defaults.resolve(bindings.model_settings_overrides).resolve(
+            run_config.model_settings
+        )
+        tools = plugin.prepare_tools(
+            tools, settings, run_config.wake_event, [item.tool_name for item in handoffs]
+        )
+    return resolve_tool_name_collisions(
+        tools, handoffs, collision_policy=run_config.tool_name_collision_policy
+    )
+
+
 def get_output_schema(agent: Agent[Any]) -> AgentOutputSchemaBase | None:
     """Return the resolved output schema for the agent, if any."""
     if agent.output_type is None or agent.output_type is str:
@@ -161,19 +187,79 @@ def _model_settings_for_resolved_name(
     return agent.model_settings
 
 
+def needs_adapter_defaults(agent: Agent[Any], run_config: RunConfig) -> bool:
+    """Only a provider-selected model can supply implicit execution settings."""
+    selection = run_config.model if run_config.model is not None else agent.model
+    return (selection is None or isinstance(selection, str) and "/" in selection) and (
+        agent._uses_implicit_model_settings()
+    )
+
+
+def plugin_needs_adapter_defaults(agent: Agent[Any], run_config: RunConfig) -> bool:
+    return needs_adapter_defaults(agent, run_config) and (
+        bundled_plugin.enabled(None, run_config.model_settings) is None
+    )
+
+
+def prepare_adapter_defaults(
+    bindings: AgentBindings[TContext],
+    run_config: RunConfig,
+    tracker: AgentToolUseTracker,
+    *,
+    allow_lookup: bool = True,
+) -> None:
+    """Reuse an unconsumed selection unless a hook changed its source."""
+    agent = bindings.public_agent
+    name = run_config.model if run_config.model is not None else agent.model
+    provider = run_config.model_provider
+    selected = bindings.turn_model.adapter
+    if (
+        selected is not None
+        and selected.agent is agent
+        and selected.provider is provider
+        and not isinstance(name, Model)
+        and selected.name == name
+    ):
+        return
+    bindings.turn_model.adapter = None
+    if not allow_lookup or isinstance(name, Model) or not needs_adapter_defaults(agent, run_config):
+        return
+    model = provider.get_model(name)
+    tracker.record_model(model)
+    bindings.turn_model.adapter = _PreparedAdapter(
+        agent, provider, name, model, _model_settings_for_resolved_name(agent, run_config, model)
+    )
+
+
+def has_provider_history(
+    original_input: str | Sequence[TResponseInputItem],
+    history: Sequence[RunItem] = (),
+) -> bool:
+    """Replayed provider data may need a continuation after start hooks run."""
+    return any(
+        isinstance(item, ProviderItem)
+        or (isinstance(item, InputItem) and bundled_plugin.is_replay_input(item.raw_item))
+        for item in reversed(history)
+    ) or (
+        not isinstance(original_input, str)
+        and any(bundled_plugin.is_replay_input(item) for item in original_input)
+    )
+
+
 def get_model_settings(
     agent: Agent[Any],
     run_config: RunConfig,
     model: Model,
     *,
     prepared_overrides: ModelSettings | None = None,
+    model_defaults: ModelSettings | None = None,
     prompt: ResponsePromptParam | None = None,
     has_tools: bool = False,
 ) -> ModelSettings:
     """Resolve model settings, keeping implicit defaults aligned with the resolved model name."""
     settings = agent.model_settings
     if agent._uses_implicit_model_settings():
-        settings = _model_settings_for_resolved_name(agent, run_config, model)
+        settings = model_defaults or _model_settings_for_resolved_name(agent, run_config, model)
 
     implicit_fields = agent._implicit_request_fields()
     for override in (prepared_overrides, run_config.model_settings):
