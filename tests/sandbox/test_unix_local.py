@@ -1985,6 +1985,7 @@ class _FingerprintSession(UnixLocalSandboxSession):
 
 
 @pytest.mark.asyncio
+@pytest.mark.requires_native_macos_sandbox
 async def test_unix_fingerprint_uses_packaged_source_and_preserves_cache_and_skips(
     tmp_path: Path,
 ) -> None:
