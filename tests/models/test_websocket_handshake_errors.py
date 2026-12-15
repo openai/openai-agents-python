@@ -393,8 +393,8 @@ async def test_tts_rejected_header_redacts_credentials(client, monkeypatch):
         return _Handshake("status")
 
     _replace_acquisition(monkeypatch, acquire)
-    client.api_key = _LABEL + "\u200b"
-    # Older websockets releases reject non-ASCII values during HTTP serialization.
+    # A lone surrogate fails header validation on websockets 17 or UTF-8 encoding on 15–16.
+    client.api_key = _LABEL + "\ud800"
     with pytest.raises((InvalidHeaderValue, UnicodeEncodeError)) as caught:
         await _call("tts", client, [])
     error = caught.value
