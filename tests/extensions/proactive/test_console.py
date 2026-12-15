@@ -50,10 +50,12 @@ async def test_interactive_approval_and_separate_scan(
     assert not await assistant.checks(support.OWNER)
     await support.chat(assistant, model, "voice", "a", "Restarted")
     restarted = Assistant(path, clock=lambda: now)
-    assert not await support.scan(restarted, model, status)
+    early = await support.scan(restarted, model, status)
+    assert not early
     now += timedelta(minutes=2)
     result = await support.scan(restarted, model, status)
     assert result[0].state == "delivered" and "offline" in str(model.calls[-1].input)
-    assert not await support.scan(restarted, model, status)
+    repeat = await support.scan(restarted, model, status)
+    assert not repeat
     assert capsys.readouterr().out.count("Offline at deadline") == 1
     model.assert_complete()

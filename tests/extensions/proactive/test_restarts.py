@@ -136,18 +136,21 @@ async def test_process_exit_before_or_after_external_effect(
     async def drain() -> list[Outcome]:
         return await worker.drain_due(authorize=authorize, evaluate=evaluate, deliver=deliver)
 
-    assert not await drain() and not await worker.unresolved(OWNER)
+    early = await drain()
+    assert not early and not await worker.unresolved(OWNER)
     now += timedelta(seconds=31)
+    recovery = await drain()
     if stage == "evaluation":
-        assert await drain() == [Outcome(check.occurrence_id, "delivered")]
+        assert recovery == [Outcome(check.occurrence_id, "delivered")]
         assert sent == [check.occurrence_id]
     else:
-        assert not await drain()
+        assert not recovery
         (held,) = await worker.unresolved(OWNER)
         assert held.occurrence_id == (tmp_path / "destination").read_text()
         await worker.reconcile(OWNER, held, delivered=True)
         assert not sent
-    assert not await drain() and not await worker.unresolved(OWNER)
+    repeat = await drain()
+    assert not repeat and not await worker.unresolved(OWNER)
     assert (await original.checks(OWNER))[0].state == "delivered"
 
 

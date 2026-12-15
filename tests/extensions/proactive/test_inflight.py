@@ -295,9 +295,8 @@ async def test_skip_private_model_call_after_an_edit_during_live_lookup(tmp_path
     async def deliver(intent: Delivery) -> DeliveryResult:
         pytest.fail("A stale decision cannot be delivered")
 
-    assert await assistant.drain_due(authorize=authorize, evaluate=evaluate, deliver=deliver) == [
-        Outcome(check.occurrence_id, "stale")
-    ]
+    outcomes = await assistant.drain_due(authorize=authorize, evaluate=evaluate, deliver=deliver)
+    assert outcomes == [Outcome(check.occurrence_id, "stale")]
     assert not model.calls
 
 

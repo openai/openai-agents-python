@@ -162,8 +162,10 @@ async def scenario(path: Path, *, restored: bool) -> None:
     outcomes = await worker.drain_due(authorize=authorize, evaluate=evaluate, deliver=deliver)
     assert [item.state for item in outcomes] == ["silent" if restored else "delivered"]
     assert len(local_log) == (0 if restored else 1)
-    assert await worker.history(owner, "chat") == before
-    assert await worker.drain_due(authorize=authorize, evaluate=evaluate, deliver=deliver) == []
+    after = await worker.history(owner, "chat")
+    assert after == before
+    repeat = await worker.drain_due(authorize=authorize, evaluate=evaluate, deliver=deliver)
+    assert repeat == []
     print("Check:", next(iter(local_log.values()), "Service restored. No message."))
 
 

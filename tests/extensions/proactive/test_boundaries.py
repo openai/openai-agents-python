@@ -158,9 +158,12 @@ async def test_delivery_requires_an_explicit_disposition(tmp_path: Path, failure
     if failure == "cancelled":
         with pytest.raises(asyncio.CancelledError):
             await scan()
-    elif failure == "invalid":
-        assert await scan() == [Outcome(job.occurrence_id, "uncertain", "TypeError")]
     else:
-        assert await scan() == [Outcome(job.occurrence_id, "suppressed")]
-    assert not await scan()
+        outcomes = await scan()
+        if failure == "invalid":
+            assert outcomes == [Outcome(job.occurrence_id, "uncertain", "TypeError")]
+        else:
+            assert outcomes == [Outcome(job.occurrence_id, "suppressed")]
+    repeat = await scan()
+    assert not repeat
     assert len(await assistant.unresolved(USER)) == int(failure != "suppressed")

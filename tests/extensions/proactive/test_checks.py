@@ -110,14 +110,16 @@ async def test_cancellation_before_dispatch_releases_only_an_unstarted_send(
         result = finish(store, ticket, state, delivery)
         assert result and state == "sending"
         reserved.set()
-        assert proceed.wait(timeout=8)
+        released = proceed.wait(timeout=8)
+        assert released
         return result
 
     with monkeypatch.context() as patch:
         patch.setattr(Store, "finish", pause)
         task = asyncio.create_task(host.drain())
         try:
-            assert await asyncio.to_thread(reserved.wait, 5)
+            ready = await asyncio.to_thread(reserved.wait, 5)
+            assert ready
             if replied:
                 await reply(host.open())
             task.cancel()
@@ -127,8 +129,10 @@ async def test_cancellation_before_dispatch_releases_only_an_unstarted_send(
         with pytest.raises(asyncio.CancelledError):
             await task
     assert not host.sent
-    assert (await host.open().checks(OWNER))[0].state == ("superseded" if replied else "pending")
-    assert await host.drain() == ([] if replied else [Outcome(check.occurrence_id, "delivered")])
+    checks = await host.open().checks(OWNER)
+    assert checks[0].state == ("superseded" if replied else "pending")
+    retry = await host.drain()
+    assert retry == ([] if replied else [Outcome(check.occurrence_id, "delivered")])
     assert len(host.sent) == (0 if replied else 1)
 
 
@@ -156,13 +160,17 @@ async def test_idempotency_scoped_edits_and_supersession(host: Host) -> None:
     states = {c.id: c.state for c in await assistant.checks(OWNER)}
     assert states == {original.id: "pending", no_reply.id: "superseded", abandoned.id: "cancelled"}
     host.now += MINUTE
-    assert await host.drain() == []
+    early = await host.drain()
+    assert early == []
     host.now += MINUTE
-    assert await host.drain() == [Outcome(updated.occurrence_id, "delivered")]
+    due = await host.drain()
+    assert due == [Outcome(updated.occurrence_id, "delivered")]
     assert host.observations[0].recent_notes == ("Updated",)
     assert host.sent[0].occurrence_id == updated.occurrence_id
-    assert await host.drain() == []
-    assert (await host.schedule()).state == "delivered"
+    repeat = await host.drain()
+    assert repeat == []
+    replay = await host.schedule()
+    assert replay.state == "delivered"
 
 
 async def test_all_check_tools_see_proposals_in_one_turn(host: Host) -> None:
@@ -195,7 +203,8 @@ async def test_all_check_tools_see_proposals_in_one_turn(host: Host) -> None:
     async def approve(scope: Scope, changes: Changes) -> bool:
         assert not changes.memories
         assert [c.revision for c in changes.checks] == [2, 2]
-        assert all(c.revision == 1 for c in await host.open().checks(scope))
+        saved = await host.open().checks(scope)
+        assert all(c.revision == 1 for c in saved)
         return True
 
     await host.assistant.run(
@@ -206,13 +215,15 @@ async def test_all_check_tools_see_proposals_in_one_turn(host: Host) -> None:
         request_id="edit",
         approve=approve,
     )
-    assert json.loads(model.calls[-1].input[-1]["output"]) == [
-        c.model_dump(mode="json") for c in await host.open().checks(OWNER) if c.state == "pending"
-    ]
+    listed = json.loads(model.calls[-1].input[-1]["output"])
+    saved = await host.open().checks(OWNER)
+    assert listed == [c.model_dump(mode="json") for c in saved if c.state == "pending"]
     host.now += MINUTE
-    assert not await host.drain()
+    early = await host.drain()
+    assert not early
     host.now += 8 * MINUTE
-    assert await host.drain() == [Outcome(f"{existing.id}:2", "delivered")]
+    due = await host.drain()
+    assert due == [Outcome(f"{existing.id}:2", "delivered")]
 
 
 @pytest.mark.parametrize("reschedule", [False, True])
@@ -255,9 +266,12 @@ async def test_expired_deadline_rolls_back_the_entire_approved_turn(
             request_id="edit",
             approve=approve,
         )
-    assert await host.open().checks(OWNER) == [original]
-    assert not await host.open().history(OWNER, "chat")
-    assert not (await host.open().profile(OWNER)).notes
+    checks = await host.open().checks(OWNER)
+    assert checks == [original]
+    history = await host.open().history(OWNER, "chat")
+    assert not history
+    profile = await host.open().profile(OWNER)
+    assert not profile.notes
 
 
 def require_new_york() -> None:
@@ -304,9 +318,11 @@ async def test_unreadable_deadlines_do_not_corrupt_a_case(host: Host) -> None:
         await host.assistant.reschedule(
             OWNER, original.id, original.revision, when=latest, timezone="UTC"
         )
-    assert await host.open().checks(OWNER) == [original]
+    checks = await host.open().checks(OWNER)
+    assert checks == [original]
     await reply(host.open())
-    assert (await host.open().cancel(OWNER, original.id, original.revision)).state == "cancelled"
+    cancelled = await host.open().cancel(OWNER, original.id, original.revision)
+    assert cancelled.state == "cancelled"
 
 
 async def test_fall_back_offsets_select_distinct_instants(host: Host) -> None:
@@ -322,7 +338,8 @@ async def test_fall_back_offsets_select_distinct_instants(host: Host) -> None:
         for offset in ("-04:00", "-05:00")
     ]
     assert results[1].due_at - results[0].due_at == timedelta(hours=1)
-    assert await host.open().checks(OWNER) == results
+    checks = await host.open().checks(OWNER)
+    assert checks == results
 
 
 @pytest.mark.parametrize("action", ["silent", "notify", "request_approval"])
@@ -356,7 +373,8 @@ async def test_fresh_typed_decisions_never_enter_visible_history(host: Host, act
         assert len(host.sent) == 1 and host.sent[0].decision.action == action
         assert outcomes == [Outcome(check.occurrence_id, "delivered")]
     assert await host.assistant.history(OWNER, "chat") == before
-    assert await host.drain() == []
+    repeat = await host.drain()
+    assert repeat == []
 
 
 @pytest.mark.parametrize(
@@ -388,7 +406,9 @@ async def test_revocation_before_read_or_delivery(host: Host, revoke_after_revie
     )
     assert outcomes == [Outcome(check.occurrence_id, "denied")]
     assert len(host.observations) == int(revoke_after_review)
-    assert not host.sent and not await host.drain()
+    assert not host.sent
+    repeat = await host.drain()
+    assert not repeat
 
 
 @pytest.mark.parametrize("change", ["reply", "cancel", "reschedule", "profile", "summary"])
@@ -409,7 +429,8 @@ async def test_changed_state_before_delivery_discards_stale_evaluation(
                     attempted=(), decisions=("Resolved",), open_commitments=(), next_actions=()
                 )
                 model = ScriptedModel([[assistant_message(content.model_dump_json())]])
-                assert await host.open().summarize(scope, model=model) is not None
+                summary = await host.open().summarize(scope, model=model)
+                assert summary is not None
             elif change == "cancel":
                 await host.open().cancel(scope, job.id, job.revision)
             elif change == "reschedule":
@@ -427,10 +448,11 @@ async def test_changed_state_before_delivery_discards_stale_evaluation(
     )
     assert result == [Outcome(check.occurrence_id, "stale")]
     assert not host.sent
+    retry = await host.drain()
     if change in ("cancel", "reschedule"):
-        assert not await host.drain()
+        assert not retry
     else:
-        assert await host.drain() == [Outcome(check.occurrence_id, "delivered")]
+        assert retry == [Outcome(check.occurrence_id, "delivered")]
         assert len(host.observations) == 2
 
 
@@ -439,7 +461,8 @@ async def test_active_foreground_turn_delays_due_scan_and_may_supersede_it(host:
     host.now += MINUTE
 
     async def respond(call: ModelCall) -> ModelStep:
-        assert not await host.drain()
+        during_turn = await host.drain()
+        assert not during_turn
         assert not host.authorizations
         return ModelStep(output=[assistant_message("Okay")])
 
@@ -450,7 +473,8 @@ async def test_active_foreground_turn_delays_due_scan_and_may_supersede_it(host:
         channel="chat",
         request_id="active",
     )
-    assert not await host.drain()
+    after_turn = await host.drain()
+    assert not after_turn
     assert (await host.assistant.checks(OWNER))[0].state == "superseded"
 
 
@@ -470,14 +494,18 @@ async def test_competing_workers_and_lease_recovery(host: Host) -> None:
     )
     try:
         await asyncio.wait_for(started.wait(), 5)
-        assert await host.drain() == []
+        competing = await host.drain()
+        assert competing == []
         host.now += timedelta(seconds=11)
-        assert await host.drain() == [Outcome(check.occurrence_id, "delivered")]
+        recovered = await host.drain()
+        assert recovered == [Outcome(check.occurrence_id, "delivered")]
     finally:
         resume.set()
-    assert await task == [Outcome(check.occurrence_id, "stale")]
+    original = await task
+    assert original == [Outcome(check.occurrence_id, "stale")]
     assert len(host.sent) == 1
-    assert not await host.drain()
+    repeat = await host.drain()
+    assert not repeat
 
 
 async def test_duplicate_workers_claim_each_occurrence_once(host: Host) -> None:
@@ -518,9 +546,11 @@ async def test_a_failing_check_does_not_monopolize_a_small_batch(host: Host) -> 
             authorize=host.authorize, evaluate=evaluate, deliver=host.deliver, limit=1
         )
 
-    assert await scan() == [Outcome(earlier.occurrence_id, "retry", "ConnectionError")]
+    first = await scan()
+    assert first == [Outcome(earlier.occurrence_id, "retry", "ConnectionError")]
     host.now += MINUTE
-    assert await scan() == [Outcome(later.occurrence_id, "silent")]
+    second = await scan()
+    assert second == [Outcome(later.occurrence_id, "silent")]
 
 
 async def test_pre_send_failure_defers_without_starving_other_work(host: Host) -> None:
@@ -537,9 +567,12 @@ async def test_pre_send_failure_defers_without_starving_other_work(host: Host) -
     )
     assert Outcome(scheduled[0].occurrence_id, "retry", "ConnectionError") in outcomes
     assert Outcome(scheduled[1].occurrence_id, "silent") in outcomes
-    assert not host.sent and not await host.drain()
+    assert not host.sent
+    early = await host.drain()
+    assert not early
     host.now += timedelta(seconds=30)
-    assert await host.drain() == [Outcome(scheduled[0].occurrence_id, "delivered")]
+    retry = await host.drain()
+    assert retry == [Outcome(scheduled[0].occurrence_id, "delivered")]
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
@@ -557,7 +590,10 @@ async def test_unknown_send_requires_explicit_reconciliation(host: Host, confirm
     )
     assert outcomes == [Outcome(check.occurrence_id, "uncertain", "TimeoutError")]
     host.now += timedelta(days=1)
-    assert not await host.drain() and not await host.open().unresolved(NEIGHBOR)
+    repeat = await host.drain()
+    assert not repeat
+    others = await host.open().unresolved(NEIGHBOR)
+    assert not others
     (held,) = await host.open().unresolved(OWNER)
     assert held.occurrence_id == check.occurrence_id
     with pytest.raises(Conflict):
@@ -567,8 +603,10 @@ async def test_unknown_send_requires_explicit_reconciliation(host: Host, confirm
         await host.open().reconcile(OWNER, held, delivered=confirmed)
     await host.drain()
     assert [sent.occurrence_id for sent in host.sent] == [held.occurrence_id]
-    assert not await host.open().unresolved(OWNER)
-    assert not await host.drain()
+    unresolved = await host.open().unresolved(OWNER)
+    assert not unresolved
+    after_reconciliation = await host.drain()
+    assert not after_reconciliation
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -579,20 +617,25 @@ async def test_abandoned_send_cannot_overwrite_the_replacement_attempt(
     host.now += MINUTE
 
     async def slow(original: Delivery) -> DeliveryResult:
-        assert not await host.open().unresolved(OWNER)
+        unresolved = await host.open().unresolved(OWNER)
+        assert not unresolved
         host.now += timedelta(seconds=11)
         (held,) = await host.open().unresolved(OWNER)
         assert original == held
         await host.open().reconcile(OWNER, held, delivered=False)
-        assert await host.drain() == [Outcome(check.occurrence_id, "delivered")]
+        replacement = await host.drain()
+        assert replacement == [Outcome(check.occurrence_id, "delivered")]
         if cancel:
             raise asyncio.CancelledError
         return "uncertain"
 
     with pytest.raises(asyncio.CancelledError if cancel else Conflict):
         await host.open().drain_due(authorize=host.authorize, evaluate=host.evaluate, deliver=slow)
-    assert len(host.sent) == 1 and not await host.open().unresolved(OWNER)
-    assert (await host.open().checks(OWNER))[0].state == "delivered"
+    assert len(host.sent) == 1
+    unresolved = await host.open().unresolved(OWNER)
+    assert not unresolved
+    checks = await host.open().checks(OWNER)
+    assert checks[0].state == "delivered"
 
 
 async def test_requeue_waits_for_the_active_turn_to_finish(host: Host) -> None:
@@ -617,7 +660,8 @@ async def test_requeue_waits_for_the_active_turn_to_finish(host: Host) -> None:
         Agent(name="Chat", model=model), "Checks?", scope=OWNER, channel="chat", request_id="ask"
     )
     await host.open().reconcile(OWNER, held, delivered=False)
-    assert await host.drain() == [Outcome(check.occurrence_id, "delivered")]
+    retry = await host.drain()
+    assert retry == [Outcome(check.occurrence_id, "delivered")]
 
 
 async def test_reconciliation_cannot_revive_an_unanswered_check_after_a_reply(host: Host) -> None:
@@ -631,5 +675,6 @@ async def test_reconciliation_cannot_revive_an_unanswered_check_after_a_reply(ho
     await reply(host.assistant)
     (held,) = await host.open().unresolved(OWNER)
     await host.open().reconcile(OWNER, held, delivered=False)
-    assert not await host.drain()
+    repeat = await host.drain()
+    assert not repeat
     assert (await host.assistant.checks(OWNER))[0].state == "superseded"

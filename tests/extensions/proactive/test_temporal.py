@@ -31,7 +31,8 @@ async def test_poll_calls_the_host_once_and_discards_its_records() -> None:
         return [{"message": "private record"}]
 
     poll: Callable[[], Awaitable[object]] = PollActivity(drain).poll
-    assert await ActivityEnvironment().run(poll) is None
+    result = await ActivityEnvironment().run(poll)
+    assert result is None
     assert calls == 1
 
 
