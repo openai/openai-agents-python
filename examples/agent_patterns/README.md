@@ -52,17 +52,17 @@ Open one chat per authenticated session. Keep `incoming` open between messages. 
 
 `max_tasks` limits total starts for this chat. The supervisor can start a task, check its status or cancel it. A status check never returns the finding. The SDK starts a separate turn with only the result reader and waits for output checks to pass. Use read-only tools, bind them to the signed-in account and set timeouts. Closing the chat cancels unfinished work. Tasks live in memory.
 
-These limits apply to both `run_chat()` and `prepare_reply()`. Use `BackgroundAgents` directly for custom runs, approvals or queued updates.
+These limits apply whenever `run_chat()`, `prepare_reply()` or `get_or_prepare_reply()` runs a supervisor. Use `BackgroundAgents` directly for custom runs, approvals or queued updates.
 
 - Use plain `Agent` instances without hooks, handoffs or MCP servers. Leave `RunConfig.sandbox` and `RunConfig.call_model_input_filter` unset.
 - Use named model settings on every agent. The helpers reject explicit `extra_body` and `extra_args` overrides. They can replace an assignment or hide a result. Custom providers must honor the supplied input and tools. Set `model_settings=ModelSettings()` on an agent to bypass a provider's implicit defaults.
-- Exclude hosted MCP approval exchanges from history. Replaying an approval can start remote work. Both helpers block these approvals in model requests. Live input guardrails can see history before that check. Don't forward approvals to another agent.
+- Exclude hosted MCP approval exchanges from history. Replaying an approval can start remote work. The helpers block these approvals in model requests. Live input guardrails can see history before that check. Don't forward approvals to another agent.
 
 ### Reply to a saved result after reconnecting
 
-A customer asks for a phone restock alert, then closes the chat. Your app saves the watch and checks inventory when stock changes. It can use `background.prepare_reply()` to have the supervisor explain the result without another user message.
+A customer asks for a phone restock alert, then closes the chat. Your app saves the watch and checks inventory when stock changes. The supervisor can explain the result without another user message.
 
-On reconnect, verify that the customer still owns the watch and wants the alert. Reuse any reply you already saved. Otherwise, prepare one before you start `run_chat()`.
+If one worker handles the watch, verify that the customer still owns it and wants the alert. Reuse any reply you already saved. Otherwise, call `prepare_reply()` before you start `run_chat()`. If two workers could handle the same watch, use [the shared reply helper](#share-one-reply-across-devices).
 
 Here `session` is a `SQLiteSession` with complete turns. A history limit can separate a tool output from its call. Load both together or omit the incomplete turn. If saved reasoning IDs have expired, set `reasoning_item_id_policy="omit"` in your run config.
 
@@ -80,6 +80,25 @@ text = await background.prepare_reply(
 Supply only a completed result your app has approved for this customer. The supervisor must read it through `read_background_result` and pass the output guardrails. The helper returns text. It never writes to the session, sends a message or resumes a worker.
 
 Save the text under the customer's watch ID. Recheck access, consent and stock before sending. If delivery fails, retry the same text with the same ID. The inbox must accept only one message per customer and watch. Include that message once in the history you restore.
+
+### Share one reply across devices
+
+Run `uv run python examples/agent_patterns/background_reconnect.py` without an API key. [The example](./background_reconnect.py) uses two SQLite connections for a phone and a tablet. Both reconnect to the same watch. The inbox accepts one alert, even when a device retries.
+
+```python
+text = await background.get_or_prepare_reply(supervisor, transaction=transaction)
+```
+
+Provide a zero-argument async context manager for one customer, chat and approved result. The SDK opens it to claim work, then again to save the reply. It waits and runs the model outside the transaction.
+
+1. Make each read and update atomic across workers. The example uses `BEGIN IMMEDIATE`. A lock in one Python process cannot protect a second process.
+2. Check identity, consent, stock and whether the chat is idle on every read. Yield `None` if a check fails. Mark the chat busy as soon as a new turn starts.
+3. Otherwise, yield a fresh `background.ReplyState` with the approved agent name, output, JSON-compatible history and current store time in seconds. Load the saved `reply`, `input_hash`, `claim` and `claim_until`, or use their defaults for a new record.
+4. Commit changes to those four fields together on normal exit. Roll back on error and propagate failures. Let only the SDK populate these fields. A saved reply skips the model and guardrails. Use a new record if the inputs, supervisor, context or approval policy change.
+
+The helper returns saved text, or `None` if the result is unavailable, the inputs changed or the worker lost its claim. Send only saved text. Recheck eligibility when the inbox accepts the message and use the same delivery key on retries.
+
+If a worker dies before saving, another can take over when the claim expires. Set `lease_seconds` (default 120) longer than a normal preparation. A crash or slow run can cost a second preparation. An expired worker cannot save its answer. If the worker dies **after** saving, a retry reuses the saved reply.
 
 ## Forcing tool use
 

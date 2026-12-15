@@ -1,7 +1,8 @@
 """Run subagents in the background while a supervisor keeps answering.
 
-Use run_chat for live replies, prepare_reply for saved results, or BackgroundAgents
-to manage in-process tasks directly.
+Use run_chat for live replies and prepare_reply for saved results. Use
+get_or_prepare_reply when several workers share a saved result. BackgroundAgents
+manages in-process tasks directly.
 See examples/agent_patterns/background_agents.py.
 """
 
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections import deque
 from collections.abc import (
     AsyncGenerator,
@@ -19,10 +21,11 @@ from collections.abc import (
     Coroutine,
     Sequence,
 )
-from contextlib import aclosing, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
+from hashlib import sha256
 from types import TracebackType
 from typing import Any, Generic, Literal, ParamSpec, TypeVar, cast
 from uuid import uuid4
@@ -62,7 +65,14 @@ from agents.run_internal.run_loop import _has_hosted_mcp
 from agents.run_internal.tool_execution import _deferred_function_tool_tasks
 from agents.util._json import json_dumps
 
-__all__ = ["BackgroundAgents", "BackgroundTask", "prepare_reply", "run_chat"]
+__all__ = [
+    "BackgroundAgents",
+    "BackgroundTask",
+    "ReplyState",
+    "get_or_prepare_reply",
+    "prepare_reply",
+    "run_chat",
+]
 
 TContext = TypeVar("TContext")
 _P = ParamSpec("_P")
@@ -539,6 +549,124 @@ async def prepare_reply(
         items = apply_reasoning_item_id_policy(history, options.reasoning_item_id_policy)
         reply = await Runner.run(agent, items, context=context, run_config=options)
     return _reply_text(reply)
+
+
+@dataclass(kw_only=True, repr=False)
+class ReplyState:
+    """One authorized result and its saved reply, shared by reconnecting workers.
+
+    Load JSON-compatible history and the store's current time in seconds.
+    Persist `reply`, `input_hash`, `claim` and `claim_until` together.
+    Start with the defaults and let only the SDK write these four fields.
+    """
+
+    agent_name: str
+    history: list[TResponseInputItem]
+    output: str
+    now: float
+    reply: str | None = None
+    input_hash: str | None = None
+    claim: str | None = None
+    claim_until: float = 0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.now) or not math.isfinite(self.claim_until):
+            raise UserError("Supply finite store times for shared replies.")
+
+    def _input_hash(self) -> str:
+        inputs = json.dumps(
+            [self.agent_name, self.output, self.history], sort_keys=True, separators=(",", ":")
+        )
+        return sha256(inputs.encode()).hexdigest()
+
+
+@_preserve_redaction
+async def get_or_prepare_reply(
+    supervisor: Agent[TContext],
+    *,
+    transaction: Callable[[], AbstractAsyncContextManager[ReplyState | None]],
+    lease_seconds: float = 120,
+    context: TContext | None = None,
+    run_config: RunConfig | dict[str, Any] | None = None,
+) -> str | None:
+    """Reuse a saved reply or claim the result and call prepare_reply between turns.
+
+    Bind `transaction` to one account, conversation and approved result.
+    Serialize access across workers. On each entry, yield None if the chat is
+    busy or access, consent or freshness checks fail. Otherwise yield a fresh,
+    detached ReplyState. Bound the time spent opening and committing each
+    transaction. Commit changes on normal exit and propagate failures.
+    Share a record only for the same supervisor, context and approval policy.
+    A cached reply skips the model and guardrails. Use a new record when any
+    input or policy changes.
+
+    A contender waits outside the transaction and may take over an expired claim.
+    Set `lease_seconds` longer than a normal preparation. A crash or slow run
+    can require another model run. Return None if the result is ineligible,
+    the inputs change or this worker loses its claim. Recheck eligibility and
+    deduplicate by result ID at delivery. This helper never sends a message
+    or writes to the session.
+    """
+    if isinstance(lease_seconds, bool) or not math.isfinite(lease_seconds) or lease_seconds <= 0:
+        raise UserError("lease_seconds must be finite and positive.")
+    inputs = None
+    token = None
+    try:
+        delay = 0.1
+        while True:
+            async with transaction() as state:
+                if state is None:
+                    return None
+                observed = state._input_hash()
+                if inputs is not None and observed != inputs:
+                    return None
+                inputs = observed
+                if state.reply is not None:
+                    return state.reply if state.input_hash == inputs else None
+                if state.claim is None or state.claim_until <= state.now:
+                    until = state.now + lease_seconds
+                    if not math.isfinite(until) or until <= state.now:
+                        raise UserError(
+                            "lease_seconds must advance the store clock to a finite time."
+                        )
+                    token = state.claim = uuid4().hex
+                    state.claim_until = until
+                    break
+                remaining = state.claim_until - state.now
+            await asyncio.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.5)
+
+        text = await prepare_reply(
+            supervisor,
+            history=state.history,
+            agent_name=state.agent_name,
+            output=state.output,
+            context=context,
+            run_config=run_config,
+        )
+
+        async with transaction() as current:
+            if current is None or current.claim != token:
+                return None
+            valid = current.claim_until > current.now and current._input_hash() == inputs
+            current.claim, current.claim_until = None, 0
+            if not valid or current.reply is not None:
+                return None
+            current.reply, current.input_hash = text, inputs
+            return text
+    except BaseException:
+        # Either transaction can fail after commit. Release only our claim
+        # and preserve the original error. If the store is down, the claim expires.
+        async def release() -> None:
+            with suppress(Exception):
+                async with transaction() as current:
+                    if current is not None and current.claim == token:
+                        current.claim, current.claim_until = None, 0
+
+        if token is not None:
+            with suppress(asyncio.CancelledError):
+                await _drain({asyncio.create_task(release())})
+        raise
 
 
 async def _send_reply(
