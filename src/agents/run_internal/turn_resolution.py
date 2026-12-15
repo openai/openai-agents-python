@@ -3531,8 +3531,6 @@ def process_model_response(
                     )
                 )
                 raise ModelBehaviorError("Model produced program item without a valid call_id.")
-            if checked and call_id in program_call_ids:
-                raise ModelBehaviorError("Model reused a program call ID.")
             program_call_ids.add(call_id)
             items.append(ToolCallItem(raw_item=cast(Program, output), agent=agent))
             tools_used.append("programmatic_tool_calling")
@@ -3772,6 +3770,8 @@ def process_model_response(
             tools_used.append("tool_search")
             continue
         if output_type == "tool_search_output":
+            if checked and get_mapping_or_attr(output, "execution") == "client":
+                raise ModelBehaviorError("The runner does not execute client tool searches.")
             ensure_tool_caller_allowed(
                 tool_call=output,
                 allowed_callers=None,

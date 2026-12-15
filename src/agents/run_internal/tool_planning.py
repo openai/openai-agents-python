@@ -353,11 +353,11 @@ def _validate_unresolved_function_calls(
         context_wrapper._tool_invocation_status(get_mapping_or_attr(run, "tool_call"))
 
 
-def _single_result_tools(items: Iterable[Any]) -> Iterator[tuple[str, str]]:
-    """Yield wire IDs and types, including named searches. Programs can pause and resume."""
+def _wire_tool_ids(items: Iterable[Any]) -> Iterator[tuple[str, str]]:
+    """Reserve every named call. Only program outputs can repeat as a program resumes."""
     for item in items:
         kind = get_mapping_or_attr(item, "type")
-        if kind in ("program", "program_output") or (
+        if kind == "program_output" or (
             kind not in _TOOL_CALL_TO_OUTPUT_TYPE and kind not in _TOOL_CALL_TO_OUTPUT_TYPE.values()
         ):
             continue
@@ -374,14 +374,14 @@ def _checked_provider_results(
     """A named call owns its ID even while waiting for a hosted result."""
     calls: dict[str, str] = {}
     results: dict[str, str] = {}
-    for call_id, kind in _single_result_tools(response.output):
+    for call_id, kind in _wire_tool_ids(response.output):
         target = calls if kind in _TOOL_CALL_TO_OUTPUT_TYPE else results
         if call_id in target:
             raise ModelBehaviorError("A tool call ID can have only one call and one result.")
         target[call_id] = kind
 
     if calls or results:
-        for call_id, kind in _single_result_tools(item.raw_item for item in existing_items):
+        for call_id, kind in _wire_tool_ids(item.raw_item for item in existing_items):
             if call_id in results and kind not in _TOOL_CALL_TO_OUTPUT_TYPE:
                 raise ModelBehaviorError("The provider returned a second tool result.")
             if call_id in calls:

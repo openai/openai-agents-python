@@ -2393,8 +2393,11 @@ async def _invoke_function_tool_with_metadata(
 
     async def invoke_checked() -> Any:
         # Check in the task that starts the handler, including when a timeout queues it.
+        from .run_internal.agent_tool_configuration import require_turn_function
+
         assert checked is not None
         await checked.before_dispatch()
+        require_turn_function(context.agent, function_tool)
         invoker = function_tool.on_invoke_tool
         if cancelled is not None and isinstance(invoker, _FailureHandlingFunctionToolInvoker):
             return await invoker.invoke(context, arguments, cancelled=cancelled)

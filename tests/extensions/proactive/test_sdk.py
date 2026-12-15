@@ -10,7 +10,7 @@ from typing import Any, Literal, cast
 import httpx2
 import pytest
 from openai import AsyncOpenAI
-from openai.types.responses import ResponseFileSearchToolCall
+from openai.types.responses import ResponseFileSearchToolCall, ResponseToolSearchOutputItem
 from pydantic import BaseModel
 
 from agents import (
@@ -374,6 +374,57 @@ async def test_prefetched_tool_rechecks_enablement_after_binding_agent_policy(
         assert not server.tool_calls and len(model.calls) == 1
 
 
+@pytest.mark.parametrize("source", ["configured", "prefetched", "policy", "discovered"])
+@pytest.mark.parametrize("stage", ["model", "tool", "disable"])
+async def test_checked_tools_keep_their_configured_source(source: str, stage: str) -> None:
+    calls: list[str] = []
+
+    @tool
+    def read_board() -> str:
+        calls.append("read_board")
+        return "ok"
+
+    server = FakeMCPServer()
+    server.add_tool("read_board", {"type": "object", "properties": {}})
+    model = ScriptedModel(
+        [[function_call("read_board", {}, call_id="one")], [assistant_message("done")]]
+    )
+    agent = Agent[Any](name="Travel", model=model)
+    if source == "discovered":
+        agent.mcp_servers = [server]
+    elif source == "configured":
+        agent.tools = [read_board]
+    else:
+        fetcher = Agent[None](name="Discovery", mcp_servers=[server])
+        agent.tools = await fetcher.get_mcp_tools(RunContextWrapper(context=None))
+        if source == "policy":
+            agent.mcp_config = {"tool_needs_approval": lambda *_: False}
+
+    class Update(RunHooks[Any]):
+        async def on_llm_end(self, context: Any, agent: Agent[Any], response: Any) -> None:
+            if stage == "model":
+                agent.tools = [copy(t) for t in agent.tools]
+
+        async def on_tool_start(self, context: Any, agent: Agent[Any], tool: Any) -> None:
+            if stage == "tool":
+                agent.tools.clear()
+            elif stage == "disable":
+                for configured in agent.tools:
+                    if isinstance(configured, FunctionTool):
+                        configured.is_enabled = False
+
+    turn = run_text(
+        agent, "Check", history=[], session_id="trip", view={}, tools=[], hooks=Update()
+    )
+    if source == "discovered":
+        assert await turn == ("done", True)
+        assert server.tool_calls == ["read_board"]
+    else:
+        with pytest.raises(ModelBehaviorError):
+            await turn
+        assert not calls and not server.tool_calls and len(model.calls) == 1
+
+
 async def test_reserved_names_conflict_even_when_host_tool_is_disabled() -> None:
     @tool(name_override="read_note", is_enabled=False)
     def host_tool() -> str:
@@ -509,8 +560,32 @@ async def test_interrupted_turn_is_rejected() -> None:
     model.assert_complete()
 
 
+@pytest.mark.parametrize("execution", ["server", "client"])
+async def test_checked_runner_only_accepts_server_search_results(
+    execution: Literal["server", "client"],
+) -> None:
+    calls: list[str] = []
+
+    @tool
+    def record() -> str:
+        calls.append("record")
+        return "ok"
+
+    result = ResponseToolSearchOutputItem(
+        type="tool_search_output", id="search", execution=execution, status="completed", tools=[]
+    )
+    model = ScriptedModel(
+        [[function_call("record", {}, call_id="one"), result], [assistant_message("done")]]
+    )
+    agent = Agent(name="Travel", model=model, tools=[record])
+    with pytest.raises(ModelBehaviorError) if execution == "client" else nullcontext():
+        await run_text(agent, "check", history=[], session_id="trip", view={}, tools=[])
+    assert calls == ([] if execution == "client" else ["record"])
+
+
+@pytest.mark.parametrize("conflict", ["declaration", "function"])
 @pytest.mark.parametrize("across_turns", [False, True])
-async def test_program_declarations_need_fresh_ids(across_turns: bool) -> None:
+async def test_program_declarations_need_fresh_ids(across_turns: bool, conflict: str) -> None:
     effects: list[str] = []
 
     @tool(allowed_callers=["programmatic"])
@@ -518,12 +593,19 @@ async def test_program_declarations_need_fresh_ids(across_turns: bool) -> None:
         effects.append(sku)
         return InventoryOutput(sku=sku, available_units=42)
 
-    repeated = _program().model_copy(update={"id": "next", "fingerprint": "changed"})
+    repeated: TResponseOutputItem
+    if conflict == "function":
+        repeated = _function_call().model_copy(update={"id": "next", "call_id": _program().call_id})
+    else:
+        repeated = _program().model_copy(update={"id": "next", "fingerprint": "changed"})
     model = ScriptedModel()
     if across_turns:
         model.enqueue([_program(), _function_call()])
         next_call = _function_call().model_copy(update={"id": "second", "call_id": "second"})
         model.enqueue([_program_output("incomplete"), repeated, next_call])
+        model.enqueue([_program_output(), assistant_message("Done")])
+    elif conflict == "function":
+        model.enqueue([_program(), repeated])
         model.enqueue([_program_output(), assistant_message("Done")])
     else:
         model.enqueue([_program(), _program_output(), repeated, assistant_message("Done")])

@@ -913,12 +913,11 @@ def _same_stream_arguments(announced: str, final: str, *, allow_repair: bool) ->
     if announced == final:
         return True
     try:
-        original = from_json(announced, allow_inf_nan=False)
+        # Preserve repeated object members and their order, even in nested objects.
+        original = json.loads(announced, object_pairs_hook=tuple)
     except ValueError:
         return allow_repair and _partial_arguments(announced)
-    # Raw handlers can observe key order even at the root. The invocation
-    # fingerprint sorts keys, so compare the values before checking routing.
-    return _same_json(original, from_json(final, allow_inf_nan=False))
+    return _same_json(original, json.loads(final, object_pairs_hook=tuple))
 
 
 def _message_part(part: object) -> tuple[str, str] | None:

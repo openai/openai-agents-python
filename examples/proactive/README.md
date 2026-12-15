@@ -180,6 +180,8 @@ Cancelling the turn stops a pending retry. An MCP connection can signal a discon
 
 For function tools, the extension checks before each dynamic `is_enabled` callback, both before a model request and before a local call. It runs these permission checks in order. Async callbacks can still run concurrently. If a nested agent uses a callable `tool_use_behavior`, the extension checks before passing tool results to it.
 
+If the model selects a function from `Agent.tools`, keep that instance in the list until the call starts. Removing it, replacing it with a same-name copy or setting `is_enabled=False` stops the call. This also applies to a prefetched MCP tool when the agent adds an approval policy. You do not need to add tools from live MCP discovery to `Agent.tools`.
+
 Validators and serializers for structured tool inputs and outputs can run application code. The extension checks between validation and serialization, before custom child input builders and before calling the tool. If the check fails before a blocked-output message formatter, the runner replaces the rejected output with its default placeholder and stops the turn.
 
 The extension also checks before approval callbacks and guardrails, around tool start hooks and when a queued task or thread starts a function tool. It checks between computer actions and editor operations, before computer safety checks and before it calls extractors, error formatters or end hooks.
@@ -234,7 +236,7 @@ In a Responses stream, send events for one response and end with a single `respo
 
 Once a snapshot, item or argument fragment names a tool, call ID, namespace, server, environment or caller, later events must preserve that target. This includes the call ID of an unfinished tool result and the container or video ID of a hosted call. If an item already reports completion or failure in a snapshot or `response.output_item.added`, later events must preserve its content.
 
-The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. For completed function arguments, whitespace between JSON tokens can change. Keep object keys in order at every level because tools can use that order.
+The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. For completed function arguments, whitespace between JSON tokens can change. Keep every object member in order, including repeated keys. A tool can read the original JSON.
 
 The final response must keep completed actions, results, text and refusals in their original positions. Annotations and log probabilities can arrive separately.
 
@@ -246,7 +248,9 @@ When a nested agent uses `as_tool(on_stream=...)`, the callback gets copies of t
 
 If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply one `response.output_item.done` event for every position, including unfinished items in earlier snapshots. Each event must contain the complete input. If a later event repairs partial arguments, the final response must include the repaired call.
 
-Use a new call ID for each tool invocation. A named server search keeps its ID even while it waits for a result. Only the app can supply the result of a local tool. A hosted shell can return its result in a later response. The assistant checks that the result matches the call type and rejects a second result for the same ID before running any tools in that response. A program can pause and resume before it completes.
+Use a new call ID for each tool invocation. Give a program and each function it calls separate IDs. A program can report progress under its own ID as it pauses and resumes.
+
+The assistant accepts server tool searches and their results. Handle client searches outside the runner. A named search keeps its ID while it waits for a result. A hosted shell can also return its result in a later response. Only the app can supply the result of a local tool. When a result names a known call, the assistant checks that the result type matches the call. It rejects a second result for the same ID before running any tools in that response.
 
 Supply one input in the format the tool declares. For shell actions, use the fields in the SDK's action type, including `timeout_ms` and, for `ShellTool`, `max_output_length`. A `local_shell_call` requires `LocalShellTool`.
 

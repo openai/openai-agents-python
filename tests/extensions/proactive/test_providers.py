@@ -4614,9 +4614,16 @@ async def test_child_stream_requires_one_consistent_tool_completion(
 
 
 @pytest.mark.parametrize("source", ["arguments", "item"])
-@pytest.mark.parametrize("reordered", [False, True])
+@pytest.mark.parametrize(
+    ("steps", "accepted"),
+    [
+        (r'{"\u0061":1,"b":2}', True),
+        ('{"b":2,"a":1}', False),
+        ('{"a":3,"a":1,"b":2}', False),
+    ],
+)
 async def test_completed_arguments_keep_dictionary_order(
-    tmp_path: Path, source: str, reordered: bool
+    tmp_path: Path, source: str, steps: str, accepted: bool
 ) -> None:
     steps_seen: list[str] = []
 
@@ -4645,11 +4652,12 @@ async def test_completed_arguments_keep_dictionary_order(
             output_index=0,
             item=function_call("record", arguments, call_id="work"),
         )
-    steps = {"b": 2, "a": 1} if reordered else {"a": 1, "b": 2}
     terminal = ResponseCompletedEvent(
         type="response.completed",
         sequence_number=1,
-        response=get_response_obj([function_call("record", {"steps": steps}, call_id="work")]),
+        response=get_response_obj(
+            [function_call("record", '{"steps":' + steps + "}", call_id="work")]
+        ),
     )
     child = Agent(
         name="Child",
@@ -4662,7 +4670,7 @@ async def test_completed_arguments_keep_dictionary_order(
         [[function_call("ask", {"input": "go"}, call_id="a")], [assistant_message("done")]]
     )
     app = Assistant(tmp_path / "state")
-    with pytest.raises(TurnRejected) if reordered else nullcontext():
+    with nullcontext() if accepted else pytest.raises(TurnRejected):
         await app.run(
             Agent(name="Parent", model=model, tools=[tool]),
             "go",
@@ -4670,8 +4678,8 @@ async def test_completed_arguments_keep_dictionary_order(
             channel="chat",
             request_id="one",
         )
-    assert steps_seen == ([] if reordered else ["a", "b"])
-    assert len(await app.history(OWNER, "chat")) == (0 if reordered else 2)
+    assert steps_seen == (["a", "b"] if accepted else [])
+    assert len(await app.history(OWNER, "chat")) == (2 if accepted else 0)
 
 
 @pytest.mark.parametrize("case", ["drop", "replace", "commentary", "text", "retain"])

@@ -6,8 +6,9 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
-from ..exceptions import UserError
-from ..tool import Tool
+from ..exceptions import ModelBehaviorError, UserError
+from ..mcp.util import _MCPPolicyInvoker
+from ..tool import FunctionTool, Tool
 from ..util._asyncio_tasks import _RunVar
 
 if TYPE_CHECKING:
@@ -20,6 +21,7 @@ class _ToolResolution:
     initial_tools: tuple[Tool, ...]
     tools_assigned: bool = False
     conflicted: bool = False
+    turn_functions: dict[int, FunctionTool] = field(default_factory=dict)
 
 
 @dataclass
@@ -92,6 +94,32 @@ def register_agent_tool_configuration(agent: AgentBase[Any]) -> None:
         active.append(resolution)
         owner.resolutions[agent_id] = resolution
         _observe_tools(active, resolution.initial_tools)
+
+
+def remember_turn_functions(agent: AgentBase[Any]) -> None:
+    """Capture configured functions before discovery adds tools or binds an MCP policy."""
+    owner = _current_run.get()
+    if owner is not None:
+        owner.resolutions[id(agent)].turn_functions = {
+            id(tool): tool for tool in agent.tools if isinstance(tool, FunctionTool)
+        }
+
+
+def require_turn_function(agent: AgentBase[Any] | None, tool: FunctionTool) -> FunctionTool:
+    """Return the configured instance for enablement, without substituting a new callable."""
+    owner = _current_run.get()
+    if agent is None or owner is None:
+        return tool
+    sources = owner.resolutions[id(agent)].turn_functions
+    source = sources.get(id(tool))
+    if source is None and isinstance(tool.on_invoke_tool, _MCPPolicyInvoker):
+        source = sources.get(tool.on_invoke_tool.configured_tool_id)
+    if source is None:
+        # Discovery can supply a function that was never in Agent.tools.
+        return tool
+    if source.is_enabled is False or not any(current is source for current in agent.tools):
+        raise ModelBehaviorError("The selected function tool is no longer available.")
+    return source
 
 
 def assign_agent_tools(agent: AgentBase[Any], tools: list[Tool]) -> None:

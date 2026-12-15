@@ -115,7 +115,7 @@ from .agent_runner_helpers import (
     start_span_usage,
     validate_output_guardrails_with_server_managed_conversation,
 )
-from .agent_tool_configuration import guard_agent_tool_configuration
+from .agent_tool_configuration import guard_agent_tool_configuration, remember_turn_functions
 from .approvals import approvals_from_step
 from .blocked_output import (
     OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT,
@@ -2590,6 +2590,8 @@ async def _prepare_turn_tools(
 
             if before_dispatch is not None:
                 await before_dispatch()
+        if before_dispatch is not None:
+            remember_turn_functions(public_agent)
         all_tools = await get_all_tools(bindings.execution_agent, context_wrapper)
 
     all_tools = await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
