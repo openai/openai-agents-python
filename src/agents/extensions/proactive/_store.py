@@ -252,6 +252,7 @@ class Store:
         try:
             os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         except FileExistsError:
+            # Keep the host's permissions on reopen. The transaction below checks the schema.
             pass
         with self._transaction(write=True) as db:
             app_id = db.execute("PRAGMA application_id").fetchone()[0]
