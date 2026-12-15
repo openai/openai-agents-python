@@ -243,7 +243,7 @@ If you need prefix-based model routing (for example mixing `openai/...` and `any
 
 `MultiProvider` keeps two historical defaults:
 
--   `openai/...` is treated as an alias for the OpenAI provider, so `openai/gpt-4.1` is routed as model `gpt-4.1`.
+-   `openai/...` is treated as an alias for the OpenAI provider, so `openai/gpt-5.4-mini` is routed as model `gpt-5.4-mini`.
 -   Unknown prefixes raise `UserError` instead of being passed through.
 
 When you point the OpenAI provider at an OpenAI-compatible endpoint that expects literal namespaced model IDs, opt into the pass-through behavior explicitly. In websocket-enabled setups, keep `openai_use_responses_websocket=True` on the `MultiProvider` as well:
@@ -262,7 +262,7 @@ provider = MultiProvider(
 agent = Agent(
     name="Assistant",
     instructions="Be concise.",
-    model="openai/gpt-4.1",
+    model="openai/gpt-5.4-mini",
 )
 
 result = await Runner.run(
@@ -272,7 +272,7 @@ result = await Runner.run(
 )
 ```
 
-Use `openai_prefix_mode="model_id"` when a backend expects the literal `openai/...` string. Use `unknown_prefix_mode="model_id"` when the backend expects other namespaced model IDs such as `openrouter/openai/gpt-4.1-mini`. These options also work on `MultiProvider` outside websocket transport; this example keeps websocket enabled because it is part of the transport setup described in this section. The same options are also available on [`responses_websocket_session()`][agents.responses_websocket_session].
+Use `openai_prefix_mode="model_id"` when a backend expects the literal `openai/...` string. Use `unknown_prefix_mode="model_id"` when the backend expects other namespaced model IDs such as `openrouter/openai/gpt-5.4-mini`. These options also work on `MultiProvider` outside websocket transport; this example keeps websocket enabled because it is part of the transport setup described in this section. The same options are also available on [`responses_websocket_session()`][agents.responses_websocket_session].
 
 If you need the same provider-level registration metadata while routing through `MultiProvider`, pass `openai_agent_registration=OpenAIAgentRegistrationConfig(...)` and it will be forwarded to the underlying OpenAI provider.
 
@@ -420,7 +420,7 @@ english_agent = Agent(
     name="English agent",
     instructions="You only speak English",
     model=OpenAIChatCompletionsModel(  # (2)!
-        model="gpt-5-nano", openai_client=AsyncOpenAI()
+        model="gpt-5.4-mini", openai_client=AsyncOpenAI()
     ),
 )
 
@@ -452,7 +452,7 @@ from agents import Agent, ModelSettings
 english_agent = Agent(
     name="English agent",
     instructions="You only speak English",
-    model="gpt-4.1",
+    model="gpt-5.4-mini",
     model_settings=ModelSettings(temperature=0.1),
 )
 ```
@@ -540,7 +540,7 @@ from agents import Agent, ModelSettings
 english_agent = Agent(
     name="English agent",
     instructions="You only speak English",
-    model="gpt-4.1",
+    model="gpt-5.4-mini",
     model_settings=ModelSettings(
         temperature=0.1,
         extra_args={"service_tier": "flex", "user": "user_12345"},
