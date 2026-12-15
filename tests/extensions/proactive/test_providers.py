@@ -35,6 +35,7 @@ from openai.types.responses import (
     ResponseErrorEvent,
     ResponseFailedEvent,
     ResponseFileSearchToolCall,
+    ResponseFunctionCallArgumentsDoneEvent,
     ResponseFunctionShellToolCallOutput,
     ResponseOutputItemDoneEvent,
     ResponseOutputRefusal,
@@ -4610,6 +4611,67 @@ async def test_child_stream_requires_one_consistent_tool_completion(
     expected = ["called", "check"] if shell else ["called"]
     assert sorted(effects) == (expected if accepted else [])
     assert len(await app.history(OWNER, "chat")) == (2 if accepted else 0)
+
+
+@pytest.mark.parametrize("source", ["arguments", "item"])
+@pytest.mark.parametrize("reordered", [False, True])
+async def test_completed_arguments_keep_dictionary_order(
+    tmp_path: Path, source: str, reordered: bool
+) -> None:
+    steps_seen: list[str] = []
+
+    @function_tool(strict_mode=False)
+    def record(steps: dict[str, int]) -> str:
+        steps_seen.extend(steps)
+        return "ok"
+
+    arguments = '{"steps": {"a": 1, "b": 2}}'
+    done: ResponseFunctionCallArgumentsDoneEvent | ResponseOutputItemDoneEvent
+    if source == "arguments":
+        done = ResponseFunctionCallArgumentsDoneEvent.model_validate(
+            {
+                "type": "response.function_call_arguments.done",
+                "item_id": "work",
+                "name": "record",
+                "arguments": arguments,
+                "sequence_number": 0,
+                "output_index": 0,
+            }
+        )
+    else:
+        done = ResponseOutputItemDoneEvent(
+            type="response.output_item.done",
+            sequence_number=0,
+            output_index=0,
+            item=function_call("record", arguments, call_id="work"),
+        )
+    steps = {"b": 2, "a": 1} if reordered else {"a": 1, "b": 2}
+    terminal = ResponseCompletedEvent(
+        type="response.completed",
+        sequence_number=1,
+        response=get_response_obj([function_call("record", {"steps": steps}, call_id="work")]),
+    )
+    child = Agent(
+        name="Child",
+        tools=[record],
+        model=ScriptedModel([ModelStep.stream([done, terminal])]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    tool = child.as_tool("ask", "Ask", on_stream=lambda _: None, failure_error_function=None)
+    model = ScriptedModel(
+        [[function_call("ask", {"input": "go"}, call_id="a")], [assistant_message("done")]]
+    )
+    app = Assistant(tmp_path / "state")
+    with pytest.raises(TurnRejected) if reordered else nullcontext():
+        await app.run(
+            Agent(name="Parent", model=model, tools=[tool]),
+            "go",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert steps_seen == ([] if reordered else ["a", "b"])
+    assert len(await app.history(OWNER, "chat")) == (0 if reordered else 2)
 
 
 @pytest.mark.parametrize("case", ["drop", "replace", "commentary", "text", "retain"])

@@ -84,6 +84,7 @@ from agents.extensions.proactive import (
 )
 from agents.extensions.proactive._sdk import SnapshotCheck, _ProviderCheck
 from agents.extensions.proactive._store import Store
+from agents.items import TResponseOutputItem
 from agents.mcp import MCPServer
 from agents.mcp._compat import MCP_V2, MCPError
 from agents.mcp.util import MCPToolMetaContext
@@ -602,7 +603,7 @@ async def test_local_call_with_provider_result_stops_dispatch(
     assert not await app.history(OWNER, "chat")
 
 
-@pytest.mark.parametrize("case", ["local", "hosted", "duplicate"])
+@pytest.mark.parametrize("case", ["local", "hosted", "duplicate", "wrong_type"])
 async def test_late_shell_result_must_be_the_first_for_its_call(tmp_path: Path, case: str) -> None:
     effects: list[str] = []
 
@@ -626,9 +627,20 @@ async def test_late_shell_result_must_be_the_first_for_its_call(tmp_path: Path, 
     result = ResponseFunctionShellToolCallOutput(
         type="shell_call_output", id="result", call_id=call.call_id, status="completed", output=[]
     )
-    outputs = [result]
+    outputs: list[TResponseOutputItem] = [result]
     if case == "duplicate":
         outputs.append(result.model_copy(update={"id": "other"}))
+    elif case == "wrong_type":
+        outputs = [
+            ResponseToolSearchOutputItem(
+                type="tool_search_output",
+                id="result",
+                call_id=call.call_id,
+                execution="server",
+                status="completed",
+                tools=[],
+            )
+        ]
     wait = function_call("record", {"step": "waiting"}, call_id="wait")
     model = ScriptedModel(
         [
@@ -657,7 +669,8 @@ async def test_late_shell_result_must_be_the_first_for_its_call(tmp_path: Path, 
     assert caught.value.run_data is None and not await app.history(OWNER, "chat")
 
 
-async def test_provider_cannot_replace_a_completed_search_result(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reuse", ["result", "local", "pending", "search", "same_batch"])
+async def test_server_search_reserves_its_call_id(tmp_path: Path, reuse: str) -> None:
     effects: list[str] = []
 
     @function_tool
@@ -681,16 +694,22 @@ async def test_provider_cannot_replace_a_completed_search_result(tmp_path: Path)
         status="completed",
         tools=[],
     )
-    model = ScriptedModel(
-        [
-            [search, result, function_call("record", {"step": "first"}, call_id="one")],
-            [
-                function_call("record", {"step": "next"}, call_id="two"),
-                result.model_copy(update={"id": "other"}),
-            ],
-            [assistant_message("done")],
-        ]
-    )
+    original = [] if reuse == "pending" else [result]
+    replacement: TResponseOutputItem
+    if reuse == "result":
+        replacement = result.model_copy(update={"id": "other"})
+    elif reuse == "search":
+        replacement = search.model_copy(update={"id": "other", "arguments": {"query": "later"}})
+    else:
+        replacement = function_call("record", {"step": "again"}, call_id="lookup")
+    first = function_call("record", {"step": "first"}, call_id="one")
+    next_call = function_call("record", {"step": "next"}, call_id="two")
+    if reuse == "same_batch":
+        model = ScriptedModel([[search, first, replacement], [assistant_message("done")]])
+    else:
+        model = ScriptedModel(
+            [[search, *original, first], [next_call, replacement], [assistant_message("done")]]
+        )
     app = Assistant(tmp_path / "state")
     with pytest.raises(ModelBehaviorError) as caught:
         await app.run(
@@ -700,7 +719,8 @@ async def test_provider_cannot_replace_a_completed_search_result(tmp_path: Path)
             channel="chat",
             request_id="one",
         )
-    assert effects == ["first"] and len(model.calls) == 2
+    assert effects == ([] if reuse == "same_batch" else ["first"])
+    assert len(model.calls) == (1 if reuse == "same_batch" else 2)
     assert caught.value.run_data is None and not await app.history(OWNER, "chat")
 
 

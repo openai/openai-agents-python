@@ -234,7 +234,9 @@ In a Responses stream, send events for one response and end with a single `respo
 
 Once a snapshot, item or argument fragment names a tool, call ID, namespace, server, environment or caller, later events must preserve that target. This includes the call ID of an unfinished tool result and the container or video ID of a hosted call. If an item already reports completion or failure in a snapshot or `response.output_item.added`, later events must preserve its content.
 
-The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. The final response must keep completed actions, results, text and refusals in their original positions. Annotations and log probabilities can arrive separately.
+The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. For completed function arguments, whitespace between JSON tokens can change. Keep object keys in order at every level because tools can use that order.
+
+The final response must keep completed actions, results, text and refusals in their original positions. Annotations and log probabilities can arrive separately.
 
 Match each completed tool input and status to its item, even if the provider omits `response.output_item.done`. An MCP call or listing with an error and no status counts as failed. For a shell call, preserve each announced `command_index`. The command text can change until the command finishes.
 
@@ -244,7 +246,7 @@ When a nested agent uses `as_tool(on_stream=...)`, the callback gets copies of t
 
 If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply one `response.output_item.done` event for every position, including unfinished items in earlier snapshots. Each event must contain the complete input. If a later event repairs partial arguments, the final response must include the repaired call.
 
-Use a new call ID for each tool invocation. Only the app can supply the result of a local tool. A hosted shell can return its first result in a later response. The assistant rejects a second result for the same call ID before running any tools in that response. This includes two results in one response and results from server tool searches. A program can pause and resume before it completes.
+Use a new call ID for each tool invocation. A named server search keeps its ID even while it waits for a result. Only the app can supply the result of a local tool. A hosted shell can return its result in a later response. The assistant checks that the result matches the call type and rejects a second result for the same ID before running any tools in that response. A program can pause and resume before it completes.
 
 Supply one input in the format the tool declares. For shell actions, use the fields in the SDK's action type, including `timeout_ms` and, for `ShellTool`, `max_output_length`. A `local_shell_call` requires `LocalShellTool`.
 

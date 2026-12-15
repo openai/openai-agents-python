@@ -353,17 +353,46 @@ def _validate_unresolved_function_calls(
         context_wrapper._tool_invocation_status(get_mapping_or_attr(run, "tool_call"))
 
 
-def _single_result_ids(items: Iterable[Any]) -> Iterator[str]:
-    """Use replay identities, including named server searches. Programs can pause and resume."""
+def _single_result_tools(items: Iterable[Any]) -> Iterator[tuple[str, str]]:
+    """Yield wire IDs and types, including named searches. Programs can pause and resume."""
     for item in items:
         kind = get_mapping_or_attr(item, "type")
-        if kind == "program_output" or kind not in _TOOL_CALL_TO_OUTPUT_TYPE.values():
+        if kind in ("program", "program_output") or (
+            kind not in _TOOL_CALL_TO_OUTPUT_TYPE and kind not in _TOOL_CALL_TO_OUTPUT_TYPE.values()
+        ):
             continue
         call_id = get_mapping_or_attr(item, "call_id")
         if isinstance(call_id, str) and call_id:
-            yield call_id
+            yield call_id, kind
         if isinstance(item, LocalShellCallOutput) and item.id != call_id:
-            yield item.id
+            yield item.id, kind
+
+
+def _checked_provider_results(
+    response: ModelResponse, existing_items: Sequence[RunItem]
+) -> dict[str, str]:
+    """A named call owns its ID even while waiting for a hosted result."""
+    calls: dict[str, str] = {}
+    results: dict[str, str] = {}
+    for call_id, kind in _single_result_tools(response.output):
+        target = calls if kind in _TOOL_CALL_TO_OUTPUT_TYPE else results
+        if call_id in target:
+            raise ModelBehaviorError("A tool call ID can have only one call and one result.")
+        target[call_id] = kind
+
+    if calls or results:
+        for call_id, kind in _single_result_tools(item.raw_item for item in existing_items):
+            if call_id in results and kind not in _TOOL_CALL_TO_OUTPUT_TYPE:
+                raise ModelBehaviorError("The provider returned a second tool result.")
+            if call_id in calls:
+                raise ModelBehaviorError("Use a new tool call ID in each model response.")
+            if call_id in results:
+                calls[call_id] = kind
+
+    for call_id, kind in calls.items():
+        if call_id in results and results[call_id] != _TOOL_CALL_TO_OUTPUT_TYPE[kind]:
+            raise ModelBehaviorError("The result does not match the type of the tool call.")
+    return results
 
 
 def _dedupe_processed_response_invocations(
@@ -378,16 +407,11 @@ def _dedupe_processed_response_invocations(
     """Validate and coalesce one response's tool invocations before user callbacks run."""
     # A provider result and a local execution cannot own the same call.
     # Use the wire ID because editor aliases change type during tool routing.
-    supplied_outputs: set[str] = set()
-    if checked_response is not None:
-        for result_id in _single_result_ids(checked_response.output):
-            if result_id in supplied_outputs:
-                raise ModelBehaviorError("The provider returned two results for one tool call.")
-            supplied_outputs.add(result_id)
-        if supplied_outputs and not supplied_outputs.isdisjoint(
-            _single_result_ids(item.raw_item for item in existing_items)
-        ):
-            raise ModelBehaviorError("The provider returned a result for a completed tool call.")
+    supplied_outputs = (
+        _checked_provider_results(checked_response, existing_items)
+        if checked_response is not None
+        else {}
+    )
     deferred_binding_validation_raw_item_ids = deferred_binding_validation_raw_item_ids or set()
     completed_output_keys = {
         output_identity

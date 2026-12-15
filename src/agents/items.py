@@ -63,6 +63,7 @@ from pydantic_core import from_json
 from typing_extensions import assert_never
 
 from . import _debug
+from ._function_tool_arguments import _same_json
 from ._tool_identity import (
     FunctionToolLookupKey,
     get_function_tool_lookup_key,
@@ -908,6 +909,18 @@ def _partial_arguments(arguments: str) -> bool:
     return False
 
 
+def _same_stream_arguments(announced: str, final: str, *, allow_repair: bool) -> bool:
+    if announced == final:
+        return True
+    try:
+        original = from_json(announced, allow_inf_nan=False)
+    except ValueError:
+        return allow_repair and _partial_arguments(announced)
+    # Raw handlers can observe key order even at the root. The invocation
+    # fingerprint sorts keys, so compare the values before checking routing.
+    return _same_json(original, from_json(final, allow_inf_nan=False))
+
+
 def _message_part(part: object) -> tuple[str, str] | None:
     # Annotations and log probabilities can arrive separately from the text.
     # The client can construct the first union member for an unknown type.
@@ -1165,12 +1178,7 @@ class _CheckedStreamOutput:
             item, ResponseFunctionToolCall
         ):
             return False
-        if event.arguments == item.arguments:
-            return True
-        if populated and _partial_arguments(event.arguments):
-            return True
-        announced = item.model_copy(update={"arguments": event.arguments})
-        return tool_invocation_identity(announced) == tool_invocation_identity(item)
+        return _same_stream_arguments(event.arguments, item.arguments, allow_repair=populated)
 
     def _same_item(self, index: int, item: ResponseOutputItem) -> bool:
         previous = self._items[index]
@@ -1181,16 +1189,14 @@ class _CheckedStreamOutput:
         call = self._calls.get(index)
         if call is None:
             return True
-        if _stream_call_identity(item) == call:
-            return True
-        # The terminal response can finish partial JSON. Compare the target
-        # and caller with only that argument restored to its streamed value.
-        if isinstance(
-            previous, (ResponseFunctionToolCall, McpApprovalRequest)
-        ) and _partial_arguments(previous.arguments):
-            original = item.model_copy(update={"arguments": previous.arguments})
-            return tool_invocation_identity(original) == call
-        return False
+        if isinstance(previous, (ResponseFunctionToolCall, McpApprovalRequest)) and isinstance(
+            item, (ResponseFunctionToolCall, McpApprovalRequest)
+        ):
+            if not _same_stream_arguments(previous.arguments, item.arguments, allow_repair=True):
+                return False
+            if previous.arguments != item.arguments:
+                item = item.model_copy(update={"arguments": previous.arguments})
+        return _stream_call_identity(item) == call
 
     def finish(self, response: Response) -> None:
         if self.incomplete:
