@@ -12,6 +12,8 @@ from agents.decorators import input_guardrail, output_guardrail
 from agents.extensions import background
 from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
 
+from .utils.cancellation import task_expecting_cancellation
+
 
 class Watch:
     """A store with a controllable clock. Only a successful exit commits the snapshot."""
@@ -227,8 +229,9 @@ async def test_repeat_cancel_holds_the_reply_claim_until_cleanup_finishes(stage:
         agent = agent.clone(
             model=ScriptedModel([ModelStep.respond(respond)]), input_guardrails=[reject]
         )
-    owner = asyncio.create_task(
-        background.get_or_prepare_reply(agent, transaction=watch.transaction)
+    owner = task_expecting_cancellation(
+        background.get_or_prepare_reply(agent, transaction=watch.transaction),
+        message="disconnect",
     )
     try:
         await asyncio.wait_for(
@@ -241,7 +244,7 @@ async def test_repeat_cancel_holds_the_reply_claim_until_cleanup_finishes(stage:
         assert not done and watch.state.claim is not None
     finally:
         release.set()
-        with pytest.raises(asyncio.CancelledError, match="disconnect"):
+        with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(owner, 3)
     assert closed.is_set() and watch.state.claim is None and watch.state.reply is None
 

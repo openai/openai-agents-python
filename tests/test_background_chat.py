@@ -34,6 +34,8 @@ from agents.extensions.background import run_chat
 from agents.models.multi_provider import MultiProvider
 from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
 
+from .utils.cancellation import task_expecting_cancellation
+
 
 def start(name: str = "billing"):
     return function_call(
@@ -149,7 +151,7 @@ async def test_provider_cleanup_preserves_the_first_cancellation(
             entered.set()
             await asyncio.Event().wait()
 
-    owner = asyncio.create_task(conversation())
+    owner = task_expecting_cancellation(conversation(), message="disconnect")
     try:
         await asyncio.wait_for(entered.wait(), 3)
         owner.cancel("disconnect")
@@ -157,7 +159,7 @@ async def test_provider_cleanup_preserves_the_first_cancellation(
         owner.cancel("shutdown")
     finally:
         release.set()
-        with pytest.raises(asyncio.CancelledError, match="disconnect"):
+        with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(owner, 3)
     assert closed.is_set()
 
@@ -755,7 +757,7 @@ async def test_disconnect_during_input_guardrail_rejection_finishes_cleanup(
             if stream
             else background.prepare_reply(agent, history=[], agent_name="billing", output="Paid.")
         )
-        owner = asyncio.create_task(job)
+        owner = task_expecting_cancellation(job, message="disconnect")
         try:
             await asyncio.wait_for(cleaning.wait(), 3)
             owner.cancel("disconnect")
@@ -765,7 +767,7 @@ async def test_disconnect_during_input_guardrail_rejection_finishes_cleanup(
             release.set()
             if not cleaning.is_set():
                 owner.cancel("disconnect")
-            with pytest.raises(asyncio.CancelledError, match="disconnect"):
+            with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(owner, 3)
     assert closed.is_set() and not channel.replies
     assert len(model.calls) == (1 if provider else 0)
@@ -807,10 +809,9 @@ async def test_cancelled_run_cannot_use_a_late_model_response(mode: str, late: s
 
     async def late_response(call: ModelCall):
         started.set()
-        try:
+        # Simulate a provider that still returns a result after cancellation.
+        with suppress(asyncio.CancelledError):
             await cleaning.wait()
-        except asyncio.CancelledError:
-            pass
         returned.set()
         if late == "timeout":
             raise TimeoutError("Transport shut down")
@@ -866,14 +867,14 @@ async def test_cancelled_run_cannot_use_a_late_model_response(mode: str, late: s
                     agent, history=[], agent_name="stock", output="Ready."
                 )
             )
-            owner = asyncio.create_task(work)
+            owner = task_expecting_cancellation(work, message="disconnect")
             await asyncio.wait_for(started.wait(), 3)
             if during_cleanup:
                 with pytest.raises(RuntimeError, match="Input check failed"):
                     await asyncio.wait_for(owner, 3)
             else:
                 owner.cancel("disconnect")
-                with pytest.raises(asyncio.CancelledError, match="disconnect"):
+                with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(owner, 3)
             assert not channel.replies
     assert len(model.calls) == 1 and not dispatched.is_set()
@@ -1018,11 +1019,10 @@ async def test_disconnect_stops_billing_before_channel_cleanup_finishes(stage: s
 
     async def billing(call: ModelCall):
         started.set()
-        try:
+        with suppress(asyncio.CancelledError):
             await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            closed.set()
-            return [function_call("lookup", {}, call_id="late")]
+        closed.set()
+        return [function_call("lookup", {}, call_id="late")]
 
     async def incoming() -> AsyncIterator[str]:
         yield "Check my bill."
@@ -1048,7 +1048,7 @@ async def test_disconnect_stops_billing_before_channel_cleanup_finishes(stage: s
     supervisor = ScriptedModel([[start()], [assistant_message("Checking.")]])
     specialist = ScriptedModel([ModelStep.respond(billing), [assistant_message("Paid.")]])
     with closing(SQLiteSession("customer")) as session:
-        owner = asyncio.create_task(
+        owner = task_expecting_cancellation(
             run_chat(
                 Agent(name="assistant", model=supervisor),
                 [Agent(name="billing", model=specialist, tools=[lookup])],
@@ -1057,7 +1057,8 @@ async def test_disconnect_stops_billing_before_channel_cleanup_finishes(stage: s
                 send_text=send,
                 finish_reply=finish,
                 max_tasks=1,
-            )
+            ),
+            message="disconnect",
         )
         try:
             await asyncio.wait_for(ready.wait(), 3)
@@ -1068,7 +1069,7 @@ async def test_disconnect_stops_billing_before_channel_cleanup_finishes(stage: s
             release.set()
             if not ready.is_set():
                 owner.cancel("disconnect")
-            with pytest.raises(asyncio.CancelledError, match="disconnect"):
+            with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(owner, 3)
     assert calls == (["write"] if stage == "write" else ["write", "playback"])
     assert len(specialist.calls) == 1
@@ -1178,7 +1179,7 @@ async def test_disconnect_waits_for_cleanup_even_on_repeat_cancel(
         supervisor = Agent(name="assistant", model=ScriptedModel([[assistant_message("Ready.")]]))
     channel = Channel(2)
     with closing(SQLiteSession("customer")) as session:
-        owner = asyncio.create_task(
+        owner = task_expecting_cancellation(
             run_chat(
                 supervisor,
                 [Agent(name="billing", model=model, tools=[lookup])],
@@ -1187,7 +1188,8 @@ async def test_disconnect_waits_for_cleanup_even_on_repeat_cancel(
                 send_text=channel.send_text,
                 finish_reply=wait_for_disconnect if stage == "playback" else channel.finish_reply,
                 max_tasks=1,
-            )
+            ),
+            message="disconnect",
         )
         try:
             await asyncio.wait_for(started.wait(), timeout=5)
@@ -1201,7 +1203,7 @@ async def test_disconnect_waits_for_cleanup_even_on_repeat_cancel(
             done, _ = await asyncio.wait({owner}, timeout=0.05)
             assert not done
             release.set()
-            with pytest.raises(asyncio.CancelledError, match="disconnect"):
+            with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(owner, timeout=5)
             assert cleaned.is_set()
             assert closed_after_cleanup == [True]

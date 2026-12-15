@@ -61,6 +61,7 @@ from agents.tool_context import ToolContext
 
 from .mcp.helpers import FakeMCPServer
 from .model_test_helpers import get_response_obj
+from .utils.cancellation import task_expecting_cancellation
 
 _T = TypeVar("_T")
 _key = Conversation("customer", "chat")
@@ -1106,7 +1107,7 @@ async def test_only_shutdown_before_the_deadline_allows_recovery(stop_during: st
     )
     client = chat(service)
     task_id = await client.start("stock", "Check", request_id="watch", notify_parent=False)
-    worker = asyncio.create_task(service.run_once())
+    worker = task_expecting_cancellation(service.run_once(), message="shutdown")
     try:
         await asyncio.wait_for(started.wait(), 3)
         if timeout_first:
@@ -1119,7 +1120,7 @@ async def test_only_shutdown_before_the_deadline_allows_recovery(stop_during: st
         assert not done
     finally:
         release.set()
-        with pytest.raises(asyncio.CancelledError, match="shutdown"):
+        with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(worker, 3)
     assert closed.is_set()
     store.now += 40
@@ -1546,7 +1547,7 @@ async def test_shutdown_during_lease_failure_cleanup_stops_the_worker() -> None:
         poll_interval=0.01,
     )
     await chat(service).start("stock", "Check", request_id="watch", notify_parent=False)
-    worker = asyncio.create_task(service.run_worker(concurrency=1))
+    worker = task_expecting_cancellation(service.run_worker(concurrency=1), message="shutdown")
     try:
         await asyncio.wait_for(cleaning.wait(), 3)
         worker.cancel("shutdown")
@@ -1555,7 +1556,7 @@ async def test_shutdown_during_lease_failure_cleanup_stops_the_worker() -> None:
         release.set()
         if not cleaning.is_set():
             worker.cancel()
-        with pytest.raises(asyncio.CancelledError, match="shutdown"):
+        with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(worker, 3)
     assert closed.is_set()
 
@@ -1586,7 +1587,7 @@ async def test_worker_shutdown_drains_delivery_cleanup_once(order: str) -> None:
     )
     await chat(service).start("stock", "Check", request_id="watch")
     assert await service.run_once() and await service.run_once()
-    worker = asyncio.create_task(service.run_worker(concurrency=2))
+    worker = task_expecting_cancellation(service.run_worker(concurrency=2), message="shutdown")
     try:
         await asyncio.wait_for(started.wait(), 3)
         if order != "timeout_first":
@@ -1604,7 +1605,7 @@ async def test_worker_shutdown_drains_delivery_cleanup_once(order: str) -> None:
         release.set()
         if not started.is_set():
             worker.cancel()
-        with pytest.raises(asyncio.CancelledError, match="shutdown"):
+        with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(worker, 3)
     assert closed.is_set()
 
