@@ -83,7 +83,26 @@ Save the text under the customer's watch ID. Recheck access, consent and stock b
 
 ### Share one reply across devices
 
-Run `uv run python examples/agent_patterns/background_reconnect.py` without an API key. [The example](./background_reconnect.py) uses two SQLite connections for a phone and a tablet. Both reconnect to the same watch. The inbox accepts one alert, even when a device retries.
+#### Use the SQLite inbox
+
+If your workers share a SQLite file on one host, the optional `SQLiteReplyInbox` can prepare the reply and save one message per customer and watch. Run [the two-device example](./background_reconnect.py) without an API key using `uv run python examples/agent_patterns/background_reconnect.py`.
+
+```python
+from agents.extensions.sqlite_reply_inbox import SQLiteReplyInbox
+
+inbox = SQLiteReplyInbox(db_path, account_id=customer, session_id=chat)
+message = await inbox.publish(supervisor, result_id=watch_id, load=load_watch)
+```
+
+Take `customer` from the signed-in session. In `load_watch(cursor)`, check ownership, consent, current inventory and whether the chat is idle. Return `None` if a check fails. Otherwise, return `ReplyInput(agent_name="Inventory", output=stock_notice, history=history)`. Import `ReplyInput` from the same module. The SDK calls your loader on a worker thread before preparation, before saving and before accepting the message. Keep the loader short. Read through the supplied SQLite cursor without ending the transaction.
+
+Use the same watch ID on every device. The inbox binds it to one chat and `ReplyInput.revision`. Change the revision when the supervisor, context or approval policy changes. If saved inputs or the revision no longer match, `publish()` returns `None`. Use a new ID only for a newly approved alert.
+
+Render `message.text` once under `message.id`. Only the first successful acceptance sets `message.is_new`. A worker can die before returning that flag. To restore an accepted message even after stock changes, use `await inbox.get(watch_id, can_read=can_read_chat)`. In `can_read_chat(cursor)`, return `True` only if the customer can still read this chat.
+
+The inbox stores reply text and keys in `agent_reply_inbox`. Keep that row as long as a worker might retry. This adapter does not schedule jobs, write to the SDK session or send push notifications. An external receiver must deduplicate by account and message ID.
+
+#### Use another store
 
 ```python
 text = await background.get_or_prepare_reply(supervisor, transaction=transaction)
@@ -91,14 +110,16 @@ text = await background.get_or_prepare_reply(supervisor, transaction=transaction
 
 Provide a zero-argument async context manager for one customer, chat and approved result. The SDK opens it to claim work, then again to save the reply. It waits and runs the model outside the transaction.
 
-1. Make each read and update atomic across workers. The example uses `BEGIN IMMEDIATE`. A lock in one Python process cannot protect a second process.
+1. Make each read and update atomic across workers. A lock in one Python process cannot protect a second process.
 2. Check identity, consent, stock and whether the chat is idle on every read. Yield `None` if a check fails. Mark the chat busy as soon as a new turn starts.
 3. Otherwise, yield a fresh `background.ReplyState` with the approved agent name, output, JSON-compatible history and current store time in seconds. Load the saved `reply`, `input_hash`, `claim` and `claim_until`, or use their defaults for a new record.
 4. Commit changes to those four fields together on normal exit. Roll back on error and propagate failures. Let only the SDK populate these fields. A saved reply skips the model and guardrails. Use a new record if the inputs, supervisor, context or approval policy change.
 
 The helper returns saved text, or `None` if the result is unavailable, the inputs changed or the worker lost its claim. Send only saved text. Recheck eligibility when the inbox accepts the message and use the same delivery key on retries.
 
-If a worker dies before saving, another can take over when the claim expires. Set `lease_seconds` (default 120) longer than a normal preparation. A crash or slow run can cost a second preparation. An expired worker cannot save its answer. If the worker dies **after** saving, a retry reuses the saved reply.
+#### Recover after a worker stops
+
+With either store, if a worker dies before saving, another can take over when the claim expires. Set `lease_seconds` (default 120) longer than a normal preparation. A crash or slow run can cost a second preparation. An expired worker cannot save its answer. If the worker dies **after** saving, a retry reuses the saved reply.
 
 ## Forcing tool use
 

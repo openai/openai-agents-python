@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial, wraps
 from hashlib import sha256
 from types import TracebackType
-from typing import Any, Generic, Literal, ParamSpec, TypeVar, cast
+from typing import Any, Generic, Literal, ParamSpec, Protocol, TypeVar, cast
 from uuid import uuid4
 
 from pydantic import TypeAdapter
@@ -607,33 +607,65 @@ async def get_or_prepare_reply(
     deduplicate by result ID at delivery. This helper never sends a message
     or writes to the session.
     """
+
+    async def update(action: Callable[[ReplyState], _T]) -> _T | None:
+        async with transaction() as state:
+            return action(state) if state is not None else None
+
+    return await _coordinate_reply(
+        supervisor,
+        update=update,
+        lease_seconds=lease_seconds,
+        context=context,
+        run_config=run_config,
+    )
+
+
+class _ReplyUpdate(Protocol):
+    """Apply one synchronous change and commit it before returning its result."""
+
+    async def __call__(self, action: Callable[[ReplyState], _T], /) -> _T | None: ...
+
+
+async def _coordinate_reply(
+    supervisor: Agent[TContext],
+    *,
+    update: _ReplyUpdate,
+    release_claim: Callable[[str], Awaitable[None]] | None = None,
+    lease_seconds: float,
+    context: TContext | None,
+    run_config: RunConfig | dict[str, Any] | None,
+) -> str | None:
     if isinstance(lease_seconds, bool) or not math.isfinite(lease_seconds) or lease_seconds <= 0:
         raise UserError("lease_seconds must be finite and positive.")
-    inputs = None
-    token = None
+    inputs: str | None = None
+    token: str | None = None
+
+    def claim(state: ReplyState) -> ReplyState | str | None:
+        nonlocal inputs, token
+        observed = state._input_hash()
+        if inputs is not None and observed != inputs:
+            return None
+        inputs = observed
+        if state.reply is not None:
+            return state.reply if state.input_hash == inputs else None
+        if state.claim is None or state.claim_until <= state.now:
+            until = state.now + lease_seconds
+            if not math.isfinite(until) or until <= state.now:
+                raise UserError("lease_seconds must advance the store clock to a finite time.")
+            token = state.claim = uuid4().hex
+            state.claim_until = until
+        return state
+
     try:
         delay = 0.1
         while True:
-            async with transaction() as state:
-                if state is None:
-                    return None
-                observed = state._input_hash()
-                if inputs is not None and observed != inputs:
-                    return None
-                inputs = observed
-                if state.reply is not None:
-                    return state.reply if state.input_hash == inputs else None
-                if state.claim is None or state.claim_until <= state.now:
-                    until = state.now + lease_seconds
-                    if not math.isfinite(until) or until <= state.now:
-                        raise UserError(
-                            "lease_seconds must advance the store clock to a finite time."
-                        )
-                    token = state.claim = uuid4().hex
-                    state.claim_until = until
-                    break
-                remaining = state.claim_until - state.now
-            await asyncio.sleep(min(delay, remaining))
+            state = await update(claim)
+            if state is None or isinstance(state, str):
+                return state
+            if token is not None:
+                break
+            await asyncio.sleep(min(delay, state.claim_until - state.now))
             delay = min(delay * 2, 0.5)
 
         text = await prepare_reply(
@@ -645,8 +677,8 @@ async def get_or_prepare_reply(
             run_config=run_config,
         )
 
-        async with transaction() as current:
-            if current is None or current.claim != token:
+        def save(current: ReplyState) -> str | None:
+            if current.claim != token:
                 return None
             valid = current.claim_until > current.now and current._input_hash() == inputs
             current.claim, current.claim_until = None, 0
@@ -654,19 +686,34 @@ async def get_or_prepare_reply(
                 return None
             current.reply, current.input_hash = text, inputs
             return text
+
+        saved = await update(save)
     except BaseException:
         # Either transaction can fail after commit. Release only our claim
         # and preserve the original error. If the store is down, the claim expires.
-        async def release() -> None:
+        def release(current: ReplyState) -> None:
+            if current.claim == token:
+                current.claim, current.claim_until = None, 0
+
+        async def cleanup() -> None:
             with suppress(Exception):
-                async with transaction() as current:
-                    if current is not None and current.claim == token:
-                        current.claim, current.claim_until = None, 0
+                await update(release)
 
         if token is not None:
-            with suppress(asyncio.CancelledError):
-                await _drain({asyncio.create_task(release())})
+            with suppress(asyncio.CancelledError, Exception):
+                if release_claim is None:
+                    await _drain({asyncio.create_task(cleanup())})
+                else:
+                    # SQLite waits on the worker itself. A separate cleanup task
+                    # could be cancelled before it starts at event loop shutdown.
+                    await release_claim(token)
         raise
+
+    # A store that owns the claim can release it even when the source is no
+    # longer available to save(). An app transaction can only yield None.
+    if saved is None and release_claim is not None:
+        await release_claim(token)
+    return saved
 
 
 async def _send_reply(
