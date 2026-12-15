@@ -34,6 +34,7 @@ from agents import (
     RunResult,
     RunResultStreaming,
     Session,
+    Tool,
     ToolExecutionConfig,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrail,
@@ -377,8 +378,9 @@ async def test_prefetched_tool_rechecks_enablement_after_binding_agent_policy(
         assert not server.tool_calls and len(model.calls) == 1
 
 
+@pytest.mark.parametrize("source", ["configured", "discovered"])
 @pytest.mark.parametrize("allow", [False, True])
-async def test_native_tool_waits_for_function_batch_admission(allow: bool) -> None:
+async def test_native_tool_waits_for_function_batch_admission(source: str, allow: bool) -> None:
     events: list[str] = []
     native, call = _native_tool("custom", None, events)
 
@@ -394,10 +396,18 @@ async def test_native_tool_waits_for_function_batch_admission(allow: bool) -> No
     async def lookup() -> None:
         events.append("lookup")
 
+    class DynamicAgent(Agent[Any]):
+        async def get_all_tools(self, run_context: RunContextWrapper[Any]) -> list[Tool]:
+            return [*await super().get_all_tools(run_context), lookup]
+
     model = ScriptedModel(
         [[function_call("lookup", {}, call_id="one"), call], [assistant_message("done")]]
     )
-    agent = Agent[Any](name="Service", model=model, tools=[lookup, native])
+    agent = (
+        DynamicAgent(name="Service", model=model, tools=[native])
+        if source == "discovered"
+        else Agent[Any](name="Service", model=model, tools=[lookup, native])
+    )
     run = run_text(agent, "Check", history=[], session_id="case", view={}, tools=[])
     if allow:
         assert (await run)[0] == "done"

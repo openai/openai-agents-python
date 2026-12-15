@@ -187,21 +187,27 @@ def _check_chat_choices(response: ChatCompletion | ChatCompletionChunk) -> str |
     return reason if reason in ("stop", "length", "tool_calls", "function_call") else None
 
 
+def _has_complete_response(response: Response) -> bool:
+    return (
+        not _response_is_incomplete(response)
+        and isinstance(getattr(response, "id", None), str)
+        and bool(response.id.strip())
+        and isinstance(getattr(response, "output", None), list)
+    )
+
+
 def _reported_usage(response: Response | ChatCompletion | ChatCompletionChunk) -> Usage | None:
     """Validate counters independently. The provider may report usage on invalid output."""
     raw = getattr(response, "usage", None)
     if raw is None:
         # Preserve an adapter's completed request if a later check or read fails.
         # A same-named field in the provider payload lives in Pydantic extras.
-        if isinstance(response, Response):
-            if (
-                _REQUEST_WITHOUT_USAGE_ATTR in vars(response)
-                and not _response_is_incomplete(response)
-                and isinstance(getattr(response, "id", None), str)
-                and response.id.strip()
-                and isinstance(getattr(response, "output", None), list)
-            ):
-                return Usage(requests=_requests_for_response_without_usage(response))
+        if (
+            isinstance(response, Response)
+            and _REQUEST_WITHOUT_USAGE_ATTR in vars(response)
+            and _has_complete_response(response)
+        ):
+            return Usage(requests=_requests_for_response_without_usage(response))
         return None
     try:
         data = raw.model_dump(warnings=False)
@@ -456,13 +462,16 @@ class _ProviderCheck:
         try:
             usage = _reported_usage(response)
         except TurnRejected:
-            # Chat can report a finished choice and invalid counters in the same chunk.
-            if not isinstance(response, Response) and _check_chat_choices(response) in (
-                "stop",
-                "tool_calls",
-                "content_filter",
-            ):
-                self.response_completed = True
+            # Invalid counters do not erase a confirmed request or an earlier report.
+            if isinstance(response, Response):
+                completed = self.response_completed and _has_complete_response(response)
+            else:
+                reason = _check_chat_choices(response)
+                completed = reason is not None
+                if reason in ("stop", "tool_calls", "content_filter"):
+                    self.response_completed = True
+            if completed and self.usage is None:
+                self.usage = Usage(requests=1)
             raise
         if usage is not None and (self.usage is None or response.usage is not None):
             self.usage = usage

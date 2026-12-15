@@ -947,6 +947,20 @@ def _message_part(part: object) -> tuple[str, str] | None:
     return None
 
 
+def _text_layout(item: ResponseOutputMessage | ResponseReasoningItem) -> tuple[bool, int]:
+    if isinstance(item, ResponseReasoningItem):
+        return False, len(item.summary)
+    return item.phase == "commentary", len(item.content)
+
+
+def _public_part(item: ResponseOutputItem, position: int) -> tuple[str, str] | None:
+    if isinstance(item, ResponseOutputMessage):
+        return _message_part(item.content[position])
+    if isinstance(item, ResponseReasoningItem):
+        return "summary_text", item.summary[position].text
+    return None
+
+
 class _CheckedStreamOutput:
     """Keep completion evidence and fallback output local to one provider attempt."""
 
@@ -957,7 +971,7 @@ class _CheckedStreamOutput:
         self._done: dict[int, ResponseOutputItem] = {}
         self._calls: dict[int, tuple[str, str, str] | str] = {}
         self._targets: dict[int, dict[str, str]] = {}
-        self._messages: dict[int, tuple[bool, int]] = {}
+        self._text_layouts: dict[int, tuple[bool, int]] = {}
         self._parts: dict[tuple[int, int], tuple[str, str]] = {}
         self._completions: list[tuple[int, ResponseStreamEvent]] = []
         self._final_ids: dict[int, str] = {}
@@ -1035,10 +1049,11 @@ class _CheckedStreamOutput:
         if call is None and is_tool_invocation_type(item.type):
             self.incomplete = True
             return
-        if isinstance(item, ResponseOutputMessage):
-            self._messages[index] = (item.phase == "commentary", len(item.content))
-            for position, part in enumerate(item.content):
-                self._record_part(index, position, _message_part(part))
+        if isinstance(item, (ResponseOutputMessage, ResponseReasoningItem)):
+            layout = _text_layout(item)
+            self._text_layouts[index] = layout
+            for position in range(layout[1]):
+                self._record_part(index, position, _public_part(item, position))
         self._items[index] = item
         if call is not None:
             # Only a populated terminal response can confirm repaired arguments.
@@ -1117,13 +1132,18 @@ class _CheckedStreamOutput:
             self._observe_command(index, event)
         if completion:
             self._bind_id(index, getattr(event, "item_id", None))
-            part = _message_part(
-                event.part if isinstance(event, ResponseContentPartDoneEvent) else event
-            )
-            if part is not None:
-                self._record_part(index, getattr(event, "content_index", None), part)
+            if event.type == "response.reasoning_summary_text.done":
+                self._record_part(index, event.summary_index, ("summary_text", event.text))
+            elif event.type == "response.reasoning_summary_part.done":
+                self._record_part(index, event.summary_index, ("summary_text", event.part.text))
             else:
-                self._completions.append((index, event.model_copy()))
+                part = _message_part(
+                    event.part if isinstance(event, ResponseContentPartDoneEvent) else event
+                )
+                if part is not None:
+                    self._record_part(index, getattr(event, "content_index", None), part)
+                else:
+                    self._completions.append((index, event.model_copy()))
         if item is not None:
             self._observe_item(index, item, done=done)
         elif binds_target:
@@ -1150,8 +1170,8 @@ class _CheckedStreamOutput:
         if event.type.endswith((".completed", ".failed")):
             return _stream_status(item) == event.type.rsplit(".", 1)[1]
         if isinstance(item, ResponseReasoningItem):
-            # A final reasoning item can omit its private content.
-            return True
+            # Public summaries are checked by position. Private content can be omitted.
+            return event.type in ("response.reasoning_text.done", "response.content_part.done")
         if event.type == "response.code_interpreter_call_code.done":
             return isinstance(item, ResponseCodeInterpreterToolCall) and item.code == event.code
         if event.type == "response.shell_call_output_content.done":
@@ -1190,8 +1210,8 @@ class _CheckedStreamOutput:
         previous = self._items[index]
         if previous.type != item.type:
             return False
-        if isinstance(item, ResponseOutputMessage):
-            return self._messages.get(index) == (item.phase == "commentary", len(item.content))
+        if isinstance(item, (ResponseOutputMessage, ResponseReasoningItem)):
+            return self._text_layouts.get(index) == _text_layout(item)
         call = self._calls.get(index)
         if call is None:
             return True
@@ -1245,11 +1265,7 @@ class _CheckedStreamOutput:
                 if position >= count:
                     self.incomplete = True
             for (index, position), part in self._parts.items():
-                message = response.output[index]
-                if (
-                    not isinstance(message, ResponseOutputMessage)
-                    or _message_part(message.content[position]) != part
-                ):
+                if _public_part(response.output[index], position) != part:
                     self.incomplete = True
             if (
                 len(set(self._final_ids.values())) != len(self._final_ids)

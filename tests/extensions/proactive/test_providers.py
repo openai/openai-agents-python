@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import aclosing, nullcontext
 from copy import copy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, cast, get_args
@@ -686,9 +686,24 @@ async def test_named_chat_function_can_finish_with_stop_until_choice_resets(tmp_
     assert visits == ["Paris"]
 
 
+class _CopyingChat(OpenAIChatCompletionsModel):
+    """Forward settings but reconstruct the response from public fields."""
+
+    async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+        result = await super().get_response(*args, **kwargs)
+        return replace(result, request_id="wrapped")
+
+    async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        async for event in super().stream_response(*args, **kwargs):
+            if isinstance(event, ResponseCompletedEvent):
+                event = ResponseCompletedEvent.model_validate(event.model_dump())
+            yield event
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("reason", ["length", None, "content_filter:SAFETY"])
 async def test_truncated_function_call_cannot_execute_a_host_tool(
-    tmp_path: Path, reason: str | None
+    tmp_path: Path, reason: str | None, wrapped: bool
 ) -> None:
     def respond(request: httpx2.Request) -> httpx2.Response:
         chat = _chat_completion_with_tool_call(thought_signature="test").model_dump(mode="json")
@@ -703,9 +718,8 @@ async def test_truncated_function_call_cannot_execute_a_host_tool(
     async with AsyncOpenAI(
         api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
     ) as client:
-        agent = Agent[Any](
-            name="Support", model=OpenAIChatCompletionsModel("test", client), tools=[get_weather]
-        )
+        adapter = _CopyingChat if wrapped else OpenAIChatCompletionsModel
+        agent = Agent[Any](name="Support", model=adapter("test", client), tools=[get_weather])
         with pytest.raises(TurnRejected):
             await assistant.run(agent, "weather", scope=OWNER, channel="chat", request_id="one")
     assert not await assistant.history(OWNER, "chat")
@@ -3093,7 +3107,7 @@ async def test_websocket_dispatch_rejection_bypasses_retry(
 
 
 @pytest.mark.parametrize("grouped", [False, True])
-@pytest.mark.parametrize("event", ["error", "malformed", "completed"])
+@pytest.mark.parametrize("event", ["error", "malformed", "completed", "invalid_usage"])
 async def test_websocket_close_signal_protects_the_frame_and_keeps_usage(
     tmp_path: Path, grouped: bool, event: str
 ) -> None:
@@ -3102,10 +3116,12 @@ async def test_websocket_close_signal_protects_the_frame_and_keeps_usage(
     contexts: list[AgentHookContext[Any]] = []
     signal = BaseExceptionGroup("Stopped", [asyncio.CancelledError(), ValueError("host")])
     frame = json.dumps({"type": "error", "error": {"message": "private-marker"}})
-    if event == "completed":
+    if event in ("completed", "invalid_usage"):
         body = get_response_obj([assistant_message("done")]).model_dump(mode="json")
         body["status"] = "completed"
         body["usage"].update(input_tokens=7, output_tokens=5, total_tokens=12)
+        if event == "invalid_usage":
+            body["usage"]["total_tokens"] = "invalid"
         frame = json.dumps({"type": "response.completed", "sequence_number": 1, "response": body})
     elif event == "malformed":
         frame = frame[:-1]
@@ -3158,9 +3174,8 @@ async def test_websocket_close_signal_protects_the_frame_and_keeps_usage(
     assert error.__context__ is None
     assert aborted == [True]
     (context,) = contexts
-    assert (context.usage.requests, context.usage.total_tokens) == (
-        (1, 12) if event == "completed" else (0, 0)
-    )
+    assert context.usage.requests == int(event in ("completed", "invalid_usage"))
+    assert context.usage.total_tokens == (12 if event == "completed" else 0)
     assert not await app.history(OWNER, "chat")
 
 
@@ -3250,6 +3265,10 @@ async def test_websocket_errors_protect_request_data_and_preserve_retry_advice(
         ("chat_no_finish", False, (2, [])),
         ("chat_ambiguous_finish", False, (2, [])),
         ("chat_negative_index", False, (2, [])),
+        ("invalid_usage", False, (3, [])),
+        ("chat_invalid_usage", False, (3, [])),
+        ("stream_invalid_usage", False, (3, [])),
+        ("chat_stream_invalid_usage", False, (3, [])),
         ("arguments", False, (3, [])),
         ("arguments", True, (4, [0, 0])),
     ],
@@ -3267,6 +3286,8 @@ async def test_rejected_child_with_an_unreported_attempt(
         "chat_missing_delta",
         "chat_no_finish",
         "chat_ambiguous_finish",
+        "stream_invalid_usage",
+        "chat_stream_invalid_usage",
     )
     requests: list[httpx2.Request] = []
     reports: list[tuple[int, list[int]]] = []
@@ -3293,6 +3314,14 @@ async def test_rejected_child_with_an_unreported_attempt(
         requests.append(request)
         if retry and len(requests) == 1:
             raise httpx2.ConnectError("offline", request=request)
+        if failure.endswith("invalid_usage"):
+            if adapter is OpenAIChatCompletionsModel:
+                body = _chat_completion("done").model_dump(mode="json")
+            else:
+                body = get_response_obj([assistant_message("done")]).model_dump(mode="json")
+                body["status"] = "completed"
+            body["usage"]["total_tokens"] = "invalid"
+            return _as_stream(body) if stream else httpx2.Response(200, json=body)
         if failure == "chat_cancel":
             return _broken_stream("cancel", reported=reported)
         if failure == "error":
@@ -3532,9 +3561,13 @@ async def test_agent_tool_cannot_share_a_server_conversation(tmp_path: Path, str
     assert not sent
 
 
+@pytest.mark.parametrize("adapter", [OpenAIChatCompletionsModel, _CopyingChat])
 @pytest.mark.parametrize("finish", ["length", "content_filter", "function_call", "tool_calls"])
 async def test_partial_chat_answer_cannot_commit_a_proposal(
-    tmp_path: Path, finish: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    adapter: type[OpenAIChatCompletionsModel],
+    finish: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
     requests: list[dict[str, Any]] = []
@@ -3582,7 +3615,7 @@ async def test_partial_chat_answer_cannot_commit_a_proposal(
     async with AsyncOpenAI(
         api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
     ) as client:
-        config = RunConfig(model=OpenAIChatCompletionsModel("test", client), tracing_disabled=True)
+        config = RunConfig(model=adapter("test", client), tracing_disabled=True)
         ordinary = await Runner.run(agent, "hello", run_config=config)
         assert ordinary.final_output == "Try restarting your"
         assert "_provider_incomplete" not in asdict(ordinary.raw_responses[0])
@@ -3896,6 +3929,7 @@ async def test_litellm_runs_normally_but_cannot_supply_checked_answers(
         "response_stream_repeated",
         "response_stream_late_item",
         "length",
+        "wrapped_length",
         "content_filter",
         "tool_calls",
         "split_tool_calls",
@@ -3965,7 +3999,7 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         choice = {
             "index": 0,
             "delta": {"role": "assistant", "tool_calls": [call]},
-            "finish_reason": None if source.endswith("eof") else source,
+            "finish_reason": None if source.endswith("eof") else source.removeprefix("wrapped_"),
         }
         chunk = {
             "id": "reply",
@@ -4056,6 +4090,8 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
             child_model = ScriptedModel([ModelStep.stream([completed, completed])])
         elif source.startswith("response_"):
             child_model = OpenAIResponsesModel("test", client)
+        elif source == "wrapped_length":
+            child_model = _CopyingChat("test", client)
         else:
             child_model = OpenAIChatCompletionsModel(
                 "test",
@@ -4114,6 +4150,11 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_refusal_part", False, False),
         ("terminal_text_part", True, False),
         ("terminal_refusal", True, False),
+        ("terminal_summary_text", False, False),
+        ("terminal_summary_part", True, False),
+        ("terminal_summary_snapshot", False, False),
+        ("terminal_summary_item", False, False),
+        ("terminal_summary_match", True, True),
         ("terminal_trailing_input", False, False),
         ("terminal_malformed_item", True, False),
         ("terminal_short_escape", False, False),
@@ -4479,6 +4520,38 @@ async def test_child_stream_requires_one_consistent_tool_completion(
             }
         ]
         terminal["output"].append(message)
+    if case.startswith("terminal_summary_"):
+        first_part = {"type": "summary_text", "text": "Checking times"}
+        next_part = {"type": "summary_text", "text": "Comparing routes"}
+        reasoning = {
+            "type": "reasoning",
+            "id": "r1",
+            "status": "completed",
+            "summary": [first_part, next_part],
+        }
+        terminal["output"] = [reasoning, call]
+        slot = {"item_id": "r1", "output_index": 0, "summary_index": 1}
+        if case == "terminal_summary_text":
+            variants[case] = [
+                {**slot, "type": "response.reasoning_summary_text.done", "text": first_part["text"]}
+            ]
+        elif case == "terminal_summary_part":
+            variants[case] = [
+                {**slot, "type": "response.reasoning_summary_part.done", "part": next_part}
+            ]
+            reasoning["summary"] = [first_part]
+        elif case == "terminal_summary_snapshot":
+            earlier = {**reasoning, "summary": [first_part]}
+            variants[case] = [{**snapshot, "response": {**terminal, "output": [earlier]}}]
+        else:
+            announced = {
+                **reasoning,
+                "content": [{"type": "reasoning_text", "text": "private"}],
+                "encrypted_content": "opaque",
+            }
+            variants[case] = [{**done, "item": announced}]
+            if case == "terminal_summary_item":
+                reasoning["summary"] = [next_part, first_part]
     if case == "terminal_reused_id":
         variants[case] = [done]
         first = {**call}

@@ -1638,11 +1638,11 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                         if check is not None and is_terminal_event:
                             # A direct request can time out while closing the socket.
                             # Capture the report while the terminal frame is still available.
-                            check(
-                                event.response
-                                if isinstance(event, ResponseCompletedEvent)
-                                else event
-                            )
+                            if isinstance(event, ResponseCompletedEvent):
+                                check.response_completed = True
+                                check(event.response)
+                            else:
+                                check(event)
                         yield event
 
                         if is_terminal_event:

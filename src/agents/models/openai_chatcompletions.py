@@ -26,7 +26,7 @@ from .. import _debug
 from ..agent_output import AgentOutputSchemaBase
 from ..exceptions import ModelBehaviorError, UserError
 from ..handoffs import Handoff
-from ..items import ModelResponse, TResponseInputItem, TResponseStreamEvent
+from ..items import ModelResponse, TResponseInputItem, TResponseStreamEvent, _response_is_incomplete
 from ..logger import log_model_action_debug, logger
 from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest
 from ..tool import Tool
@@ -450,7 +450,18 @@ class OpenAIChatCompletionsModel(Model):
             if logprob_models:
                 self._attach_logprobs_to_output(items, logprob_models)
 
-            result = ModelResponse(
+            if check is not None:
+                # A wrapper can copy or serialize the result before Runner sees it.
+                if not ChatCmplHelpers._matches_finish_reason(
+                    getattr(first_choice, "finish_reason", None),
+                    items,
+                    filtered=content_filter_refusal is not None,
+                    forced_name=forced_name,
+                ):
+                    check(None)
+                check.response_completed = True
+
+            return ModelResponse(
                 output=items,
                 usage=usage,
                 response_id=None,
@@ -462,17 +473,7 @@ class OpenAIChatCompletionsModel(Model):
                     if model_settings.preserve_raw_usage is True
                     else None
                 ),
-            )._with_provider_status(
-                incomplete=not ChatCmplHelpers._matches_finish_reason(
-                    getattr(first_choice, "finish_reason", None),
-                    items,
-                    filtered=content_filter_refusal is not None,
-                    forced_name=forced_name,
-                )
             )
-            if check is not None and not result._provider_incomplete:
-                check.response_completed = True
-            return result
 
     @staticmethod
     def _attach_stream_request_id(response: Response, stream: Any) -> None:
@@ -608,6 +609,9 @@ class OpenAIChatCompletionsModel(Model):
                 ):
                     if chunk.type == "response.completed":
                         final_response = chunk.response
+                        if check is not None and _response_is_incomplete(final_response):
+                            check.response_completed = False
+                            check(None)
                         yielded_terminal_event = True
                         # Populate the span before yielding, because a caller that stops
                         # consuming at the terminal event closes this generator and never

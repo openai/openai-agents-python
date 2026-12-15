@@ -645,10 +645,16 @@ def maybe_reset_tool_choice(
 async def resolve_enabled_function_tools(
     agent: Agent[Any],
     context_wrapper: RunContextWrapper[Any],
+    *,
+    selected: Sequence[FunctionTool] = (),
 ) -> list[FunctionTool]:
     """Resolve enabled function tools without triggering MCP tool discovery."""
 
     function_tools = [tool for tool in agent.tools if isinstance(tool, FunctionTool)]
+    if selected:
+        # Check configured and discovered functions together, once per source.
+        function_tools.extend(selected)
+        function_tools = list({id(tool): tool for tool in function_tools}.values())
     if not function_tools:
         return []
 
@@ -1724,35 +1730,36 @@ class _FunctionToolBatchExecutor:
     ) -> tuple[
         list[FunctionToolResult], list[ToolInputGuardrailResult], list[ToolOutputGuardrailResult]
     ]:
+        checked = self.config.call_model_input_filter
+        selections = []
+        if isinstance(checked, _CheckedInputFilter):
+            selections = [
+                TurnFunction(self.public_agent, run.function_tool, self.context_wrapper, checked)
+                for run in self.tool_runs
+            ]
         self.available_function_tools = await resolve_enabled_function_tools(
             self.execution_agent,
             self.context_wrapper,
+            selected=[selection.require_available() for selection in selections],
         )
         enabled_function_tool_ids = {id(tool) for tool in self.available_function_tools}
         configured_function_tool_ids = {
             id(tool) for tool in self.execution_agent.tools if isinstance(tool, FunctionTool)
         }
-        for tool_run in self.tool_runs:
-            function_tool = tool_run.function_tool
-            if isinstance(self.config.call_model_input_filter, _CheckedInputFilter):
-                function_tool = TurnFunction(
-                    self.public_agent,
-                    function_tool,
-                    self.context_wrapper,
-                    self.config.call_model_input_filter,
-                ).require_available()
+        for index, tool_run in enumerate(self.tool_runs):
+            function_tool = (
+                selections[index].require_available() if selections else tool_run.function_tool
+            )
             function_tool_id = id(function_tool)
-            if (
-                function_tool_id in configured_function_tool_ids
-                and function_tool_id not in enabled_function_tool_ids
-            ):
+            if function_tool_id in enabled_function_tool_ids:
+                continue
+            if selections or function_tool_id in configured_function_tool_ids:
                 raise ModelBehaviorError(
                     f"Tool {function_tool.name} is currently disabled for agent "
                     f"{self.public_agent.name}."
                 )
-            if function_tool_id not in enabled_function_tool_ids:
-                self.available_function_tools.append(tool_run.function_tool)
-                enabled_function_tool_ids.add(function_tool_id)
+            self.available_function_tools.append(function_tool)
+            enabled_function_tool_ids.add(function_tool_id)
         if self.admitted is not None:
             self.admitted.set()
         pending_tool_runs = deque(enumerate(self.tool_runs))

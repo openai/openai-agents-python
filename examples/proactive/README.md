@@ -2,6 +2,8 @@
 
 A traveler books the 08:40 train and prefers a window seat. During a call, they ask for a check at 08:20. They want an alert only if the train is at least ten minutes late.
 
+[Start a turn](#start-a-turn) · [Choose what to share](#choose-what-the-agent-can-see) · [Schedule a check](#check-a-condition-later) · [Handle failures](#recover-from-a-failure) · [Connect an existing agent](#connect-an-existing-agent) · [Try a live model](#try-a-live-model)
+
 Run [the train example](train.py) from the repository root. It uses the SDK runner, scripted responses, a simulated departure board and a temporary SQLite file. You don't need an API key.
 
 ```sh
@@ -190,7 +192,7 @@ On an SDK-managed connection, the runner rechecks a prefetched tool's `is_enable
 
 Keep the callback short and safe to repeat. It can await a read from this server or another one. For example, it can call `await server.call_tool("availability", {"date": date})` to look up free slots. Your app controls permission for that lookup. Finish it before returning. Don't book a slot or start another assistant turn in the callback.
 
-MCP v1 over Streamable HTTP sends one request at a time. If another read still needs the connection when the callback returns, the SDK waits and checks permission again. After four such conflicts it stops the turn with `UserError`. Use a separate connection for continuous reads, especially if your task factory changes Python context.
+MCP v1 over Streamable HTTP sends one request at a time. A lookup can run in a separate task while a permission check waits for it. If another read still needs the connection when the callback returns, the SDK waits and checks permission again. After four such conflicts it stops the turn with `UserError`. Retry on an idle connection. Use a separate connection for continuous reads.
 
 Each dynamic MCP filter invocation adds a database read. If the permitted tool names are fixed, use `agents.mcp.create_static_tool_filter(allowed_tool_names=["read_board"])` as the server's `tool_filter`. Keep the dynamic filter when permission depends on the current user or turn.
 
@@ -198,7 +200,7 @@ Each dynamic MCP filter invocation adds a database read. If the permitted tool n
 
 Make `is_enabled` safe to call more than once. The extension checks the conversation before each callback. It starts those checks in order, but async callbacks can overlap.
 
-The runner checks the whole batch before starting any tool, even when a response mixes functions and other tools. It checks the selected function again when its turn comes, including after an earlier tool changes the app context. It can repeat the check after input validation, a child input builder or an MCP metadata callback.
+The runner checks the whole batch before starting any tool. This includes functions from `get_all_tools` that the model selected, even if the same response calls another kind of tool. The runner checks each function again when its turn comes, including after an earlier tool changes the app context. It can repeat the check after input validation, a child input builder or an MCP metadata callback.
 
 Keep the selected function in `Agent.tools` until it starts. For a function you supplied, the extension checks both your original agent and the copy that hooks receive. Removing the function from either list, replacing it with a copy or setting `is_enabled=False` stops the call. This also applies to prefetched MCP tools with an approval policy.
 
@@ -248,7 +250,9 @@ A Responses `commentary` message needs a final answer. For Chat Completions, cho
 
 With Responses over WebSocket, the extension opens a fresh connection for each request and checks the turn again before sending. This adds a handshake. Use a separate model instance for ordinary runs if you want them to keep their cached connection.
 
-The runner treats automatic replay as unsafe after the first WebSocket response event or a completed HTTP response. A provider can finish a request even if it reports invalid token counts or a Responses tool call has bad arguments. A wrapper timeout after buffering the answer or a missing Chat usage trailer does not erase completion. A rejected Chat choice alone does not establish completion.
+The runner treats automatic replay as unsafe after the first WebSocket response event or a completed HTTP response. A timeout in a wrapper or a missing Chat usage report does not undo a completed request. A rejected Chat choice alone does not establish completion.
+
+The provider can finish a request even if the assistant rejects its answer. If the provider confirms completion but reports invalid token counts, the SDK counts the request without adding those tokens. It keeps any earlier valid report.
 
 Report safe replay from a wrapper only if the provider guarantees it. For a non-streaming request, check whether the provider already acted before using `approve_unsafe_replay=True`. This setting cannot override cancellation or a separate restriction on local side effects.
 
@@ -270,7 +274,7 @@ Once a snapshot, item or argument fragment names a tool, call ID, namespace, ser
 
 The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. A function can read the original JSON. For completed arguments, preserve number tokens and the order of all object members, including repeated keys. Whitespace between tokens and equivalent string escapes can change.
 
-The final response must keep completed actions, results, text and refusals in their original positions. Annotations and log probabilities can arrive separately.
+Keep completed actions, results, text, refusals and public reasoning summaries in their original positions in the final response. You can omit private reasoning. Annotations and log probabilities can arrive separately.
 
 Match each completed tool input and status to its item, even if the provider omits `response.output_item.done`. An MCP call or listing with an error and no status counts as failed. For shell commands and their outputs, keep every `command_index`, including those announced in deltas. The command text can change until the command finishes.
 

@@ -13,7 +13,7 @@ from contextlib import (
     asynccontextmanager,
     contextmanager,
 )
-from contextvars import Context, ContextVar, copy_context
+from contextvars import Context, copy_context
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -1073,7 +1073,6 @@ class MCPServer(abc.ABC):
         return cast(ToolErrorFunction | None, self._failure_error_function)
 
 
-_checking_tool: ContextVar[bool] = ContextVar("mcp_checking_tool", default=False)
 _MAX_CHECK_RESTARTS = 3
 _MCP_DEFINITION_UNAVAILABLE = (
     "Local MCP tool definition changed or is unavailable. Rediscover the tools."
@@ -1184,7 +1183,6 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         self._cleanup_lock: asyncio.Lock = asyncio.Lock()
         self._request_queue = asyncio.Lock()
         self._request_lock: asyncio.Lock = asyncio.Lock()
-        self._checking_call = False
         self._pending_reads = 0
         self.cache_tools_list = cache_tools_list
         self.server_initialize_result: InitializeResult | None = None
@@ -1276,15 +1274,9 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 await before_send()
             return await send()
 
-        # An eligibility callback can read from this server or another one
-        # with call_tool. Keep checked and approved calls in line, but don't
-        # queue a lookup behind the callback waiting for it.
-        if (
-            self._checking_call
-            and not checked_call
-            # A custom task factory can drop the marker on a gathered read.
-            and (_checking_tool.get() or asyncio.get_running_loop().get_task_factory() is not None)
-        ):
+        # Queue only checked and approved calls. A callback can await a lookup
+        # that already started or runs in a task with an independent context.
+        if not checked_call:
             self._pending_reads += 1
             try:
                 async with self._request_lock:
@@ -1295,13 +1287,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         async with self._request_queue:
             overlaps = 0
             while before_send is not None:
-                self._checking_call = True
-                token = _checking_tool.set(True)
-                try:
-                    await before_send()
-                finally:
-                    _checking_tool.reset(token)
-                    self._checking_call = False
+                await before_send()
                 if not self._pending_reads:
                     break
                 # Recheck after the last outstanding read. If new reads keep

@@ -1441,7 +1441,8 @@ async def test_mcp_permission_can_call_a_lookup_on_the_same_connection(tmp_path:
     assert peer.effects.count("booking") == 1
 
 
-async def test_mcp_checks_can_read_each_others_server(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fresh", [False, True], ids=["inline", "fresh-task"])
+async def test_mcp_checks_can_read_each_others_server(tmp_path: Path, fresh: bool) -> None:
     app = Assistant(tmp_path / "state")
     peers = Peer(), Peer()
     checking: set[str] = set()
@@ -1471,7 +1472,11 @@ async def test_mcp_checks_can_read_each_others_server(tmp_path: Path) -> None:
                     if len(checking) == 2:
                         together.set()
                     await together.wait()
-                    await servers[1 - i].list_resources()
+                    lookup = servers[1 - i].list_resources()
+                    if fresh:
+                        await contextvars.Context().run(asyncio.create_task, lookup)
+                    else:
+                        await lookup
                 return True
 
             tool.is_enabled = available
