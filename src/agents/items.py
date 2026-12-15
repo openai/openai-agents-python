@@ -83,6 +83,7 @@ from .tool import (
     _is_programmatic_tool_call,
 )
 from .usage import Usage
+from .util._approvals import _reject_nonstandard_json_constant
 from .util._json import _to_dump_compatible
 
 if TYPE_CHECKING:
@@ -874,6 +875,9 @@ def _stream_call_identity(item: ResponseOutputItem) -> tuple[str, str, str] | st
         # Hosted actions and results have no local invocation digest. Freeze
         # their declared fields, ignoring transport metadata and optional IDs.
         fields = type(item).model_fields.keys() - {"id", "status"}
+        if isinstance(item, McpCall):
+            # Compare JSON arguments separately so formatting cannot invalidate fallback output.
+            fields.discard("arguments")
         action = item.model_dump(include=fields, exclude_none=True, warnings=False)
         action["status"] = _stream_status(item)
         return _fingerprint(_output_item_to_input_item(action))
@@ -911,7 +915,11 @@ def _partial_arguments(arguments: str) -> bool:
 def _stream_json(arguments: str) -> object:
     # Keep member order, duplicates and exact number tokens. JSON strings never decode as bytes.
     return json.loads(
-        arguments, object_pairs_hook=tuple, parse_int=str.encode, parse_float=str.encode
+        arguments,
+        object_pairs_hook=tuple,
+        parse_int=str.encode,
+        parse_float=str.encode,
+        parse_constant=_reject_nonstandard_json_constant,
     )
 
 
@@ -1169,7 +1177,9 @@ class _CheckedStreamOutput:
         if event.type == "response.custom_tool_call_input.done":
             return isinstance(item, ResponseCustomToolCall) and item.input == event.input
         if event.type == "response.mcp_call_arguments.done":
-            return isinstance(item, McpCall) and item.arguments == event.arguments
+            return isinstance(item, McpCall) and _same_stream_arguments(
+                event.arguments, item.arguments, allow_repair=False
+            )
         if event.type != "response.function_call_arguments.done" or not isinstance(
             item, ResponseFunctionToolCall
         ):
@@ -1185,6 +1195,9 @@ class _CheckedStreamOutput:
         call = self._calls.get(index)
         if call is None:
             return True
+        if isinstance(previous, McpCall) and isinstance(item, McpCall):
+            if not _same_stream_arguments(previous.arguments, item.arguments, allow_repair=False):
+                return False
         if isinstance(previous, (ResponseFunctionToolCall, McpApprovalRequest)) and isinstance(
             item, (ResponseFunctionToolCall, McpApprovalRequest)
         ):
@@ -1261,6 +1274,16 @@ class _CheckedStreamOutput:
             self.incomplete = True
             return
         response.output = [self._done[i] for i in range(len(self._done))]
+
+
+def _stream_output_for_replay(response: Response) -> list[ResponseOutputItem]:
+    # The Chat adapter combines one choice into one turn. Keep its announced
+    # positions in raw events, but replay reasoning before its message or calls.
+    output = response.output
+    index = vars(response).get("_chat_reasoning_index")
+    if index is None:
+        return output
+    return [output[index], *output[:index], *output[index + 1 :]]
 
 
 def _response_is_incomplete(response: Response) -> bool:

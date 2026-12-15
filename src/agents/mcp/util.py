@@ -1031,7 +1031,8 @@ class MCPUtil:
                 assert selection is not None
                 try:
                     _active_mcp_call()
-                    await selection.check_start()
+                    # The transport checks the snapshot after acquiring the wire.
+                    await selection.check_enabled()
                 except (Exception, asyncio.CancelledError) as error:
                     # Local cancellation isn't a disconnect to retry on a new session.
                     raise _MCPDispatchRejected from error

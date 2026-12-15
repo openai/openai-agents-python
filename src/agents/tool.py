@@ -3034,9 +3034,10 @@ def function_tool(
             ):
                 await selection.check_start()
             elif checked is not None and not is_sync_function_tool:
-                await checked.before_dispatch()
                 if selection is not None:
-                    selection.require_available()
+                    await selection.check_dispatch()
+                else:
+                    await checked.before_dispatch()
             if not is_sync_function_tool:
                 if schema.takes_context:
                     result = await the_func(ctx, *args, **kwargs_dict)

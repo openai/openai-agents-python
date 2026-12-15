@@ -186,7 +186,9 @@ Before retrying a tool on an SDK-managed connection, the extension lists tools a
 
 Cancelling the turn stops a pending retry. An MCP connection can signal a disconnect by cancelling a single request. The SDK can retry that request under the server's retry policy. If an exception group includes cancellation, the extension stops the retry.
 
-On an SDK-managed connection, the runner rechecks a prefetched tool's `is_enabled` callback before each attempt, including after a wait for the shared connection. Keep the callback short. It can read from the same server. Await that read in the callback rather than handing it to another worker. Cancelling the callback stops the turn. It does not cause a transport retry.
+On an SDK-managed connection, the runner rechecks a prefetched tool's `is_enabled` callback before each attempt, including after a wait for the shared connection. Keep the callback short. It can read from this server or another server. Await those reads in the callback. Cancelling the callback stops the turn without a transport retry.
+
+MCP v1 over Streamable HTTP sends one request at a time. If another read still needs the connection when the callback returns, the SDK waits and checks permission again. After four such conflicts it stops the turn with `UserError`. Use a separate connection for continuous reads, especially if your task factory changes Python context.
 
 Each dynamic MCP filter invocation adds a database read. If the permitted tool names are fixed, use `agents.mcp.create_static_tool_filter(allowed_tool_names=["read_board"])` as the server's `tool_filter`. Keep the dynamic filter when permission depends on the current user or turn.
 

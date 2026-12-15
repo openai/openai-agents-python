@@ -147,12 +147,12 @@ class TurnFunction:
             raise ModelBehaviorError("The selected function tool is no longer available.")
         return self.tool
 
-    async def check_dispatch(self) -> None:
-        await self.checked.before_dispatch()
-        self.require_available()
-
     async def check_start(self) -> None:
         """Recheck this selection after queuing or preparing application input."""
+        await self.check_enabled()
+        await self.check_dispatch()
+
+    async def check_enabled(self) -> None:
         from ..agent import _is_tool_enabled
 
         # A pending or failed start check is not a handler failure. Keep that
@@ -162,7 +162,11 @@ class TurnFunction:
         if callable(self.enabled) and self.agent is not None:
             if not await _is_tool_enabled(self.agent, self.context, source):
                 raise ModelBehaviorError("The selected function tool is disabled.")
-        await self.check_dispatch()
+
+    async def check_dispatch(self) -> None:
+        self.start_blocked = True
+        await self.checked.before_dispatch()
+        self.require_available()
         self.start_blocked = False
 
 

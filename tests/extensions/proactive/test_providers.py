@@ -104,6 +104,7 @@ from tests.models.test_any_llm_model import (
     _chat_completion_with_tool_call,
     _response,
 )
+from tests.models.test_chatcompletions_stream_eof import _sse_body
 from tests.models.test_openai_responses import (
     DummyWSClient,
     DummyWSConnection,
@@ -4155,6 +4156,8 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_untyped_part", True, False),
         ("terminal_search_to_function", True, False),
         ("terminal_hosted", False, True),
+        ("terminal_hosted_formatting", False, True),
+        ("terminal_hosted_fallback", True, True),
         ("terminal_hosted_completed", False, True),
         ("terminal_hosted_failed", True, False),
         ("terminal_hosted_error_completed", False, False),
@@ -4538,6 +4541,22 @@ async def test_child_stream_requires_one_consistent_tool_completion(
             ):
                 final.pop("error")
             terminal["output"].append(final)
+            if case in ("terminal_hosted_formatting", "terminal_hosted_fallback"):
+                hosted["arguments"] = r'{"key":"\u0076"}'
+                final["arguments"] = '{"key":"v"}'
+                variants[case].insert(
+                    1,
+                    {
+                        "type": "response.mcp_call_arguments.done",
+                        "output_index": 1,
+                        "item_id": "remote",
+                        "arguments": '{"key": "v"}',
+                    },
+                )
+                if case == "terminal_hosted_fallback":
+                    terminal["output"] = []
+                    variants[case].insert(1, {**added, "output_index": 1, "item": hosted})
+                    variants[case][-1] = {**done, "output_index": 1, "item": final}
     if case == "terminal_shell_to_function":
         shell_result = {
             "type": "shell_call_output",
@@ -4906,6 +4925,66 @@ async def test_terminal_response_must_match_batched_computer_actions(
             request_id="one",
         )
     assert computer.calls == ([] if changed else [("type", ("first",)), ("screenshot", ())])
+
+
+async def test_chat_child_stream_keeps_late_reasoning_separate(tmp_path: Path) -> None:
+    requests: list[dict[str, Any]] = []
+    deltas: list[tuple[int, str]] = []
+
+    @function_tool
+    def lookup() -> str:
+        return "available"
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        # Exercise the Chat adapter's conversion from provider deltas to output items.
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            call = {
+                "index": 0,
+                "id": "lookup",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{}"},
+            }
+            body = _sse_body({"tool_calls": [call]}, None) + _sse_body(
+                {"reasoning_content": "check"}, "tool_calls"
+            )
+        else:
+            body = (
+                _sse_body({"content": "In "}, None)
+                + _sse_body({"reasoning_content": "answer"}, None)
+                + _sse_body({"content": "stock"}, "stop")
+            )
+        return httpx2.Response(
+            200, content=body + b"data: [DONE]\n\n", headers={"content-type": "text/event-stream"}
+        )
+
+    def observe(payload: Any) -> None:
+        event = payload["event"]
+        if event.type == "raw_response_event" and event.data.type.endswith(".delta"):
+            deltas.append((event.data.output_index, event.data.delta))
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        chat = OpenAIChatCompletionsModel(
+            "test", client, should_replay_reasoning_content=lambda _: True
+        )
+        child = Agent(name="Child", model=chat, tools=[lookup])
+        tool = child.as_tool("ask", "Ask", on_stream=observe, failure_error_function=None)
+        model = ScriptedModel(
+            [[function_call("ask", {"input": "go"}, call_id="a")], [assistant_message("ok")]]
+        )
+        await Assistant(tmp_path / "state").run(
+            Agent(name="Parent", model=model, tools=[tool]),
+            "go",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert deltas == [(0, "{}"), (1, "check"), (0, "In "), (1, "answer"), (0, "stock")]
+    assert requests[1]["messages"][-2]["reasoning_content"] == "check"
+    assert requests[1]["messages"][-1]["content"] == "available"
+    assert model.last_call and model.last_call.input[-1]["output"] == "In stock"
 
 
 async def test_child_stream_uses_output_positions_when_terminal_output_is_empty(

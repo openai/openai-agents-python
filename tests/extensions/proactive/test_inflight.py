@@ -1409,6 +1409,56 @@ class ForwardingServer(FakeMCPServer):
         return await asyncio.create_task(self.server.call_tool(*args, **kwargs))
 
 
+async def test_mcp_checks_can_read_each_others_server(tmp_path: Path) -> None:
+    app = Assistant(tmp_path / "state")
+    peers = Peer(), Peer()
+    checking: set[str] = set()
+    together = asyncio.Event()
+
+    class Calendar(ForwardingServer):
+        forwarded = False
+
+        async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
+            self.forwarded = True
+            return await super().call_tool(*args, **kwargs)
+
+    async with peers[0].server() as first, peers[1].server() as second:
+        servers = first, second
+
+        async def book(i: int) -> str:
+            ref = str(i)
+            calendar = Calendar(servers[i])
+            agent = Agent(name="Discover", mcp_servers=[calendar])
+            (tool,) = await agent.get_mcp_tools(RunContextWrapper(None))
+            assert isinstance(tool, FunctionTool)
+
+            async def available(*args: Any) -> bool:
+                if calendar.forwarded:
+                    # Both calls have reached the transport. Each needs the other calendar.
+                    checking.add(ref)
+                    if len(checking) == 2:
+                        together.set()
+                    await together.wait()
+                    await servers[1 - i].list_resources()
+                return True
+
+            tool.is_enabled = available
+            call = function_call("record", {"ref": ref}, call_id=ref)
+            model = ScriptedModel([[call], [assistant_message("done")]])
+            receipt = await app.run(
+                Agent(name="Travel", model=model, tools=[tool]),
+                "Book",
+                scope=OWNER.model_copy(update={"case": ref}),
+                channel="chat",
+                request_id=ref,
+            )
+            return receipt.output
+
+        results = await asyncio.wait_for(asyncio.gather(book(0), book(1)), timeout=5)
+    assert tuple(results) == ("done", "done") and checking == {"0", "1"}
+    assert [peer.effects for peer in peers] == [["0"], ["1"]]
+
+
 @pytest.mark.parametrize("stage", ["forward", "retire", "shared"])
 async def test_expired_mcp_session_needs_a_current_waiter(tmp_path: Path, stage: str) -> None:
     app = Assistant(tmp_path / "state")
@@ -2581,6 +2631,49 @@ def test_cancelling_a_turn_during_the_worker_check_prevents_dispatch(tmp_path: P
     # Closing the loop joins the worker even though nobody awaits its result.
     asyncio.run(cancel())
     assert not sent
+
+
+async def test_timeout_during_the_final_function_check_stops_the_turn(tmp_path: Path) -> None:
+    events: list[str] = []
+    release = threading.Event()
+
+    class Query(BaseModel):
+        name: str
+
+        @field_validator("name")
+        @classmethod
+        def prepared(cls, name: str) -> str:
+            events.append("prepared")
+            return name
+
+    def clock() -> datetime:
+        # Only delay the snapshot read after argument validation.
+        if events == ["prepared"]:
+            events.append("checking")
+            release.wait(timeout=5)
+        return datetime.now(timezone.utc)
+
+    def report(*args: Any) -> str:
+        events.append("formatter")
+        return "timed out"
+
+    async def lookup(query: Query) -> str:
+        events.append("handler")
+        return query.name
+
+    lookup.__annotations__["query"] = Query
+    tool = function_tool(lookup, timeout=0.5, timeout_error_function=report)
+    call = function_call("lookup", {"query": {"name": "Pip"}}, call_id="one")
+    model = ScriptedModel([[call], [assistant_message("done")]])
+    app = Assistant(tmp_path / "state", clock=clock)
+    agent = Agent(name="Travel", model=model, tools=[tool])
+    try:
+        with pytest.raises(ToolTimeoutError):
+            await app.run(agent, "Look up", scope=OWNER, channel="chat", request_id="one")
+    finally:
+        release.set()
+    assert events == ["prepared", "checking"]
+    assert len(model.calls) == 1 and not await app.history(OWNER, "chat")
 
 
 async def test_timing_out_before_dispatch_cannot_retry_an_unsent_request(

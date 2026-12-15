@@ -196,76 +196,36 @@ class SequenceNumber:
 class _StreamOutputLayout:
     """Tracks output slots that have been exposed to stream consumers."""
 
-    assistant_message_output_idx: int | None = None
+    outputs: list[ResponseOutputItem] = field(default_factory=list)
     function_call_output_idxs: dict[int, int] = field(default_factory=dict)
 
-    @staticmethod
-    def _reasoning_output_count(state: StreamingState) -> int:
-        return 1 if state.reasoning_content_index_and_output is not None else 0
+    def _place_function_calls(self, state: StreamingState) -> None:
+        # Once a call streams, reserve slots in provider order even for calls
+        # that are still waiting for their name or ID.
+        for index, call in state.function_calls.items():
+            if index not in self.function_call_output_idxs:
+                self.function_call_output_idxs[index] = len(self.outputs)
+                self.outputs.append(call)
 
-    def assistant_message_output_index(self, state: StreamingState) -> int:
-        if self.assistant_message_output_idx is None:
-            output_index = self._reasoning_output_count(state)
-            if self.function_call_output_idxs:
-                output_index += len(state.function_calls)
-            self.assistant_message_output_idx = output_index
-
-        return self.assistant_message_output_idx
+    def add_item(
+        self, state: StreamingState, item: ResponseOutputMessage | ResponseReasoningItem
+    ) -> int:
+        if self.function_call_output_idxs:
+            self._place_function_calls(state)
+        index = len(self.outputs)
+        self.outputs.append(item)
+        return index
 
     def function_call_output_index(
         self,
         state: StreamingState,
         function_call_index: int,
     ) -> int:
-        if function_call_index in self.function_call_output_idxs:
-            return self.function_call_output_idxs[function_call_index]
-
-        function_call_indices = list(state.function_calls)
-        try:
-            function_call_offset = function_call_indices.index(function_call_index)
-        except ValueError as exc:
-            raise KeyError(
-                f"Function call index {function_call_index} has not been tracked"
-            ) from exc
-
-        output_index = self._reasoning_output_count(state)
-        if self.assistant_message_output_idx is None:
-            output_index += function_call_offset
-        else:
-            function_calls_before_message = (
-                self.assistant_message_output_idx - self._reasoning_output_count(state)
-            )
-            if function_call_offset < function_calls_before_message:
-                output_index += function_call_offset
-            else:
-                output_index += function_call_offset + 1
-
-        self.function_call_output_idxs[function_call_index] = output_index
-        return output_index
-
-    def function_calls_before_message(
-        self,
-        state: StreamingState,
-    ) -> list[ResponseFunctionToolCall]:
-        if self.assistant_message_output_idx is None:
-            return []
-
-        function_call_count = self.assistant_message_output_idx - self._reasoning_output_count(
-            state
-        )
-        return list(state.function_calls.values())[:function_call_count]
-
-    def function_calls_after_message(
-        self,
-        state: StreamingState,
-    ) -> list[ResponseFunctionToolCall]:
-        if self.assistant_message_output_idx is None:
-            return list(state.function_calls.values())
-
-        function_call_count = self.assistant_message_output_idx - self._reasoning_output_count(
-            state
-        )
-        return list(state.function_calls.values())[function_call_count:]
+        if function_call_index not in self.function_call_output_idxs:
+            if function_call_index not in state.function_calls:
+                raise KeyError(f"Function call index {function_call_index} has not been tracked")
+            self._place_function_calls(state)
+        return self.function_call_output_idxs[function_call_index]
 
 
 class ChatCmplStreamHandler:
@@ -512,7 +472,7 @@ class ChatCmplStreamHandler:
         ):
             return
 
-        reasoning_item = state.reasoning_content_index_and_output[1]
+        reasoning_index, reasoning_item = state.reasoning_content_index_and_output
         summary_index = state.active_reasoning_summary_index
         if not reasoning_item.summary or summary_index >= len(reasoning_item.summary):
             state.active_reasoning_summary_index = None
@@ -520,7 +480,7 @@ class ChatCmplStreamHandler:
 
         yield ResponseReasoningSummaryPartDoneEvent(
             item_id=FAKE_RESPONSES_ID,
-            output_index=0,
+            output_index=reasoning_index,
             summary_index=summary_index,
             part=DoneEventPart(
                 text=reasoning_item.summary[summary_index].text,
@@ -583,13 +543,13 @@ class ChatCmplStreamHandler:
         if not state.reasoning_content_index_and_output or state.reasoning_item_done:
             return
 
-        reasoning_item = state.reasoning_content_index_and_output[1]
+        reasoning_index, reasoning_item = state.reasoning_content_index_and_output
         if reasoning_item.summary and len(reasoning_item.summary) > 0:
             yield from cls._finish_reasoning_summary_part(state, sequence_number)
         elif reasoning_item.content is not None:
             yield ResponseReasoningTextDoneEvent(
                 item_id=FAKE_RESPONSES_ID,
-                output_index=0,
+                output_index=reasoning_index,
                 content_index=0,
                 text=reasoning_item.content[0].text,
                 type="response.reasoning_text.done",
@@ -598,7 +558,7 @@ class ChatCmplStreamHandler:
 
         yield ResponseOutputItemDoneEvent(
             item=reasoning_item,
-            output_index=0,
+            output_index=reasoning_index,
             type="response.output_item.done",
             sequence_number=sequence_number.get_and_increment(),
         )
@@ -641,6 +601,7 @@ class ChatCmplStreamHandler:
         raw_usage: dict[str, Any] | None = None
         state = StreamingState()
         output_layout = _StreamOutputLayout()
+        message_index: int
         sequence_number = SequenceNumber()
         # Some providers (e.g. Anthropic on Amazon Bedrock via LiteLLM) signal a
         # safety block only through a content-filter finish_reason with an empty
@@ -728,48 +689,38 @@ class ChatCmplStreamHandler:
                     if isinstance(block, dict):
                         has_thinking_block |= state.accumulate_thinking_block(block)
 
-                if has_thinking_block and not state.reasoning_content_index_and_output:
-                    reasoning_item = ResponseReasoningItem(
-                        id=FAKE_RESPONSES_ID,
-                        summary=[],
-                        type="reasoning",
-                    )
-                    if state.provider_data:
-                        reasoning_item.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
-                    state.reasoning_content_index_and_output = (0, reasoning_item)
-                    yield ResponseOutputItemAddedEvent(
-                        item=reasoning_item,
-                        output_index=0,
-                        type="response.output_item.added",
-                        sequence_number=sequence_number.get_and_increment(),
-                    )
-                if has_thinking_block and state.reasoning_content_index_and_output:
-                    cls._discard_plaintext_reasoning_replay_marker(
-                        state.reasoning_content_index_and_output[1]
-                    )
-
-            # Handle reasoning content for reasoning summaries
+            # Providers can start reasoning after the message or a function call.
             reasoning_content = getattr(delta, "reasoning_content", None)
-            if reasoning_content is not None:
-                if reasoning_content and not state.reasoning_content_index_and_output:
-                    reasoning_item = ResponseReasoningItem(
-                        id=FAKE_RESPONSES_ID,
-                        summary=[],
-                        type="reasoning",
-                    )
-                    if state.provider_data:
-                        reasoning_item.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
-                    state.reasoning_content_index_and_output = (0, reasoning_item)
-                    yield ResponseOutputItemAddedEvent(
-                        item=reasoning_item,
-                        output_index=0,
-                        type="response.output_item.added",
-                        sequence_number=sequence_number.get_and_increment(),
-                    )
+            reasoning_text = getattr(delta, "reasoning", None)
+            if not isinstance(reasoning_text, str):
+                reasoning_text = ""
+            if (
+                has_thinking_block or reasoning_content or reasoning_text
+            ) and not state.reasoning_content_index_and_output:
+                reasoning_item = ResponseReasoningItem(
+                    id=FAKE_RESPONSES_ID, summary=[], type="reasoning"
+                )
+                reasoning_provider_data = state.provider_data.copy()
+                if not (has_thinking_block or reasoning_content):
+                    reasoning_item.content = [Content(text="", type="reasoning_text")]
+                    reasoning_provider_data[_CHAT_COMPLETIONS_REASONING_FIELD_KEY] = "reasoning"
+                if reasoning_provider_data:
+                    reasoning_item.provider_data = reasoning_provider_data  # type: ignore[attr-defined]
+                reasoning_index = output_layout.add_item(state, reasoning_item)
+                state.reasoning_content_index_and_output = (reasoning_index, reasoning_item)
+                yield ResponseOutputItemAddedEvent(
+                    item=reasoning_item,
+                    output_index=reasoning_index,
+                    type="response.output_item.added",
+                    sequence_number=sequence_number.get_and_increment(),
+                )
 
-                if reasoning_content and state.reasoning_content_index_and_output:
-                    reasoning_item = state.reasoning_content_index_and_output[1]
+            if state.reasoning_content_index_and_output:
+                reasoning_index, reasoning_item = state.reasoning_content_index_and_output
+                if has_thinking_block or reasoning_content:
                     cls._discard_plaintext_reasoning_replay_marker(reasoning_item)
+
+                if reasoning_content:
                     if state.active_reasoning_summary_index is None:
                         summary_index = len(reasoning_item.summary)
                         reasoning_item.summary.append(Summary(text="", type="summary_text"))
@@ -777,7 +728,7 @@ class ChatCmplStreamHandler:
 
                         yield ResponseReasoningSummaryPartAddedEvent(
                             item_id=FAKE_RESPONSES_ID,
-                            output_index=0,
+                            output_index=reasoning_index,
                             summary_index=summary_index,
                             part=AddedEventPart(text="", type="summary_text"),
                             type="response.reasoning_summary_part.added",
@@ -789,7 +740,7 @@ class ChatCmplStreamHandler:
                     yield ResponseReasoningSummaryTextDeltaEvent(
                         delta=reasoning_content,
                         item_id=FAKE_RESPONSES_ID,
-                        output_index=0,
+                        output_index=reasoning_index,
                         summary_index=summary_index,
                         type="response.reasoning_summary_text.delta",
                         sequence_number=sequence_number.get_and_increment(),
@@ -800,53 +751,27 @@ class ChatCmplStreamHandler:
                     new_content = Summary(text=updated_text, type="summary_text")
                     reasoning_item.summary[summary_index] = new_content
 
-            # Handle reasoning content from 3rd party platforms
-            if hasattr(delta, "reasoning"):
-                reasoning_text = delta.reasoning
-                if not isinstance(reasoning_text, str):
-                    reasoning_text = ""
-                if reasoning_text and not state.reasoning_content_index_and_output:
-                    reasoning_item = ResponseReasoningItem(
-                        id=FAKE_RESPONSES_ID,
-                        summary=[],
-                        content=[Content(text="", type="reasoning_text")],
-                        type="reasoning",
-                    )
-                    reasoning_provider_data = state.provider_data.copy()
-                    reasoning_provider_data[_CHAT_COMPLETIONS_REASONING_FIELD_KEY] = "reasoning"
-                    reasoning_item.provider_data = reasoning_provider_data  # type: ignore[attr-defined]
-                    state.reasoning_content_index_and_output = (0, reasoning_item)
-                    yield ResponseOutputItemAddedEvent(
-                        item=reasoning_item,
-                        output_index=0,
-                        type="response.output_item.added",
-                        sequence_number=sequence_number.get_and_increment(),
-                    )
-
-                if reasoning_text and state.reasoning_content_index_and_output:
+                if reasoning_text:
                     yield ResponseReasoningTextDeltaEvent(
                         delta=reasoning_text,
                         item_id=FAKE_RESPONSES_ID,
-                        output_index=0,
+                        output_index=reasoning_index,
                         content_index=0,
                         type="response.reasoning_text.delta",
                         sequence_number=sequence_number.get_and_increment(),
                     )
 
-                    # Create a new summary with updated text
-                    if not state.reasoning_content_index_and_output[1].content:
-                        state.reasoning_content_index_and_output[1].content = [
-                            Content(text="", type="reasoning_text")
-                        ]
-                    current_text = state.reasoning_content_index_and_output[1].content[0]
+                    if not reasoning_item.content:
+                        reasoning_item.content = [Content(text="", type="reasoning_text")]
+                    current_text = reasoning_item.content[0]
                     updated_text = current_text.text + reasoning_text
                     new_text_content = Content(text=updated_text, type="reasoning_text")
-                    state.reasoning_content_index_and_output[1].content[0] = new_text_content
+                    reasoning_item.content[0] = new_text_content
 
             if (
                 state.reasoning_content_index_and_output
                 and state.active_reasoning_summary_index is not None
-                and not (hasattr(delta, "reasoning_content") and delta.reasoning_content)
+                and not reasoning_content
                 and (
                     delta.content is not None
                     or (hasattr(delta, "refusal") and delta.refusal)
@@ -898,16 +823,17 @@ class ChatCmplStreamHandler:
                         if state.provider_data:
                             assistant_item.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
                         # Notify consumers of the start of a new output message
+                        message_index = output_layout.add_item(state, assistant_item)
                         yield ResponseOutputItemAddedEvent(
                             item=assistant_item,
-                            output_index=output_layout.assistant_message_output_index(state),
+                            output_index=message_index,
                             type="response.output_item.added",
                             sequence_number=sequence_number.get_and_increment(),
                         )
                     yield ResponseContentPartAddedEvent(
                         content_index=state.text_content_index_and_output[0],
                         item_id=FAKE_RESPONSES_ID,
-                        output_index=output_layout.assistant_message_output_index(state),
+                        output_index=message_index,
                         part=ResponseOutputText(
                             text="",
                             type="output_text",
@@ -931,7 +857,7 @@ class ChatCmplStreamHandler:
                     content_index=state.text_content_index_and_output[0],
                     delta=delta.content,
                     item_id=FAKE_RESPONSES_ID,
-                    output_index=output_layout.assistant_message_output_index(state),
+                    output_index=message_index,
                     type="response.output_text.delta",
                     sequence_number=sequence_number.get_and_increment(),
                     logprobs=delta_logprobs,
@@ -982,16 +908,17 @@ class ChatCmplStreamHandler:
                         if state.provider_data:
                             assistant_item.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
                         # Notify downstream that the assistant message is starting
+                        message_index = output_layout.add_item(state, assistant_item)
                         yield ResponseOutputItemAddedEvent(
                             item=assistant_item,
-                            output_index=output_layout.assistant_message_output_index(state),
+                            output_index=message_index,
                             type="response.output_item.added",
                             sequence_number=sequence_number.get_and_increment(),
                         )
                     yield ResponseContentPartAddedEvent(
                         content_index=state.refusal_content_index_and_output[0],
                         item_id=FAKE_RESPONSES_ID,
-                        output_index=output_layout.assistant_message_output_index(state),
+                        output_index=message_index,
                         part=ResponseOutputRefusal(
                             refusal="",
                             type="refusal",
@@ -1004,7 +931,7 @@ class ChatCmplStreamHandler:
                     content_index=state.refusal_content_index_and_output[0],
                     delta=delta.refusal,
                     item_id=FAKE_RESPONSES_ID,
-                    output_index=output_layout.assistant_message_output_index(state),
+                    output_index=message_index,
                     type="response.refusal.delta",
                     sequence_number=sequence_number.get_and_increment(),
                 )
@@ -1176,16 +1103,17 @@ class ChatCmplStreamHandler:
             )
             if state.provider_data:
                 assistant_item.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
+            message_index = output_layout.add_item(state, assistant_item)
             yield ResponseOutputItemAddedEvent(
                 item=assistant_item,
-                output_index=output_layout.assistant_message_output_index(state),
+                output_index=message_index,
                 type="response.output_item.added",
                 sequence_number=sequence_number.get_and_increment(),
             )
             yield ResponseContentPartAddedEvent(
                 content_index=refusal_index,
                 item_id=FAKE_RESPONSES_ID,
-                output_index=output_layout.assistant_message_output_index(state),
+                output_index=message_index,
                 part=ResponseOutputRefusal(refusal="", type="refusal"),
                 type="response.content_part.added",
                 sequence_number=sequence_number.get_and_increment(),
@@ -1194,7 +1122,7 @@ class ChatCmplStreamHandler:
                 content_index=refusal_index,
                 delta=refusal_message,
                 item_id=FAKE_RESPONSES_ID,
-                output_index=output_layout.assistant_message_output_index(state),
+                output_index=message_index,
                 type="response.refusal.delta",
                 sequence_number=sequence_number.get_and_increment(),
             )
@@ -1250,7 +1178,7 @@ class ChatCmplStreamHandler:
             yield ResponseContentPartDoneEvent(
                 content_index=state.text_content_index_and_output[0],
                 item_id=FAKE_RESPONSES_ID,
-                output_index=output_layout.assistant_message_output_index(state),
+                output_index=message_index,
                 part=state.text_content_index_and_output[1],
                 type="response.content_part.done",
                 sequence_number=sequence_number.get_and_increment(),
@@ -1261,7 +1189,7 @@ class ChatCmplStreamHandler:
             yield ResponseContentPartDoneEvent(
                 content_index=state.refusal_content_index_and_output[0],
                 item_id=FAKE_RESPONSES_ID,
-                output_index=output_layout.assistant_message_output_index(state),
+                output_index=message_index,
                 part=state.refusal_content_index_and_output[1],
                 type="response.content_part.done",
                 sequence_number=sequence_number.get_and_increment(),
@@ -1315,14 +1243,7 @@ class ChatCmplStreamHandler:
                 )
 
         # Finally, send the Response completed event
-        outputs: list[ResponseOutputItem] = []
-
-        # include Reasoning item if it exists
-        if state.reasoning_content_index_and_output:
-            reasoning_item = state.reasoning_content_index_and_output[1]
-            outputs.append(reasoning_item)
-
-        outputs.extend(output_layout.function_calls_before_message(state))
+        outputs = output_layout.outputs
 
         # include text or refusal content if they exist
         if state.text_content_index_and_output or state.refusal_content_index_and_output:
@@ -1346,20 +1267,22 @@ class ChatCmplStreamHandler:
                 content_parts.append(state.refusal_content_index_and_output)
             content_parts.sort(key=lambda entry: entry[0])
             assistant_msg.content.extend(part for _, part in content_parts)
-            outputs.append(assistant_msg)
+            outputs[message_index] = assistant_msg
 
             # send a ResponseOutputItemDone for the assistant message
             yield ResponseOutputItemDoneEvent(
                 item=assistant_msg,
-                output_index=output_layout.assistant_message_output_index(state),
+                output_index=message_index,
                 type="response.output_item.done",
                 sequence_number=sequence_number.get_and_increment(),
             )
 
-        outputs.extend(output_layout.function_calls_after_message(state))
-
         final_response = response.model_copy()
         final_response.output = outputs
+        # Replay needs reasoning before the assistant message or its calls.
+        reasoning = state.reasoning_content_index_and_output
+        if reasoning and reasoning[0]:
+            object.__setattr__(final_response, "_chat_reasoning_index", reasoning[0])
         # The finish chunk can arrive separately from the call it completes.
         if len(finish_reasons) != 1 or not ChatCmplHelpers._matches_finish_reason(
             next(iter(finish_reasons)),

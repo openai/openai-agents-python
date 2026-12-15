@@ -60,6 +60,7 @@ from ..items import (
     TResponseInputItem,
     TResponseStreamEvent,
     _CheckedStreamOutput,
+    _stream_output_for_replay,
 )
 from ..lifecycle import RunHooks
 from ..logger import (
@@ -2966,7 +2967,7 @@ async def run_single_turn_streamed(
                     reported_usage,
                 )
                 final_response = ModelResponse(
-                    output=terminal_response.output,
+                    output=_stream_output_for_replay(terminal_response),
                     usage=usage,
                     response_id=normalize_response_id(terminal_response.id),
                     request_id=getattr(terminal_response, "_request_id", None),

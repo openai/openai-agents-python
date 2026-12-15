@@ -1073,6 +1073,8 @@ class MCPServer(abc.ABC):
         return cast(ToolErrorFunction | None, self._failure_error_function)
 
 
+_checking_tool: ContextVar[bool] = ContextVar("mcp_checking_tool", default=False)
+_MAX_CHECK_RESTARTS = 3
 _MCP_DEFINITION_UNAVAILABLE = (
     "Local MCP tool definition changed or is unavailable. Rediscover the tools."
 )
@@ -1182,7 +1184,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         self._cleanup_lock: asyncio.Lock = asyncio.Lock()
         self._request_queue = asyncio.Lock()
         self._request_lock: asyncio.Lock = asyncio.Lock()
-        self._request_reservation: ContextVar[object | None] | None = None
+        self._checking_call = False
+        self._pending_reads = 0
         self.cache_tools_list = cache_tools_list
         self.server_initialize_result: InitializeResult | None = None
 
@@ -1240,6 +1243,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         func: Callable[[], Awaitable[T]],
         *,
         session: ClientSession | None = None,
+        for_call: bool = False,
         before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> T:
         async def send() -> T:
@@ -1272,28 +1276,42 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 await before_send()
             return await send()
 
-        # A v1 predicate can read from this same server. Keep its queue position,
-        # but serialize those reads on the wire. A different checked request may
-        # share the application context, so also check the task-local caller.
-        reservation = self._request_reservation
-        if reservation is not None and (owner := reservation.get()) is not None:
-            caller = _mcp_call_check.get()
-            if caller is None or caller is owner:
+        # A permission callback can read from this server or another server
+        # checking a call of its own. Serialize reads on the wire, but don't
+        # queue them behind the callback that needs their results.
+        if (
+            self._checking_call
+            and not for_call
+            # A custom task factory can drop the marker on a gathered read.
+            and (_checking_tool.get() or asyncio.get_running_loop().get_task_factory() is not None)
+        ):
+            self._pending_reads += 1
+            try:
                 async with self._request_lock:
-                    if reservation is not self._request_reservation:
-                        raise asyncio.CancelledError
                     return await send()
+            finally:
+                self._pending_reads -= 1
 
         async with self._request_queue:
-            if before_send is not None:
-                reservation = ContextVar("mcp_request_reservation", default=None)
-                token = reservation.set(_mcp_call_check.get())
-                self._request_reservation = reservation
+            overlaps = 0
+            while before_send is not None:
+                self._checking_call = True
+                token = _checking_tool.set(True)
                 try:
                     await before_send()
                 finally:
-                    self._request_reservation = None
-                    reservation.reset(token)
+                    _checking_tool.reset(token)
+                    self._checking_call = False
+                if not self._pending_reads:
+                    break
+                # Recheck after the last outstanding read. If new reads keep
+                # intervening, stop rather than polling the callback indefinitely.
+                if overlaps >= _MAX_CHECK_RESTARTS:
+                    raise _MCPDispatchRejected from UserError(
+                        "Concurrent MCP reads blocked the tool check. Retry on an idle connection."
+                    )
+                async with self._request_lock:
+                    overlaps += 1
             async with self._request_lock:
                 return await send()
 
@@ -2244,13 +2262,15 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                     await refresh()
                 return await dispatch()
 
-            return await self._maybe_serialize_request(attempt, session=session)
+            return await self._maybe_serialize_request(attempt, session=session, for_call=True)
 
         # An application predicate can use this session itself. Only hold the
         # transport lock for discovery and the final checked send, not the predicate.
         if needs_listing():
             await self._maybe_serialize_request(refresh, session=session)
-        return await self._maybe_serialize_request(dispatch, session=session, before_send=recheck)
+        return await self._maybe_serialize_request(
+            dispatch, session=session, for_call=True, before_send=recheck
+        )
 
     def _validate_required_parameters(
         self, tool_name: str, arguments: dict[str, Any] | None
