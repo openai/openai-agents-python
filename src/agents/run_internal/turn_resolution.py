@@ -3338,6 +3338,40 @@ async def resolve_interrupted_turn(
     )
 
 
+def _check_local_executor(call: Any, name: str | None = None, *, parent: Any = None) -> None:
+    # Functions and custom tools resolve their own names and namespaces.
+    environment = get_mapping_or_attr(call, "environment")
+    caller = get_mapping_or_attr(call, "caller")
+    caller_type = get_mapping_or_attr(caller, "type")
+    caller_id = get_mapping_or_attr(caller, "caller_id")
+    if (
+        (name is not None and get_mapping_or_attr(call, "name") not in (None, name))
+        or (name is not None and get_mapping_or_attr(call, "namespace") is not None)
+        or get_mapping_or_attr(call, "execution") not in (None, "client")
+        or get_mapping_or_attr(call, "server_label") is not None
+        or get_mapping_or_attr(call, "container_id") is not None
+        or (environment is not None and get_mapping_or_attr(environment, "type") != "local")
+        or get_mapping_or_attr(environment, "container_id") is not None
+        or get_mapping_or_attr(call, "approval_request_id") is not None
+        or get_mapping_or_attr(call, "caller_id") is not None
+        or (caller_type != "program" and caller_id is not None)
+    ):
+        raise ModelBehaviorError("Invalid routing fields for a local tool call.")
+    if parent is None:
+        return
+    # An action cannot change the identity of the call the app authorizes.
+    owner = get_mapping_or_attr(parent, "caller")
+    if get_mapping_or_attr(call, "call_id") not in (
+        None,
+        get_mapping_or_attr(parent, "call_id"),
+    ) or (
+        caller is not None
+        and (caller_type, caller_id)
+        != (get_mapping_or_attr(owner, "type") or "direct", get_mapping_or_attr(owner, "caller_id"))
+    ):
+        raise ModelBehaviorError("An action does not belong to its tool call.")
+
+
 def _is_apply_patch_function_fallback(
     call: ResponseFunctionToolCall,
     editor: ApplyPatchTool | None,
@@ -3454,6 +3488,9 @@ def process_model_response(
 
     for output in response.output:
         output_type = get_mapping_or_attr(output, "type")
+        if checked and isinstance(output, (ResponseFunctionToolCall, ResponseCustomToolCall)):
+            # Check the original call before an editor alias drops routing fields.
+            _check_local_executor(output)
         logger.debug(
             "Processing output item type=%s class=%s",
             output_type,
@@ -4285,24 +4322,27 @@ async def get_single_step_result_from_response(
                     if isinstance(shell, ToolRunShellCall)
                     else shell.local_shell_tool.name
                 )
-                environment = get_mapping_or_attr(call, "environment")
-                if (
-                    get_mapping_or_attr(call, "name") not in (None, name)
-                    or get_mapping_or_attr(call, "execution") not in (None, "client")
-                    or get_mapping_or_attr(call, "namespace") is not None
-                    or get_mapping_or_attr(call, "server_label") is not None
-                    or get_mapping_or_attr(call, "container_id") is not None
-                    or (
-                        environment is not None
-                        and get_mapping_or_attr(environment, "type") != "local"
-                    )
-                    or get_mapping_or_attr(environment, "container_id") is not None
-                ):
-                    raise ModelBehaviorError("A shell call targeted a different executor.")
+                _check_local_executor(call, name)
                 if isinstance(shell, ToolRunShellCall):
                     coerce_shell_call(shell.tool_call)
             for patch in processed_response.apply_patch_calls:
-                coerce_apply_patch_operations(patch.tool_call, context_wrapper=context_wrapper)
+                call = patch.tool_call
+                name = patch.apply_patch_tool.name
+                _check_local_executor(call, name)
+                operations = get_mapping_or_attr(call, "operations")
+                if not isinstance(operations, list):
+                    operations = [get_mapping_or_attr(call, "operation")]
+                for operation in operations:
+                    _check_local_executor(operation, name, parent=call)
+                coerce_apply_patch_operations(call, context_wrapper=context_wrapper)
+            for computer in processed_response.computer_actions:
+                name = computer.computer_tool.name
+                call = computer.tool_call
+                _check_local_executor(call, name)
+                if call.action is not None:
+                    _check_local_executor(call.action, name, parent=call)
+                for action in call.actions or ():
+                    _check_local_executor(action, name, parent=call)
         skipped_raw_item_ids = _dedupe_processed_response_invocations(
             processed_response,
             context_wrapper=context_wrapper,

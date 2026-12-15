@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from openai import APIConnectionError, APITimeoutError
 
-from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest, ModelRetryNormalizedError
+from ..retry import (
+    ModelRetryAdvice,
+    ModelRetryAdviceRequest,
+    ModelRetryNormalizedError,
+    _StartedModelRequest,
+)
 from ._retry_runtime import (
     get_error_code as _get_error_code,
     get_error_header as _get_header_value,
@@ -40,6 +45,11 @@ def _build_normalized_error(
 
 def get_openai_retry_advice(request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
     error = request.error
+    if isinstance(request, _StartedModelRequest):
+        return ModelRetryAdvice(
+            suggested=False, replay_safety="unsafe", response_started=True, reason=str(error)
+        )
+
     if getattr(error, "unsafe_to_replay", False):
         return ModelRetryAdvice(
             suggested=False,

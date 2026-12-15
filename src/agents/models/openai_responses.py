@@ -62,7 +62,12 @@ from ..handoffs import Handoff
 from ..items import ItemHelpers, ModelResponse, TResponseInputItem, _CheckedStreamOutput
 from ..logger import log_model_action_debug, log_model_and_tool_action_error, logger
 from ..model_settings import MCPToolChoice
-from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest, ModelRetryNormalizedError
+from ..retry import (
+    ModelRetryAdvice,
+    ModelRetryAdviceRequest,
+    ModelRetryNormalizedError,
+    _StartedModelRequest,
+)
 from ..tool import (
     ApplyPatchTool,
     CodeInterpreterTool,
@@ -1305,6 +1310,9 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 reason=str(request.error),
                 normalized=ModelRetryNormalizedError(is_abort=True),
             )
+
+        if isinstance(request, _StartedModelRequest):
+            return super().get_retry_advice(request)
 
         stateful_request = bool(request.previous_response_id or request.conversation_id)
         wrapped_replay_safety = _get_wrapped_websocket_replay_safety(request.error)

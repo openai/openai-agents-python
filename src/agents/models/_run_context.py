@@ -14,7 +14,7 @@ from contextlib import (
     nullcontext,
 )
 from dataclasses import dataclass
-from types import FrameType
+from types import FrameType, TracebackType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
 import httpx2
@@ -25,8 +25,11 @@ from ..exceptions import (
     _ERROR_LINKS,
     AgentsException,
     UserError,
+    _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
     _mark_error_data_redacted,
+    _protect_checked_error,
+    _raise_preserving_context,
     _walk_checked_errors,
 )
 from ..model_settings import ModelSettings
@@ -49,6 +52,7 @@ class _ModelResponseCheck(Protocol):
     usage: Usage | None
     retry_blocked: bool
     websocket_response_started: bool
+    response_completed: bool
 
     async def before_send(self) -> None: ...
 
@@ -433,8 +437,7 @@ def model_response_checks(
 ) -> AbstractContextManager[_ModelResponseCheck | None]:
     """Check transport errors before retry hooks and account for rejected output."""
     check = get_model_response_check(settings)
-    # A generator context manager can replace an immutable exception on exit.
-    return nullcontext() if check is None else _checked_response(check, span)
+    return nullcontext() if check is None else _CheckedResponse(check, span)
 
 
 def _client_cancelled(error: Exception) -> bool:
@@ -452,39 +455,62 @@ def _client_cancelled(error: Exception) -> bool:
     return False
 
 
-@contextmanager
-def _checked_response(
-    check: _ModelResponseCheck, span: Span[GenerationSpanData] | Span[ResponseSpanData]
-) -> Iterator[_ModelResponseCheck]:
-    try:
-        yield check
-    except BaseException as error:
-        if not isinstance(error, Exception) or _client_cancelled(error):
-            if isinstance(error, Exception):
-                check.retry_blocked = True
-            _protect_client_error(error, check)
-            raise
-        if not check.retry_blocked:
-            failure = _primary_stream_error(error)
-            # A hook can call another OpenAI client. An APIError from that
-            # request belongs to the application, even at the same endpoint.
-            if isinstance(failure, APIError) and _check_http_error(failure, check):
-                raise
-            phase = _failure_phase(failure)
-            if phase == "response":
-                check(failure)
-            elif phase == "request":
-                safe = UserError(
-                    "The SDK could not prepare the model request. Check inputs, tools and settings."
-                )
-                _mark_error_data_redacted(safe)
-                raise safe from None
-            else:
-                _protect_client_error(error, check)
-        raise
-    finally:
-        if check.usage is not None and span.span_data.usage is None:
-            span.span_data.usage = model_usage_to_span_usage(check.usage)
+@dataclass
+class _CheckedResponse:
+    check: _ModelResponseCheck
+    span: Span[GenerationSpanData] | Span[ResponseSpanData]
+
+    def __enter__(self) -> _ModelResponseCheck:
+        return self.check
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        error: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        try:
+            if error is None:
+                return
+            _check_model_failure(error, self.check)
+        except BaseException as replacement:
+            error = replacement
+        finally:
+            if self.check.usage is not None and self.span.span_data.usage is None:
+                self.span.span_data.usage = model_usage_to_span_usage(self.check.usage)
+
+        # A wrapper can catch or group the failure before the runner sees it.
+        # A generator context manager would keep the original error in its frame.
+        del self, tb
+        _detach_data_redacted_error_traceback(error)
+        _protect_checked_error(error)
+        _raise_preserving_context(error)
+
+
+def _check_model_failure(error: BaseException, check: _ModelResponseCheck) -> None:
+    if not isinstance(error, Exception) or _client_cancelled(error):
+        if isinstance(error, Exception):
+            check.retry_blocked = True
+        _protect_client_error(error, check)
+        return
+    if check.retry_blocked:
+        return
+    failure = _primary_stream_error(error)
+    # A hook can call another OpenAI client. An APIError from that
+    # request belongs to the application, even at the same endpoint.
+    if isinstance(failure, APIError) and _check_http_error(failure, check):
+        return
+    phase = _failure_phase(failure)
+    if phase == "response":
+        check(failure)
+    elif phase == "request":
+        safe = UserError(
+            "The SDK could not prepare the model request. Check inputs, tools and settings."
+        )
+        _mark_error_data_redacted(safe)
+        raise safe from None
+    else:
+        _protect_client_error(error, check)
 
 
 def _stream_close_follows_rejection(error: Exception) -> bool:

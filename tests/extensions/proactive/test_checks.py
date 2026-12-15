@@ -756,11 +756,20 @@ async def test_pre_send_failure_defers_without_starving_other_work(host: Host) -
     assert Outcome(scheduled[0].occurrence_id, "retry", "ConnectionError") in outcomes
     assert Outcome(scheduled[1].occurrence_id, "silent") in outcomes
     assert not host.sent
+    fresh = await host.assistant.schedule(
+        OWNER,
+        request_id="fresh",
+        when=host.now + timedelta(seconds=30),
+        timezone="UTC",
+        condition="Check the connection",
+    )
     early = await host.drain()
     assert not early
-    host.now += timedelta(seconds=30)
-    retry = await host.drain()
-    assert retry == [Outcome(scheduled[0].occurrence_id, "delivered")]
+    host.now = fresh.due_at
+    assert await host.drain() == [
+        Outcome(fresh.occurrence_id, "delivered"),
+        Outcome(scheduled[0].occurrence_id, "delivered"),
+    ]
 
 
 async def test_held_delivery_discovery_lists_each_owner_once_without_payloads(host: Host) -> None:

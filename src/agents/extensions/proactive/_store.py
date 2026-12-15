@@ -46,7 +46,7 @@ _CASE = _PERSON + " AND case_id=?"
 # A partial restore can bring back a note cleared by a correction or deletion.
 _CURRENT_NOTES = f"""turns JOIN people USING (tenant, user, generation)
                      WHERE {_CASE} AND note IS NOT NULL"""
-_HELD = "state IN ('sending','uncertain') AND hold_until<=?"
+_HELD = "state IN ('sending','uncertain')"
 T = TypeVar("T", bound=BaseModel)
 NOTE_BATCH = 32
 _APP_ID = 0x4150524F
@@ -73,7 +73,9 @@ _SCHEMA = (
         due REAL, zone TEXT, condition TEXT, supersede INTEGER, state TEXT,
         retry_after REAL DEFAULT 0, original TEXT, delivery TEXT, hold_until REAL DEFAULT 0,
         attempt TEXT)""",
-    """CREATE INDEX due ON checks (state, due)""",
+    # Match the worker's ordering and retain a state lookup for held deliveries.
+    f"""CREATE INDEX due ON checks (state, max(due,retry_after), retry_after, id)
+        WHERE state='pending' OR {_HELD}""",
     """CREATE INDEX owned ON checks (tenant, user, case_id, state)""",
     """CREATE INDEX reservations ON checks (tenant, user) WHERE delivery IS NOT NULL""",
 )
@@ -746,9 +748,10 @@ class Store:
     def due(self, limit: int) -> list[tuple[str, int]]:
         with self._transaction() as db:
             now = self._now()
+            # The separate due bound also uses the (state, due) index on earlier files.
             rows = db.execute(
                 """SELECT id,revision FROM checks JOIN cases USING (tenant,user,case_id)
-                   WHERE state='pending' AND due<=? AND retry_after<=? AND expires<=?
+                   WHERE state='pending' AND max(due,retry_after)<=? AND due<=? AND expires<=?
                    ORDER BY max(due,retry_after),retry_after,id LIMIT ?""",
                 (now, now, now, limit),
             )
@@ -860,7 +863,7 @@ class Store:
     def unresolved_scopes(self) -> list[Scope]:
         with self._transaction() as db:
             rows = db.execute(
-                f"""SELECT DISTINCT tenant,user,case_id FROM checks WHERE {_HELD}
+                f"""SELECT DISTINCT tenant,user,case_id FROM checks WHERE {_HELD} AND hold_until<=?
                     ORDER BY tenant,user,case_id""",
                 (self._now(),),
             )
@@ -870,7 +873,7 @@ class Store:
         with self._transaction() as db:
             rows = db.execute(
                 f"""SELECT checks.*, seq FROM checks LEFT JOIN cases USING (tenant,user,case_id)
-                    WHERE {_CASE} AND {_HELD} ORDER BY due,id""",
+                    WHERE {_CASE} AND {_HELD} AND hold_until<=? ORDER BY due,id""",
                 (*key(scope), self._now()),
             ).fetchall()
             if not rows:
@@ -884,7 +887,7 @@ class Store:
                 f"""SELECT checks.*, seq, owner, lease, expires
                     FROM checks JOIN cases USING (tenant,user,case_id)
                     WHERE {_CASE} AND id=? AND revision=? AND attempt=?
-                      AND state IN ('sending','uncertain')
+                      AND {_HELD}
                       AND (hold_until<=? OR (? AND state='sending'))""",
                 (
                     *key(delivery.scope),

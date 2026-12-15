@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from openai.types.responses.response_prompt_param import ResponsePromptParam
@@ -69,6 +69,7 @@ class _CheckedInputFilter:
     check_tool_error: Callable[[BaseException], None]
     on_pending_approval: Callable[[], None]
     check_final_message: Callable[[ResponseOutputMessage], None]
+    on_renewal_failure: Callable[[str], None] | None = field(default=None, kw_only=True)
 
     def __call__(self, call: CallModelData[Any]) -> Awaitable[ModelInputData]:
         return self.apply(call)

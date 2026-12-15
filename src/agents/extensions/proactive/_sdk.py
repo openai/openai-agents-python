@@ -301,6 +301,7 @@ class SnapshotCheck:
     def __init__(self, read: Callable[[], None] | None):
         self._read = read
         self._failure: Literal["approval", "conflict", "read"] | None = None
+        self._renewal_failure: str | None = None
 
     def require_active(self) -> None:
         if self._failure == "approval":
@@ -309,6 +310,19 @@ class SnapshotCheck:
             raise Conflict("Could not verify the current turn.")
         if self._failure == "read":
             raise _AbortTurn("Could not verify the current turn.")
+        if self._renewal_failure is not None:
+            raise _AbortTurn(self._renewal_failure)
+
+    def on_renewal_failure(self, message: str) -> None:
+        self._renewal_failure = self._renewal_failure or message
+
+    def check_tool_error(self, error: BaseException) -> None:
+        # A parent can handle a child guardrail failure, but a failed renewal
+        # stops the entire turn. Preserve the original error for its caller.
+        raise_if_input_guardrail_rejected()
+        _protect_checked_error(error)
+        if self._renewal_failure is not None or isinstance(error, (_AbortTurn, Conflict)):
+            _raise_preserving_context(error)
 
     def on_pending_approval(self) -> None:
         # A timeout or sibling failure can prevent the child from returning a result.
@@ -354,7 +368,7 @@ class _ProviderCheck:
     """Track one attempt. Chat can report usage separately from the last output delta."""
 
     usage: Usage | None = None
-    finished = False
+    response_completed = False
     retry_blocked = False
     websocket_response_started = False
 
@@ -458,6 +472,8 @@ class _ProviderCheck:
             _check_provider_response(response)
             if isinstance(response, ChatCompletionChunk):
                 self._check_chat_chunk(response)
+            elif isinstance(response, Response):
+                self.response_completed = True
         except TurnRejected as error:
             if error._terminal_usage is None:
                 error._terminal_usage = self.usage
@@ -477,10 +493,14 @@ class _ProviderCheck:
             if choice.index != 0:
                 continue
             delta = getattr(choice, "delta", None)
-            if self.finished and ChatCmplStreamHandler._delta_has_passthrough_output(delta):
+            if self.response_completed and ChatCmplStreamHandler._delta_has_passthrough_output(
+                delta
+            ):
                 raise TurnRejected("The provider sent output after finishing the choice.")
             if choice.finish_reason is not None:
-                self.finished = True
+                # A transport failure while reading the usage trailer can still
+                # follow a complete answer, even when a wrapper buffered it.
+                self.response_completed = True
             if delta is None:
                 continue
             for call in delta.tool_calls or ():
@@ -498,6 +518,8 @@ _CHAT_TOOL_QUALIFIERS = (
     "call_id",
     "caller",
     "caller_id",
+    "container_id",
+    "environment",
     "execution",
     "namespace",
     "server_label",
@@ -866,15 +888,6 @@ def _track_message(
     return locate
 
 
-def _check_tool_error(error: BaseException) -> None:
-    # A child guardrail failure can be handled by its parent. A rejection of
-    # the current run must never reach a tool error formatter.
-    raise_if_input_guardrail_rejected()
-    if isinstance(error, (_AbortTurn, Conflict)):
-        raise error
-    _protect_checked_error(error)
-
-
 def _turn_filter(
     apply: Callable[[CallModelData[Any]], Awaitable[ModelInputData]],
     checks: SnapshotCheck,
@@ -886,7 +899,8 @@ def _turn_filter(
         check_agent_tool_result=checks.check_agent_tool_result,
         before_dispatch=checks.before_dispatch,
         before_worker=checks.before_worker,
-        check_tool_error=_check_tool_error,
+        check_tool_error=checks.check_tool_error,
+        on_renewal_failure=checks.on_renewal_failure,
         on_pending_approval=checks.on_pending_approval,
         check_final_message=_check_final_message,
         is_foreground=is_foreground,

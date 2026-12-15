@@ -115,6 +115,10 @@ class ModelRetryAdviceRequest:
     """Whether the request offers a hosted MCP tool or forwards an MCP approval response."""
 
 
+class _StartedModelRequest(ModelRetryAdviceRequest):
+    """A checked adapter saw a response before a wrapper reported a failure."""
+
+
 @dataclass
 class RetryDecision:
     """Explicit retry decision returned by retry policies."""

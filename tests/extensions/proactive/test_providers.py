@@ -43,6 +43,7 @@ from openai.types.responses.response import IncompleteDetails
 from openai.types.responses.response_error import ResponseError
 from openai.types.responses.response_output_item import McpCall
 from pydantic import BaseModel
+from websockets.exceptions import ConnectionClosedError
 
 from agents import (
     Agent,
@@ -92,6 +93,7 @@ from agents.extensions.proactive import (
     decide,
 )
 from agents.models.default_models import get_default_model
+from agents.models.fake_id import FAKE_RESPONSES_ID
 from agents.models.openai_responses import OpenAIResponsesWSModel
 from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
 from tests.extensions.proactive.test_inflight import fresh_tasks
@@ -2397,6 +2399,53 @@ async def test_response_hook_retries_only_network_failures(tmp_path: Path, failu
     assert not await assistant.history(OWNER, "chat")
 
 
+async def test_forwarded_task_group_detaches_the_failed_request(tmp_path: Path) -> None:
+    failures: list[BaseException] = []
+
+    def check(error: BaseException) -> None:
+        assert isinstance(error, BaseExceptionGroup)
+        (child,) = error.exceptions
+        assert isinstance(child, APIStatusError) and child.status_code == 503
+        assert child.__context__ is None and child.__cause__ is None
+        assert not child.request.content and not child.response.content
+        failures.append(child)
+
+    class Forwarded(OpenAIResponsesModel):
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            call = super().get_response
+
+            async def send() -> None:
+                await call(*args, **kwargs)
+
+            try:
+                async with create_task_group() as group:
+                    group.start_soon(send)
+            except BaseExceptionGroup as error:
+                check(error)
+                raise
+
+    def decline(ctx: RetryPolicyContext) -> RetryDecision:
+        check(ctx.error)
+        return RetryDecision(False)
+
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(503, text="argument-marker"))
+    async with AsyncOpenAI(
+        api_key="test", max_retries=0, http_client=httpx2.AsyncClient(transport=transport)
+    ) as client:
+        agent = Agent(
+            name="Support",
+            model=Forwarded("test", client),
+            model_settings={"retry": {"max_retries": 1, "policy": decline}},
+        )
+        with pytest.raises(BaseExceptionGroup) as caught:
+            await Assistant(tmp_path / "state").run(
+                agent, "input-marker", scope=OWNER, channel="chat", request_id="one"
+            )
+    check(caught.value)
+    assert len(failures) == 3
+    _assert_no_request_data(failures[-1])
+
+
 @pytest.mark.parametrize("secondary", [False, True])
 @pytest.mark.parametrize("override", [False, True])
 async def test_response_hook_distinguishes_two_clients_at_the_same_url(
@@ -2835,7 +2884,10 @@ async def test_websocket_model_timeout_after_first_event_blocks_network_retry(
         _assert_redacted(caught.value, ModelTimeoutError)
 
 
-async def test_wrapper_timeout_cannot_replay_a_completed_websocket_request(tmp_path: Path) -> None:
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_wrapper_timeout_cannot_replay_a_completed_websocket_request(
+    tmp_path: Path, disconnect: bool
+) -> None:
     response = get_response_obj([assistant_message("done")]).model_dump(mode="json")
     frame = json.dumps({"type": "response.completed", "sequence_number": 1, "response": response})
     opened: list[DummyWSConnection] = []
@@ -2849,7 +2901,7 @@ async def test_wrapper_timeout_cannot_replay_a_completed_websocket_request(tmp_p
 
         async def get_response(self, *args: Any, **kwargs: Any) -> Any:
             await super().get_response(*args, **kwargs)
-            raise timeout
+            raise timeout from (ConnectionClosedError(None, None) if disconnect else None)
 
     adapter = Wrapper("test", cast(Any, DummyWSClient()))
     agent = Agent(
@@ -2866,6 +2918,77 @@ async def test_wrapper_timeout_cannot_replay_a_completed_websocket_request(tmp_p
         await adapter.close()
     assert caught.value is timeout
     assert [len(socket.sent_messages) for socket in opened] == [1]
+
+
+@pytest.mark.parametrize(
+    ("adapter", "stream", "trailer_timeout"),
+    [
+        (OpenAIResponsesModel, False, False),
+        (OpenAIResponsesModel, True, False),
+        (OpenAIChatCompletionsModel, False, False),
+        (OpenAIChatCompletionsModel, True, False),
+        (OpenAIChatCompletionsModel, True, True),
+    ],
+)
+async def test_wrapper_timeout_cannot_replay_a_completed_http_request(
+    tmp_path: Path,
+    adapter: type[OpenAIResponsesModel] | type[OpenAIChatCompletionsModel],
+    stream: bool,
+    trailer_timeout: bool,
+) -> None:
+    requests = 0
+    timeout = ModelTimeoutError(10)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal requests
+        requests += 1
+        if trailer_timeout and requests == 1:
+            return _broken_stream("timeout")
+        if adapter is OpenAIResponsesModel:
+            body = get_response_obj([assistant_message("done")]).model_dump(mode="json")
+            body["status"] = "completed"
+        else:
+            body = _chat_completion("done").model_dump(mode="json")
+        return _as_stream(body) if stream else httpx2.Response(200, json=body)
+
+    class Wrapper(Model):
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            await native.get_response(*args, **kwargs)
+            raise timeout
+
+        async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            # Buffer the response so the runner hasn't observed any events yet.
+            try:
+                events = [event async for event in native.stream_response(*args, **kwargs)]
+            except APITimeoutError:
+                raise timeout from None
+            assert events[-1].type == "response.completed"
+            if requests == 1:
+                raise timeout
+            for event in events:
+                yield event
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        native = adapter("test", client)
+        agent = Agent[Any](
+            name="Travel",
+            model=Wrapper(),
+            model_settings={"retry": {"max_retries": 1, "policy": retry_policies.network_error()}},
+        )
+        if stream:
+            tool = agent.as_tool(
+                "lookup", "Look up", on_stream=lambda _: None, failure_error_function=None
+            )
+            parent = ScriptedModel([[function_call("lookup", {"input": "hi"}, call_id="one")]])
+            agent = Agent(name="Parent", model=parent, tools=[tool])
+        with pytest.raises(ModelTimeoutError) as caught:
+            await Assistant(tmp_path / "state").run(
+                agent, "hi", scope=OWNER, channel="chat", request_id="one"
+            )
+        assert caught.value is timeout
+        assert requests == 1
 
 
 @pytest.mark.parametrize("guardrail", [False, True])
@@ -4044,6 +4167,10 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_shell_match", False, True),
         ("terminal_shell_mismatch", False, False),
         ("terminal_shell_extra", True, False),
+        ("terminal_shell_added", False, True),
+        ("terminal_shell_added_extra", True, False),
+        ("terminal_command_replaced", False, False),
+        ("terminal_late_command", True, False),
         ("terminal_reroute", False, False),
         ("terminal_conflict", False, False),
         ("terminal_conflict", True, False),
@@ -4081,6 +4208,13 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_invalid_text", False, False),
         ("terminal_invalid_text", True, False),
         ("terminal_item_id", True, False),
+        ("terminal_omitted_id", False, False),
+        ("terminal_placeholder_id", True, False),
+        ("terminal_anonymous", False, True),
+        ("fallback_provisional_id", False, True),
+        ("fallback_provisional_id", True, True),
+        ("fallback_completed_id", False, False),
+        ("fallback_completed_id", True, False),
         ("incomplete", False, False),
         ("incomplete", True, False),
         ("failed_call", True, False),
@@ -4302,12 +4436,29 @@ async def test_child_stream_requires_one_consistent_tool_completion(
     variants["partial_input"] = [{**variants["function_input"][0], "arguments": "{"}, done]
     variants["trailing_input"] = [{**variants["function_input"][0], "arguments": "{}{}"}, done]
     completed_input = variants["function_input"][0]
+    anonymous_done = {**done, "item": {key: value for key, value in call.items() if key != "id"}}
+    variants["fallback_provisional_id"] = [added, anonymous_done]
+    variants["fallback_completed_id"] = [completed_input, anonymous_done]
     variants["terminal_input_target"] = [{**completed_input, "namespace": "other"}]
     variants["terminal_late_caller"] = [
         done,
         {**completed_input, "caller": {"type": "program", "caller_id": "other"}},
     ]
     variants["terminal_delta_target"] = [{**delta, "call_id": "other"}, done]
+    if case in ("terminal_omitted_id", "terminal_placeholder_id", "terminal_anonymous"):
+        anonymous = anonymous_done["item"]
+        if case == "terminal_placeholder_id":
+            anonymous["id"] = FAKE_RESPONSES_ID
+        terminal["output"] = [anonymous]
+        variants[case] = [anonymous_done if case == "terminal_anonymous" else done]
+    if case in ("terminal_command_replaced", "terminal_late_command"):
+        command = {
+            "type": "response.shell_call_command.added",
+            "output_index": 0,
+            "command_index": 0,
+            "command": "check",
+        }
+        variants[case] = [done, command] if case == "terminal_late_command" else [command]
     variants["matching_input_target"] = [
         {
             **completed_input,
@@ -4452,10 +4603,14 @@ async def test_child_stream_requires_one_consistent_tool_completion(
         variants[case] = [
             done,
             {
-                "type": "response.shell_call_command.done",
+                "type": (
+                    "response.shell_call_command.added"
+                    if case.startswith("shell_added")
+                    else "response.shell_call_command.done"
+                ),
                 "output_index": 1,
                 **({"container_id": "remote"} if case == "shell_container" else {}),
-                "command_index": 1 if case == "shell_extra" else 0,
+                "command_index": 1 if case.endswith("_extra") else 0,
                 "command": "other" if case == "shell_mismatch" else "check",
             },
             {

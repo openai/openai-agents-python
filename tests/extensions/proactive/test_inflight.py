@@ -10,7 +10,7 @@ import sqlite3
 import sys
 import threading
 import weakref
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
@@ -508,13 +508,22 @@ async def test_hosted_approval_rechecks_after_local_tools(tmp_path: Path, forget
         ("local_shell", {"execution": "server"}),
         ("shell", {"name": "other"}),
         ("shell", {"server_label": "remote"}),
+        ("custom", {"execution": "server"}),
+        ("custom", {"approval_request_id": "other"}),
+        ("patch", {"server_label": "remote"}),
+        ("patch", {"operation": {"type": "delete_file", "path": "note", "call_id": "first"}}),
+        ("computer", {"container_id": "remote"}),
+        (
+            "computer",
+            {"action": {"type": "screenshot", "caller": {"type": "program", "caller_id": "other"}}},
+        ),
     ],
 )
-async def test_invalid_shell_batch_stops_before_the_first_command(
+async def test_invalid_local_batch_stops_before_the_first_action(
     tmp_path: Path, kind: str, target: dict[str, Any]
 ) -> None:
     effects: list[str] = []
-    shell, first = _native_tool(kind, None, effects)
+    tool, first = _native_tool(kind, None, effects)
     if kind == "shell":
         first = ResponseFunctionShellToolCall(
             id="first",
@@ -529,7 +538,7 @@ async def test_invalid_shell_batch_stops_before_the_first_command(
     app = Assistant(tmp_path / "state")
     with pytest.raises(ModelBehaviorError) as caught:
         await app.run(
-            Agent(name="Support", tools=[shell], model=ScriptedModel([[first, second]])),
+            Agent(name="Support", tools=[tool], model=ScriptedModel([[first, second]])),
             "Check my pet",
             scope=OWNER,
             channel="chat",
@@ -1304,27 +1313,134 @@ async def test_expired_mcp_session_needs_a_current_waiter(tmp_path: Path, stage:
     assert all(client.is_closed for client in peer.clients)
 
 
-async def test_failed_mcp_renewal_leaves_the_turn_ready_for_a_fresh_request(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stage", ["discovery", "invocation", "nested"])
+async def test_failed_mcp_renewal_leaves_the_turn_ready_for_a_fresh_request(
+    tmp_path: Path, stage: str
+) -> None:
+    class Service(Peer):
+        async def handle(self, request: Any) -> Any:
+            response = await super().handle(request)
+            if response.status_code == 503:
+                self.unavailable = None
+            return response
+
     app = Assistant(tmp_path / "state")
-    peer = Peer()
-    async with peer.server() as server:
+    peer = Service()
+
+    async def expire(*args: Any, **kwargs: Any) -> None:
+        if len(peer.initializations) > 1:
+            return
         peer.expire = "resources/list"
         with pytest.raises(MCPError):
             await server.list_resources()
         peer.unavailable = "initialize"
-        model = ScriptedModel([[assistant_message("done")]])
+
+    async with peer.server(tool_meta_resolver=expire) as server:
+        if stage == "discovery":
+            await expire()
+        model = ScriptedModel(
+            [[function_call("record", {}, call_id="one")], [assistant_message("done")]]
+        )
         agent = Agent(name="Support", model=model, mcp_servers=[server])
+        if stage == "nested":
+            agent = Agent(
+                name="Parent",
+                tools=[agent.as_tool("check", "Check the trip")],
+                model=ScriptedModel(
+                    [
+                        [function_call("check", {"input": "trip"}, call_id="parent")],
+                        [assistant_message("done")],
+                    ]
+                ),
+            )
 
         with pytest.raises(UserError, match="503"):
             await app.run(agent, "Check my trip", scope=OWNER, channel="chat", request_id="one")
-        assert not model.calls and not peer.effects
+        assert len(model.calls) == (0 if stage == "discovery" else 1)
+        assert not peer.effects
         assert not await app.history(OWNER, "chat")
 
-        peer.unavailable = None
+        retry = Agent(
+            name="Support",
+            model=ScriptedModel(
+                [[function_call("record", {}, call_id="two")], [assistant_message("done")]]
+            ),
+            mcp_servers=[server],
+        )
         result = await app.run(
-            agent, "Check my trip", scope=OWNER, channel="chat", request_id="one"
+            retry, "Check my trip", scope=OWNER, channel="chat", request_id="one"
         )
         assert result.output == "done" and server.session_id == "s3"
+        assert peer.effects == ["call"]
+
+
+@pytest.mark.skipif(not MCP_V2, reason="Only MCP v2 allows overlapping shared requests.")
+async def test_blocked_mcp_renewal_stops_before_the_tool_formatter(tmp_path: Path) -> None:
+    app = Assistant(tmp_path / "state")
+    peer = Peer()
+    formatted = []
+
+    async def expire(*args: Any, **kwargs: Any) -> None:
+        peer.expire = "resources/list"
+        with pytest.raises(MCPError):
+            await server.list_resources()
+
+    async def recover(context: Any, error: Exception) -> str:
+        formatted.append(error)
+        peer.release.set()
+        await pending
+        return "Recovered"
+
+    async with peer.server(tool_meta_resolver=expire, failure_error_function=recover) as server:
+        peer.hold = "prompts/list"
+        pending = asyncio.create_task(server.list_prompts())
+        try:
+            await asyncio.wait_for(peer.started.wait(), timeout=5)
+            model = ScriptedModel(
+                [[function_call("record", {}, call_id="one")], [assistant_message("done")]]
+            )
+            agent = Agent(name="Support", model=model, mcp_servers=[server])
+            with pytest.raises(UserError, match="in flight"):
+                await app.run(agent, "Check my trip", scope=OWNER, channel="chat", request_id="one")
+            assert not pending.done()
+            assert not formatted and not peer.effects
+            assert not await app.history(OWNER, "chat")
+        finally:
+            peer.release.set()
+            await asyncio.wait_for(pending, timeout=5)
+        await server.list_prompts()
+        assert server.session_id == "s2"
+
+
+async def test_mcp_renewal_reports_the_failure_after_authentication(tmp_path: Path) -> None:
+    class Refresh(http.Auth):
+        async def async_auth_flow(self, request: Any) -> AsyncGenerator[Any, Any]:
+            response = yield request
+            if response.status_code == 401:
+                request.headers["authorization"] = "Bearer refreshed"
+                yield request
+
+    class Service(Peer):
+        def factory(self, headers: Any = None, timeout: Any = None, auth: Any = None) -> Any:
+            return super().factory(headers, timeout, Refresh())
+
+        async def handle(self, request: Any) -> Any:
+            if len(self.clients) > 1 and request.method == "POST":
+                if "authorization" not in request.headers:
+                    return http.Response(401, request=request)
+                raise http.ReadTimeout("timeout", request=request)
+            return await super().handle(request)
+
+    peer = Service()
+    async with peer.server(max_retry_attempts=0) as server:
+        peer.expire = "resources/list"
+        with pytest.raises(MCPError):
+            await server.list_resources()
+        agent = Agent(name="Support", model=ScriptedModel([]), mcp_servers=[server])
+        with pytest.raises(UserError, match="[Tt]imeout"):
+            await Assistant(tmp_path / "state").run(
+                agent, "Check my trip", scope=OWNER, channel="chat", request_id="one"
+            )
 
 
 @pytest.mark.parametrize("isolated", [False, True])

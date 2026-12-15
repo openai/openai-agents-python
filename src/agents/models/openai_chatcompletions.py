@@ -450,7 +450,7 @@ class OpenAIChatCompletionsModel(Model):
             if logprob_models:
                 self._attach_logprobs_to_output(items, logprob_models)
 
-            return ModelResponse(
+            result = ModelResponse(
                 output=items,
                 usage=usage,
                 response_id=None,
@@ -470,6 +470,9 @@ class OpenAIChatCompletionsModel(Model):
                     forced_name=forced_name,
                 )
             )
+            if check is not None and not result._provider_incomplete:
+                check.response_completed = True
+            return result
 
     @staticmethod
     def _attach_stream_request_id(response: Response, stream: Any) -> None:
@@ -575,6 +578,7 @@ class OpenAIChatCompletionsModel(Model):
                             self._strict_feature_validation
                             and ChatCmplStreamHandler._has_unsupported_choices(raw)
                         ):
+                            check.response_completed = False
                             check(None)
                         yield raw
 
@@ -617,6 +621,8 @@ class OpenAIChatCompletionsModel(Model):
                     yield chunk
             except ModelBehaviorError as error:
                 if check is not None:
+                    # Conversion rejected the buffered choice despite a finish reason.
+                    check.response_completed = False
                     # Use the original choices and counters for checked failure spans.
                     check(error)
                 self._populate_stream_generation_span(span_generation, response, tracing)

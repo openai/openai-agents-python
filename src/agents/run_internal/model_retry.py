@@ -51,6 +51,7 @@ from ..retry import (
     RetryPolicyContext,
     _coerce_backoff_settings,
     _evaluate_policy,
+    _StartedModelRequest,
     retry_policy_retries_safe_transport_errors,
 )
 from ..usage import RequestUsage, Usage
@@ -476,6 +477,10 @@ def _stream_event_blocks_retry(event: TResponseStreamEvent) -> bool:
     return event_type not in _RETRY_SAFE_STREAM_EVENT_TYPES
 
 
+def _response_started(check: _ModelResponseCheck | None) -> bool:
+    return check is not None and (check.websocket_response_started or check.response_completed)
+
+
 async def _evaluate_retry(
     *,
     error: Exception,
@@ -488,20 +493,28 @@ async def _evaluate_retry(
     replay_unsafe_request: bool,
     has_hosted_mcp: bool,
     emitted_retry_unsafe_event: bool,
-    provider_advice: ModelRetryAdvice | None,
+    get_retry_advice: GetRetryAdviceCallable,
     previous_response_id: str | None = None,
     conversation_id: str | None = None,
 ) -> RetryDecision:
+    started = _response_started(check)
+    request_type = _StartedModelRequest if started else ModelRetryAdviceRequest
+    provider_advice = get_retry_advice(
+        request_type(
+            error=error,
+            attempt=attempt,
+            stream=stream,
+            previous_response_id=previous_response_id,
+            conversation_id=conversation_id,
+            has_hosted_mcp=has_hosted_mcp,
+        )
+    )
     if attempt > max_retries:
         return RetryDecision(retry=False)
 
     # A wrapper can replace an error or omit the native adapter's retry advice.
     # Keep the attempt's evidence without mutating the wrapper's error or advice.
-    if (
-        check is not None
-        and check.websocket_response_started
-        and (provider_advice is None or provider_advice.replay_safety != "safe")
-    ):
+    if started and (provider_advice is None or provider_advice.replay_safety != "safe"):
         provider_advice = replace(
             provider_advice or ModelRetryAdvice(),
             suggested=False,
@@ -605,7 +618,7 @@ def _is_stateful_request(
 def _should_preserve_conversation_locked_compatibility(
     retry_settings: ModelRetrySettings | None, check: _ModelResponseCheck | None
 ) -> bool:
-    if check is not None and check.websocket_response_started:
+    if _response_started(check):
         return False
     if retry_settings is None:
         return True
@@ -772,16 +785,6 @@ async def get_response_with_retry(
                     request_attempt += 1
                     continue
 
-            provider_advice = get_retry_advice(
-                ModelRetryAdviceRequest(
-                    error=error,
-                    attempt=policy_attempt,
-                    stream=False,
-                    previous_response_id=previous_response_id,
-                    conversation_id=conversation_id,
-                    has_hosted_mcp=has_hosted_mcp,
-                )
-            )
             decision = await _evaluate_retry(
                 error=error,
                 check=check,
@@ -795,7 +798,7 @@ async def get_response_with_retry(
                 replay_unsafe_request=replay_unsafe_request,
                 has_hosted_mcp=has_hosted_mcp,
                 emitted_retry_unsafe_event=False,
-                provider_advice=provider_advice,
+                get_retry_advice=get_retry_advice,
                 previous_response_id=previous_response_id,
                 conversation_id=conversation_id,
             )
@@ -1013,16 +1016,6 @@ async def stream_response_with_retry(
                     await _sleep_for_retry(delay)
                     request_attempt += 1
                     continue
-            provider_advice = get_retry_advice(
-                ModelRetryAdviceRequest(
-                    error=error,
-                    attempt=policy_attempt,
-                    stream=True,
-                    previous_response_id=previous_response_id,
-                    conversation_id=conversation_id,
-                    has_hosted_mcp=has_hosted_mcp,
-                )
-            )
             decision = await _evaluate_retry(
                 error=error,
                 check=check,
@@ -1036,7 +1029,7 @@ async def stream_response_with_retry(
                 replay_unsafe_request=replay_unsafe_request,
                 has_hosted_mcp=has_hosted_mcp,
                 emitted_retry_unsafe_event=emitted_retry_unsafe_event,
-                provider_advice=provider_advice,
+                get_retry_advice=get_retry_advice,
                 previous_response_id=previous_response_id,
                 conversation_id=conversation_id,
             )

@@ -172,7 +172,7 @@ For MCP, the extension checks before discovery, each listing request, dynamic fi
 
 If a shared HTTP session expires, a caller with current access can renew it for the other callers. Each caller still needs permission for its own request. The extension checks again after closing the old session and before handing an open transport to MCP. Once MCP starts negotiating a connection, it can finish even if the caller cancels. Your app owns any work inside custom transports and authentication hooks.
 
-If renewal fails, each waiting assistant request gets its own error with the HTTP status when available. The assistant leaves the turn uncommitted. After fixing the connection, retry in a fresh turn.
+If renewal fails, each waiting assistant request gets its own error with the HTTP status of the failed attempt when available. Another request still using the expired session can block renewal. In both cases the assistant stops the turn without saving it, even if a nested tool has an error handler. Once the connection is available, retry with the same request ID.
 
 Before retrying a tool on an SDK-managed connection, the extension lists tools again, even with `cache_tools_list=True`. The definition must still match the one the agent received. A retry on a separate connection also checks the current shared listing. Invalidating the cache during that lookup stops the retry.
 
@@ -220,7 +220,7 @@ A Responses `commentary` message needs a final answer. For Chat Completions, cho
 
 With Responses over WebSocket, the extension opens a fresh connection for each request and checks the turn again before sending. This adds a handshake. Use a separate model instance for ordinary runs if you want them to keep their cached connection.
 
-If a timeout happens after the first response event, the runner treats automatic replay as unsafe. This applies even if your wrapper raises its own timeout. Check whether the provider already acted before explicitly allowing a retry.
+The runner treats automatic replay as unsafe after the first WebSocket response event or a completed HTTP response. This includes timeouts in a wrapper that buffers the answer and failures while reading a Chat usage trailer. Report safe replay from a wrapper only if the provider guarantees it. For a non-streaming request, check whether the provider already acted before using `approve_unsafe_replay=True`. This setting cannot override cancellation or a separate restriction on local side effects.
 
 If you select one function with `ModelSettings(tool_choice="read_board")`, Chat can also report `stop` for a single `read_board` call. The extension accepts this only when the call is the entire output. Don't override `tools`, `tool_choice` or `stop` in the extra request fields. The SDK normally resets the choice after the first call.
 
@@ -230,13 +230,15 @@ Give each choice in a Chat Completions response or chunk a distinct, nonnegative
 
 For Chat tools, use `id`, `function.name` and `function.arguments`. Keep the name and ID stable for each tool index. Later fragments can omit either field. The extension rejects competing inputs and routing fields that Chat would discard, such as a namespace or a programmatic caller.
 
-In a Responses stream, send events for one response and end with a single `response.completed`. Finish each item once. Give each item a nonnegative `output_index` and keep each completed item ID at that position.
+In a Responses stream, send events for one response and end with a single `response.completed`. Give each item a nonnegative `output_index` and finish it once. If a completed item or input supplies a real item ID, keep it at that position in the final response. A provisional item ID can change.
 
 Once a snapshot, item or argument fragment names a tool, call ID, namespace, server, environment or caller, later events must preserve that target. This includes the call ID of an unfinished tool result and the container or video ID of a hosted call. If an item already reports completion or failure in a snapshot or `response.output_item.added`, later events must preserve its content.
 
 The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. The final response must keep completed actions, results, text and refusals in their original positions. Annotations and log probabilities can arrive separately.
 
-Match each completed tool input and status to its item, even if the provider omits `response.output_item.done`. An MCP call or listing with an error and no status counts as failed. For a shell call, match each command and result to its `command_index`. A call that names a container cannot run on a local executor. Use approval callbacks to authorize actions. Raw stream events can be partial.
+Match each completed tool input and status to its item, even if the provider omits `response.output_item.done`. An MCP call or listing with an error and no status counts as failed. For a shell call, preserve each announced `command_index`. The command text can change until the command finishes.
+
+Local tools cannot target a server or container. Editor operations and computer actions must belong to their enclosing call. Put the caller and call ID on that call, and use approval callbacks to authorize actions. The assistant checks the whole batch before running the first action.
 
 When a nested agent uses `as_tool(on_stream=...)`, the callback gets copies of the model events, raw items and originating tool call. You can redact those copies for display. The agent and your application objects can still be shared. Treat them as read-only.
 

@@ -800,13 +800,32 @@ def _stream_target(item: BaseModel, kind: str) -> dict[str, str]:
         or kind in ("program", "mcp_list_tools", "mcp_approval_response")
     ):
         return {}
-    target: dict[str, str] = {"type": kind}
     # The client stores fields outside its schema separately from declared fields.
     fields = (item.model_extra or {}) | vars(item)
     if is_tool_invocation_type(kind) and not _has_valid_tool_input(item, fields, partial=True):
         raise ValueError("Invalid streamed tool input.")
-    shell = kind in ("shell_call", "local_shell_call")
-    environment = fields.get("environment") if shell else None
+    target = {"type": kind, **_routing_fields(fields, kind)}
+    if isinstance(item, (McpApprovalRequest, ResponseLocalShellCallOutput)):
+        target["id"] = item.id
+    if kind in ("apply_patch_call", "computer_call", "shell_call", "local_shell_call"):
+        # A provisional operation can name a destination before its payload is complete.
+        for field in ("operation", "action", "actions"):
+            value = fields.get(field)
+            if value is None:
+                continue
+            for index, action in enumerate(value if isinstance(value, list) else [value]):
+                if isinstance(action, BaseModel):
+                    action = (action.model_extra or {}) | vars(action)
+                if isinstance(action, dict):
+                    for key, data in _routing_fields(action, kind).items():
+                        target[f"{field}.{index}.{key}"] = data
+    return target
+
+
+def _routing_fields(fields: Mapping[str, Any], kind: str) -> dict[str, str]:
+    target: dict[str, str] = {}
+    executable = is_tool_invocation_type(kind) and kind != "mcp_approval_request"
+    environment = fields.get("environment") if executable else None
     environment_type = get_mapping_or_attr(environment, "type")
     if environment is not None and environment_type not in ("local", "container_reference"):
         raise ValueError("Invalid shell environment.")
@@ -829,7 +848,7 @@ def _stream_target(item: BaseModel, kind: str) -> dict[str, str]:
         ("environment.container_id", get_mapping_or_attr(environment, "container_id")),
         (
             "container_id",
-            fields.get("container_id") if shell or kind == "code_interpreter_call" else None,
+            fields.get("container_id") if executable or kind == "code_interpreter_call" else None,
         ),
         ("file_id", fields.get("file_id") if video else None),
         ("video_id", fields.get("video_id") if video else None),
@@ -838,8 +857,6 @@ def _stream_target(item: BaseModel, kind: str) -> dict[str, str]:
             if not isinstance(value, str):
                 raise ValueError("Invalid tool target.")
             target[key] = value
-    if isinstance(item, (McpApprovalRequest, ResponseLocalShellCallOutput)):
-        target["id"] = item.id
     return target
 
 
@@ -924,9 +941,11 @@ class _CheckedStreamOutput:
         self._expected = 0
         self._invalid_fallback = False
 
-    def _bind_id(self, index: int, item_id: object) -> None:
+    def _bind_id(self, index: int, item_id: object, *, terminal: bool = False) -> None:
         # Chat reuses a placeholder for multiple items. Real IDs belong to one slot.
         if item_id is None or item_id == FAKE_RESPONSES_ID:
+            if terminal and index in self._final_ids:
+                self.incomplete = True
             return
         if not isinstance(item_id, str) or self._final_ids.setdefault(index, item_id) != item_id:
             self.incomplete = True
@@ -1046,7 +1065,10 @@ class _CheckedStreamOutput:
             kind = _stream_item_type(event)
             target = _stream_target(event, kind)
         # Bare deltas can be provisional. A named route must have a position.
-        binds_target = item is not None or bool(target and target.keys() != {"type"})
+        added_command = event.type == "response.shell_call_command.added"
+        binds_target = (
+            item is not None or added_command or bool(target and target.keys() != {"type"})
+        )
         # Item completions also arrive independently of output_item.done.
         # Audio and steering events have no output position.
         completion = (
@@ -1062,7 +1084,10 @@ class _CheckedStreamOutput:
                 self.incomplete = True
             self._invalid_fallback = True
             return
-        if completion:
+        if added_command:
+            # Bind the command position. Its text and item ID are still provisional.
+            self._completions.append((index, event.model_copy()))
+        elif completion:
             self._bind_id(index, getattr(event, "item_id", None))
             part = _message_part(
                 event.part if isinstance(event, ResponseContentPartDoneEvent) else event
@@ -1118,13 +1143,16 @@ class _CheckedStreamOutput:
                     for offset, chunk in enumerate(chunks)
                 )
             )
-        if event.type == "response.shell_call_command.done":
+        if event.type in ("response.shell_call_command.added", "response.shell_call_command.done"):
             position = getattr(event, "command_index", None)
             return (
                 isinstance(item, ResponseFunctionShellToolCall)
                 and type(position) is int
                 and 0 <= position < len(item.action.commands)
-                and item.action.commands[position] == getattr(event, "command", None)
+                and (
+                    event.type == "response.shell_call_command.added"
+                    or item.action.commands[position] == getattr(event, "command", None)
+                )
             )
         if event.type == "response.custom_tool_call_input.done":
             return isinstance(item, ResponseCustomToolCall) and item.input == event.input
@@ -1173,7 +1201,13 @@ class _CheckedStreamOutput:
             # Extra terminal items are allowed. Check every completed position
             # so a shorter terminal cannot drop a refusal or action.
             for index, item in enumerate(response.output):
-                self._bind_id(index, getattr(item, "id", None))
+                self._bind_id(index, getattr(item, "id", None), terminal=True)
+            if not populated:
+                # A provisional ID can disambiguate fallback slots, but only
+                # a completed input or item requires the final ID to be present.
+                for (index, attribute), value in self._fields.items():
+                    if attribute == "id":
+                        self._bind_id(index, value)
             for index, announced in self._targets.items():
                 item = response.output[index]
                 target = _stream_target(item, item.type)
@@ -1211,9 +1245,6 @@ class _CheckedStreamOutput:
         ):
             self.incomplete = True
             return
-        for (index, attribute), value in self._fields.items():
-            if attribute == "id":
-                self._bind_id(index, value)
         response.output = [self._done[i] for i in range(len(self._done))]
 
 

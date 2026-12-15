@@ -45,6 +45,7 @@ class _InputGuardrailToolGate:
     should_cancel: Callable[[], bool] | None = None
     rejection: InputGuardrailResult | None = None
     before_dispatch: Callable[[], Awaitable[None]] | None = None
+    on_renewal_failure: Callable[[str], None] | None = None
     error: BaseException | None = None
     task: asyncio.Task[Any] | None = None
     parent: _InputGuardrailToolGate | None = None
@@ -132,6 +133,13 @@ def current_dispatch_check() -> Callable[[], Awaitable[None]] | None:
     return gate.before_dispatch
 
 
+def record_mcp_renewal_failure(message: str) -> None:
+    """Stop only this waiter's checked turn, including its parent agent tools."""
+    gate = _dispatch_gate()
+    if gate is not None and gate.on_renewal_failure is not None:
+        gate.on_renewal_failure(message)
+
+
 def track_input_guardrail_task(task: asyncio.Task[Any]) -> None:
     gate = _dispatch_gate()
     if gate is not None:
@@ -176,6 +184,7 @@ def input_guardrail_tool_gate_scope(
     gate = _InputGuardrailToolGate(should_cancel=should_cancel, parent=parent)
     if isinstance(input_filter, _CheckedInputFilter):
         gate.before_dispatch = input_filter.before_dispatch
+        gate.on_renewal_failure = input_filter.on_renewal_failure
     # Nested ordinary runs need their own guardrail verdict and normal context
     # inheritance. Checked runs start with only the delegated cancellation state.
     cancelled = _run_checks.get()[1] if gate.parent is not None else ()
@@ -193,6 +202,7 @@ def input_guardrail_tool_gate_scope(
             # A tool can outlive its run by suppressing cancellation.
             gate.closed = True
             gate.before_dispatch = None
+            gate.on_renewal_failure = None
             gate.error = None
             gate.task = None
         _run_checks.reset(token)
