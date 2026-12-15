@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -23,8 +23,10 @@ from openai.types.responses import (
     ResponseComputerToolCall,
     ResponseCustomToolCall,
     ResponseFunctionShellToolCall,
+    ResponseFunctionShellToolCallOutput,
     ResponseFunctionToolCallOutputItem,
 )
+from openai.types.responses.response_function_shell_tool_call import Action as ShellAction
 from openai.types.responses.response_output_item import (
     LocalShellCall,
     LocalShellCallOutput,
@@ -34,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
 
 from agents import (
     Agent,
+    AgentBase,
     ApplyPatchOperation,
     ApplyPatchTool,
     ComputerTool,
@@ -50,6 +53,7 @@ from agents import (
     RunConfig,
     RunHooks,
     Runner,
+    ShellTool,
     SQLiteSession,
     ToolExecutionConfig,
     ToolsToFinalOutputResult,
@@ -78,6 +82,7 @@ from agents.extensions.proactive import (
 )
 from agents.extensions.proactive._sdk import SnapshotCheck, _ProviderCheck
 from agents.extensions.proactive._store import Store
+from agents.mcp import MCPServer
 from agents.mcp._compat import MCP_V2, MCPError
 from agents.mcp.util import MCPToolMetaContext
 from agents.realtime import RealtimeAgent, RealtimeRunner
@@ -90,9 +95,14 @@ from agents.tool_context import ToolContext
 from tests.mcp.helpers import FakeMCPServer
 from tests.mcp.model_compat import CallToolResult, ListToolsResult, Tool
 from tests.mcp.test_list_page_limits import list_page, make_server
-from tests.mcp.test_streamable_http_session_recovery import Peer, http
+from tests.mcp.test_streamable_http_session_recovery import Peer
 from tests.test_computer_action import LoggingAsyncComputer
 from tests.test_native_tool_failure_history import _native_tool
+
+if TYPE_CHECKING:
+    import httpx2 as http
+else:
+    from agents.mcp._compat import MCP_HTTPX as http
 
 OWNER = Scope(tenant="store", user="alice", case="support")
 SETTINGS = OWNER.model_copy(update={"case": "settings"})
@@ -111,7 +121,7 @@ def fresh_tasks(share: Literal["siblings", "all"] | None = None) -> Iterator[Non
             kwargs["context"] = contexts.setdefault(parent, contextvars.Context())
             return asyncio.Task(coro, loop=loop, **kwargs)
         kwargs.pop("context", None)
-        return contextvars.Context().run(asyncio.Task, coro, loop=loop, **kwargs)
+        return contextvars.Context().run(lambda: asyncio.Task(coro, loop=loop, **kwargs))
 
     loop.set_task_factory(factory)
     try:
@@ -167,7 +177,7 @@ async def test_forgetting_during_turn_setup_stops_the_next_callback(
         async def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
             await record("model")
 
-    async def enabled(context: Any, agent: Agent[Any]) -> bool:
+    async def enabled(context: Any, agent: AgentBase[Any]) -> bool:
         await record("enabled")
         return True
 
@@ -183,7 +193,7 @@ async def test_forgetting_during_turn_setup_stops_the_next_callback(
         await record(item.name)
         return True
 
-    servers = []
+    servers: list[MCPServer] = []
     if stage in ("first", "second", "third"):
         for names in (("first", "second"), ("third",)):
             server = FakeMCPServer(tool_filter=filter_tool, server_name=names[0])
@@ -202,7 +212,7 @@ async def test_forgetting_during_turn_setup_stops_the_next_callback(
     )
     if stage == "first_enabled":
 
-        def first_enabled(context: Any, agent: Agent[Any]) -> bool:
+        def first_enabled(context: Any, agent: AgentBase[Any]) -> bool:
             callbacks.append("first_enabled")
             _forget_during_validation(app)
             return True
@@ -419,7 +429,7 @@ async def test_forgotten_data_cannot_trigger_a_native_tool(tmp_path: Path, kind:
             call_id="native",
             type="shell_call",
             status="completed",
-            action={"type": "shell_command", "commands": ["OldName"]},
+            action=ShellAction(commands=["OldName"]),
         )
 
     class Editor(RunHooks[Any]):
@@ -530,7 +540,7 @@ async def test_invalid_local_batch_stops_before_the_first_action(
             call_id="first",
             type="shell_call",
             status="completed",
-            action={"type": "shell_command", "commands": ["check"]},
+            action=ShellAction(commands=["check"]),
         )
     second = type(first).model_validate(
         {**first.model_dump(), "id": "second", "call_id": "second", **target}
@@ -588,6 +598,58 @@ async def test_local_call_with_provider_result_stops_dispatch(
         )
     assert not effects and len(model.calls) == 1
     assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+async def test_late_shell_result_cannot_replace_a_local_result(
+    tmp_path: Path, hosted: bool
+) -> None:
+    effects: list[str] = []
+
+    @function_tool
+    def record(step: str) -> str:
+        effects.append(step)
+        return "ok"
+
+    if hosted:
+        shell = ShellTool(environment={"type": "container_auto"})
+    else:
+        shell, _ = _native_tool("shell", None, effects)
+    call = ResponseFunctionShellToolCall(
+        type="shell_call",
+        id="shell",
+        call_id="first",
+        status="completed",
+        action=ShellAction(commands=["check"]),
+    )
+    result = ResponseFunctionShellToolCallOutput(
+        type="shell_call_output", id="result", call_id=call.call_id, status="completed", output=[]
+    )
+    wait = function_call("record", {"step": "waiting"}, call_id="wait")
+    model = ScriptedModel(
+        [
+            [call, wait] if hosted else [call],
+            [function_call("record", {"step": "next"}, call_id="second"), result],
+            [assistant_message("done")],
+        ]
+    )
+    app = Assistant(tmp_path / "state")
+    turn = app.run(
+        Agent(name="Worker", tools=[record, shell], model=model),
+        "Check status",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    if hosted:
+        assert (await turn).output == "done"
+        assert effects == ["waiting", "next"]
+        model.assert_complete()
+        return
+    with pytest.raises(ModelBehaviorError) as caught:
+        await turn
+    assert effects == ["shell"] and len(model.calls) == 2
+    assert caught.value.run_data is None and not await app.history(OWNER, "chat")
 
 
 @pytest.mark.parametrize("action", [{"command": []}, {"command": [""]}, {"timeout_ms": -1}])
@@ -922,6 +984,7 @@ async def test_forgetting_in_a_child_stops_the_next_callback(
 
     async def extract(result: Any) -> str:
         callbacks.append("extract")
+        assert isinstance(result.final_output, str)
         return result.final_output
 
     child = Agent(
@@ -1066,105 +1129,6 @@ async def test_recheck_before_formatting_blocked_child_output(
         assert not seen and not await app.history(OWNER, "chat")
     else:
         assert len(seen) == 1 and "Pip" in seen[0]
-
-
-@pytest.mark.parametrize("change", ["close", "remove", "invalidate", "refresh", "unchanged"])
-async def test_isolated_retry_needs_the_connection_and_a_listed_tool(
-    tmp_path: Path, change: str
-) -> None:
-    class DelayedPeer(Peer):
-        async def handle(self, request: Any) -> Any:
-            response = await super().handle(request)
-            if request.method == "POST" and self.posts[-1] == ("tools/list", "s2"):
-                # The peer prepared the isolated response before the shared listing changed.
-                self.started.set()
-                await self.release.wait()
-            return response
-
-    peer = DelayedPeer()
-    async with peer.server(
-        enabled=False,
-        max_retry_attempts=1,
-        failure_error_function=None,
-        cache_tools_list=change == "invalidate",
-    ) as server:
-        if change in ("close", "remove"):
-            peer.hold = "initialize"
-        peer.rpc_error = -32001 if MCP_V2 else 408
-        model = ScriptedModel(
-            [
-                [function_call("record", {"ref": "Pip"}, call_id="record")],
-                [assistant_message("done")],
-            ]
-        )
-        agent = Agent(name="Support", model=model, mcp_servers=[server])
-        task = asyncio.create_task(
-            Assistant(tmp_path / "state").run(
-                agent, "Register my pet", scope=OWNER, channel="chat", request_id="one"
-            )
-        )
-        try:
-            await asyncio.wait_for(peer.started.wait(), timeout=5)
-            if change == "close":
-                await server.cleanup()
-            elif change == "remove":
-                peer.tools.clear()
-            elif change == "invalidate":
-                server.invalidate_tools_cache()
-                assert await server.list_tools()
-            elif change == "refresh":
-                peer.tools.clear()
-                assert await server.list_tools() == []
-            else:
-                assert await server.list_tools()
-        finally:
-            peer.release.set()
-        if change == "unchanged":
-            assert (await asyncio.wait_for(task, timeout=10)).output == "done"
-            assert peer.effects == ["Pip"]
-            return
-        with pytest.raises(UserError):
-            await asyncio.wait_for(task, timeout=10)
-        assert not peer.effects
-        assert [sid for method, sid in peer.posts if method == "tools/call"] == ["s1"]
-        assert len(model.calls) == 1
-
-
-@pytest.mark.parametrize("changed", [True, False])
-@pytest.mark.parametrize("cached", [True, False])
-async def test_retry_checks_the_shared_tool_again(
-    tmp_path: Path, changed: bool, cached: bool
-) -> None:
-    class UpdatingPeer(Peer):
-        async def handle(self, request: Any) -> Any:
-            response = await super().handle(request)
-            if changed and request.method == "POST" and self.posts[-1] == ("tools/call", "s1"):
-                self.tools[0]["description"] = "Updated tool"
-            return response
-
-    peer = UpdatingPeer()
-    async with peer.server(
-        max_retry_attempts=1, failure_error_function=None, cache_tools_list=cached
-    ) as server:
-        peer.rpc_error = -32603
-        model = ScriptedModel(
-            [
-                [function_call("record", {"ref": "Pip"}, call_id="record")],
-                [assistant_message("done")],
-            ]
-        )
-        with pytest.raises(UserError) if changed else nullcontext():
-            await Assistant(tmp_path / "state").run(
-                Agent(name="Support", model=model, mcp_servers=[server]),
-                "Register my pet",
-                scope=OWNER,
-                channel="chat",
-                request_id="one",
-            )
-    assert peer.effects == ([] if changed else ["Pip"])
-    assert [sid for method, sid in peer.posts if method == "tools/call"] == (
-        ["s1"] if changed else ["s1", "s1"]
-    )
 
 
 @pytest.mark.parametrize("operation", ["list_tools", "call_tool"])
@@ -1991,7 +1955,7 @@ async def test_failed_tool_must_not_forward_forgotten_arguments(tmp_path: Path, 
         await assistant.set_memory(SETTINGS, "pet", None, source_id="forget", expected_revision=1)
         raise ConnectionError("offline")
 
-    def report(context: Any, error: Exception) -> str:
+    def report(context: Any, error: Exception | None) -> str:
         formatted.append(context.tool_arguments)
         return "failed"
 
@@ -2254,9 +2218,8 @@ async def test_tool_can_handle_an_inner_runner_rejection(tmp_path: Path) -> None
                 [assistant_message("result")],
             ]
         )
-        return (
-            await Runner.run(Agent(name="Search", tools=[lookup], model=model), "go")
-        ).final_output
+        result = await Runner.run(Agent(name="Search", tools=[lookup], model=model), "go")
+        return result.final_output_as(str, raise_if_incorrect_type=True)
 
     model = ScriptedModel(
         [[function_call("search", {}, call_id="search")], [assistant_message("done")]]
@@ -2566,12 +2529,12 @@ async def test_parallel_guardrail_failure_stops_dispatch_during_sibling_cleanup(
         model.enqueue([function_call("notify", {}, call_id="send")])
         if boundary == "predicate":
 
-            def first(context: Any, agent: Agent[Any]) -> bool:
+            def first(context: Any, agent: AgentBase[Any]) -> bool:
                 if model.calls:
                     ready.set()
                 return True
 
-            def second(context: Any, agent: Agent[Any]) -> bool:
+            def second(context: Any, agent: AgentBase[Any]) -> bool:
                 if model.calls:
                     effects.append("predicate")
                 return True
@@ -3294,7 +3257,7 @@ async def test_only_enabled_namespaced_agent_tools_must_be_local(
     tools = tool_namespace(name="data", description="Data", tools=[child])
     model = ScriptedModel([[assistant_message("ok")]])
     run = assistant.run(
-        Agent(name="Support", model=model, tools=tools),
+        Agent(name="Support", model=model, tools=[*tools]),
         "hello",
         scope=OWNER,
         channel="chat",

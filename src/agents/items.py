@@ -1046,7 +1046,10 @@ class _CheckedStreamOutput:
             if not isinstance(response, Response):
                 self.incomplete = True
                 return
-            for position, snapshot_item in enumerate(response.output or ()):
+            # Even a provisional item occupies a slot when restoring an empty terminal.
+            output = response.output or ()
+            self._expected = max(self._expected, len(output))
+            for position, snapshot_item in enumerate(output):
                 self._observe_item(position, snapshot_item)
             return
 

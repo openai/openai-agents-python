@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import aclosing, nullcontext
 from copy import copy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, cast, get_args
@@ -763,6 +763,7 @@ async def test_parseable_but_truncated_decision_never_reaches_delivery(
     async with AsyncOpenAI(
         api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
     ) as client:
+        model: Model
         if reason in ("length", "custom", "chat_progress"):
             model = OpenAIChatCompletionsModel("test", client)
         else:
@@ -831,8 +832,8 @@ async def test_server_history_cannot_enter_a_local_request(tmp_path: Path, sourc
 
 
 async def _assert_forwarded_model_rejected(app: Assistant, agent: Agent[Any], match: str) -> None:
+    assert isinstance(agent.model, Model)
     delegate = agent.model
-    assert isinstance(delegate, Model)
 
     class Wrapper(Model):
         async def get_response(self, *args: Any, **kwargs: Any) -> Any:
@@ -1451,40 +1452,6 @@ async def test_request_error_omits_tool_output_and_input(tmp_path: Path, failure
     _assert_redacted(error.value, UserError)
 
 
-async def test_chat_response_validation_is_local_to_the_assistant_run(tmp_path: Path) -> None:
-    entered = asyncio.Event()
-    release = asyncio.Event()
-
-    async def respond(request: httpx2.Request) -> httpx2.Response:
-        if not entered.is_set():
-            entered.set()
-            await release.wait()
-        body = _chat_completion("partial").model_dump(mode="json")
-        body["choices"][0]["finish_reason"] = None
-        return httpx2.Response(200, json=body)
-
-    async with AsyncOpenAI(
-        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-    ) as client:
-        agent = Agent[Any](name="Support", model=OpenAIChatCompletionsModel("test", client))
-        checked = asyncio.create_task(
-            Assistant(tmp_path / "state").run(
-                agent, "hi", scope=OWNER, channel="chat", request_id="one"
-            )
-        )
-        config = RunConfig(tracing_disabled=True)
-        try:
-            await asyncio.wait_for(entered.wait(), timeout=10)
-            concurrent = await Runner.run(agent, "hi", run_config=config)
-            assert concurrent.final_output == "partial"
-        finally:
-            release.set()
-            with pytest.raises(TurnRejected):
-                await checked
-        subsequent = await Runner.run(agent, "hi", run_config=config)
-        assert subsequent.final_output == "partial"
-
-
 def _as_stream(body: dict[str, Any]) -> httpx2.Response:
     if body.get("object") == "chat.completion":
         body["object"] = "chat.completion.chunk"
@@ -1799,6 +1766,7 @@ async def test_stream_that_never_completes_hides_child_input_and_provider_data(
         return "unavailable"
 
     response = get_response_obj([], response_id="argument-marker")
+    event: ResponseFailedEvent | ResponseErrorEvent | ResponseCreatedEvent
     if failure == "failed":
         response.status = "failed"
         response.error = ResponseError(code="server_error", message="argument-marker")
@@ -2615,33 +2583,6 @@ async def test_http_auth_flow_preserves_a_separate_response(
         assert caught.value.status_code == 429 and not caught.value.request.content
 
 
-@pytest.mark.parametrize("stream", [False, True])
-async def test_ordinary_responses_preserves_immutable_credential_error(stream: bool) -> None:
-    @dataclass(frozen=True)
-    class CredentialError(Exception):
-        code: str
-
-    failure = CredentialError("unavailable")
-
-    async def api_key() -> str:
-        raise failure
-
-    async with AsyncOpenAI(api_key=api_key, max_retries=0) as client:
-        model = OpenAIResponsesModel("test", client)
-        with pytest.raises(CredentialError) as caught:
-            if stream:
-                await anext(
-                    model.stream_response(
-                        None, "hi", ModelSettings(), [], None, [], ModelTracing.DISABLED
-                    )
-                )
-            else:
-                await model.get_response(
-                    None, "hi", ModelSettings(), [], None, [], ModelTracing.DISABLED
-                )
-    assert caught.value is failure
-
-
 @pytest.mark.parametrize(
     "adapter", [OpenAIResponsesModel, OpenAIChatCompletionsModel, OpenAIResponsesWSModel]
 )
@@ -2788,31 +2729,6 @@ async def test_legacy_http_client_malformed_json_is_redacted(tmp_path: Path) -> 
                 request_id="one",
             )
     _assert_redacted(caught.value)
-
-
-async def test_personal_requests_use_dedicated_websocket_connections(tmp_path: Path) -> None:
-    opened: list[DummyWSConnection] = []
-    body = get_response_obj([assistant_message("done")]).model_dump(mode="json")
-    body["status"] = "completed"
-    frame = json.dumps({"type": "response.completed", "sequence_number": 1, "response": body})
-
-    class Adapter(OpenAIResponsesWSModel):
-        async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> DummyWSConnection:
-            socket = DummyWSConnection([frame])
-            opened.append(socket)
-            return socket
-
-    adapter = Adapter("test", cast(Any, DummyWSClient()))
-    app = Assistant(tmp_path / "state")
-    agent = Agent[Any](name="Travel", model=adapter)
-    try:
-        await Runner.run(agent, "hello", run_config=RunConfig(tracing_disabled=True))
-        for request_id in ("first", "second"):
-            receipt = await app.run(agent, "hi", scope=OWNER, channel="chat", request_id=request_id)
-            assert receipt.output == "done" and opened[-1].close_calls == 1
-        assert [len(socket.sent_messages) for socket in opened] == [1, 1, 1]
-    finally:
-        await adapter.close()
 
 
 @pytest.mark.parametrize("route", ["runner", "checked", "forwarded", "forwarded_stream"])
@@ -3701,6 +3617,7 @@ async def test_storage_keyword_reaches_the_provider_once(
         else AsyncOpenAI(api_key="test", http_client=http)
     ) as client:
         extras: dict[str, Any] = {"store": store}
+        model: Model
         if api == "responses":
             model = OpenAIResponsesModel("test", client)
         else:
@@ -3991,7 +3908,7 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
                 headers={"Content-Type": "text/event-stream"},
                 text=stream + "data: [DONE]\n\n",
             )
-        call = {
+        call: dict[str, Any] = {
             "index": 0,
             "id": "child",
             "type": "function",
@@ -4066,6 +3983,7 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         incomplete = function_call("act", {}, call_id="child").model_copy(
             update={"status": "incomplete"}
         )
+        child_model: Model
         if source == "any_llm":
             pytest.importorskip("any_llm")
             from agents.extensions.models.any_llm_model import AnyLLMModel
@@ -4249,6 +4167,9 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_added_partial", True, True),
         ("terminal_snapshot_match", True, True),
         ("snapshot_fallback", True, True),
+        ("snapshot_gap", False, False),
+        ("snapshot_complete", True, True),
+        ("terminal_snapshot_gap", True, True),
         ("snapshot_repair", False, False),
         ("terminal_snapshot_repair", True, True),
         ("added_repair", False, False),
@@ -4285,7 +4206,7 @@ async def test_child_stream_requires_one_consistent_tool_completion(
     if case.startswith("terminal") or case in ("changed_response", "incomplete", "failed_call"):
         terminal["output"] = [call]
     created = {"type": "response.created", "response": {**terminal, "output": []}}
-    added = {
+    added: dict[str, Any] = {
         "type": "response.output_item.added",
         "output_index": 0,
         "item": {**call, "status": "in_progress", "arguments": ""},
@@ -4426,6 +4347,13 @@ async def test_child_stream_requires_one_consistent_tool_completion(
         "response": {**terminal, "output": [{**call, "status": "completed"}]},
     }
     variants["snapshot_fallback"] = [done, snapshot]
+    if case.endswith(("snapshot_gap", "snapshot_complete")):
+        message = assistant_message("done", item_id="msg_2").model_dump(mode="json")
+        pending = {**message, "status": "in_progress", "content": []}
+        progress = {**snapshot, "response": {**terminal, "output": [call, pending]}}
+        variants[case] = [progress, done]
+        if case == "snapshot_complete":
+            variants[case].append({**done, "output_index": 1, "item": message})
     variants["snapshot_repair"] = [{**done, "item": {**call, "arguments": "{"}}, snapshot]
     truncated = {**call, "status": "completed", "arguments": '{"old":'}
     variants["added_repair"] = [{**added, "item": truncated}, done]
@@ -4436,7 +4364,8 @@ async def test_child_stream_requires_one_consistent_tool_completion(
     variants["partial_input"] = [{**variants["function_input"][0], "arguments": "{"}, done]
     variants["trailing_input"] = [{**variants["function_input"][0], "arguments": "{}{}"}, done]
     completed_input = variants["function_input"][0]
-    anonymous_done = {**done, "item": {key: value for key, value in call.items() if key != "id"}}
+    anonymous = {key: value for key, value in call.items() if key != "id"}
+    anonymous_done = {**done, "item": anonymous}
     variants["fallback_provisional_id"] = [added, anonymous_done]
     variants["fallback_completed_id"] = [completed_input, anonymous_done]
     variants["terminal_input_target"] = [{**completed_input, "namespace": "other"}]
@@ -4446,7 +4375,6 @@ async def test_child_stream_requires_one_consistent_tool_completion(
     ]
     variants["terminal_delta_target"] = [{**delta, "call_id": "other"}, done]
     if case in ("terminal_omitted_id", "terminal_placeholder_id", "terminal_anonymous"):
-        anonymous = anonymous_done["item"]
         if case == "terminal_placeholder_id":
             anonymous["id"] = FAKE_RESPONSES_ID
         terminal["output"] = [anonymous]
@@ -4560,14 +4488,14 @@ async def test_child_stream_requires_one_consistent_tool_completion(
                 final.pop("error")
             terminal["output"].append(final)
     if case == "terminal_shell_to_function":
-        shell = {
+        shell_result = {
             "type": "shell_call_output",
             "id": "result",
             "call_id": "remote",
             "status": "in_progress",
             "output": [],
         }
-        variants[case] = [{**added, "item": shell}]
+        variants[case] = [{**added, "item": shell_result}]
     if case in ("terminal_result_switched", "terminal_result_matched"):
         search = {
             "type": "tool_search_output",
@@ -4756,7 +4684,9 @@ async def test_stream_display_edits_stay_out_of_tool_calls_and_model_input(tmp_p
         payload["tool_call"].arguments = '{"input":"redacted"}'
         event = payload["event"]
         if event.type == "raw_response_event" and isinstance(event.data, ResponseCompletedEvent):
-            event.data.response.output[0].arguments = '{"value":2}'
+            item = event.data.response.output[0]
+            assert item.type == "function_call"
+            item.arguments = '{"value":2}'
             displayed.set()
         elif event.type == "run_item_stream_event" and event.name == "tool_called":
             event.item.raw_item.arguments = '{"value":3}'
@@ -4860,6 +4790,7 @@ async def test_child_stream_uses_output_positions_when_terminal_output_is_empty(
     answers: list[str] = []
 
     async def extract(result: Any) -> str:
+        assert isinstance(result.final_output, str)
         answers.append(result.final_output)
         return result.final_output
 

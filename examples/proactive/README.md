@@ -242,9 +242,11 @@ Local tools cannot target a server or container. Editor operations and computer 
 
 When a nested agent uses `as_tool(on_stream=...)`, the callback gets copies of the model events, raw items and originating tool call. You can redact those copies for display. The agent and your application objects can still be shared. Treat them as read-only.
 
-If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply one `response.output_item.done` event for every position, without gaps. Each event must contain the complete input. If a later event repairs partial arguments, the final response must include the repaired call.
+If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply one `response.output_item.done` event for every position, including unfinished items in earlier snapshots. Each event must contain the complete input. If a later event repairs partial arguments, the final response must include the repaired call.
 
-Use a new call ID for each tool invocation in later responses. A response cannot ask the app to run a local tool and also supply its result. Supply one input in the format the tool declares. For shell actions, use the fields in the SDK's action type, including `timeout_ms` and, for `ShellTool`, `max_output_length`. A `local_shell_call` requires `LocalShellTool`.
+Use a new call ID for each tool invocation. Only the app can supply the result of a local tool. A hosted shell can return its first result in a later response. Once the run has both the call and its result, the assistant rejects a second result before running any tools in that response.
+
+Supply one input in the format the tool declares. For shell actions, use the fields in the SDK's action type, including `timeout_ms` and, for `ShellTool`, `max_output_length`. A `local_shell_call` requires `LocalShellTool`.
 
 The extension checks JSON encoding before dispatching tools. Function calls and MCP approval requests need JSON object arguments. For an editor call sent as custom input, use a single operation object or an object with just `operation` or `operations`. Registered custom tools can still take plain text. Invalid Unicode, nonfinite numbers or excessive nesting raise `TurnRejected`.
 

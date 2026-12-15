@@ -408,6 +408,10 @@ def _dedupe_processed_response_invocations(
                 )
         historical_entries.setdefault(call_identity[1], []).append(entry)
 
+    # A later response must not replace a completed result in the next model input.
+    if supplied_outputs and not supplied_outputs.isdisjoint(historical_entries):
+        raise ModelBehaviorError("The provider returned a result for a completed tool call.")
+
     def historical_entry_identity(
         entry: tuple[str, str, str] | RunItem,
     ) -> tuple[str, str, str] | None:

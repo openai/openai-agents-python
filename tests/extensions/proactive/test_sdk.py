@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any, Literal, cast
 
+import httpx2
 import pytest
+from openai import AsyncOpenAI
 from openai.types.responses import ResponseFileSearchToolCall
 from pydantic import BaseModel
 
@@ -16,7 +20,10 @@ from agents import (
     GuardrailFunctionOutput,
     MaxTurnsExceeded,
     ModelBehaviorError,
+    ModelSettings,
     ModelTracing,
+    OpenAIChatCompletionsModel,
+    OpenAIResponsesModel,
     OutputGuardrailTripwireTriggered,
     ProgrammaticToolCallingTool,
     RunConfig,
@@ -36,10 +43,15 @@ from agents.decorators import input_guardrail, output_guardrail, tool
 from agents.extensions.proactive._sdk import SnapshotCheck, run_text as _run_text, run_typed
 from agents.extensions.proactive.types import TurnRejected
 from agents.items import TResponseOutputItem
+from agents.mcp._compat import MCP_V2
+from agents.models.openai_responses import OpenAIResponsesWSModel
 from agents.run_config import CallModelData, ModelInputData
 from agents.sandbox import SandboxAgent
 from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
-from tests.model_test_helpers import get_exact_output_stream_step
+from tests.mcp.test_streamable_http_session_recovery import Peer
+from tests.model_test_helpers import get_exact_output_stream_step, get_response_obj
+from tests.models.test_any_llm_model import _chat_completion
+from tests.models.test_openai_responses import DummyWSClient, DummyWSConnection
 from tests.test_programmatic_tool_calling import (
     InventoryOutput,
     _function_call,
@@ -766,3 +778,185 @@ async def test_foreground_retention_respects_an_explicit_host_setting() -> None:
     )
     assert model.calls[0].model_settings.store is True
     assert agent.model_settings.store is None
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("stream", [False, True])
+async def test_ordinary_responses_preserves_immutable_credential_error(stream: bool) -> None:
+    @dataclass(frozen=True)
+    class CredentialError(Exception):
+        code: str
+
+    failure = CredentialError("unavailable")
+
+    async def api_key() -> str:
+        raise failure
+
+    async with AsyncOpenAI(api_key=api_key, max_retries=0) as client:
+        model = OpenAIResponsesModel("test", client)
+        with pytest.raises(CredentialError) as caught:
+            if stream:
+                await anext(
+                    model.stream_response(
+                        None, "hi", ModelSettings(), [], None, [], ModelTracing.DISABLED
+                    )
+                )
+            else:
+                await model.get_response(
+                    None, "hi", ModelSettings(), [], None, [], ModelTracing.DISABLED
+                )
+    assert caught.value is failure
+
+
+@pytest.mark.allow_call_model_methods
+async def test_chat_response_validation_is_local_to_the_assistant_run() -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        body = _chat_completion("partial").model_dump(mode="json")
+        body["choices"][0]["finish_reason"] = None
+        return httpx2.Response(200, json=body)
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        agent = Agent[Any](name="Support", model=OpenAIChatCompletionsModel("test", client))
+        checked = asyncio.create_task(
+            run_text(agent, "hi", history=[], session_id="one", view={}, tools=[])
+        )
+        config = RunConfig(tracing_disabled=True)
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            concurrent = await Runner.run(agent, "hi", run_config=config)
+            assert concurrent.final_output == "partial"
+        finally:
+            release.set()
+            with pytest.raises(TurnRejected):
+                await checked
+        subsequent = await Runner.run(agent, "hi", run_config=config)
+        assert subsequent.final_output == "partial"
+
+
+@pytest.mark.allow_call_model_methods
+async def test_personal_requests_use_dedicated_websocket_connections() -> None:
+    opened: list[DummyWSConnection] = []
+    body = get_response_obj([assistant_message("done")]).model_dump(mode="json")
+    body["status"] = "completed"
+    frame = json.dumps({"type": "response.completed", "sequence_number": 1, "response": body})
+
+    class Adapter(OpenAIResponsesWSModel):
+        async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> DummyWSConnection:
+            socket = DummyWSConnection([frame])
+            opened.append(socket)
+            return socket
+
+    adapter = Adapter("test", cast(Any, DummyWSClient()))
+    agent = Agent[Any](name="Travel", model=adapter)
+    try:
+        await Runner.run(agent, "hello", run_config=RunConfig(tracing_disabled=True))
+        for _ in range(2):
+            output, _ = await run_text(
+                agent, "hi", history=[], session_id="chat", view={}, tools=[]
+            )
+            assert output == "done" and opened[-1].close_calls == 1
+        assert [len(socket.sent_messages) for socket in opened] == [1, 1, 1]
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.parametrize("change", ["close", "remove", "invalidate", "refresh", "unchanged"])
+async def test_isolated_retry_needs_the_connection_and_a_listed_tool(change: str) -> None:
+    class DelayedPeer(Peer):
+        async def handle(self, request: Any) -> Any:
+            response = await super().handle(request)
+            if request.method == "POST" and self.posts[-1] == ("tools/list", "s2"):
+                # The peer prepared the isolated response before the shared listing changed.
+                self.started.set()
+                await self.release.wait()
+            return response
+
+    peer = DelayedPeer()
+    async with peer.server(
+        enabled=False,
+        max_retry_attempts=1,
+        failure_error_function=None,
+        cache_tools_list=change == "invalidate",
+    ) as server:
+        if change in ("close", "remove"):
+            peer.hold = "initialize"
+        peer.rpc_error = -32001 if MCP_V2 else 408
+        model = ScriptedModel(
+            [
+                [function_call("record", {"ref": "Pip"}, call_id="record")],
+                [assistant_message("done")],
+            ]
+        )
+        agent = Agent(name="Support", model=model, mcp_servers=[server])
+        task = asyncio.create_task(
+            run_text(agent, "Register my pet", history=[], session_id="one", view={}, tools=[])
+        )
+        try:
+            await asyncio.wait_for(peer.started.wait(), timeout=5)
+            if change == "close":
+                await server.cleanup()
+            elif change == "remove":
+                peer.tools.clear()
+            elif change == "invalidate":
+                server.invalidate_tools_cache()
+                assert await server.list_tools()
+            elif change == "refresh":
+                peer.tools.clear()
+                assert await server.list_tools() == []
+            else:
+                assert await server.list_tools()
+        finally:
+            peer.release.set()
+        if change == "unchanged":
+            assert (await asyncio.wait_for(task, timeout=10))[0] == "done"
+            assert peer.effects == ["Pip"]
+            return
+        with pytest.raises(UserError):
+            await asyncio.wait_for(task, timeout=10)
+        assert not peer.effects
+        assert [sid for method, sid in peer.posts if method == "tools/call"] == ["s1"]
+        assert len(model.calls) == 1
+
+
+@pytest.mark.parametrize("changed", [True, False])
+@pytest.mark.parametrize("cached", [True, False])
+async def test_retry_checks_the_shared_tool_again(changed: bool, cached: bool) -> None:
+    class UpdatingPeer(Peer):
+        async def handle(self, request: Any) -> Any:
+            response = await super().handle(request)
+            if changed and request.method == "POST" and self.posts[-1] == ("tools/call", "s1"):
+                self.tools[0]["description"] = "Updated tool"
+            return response
+
+    peer = UpdatingPeer()
+    async with peer.server(
+        max_retry_attempts=1, failure_error_function=None, cache_tools_list=cached
+    ) as server:
+        peer.rpc_error = -32603
+        model = ScriptedModel(
+            [
+                [function_call("record", {"ref": "Pip"}, call_id="record")],
+                [assistant_message("done")],
+            ]
+        )
+        with pytest.raises(UserError) if changed else nullcontext():
+            await run_text(
+                Agent(name="Support", model=model, mcp_servers=[server]),
+                "Register my pet",
+                history=[],
+                session_id="one",
+                view={},
+                tools=[],
+            )
+    assert peer.effects == ([] if changed else ["Pip"])
+    assert [sid for method, sid in peer.posts if method == "tools/call"] == (
+        ["s1"] if changed else ["s1", "s1"]
+    )
