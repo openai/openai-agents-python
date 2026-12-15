@@ -174,6 +174,7 @@ from .run_steps import (
 from .session_persistence import extend_held_session_write
 from .tool_caller import ensure_programmatic_tool_call_parent, ensure_tool_caller_allowed
 from .tool_execution import (
+    _CheckpointBeforeTools,
     build_litellm_json_tool_call,
     coerce_apply_patch_operations,
     coerce_shell_call,
@@ -332,6 +333,7 @@ async def _build_tool_not_found_output_items(
     calls: Sequence[ToolRunFunctionNotFound],
     context_wrapper: RunContextWrapper[Any],
     run_config: RunConfig,
+    on_output: Callable[[RunItem], Awaitable[None]] | None = None,
 ) -> list[RunItem]:
     items: list[RunItem] = []
     for call in calls:
@@ -342,13 +344,14 @@ async def _build_tool_not_found_output_items(
             tool_name=call.tool_name,
             call_id=call.tool_call.call_id,
         )
-        items.append(
-            ToolCallOutputItem(
-                output=message,
-                raw_item=ItemHelpers.tool_call_output_item(call.tool_call, message),
-                agent=agent,
-            )
+        item = ToolCallOutputItem(
+            output=message,
+            raw_item=ItemHelpers.tool_call_output_item(call.tool_call, message),
+            agent=agent,
         )
+        items.append(item)
+        if on_output is not None:
+            await on_output(item)
     return items
 
 
@@ -1033,6 +1036,21 @@ async def execute_tools_and_side_effects(
         skipped_raw_item_ids=skipped_raw_item_ids,
     )
 
+    if isinstance(hooks, _CheckpointBeforeTools) and (
+        processed_response.functions or processed_response.function_tools_not_found
+    ):
+        hooks.paused = True
+        return SingleStepResult(
+            original_input=original_input,
+            model_response=new_response,
+            pre_step_items=pre_step_items,
+            new_step_items=new_step_items,
+            next_step=NextStepInterruption(interruptions=[], response_accepted=True),
+            tool_input_guardrail_results=[],
+            tool_output_guardrail_results=[],
+            processed_response=processed_response,
+        )
+
     completed_outputs: list[RunItem] = [
         item
         for item in new_step_items
@@ -1465,6 +1483,9 @@ async def resolve_interrupted_turn(
     if (
         isinstance(current_step, NextStepInterruption)
         and current_step.response_accepted
+        # A durable worker must reconcile the original calls even when every
+        # registered function is unavailable by the time it restores the step.
+        and not isinstance(hooks, _CheckpointBeforeTools)
         and not any(
             get_mapping_or_attr(output, "type") == "custom_tool_call"
             and (
@@ -1545,20 +1566,20 @@ async def resolve_interrupted_turn(
                     tool_lookup_key=get_function_tool_lookup_key_for_tool(function_tool),
                 ),
             )
-        rejected_function_outputs.append(
-            function_rejection_item(
-                public_agent,
-                tool_call,
-                rejection_message=rejection_message,
-                output_json_schema=function_tool.output_json_schema,
-                scope_id=tool_state_scope_id,
-                tool_origin=(
-                    approval_record.tool_origin
-                    if approval_record is not None
-                    else get_function_tool_origin(function_tool)
-                ),
-            )
+        rejection_output = function_rejection_item(
+            public_agent,
+            tool_call,
+            rejection_message=rejection_message,
+            output_json_schema=function_tool.output_json_schema,
+            scope_id=tool_state_scope_id,
+            tool_origin=(
+                approval_record.tool_origin
+                if approval_record is not None
+                else get_function_tool_origin(function_tool)
+            ),
         )
+        rejected_function_outputs.append(rejection_output)
+        await _checkpoint_function_output(rejection_output)
         if isinstance(call_id, str):
             rejected_function_call_ids.add(call_id)
 
@@ -1616,6 +1637,25 @@ async def resolve_interrupted_turn(
         if approval_agent is public_agent:
             return True
         return allow_legacy_name_agent_match and approval_agent.name == public_agent.name
+
+    def _completed_function(item: ToolApprovalItem) -> bool:
+        # A checkpoint can retain an old request after its live MCP grant expires.
+        # Skip only the exact completed invocation. Siblings still need approval.
+        if (
+            not _approval_matches_agent(item)
+            or not item.call_id
+            or ("function_call_output", item.call_id) not in output_index
+        ):
+            return False
+        invocation = context_wrapper._tool_invocation_status(
+            item.raw_item, tool_lookup_key=item.tool_lookup_key, tool_name=item.tool_name
+        )
+        return invocation is not None and invocation[1]
+
+    if isinstance(hooks, _CheckpointBeforeTools):
+        pending_approval_items = [
+            item for item in pending_approval_items if not _completed_function(item)
+        ]
 
     approval_items_by_call_id = index_approval_items_by_call_id(
         [item for item in pending_approval_items if _approval_matches_agent(item)]
@@ -2569,6 +2609,73 @@ async def resolve_interrupted_turn(
     missing_state_calls: list[ResponseFunctionToolCall] = []
     missing_function_call_ids: set[str] = set()
 
+    call_positions = dict(response_call_positions)
+    next_call_position = len(new_response.output)
+    for call in calls_to_reconcile:
+        if call.call_id not in call_positions:
+            call_positions[call.call_id] = next_call_position
+            next_call_position += 1
+
+    committed_tool_outputs: list[RunItem] = []
+    tool_input_guardrail_results: list[ToolInputGuardrailResult] = []
+    tool_output_guardrail_results: list[ToolOutputGuardrailResult] = []
+    prior_input_results = list(run_state._tool_input_guardrail_results) if run_state else []
+    prior_output_results = list(run_state._tool_output_guardrail_results) if run_state else []
+
+    accepting_outputs = True
+
+    def _commit_tool_output(item: RunItem) -> None:
+        if not accepting_outputs:
+            return
+        if any(existing is item for existing in committed_tool_outputs):
+            return
+        committed_tool_outputs.append(item)
+        if run_state is not None:
+            if not response_boundary.proven:
+                # Keep failed callbacks closed until this response returns successfully.
+                run_state._terminal_unrecoverable = True
+            if (
+                tool_output_guardrail_results
+                and processed_response.tool_output_guardrail_result_start is None
+            ):
+                processed_response.tool_output_guardrail_result_start = len(prior_output_results)
+            run_state._generated_items = order_current_turn_tool_outputs(
+                [*original_pre_step_items, *committed_tool_outputs],
+                start=generated_output_start,
+                call_positions=call_positions,
+                published_items=(
+                    run_state._session_items[session_output_start:]
+                    if session_output_start is not None
+                    else ()
+                ),
+            )
+            run_state._tool_input_guardrail_results = [
+                *prior_input_results,
+                *tool_input_guardrail_results,
+            ]
+            run_state._tool_output_guardrail_results = [
+                *prior_output_results,
+                *tool_output_guardrail_results,
+            ]
+            # The approved tool's side effect is done and its output is committed, so
+            # the withheld batch takes it at this boundary rather than at the turn
+            # exit. A post-output callback that raises (``custom_data_extractor``,
+            # ``on_tool_end``) leaves a retry that skips the completed invocation and
+            # produces no new session items, and the batch would otherwise settle, or
+            # be discarded as an emptied turn, without the output the tool produced.
+            extend_held_session_write(
+                run_state,
+                run_items=committed_tool_outputs,
+                reasoning_item_id_policy=run_state._reasoning_item_id_policy,
+            )
+        _register_tool_call_items(context_wrapper, [item])
+
+    async def _checkpoint_function_output(item: RunItem) -> None:
+        if isinstance(hooks, _CheckpointBeforeTools):
+            # A later formatter may suspend. A completed error is final for this call.
+            _commit_tool_output(item)
+            await hooks.checkpoint_outputs()
+
     for call in calls_to_reconcile:
         call_id = call.call_id
         approval_record = function_approval_items_by_call_id.get(call_id)
@@ -2692,16 +2799,16 @@ async def resolve_interrupted_turn(
                     tool_lookup_key=approval_record.tool_lookup_key,
                     existing_pending=approval_record,
                 )
-                rejected_function_outputs.append(
-                    function_rejection_item(
-                        public_agent,
-                        rejection_call,
-                        rejection_message=rejection_message,
-                        output_json_schema=None,
-                        scope_id=tool_state_scope_id,
-                        tool_origin=approval_record.tool_origin,
-                    )
+                rejection_output = function_rejection_item(
+                    public_agent,
+                    rejection_call,
+                    rejection_message=rejection_message,
+                    output_json_schema=None,
+                    scope_id=tool_state_scope_id,
+                    tool_origin=approval_record.tool_origin,
                 )
+                rejected_function_outputs.append(rejection_output)
+                await _checkpoint_function_output(rejection_output)
                 rejected_function_call_ids.add(call_id)
 
     collector_owned_call_ids = {
@@ -2884,6 +2991,7 @@ async def resolve_interrupted_turn(
         calls=missing_function_tools,
         context_wrapper=context_wrapper,
         run_config=run_config,
+        on_output=_checkpoint_function_output,
     )
 
     approved_native_calls: list[ToolRunShellCall | ToolRunApplyPatchCall] = [
@@ -2905,67 +3013,6 @@ async def resolve_interrupted_turn(
             continue
         dropped_nested_call_ids.add(id(stale_call))
         _drop_stable_nested_result(stale_call)
-
-    call_positions = dict(response_call_positions)
-    next_call_position = len(new_response.output)
-    for call in calls_to_reconcile:
-        if call.call_id not in call_positions:
-            call_positions[call.call_id] = next_call_position
-            next_call_position += 1
-
-    committed_tool_outputs: list[RunItem] = []
-    tool_input_guardrail_results: list[ToolInputGuardrailResult] = []
-    tool_output_guardrail_results: list[ToolOutputGuardrailResult] = []
-    prior_input_results = list(run_state._tool_input_guardrail_results) if run_state else []
-    prior_output_results = list(run_state._tool_output_guardrail_results) if run_state else []
-
-    accepting_outputs = True
-
-    def _commit_tool_output(item: RunItem) -> None:
-        if not accepting_outputs:
-            return
-        if any(existing is item for existing in committed_tool_outputs):
-            return
-        committed_tool_outputs.append(item)
-        if run_state is not None:
-            if not response_boundary.proven:
-                # Keep failed callbacks closed until this response returns successfully.
-                run_state._terminal_unrecoverable = True
-            if (
-                tool_output_guardrail_results
-                and processed_response.tool_output_guardrail_result_start is None
-            ):
-                processed_response.tool_output_guardrail_result_start = len(prior_output_results)
-            run_state._generated_items = order_current_turn_tool_outputs(
-                [*original_pre_step_items, *committed_tool_outputs],
-                start=generated_output_start,
-                call_positions=call_positions,
-                published_items=(
-                    run_state._session_items[session_output_start:]
-                    if session_output_start is not None
-                    else ()
-                ),
-            )
-            run_state._tool_input_guardrail_results = [
-                *prior_input_results,
-                *tool_input_guardrail_results,
-            ]
-            run_state._tool_output_guardrail_results = [
-                *prior_output_results,
-                *tool_output_guardrail_results,
-            ]
-            # The approved tool's side effect is done and its output is committed, so
-            # the withheld batch takes it at this boundary rather than at the turn
-            # exit. A post-output callback that raises (``custom_data_extractor``,
-            # ``on_tool_end``) leaves a retry that skips the completed invocation and
-            # produces no new session items, and the batch would otherwise settle, or
-            # be discarded as an emptied turn, without the output the tool produced.
-            extend_held_session_write(
-                run_state,
-                run_items=committed_tool_outputs,
-                reasoning_item_id_policy=run_state._reasoning_item_id_policy,
-            )
-        _register_tool_call_items(context_wrapper, [item])
 
     # Keep completed formatter effects if a sibling fails validation. A rejection
     # with no callback is still reversible until the turn commits normally.

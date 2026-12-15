@@ -68,10 +68,11 @@ from ..items import (
     ToolApprovalItem,
     ToolCallOutputItem,
 )
+from ..lifecycle import RunHooks
 from ..logger import log_tool_action_error as _log_tool_action_error, logger
 from ..model_settings import ModelSettings
 from ..run_config import RunConfig, ToolErrorFormatterArgs
-from ..run_context import RunContextWrapper
+from ..run_context import RunContextWrapper, TContext
 from ..tool import (
     ApplyPatchTool,
     ComputerTool,
@@ -128,7 +129,6 @@ from .run_steps import ToolRunFunction
 from .tool_use_tracker import AgentToolUseTracker
 
 if TYPE_CHECKING:
-    from ..lifecycle import RunHooks
     from .run_steps import (
         ToolRunApplyPatchCall,
         ToolRunComputerAction,
@@ -177,6 +177,16 @@ __all__ = [
     "execute_computer_actions",
     "execute_approved_tools",
 ]
+
+
+class _CheckpointBeforeTools(RunHooks[TContext]):
+    """Return a resumable response before local execution, without requesting approval."""
+
+    paused = False
+
+    async def checkpoint_outputs(self) -> None:
+        """Record completed invocations before advancing to the next tool or model."""
+
 
 TToolSpanResult = TypeVar("TToolSpanResult")
 _FUNCTION_TOOL_CANCELLED_DRAIN_SECONDS = 0.25
@@ -2124,6 +2134,19 @@ class _FunctionToolBatchExecutor:
             )
             if rejected_message is not None:
                 self.schema_bypassed_tool_runs.add(id(task_state.tool_run))
+                if isinstance(self.hooks, _CheckpointBeforeTools) and self.tool_output_committer:
+                    # A later sibling can checkpoint this batch before normal result assembly.
+                    item = function_rejection_item(
+                        self.public_agent,
+                        tool_call,
+                        rejection_message=rejected_message,
+                        output_json_schema=func_tool.output_json_schema,
+                        scope_id=self.tool_state_scope_id,
+                        tool_origin=get_function_tool_origin(func_tool),
+                    )
+                    self.output_items_by_tool_run[id(task_state.tool_run)] = item
+                    self.tool_output_committer(item)
+                    await self.hooks.checkpoint_outputs()
                 return rejected_message
 
             await gather_with_cancel(
@@ -2271,6 +2294,8 @@ class _FunctionToolBatchExecutor:
             self.custom_data_by_tool_run[id(task_state.tool_run)] = custom_data
             if output_item is not None:
                 output_item.custom_data = custom_data
+        if output_item is not None and isinstance(self.hooks, _CheckpointBeforeTools):
+            await self.hooks.checkpoint_outputs()
         await gather_with_cancel(
             self.hooks.on_tool_end(tool_context, self.public_agent, func_tool, final_result),
             (

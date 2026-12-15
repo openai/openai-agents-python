@@ -1805,7 +1805,11 @@ class RunState(Generic[TContext, TAgent]):
 
         processed_items = self._last_processed_response.new_items
         interruptions = self._current_step.interruptions
-        if not processed_items or not interruptions or len(processed_items) > len(generated_items):
+        if not processed_items or len(processed_items) > len(generated_items):
+            return None
+        # A checkpoint before local tools owns the accepted response even though
+        # approval policy has not yet produced any pending decisions.
+        if not interruptions and not self._current_step.response_accepted:
             return None
 
         candidate_starts = [
@@ -5864,7 +5868,9 @@ def _restore_current_response_item_identities(
     if not isinstance(current_step_payload, Mapping):
         return
     serialized_interruptions = current_step_payload.get("interruptions")
-    if not isinstance(serialized_interruptions, list) or not serialized_interruptions:
+    if not isinstance(serialized_interruptions, list):
+        return
+    if not serialized_interruptions and not current_step.response_accepted:
         return
     if len(current_step.interruptions) != len(serialized_interruptions):
         return
