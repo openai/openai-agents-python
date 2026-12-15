@@ -2920,6 +2920,11 @@ async def resolve_interrupted_turn(
         approval_items_by_call_id=function_approval_items_by_call_id,
         context_wrapper=context_wrapper,
         needs_approval_checker=_function_requires_approval,
+        pre_approval_tool_input_guardrails=(
+            isinstance(hooks, _CheckpointBeforeTools)
+            and run_config.tool_execution is not None
+            and run_config.tool_execution.pre_approval_tool_input_guardrails
+        ),
         output_exists_checker=_function_output_exists,
         record_rejection=_record_function_rejection,
         pending_interruption_adder=_add_pending_interruption,

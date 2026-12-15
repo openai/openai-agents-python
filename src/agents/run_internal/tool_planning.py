@@ -941,6 +941,7 @@ async def _select_function_tool_runs_for_resume(
     ],
     pending_interruption_adder: Callable[[ToolApprovalItem], None],
     pending_item_builder: Callable[[ToolRunFunction], ToolApprovalItem],
+    pre_approval_tool_input_guardrails: bool = False,
 ) -> list[ToolRunFunction]:
     """Filter function tool runs during resume, honoring approvals and outputs."""
     selected: list[ToolRunFunction] = []
@@ -989,7 +990,11 @@ async def _select_function_tool_runs_for_resume(
             selected.append(run)
             continue
 
-        if not requires_approval:
+        # A checkpoint can precede the first approval request. Let the normal executor
+        # check its inputs before it asks the user. Never reissue an existing request.
+        if not requires_approval or (
+            pre_approval_tool_input_guardrails and existing_pending is None
+        ):
             selected.append(run)
             continue
 

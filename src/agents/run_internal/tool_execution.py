@@ -1918,6 +1918,15 @@ class _FunctionToolBatchExecutor:
                     approval_evaluation=task_state.tool_run._approval_evaluation,
                 )
                 if approval_result is not None:
+                    # A guard can reject before we ask for approval. Preserve that output
+                    # if the worker stops while a later call in this batch is running.
+                    if (
+                        isinstance(self.hooks, _CheckpointBeforeTools)
+                        and self.tool_output_committer is not None
+                        and isinstance(approval_result.run_item, ToolCallOutputItem)
+                    ):
+                        self.tool_output_committer(approval_result.run_item)
+                        await self.hooks.checkpoint_outputs()
                     result = approval_result
                 else:
                     result = await self._execute_single_tool_body(

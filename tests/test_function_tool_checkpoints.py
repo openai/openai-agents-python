@@ -21,7 +21,7 @@ from agents import (
     UserError,
 )
 from agents.decorators import output_guardrail, tool, tool_input_guardrail, tool_output_guardrail
-from agents.items import TResponseOutputItem
+from agents.items import ToolCallOutputItem, TResponseOutputItem
 from agents.run_config import ToolExecutionConfig
 from agents.run_internal.tool_execution import _CheckpointBeforeTools
 from agents.testing import ScriptedModel, assistant_message, function_call
@@ -34,8 +34,10 @@ async def _run(
     value: str | RunState[Any],
     streamed: bool,
     hooks: _CheckpointBeforeTools[Any] | None = None,
+    *,
+    config: RunConfig | None = None,
 ) -> RunResult | RunResultStreaming:
-    config = RunConfig(tracing_disabled=True)
+    config = config or RunConfig(tracing_disabled=True)
     hooks = hooks or _CheckpointBeforeTools()
     if not streamed:
         return await Runner.run(agent, value, hooks=hooks, run_config=config)
@@ -72,6 +74,59 @@ async def test_checkpoint_rejects_mixed_local_shell_before_either_call(streamed:
     with pytest.raises(UserError, match="local shell"):
         await _run(agent, "look up", streamed)
     assert effects == []
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "streamed"])
+@pytest.mark.parametrize("reject", [False, True], ids=["allow", "reject"])
+async def test_checkpoint_checks_tool_input_before_requesting_approval(
+    streamed: bool, reject: bool
+) -> None:
+    events: list[str] = []
+
+    @tool_input_guardrail
+    def guard(_data: Any) -> ToolGuardrailFunctionOutput:
+        events.append("check")
+        if reject:
+            return ToolGuardrailFunctionOutput.reject_content("not allowed")
+        return ToolGuardrailFunctionOutput.allow()
+
+    @tool(needs_approval=True, tool_input_guardrails=[guard])
+    async def reserve() -> str:
+        events.append("reserve")
+        return "saved"
+
+    model = ScriptedModel(
+        [[function_call("reserve", {}, call_id="hold")], [assistant_message("done")]]
+    )
+    agent = Agent(name="worker", model=model, tools=[reserve])
+    config = RunConfig(
+        tracing_disabled=True,
+        tool_execution=ToolExecutionConfig(pre_approval_tool_input_guardrails=True),
+    )
+    paused = await _run(agent, "reserve", streamed, config=config)
+    assert not paused.interruptions and not events
+    state = await RunState.from_string(agent, paused.to_state().to_string())
+    result = await _run(agent, state, streamed, config=config)
+    assert events == ["check"]
+    assert len(result.tool_input_guardrail_results) == 1
+    if reject:
+        assert not result.interruptions
+        assert any(
+            isinstance(item, ToolCallOutputItem) and item.output == "not allowed"
+            for item in result.new_items
+        )
+    else:
+        assert [item.call_id for item in result.interruptions] == ["hold"]
+        state = await RunState.from_string(agent, result.to_state().to_string())
+        waiting = await _run(agent, state, streamed, config=config)
+        assert [item.call_id for item in waiting.interruptions] == ["hold"]
+        assert events == ["check"]
+        state = await RunState.from_string(agent, waiting.to_state().to_string())
+        state.approve(state.get_interruptions()[0])
+        result = await _run(agent, state, streamed, config=config)
+        assert events == ["check", "check", "reserve"]
+    assert result.final_output == "done"
+    model.assert_complete()
 
 
 @pytest.mark.parametrize("streamed", [False, True], ids=["run", "streamed"])
@@ -188,17 +243,22 @@ async def test_later_checkpoint_recovers_guarded_output_after_worker_stops(strea
     model.assert_complete()
 
 
-@pytest.mark.parametrize("blocked_by", ["input", "approval", "missing"])
+@pytest.mark.parametrize("blocked_by", ["input", "pre_approval", "approval", "missing"])
 async def test_checkpoint_includes_synthetic_output_before_a_sibling_finishes(
     blocked_by: str,
 ) -> None:
     effects: list[str] = []
+    checks = 0
 
     @tool_input_guardrail
     def reject(data):
+        nonlocal checks
+        checks += 1
+        if checks > 1:
+            return ToolGuardrailFunctionOutput.allow()
         return ToolGuardrailFunctionOutput.reject_content("blocked")
 
-    @tool(needs_approval=blocked_by == "approval", tool_input_guardrails=[reject])
+    @tool(needs_approval=blocked_by in ("approval", "pre_approval"), tool_input_guardrails=[reject])
     async def protected() -> str:
         pytest.fail("Rejected work must never start")
 
@@ -222,7 +282,10 @@ async def test_checkpoint_includes_synthetic_output_before_a_sibling_finishes(
         tracing_disabled=True,
         tool_not_found_behavior="return_error_to_model",
         tool_error_formatter=formatter,
-        tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1),
+        tool_execution=ToolExecutionConfig(
+            max_function_tool_concurrency=1,
+            pre_approval_tool_input_guardrails=blocked_by == "pre_approval",
+        ),
     )
     agent = Agent(name="worker", tools=[protected, lookup], model=model)
     paused = await Runner.run(agent, "check", hooks=_CheckpointBeforeTools(), run_config=config)
@@ -250,7 +313,9 @@ async def test_checkpoint_includes_synthetic_output_before_a_sibling_finishes(
     result = await Runner.run(agent, restored, hooks=_CheckpointBeforeTools(), run_config=config)
     assert result.final_output == "done"
     assert effects == ["lookup"]
-    assert formatted == ([] if blocked_by == "input" else ["deny"])
+    from_guard = blocked_by in ("input", "pre_approval")
+    assert checks == (1 if from_guard else 0)
+    assert formatted == ([] if from_guard else ["deny"])
     assert model.last_call is not None
     assert [
         (item["call_id"], item["output"])
