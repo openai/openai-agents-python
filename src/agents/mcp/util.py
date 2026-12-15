@@ -8,8 +8,8 @@ import json
 import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import closing, nullcontext
-from dataclasses import dataclass
+from contextlib import ExitStack, closing, nullcontext
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, Union, cast
 
@@ -81,6 +81,8 @@ class _MCPCallCheck:
     name: str
     validate: Callable[[], Awaitable[None]]
     definition_digest: str
+    arguments: dict[str, Any]
+    delegate: MCPServer | None = None
     closed: bool = False
 
 
@@ -95,7 +97,7 @@ _mcp_call_check: _RunVar[weakref.ReferenceType[_MCPCallCheck] | None] = _RunVar(
 )
 
 
-def _current_mcp_call_check(server: MCPServer, name: str) -> _MCPCallCheck | None:
+def _active_mcp_call() -> _MCPCallCheck | None:
     ref = _mcp_call_check.get()
     if ref is None:
         return None
@@ -103,7 +105,39 @@ def _current_mcp_call_check(server: MCPServer, name: str) -> _MCPCallCheck | Non
     # A shielded request can resume after its caller has left the tool.
     if check is None or check.closed:
         raise asyncio.CancelledError
-    if check.server is not server or check.name != name:
+    return check
+
+
+def _mcp_transport_context(
+    server: MCPServer, name: str, arguments: dict[str, Any] | None
+) -> ExitStack:
+    """Follow one unchanged request through a wrapper to its native server."""
+    stack = ExitStack()
+    check = _active_mcp_call()
+    if check is None:
+        return stack
+    if arguments is not check.arguments:
+        # A wrapper can make its own call to the same tool. It cannot reuse
+        # the caller's approval or retry policy for a different request.
+        stack.callback(_mcp_call_check.reset, _mcp_call_check.set(None))
+        stack.callback(_mcp_invocation_tool.reset, _mcp_invocation_tool.set(None))
+        return stack
+    if check.name != name or (check.delegate is not None and check.delegate is not server):
+        raise UserError("The forwarded MCP tool call changed its target.")
+    check.delegate = server
+    invocation = _mcp_invocation_tool.get()
+    if invocation is not None and invocation.server is not server:
+        token = _mcp_invocation_tool.set(replace(invocation, server=server))
+        stack.callback(_mcp_invocation_tool.reset, token)
+    return stack
+
+
+def _current_mcp_call_check(server: MCPServer, name: str) -> _MCPCallCheck | None:
+    check = _active_mcp_call()
+    if check is None:
+        return None
+    transport = check.delegate if check.delegate is not None else check.server
+    if transport is not server or check.name != name:
         return None
     return check
 
@@ -524,7 +558,7 @@ class MCPUtil:
             await before_dispatch()
         with (
             mcp_tools_span(server=get_mcp_server_log_name(server.name)) as span,
-            closing(_RequestContext(run_context, server, agent))
+            closing(_RequestContext(run_context, agent))
             if before_dispatch is not None
             else nullcontext(),
         ):
@@ -990,7 +1024,11 @@ class MCPUtil:
             merged_meta = cls._merge_mcp_meta(resolved_meta, meta)
             call_check = (
                 _MCPCallCheck(
-                    server, tool.name, checked.before_dispatch, _tool_definition_digest(tool)
+                    server,
+                    tool.name,
+                    checked.before_dispatch,
+                    _tool_definition_digest(tool),
+                    arguments=json_data,
                 )
                 if checked is not None
                 else None
@@ -1006,7 +1044,7 @@ class MCPUtil:
                     if call_check is not None:
                         await _check_mcp_dispatch(server, tool.name)
                     with (
-                        closing(_RequestContext(json_data, server))
+                        closing(_RequestContext(json_data))
                         if call_check is not None
                         else nullcontext()
                     ):

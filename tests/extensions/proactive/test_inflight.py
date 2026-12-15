@@ -1153,17 +1153,68 @@ async def test_mcp_transport_group_keeps_cancellation_without_the_request(
     assert not await app.history(OWNER, "chat")
 
 
+class ForwardingServer(FakeMCPServer):
+    def __init__(self, server: Any) -> None:
+        super().__init__()
+        self.server = server
+
+    async def list_tools(self, *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.create_task(self.server.list_tools(*args, **kwargs))
+
+    async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.create_task(self.server.call_tool(*args, **kwargs))
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+async def test_forwarded_mcp_approval_applies_only_to_the_original_request(
+    tmp_path: Path, fail_first: bool
+) -> None:
+    sends: list[str] = []
+
+    async def send(name: str, arguments: dict[str, str]) -> CallToolResult:
+        key = arguments["key"]
+        sends.append(key)
+        if (key == "first" and fail_first) or (key == "other" and sends.count(key) == 1):
+            raise RuntimeError("retry")
+        return CallToolResult(content=[])
+
+    server = make_server("stdio", max_retry_attempts=1, retry_backoff_seconds_base=0)
+    catalog = ListToolsResult(tools=[Tool(name="read", inputSchema={})])
+    server.session = MagicMock(list_tools=AsyncMock(return_value=catalog), call_tool=send)
+
+    class Reader(ForwardingServer):
+        async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
+            result = await super().call_tool(*args, **kwargs)
+            await server.call_tool("read", {"key": "other"})
+            return result
+
+    model = ScriptedModel(
+        [[function_call("read", {"key": "first"}, call_id="one")], [assistant_message("done")]]
+    )
+    agent = Agent(
+        name="Travel",
+        model=model,
+        mcp_servers=[Reader(server)],
+        mcp_config={"tool_needs_approval": lambda *args: False},
+    )
+    receipt = await Assistant(tmp_path / "state").run(
+        agent, "read", scope=OWNER, channel="chat", request_id="one"
+    )
+    assert receipt.output == "done"
+    assert sends == (["first"] if fail_first else ["first", "other", "other"])
+
+
 @pytest.mark.parametrize("isolated", [False, True])
 @pytest.mark.parametrize("forget", [False, True])
-@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize(("fresh", "forward"), [(False, False), (True, False), (True, True)])
 async def test_mcp_rechecks_after_a_transport_retry(
-    tmp_path: Path, isolated: bool, forget: bool, fresh: bool
+    tmp_path: Path, isolated: bool, forget: bool, fresh: bool, forward: bool
 ) -> None:
     with fresh_tasks() if fresh else nullcontext():
-        await _check_mcp_retry(tmp_path, isolated, forget)
+        await _check_mcp_retry(tmp_path, isolated, forget, forward)
 
 
-async def _check_mcp_retry(tmp_path: Path, isolated: bool, forget: bool) -> None:
+async def _check_mcp_retry(tmp_path: Path, isolated: bool, forget: bool, forward: bool) -> None:
     assistant = Assistant(tmp_path / "state")
     await assistant.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
     peer = Peer()
@@ -1176,9 +1227,10 @@ async def _check_mcp_retry(tmp_path: Path, isolated: bool, forget: bool) -> None
                 [assistant_message("done")],
             ]
         )
+        transport = ForwardingServer(server) if forward else server
         task = asyncio.create_task(
             assistant.run(
-                Agent(name="Parent", model=model, mcp_servers=[server]),
+                Agent(name="Parent", model=model, mcp_servers=[transport]),
                 "hi",
                 scope=OWNER,
                 channel="chat",
@@ -1207,9 +1259,9 @@ async def _check_mcp_retry(tmp_path: Path, isolated: bool, forget: bool) -> None
 
 @pytest.mark.parametrize("retry", [True, False])
 @pytest.mark.parametrize("forget", [True, False])
-@pytest.mark.parametrize("delegate", [False, True])
+@pytest.mark.parametrize("delegate", ["direct", "task", "wrapper"])
 async def test_recheck_before_each_mcp_listing_request(
-    tmp_path: Path, retry: bool, forget: bool, delegate: bool, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, retry: bool, forget: bool, delegate: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class Listing(Peer):
         async def handle(self, request: Any) -> Any:
@@ -1230,7 +1282,7 @@ async def test_recheck_before_each_mcp_listing_request(
     await app.set_memory(OWNER, "pet", "Pip", source_id="initial", expected_revision=0)
     peer = Listing()
     async with peer.server(max_retry_attempts=1) as server:
-        if delegate:
+        if delegate == "task":
             list_tools = server.list_tools
 
             async def forward(*args: Any, **kwargs: Any) -> Any:
@@ -1239,7 +1291,8 @@ async def test_recheck_before_each_mcp_listing_request(
             monkeypatch.setattr(server, "list_tools", forward)
         peer.hold = "tools/list"
         model = ScriptedModel([[assistant_message("done")]])
-        agent = Agent(name="Support", model=model, mcp_servers=[server])
+        transport = ForwardingServer(server) if delegate == "wrapper" else server
+        agent = Agent(name="Support", model=model, mcp_servers=[transport])
         task = asyncio.create_task(
             app.run(agent, "Check my pet", scope=OWNER, channel="chat", request_id="one")
         )
@@ -1502,6 +1555,46 @@ async def test_fresh_tasks_keep_the_parent_check_and_profile(tmp_path: Path, str
     assert "window" in repr(parent.calls[0].input)
     assert not child_model.calls
     assert not await assistant.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("checked", [False, True])
+async def test_inline_input_builder_waits_for_the_parent_guardrail(
+    tmp_path: Path, checked: bool
+) -> None:
+    ready = asyncio.Event()
+    formatter = ScriptedModel([[assistant_message("formatted")]])
+    worker = ScriptedModel([[assistant_message("done")]])
+    config = RunConfig(tracing_disabled=True)
+
+    @input_guardrail
+    async def reject(*args: Any) -> GuardrailFunctionOutput:
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        # Give the formatter a chance to run while the parent check is pending.
+        await asyncio.sleep(0.05)
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    @input_guardrail(run_in_parallel=False)
+    async def signal(*args: Any) -> GuardrailFunctionOutput:
+        ready.set()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    async def build(options: Any) -> str:
+        agent = Agent(name="Formatter", model=formatter, input_guardrails=[signal])
+        result = await Runner.run(agent, options["params"]["input"], run_config=config)
+        return result.final_output_as(str)
+
+    tool = Agent(name="Worker", model=worker).as_tool("lookup", "Look up", input_builder=build)
+    model = ScriptedModel([[function_call("lookup", {"input": "go"}, call_id="one")]])
+    agent = Agent(name="Parent", model=model, tools=[tool], input_guardrails=[reject])
+    with pytest.raises(InputGuardrailTripwireTriggered):
+        if checked:
+            await Assistant(tmp_path / "state").run(
+                agent, "hi", scope=OWNER, channel="chat", request_id="one"
+            )
+        else:
+            await Runner.run(agent, "hi", run_config=config)
+    assert not formatter.calls
+    assert not worker.calls
 
 
 @pytest.mark.parametrize("checked", [False, True])

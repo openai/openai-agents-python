@@ -184,7 +184,11 @@ Each dynamic MCP filter invocation adds a database read. If the permitted tool n
 
 The extension checks again just before passing a request to a native HTTP client. An edit can still race with a call that has passed its last check. The extension cannot retract requests, undo tools already in progress or control provider retries.
 
-If you wrap a native model or MCP server, forward the original model settings, run context, agent and tool arguments. Await the operation before returning. On timeout or cancellation, cancel any queued work and wait for it to stop. Your app must check permissions and protect sensitive errors for requests it creates or changes, including work that starts after your wrapper returns.
+If you wrap a native model or MCP server, pass the original objects through the wrapper. For models, pass the same settings. For MCP discovery, pass the same run context and agent.
+
+For a tool call, forward its name and argument dictionary unchanged to one server. Avoid `arguments or {}`. It replaces an empty dictionary and starts a separate request with its own retry policy. Keep nested values unchanged until the call finishes.
+
+Await the operation before returning. On timeout or cancellation, cancel any queued work and wait for it to stop. Your app must check permissions and protect sensitive errors for requests it creates or changes, including work that starts after your wrapper returns.
 
 An application task you start in a hook or tool can outlive the turn. Check permissions in that task and cancel it when its work no longer applies.
 
@@ -216,11 +220,17 @@ If you select one function with `ModelSettings(tool_choice="read_board")`, Chat 
 
 If a Chat message or delta includes a non-null `phase`, it must be `final_answer`. A `content_filter` result can carry a refusal. It cannot supply a partial answer or run a tool. The extension rejects responses with a non-null `error`, legacy `function_call` and custom calls the Chat converter would discard. These checks also cover streamed agent tools.
 
-Give each choice in a Chat Completions response or chunk a distinct, nonnegative index. Use the same nonempty completion ID for every chunk. Put function input in `function.arguments` only. A competing custom payload or second input blocks dispatch. Keep the tool name and call ID stable for each tool index in a stream. Later fragments can omit either field. Finish the selected choice with a recognized finish reason.
+Give each choice in a Chat Completions response or chunk a distinct, nonnegative index. Use the same nonempty completion ID for every chunk. Finish the selected choice with a recognized finish reason.
 
-In a Responses stream, send events for one response and end with a single `response.completed`. Finish each item once. Keep each item ID at one `output_index`. The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. The response must preserve the item type, tool, namespace, caller and completed action at each position.
+For Chat tools, use `id`, `function.name` and `function.arguments`. Keep the name and ID stable for each tool index. Later fragments can omit either field. The extension rejects competing inputs and routing fields that Chat would discard, such as a namespace or a programmatic caller.
 
-Match each completed tool input to its item, even if the provider omits `response.output_item.done`. For a shell call, match each command to its `command_index`. Use approval callbacks to authorize actions. Raw stream events can be partial.
+In a Responses stream, send events for one response and end with a single `response.completed`. Finish each item once. Give each item a nonnegative `output_index` and keep each completed item ID at that position. Once a tool call announces a name, call ID, namespace, server or caller, later events must preserve that target.
+
+The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. The final response must keep completed actions, results, text and refusals in their original positions. Annotations and log probabilities can arrive separately.
+
+Match each completed tool input and status to its item, even if the provider omits `response.output_item.done`. For a shell call, match each command and result to its `command_index`. Use approval callbacks to authorize actions. Raw stream events can be partial.
+
+When a nested agent uses `as_tool(on_stream=...)`, the callback gets copies of the model events, raw items and originating tool call. You can redact those copies for display. The agent and your application objects can still be shared. Treat them as read-only.
 
 If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply a completed item for every position, without gaps.
 

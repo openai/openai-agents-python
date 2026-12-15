@@ -87,6 +87,7 @@ from .util import (
     _invocation_tool_snapshot,
     _mcp_call_check,
     _mcp_invocation_tool,
+    _mcp_transport_context,
     _MCPDispatchRejected,
     _tool_definition_digest,
 )
@@ -1805,7 +1806,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             session = await self._session_for_request()
             return await self._list_tools(session, run_context, agent, apply_filter=True)
 
-        with _RequestContext.resume(run_context, self, agent):
+        with _RequestContext.resume(run_context, agent):
             return await self._run_tool_request("list tools", discover)
 
     async def _run_tool_request(self, operation: str, send: Callable[[], Awaitable[T]]) -> T:
@@ -1911,7 +1912,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         meta: dict[str, Any] | None = None,
     ) -> CallToolResult:
         """Invoke a tool on the server."""
-        with _RequestContext.resume(arguments, self):
+        with _RequestContext.resume(arguments), _mcp_transport_context(self, tool_name, arguments):
             return await self._run_tool_request(
                 f"call tool '{tool_name}'",
                 lambda: self._call_tool_with_server_retries(tool_name, arguments, meta),

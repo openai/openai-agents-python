@@ -35,7 +35,9 @@ from openai.types.responses import (
     ResponseErrorEvent,
     ResponseFailedEvent,
     ResponseFileSearchToolCall,
+    ResponseFunctionShellToolCallOutput,
     ResponseOutputItemDoneEvent,
+    ResponseOutputRefusal,
 )
 from openai.types.responses.response import IncompleteDetails
 from openai.types.responses.response_error import ResponseError
@@ -1150,6 +1152,10 @@ async def test_invalid_response_cannot_run_tools_or_expose_the_profile(
         (False, "extra_content", ["argument-marker"], None),
         (False, "call_arguments", "argument-marker", None),
         (True, "function_input", "argument-marker", None),
+        (False, "namespace", "other", None),
+        (True, "function_namespace", "other", None),
+        (True, "caller", {"type": "program", "caller_id": "other"}, None),
+        (False, "function_id", "other", None),
         (False, "custom", {"name": "other", "input": "argument-marker"}, None),
         (True, "custom", {"name": "other", "input": "argument-marker"}, None),
         (False, "phase", "commentary", None),
@@ -1214,8 +1220,8 @@ async def test_chat_rejects_invalid_output_without_exposing_inputs(
                 call["function"]["arguments"] = value
             elif field == "call_arguments":
                 call["arguments"] = value
-            elif field == "function_input":
-                call["function"]["input"] = value
+            elif field.startswith("function_"):
+                call["function"][field.removeprefix("function_")] = value
             elif field == "custom":
                 choice["finish_reason"] = "stop"
                 message["content"] = None
@@ -1234,7 +1240,7 @@ async def test_chat_rejects_invalid_output_without_exposing_inputs(
                 body["choices"].append({**choice, "index": value})
             elif field == "choice_index":
                 choice["index"] = value
-            elif field == "extra_content":
+            elif field in ("extra_content", "namespace", "caller"):
                 call[field] = value
             elif field == "missing_id":
                 del call["id"]
@@ -3855,6 +3861,9 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal", True, True),
         ("terminal_repair", False, True),
         ("terminal_partial_input", False, True),
+        ("terminal_refusal_part", False, False),
+        ("terminal_text_part", True, False),
+        ("terminal_refusal", True, False),
         ("terminal_trailing_input", False, False),
         ("terminal_malformed_item", True, False),
         ("terminal_short_escape", False, False),
@@ -3878,6 +3887,25 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_conflict", False, False),
         ("terminal_conflict", True, False),
         ("terminal_target", False, False),
+        ("terminal_lost_namespace", False, False),
+        ("terminal_lost_caller", True, False),
+        ("terminal_bad_caller", False, False),
+        ("terminal_changed_call", False, False),
+        ("terminal_new_item_id", True, True),
+        ("terminal_late_target", False, False),
+        ("terminal_unplaced_target", True, False),
+        ("terminal_missing_part", False, False),
+        ("terminal_untyped_part", True, False),
+        ("terminal_search_to_function", True, False),
+        ("terminal_hosted", False, True),
+        ("terminal_hosted_completed", False, True),
+        ("terminal_hosted_failed", True, False),
+        ("terminal_hosted_moved", False, False),
+        ("terminal_hosted_removed", False, False),
+        ("terminal_hosted_input", True, False),
+        ("terminal_hosted_target", False, False),
+        ("terminal_shell_metadata", True, True),
+        ("terminal_shell_result", False, False),
         ("terminal_duplicate", False, False),
         ("terminal_invalid_text", False, False),
         ("terminal_invalid_text", True, False),
@@ -3947,6 +3975,31 @@ async def test_child_stream_requires_one_consistent_tool_completion(
     position = {"output_index": 0, "item_id": "fc_1"}
     variants: dict[str, list[dict[str, Any]]] = {
         "terminal": [created, done],
+        "terminal_refusal_part": [
+            {
+                **position,
+                "type": "response.content_part.done",
+                "content_index": 0,
+                "part": {"type": "refusal", "refusal": "Cannot help."},
+            }
+        ],
+        "terminal_text_part": [
+            {
+                **position,
+                "type": "response.output_text.done",
+                "content_index": 0,
+                "text": "Ready",
+                "logprobs": [],
+            }
+        ],
+        "terminal_refusal": [
+            {
+                **position,
+                "type": "response.refusal.done",
+                "content_index": 0,
+                "refusal": "Cannot help.",
+            }
+        ],
         "terminal_repair": [{**done, "item": {**call, "arguments": "{"}}],
         "terminal_malformed_item": [{**done, "item": {**call, "arguments": '{"value":1]'}}],
         "terminal_short_escape": [{**done, "item": {**call, "arguments": r'{"value":"\uZ"}'}}],
@@ -3959,6 +4012,19 @@ async def test_child_stream_requires_one_consistent_tool_completion(
         "terminal_duplicate": [done, {**done, "item": {**call, "arguments": '{"value":"old"}'}}],
         "terminal_invalid_text": [{**done, "item": {**call, "arguments": r'{"value":"\ud800"}'}}],
         "terminal_item_id": [{**done, "item": {**call, "id": "other"}}],
+        "terminal_new_item_id": [{**added, "item": {**added["item"], "id": "early"}}],
+        "terminal_unplaced_target": [
+            {**added, "output_index": -1, "item": {**added["item"], "namespace": "other"}}
+        ],
+        "terminal_missing_part": [
+            {**position, "type": "response.content_part.done", "content_index": 0, "part": None}
+        ],
+        "terminal_search_to_function": [{**position, "type": "response.web_search_call.completed"}],
+        "terminal_bad_caller": [{**added, "item": {**added["item"], "caller": "program"}}],
+        "terminal_late_target": [
+            done,
+            {**added, "item": {**added["item"], "name": "other"}},
+        ],
         "complete": [added, delta, done],
         "incomplete": [{**done, "item": {**call, "status": "incomplete"}}],
         "failed_call": [{**done, "item": {**call, "status": "failed"}}],
@@ -4025,11 +4091,67 @@ async def test_child_stream_requires_one_consistent_tool_completion(
             ),
         }
     ]
+    if case == "terminal_untyped_part":
+        message = assistant_message("Ready", item_id="m1").model_dump(
+            mode="json", exclude_none=True
+        )
+        variants[case] = [
+            {
+                "type": "response.content_part.done",
+                "item_id": "m1",
+                "output_index": 1,
+                "content_index": 0,
+                "part": {**message["content"][0], "type": "unknown"},
+            }
+        ]
+        terminal["output"].append(message)
     if case == "terminal_reused_id":
         variants[case] = [done]
         first = {**call}
         first.pop("id")
         terminal["output"] = [first, {**call, "call_id": "other"}]
+    if case.startswith("terminal_hosted"):
+        hosted = {
+            "type": "mcp_call",
+            "id": "remote",
+            "name": "read",
+            "server_label": "board",
+            "arguments": "{}",
+            "status": "completed",
+        }
+        variants[case] = [done, {**done, "output_index": 1, "item": hosted}]
+        if case in ("terminal_hosted_completed", "terminal_hosted_failed", "terminal_hosted_moved"):
+            variants[case] = [
+                done,
+                {
+                    "type": "response.mcp_call.failed"
+                    if case == "terminal_hosted_failed"
+                    else "response.mcp_call.completed",
+                    "output_index": 1,
+                    "item_id": "earlier" if case == "terminal_hosted_moved" else "remote",
+                },
+            ]
+        if case != "terminal_hosted_removed":
+            final = hosted.copy()
+            if case == "terminal_hosted_input":
+                final["arguments"] = '{"trip":"another"}'
+            if case == "terminal_hosted_target":
+                final["server_label"] = "other"
+            terminal["output"].append(final)
+    if case in ("terminal_shell_metadata", "terminal_shell_result"):
+        chunk = {"stdout": "ok", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}
+        result_item = {
+            "type": "shell_call_output",
+            "id": "result",
+            "call_id": "shell",
+            "status": "completed",
+            "output": [chunk],
+        }
+        variants[case] = [done, {**done, "output_index": 1, "item": result_item}]
+        stdout = "ok" if case == "terminal_shell_metadata" else "other"
+        terminal["output"].append(
+            {**result_item, "output": [{**chunk, "created_by": "host", "stdout": stdout}]}
+        )
     if case.startswith("terminal_") and case not in variants:
         case = case.removeprefix("terminal_")
     shell = case.startswith("shell_")
@@ -4111,6 +4233,117 @@ async def test_child_stream_requires_one_consistent_tool_completion(
     expected = ["called", "check"] if shell else ["called"]
     assert sorted(effects) == (expected if accepted else [])
     assert len(await app.history(OWNER, "chat")) == (2 if accepted else 0)
+
+
+@pytest.mark.parametrize("case", ["drop", "replace", "commentary", "text", "retain"])
+async def test_terminal_response_preserves_completed_messages(tmp_path: Path, case: str) -> None:
+    answer = assistant_message("Ready", item_id="m1")
+    message = answer.model_copy(
+        update={"content": [ResponseOutputRefusal(type="refusal", refusal="Cannot help.")]}
+    )
+    if case == "commentary":
+        message = answer.model_copy(update={"phase": "commentary"})
+    elif case == "text":
+        message = assistant_message("Different answer", item_id="m1")
+    elif case == "drop":
+        message = message.model_copy(update={"id": "m2"})
+    done = ResponseOutputItemDoneEvent(
+        type="response.output_item.done",
+        sequence_number=0,
+        output_index=int(case == "drop"),
+        item=message,
+    )
+    terminal = ResponseCompletedEvent(
+        type="response.completed",
+        sequence_number=1,
+        response=get_response_obj([message if case == "retain" else answer]),
+    )
+    child = Agent(name="Child", model=ScriptedModel([ModelStep.stream([done, terminal])]))
+    tool = child.as_tool("ask", "Ask", on_stream=lambda _: None, failure_error_function=None)
+    model = ScriptedModel(
+        [[function_call("ask", {"input": "go"}, call_id="a")], [assistant_message("done")]]
+    )
+    app = Assistant(tmp_path / "state")
+    with pytest.raises(ModelRefusalError if case == "retain" else TurnRejected):
+        await app.run(
+            Agent(name="Parent", model=model, tools=[tool]),
+            "go",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+        )
+    assert not await app.history(OWNER, "chat")
+
+
+async def test_stream_display_edits_stay_out_of_tool_calls_and_model_input(tmp_path: Path) -> None:
+    displayed = asyncio.Event()
+    effects: list[int] = []
+    child_inputs: list[Any] = []
+
+    @function_tool
+    def record(value: int) -> str:
+        effects.append(value)
+        return "ok"
+
+    async def events(_: object) -> AsyncIterator[Any]:
+        call = function_call("record", {"value": 1}, call_id="child")
+        result = ResponseFunctionShellToolCallOutput.model_validate(
+            {
+                "type": "shell_call_output",
+                "id": "result",
+                "call_id": "shell",
+                "status": "completed",
+                "output": [
+                    {"stdout": "ok", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}
+                ],
+            }
+        )
+        yield ResponseCompletedEvent(
+            type="response.completed", sequence_number=0, response=get_response_obj([call, result])
+        )
+        await asyncio.wait_for(displayed.wait(), timeout=5)
+
+    def redact(payload: Any) -> None:
+        payload["tool_call"].arguments = '{"input":"redacted"}'
+        event = payload["event"]
+        if event.type == "raw_response_event" and isinstance(event.data, ResponseCompletedEvent):
+            event.data.response.output[0].arguments = '{"value":2}'
+            displayed.set()
+        elif event.type == "run_item_stream_event" and event.name == "tool_called":
+            event.item.raw_item.arguments = '{"value":3}'
+        elif event.type == "run_item_stream_event" and event.name == "tool_output":
+            if event.item.raw_item["type"] == "shell_call_output":
+                event.item.output[0]["stdout"] = "redacted"
+
+    async def extract(result: Any) -> str:
+        child_inputs.extend(result.to_input_list())
+        return str(result.final_output)
+
+    child = Agent(
+        name="Child",
+        model=ScriptedModel([ModelStep.stream(events)]),
+        tools=[record],
+        tool_use_behavior="stop_on_first_tool",
+    )
+    tool = child.as_tool(
+        "ask", "Ask", on_stream=redact, custom_output_extractor=extract, failure_error_function=None
+    )
+    model = ScriptedModel(
+        [[function_call("ask", {"input": "go"}, call_id="a")], [assistant_message("done")]]
+    )
+    await Assistant(tmp_path / "state").run(
+        Agent(name="Parent", model=model, tools=[tool]),
+        "go",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    assert effects == [1]
+    call = next(item for item in child_inputs if item.get("type") == "function_call")
+    assert json.loads(call["arguments"]) == {"value": 1}
+    result = next(item for item in child_inputs if item.get("type") == "shell_call_output")
+    assert result["output"][0]["stdout"] == "ok"
+    assert model.last_call and "redacted" not in str(model.last_call.input)
 
 
 @pytest.mark.parametrize("changed", [False, True])

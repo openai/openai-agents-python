@@ -499,6 +499,18 @@ _TOOL_INPUT_FIELDS = {
     "params",
 }
 
+# Chat forwards call.id and function.name. It cannot represent a qualified
+# Responses target or a second caller or approval identity.
+_CHAT_TOOL_QUALIFIERS = (
+    "approval_request_id",
+    "call_id",
+    "caller",
+    "caller_id",
+    "execution",
+    "namespace",
+    "server_label",
+)
+
 
 def _tool_inputs(data: Mapping[str, Any]) -> set[str]:
     return {name for name in _TOOL_INPUT_FIELDS if data.get(name) is not None}
@@ -559,10 +571,19 @@ def _check_provider_response(response: object, *, tools: list[Tool] | None = Non
                 for call in choice[field].get("tool_calls") or ():
                     # Chat conversion retains only function.arguments. A delta
                     # may omit it but must never supply a competing input.
-                    if _tool_inputs(call) or _tool_inputs(call.get("function") or {}) - {
-                        "arguments"
-                    }:
+                    function = call.get("function") or {}
+                    if _tool_inputs(call) or _tool_inputs(function) - {"arguments"}:
                         raise TurnRejected("The model returned an invalid tool input.")
+                    if (
+                        call.get("name") is not None
+                        or function.get("id") is not None
+                        or any(
+                            source.get(key) is not None
+                            for source in (call, function)
+                            for key in _CHAT_TOOL_QUALIFIERS
+                        )
+                    ):
+                        raise TurnRejected("The model returned an unsupported Chat tool target.")
         validated = type(response).model_validate(data, strict=True)
         if tools is not None and is_tool_invocation_type(event):
             # Accept one input from the declared tool schema. Approval metadata

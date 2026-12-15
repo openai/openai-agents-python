@@ -180,6 +180,26 @@ class AgentToolStreamEvent(TypedDict):
     """The originating tool call, if available."""
 
 
+def _snapshot_stream_payload(payload: AgentToolStreamEvent) -> AgentToolStreamEvent:
+    """Keep display edits out of checked tool calls and later model inputs."""
+    from .items import ToolCallOutputItem
+    from .stream_events import RawResponsesStreamEvent, RunItemStreamEvent
+
+    event = payload["event"]
+    if isinstance(event, RawResponsesStreamEvent):
+        event = copy.deepcopy(event)
+    elif isinstance(event, RunItemStreamEvent):
+        # Keep application objects. A hosted result can also be part of the
+        # raw model input, in which case both fields must refer to its copy.
+        item = copy.copy(event.item)
+        memo: dict[int, Any] = {}
+        item.raw_item = copy.deepcopy(item.raw_item, memo)
+        if isinstance(item, ToolCallOutputItem):
+            item.output = memo.get(id(item.output), item.output)
+        event = dataclasses.replace(event, item=item)
+    return {**payload, "event": event, "tool_call": copy.deepcopy(payload["tool_call"])}
+
+
 class StopAtTools(TypedDict):
     stop_at_tool_names: list[str]
     """A list of tool names, any of which will stop the agent from running further."""
@@ -795,6 +815,7 @@ class Agent(AgentBase, Generic[TContext]):
 
         from .run_internal.guardrails import agent_tool_input_guardrails, bind_run_checks
 
+        @agent_tool_input_guardrails()
         async def _run_agent_impl(context: ToolContext, input_json: str) -> Any:
             from .result import RunResultBase
             from .run import DEFAULT_MAX_TURNS, Runner
@@ -1027,25 +1048,22 @@ class Agent(AgentBase, Generic[TContext]):
                     resume_state._context.usage = context.usage
 
             if run_result is None:
-                async with agent_tool_input_guardrails():
-                    run_child = Runner.run_streamed if on_stream is not None else Runner.run
-                    child = run_child(
-                        starting_agent=cast(Agent[Any], self),
-                        input=resume_state if resume_state is not None else resolved_input,
-                        # On resume, pass the parent application context so
-                        # resolve_resumed_context can update the nested restored
-                        # wrapper's .context without dropping nested approvals.
-                        context=cast(Any, nested_context),
-                        run_config=resolved_run_config,
-                        max_turns=resolved_max_turns,
-                        hooks=hooks,
-                        previous_response_id=None
-                        if resume_state is not None
-                        else previous_response_id,
-                        conversation_id=None if resume_state is not None else conversation_id,
-                        session=session,
-                    )
-                    run_result = await child if inspect.isawaitable(child) else child
+                run_child = Runner.run_streamed if on_stream is not None else Runner.run
+                child = run_child(
+                    starting_agent=cast(Agent[Any], self),
+                    input=resume_state if resume_state is not None else resolved_input,
+                    # On resume, pass the parent application context so
+                    # resolve_resumed_context can update the nested restored
+                    # wrapper's .context without dropping nested approvals.
+                    context=cast(Any, nested_context),
+                    run_config=resolved_run_config,
+                    max_turns=resolved_max_turns,
+                    hooks=hooks,
+                    previous_response_id=None if resume_state is not None else previous_response_id,
+                    conversation_id=None if resume_state is not None else conversation_id,
+                    session=session,
+                )
+                run_result = await child if inspect.isawaitable(child) else child
                 if on_stream is not None:
                     stream_handler = on_stream
                     run_result_streaming = cast("RunResultStreaming", run_result)
@@ -1095,6 +1113,7 @@ class Agent(AgentBase, Generic[TContext]):
                                         if handler_ready is not None:
                                             handler_ready.clear()
                                         await input_filter.before_dispatch()
+                                        payload = _snapshot_stream_payload(payload)
                                         if handler_ready is not None:
                                             handler_ready.set()
                                     await _run_handler(payload)
