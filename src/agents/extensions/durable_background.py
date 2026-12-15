@@ -440,6 +440,10 @@ class DurableBackgroundAgents:
     Bind sensitive tools to BackgroundContext and recheck their own domain
     permissions. Tools must be safe to retry with a stable invocation key.
 
+    Tools run one at a time. Set pre_approval_tool_input_guardrails on
+    run_config.tool_execution to check inputs before asking for approval.
+    Approved calls still check their inputs again before execution.
+
     When configured, deliver receives each committed background reply on
     a worker. Check channel consent there. Acknowledge by returning, raise
     PermissionError to decline or another error to retry. Deliveries retry
@@ -530,12 +534,9 @@ class DurableBackgroundAgents:
         if (
             run_config
             and run_config.tool_execution
-            and (
-                run_config.tool_execution.pre_approval_tool_input_guardrails
-                or run_config.tool_execution.max_function_tool_concurrency not in (None, 1)
-            )
+            and run_config.tool_execution.max_function_tool_concurrency not in (None, 1)
         ):
-            raise UserError("Durable tasks run serial tools with invocation-time guardrails.")
+            raise UserError("Durable tasks run one function tool at a time.")
         background._chat_config(
             supervisor,
             run_config or RunConfig(tracing_disabled=True),

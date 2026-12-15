@@ -659,6 +659,55 @@ async def test_lost_commit_response_after_dispatch_reuses_the_same_task() -> Non
     main.assert_complete()
 
 
+@pytest.mark.parametrize("reject_first", [True, False], ids=["before", "after"])
+async def test_specialist_can_guard_input_before_approval_and_after_restart(
+    reject_first: bool,
+) -> None:
+    checks = 0
+
+    @tool_input_guardrail
+    def check(_data: Any) -> ToolGuardrailFunctionOutput:
+        nonlocal checks
+        checks += 1
+        if reject_first or checks > 1:
+            return ToolGuardrailFunctionOutput.reject_content("not available")
+        return ToolGuardrailFunctionOutput.allow()
+
+    @tool(needs_approval=True, tool_input_guardrails=[check])
+    async def reserve() -> str:
+        pytest.fail("The guard must prevent the reservation")
+
+    model = ScriptedModel(
+        [[function_call("reserve", {}, call_id="hold")], [assistant_message("Unavailable.")]]
+    )
+    store = Store()
+
+    def worker() -> DurableBackgroundAgents:
+        return DurableBackgroundAgents(
+            store,
+            supervisor(),
+            [Agent(name="shop", model=model, tools=[reserve])],
+            authorize=authorize,
+            run_config=RunConfig(tool_execution={"pre_approval_tool_input_guardrails": True}),
+        )
+
+    service = worker()
+    client = chat(service)
+    task_id = await client.start("shop", "Reserve", request_id="1", notify_parent=False)
+    assert await service.run_once()
+    assert checks == 1
+    if not reject_first:
+        pending = await client.get(task_id)
+        assert pending and pending.status == "waiting"
+        await client.approve(task_id, pending.approvals[0].id)
+        assert await worker().run_once()
+        assert checks == 2
+    task = await client.get(task_id)
+    assert task and task.status == "completed" and not task.approvals
+    assert model.last_call and model.last_call.input[-1]["output"] == "not available"
+    model.assert_complete()
+
+
 async def test_revoke_access_after_approval_before_the_worker_resumes() -> None:
     allowed = True
     effects = []
@@ -2476,7 +2525,8 @@ async def test_completed_errors_survive_worker_loss_during_the_next_formatter(
     ] == [("first", "Declined 1"), ("second", "Declined 2")]
 
 
-async def test_recover_only_unfinished_local_mcp_approvals() -> None:
+@pytest.mark.parametrize("pre_approval", [False, True])
+async def test_recover_only_unfinished_local_mcp_approvals(pre_approval: bool) -> None:
     store = Store()
     started = asyncio.Event()
 
@@ -2500,6 +2550,9 @@ async def test_recover_only_unfinished_local_mcp_approvals() -> None:
                 )
             ],
             authorize=authorize,
+            run_config=RunConfig(tool_execution={"pre_approval_tool_input_guardrails": True})
+            if pre_approval
+            else None,
         )
 
     original = FakeMCPServer(tool_meta_resolver=pause_second)

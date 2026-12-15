@@ -325,7 +325,9 @@ async def run_job(
         model_settings=ModelSettings()
         .resolve(config.model_settings)
         .resolve({"retry": {"max_retries": 0}}),
-        tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1),
+        tool_execution=replace(
+            config.tool_execution or ToolExecutionConfig(), max_function_tool_concurrency=1
+        ),
         tool_name_collision_policy="error",
     )
     result: RunResult | RunResultStreaming
