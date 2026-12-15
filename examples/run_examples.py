@@ -149,6 +149,8 @@ class ExampleScript:
             command = ["uv", "run", "--isolated", "--with", "mcp==2.3.0"]
         else:
             command = build_uv_run_command()
+        if self.relpath.startswith("examples/a2a/"):
+            command.extend(["--extra", "a2a"])
         if self.relpath.startswith("examples/decisions/"):
             # These recipes need the native Decisions resource without changing the lockfile.
             command.extend(["--with", "openai>=3.26.0,<4"])
@@ -515,7 +517,7 @@ def detect_tags(path: Path, source: str) -> set[str]:
     if any(keyword in lower_source for keyword in ("sounddevice", "microphone", "audioinput")):
         tags.add("audio")
 
-    if "a2a" in lower_parts or any(
+    if lower_parts[:3] == ["examples", "a2a", "client"] or any(
         keyword in lower_source for keyword in ("redis", "dapr", "twilio", "playwright")
     ):
         tags.add("external")

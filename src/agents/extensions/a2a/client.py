@@ -146,9 +146,9 @@ class _Operation:
         seconds = self.client._timeout
         http = client if client is not None else httpx2.AsyncClient(trust_env=False)
         async with _closing(http, seconds) if client is None else nullcontext():
-            headers = {"Accept-Encoding": "identity"}
+            headers = {"Accept-Encoding": "identity", "A2A-Version": "1.0"}
             if body is not None:
-                headers.update({"Content-Type": "application/json", "A2A-Version": "1.0"})
+                headers["Content-Type"] = "application/json"
             request = http.build_request(
                 "GET" if body is None else "POST",
                 url,

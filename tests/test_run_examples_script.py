@@ -16,6 +16,7 @@ def test_discovery_tags_ignore_checkout_directory(
     root = tmp_path / checkout_name
     expected_tags = {
         "examples/basic.py": set(),
+        "examples/a2a/basic.py": set(),
         "examples/a2a/client/direct.py": {"external"},
         "examples/a2a/client/live_server.py": {"external", "server"},
         "examples/voice/main.py": {"audio"},
@@ -41,13 +42,15 @@ def test_discovery_tags_ignore_checkout_directory(
     for example in discovered:
         assert example.path == root / example.relpath
         module = ".".join(Path(example.relpath).with_suffix("").parts)
-        assert example.command == ["uv", "run", "python", "-u", "-m", module]
+        extras = ["--extra", "a2a"] if module.startswith("examples.a2a.") else []
+        assert example.command == ["uv", "run", *extras, "python", "-u", "-m", module]
         assert run_examples.should_skip(example.tags, set(), set(), example.relpath, False) == (
             bool(expected_tags[example.relpath]),
             expected_tags[example.relpath],
         )
     assert [example.relpath for example in run_examples.discover_examples(["BASIC"])] == [
-        "examples/basic.py"
+        "examples/a2a/basic.py",
+        "examples/basic.py",
     ]
     assert run_examples.discover_examples([checkout_name + "/examples"]) == []
 

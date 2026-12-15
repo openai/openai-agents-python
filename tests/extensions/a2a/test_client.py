@@ -409,6 +409,9 @@ async def test_discovery_separates_card_and_rpc_credentials() -> None:
     def handle(request: httpx2.Request) -> httpx2.Response:
         calls.append((request.url.path, request.headers["X-Role"]))
         if request.method == "GET":
+            # Dual-version peers may serve a legacy card when the version is absent.
+            if request.headers.get("A2A-Version") != "1.0":
+                return httpx2.Response(200, json={"protocolVersion": "0.3.0", "url": URL})
             return httpx2.Response(200, json=MessageToDict(CARD))
         return envelope(request, task())
 
