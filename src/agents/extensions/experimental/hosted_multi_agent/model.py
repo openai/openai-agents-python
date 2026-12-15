@@ -35,7 +35,7 @@ from ....models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
 )
-from ....models._run_context import get_model_run_owner
+from ....models._run_context import check_forwarded_model, get_model_run_owner
 from ....models.openai_responses import OpenAIResponsesModel, _is_openai_omitted_value
 from ....tool import Tool
 from ....tool_context import ToolContext
@@ -941,6 +941,7 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         stream: Literal[True] | Literal[False] = False,
         prompt: ResponsePromptParam | None = None,
     ) -> Response | AsyncIterator[ResponseStreamEvent]:
+        check_forwarded_model(self, model_settings)
         kwargs = self._build_response_create_kwargs(
             system_instructions=system_instructions,
             input=input,

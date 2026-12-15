@@ -764,29 +764,66 @@ def _stream_item_type(event: ResponseStreamEvent) -> str:
     return _STREAM_ITEM_TYPES.get(family, family)
 
 
-def _stream_target(item: ResponseOutputItem) -> dict[str, str]:
+_TOOL_INPUT_FIELDS = {
+    "action",
+    "actions",
+    "arguments",
+    "custom",
+    "input",
+    "operation",
+    "operations",
+    "params",
+}
+
+
+def _tool_inputs(data: Mapping[str, Any]) -> set[str]:
+    return {name for name in _TOOL_INPUT_FIELDS if data.get(name) is not None}
+
+
+def _has_valid_tool_input(
+    item: BaseModel, data: Mapping[str, Any], *, partial: bool = False
+) -> bool:
+    fields = _tool_inputs(data)
+    return (
+        (len(fields) == 1 or (partial and not fields))
+        and fields.issubset(type(item).model_fields)
+        and "arguments" not in (item.model_extra or {})
+    )
+
+
+def _stream_target(item: BaseModel, kind: str) -> dict[str, str]:
     """Keep supplied routing fields separate from partial arguments and item IDs."""
     if not (
-        is_tool_invocation_type(item.type)
-        or item.type.endswith("_call")
-        or item.type in ("program", "mcp_list_tools")
+        is_tool_invocation_type(kind)
+        or kind.endswith("_call")
+        or kind in ("program", "mcp_list_tools")
     ):
         return {}
-    target: dict[str, str] = {"type": item.type}
-    caller = getattr(item, "caller", None)
+    target: dict[str, str] = {"type": kind}
+    # The client stores fields outside its schema separately from declared fields.
+    fields = (item.model_extra or {}) | vars(item)
+    if is_tool_invocation_type(kind) and not _has_valid_tool_input(item, fields, partial=True):
+        raise ValueError("Invalid streamed tool input.")
+    environment = fields.get("environment") if kind in ("shell_call", "local_shell_call") else None
+    environment_type = get_mapping_or_attr(environment, "type")
+    if environment is not None and environment_type not in ("local", "container_reference"):
+        raise ValueError("Invalid shell environment.")
+    caller = fields.get("caller")
     caller_type = get_mapping_or_attr(caller, "type")
     if caller is not None and caller_type not in ("direct", "program"):
         raise ValueError("Invalid tool caller.")
     for key, value in (
-        ("call_id", getattr(item, "call_id", None)),
-        ("name", getattr(item, "name", None)),
-        ("namespace", getattr(item, "namespace", None)),
-        ("server_label", getattr(item, "server_label", None)),
-        ("execution", getattr(item, "execution", None)),
-        ("approval_request_id", getattr(item, "approval_request_id", None)),
-        ("caller_id", getattr(item, "caller_id", None)),
+        ("call_id", fields.get("call_id")),
+        ("name", fields.get("name")),
+        ("namespace", fields.get("namespace")),
+        ("server_label", fields.get("server_label")),
+        ("execution", fields.get("execution")),
+        ("approval_request_id", fields.get("approval_request_id")),
+        ("caller_id", fields.get("caller_id")),
         ("caller.type", caller_type),
         ("caller.caller_id", get_mapping_or_attr(caller, "caller_id")),
+        ("environment.type", environment_type),
+        ("environment.container_id", get_mapping_or_attr(environment, "container_id")),
     ):
         if value is not None:
             if not isinstance(value, str):
@@ -797,6 +834,13 @@ def _stream_target(item: ResponseOutputItem) -> dict[str, str]:
     return target
 
 
+def _stream_status(item: ResponseOutputItem) -> str:
+    status = getattr(item, "status", None)
+    if status is None and isinstance(item, (McpCall, McpListTools)) and item.error is not None:
+        return "failed"
+    return status or "completed"
+
+
 def _stream_call_identity(item: ResponseOutputItem) -> tuple[str, str, str] | str | None:
     if not is_tool_invocation_type(item.type):
         if item.type in ("message", "reasoning", "compaction"):
@@ -805,7 +849,7 @@ def _stream_call_identity(item: ResponseOutputItem) -> tuple[str, str, str] | st
         # their declared fields, ignoring transport metadata and optional IDs.
         fields = type(item).model_fields.keys() - {"id", "status"}
         action = item.model_dump(include=fields, exclude_none=True, warnings=False)
-        action["status"] = getattr(item, "status", None) or "completed"
+        action["status"] = _stream_status(item)
         return _fingerprint(_output_item_to_input_item(action))
     # The invocation helper expects the singular action field for computer
     # calls. Retain its null default so the digest covers batched actions too.
@@ -859,6 +903,7 @@ class _CheckedStreamOutput:
         self.incomplete = False
         self._response_id: str | None = None
         self._items: dict[int, ResponseOutputItem] = {}
+        self._done: dict[int, ResponseOutputItem] = {}
         self._calls: dict[int, tuple[str, str, str] | str] = {}
         self._targets: dict[int, dict[str, str]] = {}
         self._messages: dict[int, tuple[bool, int]] = {}
@@ -900,26 +945,28 @@ class _CheckedStreamOutput:
             return
         self._commands[index, position] = event.type == "response.shell_call_command.done"
 
-    def _observe_item(self, index: int, item: ResponseOutputItem, *, final: bool) -> None:
-        self._record(index, "id", getattr(item, "id", None))
-        self._record(index, "type", item.type)
-        target = _stream_target(item)
-        if target or index in self._targets:
-            announced = self._targets.setdefault(index, {})
-            for key, value in target.items():
-                if not final and key in ("name", "call_id") and not value:
-                    self._invalid_fallback = True
-                    continue
-                if index in self._items and key not in announced:
-                    self.incomplete = True
-                if announced.setdefault(key, value) != value:
-                    self.incomplete = True
-            if final and target != announced:
-                self.incomplete = True
-        if not final:
+    def _record_target(
+        self, index: int, target: dict[str, str], *, provisional: bool = False, final: bool = False
+    ) -> None:
+        if not target and index not in self._targets:
             return
+        announced = self._targets.setdefault(index, {})
+        for key, value in target.items():
+            if provisional and key in ("name", "call_id") and not value:
+                self._invalid_fallback = True
+                continue
+            if index in self._items and key not in announced:
+                self.incomplete = True
+            if announced.setdefault(key, value) != value:
+                self.incomplete = True
+        if final and target != announced:
+            self.incomplete = True
+
+    def _finish_item(self, index: int, item: ResponseOutputItem) -> None:
         self._bind_id(index, getattr(item, "id", None))
-        if _output_item_is_incomplete(item):
+        if _output_item_is_incomplete(item) or (
+            index in self._items and not self._same_item(index, item)
+        ):
             self.incomplete = True
         call = _stream_call_identity(item)
         if call is None and is_tool_invocation_type(item.type):
@@ -937,6 +984,14 @@ class _CheckedStreamOutput:
             self._calls[index] = call
 
     def observe(self, event: ResponseStreamEvent) -> None:
+        try:
+            self._observe(event)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
+            # An unchecked socket frame or an unencodable nested argument
+            # can fail here. Keep the terminal usage, never the exception.
+            self.incomplete = True
+
+    def _observe(self, event: ResponseStreamEvent) -> None:
         response = getattr(event, "response", None)
         for identity in (getattr(event, "response_id", None), getattr(response, "id", None)):
             if identity is None:
@@ -948,21 +1003,51 @@ class _CheckedStreamOutput:
             elif identity != self._response_id:
                 self.incomplete = True
 
-        item_event = isinstance(event, (ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent))
+        if event.type in ("response.created", "response.queued", "response.in_progress"):
+            # A provider can announce a call in a snapshot before individual items arrive.
+            if not isinstance(response, Response):
+                self.incomplete = True
+                return
+            for position, item in enumerate(response.output or ()):
+                finished = getattr(item, "status", None) in ("completed", "failed")
+                self._record_target(
+                    position,
+                    _stream_target(item, item.type),
+                    provisional=not finished,
+                    final=finished,
+                )
+                if finished:
+                    self._finish_item(position, item)
+            return
+
         family, _, stage = event.type.rpartition(".")
+        # A response-level completion has no individual output position.
+        if not family.startswith("response."):
+            return
+        added = isinstance(event, ResponseOutputItemAddedEvent)
+        done = isinstance(event, ResponseOutputItemDoneEvent)
+        item_event = added or done
+        source = (
+            event.item
+            if isinstance(event, (ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent))
+            else event
+        )
+        kind = source.type if item_event else _stream_item_type(event)
+        target = _stream_target(source, kind)
+        # Bare deltas can be provisional. A named route must have a position.
+        binds_target = item_event or bool(target and target.keys() != {"type"})
         # Item completions also arrive independently of output_item.done.
         # Audio and steering events have no output position.
         completion = (
             not item_event
-            and family.startswith("response.")
             and family not in ("response.audio", "response.audio.transcript", "response.steer")
             and stage in ("done", "completed", "failed")
         )
-        if not (item_event or completion or hasattr(event, "output_index")):
+        if not (binds_target or completion or hasattr(event, "output_index")):
             return
         index = getattr(event, "output_index", None)
         if type(index) is not int or index < 0:
-            if item_event or completion:
+            if binds_target or completion:
                 self.incomplete = True
             self._invalid_fallback = True
             return
@@ -975,28 +1060,23 @@ class _CheckedStreamOutput:
                 self._record_part(index, getattr(event, "content_index", None), part)
             else:
                 self._completions.append((index, event.model_copy()))
-        if index in self._items:
+        if binds_target:
+            self._record_target(index, target, provisional=added, final=done)
+        if index in self._done:
             self._invalid_fallback = True
-            if isinstance(event, ResponseOutputItemDoneEvent):
-                self.incomplete = True
-            if not isinstance(event, ResponseOutputItemAddedEvent):
-                return
-        self._expected = max(self._expected, index + 1)
-        self._record(index, "id", getattr(event, "item_id", None))
-        if isinstance(event, (ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent)):
-            try:
-                self._observe_item(
-                    index, event.item, final=isinstance(event, ResponseOutputItemDoneEvent)
-                )
-            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
-                # An unchecked socket frame or an unencodable nested argument
-                # can fail here. Keep the terminal usage, never the exception.
+            if done:
                 self.incomplete = True
             return
-        if event.type.startswith("response."):
-            self._record(index, "type", _stream_item_type(event))
-            if event.type.startswith("response.shell_call_command."):
-                self._observe_command(index, event)
+        self._expected = max(self._expected, index + 1)
+        self._record(index, "id", getattr(event, "item_id", None))
+        self._record(index, "type", kind)
+        if item_event:
+            self._record(index, "id", getattr(source, "id", None))
+            if isinstance(event, ResponseOutputItemDoneEvent):
+                self._finish_item(index, event.item)
+                self._done[index] = event.item
+        elif event.type.startswith("response.shell_call_command."):
+            self._observe_command(index, event)
 
     @staticmethod
     def _same_completion(
@@ -1005,12 +1085,7 @@ class _CheckedStreamOutput:
         if item.type != _stream_item_type(event):
             return False
         if event.type.endswith((".completed", ".failed")):
-            failed = (
-                item.error is not None
-                if isinstance(item, McpListTools)
-                else getattr(item, "status", None) == "failed"
-            )
-            return failed == event.type.endswith(".failed")
+            return _stream_status(item) == event.type.rsplit(".", 1)[1]
         if isinstance(item, ResponseReasoningItem):
             # A final reasoning item can omit its private content.
             return True
@@ -1031,9 +1106,6 @@ class _CheckedStreamOutput:
                     for offset, chunk in enumerate(chunks)
                 )
             )
-        name = getattr(event, "name", None)
-        if name is not None and name != getattr(item, "name", None):
-            return False
         if event.type == "response.shell_call_command.done":
             position = getattr(event, "command_index", None)
             return (
@@ -1091,7 +1163,8 @@ class _CheckedStreamOutput:
             for index, item in enumerate(response.output):
                 self._bind_id(index, getattr(item, "id", None))
             for index, announced in self._targets.items():
-                target = _stream_target(response.output[index])
+                item = response.output[index]
+                target = _stream_target(item, item.type)
                 if index in self._items and target != announced:
                     self.incomplete = True
                 elif not announced.items() <= target.items():
@@ -1117,13 +1190,19 @@ class _CheckedStreamOutput:
 
     def _restore_output(self, response: Response) -> None:
         # Require one unambiguous completion per position before allocating by index.
-        if self._invalid_fallback or self._commands or len(self._items) != self._expected:
+        # Snapshots provide evidence, but only output_item.done can restore output.
+        if (
+            self._invalid_fallback
+            or self._commands
+            or len(self._done) != self._expected
+            or self._done.keys() != self._items.keys()
+        ):
             self.incomplete = True
             return
         for (index, attribute), value in self._fields.items():
             if attribute == "id":
                 self._bind_id(index, value)
-        response.output = [self._items[i] for i in range(len(self._items))]
+        response.output = [self._done[i] for i in range(len(self._done))]
 
 
 def _response_is_incomplete(response: Response) -> bool:

@@ -46,6 +46,7 @@ from ...logger import log_model_action_debug, logger
 from ...model_settings import ModelSettings
 from ...models._openai_retry import get_openai_retry_advice
 from ...models._retry_runtime import should_disable_provider_managed_retries
+from ...models._run_context import check_forwarded_model
 from ...models._trace import (
     model_config_for_trace,
     populate_generation_span,
@@ -253,6 +254,7 @@ class LitellmModel(Model):
         conversation_id: str | None = None,  # unused
         prompt: Any | None = None,
     ) -> ModelResponse:
+        check_forwarded_model(self, model_settings)
         with (
             generation_span(
                 model=str(self.model),
@@ -427,6 +429,7 @@ class LitellmModel(Model):
         conversation_id: str | None = None,  # unused
         prompt: Any | None = None,
     ) -> AsyncIterator[TResponseStreamEvent]:
+        check_forwarded_model(self, model_settings)
         with (
             generation_span(
                 model=str(self.model),

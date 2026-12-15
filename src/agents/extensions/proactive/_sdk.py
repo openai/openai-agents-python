@@ -48,8 +48,10 @@ from ...items import (
     ItemHelpers,
     ModelResponse,
     TResponseInputItem,
+    _has_valid_tool_input,
     _output_item_is_incomplete,
     _response_is_incomplete,
+    _tool_inputs,
 )
 from ...lifecycle import RunHooks
 from ...memory import SQLiteSession
@@ -488,17 +490,6 @@ class _ProviderCheck:
                         raise TurnRejected("Inconsistent streamed tool call.")
 
 
-_TOOL_INPUT_FIELDS = {
-    "action",
-    "actions",
-    "arguments",
-    "custom",
-    "input",
-    "operation",
-    "operations",
-    "params",
-}
-
 # Chat forwards call.id and function.name. It cannot represent a qualified
 # Responses target or a second caller or approval identity.
 _CHAT_TOOL_QUALIFIERS = (
@@ -510,10 +501,6 @@ _CHAT_TOOL_QUALIFIERS = (
     "namespace",
     "server_label",
 )
-
-
-def _tool_inputs(data: Mapping[str, Any]) -> set[str]:
-    return {name for name in _TOOL_INPUT_FIELDS if data.get(name) is not None}
 
 
 def _check_provider_response(response: object, *, tools: list[Tool] | None = None) -> None:
@@ -588,12 +575,7 @@ def _check_provider_response(response: object, *, tools: list[Tool] | None = Non
         if tools is not None and is_tool_invocation_type(event):
             # Accept one input from the declared tool schema. Approval metadata
             # must describe the same input the tool will receive.
-            fields = _tool_inputs(data)
-            if (
-                len(fields) != 1
-                or not fields.issubset(type(response).model_fields)
-                or "arguments" in (response.model_extra or {})
-            ):
+            if not _has_valid_tool_input(response, data):
                 raise TurnRejected("The model returned an invalid tool input.")
             if isinstance(validated, (LocalShellCall, ResponseFunctionShellToolCall)):
                 # Use the declared action fields. Some providers add a type tag.

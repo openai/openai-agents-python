@@ -4274,8 +4274,19 @@ async def get_single_step_result_from_response(
     try:
         if checked:
             # Validate every operation before invoking the first callback or executor.
-            for shell in processed_response.shell_calls:
-                coerce_shell_call(shell.tool_call)
+            local_calls: list[ToolRunLocalShellCall | ToolRunShellCall] = [
+                *processed_response.local_shell_calls,
+                *processed_response.shell_calls,
+            ]
+            for shell in local_calls:
+                environment = get_mapping_or_attr(shell.tool_call, "environment")
+                if environment is not None and (
+                    get_mapping_or_attr(environment, "type") != "local"
+                    or get_mapping_or_attr(environment, "container_id") is not None
+                ):
+                    raise ModelBehaviorError("A local shell call cannot target a container.")
+                if isinstance(shell, ToolRunShellCall):
+                    coerce_shell_call(shell.tool_call)
             for patch in processed_response.apply_patch_calls:
                 coerce_apply_patch_operations(patch.tool_call, context_wrapper=context_wrapper)
         skipped_raw_item_ids = _dedupe_processed_response_invocations(

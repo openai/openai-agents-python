@@ -111,6 +111,7 @@ from .run_internal.guardrails import (
     _agent_tool_parent,
     bind_run_checks,
     input_guardrail_tool_gate_scope,
+    tool_cancellation_event,
     track_input_guardrail_task,
 )
 from .run_internal.items import (
@@ -3016,8 +3017,12 @@ class AgentRunner:
                 streamed_result._finalize_run_loop_failure(None)
 
         # Keep the outer task frame inside the boundary so it cannot retain run payloads.
+        streamed_result._dispatch_cancelled = tool_cancellation_event()
+        checked_loop = bind_run_checks(
+            run_loop, _agent_tool_parent, tool_cancelled=streamed_result._dispatch_cancelled
+        )
         streamed_result.run_loop_task = asyncio.create_task(
-            _await_data_redacted_error_boundary(bind_run_checks(run_loop, _agent_tool_parent))
+            _await_data_redacted_error_boundary(checked_loop)
         )
         if owns_model_provider:
             model_provider = run_config.model_provider

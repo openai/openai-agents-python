@@ -118,8 +118,11 @@ class _RequestContext:
     @classmethod
     def resume(cls, *arguments: object) -> AbstractContextManager[Any]:
         owner = cls._active.get(tuple(map(id, arguments)))
-        if owner is None or owner.context is None or _task_context() is not None:
+        # A batching wrapper can await one request inside a different checked turn.
+        if owner is None or owner.context is None or _task_context() is owner.context:
             return nullcontext()
+        # A retry can reuse the same arguments. Do not revive a closed attempt.
+        cls.require_open()
         # Copy only SDK variables. A task factory can drop or share user context.
         stack = ExitStack()
         stack.callback(_bind_task_context(owner.context.copy()))

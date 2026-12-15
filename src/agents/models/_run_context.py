@@ -37,6 +37,7 @@ from ..util._asyncio_tasks import _RequestContext, _RunVar
 if TYPE_CHECKING:
     from ..tracing.span_data import GenerationSpanData, ResponseSpanData, SpanData
     from ..tracing.spans import Span
+    from .interface import Model
 
 T = TypeVar("T")
 _SpanData = TypeVar("_SpanData", bound="SpanData")
@@ -102,6 +103,19 @@ def get_model_response_check(settings: ModelSettings) -> _ModelResponseCheck | N
     if run is None or run.request is None or run.request[0] is not settings:
         return None
     return run.request[1]
+
+
+def check_forwarded_model(model: Model, settings: ModelSettings) -> None:
+    """A wrapper may have selected a different adapter after the runner checked it."""
+    with _RequestContext.resume(settings):
+        if (check := get_model_response_check(settings)) is None:
+            return
+        try:
+            model._validate_checked_request()
+        except ValueError as error:
+            check.retry_blocked = True
+            _mark_error_data_redacted(error)
+            raise
 
 
 def forward_model_request() -> AbstractContextManager[Any]:

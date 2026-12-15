@@ -14,7 +14,7 @@ from copy import copy
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 
 import httpx2
 import pytest
@@ -41,6 +41,7 @@ from openai.types.responses import (
 )
 from openai.types.responses.response import IncompleteDetails
 from openai.types.responses.response_error import ResponseError
+from openai.types.responses.response_output_item import McpCall
 from pydantic import BaseModel
 
 from agents import (
@@ -50,6 +51,7 @@ from agents import (
     ComputerTool,
     FileSearchTool,
     GuardrailFunctionOutput,
+    Model,
     ModelProvider,
     ModelRefusalError,
     ModelRetryAdvice,
@@ -130,22 +132,33 @@ def _assert_no_request_data(error: BaseException) -> None:
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="Explicit task contexts need Python 3.11")
 @pytest.mark.parametrize("deadline", [None, 10])
-@pytest.mark.parametrize("delegate", [False, True])
+@pytest.mark.parametrize("route", ["direct", "task", "batch"])
 async def test_overlapping_chat_requests_keep_their_response_checks(
-    tmp_path: Path, deadline: int | None, delegate: bool
+    tmp_path: Path, deadline: int | None, route: str
 ) -> None:
     first, second, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    queued: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    reply: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
 
     class Chat(OpenAIChatCompletionsModel):
         async def get_response(self, *args: Any, **kwargs: Any) -> Any:
             if self.model == "first":
                 first.set()
+                if route == "batch":
+                    queued.set_result(super().get_response(*args, **kwargs))
+                    return await reply
                 await second.wait()
             else:
                 second.set()
+                if route == "batch":
+                    # Drain the earlier request inside this turn before sending our own.
+                    try:
+                        reply.set_result(await queued.result())
+                    except Exception as error:
+                        reply.set_exception(error)
                 await finished.wait()
             request = super().get_response(*args, **kwargs)
-            return await asyncio.shield(request) if delegate else await request
+            return await asyncio.shield(request) if route == "task" else await request
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         body = _chat_completion("answer").model_dump(mode="json")
@@ -219,6 +232,57 @@ async def test_forwarded_request_keeps_retry_limit_and_error_privacy(
     assert not raised.value.request.content and "authorization" not in raised.value.request.headers
     assert "argument-marker" not in str(raised.value)
     assert not await app.history(OWNER, "chat")
+
+
+async def test_closed_forwarded_attempt_cannot_join_a_retry(tmp_path: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    prior: asyncio.Task[Any] | None = None
+    sent: list[str] = []
+
+    class Slow(OpenAIChatCompletionsModel):
+        async def _fetch_response(self, *args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            await release.wait()
+            return await super()._fetch_response(*args, **kwargs)
+
+    class Forwarded(OpenAIChatCompletionsModel):
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            nonlocal prior
+            if prior is None:
+                prior = asyncio.create_task(Slow("first", client).get_response(*args, **kwargs))
+                await entered.wait()
+                raise RuntimeError("retry")
+            release.set()
+            await asyncio.gather(prior, return_exceptions=True)
+            return await super().get_response(*args, **kwargs)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content)["model"])
+        return httpx2.Response(200, json=_chat_completion("answer").model_dump(mode="json"))
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        agent = Agent(
+            name="Chat",
+            model=Forwarded("second", client),
+            model_settings={
+                "retry": {"max_retries": 1, "policy": lambda _: RetryDecision(True, delay=0)}
+            },
+        )
+        try:
+            receipt = await asyncio.wait_for(
+                Assistant(tmp_path / "state").run(
+                    agent, "hi", scope=OWNER, channel="chat", request_id="one"
+                ),
+                timeout=5,
+            )
+        finally:
+            release.set()
+            if prior is not None:
+                await asyncio.gather(prior, return_exceptions=True)
+    assert receipt.output == "answer"
+    assert sent == ["second"]
 
 
 async def test_model_resolution_cannot_pass_a_forgotten_preference_to_start_hooks(
@@ -764,6 +828,32 @@ async def test_server_history_cannot_enter_a_local_request(tmp_path: Path, sourc
     assert not await assistant.history(OWNER, "chat")
 
 
+async def _assert_forwarded_model_rejected(app: Assistant, agent: Agent[Any], match: str) -> None:
+    delegate = agent.model
+    assert isinstance(delegate, Model)
+
+    class Wrapper(Model):
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            return await asyncio.create_task(delegate.get_response(*args, **kwargs))
+
+        async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            async for event in delegate.stream_response(*args, **kwargs):
+                yield event
+
+    child = agent.clone(model=Wrapper())
+    with pytest.raises(ValueError, match=match):
+        await app.run(child, "hi", scope=OWNER, channel="relay", request_id="direct")
+    tool = child.as_tool("ask", "Ask", on_stream=lambda _: None, failure_error_function=None)
+    parent = Agent(
+        name="Parent",
+        tools=[tool],
+        model=ScriptedModel([[function_call("ask", {"input": "hi"}, call_id="child")]]),
+    )
+    with pytest.raises(UserError, match=match):
+        await app.run(parent, "hi", scope=OWNER, channel="relay", request_id="stream")
+    assert not await app.history(OWNER, "relay")
+
+
 async def test_hosted_delegation_cannot_receive_assistant_tools(tmp_path: Path) -> None:
     from tests.extensions.experimental.hosted_multi_agent import test_model as hosted
 
@@ -777,6 +867,7 @@ async def test_hosted_delegation_cannot_receive_assistant_tools(tmp_path: Path) 
     agent = Agent[Any](name="Support", model=model)
     with pytest.raises(ValueError, match="hosted multi-agent"):
         await assistant.run(agent, "hi", scope=OWNER, channel="chat", request_id="one")
+    await _assert_forwarded_model_rejected(assistant, agent, "hosted multi-agent")
     assert not client.beta.responses.connect_calls
     assert not await assistant.history(OWNER, "chat")
     ordinary = await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
@@ -3482,6 +3573,9 @@ async def test_any_llm_rejected_before_dispatch(
             )
         with pytest.raises(ValueError, match="AnyLLM"):
             await assistant.summarize(OWNER, model=model)
+        await _assert_forwarded_model_rejected(
+            assistant, Agent(name="Support", model=model), "AnyLLM"
+        )
     assert not requests
     assert not any("argument-marker" in str(w.message) for w in recwarn)
     assert not await assistant.history(OWNER, "voice")
@@ -3613,6 +3707,7 @@ async def test_litellm_runs_normally_but_cannot_supply_checked_answers(
         assistant = Assistant(tmp_path / "state")
         with pytest.raises(ValueError, match="LiteLLM"):
             await assistant.run(agent, "hello", scope=OWNER, channel="chat", request_id="one")
+        await _assert_forwarded_model_rejected(assistant, agent, "LiteLLM")
         assert not await assistant.history(OWNER, "chat")
         (request,) = requests
         assert "store" not in request
@@ -3900,6 +3995,9 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_hosted", False, True),
         ("terminal_hosted_completed", False, True),
         ("terminal_hosted_failed", True, False),
+        ("terminal_hosted_error_completed", False, False),
+        ("terminal_hosted_error_failed", True, True),
+        ("terminal_hosted_error_status", False, True),
         ("terminal_hosted_moved", False, False),
         ("terminal_hosted_removed", False, False),
         ("terminal_hosted_input", True, False),
@@ -3934,6 +4032,19 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("message_delta", False, False),
         ("function_input", False, True),
         ("function_spacing", False, True),
+        ("terminal_input_target", False, False),
+        ("terminal_late_caller", True, False),
+        ("terminal_delta_target", False, False),
+        ("terminal_snapshot_target", True, False),
+        ("terminal_unplaced_delta", False, False),
+        ("terminal_snapshot_input", False, False),
+        ("terminal_snapshot_match", True, True),
+        ("snapshot_fallback", True, True),
+        ("snapshot_repair", False, False),
+        ("terminal_snapshot_repair", True, True),
+        ("terminal_competing_input", False, False),
+        ("terminal_competing_fragment", True, False),
+        ("matching_input_target", True, True),
         ("shell_match", False, True),
         ("shell_mismatch", False, False),
         ("shell_extra", False, False),
@@ -3975,6 +4086,15 @@ async def test_child_stream_requires_one_consistent_tool_completion(
     position = {"output_index": 0, "item_id": "fc_1"}
     variants: dict[str, list[dict[str, Any]]] = {
         "terminal": [created, done],
+        "terminal_snapshot_target": [
+            {
+                "type": "response.in_progress",
+                "response": {**terminal, "output": [{**added["item"], "namespace": "other"}]},
+            },
+        ],
+        "terminal_competing_input": [{**done, "item": {**call, "params": {"extra": True}}}],
+        "terminal_unplaced_delta": [{**delta, "output_index": -1, "namespace": "other"}, done],
+        "terminal_competing_fragment": [{**delta, "custom": {"input": "other"}}, done],
         "terminal_refusal_part": [
             {
                 **position,
@@ -4075,8 +4195,39 @@ async def test_child_stream_requires_one_consistent_tool_completion(
             done,
         ],
     }
+    if case in ("terminal_snapshot_input", "terminal_snapshot_match"):
+        item = {**call, "status": "completed"}
+        if case == "terminal_snapshot_input":
+            item["arguments"] = '{"different":true}'
+        variants[case] = [
+            {"type": "response.in_progress", "response": {**terminal, "output": [item]}},
+            done,
+        ]
+    snapshot = {
+        "type": "response.in_progress",
+        "response": {**terminal, "output": [{**call, "status": "completed"}]},
+    }
+    variants["snapshot_fallback"] = [done, snapshot]
+    variants["snapshot_repair"] = [{**done, "item": {**call, "arguments": "{"}}, snapshot]
     variants["partial_input"] = [{**variants["function_input"][0], "arguments": "{"}, done]
     variants["trailing_input"] = [{**variants["function_input"][0], "arguments": "{}{}"}, done]
+    completed_input = variants["function_input"][0]
+    variants["terminal_input_target"] = [{**completed_input, "namespace": "other"}]
+    variants["terminal_late_caller"] = [
+        done,
+        {**completed_input, "caller": {"type": "program", "caller_id": "other"}},
+    ]
+    variants["terminal_delta_target"] = [{**delta, "call_id": "other"}, done]
+    variants["matching_input_target"] = [
+        {
+            **completed_input,
+            "name": "act",
+            "call_id": "child",
+            "keys": ["namespace"],
+            "metadata": {"namespace": "other"},
+        },
+        done,
+    ]
     variants["missing_item"] = variants["changed_input"][:1]
     variants["late_input"] = list(reversed(variants["changed_input"]))
     variants["terminal_orphan_input"] = [
@@ -4111,7 +4262,7 @@ async def test_child_stream_requires_one_consistent_tool_completion(
         first.pop("id")
         terminal["output"] = [first, {**call, "call_id": "other"}]
     if case.startswith("terminal_hosted"):
-        hosted = {
+        hosted: dict[str, Any] = {
             "type": "mcp_call",
             "id": "remote",
             "name": "read",
@@ -4119,13 +4270,21 @@ async def test_child_stream_requires_one_consistent_tool_completion(
             "arguments": "{}",
             "status": "completed",
         }
+        if case.startswith("terminal_hosted_error"):
+            hosted.pop("status")
+            # The minimum client represents an MCP error as text.
+            hosted["error"] = (
+                "HTTP 503"
+                if str in get_args(McpCall.model_fields["error"].annotation)
+                else {"type": "http_error", "code": 503, "message": "offline"}
+            )
         variants[case] = [done, {**done, "output_index": 1, "item": hosted}]
-        if case in ("terminal_hosted_completed", "terminal_hosted_failed", "terminal_hosted_moved"):
+        if case.endswith(("_completed", "_failed", "_moved")):
             variants[case] = [
                 done,
                 {
                     "type": "response.mcp_call.failed"
-                    if case == "terminal_hosted_failed"
+                    if case.endswith("_failed")
                     else "response.mcp_call.completed",
                     "output_index": 1,
                     "item_id": "earlier" if case == "terminal_hosted_moved" else "remote",
@@ -4137,6 +4296,8 @@ async def test_child_stream_requires_one_consistent_tool_completion(
                 final["arguments"] = '{"trip":"another"}'
             if case == "terminal_hosted_target":
                 final["server_label"] = "other"
+            if case == "terminal_hosted_error_status":
+                final["status"] = "failed"
             terminal["output"].append(final)
     if case in ("terminal_shell_metadata", "terminal_shell_result"):
         chunk = {"stdout": "ok", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}

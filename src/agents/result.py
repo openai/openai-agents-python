@@ -729,6 +729,9 @@ class RunResultStreaming(RunResultBase):
     _tool_error_selected: bool = field(default=False, init=False, repr=False)
     """A selected tool error owns failure reporting while its input verdict settles."""
     _cancel_mode: Literal["none", "immediate", "after_turn"] = field(default="none", repr=False)
+    _dispatch_cancelled: asyncio.Event | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _last_processed_response: ProcessedResponse | None = field(default=None, repr=False)
     """The last processed model response. This is needed for resuming from interruptions."""
     interruptions: list[ToolApprovalItem] = field(default_factory=list)
@@ -1025,7 +1028,9 @@ class RunResultStreaming(RunResultBase):
         self._cancel_mode = mode
 
         if mode == "immediate":
-            # Existing behavior - immediate shutdown
+            # A child callback can catch cancellation and try to start more work.
+            if self._dispatch_cancelled is not None:
+                self._dispatch_cancelled.set()
             self._cleanup_tasks()  # Cancel all running tasks
             self.is_complete = True  # Mark the run as complete to stop event streaming
 

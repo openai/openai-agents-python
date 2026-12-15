@@ -466,7 +466,10 @@ async def test_hosted_approval_rechecks_after_local_tools(tmp_path: Path, forget
         assert reviewed == [request.arguments]
 
 
-async def test_invalid_shell_batch_stops_before_the_first_command(tmp_path: Path) -> None:
+@pytest.mark.parametrize("hosted", [False, True])
+async def test_invalid_shell_batch_stops_before_the_first_command(
+    tmp_path: Path, hosted: bool
+) -> None:
     effects: list[str] = []
     shell, _ = _native_tool("shell", None, effects)
     calls = [
@@ -477,8 +480,15 @@ async def test_invalid_shell_batch_stops_before_the_first_command(tmp_path: Path
             status="completed",
             action={"type": "shell_command", "commands": commands},
         )
-        for key, commands in (("first", ["check"]), ("second", []))
+        for key, commands in (("first", ["check"]), ("second", ["check"] if hosted else []))
     ]
+    if hosted:
+        calls[1] = ResponseFunctionShellToolCall.model_validate(
+            {
+                **calls[1].model_dump(),
+                "environment": {"type": "container_reference", "container_id": "remote"},
+            }
+        )
     app = Assistant(tmp_path / "state")
     with pytest.raises(ModelBehaviorError) as caught:
         await app.run(
@@ -2392,6 +2402,49 @@ async def test_cancelled_guardrail_stops_a_waiting_child_stream(tmp_path: Path) 
         )
     assert stopped.is_set()
     assert not await app.history(OWNER, "chat")
+
+
+async def test_cancelled_child_filter_cannot_restart_dispatch(tmp_path: Path) -> None:
+    waiting, resumed, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def on_stream(event: Any) -> None:
+        await waiting.wait()
+        raise asyncio.CancelledError
+
+    async def filter_input(call: CallModelData[Any]) -> ModelInputData:
+        if call.agent.name == "Child":
+            task = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: stopped.set())
+            waiting.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # Return fallback input while the parent still has permission to continue.
+                await resumed.wait()
+        elif waiting.is_set():
+            resumed.set()
+            await stopped.wait()
+        return call.model_data
+
+    child = ScriptedModel([[assistant_message("late")]])
+    tool = Agent(name="Child", model=child).as_tool("ask", "Ask", on_stream=on_stream)
+    parent = ScriptedModel(
+        [[function_call("ask", {"input": "hi"}, call_id="one")], [assistant_message("done")]]
+    )
+    receipt = await asyncio.wait_for(
+        Assistant(tmp_path / "state").run(
+            Agent(name="Parent", model=parent, tools=[tool]),
+            "hi",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+            run_config=RunConfig(call_model_input_filter=filter_input),
+        ),
+        timeout=5,
+    )
+    assert receipt.output == "done" and stopped.is_set()
+    assert not child.calls
 
 
 async def test_stream_forwarding_observes_cleanup_failure(tmp_path: Path) -> None:

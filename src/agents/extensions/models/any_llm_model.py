@@ -36,6 +36,7 @@ from ...models._response_terminal import (
     response_terminal_failure_error,
 )
 from ...models._retry_runtime import should_disable_provider_managed_retries
+from ...models._run_context import check_forwarded_model
 from ...models._trace import (
     model_config_for_trace,
     populate_generation_span,
@@ -330,6 +331,7 @@ class AnyLLMModel(Model):
         conversation_id: str | None = None,
         prompt: ResponsePromptParam | None = None,
     ) -> ModelResponse:
+        check_forwarded_model(self, model_settings)
         if self._selected_api() == "responses":
             return await self._get_response_via_responses(
                 system_instructions=system_instructions,
@@ -368,6 +370,7 @@ class AnyLLMModel(Model):
         conversation_id: str | None = None,
         prompt: ResponsePromptParam | None = None,
     ) -> AsyncIterator[TResponseStreamEvent]:
+        check_forwarded_model(self, model_settings)
         # `aclosing` forwards an early `aclose()` on this generator to the delegate, so the
         # delegate's cleanup runs deterministically instead of waiting for garbage collection.
         # The guarantee stops at the iterator any-llm returns: as of any-llm 1.11.0 its
