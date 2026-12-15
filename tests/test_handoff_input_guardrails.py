@@ -541,10 +541,13 @@ async def test_guard_checks_only_materialized_history(streamed: bool, variant: s
         assert not seen
 
 
-@pytest.mark.parametrize("cancel_stream", [False, True])
+@pytest.mark.parametrize("cancellation", ["caller", "dependency", "hybrid"])
 async def test_stream_distinguishes_cancelled_guard_from_caller_cancellation(
-    cancel_stream: bool,
+    cancellation: str,
 ) -> None:
+    class HybridCancellation(asyncio.CancelledError, Exception):
+        pass
+
     entered = asyncio.Event()
     dependency: asyncio.Future[GuardrailFunctionOutput] = asyncio.get_running_loop().create_future()
 
@@ -563,12 +566,15 @@ async def test_stream_distinguishes_cancelled_guard_from_caller_cancellation(
     config = RunConfig(run_handoff_input_guardrails=True, tracing_disabled=True)
     stream = Runner.run_streamed(source, "route", run_config=config)
     await asyncio.wait_for(entered.wait(), timeout=5)
-    if cancel_stream:
+    if cancellation == "caller":
         stream.cancel()
         async for _ in stream.stream_events():
             pass
     else:
-        dependency.cancel()
+        if cancellation == "hybrid":
+            dependency.set_exception(HybridCancellation())
+        else:
+            dependency.cancel()
         with pytest.raises(asyncio.CancelledError):
             async for _ in stream.stream_events():
                 pass
