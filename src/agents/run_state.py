@@ -165,6 +165,7 @@ if TYPE_CHECKING:
         ProcessedResponse,
         ToolRunFunction,
     )
+    from .run_internal.tool_use_tracker import _ToolExecutions
 
 TContext = TypeVar("TContext", default=Any)
 TAgent = TypeVar("TAgent", bound="Agent[Any]", default="Agent[Any]")
@@ -1056,6 +1057,8 @@ class RunState(Generic[TContext, TAgent]):
         self._generated_items_last_processed_marker = None
         self._current_turn_persisted_item_count = 0
         self._tool_use_tracker_snapshot = {}
+        # These observations have no role in approval, replay, or JSON checkpoints.
+        self._tool_executions: _ToolExecutions | None = None
         self._trace_state = None
         self._sandbox = None
         self._schema_version = CURRENT_SCHEMA_VERSION

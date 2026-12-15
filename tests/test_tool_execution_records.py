@@ -1,0 +1,794 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+import pickle
+from dataclasses import asdict, fields
+from typing import Any
+
+import pytest
+
+import agents
+from agents import (
+    Agent,
+    GuardrailFunctionOutput,
+    InputGuardrailTripwireTriggered,
+    ModelBehaviorError,
+    RunConfig,
+    RunContextWrapper,
+    RunErrorDetails,
+    RunHooks,
+    Runner,
+    RunResult,
+    RunResultStreaming,
+    RunState,
+    ToolExecutionConfig,
+    ToolExecutionRecord,
+    ToolGuardrailFunctionOutput,
+    ToolInputGuardrailData,
+    ToolInputGuardrailTripwireTriggered,
+    ToolOutputGuardrailData,
+    UserError,
+    function_tool,
+    input_guardrail,
+    tool_input_guardrail,
+    tool_output_guardrail,
+)
+from agents.testing import ScriptedModel
+from agents.tool_context import ToolContext
+
+from .test_responses import get_function_tool_call, get_text_message
+
+
+def _model(*calls: Any) -> ScriptedModel:
+    return ScriptedModel(steps=[list(calls), [get_text_message("done")]])
+
+
+async def _run(
+    agent: Agent[Any], streamed: bool, input: str | RunState[Any] = "go", **kwargs: Any
+) -> RunResult | RunResultStreaming:
+    if not streamed:
+        return await Runner.run(agent, input, **kwargs)
+    stream = Runner.run_streamed(agent, input, **kwargs)
+    async for _ in stream.stream_events():
+        pass
+    return stream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_records_distinguish_identical_outputs_without_storing_payloads(streamed: bool):
+    @function_tool(failure_error_function=lambda ctx, error: "same output")
+    def lookup(value: int) -> str:
+        if value < 0:
+            raise ValueError("private error")
+        return "same output"
+
+    model = _model(
+        get_function_tool_call("lookup", '{"value":1}', call_id="a"),
+        get_function_tool_call("lookup", '{"value":-1}', call_id="b"),
+        get_function_tool_call("lookup", '{"value":"private argument"}', call_id="c"),
+    )
+    result = await _run(Agent(name="a", model=model, tools=[lookup]), streamed)
+    assert [item.output for item in result.new_items if item.type == "tool_call_output_item"] == [
+        "same output"
+    ] * 3
+    assert result.tool_executions == (
+        ToolExecutionRecord("a", "lookup", "succeeded"),
+        ToolExecutionRecord("b", "lookup", "failed"),
+        ToolExecutionRecord("c", "lookup", "failed"),
+    )
+    assert asdict(result.tool_executions[1]) == {
+        "call_id": "b",
+        "tool_name": "lookup",
+        "status": "failed",
+        "rejection_reason": None,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_unknown_tool_on_result_and_error(streamed: bool):
+    def missing() -> Agent[Any]:
+        return Agent(name="a", model=_model(get_function_tool_call("missing", "{}", call_id="m")))
+
+    expected = (ToolExecutionRecord("m", "missing", "rejected", "unknown_tool"),)
+    with pytest.raises(ModelBehaviorError) as error:
+        await _run(missing(), streamed)
+    assert error.value.run_data is not None
+    assert error.value.run_data.tool_executions == expected
+    result = await _run(
+        missing(), streamed, run_config=RunConfig(tool_not_found_behavior="return_error_to_model")
+    )
+    assert result.tool_executions == expected
+
+
+@pytest.mark.asyncio
+async def test_error_copies_keep_observations_but_pickle_omits_them():
+    agent = Agent(
+        name="a", model=_model(get_function_tool_call("missing", "{}", call_id="private-id"))
+    )
+    with pytest.raises(ModelBehaviorError) as error:
+        await Runner.run(agent, "go", run_config=RunConfig(tracing_disabled=True))
+    details = error.value.run_data
+    assert details is not None
+    expected = (ToolExecutionRecord("private-id", "missing", "rejected", "unknown_tool"),)
+    assert copy.copy(details).tool_executions == expected
+    assert copy.deepcopy(details).tool_executions == expected
+
+    # A worker can send an exception to an older SDK that doesn't know the new types.
+    payload = pickle.dumps(error.value)
+    assert b"_ToolExecutions" not in payload
+    assert b"ToolExecutionRecord" not in payload
+    assert b"private-id" not in payload
+    restored = pickle.loads(payload)
+    assert str(restored) == str(error.value)
+    assert restored.run_data.tool_executions == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("restore", [False, True])
+async def test_resume_missing_tool_accounts_for_siblings(streamed: bool, restore: bool):
+    @function_tool(needs_approval=True)
+    def send() -> str:
+        pytest.fail("The missing tool stops the batch before dispatch.")
+
+    @function_tool(needs_approval=True)
+    def removed() -> str:
+        pytest.fail("The removed tool should not run.")
+
+    model = _model(
+        get_function_tool_call("send", "{}", call_id="approved"),
+        get_function_tool_call("removed", "{}", call_id="missing"),
+        get_function_tool_call("send", "{}", call_id="denied"),
+        get_function_tool_call("send", "{}", call_id="waiting"),
+    )
+    agent = Agent(name="a", tools=[send, removed], model=model)
+    paused = await Runner.run(agent, "go")
+    state = paused.to_state()
+    if restore:
+        state = await RunState.from_json(agent, state.to_json())
+    for item in state.get_interruptions():
+        if item.call_id == "denied":
+            state.reject(item)
+        elif item.call_id != "waiting":
+            state.approve(item)
+    agent.tools = [send]
+    with pytest.raises(ModelBehaviorError, match="Tool removed not found") as error:
+        await _run(agent, streamed, state)
+    assert error.value.run_data is not None
+    assert set(error.value.run_data.tool_executions) == {
+        ToolExecutionRecord("approved", "send", "cancelled"),
+        ToolExecutionRecord("missing", "removed", "rejected", "unknown_tool"),
+        ToolExecutionRecord("denied", "send", "rejected", "approval"),
+        ToolExecutionRecord("waiting", "send", "awaiting_approval"),
+    }
+    assert all(record.status == "awaiting_approval" for record in paused.tool_executions)
+
+    # Restore the missing tool and change a decision. A second failure must
+    # describe this attempt and leave the first error's snapshot intact.
+    earlier = error.value.run_data.tool_executions
+    agent.tools = [removed]
+    decisions = {item.call_id: item for item in state.get_interruptions()}
+    state.reject(decisions["approved"])
+    state.approve(decisions["denied"])
+    with pytest.raises(ModelBehaviorError, match="Tool send not found") as retry:
+        await _run(agent, streamed, state)
+    assert retry.value.run_data is not None
+    assert set(retry.value.run_data.tool_executions) == {
+        ToolExecutionRecord("approved", "send", "rejected", "approval"),
+        ToolExecutionRecord("missing", "removed", "cancelled"),
+        ToolExecutionRecord("denied", "send", "rejected", "unknown_tool"),
+        ToolExecutionRecord("waiting", "send", "awaiting_approval"),
+    }
+    assert error.value.run_data.tool_executions == earlier
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("restore", [False, True])
+@pytest.mark.parametrize("removed", ["delegate", "other"])
+@pytest.mark.parametrize("decision", [None, True, False])
+async def test_missing_tool_during_child_approval(
+    streamed: bool, restore: bool, removed: str, decision: bool | None
+):
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        pytest.fail("Planning failed before the child could resume.")
+
+    @function_tool(needs_approval=True)
+    def other() -> str:
+        pytest.fail("Planning failed before dispatch.")
+
+    child = Agent(
+        name="child",
+        tools=[confirm],
+        model=_model(get_function_tool_call("confirm", "{}", "shared")),
+    )
+    delegate = child.as_tool(tool_name="delegate", tool_description="Ask the child")
+    parent = Agent(
+        name="parent",
+        tools=[delegate, other],
+        model=_model(
+            get_function_tool_call("delegate", '{"input":"go"}', "shared"),
+            get_function_tool_call("other", "{}", "sibling"),
+        ),
+    )
+    first = await Runner.run(parent, "go")
+    state = first.to_state()
+    if restore:
+        state = await RunState.from_json(parent, state.to_json())
+    for item in state.get_interruptions():
+        if item.call_id == "sibling" or decision is True:
+            state.approve(item)
+        elif decision is False:
+            state.reject(item)
+    parent.tools = []
+    with pytest.raises(ModelBehaviorError, match="Tool delegate not found") as initial:
+        await _run(parent, streamed, state)
+    assert initial.value.run_data is not None
+    assert set(initial.value.run_data.tool_executions) == {
+        ToolExecutionRecord("shared", "delegate", "rejected", "unknown_tool"),
+        ToolExecutionRecord("sibling", "other", "rejected", "unknown_tool"),
+    }
+    parent.tools = [other] if removed == "delegate" else [delegate]
+    with pytest.raises(ModelBehaviorError, match=f"Tool {removed} not found") as error:
+        await _run(parent, streamed, state)
+    assert error.value.run_data is not None
+    records = error.value.run_data.tool_executions
+    assert len(records) == 2
+    if removed == "delegate":
+        assert set(records) == {
+            ToolExecutionRecord("shared", "delegate", "rejected", "unknown_tool"),
+            ToolExecutionRecord("sibling", "other", "cancelled"),
+        }
+    else:
+        assert set(records) == {
+            ToolExecutionRecord(
+                "shared", "delegate", "awaiting_approval" if decision is None else "cancelled"
+            ),
+            ToolExecutionRecord("sibling", "other", "rejected", "unknown_tool"),
+        }
+    assert all(record.status == "awaiting_approval" for record in first.tool_executions)
+
+
+async def _cancel_while_formatting_rejection(
+    agent: Agent[Any], input: str | RunState[Any], **kwargs: Any
+) -> RunResultStreaming:
+    formatting = asyncio.Event()
+
+    async def format_error(args: Any) -> str:
+        formatting.set()
+        await asyncio.Event().wait()
+        return "blocked"
+
+    stream = Runner.run_streamed(
+        agent, input, run_config=RunConfig(tool_error_formatter=format_error), **kwargs
+    )
+    try:
+        await asyncio.wait_for(formatting.wait(), timeout=5)
+    finally:
+        stream.cancel()
+        async for _ in stream.stream_events():
+            pass
+    return stream
+
+
+@pytest.mark.asyncio
+async def test_cancelled_while_formatting_standing_denial():
+    @function_tool(needs_approval=True)
+    def send() -> str:
+        pytest.fail("The user denied the call.")
+
+    model = ScriptedModel(
+        steps=[
+            [get_function_tool_call("send", "{}", "first")],
+            [get_function_tool_call("send", "{}", "next")],
+        ]
+    )
+    agent = Agent(name="a", model=model, tools=[send])
+    first = await Runner.run(agent, "go")
+    first.context_wrapper.reject_tool(first.interruptions[0], always_reject=True)
+    stream = await _cancel_while_formatting_rejection(agent, "again", context=first.context_wrapper)
+    assert stream.tool_executions == (ToolExecutionRecord("next", "send", "rejected", "approval"),)
+
+
+@pytest.mark.asyncio
+async def test_resume_cancelled_while_formatting_rejection():
+    @function_tool(needs_approval=True)
+    def send() -> str:
+        pytest.fail("Cancelled before dispatch.")
+
+    agent = Agent(
+        name="a",
+        model=_model(
+            get_function_tool_call("send", "{}", call_id="approved"),
+            get_function_tool_call("send", "{}", call_id="denied"),
+        ),
+        tools=[send],
+    )
+    state = (await Runner.run(agent, "go")).to_state()
+    approved, denied = state.get_interruptions()
+    state.approve(approved)
+    state.reject(denied)
+    stream = await _cancel_while_formatting_rejection(agent, state)
+    assert stream.tool_executions == (
+        ToolExecutionRecord("approved", "send", "cancelled"),
+        ToolExecutionRecord("denied", "send", "rejected", "approval"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("approve", [False, True])
+async def test_child_and_parent_keep_separate_records_for_same_id(streamed: bool, approve: bool):
+    calls: list[str] = []
+    child_records: list[tuple[ToolExecutionRecord, ...]] = []
+
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        calls.append("confirmed")
+        return "ok"
+
+    async def extract(result: RunResult | RunResultStreaming) -> str:
+        child_records.append(result.tool_executions)
+        return result.final_output
+
+    async def consume(event: Any) -> None:
+        pass
+
+    child = Agent(
+        name="child",
+        tools=[confirm],
+        model=_model(get_function_tool_call("confirm", "{}", call_id="shared")),
+    )
+    delegate = child.as_tool(
+        tool_name="delegate",
+        tool_description="Ask the child",
+        custom_output_extractor=extract,
+        on_stream=consume if streamed else None,
+    )
+    parent = Agent(
+        name="parent",
+        tools=[delegate],
+        model=_model(get_function_tool_call("delegate", '{"input":"go"}', call_id="shared")),
+    )
+    first = await _run(parent, streamed)
+    waiting = (ToolExecutionRecord("shared", "delegate", "awaiting_approval"),)
+    assert first.tool_executions == waiting
+    assert not calls and not child_records
+    state = first.to_state()
+    (state.approve if approve else state.reject)(first.interruptions[0])
+    result = await _run(parent, streamed, state)
+    assert result.tool_executions == (ToolExecutionRecord("shared", "delegate", "succeeded"),)
+    assert first.tool_executions == waiting
+    assert calls == (["confirmed"] if approve else [])
+    assert child_records == [
+        (ToolExecutionRecord("shared", "confirm", "succeeded"),)
+        if approve
+        else (ToolExecutionRecord("shared", "confirm", "rejected", "approval"),)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [False, True])
+async def test_resume_replaces_wait_without_persisting_diagnostics(restore: bool):
+    @function_tool
+    def ready() -> str:
+        return "ok"
+
+    @function_tool(needs_approval=True)
+    def send() -> str:
+        pytest.fail("A rejected tool should not run.")
+
+    model = _model(
+        get_function_tool_call("ready", "{}", call_id="a"),
+        get_function_tool_call("send", "{}", call_id="b"),
+    )
+    agent = Agent(name="a", tools=[ready, send], model=model)
+    result = await Runner.run(agent, "go")
+    completed = ToolExecutionRecord("a", "ready", "succeeded")
+    waiting = ToolExecutionRecord("b", "send", "awaiting_approval")
+    assert result.tool_executions == (completed, waiting)
+    state = result.to_state()
+    assert "tool_executions" not in state.to_string()
+    if restore:
+        state = await RunState.from_json(agent, state.to_json())
+    else:
+        # The caller can cancel before the background task starts.
+        cancelled = Runner.run_streamed(agent, state)
+        cancelled.cancel()
+        async for _ in cancelled.stream_events():
+            pass
+        assert cancelled.tool_executions == result.tool_executions
+    state.reject(state.get_interruptions()[0])
+    resumed = await _run(agent, True, state)
+    rejected = ToolExecutionRecord("b", "send", "rejected", "approval")
+    assert resumed.tool_executions == ((rejected,) if restore else (completed, rejected))
+    assert result.tool_executions == (completed, waiting)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tripwire", [False, True])
+@pytest.mark.parametrize("pre_approval", [False, True])
+async def test_input_guardrail_rejection(tripwire: bool, pre_approval: bool):
+    @tool_input_guardrail
+    def block(data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutput:
+        if tripwire:
+            return ToolGuardrailFunctionOutput.raise_exception()
+        return ToolGuardrailFunctionOutput.reject_content("blocked")
+
+    @function_tool(needs_approval=pre_approval, tool_input_guardrails=[block])
+    def send() -> str:
+        pytest.fail("The guardrail should block the tool.")
+
+    model = _model(get_function_tool_call("send", "{}", call_id="a"))
+    agent = Agent(name="a", model=model, tools=[send])
+    config = RunConfig(
+        tool_execution=ToolExecutionConfig(pre_approval_tool_input_guardrails=pre_approval)
+    )
+    expected = (ToolExecutionRecord("a", "send", "rejected", "input_guardrail"),)
+    if tripwire:
+        with pytest.raises(ToolInputGuardrailTripwireTriggered) as exc:
+            await Runner.run(agent, "go", run_config=config)
+        assert exc.value.run_data is not None
+        assert exc.value.run_data.tool_executions == expected
+    else:
+        result = await Runner.run(agent, "go", run_config=config)
+        assert result.tool_executions == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_hook_failure_before_dispatch_keeps_validated_calls(streamed: bool):
+    class Stop(RunHooks):
+        async def on_llm_end(self, context, agent, response):
+            raise UserError("stopped")
+
+    @function_tool
+    async def lookup() -> str:
+        pytest.fail("The hook stopped the run.")
+
+    model = _model(
+        get_function_tool_call("lookup", "{}", "a"),
+        get_function_tool_call("missing", "{}", "b"),
+    )
+    config = RunConfig(tool_not_found_behavior="return_error_to_model")
+    with pytest.raises(UserError, match="stopped") as error:
+        await _run(
+            Agent(name="a", model=model, tools=[lookup]), streamed, hooks=Stop(), run_config=config
+        )
+    assert error.value.run_data is not None
+    assert error.value.run_data.tool_executions == (
+        ToolExecutionRecord("a", "lookup", "cancelled"),
+        ToolExecutionRecord("b", "missing", "rejected", "unknown_tool"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_cancel_after_tool_event_before_dispatch():
+    release = asyncio.Event()
+
+    class Hold(RunHooks):
+        async def on_llm_end(self, context, agent, response):
+            await release.wait()
+
+    @function_tool
+    async def lookup() -> str:
+        pytest.fail("The stream stopped before dispatch.")
+
+    model = _model(get_function_tool_call("lookup", "{}", "a"))
+    stream = Runner.run_streamed(Agent(name="a", model=model, tools=[lookup]), "go", hooks=Hold())
+    try:
+        async for event in stream.stream_events():
+            if event.type == "run_item_stream_event" and event.name == "tool_called":
+                stream.cancel()
+    finally:
+        release.set()
+    assert stream.tool_executions == (ToolExecutionRecord("a", "lookup", "cancelled"),)
+
+
+@pytest.mark.asyncio
+async def test_stream_error_observes_parallel_guardrail_cleanup():
+    started = asyncio.Event()
+
+    @function_tool
+    async def slow() -> str:
+        started.set()
+        await asyncio.wait_for(asyncio.Event().wait(), timeout=5)
+        return "unexpected"
+
+    @input_guardrail
+    async def broken(context, agent, input):
+        await asyncio.wait_for(started.wait(), timeout=5)
+        raise UserError("check unavailable")
+
+    agent = Agent(
+        name="a",
+        model=_model(get_function_tool_call("slow", "{}", "a")),
+        tools=[slow],
+        input_guardrails=[broken],
+    )
+    stream = Runner.run_streamed(agent, "go")
+    with pytest.raises(UserError, match="check unavailable") as error:
+        async for _ in stream.stream_events():
+            pass
+    assert stream.tool_executions == (ToolExecutionRecord("a", "slow", "cancelled"),)
+    assert error.value.run_data is not None
+    assert error.value.run_data.tool_executions == stream.tool_executions
+
+
+@pytest.mark.asyncio
+async def test_input_rejection_between_validation_and_function_dispatch():
+    checked = asyncio.Event()
+
+    @function_tool
+    async def lookup() -> str:
+        pytest.fail("A blocked tool should not run.")
+
+    @input_guardrail
+    async def reject(context, agent, input):
+        await asyncio.wait_for(checked.wait(), timeout=5)
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    class Hooks(RunHooks):
+        async def on_llm_end(self, context, agent, response):
+            asyncio.get_running_loop().call_soon(checked.set)
+
+    agent = Agent(
+        name="a",
+        model=_model(get_function_tool_call("lookup", "{}", "a")),
+        tools=[lookup],
+        input_guardrails=[reject],
+    )
+    stream = Runner.run_streamed(agent, "go", hooks=Hooks())
+    with pytest.raises(InputGuardrailTripwireTriggered) as error:
+        async for _ in stream.stream_events():
+            pass
+    assert stream.tool_executions == (ToolExecutionRecord("a", "lookup", "cancelled"),)
+    assert error.value.run_data is not None
+    assert error.value.run_data.tool_executions == stream.tool_executions
+
+
+@pytest.mark.asyncio
+async def test_stream_cancel_records_interrupted_and_queued_calls():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @function_tool
+    async def slow() -> str:
+        started.set()
+        await release.wait()
+        return "late"
+
+    model = _model(
+        get_function_tool_call("slow", "{}", call_id="a"),
+        get_function_tool_call("slow", "{}", call_id="b"),
+    )
+    stream = Runner.run_streamed(
+        Agent(name="a", model=model, tools=[slow]),
+        "go",
+        run_config=RunConfig(tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1)),
+    )
+
+    async def consume() -> None:
+        async for _ in stream.stream_events():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        before = stream.tool_executions
+        stream.cancel()
+        await asyncio.wait_for(consumer, timeout=5)
+        assert stream.tool_executions == (
+            ToolExecutionRecord("a", "slow", "cancelled"),
+            ToolExecutionRecord("b", "slow", "cancelled"),
+        )
+        assert before == ()
+    finally:
+        release.set()
+        await consumer
+
+
+@pytest.mark.asyncio
+async def test_shared_context_does_not_share_records():
+    wrapper = RunContextWrapper(context=None)
+    first_started = asyncio.Event()
+    second_done = asyncio.Event()
+
+    @function_tool
+    async def wait() -> str:
+        first_started.set()
+        await second_done.wait()
+        return "ok"
+
+    @function_tool
+    def finish() -> str:
+        return "ok"
+
+    one = Agent(name="one", model=_model(get_function_tool_call("wait", "{}", "1")), tools=[wait])
+    two = Agent(
+        name="two", model=_model(get_function_tool_call("finish", "{}", "2")), tools=[finish]
+    )
+    first = asyncio.create_task(Runner.run(one, "go", context=wrapper))
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=5)
+        second = await _run(two, True, context=wrapper)
+    finally:
+        second_done.set()
+        result = await first
+    assert result.tool_executions == (ToolExecutionRecord("1", "wait", "succeeded"),)
+    assert second.tool_executions == (ToolExecutionRecord("2", "finish", "succeeded"),)
+    fresh = await Runner.run(
+        Agent(name="three", model=ScriptedModel(steps=[[get_text_message("done")]])),
+        "go",
+        context=wrapper,
+    )
+    assert fresh.tool_executions == ()
+
+
+@pytest.mark.asyncio
+async def test_call_identity_precedes_app_callbacks():
+    @function_tool
+    async def lookup(ctx: ToolContext[None]) -> str:
+        assert ctx.tool_call is not None
+        ctx.tool_call.name = "changed"
+        return "ok"
+
+    agent = Agent(
+        name="a", model=_model(get_function_tool_call("lookup", "{}", "1")), tools=[lookup]
+    )
+    result = await Runner.run(agent, "go")
+    assert result.tool_executions == (ToolExecutionRecord("1", "lookup", "succeeded"),)
+
+
+@pytest.mark.asyncio
+async def test_handled_failure_in_an_inner_helper_does_not_mark_outer_call_failed():
+    @function_tool(failure_error_function=lambda ctx, error: "fallback")
+    async def helper() -> str:
+        raise ValueError("missing")
+
+    @function_tool
+    async def lookup(ctx: ToolContext[None]) -> str:
+        return await helper.on_invoke_tool(ctx, "{}")
+
+    agent = Agent(
+        name="a", model=_model(get_function_tool_call("lookup", "{}", "1")), tools=[lookup]
+    )
+    result = await Runner.run(agent, "go")
+    assert result.tool_executions == (ToolExecutionRecord("1", "lookup", "succeeded"),)
+
+
+@pytest.mark.asyncio
+async def test_handled_timeout_and_cancelled_tool():
+    @function_tool(timeout=0.01, timeout_error_function=lambda ctx, error: "handled")
+    async def slow() -> str:
+        await asyncio.Event().wait()
+        return "unexpected"
+
+    @function_tool(failure_error_function=lambda ctx, error: "handled")
+    async def cancelled() -> str:
+        raise asyncio.CancelledError
+
+    model = _model(
+        get_function_tool_call("slow", "{}", "a"),
+        get_function_tool_call("cancelled", "{}", "b"),
+    )
+    result = await Runner.run(Agent(name="a", model=model, tools=[slow, cancelled]), "go")
+    assert result.tool_executions == (
+        ToolExecutionRecord("a", "slow", "failed"),
+        ToolExecutionRecord("b", "cancelled", "cancelled"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_output_guardrail_rejects_after_tool_ran():
+    ran = []
+
+    @tool_output_guardrail
+    def block(data: ToolOutputGuardrailData) -> ToolGuardrailFunctionOutput:
+        return ToolGuardrailFunctionOutput.reject_content("blocked")
+
+    @function_tool(tool_output_guardrails=[block])
+    def send() -> str:
+        ran.append(True)
+        return "sent"
+
+    agent = Agent(name="a", model=_model(get_function_tool_call("send", "{}", "s")), tools=[send])
+    result = await Runner.run(agent, "go")
+    assert ran == [True]
+    assert result.tool_executions == (
+        ToolExecutionRecord("s", "send", "rejected", "output_guardrail"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_invalid_reuse_cannot_replace_an_earlier_outcome():
+    @function_tool
+    def ready() -> str:
+        return "ok"
+
+    model = ScriptedModel(
+        steps=[
+            [get_function_tool_call("ready", "{}", "1")],
+            [get_function_tool_call("missing", "{}", "1")],
+        ]
+    )
+    with pytest.raises(ModelBehaviorError, match="reused a tool call ID") as exc:
+        await Runner.run(Agent(name="a", model=model, tools=[ready]), "go")
+    assert exc.value.run_data is not None
+    assert exc.value.run_data.tool_executions == (ToolExecutionRecord("1", "ready", "succeeded"),)
+
+
+@pytest.mark.asyncio
+async def test_disabled_after_discovery_is_rejected_before_dispatch():
+    checks = iter((True, False))
+
+    @function_tool(is_enabled=lambda ctx, agent: next(checks))
+    def disabled() -> str:
+        pytest.fail("The disabled tool must never run")
+
+    model = _model(get_function_tool_call("disabled", "{}", "1"))
+    with pytest.raises(ModelBehaviorError, match="currently disabled") as exc:
+        await Runner.run(Agent(name="a", model=model, tools=[disabled]), "go")
+    assert exc.value.run_data is not None
+    assert exc.value.run_data.tool_executions == (
+        ToolExecutionRecord("1", "disabled", "rejected", "disabled"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_unknown_tool_aborts_the_batch_before_any_function_runs(streamed: bool):
+    @function_tool
+    def ready() -> str:
+        pytest.fail("The whole batch must stop before invocation")
+
+    model = _model(
+        get_function_tool_call("ready", "{}", "1"),
+        get_function_tool_call("missing", "{}", "2"),
+        get_function_tool_call("ready", "{}", "3"),
+        get_function_tool_call("other", "{}", "4"),
+    )
+    with pytest.raises(ModelBehaviorError, match="Tool missing not found") as exc:
+        await _run(Agent(name="a", model=model, tools=[ready]), streamed)
+    assert exc.value.run_data is not None
+    assert exc.value.run_data.tool_executions == (
+        ToolExecutionRecord("1", "ready", "cancelled"),
+        ToolExecutionRecord("2", "missing", "rejected", "unknown_tool"),
+        ToolExecutionRecord("3", "ready", "cancelled"),
+        ToolExecutionRecord("4", "other", "rejected", "unknown_tool"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_failed_sibling_does_not_hide_unknown_tool(streamed: bool):
+    @function_tool(failure_error_function=None)
+    def fail() -> str:
+        raise ValueError("bad input")
+
+    model = _model(
+        get_function_tool_call("missing", "{}", "m"),
+        get_function_tool_call("fail", "{}", "a"),
+    )
+    agent = Agent(name="a", model=model, tools=[fail])
+    with pytest.raises(UserError, match="bad input") as exc:
+        await _run(
+            agent, streamed, run_config=RunConfig(tool_not_found_behavior="return_error_to_model")
+        )
+    assert exc.value.run_data is not None
+    assert exc.value.run_data.tool_executions == (
+        ToolExecutionRecord("m", "missing", "rejected", "unknown_tool"),
+        ToolExecutionRecord("a", "fail", "failed"),
+    )
+
+
+def test_public_record_keeps_existing_dataclass_shapes():
+    assert "ToolExecutionRecord" in agents.__all__
+    for cls in (RunResult, RunResultStreaming, RunErrorDetails, RunState, RunContextWrapper):
+        assert all("tool_executions" not in field.name for field in fields(cls))
+    with pytest.raises(AttributeError):
+        ToolExecutionRecord("a", "tool", "succeeded").status = "failed"

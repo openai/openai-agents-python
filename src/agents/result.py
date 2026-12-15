@@ -49,8 +49,10 @@ from .run_internal.run_steps import (
     ProcessedResponse,
     QueueCompleteSentinel,
 )
+from .run_internal.tool_use_tracker import _ToolExecutions
 from .run_state import RunState, _PendingSessionWrite, _validate_nested_checkpoint
 from .stream_events import StreamEvent
+from .tool_execution_record import ToolExecutionRecord
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import Trace
 from .tracing.traces import TraceState
@@ -150,6 +152,7 @@ def _populate_state_from_result(
     state._current_turn = current_turn
     state._current_turn_persisted_item_count = current_turn_persisted_item_count
     state.set_tool_use_tracker_snapshot(tool_use_tracker_snapshot)
+    state._tool_executions = copy.copy(getattr(result, "_tool_executions", None))
     state._conversation_id = conversation_id
     state._previous_response_id = previous_response_id
     state._auto_previous_response_id = auto_previous_response_id
@@ -454,6 +457,22 @@ class RunResultBase(abc.ABC):
         # RunResult objects are runtime values; schema generation should treat them as instances
         # instead of recursively traversing internal dataclass annotations.
         return core_schema.is_instance_schema(cls)
+
+    @property
+    def tool_executions(self) -> tuple[ToolExecutionRecord, ...]:
+        """Return the latest observation for each function call in this run.
+
+        The snapshot includes calls awaiting approval. It excludes calls made
+        by nested agents. Drain the stream before reading its final snapshot.
+        In-memory resumes keep earlier observations. JSON checkpoints and
+        pickled results omit them. Save this tuple separately if needed.
+        """
+        executions = getattr(self, "_tool_executions", None)
+        return executions.snapshot() if executions is not None else ()
+
+    def _set_tool_executions(self, executions: _ToolExecutions) -> None:
+        # Keep transient observations out of the public dataclass fields.
+        self._tool_executions = executions
 
     @property
     @abc.abstractmethod
@@ -1220,7 +1239,7 @@ class RunResultStreaming(RunResultBase):
             last_agent = self.last_agent
         except AgentsException:
             return None
-        return RunErrorDetails(
+        details = RunErrorDetails(
             input=self.input,
             new_items=self.new_items,
             raw_responses=self.raw_responses,
@@ -1231,6 +1250,10 @@ class RunResultStreaming(RunResultBase):
             tool_input_guardrail_results=self.tool_input_guardrail_results,
             tool_output_guardrail_results=self.tool_output_guardrail_results,
         )
+        # A guardrail may build these details before the tool batch finishes cleanup.
+        if getattr(self, "_tool_executions", None) is not None:
+            details._set_tool_executions(self._tool_executions)
+        return details
 
     def _check_errors(self):
         if (

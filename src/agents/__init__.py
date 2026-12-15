@@ -205,6 +205,7 @@ from .tool import (
     resolve_computer,
     tool_namespace,
 )
+from .tool_execution_record import ToolExecutionRecord
 from .tool_guardrails import (
     ToolGuardrailFunctionOutput,
     ToolInputGuardrail,
@@ -492,6 +493,7 @@ __all__ = [
     "ToolNameCollisionPolicy",
     "ReasoningItemIdPolicy",
     "ToolExecutionConfig",
+    "ToolExecutionRecord",
     "ToolErrorFormatter",
     "ToolErrorFormatterArgs",
     "ToolNotFoundBehavior",

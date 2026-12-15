@@ -9,6 +9,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+from .tool_execution_record import ToolExecutionRecord
+
 if sys.version_info < (3, 11):
     from exceptiongroup import BaseExceptionGroup
 else:
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
     from .guardrail import InputGuardrailResult, OutputGuardrailResult
     from .items import ModelResponse, RunItem, TResponseInputItem
     from .run_context import RunContextWrapper
+    from .run_internal.tool_use_tracker import _ToolExecutions
     from .tool_guardrails import (
         ToolGuardrailFunctionOutput,
         ToolInputGuardrail,
@@ -337,6 +340,15 @@ class RunErrorDetails:
 
     tool_output_guardrail_results: list[ToolOutputGuardrailResult] = field(default_factory=list)
     """Tool output guardrail results accumulated from completed turns before the run failed."""
+
+    @property
+    def tool_executions(self) -> tuple[ToolExecutionRecord, ...]:
+        """Function call outcomes observed before failure. Pickled errors omit these records."""
+        executions = getattr(self, "_tool_executions", None)
+        return executions.snapshot() if executions is not None else ()
+
+    def _set_tool_executions(self, executions: _ToolExecutions) -> None:
+        self._tool_executions = executions
 
     def __str__(self) -> str:
         return pretty_print_run_error_details(self)

@@ -12,7 +12,7 @@ from .._run_state_agent_identity import (
     _build_agent_identity_map,
     _build_agent_map,
 )
-from .._tool_identity import get_function_tool_trace_name
+from .._tool_identity import get_function_tool_trace_name, get_tool_call_trace_name
 from ..agent import Agent
 from ..items import (
     HandoffCallItem,
@@ -22,9 +22,12 @@ from ..items import (
     ToolSearchCallItem,
     ToolSearchOutputItem,
 )
+from ..tool_execution_record import ToolExecutionRecord, _RejectionReason, _Status
 from .run_steps import ProcessedResponse, ToolRunFunction
 
 if TYPE_CHECKING:
+    from openai.types.responses import ResponseFunctionToolCall
+
     from ..models.interface import Model
 
 __all__ = [
@@ -50,16 +53,60 @@ _PROCESSED_RESPONSE_TOOL_ITEM_TYPES = (
 )
 
 
+class _ToolExecutions:
+    """Run-local observations, independent of approval and tool choice state."""
+
+    def __init__(self, previous: _ToolExecutions | None = None) -> None:
+        self.records: dict[str, ToolExecutionRecord] = (
+            previous.records.copy() if previous is not None else {}
+        )
+
+    def __reduce__(self) -> tuple[type[None], tuple[()]]:
+        # An older SDK must be able to unpickle a worker's exception without these types.
+        return type(None), ()
+
+    def __copy__(self) -> _ToolExecutions:
+        return _ToolExecutions(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _ToolExecutions:
+        # Records are immutable. Copies in this process retain their own snapshot.
+        return _ToolExecutions(self)
+
+    def record(
+        self,
+        call: ResponseFunctionToolCall,
+        status: _Status,
+        reason: _RejectionReason | None = None,
+    ) -> None:
+        self.record_outcome(
+            getattr(call, "call_id", None), get_tool_call_trace_name(call), status, reason
+        )
+
+    def record_outcome(
+        self,
+        call_id: str | None,
+        name: str | None,
+        status: _Status,
+        reason: _RejectionReason | None = None,
+    ) -> None:
+        if name and isinstance(call_id, str) and call_id:
+            self.records[call_id] = ToolExecutionRecord(call_id, name, status, reason)
+
+    def snapshot(self) -> tuple[ToolExecutionRecord, ...]:
+        return tuple(self.records.values())
+
+
 class AgentToolUseTracker:
     """Track which tools an agent has used to support model_settings resets."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, executions: _ToolExecutions | None = None) -> None:
         # Name-keyed map is used for serialization/hydration only.
         self.agent_map: dict[str, set[str]] = {}
         # Instance-keyed list is used for runtime checks.
         self.agent_to_tools: list[tuple[Agent[Any], list[str]]] = []
         # Model instances are tracked by identity for run-scoped resource cleanup.
         self.models: list[Model] = []
+        self.executions = executions if executions is not None else _ToolExecutions()
 
     def record_model(self, model: Model) -> None:
         if not any(existing is model for existing in self.models):

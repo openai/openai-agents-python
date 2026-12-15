@@ -3673,9 +3673,19 @@ def test_repository_release_policy_declares_v020_contract_surfaces() -> None:
         }
     ) == (
         {
+            "class_name": "RunErrorDetails",
+            "module": "agents.exceptions",
+            "names": ["tool_executions"],
+        },
+        {
+            "class_name": "RunResult",
+            "module": "agents.result",
+            "names": ["tool_executions"],
+        },
+        {
             "class_name": "RunResultStreaming",
             "module": "agents.result",
-            "names": ["failure_stage"],
+            "names": ["failure_stage", "tool_executions"],
         },
         {
             "class_name": "RunState",
