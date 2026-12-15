@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import importlib
+import importlib.util
 import json
 import sys
 import types as pytypes
@@ -116,19 +117,30 @@ def _import_any_llm_module(
     fake_any_llm: Any = pytypes.ModuleType("any_llm")
     fake_any_llm.AnyLLM = FakeAnyLLMFactory
 
-    # Importing the submodule fresh replaces both bindings that other code resolves
-    # it through: the ``sys.modules`` entry and the ``any_llm_model`` attribute on the
-    # parent package. Route both through ``monkeypatch`` so teardown restores them
-    # together; otherwise a later ``from agents.extensions.models import any_llm_model``
-    # would still see the stub-backed module while ``sys.modules`` has the original.
+    # A worker can run this test before it imports the real adapter. Register both
+    # bindings with monkeypatch so teardown also removes a first import.
     parent_package = importlib.import_module("agents.extensions.models")
-    monkeypatch.delitem(sys.modules, "agents.extensions.models.any_llm_model", raising=False)
-    monkeypatch.delattr(parent_package, "any_llm_model", raising=False)
+    spec = importlib.util.find_spec("agents.extensions.models.any_llm_model")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "any_llm", fake_any_llm)
-
-    module = importlib.import_module("agents.extensions.models.any_llm_model")
-    monkeypatch.setattr(module, "AnyLLM", FakeAnyLLMFactory, raising=True)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    monkeypatch.setattr(parent_package, "any_llm_model", module, raising=False)
+    spec.loader.exec_module(module)
     return module, create_calls
+
+
+def test_first_any_llm_stub_import_removes_both_bindings(monkeypatch: pytest.MonkeyPatch) -> None:
+    parent_package = importlib.import_module("agents.extensions.models")
+    name = "agents.extensions.models.any_llm_model"
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.delattr(parent_package, "any_llm_model", raising=False)
+
+    with pytest.MonkeyPatch.context() as patch:
+        _import_any_llm_module(patch, FakeAnyLLMProvider(supports_responses=False))
+
+    assert name not in sys.modules
+    assert not hasattr(parent_package, "any_llm_model")
 
 
 def test_import_any_llm_module_restores_module_bindings_on_teardown() -> None:
